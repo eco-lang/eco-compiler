@@ -1,9 +1,42 @@
-// eco-run's tooling (plans/eco-run-jit-15-tooling-and-release.md, review round 2026-12-17):
-// JitTooling/*. The code map's keys, and the crash reporter in the cases the eco-run script cannot
-// reach deterministically: a crash on an unregistered thread whose stack lies just below a
-// registered one (R1), two threads crashing at once (R3), and the parked-thread line after an LLVM
-// fatal error in a speculative job (R5). Every case runs in a forked child: the crash reporter
-// installs process-wide signal handlers, and the code map lives until the process ends.
+// Tests of what `eco-run` uses to name JIT code when a program crashes, and of how it reads its level options.
+//
+// When a program crashes in JIT code, `eco-run` can print a report with a backtrace. The backtrace takes the names of
+// JIT functions from the *code map*, a table of their addresses. The *crash reporter* is the component whose signal
+// handler prints the report. A fault in either would normally go unnoticed until a program crashed. Several of the
+// cases that matter depend on which thread crashes, and when. A script that runs `eco-run` cannot arrange them
+// reliably, so these tests call the components directly.
+//
+// The reporter's signal handlers belong to the process and what the code map publishes is never freed. Every case but
+// `cliOptLevel` therefore runs its scenario in a forked child, and most of these children are meant to die by SIGSEGV.
+// The parent then looks for pieces of text in what the child wrote to stderr. The cases with a program load a small one
+// from MLIR text in this file. The JIT compiles it in *units*, here of one function each, and names a function's
+// compiled body with a prefix: `kLazyBodyPrefix` for the first one (tier 0) and `kHotBodyPrefix` for the one that
+// tiering makes later, at a higher level (tier 1).
+//
+// What the tests establish:
+//
+// - `cliOptLevel`: the level that `parseCommandLine` records for seven command lines, and that the usage text names
+//   `--optimize`.
+// - `codeMapKeysPerProcess`: destroying one code-map listener hides its function and leaves the other listener's.
+// - `crashTwoThreads`: when a second thread crashes while the first one's report is blocked, the process still ends by
+//   the first signal, three pieces of the first report are there, and `SIGABRT`, the second signal, is not named.
+// - `crashUnregisteredBelowStack`: a crash on a thread that is not registered is not blamed on a registered one whose
+//   stack lies directly above.
+// - `loweringMarks`: the report shows what a compile thread was lowering and why, both for the thread that crashed and
+//   for a parked one. A thread is *parked* when it is stopped for ever after an LLVM fatal error.
+// - `parkedOnlyWhenParked`: a thread that was not parked after such an error is not reported as parked.
+// - `parkedListed`: a thread that was parked is listed, with the function it was lowering.
+// - `tierBodiesInCodeMap`: the code map names both the tier-0 and the tier-1 body of two functions.
+// - `tierCrashInHot` and `tierCrashInColdAfterRedirect`: the first two frames of a backtrace name the bodies that were
+//   running, of tier 1 in one case and of tier 0 in the other.
+//
+// `test/main.cpp` leaves the suite out on macOS. On Windows only `cliOptLevel` is registered. All but the first three
+// cases need Linux, and `parkedListed` and the three `tier` cases x86-64 as well. A `tier` case prints SKIP and passes
+// if tiering is off for one of the reasons that `loadTierChild` lists.
+//
+// Among what is not tested: a stack overflow, the perf map, jitdump, registration with a debugger, a full code map,
+// more compile threads than the reporter has room for, and the level at which a run really starts, which also depends
+// on tiering.
 
 #include "JitTests.hpp"
 
@@ -45,6 +78,8 @@ namespace {
 
 using namespace std::chrono_literals;
 
+/// Checks `cond` in a forked child's scenario. If it is false, prints its text and line on stderr and returns 1 from
+/// the enclosing function, which must return an `int`. That is why it is a macro.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -55,27 +90,32 @@ using namespace std::chrono_literals;
 
 #if !defined(_WIN32)
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
+/// Runs `scenario` in a forked child, and fails with the child's stderr unless the child exits with status 0.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
-// The crash signals with their default actions, so the reporter chains to the default (what the
-// test binary's parent set does not leak into the child's outcome).
+/// Gives the crash signals their default actions.
+///
+/// Called in a child before the crash reporter is installed. The reporter passes a signal on to the action it replaced,
+/// so without this an action inherited from the test process could decide how the child ends.
 void defaultCrashActions() {
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP})
         std::signal(sig, SIG_DFL);
 }
 
-// Fails unless the child ended by `sig`.
+/// Fails unless the child with the result `r` was ended by the signal `sig`. The message starts with `what`, which must
+/// not be null, and ends with the child's stderr.
 void expectSignal(const ForkedChild::ChildResult &r, int sig, const char *what) {
     if (!WIFSIGNALED(r.status) || WTERMSIG(r.status) != sig)
         TEST_FAIL(std::string(what) + ": status " + std::to_string(r.status) + ", not signal " +
                   std::to_string(sig) + ": " + r.stderrText);
 }
 
+/// Returns a description of a linked object named `object`, whose only symbol is the function `name`, 64 bytes of code
+/// at the address `at`. Nothing is placed at that address.
 eco::jit::JitObject oneFunction(const std::string &object, const std::string &name, uint64_t at) {
     eco::jit::JitObject o;
     o.name = object;
@@ -84,8 +124,12 @@ eco::jit::JitObject oneFunction(const std::string &object, const std::string &na
     return o;
 }
 
-// codeMapKeysPerProcess (R8): two code-map listeners each publish one object; destroying the
-// first retires its segment only, so the second one's function is still found.
+/// Checks that two code-map listeners in one process do not disturb each other's code.
+///
+/// Each listener is told of one object, and both functions are found by an address inside them. After the first
+/// listener is destroyed, its function is no longer found and the second one's still is. After the second is destroyed,
+/// its function is not found either. Two listeners that gave their objects the same key would fail this, because
+/// destroying one retires every segment with its keys.
 void testCodeMapKeysPerProcess() {
     inChild([] {
         eco::run::ToolingOptions t;
@@ -112,12 +156,17 @@ void testCodeMapKeysPerProcess() {
 
 #if defined(__linux__)
 
+/// Set by thread A of `testCrashUnregisteredBelowStack`, in the child, once it has registered with the reporter.
 std::atomic<bool> gRegistered{false};
 
-// crashUnregisteredBelowStack (R1): thread A, registered as a compile thread, runs on a stack
-// whose low end is the high end of thread B's stack; B is never registered and raises SIGSEGV.
-// The report must not give B's crash to A's slot: an unregistered thread gets frame 0 only and
-// the "before the program started" wording, never "on a JIT compile thread".
+/// Checks that a crash on a thread that is not registered is not taken for one on a registered thread.
+///
+/// Thread A registers as a compile thread. The stack of thread B, which never registers, ends exactly where A's begins,
+/// so B runs at addresses that an overflow of A's stack would reach. A reporter that looked for the crashing thread by
+/// its stack address, and allowed for overflows, would take B for A. B raises SIGSEGV. The child must end by that
+/// signal. Its report must not mention a JIT compile thread, must say that the crash came before the program started,
+/// since the child never calls `markGuestStarted`, and must say that there are no further frames because the thread's
+/// stack is not known.
 void testCrashUnregisteredBelowStack() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         alarm(60);
@@ -167,9 +216,11 @@ void testCrashUnregisteredBelowStack() {
         TEST_FAIL("wrong report for an unregistered thread: " + r.stderrText);
 }
 
-// The child of loweringMarks: a compile-kind thread marks itself as lowering `f` for `kind`.
-// Without `parked` that thread crashes (the first line carries the mark); with it the thread
-// marks itself parked and the main thread crashes (the parked list carries the mark).
+/// Runs the child of `testLoweringMarks`, which is meant to end by SIGSEGV.
+///
+/// A thread registers as a compile thread and records that it is lowering a function, for the reason `kind`. Without
+/// `parked` the function is `f`, and that thread crashes. With `parked` the function is `g`, the thread records that it
+/// is parked, for the reason "injected", and the main thread crashes. Returns 5 if the crash did not end the process.
 int loweringMarkScenario(eco::run::CrashLoweringKind kind, bool parked) {
     alarm(60);
     defaultCrashActions();
@@ -193,10 +244,14 @@ int loweringMarkScenario(eco::run::CrashLoweringKind kind, bool parked) {
     return 5;   // not reached
 }
 
-// loweringMarks (plans/eco-run-tiering-08-tooling.md): the compile-thread first line and the
-// parked line say why the unit was being lowered: nothing for a demand lowering, (speculative),
-// (tier-up).
+/// Checks that a report says why a compile thread was lowering a function: nothing for a first call, `speculative` for
+/// work done ahead of one, and `tier-up` for tiering.
+///
+/// For each of the three reasons there are two children, both of which must end by SIGSEGV. In one the compile thread
+/// itself crashes, and the first line of the report must end with the function and the mark. In the other the main
+/// thread crashes, and the line for the parked thread must end with them.
 void testLoweringMarks() {
+    // `first` is the end of the report's first line, and `parked` the end of the line for the parked thread.
     struct Row {
         eco::run::CrashLoweringKind kind;
         const char *first, *parked;
@@ -231,10 +286,17 @@ void testLoweringMarks() {
 
 #if !defined(_WIN32)
 
-// crashTwoThreads (R3): thread A crashes while stderr is a full pipe, so its report blocks in the
-// first write; then the main thread crashes with SIGABRT. The parent drains the pipe only after
-// both crashed. The first crash must decide the end (SIGSEGV), its report must be whole, and the
-// second crash must print nothing.
+/// Checks that the first of two crashes decides how the process ends.
+///
+/// The child's stderr is a pipe that is already full, so the report of the first crash, a SIGSEGV on another thread,
+/// blocks in its first write. The main thread raises SIGABRT 300 ms later. The parent starts to read the pipe 1.5 s
+/// after the fork, which is meant to be after both crashes, but nothing confirms that the second one has happened by
+/// then. If it has not, the case can pass without having tested two crashes at once.
+///
+/// The child must end by SIGSEGV. Its report must contain the first line, the heading of the backtrace and the start of
+/// frame 0, and must not contain the text `SIGABRT`. Anything else the second crash might print is not looked for.
+///
+/// The case forks by itself, because `ForkedChild::runInChild` reads the child's stderr from the start.
 void testCrashTwoThreads() {
     int fds[2];
     if (::pipe(fds) != 0)
@@ -250,7 +312,8 @@ void testCrashTwoThreads() {
         defaultCrashActions();
         eco::run::installCrashReporter("two");
         eco::run::markGuestStarted();
-        // Fill the pipe: 4096-byte writes are atomic, so the filler is whole lines.
+        // Fill the pipe. On Linux a write of 4096 bytes to a pipe is atomic, so the filler consists of whole lines,
+        // which the parent can take out again.
         char block[4096];
         for (size_t i = 0; i < sizeof block; i += 8)
             std::memcpy(block + i, "filler.\n", 8);
@@ -300,7 +363,8 @@ void testCrashTwoThreads() {
 
 #if defined(__linux__)
 
-// main calls @g only when @flag is not zero (it is zero): g is speculated (06 Plan) and never run.
+/// A program, as MLIR text, whose `main` calls `g` only if `flag` is not zero. Nothing changes `flag` from zero, so `g`
+/// is not called, but speculation may lower it. The call is conditional, so `g` is in a unit of its own.
 const char *kUncalledG = R"mlir(
 module {
   llvm.mlir.global internal @flag(0 : i64) : i64
@@ -326,9 +390,11 @@ module {
 }
 )mlir";
 
-// The same, but @g uses an AVX-512 intrinsic the pinned x86-64-v3 target cannot select: the
-// backend reports an LLVM fatal error inside the backend stage (JitSpec/FatalParks), where 06
-// parks the thread.
+/// The program of `kUncalledG` with another `g`, which LLVM cannot compile.
+///
+/// `g` calls an AVX-512 intrinsic, and the JIT compiles for `x86-64-v3`, which has no AVX-512. LLVM finds that it
+/// cannot select an instruction only in the back end, where it reports a fatal error. That is the stage in which a
+/// thread doing speculative work can be parked.
 const char *kBackendFatalG = R"mlir(
 module {
   llvm.mlir.global internal @flag(0 : i64) : i64
@@ -358,7 +424,8 @@ module {
 }
 )mlir";
 
-// The crash reporter's compile-thread hooks, as eco-run sets them (EcoRunDriver.cpp).
+/// Returns hooks that register the engine's threads with the crash reporter and keep it told what each compile thread
+/// is lowering and why. `eco-run` gives its engine hooks that do the same.
 eco::jit::CompileThreadHooks reporterHooks() {
     eco::jit::CompileThreadHooks h;
     h.threadStarted = [] {
@@ -373,8 +440,9 @@ eco::jit::CompileThreadHooks reporterHooks() {
     return h;
 }
 
-// eco-run's prelude, then a crash on this thread if the prelude returned (the thread was not
-// parked): the report then lists the threads marked parked.
+/// Handles an LLVM fatal error by calling `parkSpeculativeFatal`, as the handler of `eco-run` does, and by raising
+/// SIGSEGV if that returns. The crash report then shows whether the thread is wrongly recorded as parked. Never
+/// returns.
 void preludeThenCrash(void *, const char *reason, bool) {
     eco::run::ToolingOptions t;   // crashReport on
     eco::run::parkSpeculativeFatal(t, reason);
@@ -383,9 +451,18 @@ void preludeThenCrash(void *, const char *reason, bool) {
         ::pause();
 }
 
-// The child of both parked cases: loads `mlir` with speculation Plan and two compile threads
-// under the crash reporter, then waits. `beforeBackend` makes g's speculative job raise an LLVM
-// fatal error in unitBegins, before the backend stage, where 06 does not park.
+/// Runs the child of the two parked cases, which is meant to end by SIGSEGV.
+///
+/// Loads the program `mlir` under the crash reporter, with two compile threads and speculation, and waits for the
+/// speculative lowering of `g` to meet an LLVM fatal error. The program itself is not run. With `beforeBackend` the
+/// hook that announces the unit raises the error. That is before the back end, where a thread is not parked, so
+/// `preludeThenCrash` crashes on it. Without `beforeBackend` the program must bring about the error in the back end;
+/// the thread is parked, and the main thread then crashes.
+///
+/// Returns 2 if the load failed, 3 if with `beforeBackend` the process was still there after 20 s, 4 if without it the
+/// engine did not count exactly one such error within about 20 s, and 5 if the last crash did not end the process.
+///
+/// Speculation needs a second CPU. If only one is available, `g` is not lowered and the result is 3 or 4.
 int parkedScenario(const char *mlir, bool beforeBackend) {
     alarm(60);
     defaultCrashActions();
@@ -415,20 +492,22 @@ int parkedScenario(const char *mlir, bool beforeBackend) {
     }
     p->engine->markMainStarted();
     if (beforeBackend) {
-        std::this_thread::sleep_for(20s);   // the fatal error's crash ends the process first
+        std::this_thread::sleep_for(20s);   // The crash should end the process sooner.
         return 3;
     }
     for (int i = 0; i < 20000 && p->lazyTotals().specFatal == 0; ++i)
         std::this_thread::sleep_for(1ms);
     if (p->lazyTotals().specFatal != 1)
         return 4;
-    ::raise(SIGSEGV);   // on the main thread: the report lists the parked compile thread
+    ::raise(SIGSEGV);
     return 5;
 }
 
-// parkedOnlyWhenParked (R5): an LLVM fatal error in a speculative job before the backend stage is
-// not absorbed (06 does not park the thread), so a crash report must not list the thread as
-// parked.
+/// Checks that a thread is not reported as parked if an LLVM fatal error did not park it.
+///
+/// The error comes in a speculative job, before the back end. There the thread might hold a lock that the other threads
+/// need, so it must not be parked. The child must end by SIGSEGV, with a report that puts the crash on a compile thread
+/// lowering `g` speculatively. The word `parked` must not appear anywhere in the child's stderr.
 void testParkedOnlyWhenParked() {
     ForkedChild::ChildResult r =
         ForkedChild::runInChild([] { return parkedScenario(kUncalledG, /*beforeBackend=*/true); });
@@ -444,8 +523,10 @@ void testParkedOnlyWhenParked() {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-// parkedListed (R5): a fatal error inside the backend stage of a speculative job parks the thread,
-// and a later crash on another thread lists it as parked, with the reason and the function.
+/// Checks that a thread parked by an LLVM fatal error in the back end is listed when another thread crashes later.
+///
+/// The child must end by SIGSEGV. Its report must have a line for a compile thread, and at or after it the text
+/// `parked after LLVM error` and the mark for a speculative lowering of `g`. The reason that LLVM gave is not checked.
 void testParkedListed() {
     ForkedChild::ChildResult r = ForkedChild::runInChild(
         [] { return parkedScenario(kBackendFatalG, /*beforeBackend=*/false); });
@@ -461,11 +542,16 @@ void testParkedListed() {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-// The program of the tier cases (plans/eco-run-tiering-08-tooling.md). `main` reads @calls and
-// stores it back plus one: on its first call (0) it calls probe(1); on its second (1) it calls
-// probe(0), which loads through address 0; from 2 on it calls spin(), which loops until @go is
-// not zero and then loads through address @go - 1. No call is in tail position, so `main`'s
-// frame stays in the backtrace at any level.
+/// The program of the three `tier` cases, as MLIR text. What `main` does depends on `calls`, which it reads and raises
+/// by one on each call:
+///
+/// - at 0 it calls `probe(1)` and returns 2;
+/// - at 1 it calls `probe(0)`, which crashes by loading from address 0;
+/// - at any other value it calls `spin`, which loops until `go` is not zero and then loads from the address `go` - 1.
+///   That is address 0, and a crash, if `go` is 1.
+///
+/// `main` does something with the result of each call before it returns, so no call is a tail call, and its frame is
+/// still on the stack when a callee crashes. `probe` and `spin` are marked `noinline` to keep frames of their own.
 const char *kTierCrash = R"mlir(
 module {
   llvm.mlir.global external @calls(0 : i64) : i64
@@ -526,16 +612,20 @@ module {
 }
 )mlir";
 
-// Records every object event: the object's name and its code symbols, and whether the code map
-// (the listener before this one) already names each symbol when this listener is told.
+/// A listener that records the code symbols of every object it is told of, except symbols without a size.
+///
+/// It must be registered after the code-map listener. It then shows whether the code map already had each symbol when
+/// the later listeners were told of it. A mutex guards the record, because objects arrive on the threads that link them
+/// while the test reads.
 struct RecordingListener final : eco::jit::JitObjectListener {
+    /// One recorded symbol.
     struct Symbol {
         std::string object, name;
         uint64_t address = 0;
-        bool mapped = false;
+        bool mapped = false;   ///< Whether the code map gave this name for `address` when the object arrived.
     };
     std::mutex mutex;
-    std::vector<Symbol> symbols;
+    std::vector<Symbol> symbols;   ///< Guarded by `mutex`.
     void objectLinked(const eco::jit::JitObject &object) override {
         std::lock_guard<std::mutex> lock(mutex);
         for (const eco::jit::JitSymbol &s : object.symbols) {
@@ -545,22 +635,38 @@ struct RecordingListener final : eco::jit::JitObjectListener {
             symbols.push_back({object.name, s.name, s.address, r && s.name == r->name});
         }
     }
+    /// Returns a copy of what has been recorded so far. May be called while objects arrive.
     std::vector<Symbol> snapshot() {
         std::lock_guard<std::mutex> lock(mutex);
         return symbols;
     }
 };
 
-// What the tier cases keep alive for the child's whole life.
+/// The program of a `tier` case with the listeners that its engine points to.
+///
+/// The program is the last member so that it is destroyed before the listeners. The cases keep their `TierChild` in a
+/// static variable of the child, which ends without destroying it.
 struct TierChild {
     std::unique_ptr<eco::jit::JitObjectListener> codeMap;
     RecordingListener recorder;
-    std::optional<eco::jit::LinkedProgram> program;
+    std::optional<eco::jit::LinkedProgram> program;   ///< Empty until `loadTierChild` has loaded it.
 };
 
-// Loads kTierCrash with tiering forced (every unit hot at its publication), one function per
-// unit, under the crash reporter and a code-map listener. Returns 0, 77 when tiering resolved
-// off for a reason of the host (the case prints SKIP), or a failure code.
+/// Loads `kTierCrash` into `c`, under the crash reporter and with the two listeners of `c`, and tells the engine that
+/// main is about to start.
+///
+/// Tiering is in forced mode: a unit that may tier is queued for tier 1 without having to be found hot. The base level
+/// is 0 and speculation is off. Environment variables put each function in a unit of its own, give every function a
+/// frame pointer, which the backtrace needs, and turn off copies of small functions in other units. Four variables for
+/// tiering, the call census and the unit log are cleared, so that the caller's settings of these do not count. Some of
+/// the variables set or cleared here are read only once in a process, so a change made here to one that the test
+/// process read before the fork has no effect.
+///
+/// Returns 0 if the program is ready. Returns 77, which makes the case a skip, if the load turned tiering off because
+/// the build has not recorded that the public libunwind locks its cache, or because the process cannot use the barrier
+/// that tier-1 code needs to be published while the program runs. It would also return 77 for `TierOff::Timer`, a
+/// reason that a load with the default detector, as here, does not give. Returns 2 if the load failed, and 3 if tiering
+/// is off for another reason.
 int loadTierChild(TierChild &c) {
     alarm(120);
     defaultCrashActions();
@@ -601,11 +707,14 @@ int loadTierChild(TierChild &c) {
     return 0;
 }
 
+/// Returns the number of the unit that holds the function `name`, which must be a function of the program of `e`: for
+/// any other name the result is the unit of its first function. `main` is called `eco_main` here.
 uint32_t tierUnitOf(const eco::jit::LazyEngine &e, const std::string &name) {
     return e.plan().index.functions[e.plan().index.byName.lookup(name)].unit;
 }
 
-// Waits (at most 60 s) until every unit of `names` is Hot: its slots were redirected.
+/// Waits until the units of all the functions `names` are at tier 1, which means that calls through their stubs now
+/// reach the tier-1 bodies. Returns false if that has not happened after 60,000 looks, 1 ms apart.
 bool waitHot(const eco::jit::LazyEngine &e, std::initializer_list<const char *> names) {
     for (int i = 0; i < 60000; ++i) {
         bool all = true;
@@ -618,7 +727,8 @@ bool waitHot(const eco::jit::LazyEngine &e, std::initializer_list<const char *> 
     return false;
 }
 
-// Runs a tier case's child; true when the case was skipped (tiering is off on this host).
+/// Returns whether the child with the result `r` found tiering off for a reason that makes the case `name` a skip. If
+/// so, it also prints a SKIP line with the child's stderr, which gives the reason.
 bool tierSkipped(const ForkedChild::ChildResult &r, const char *name) {
     if (WIFEXITED(r.status) && WEXITSTATUS(r.status) == 77) {
         std::printf("SKIP JitTooling/%s: %s", name, r.stderrText.c_str());
@@ -627,7 +737,7 @@ bool tierSkipped(const ForkedChild::ChildResult &r, const char *name) {
     return false;
 }
 
-// The `#<n>` line of a report, or "".
+/// Returns the line for frame `n` of the crash report `report`, without its newline, or "" if there is none.
 std::string frameLine(const std::string &report, int n) {
     const std::string key = "eco-run:   #" + std::to_string(n) + " 0x";
     const size_t at = report.find(key);
@@ -636,15 +746,19 @@ std::string frameLine(const std::string &report, int n) {
     return report.substr(at, report.find('\n', at) - at);
 }
 
-// Whether `line` is a frame in the function named exactly `name` and tagged [jit].
+/// Returns whether `line`, a frame line of a crash report, puts the frame in the JIT function named exactly `name`. A
+/// frame in a stub does not count.
 bool frameIs(const std::string &line, const std::string &name) {
     return line.find(" " + name + "+0x") != std::string::npos &&
            line.size() >= 6 && line.compare(line.size() - 6, 6, " [jit]") == 0;
 }
 
-// tierBodiesInCodeMap: after the tier work the code map names both bodies of every tiered
-// function, each at its own address; tier-1 objects are named eco-hot-<head> and were in the
-// code map when the next listener heard of them. Nothing is asserted about other names.
+/// Checks that the code map names both bodies of `eco_main` and `probe` once their units are at tier 1.
+///
+/// Each function must have been announced with exactly one tier-0 and one tier-1 body. For each body, the code map must
+/// have named it when the listener after the code map's was told of it, and must still name it at the end. The tier-1
+/// bodies must be in objects whose names start with `eco-hot-`, and the tier-0 bodies must not. No other symbol is
+/// checked. The child must exit with status 0, unless the case is skipped.
 void testTierBodiesInCodeMap() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         static TierChild c;
@@ -677,8 +791,11 @@ void testTierBodiesInCodeMap() {
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
-// tierCrashInHot: a crash in tier-1 code, entered through redirected slots, names the tier-1
-// bodies.
+/// Checks that a crash in tier-1 code is reported with the names of the tier-1 bodies.
+///
+/// `main` is called once, and again when it and `probe` are at tier 1. The second call crashes in `probe`. The child
+/// must end by SIGSEGV, with a first line that gives fault address 0, and frames 0 and 1 must be the tier-1 bodies of
+/// `probe` and `eco_main`. The case is passed without these checks if it is skipped.
 void testTierCrashInHot() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         static TierChild c;
@@ -686,7 +803,7 @@ void testTierCrashInHot() {
             return rc;
         CHILD_CHECK(c.program->entry() == 2);
         CHILD_CHECK(waitHot(*c.program->engine, {"eco_main", "probe"}));
-        c.program->entry();   // probe(0): ends the process
+        c.program->entry();   // Calls `probe(0)`, which crashes.
         return 5;
     });
     if (tierSkipped(r, "tierCrashInHot"))
@@ -700,9 +817,15 @@ void testTierCrashInHot() {
         TEST_FAIL("the frames do not name the tier-1 bodies: " + r.stderrText);
 }
 
-// tierCrashInColdAfterRedirect: `spin` runs in its tier-0 body while its unit is tiered and its
-// slot redirected; only then a helper thread lets it crash. The live frame is still named as the
-// tier-0 body.
+/// Checks that code still running in a tier-0 body is reported as that body after its function has moved to tier 1.
+///
+/// `main` calls `spin`, which loops in its tier-0 body. A helper thread waits until `spin` and `eco_main` are at tier
+/// 1, so that new calls would reach their tier-1 bodies, and only then lets `spin` go on and crash. The child must end
+/// by SIGSEGV, and frames 0 and 1 must be the tier-0 bodies of `spin` and `eco_main`. The case is passed without these
+/// checks if it is skipped.
+///
+/// `loadTierChild` has already let the tier-1 work on `main` begin. The case relies on entering `main` before that work
+/// is done, and nothing makes sure of it.
 void testTierCrashInColdAfterRedirect() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         static TierChild c;
@@ -714,7 +837,7 @@ void testTierCrashInColdAfterRedirect() {
             std::fprintf(stderr, "lookup: %s\n", llvm::toString(globals.takeError()).c_str());
             return 4;
         }
-        *reinterpret_cast<volatile int64_t *>((*globals)[0]) = 2;   // main calls spin()
+        *reinterpret_cast<volatile int64_t *>((*globals)[0]) = 2;   // Makes `main` call `spin`.
         auto *go = reinterpret_cast<std::atomic<int64_t> *>((*globals)[1]);
         std::thread helper([&e, go] {
             if (!waitHot(e, {"eco_main", "spin"})) {
@@ -724,7 +847,7 @@ void testTierCrashInColdAfterRedirect() {
             go->store(1);
         });
         helper.detach();
-        c.program->entry();   // spins in tier-0 code, then crashes there
+        c.program->entry();
         return 5;
     });
     if (tierSkipped(r, "tierCrashInColdAfterRedirect"))
@@ -737,9 +860,14 @@ void testTierCrashInColdAfterRedirect() {
 
 #endif
 
-// eco-run's level (plans/eco-run-jit-09-cli.md, 2026-12-18): -O0 by default as `eco`'s dev mode,
-// --optimize is -O2, and the later of --optimize and -O<n> wins.
+/// Checks the level that `parseCommandLine` records in `Options::optLevel` for seven command lines, in the test
+/// process.
+///
+/// It is 0 without a level option and 2 for `--optimize`. If there are several such options, `--optimize` and `-O<n>`
+/// alike, the last one counts. An `--optimize` after `--` belongs to the program and changes nothing. The usage text
+/// must also contain `--optimize`. How a run uses the recorded level is not checked here.
 void testCliOptLevel() {
+    // `args` is the command line without the program name, and `want` the level that must be recorded.
     struct Row {
         std::vector<const char *> args;
         unsigned want;

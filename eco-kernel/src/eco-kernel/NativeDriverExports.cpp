@@ -1,4 +1,11 @@
 //===- NativeDriverExports.cpp - C-linkage exports for NativeDriver -------===//
+//
+// Each function here hands its arguments to the function of the same name in `Eco::Kernel::NativeDriver`, which makes
+// the Task. The only conversion is from `HPtr` to the `uint64_t` that `NativeDriver` uses for the same bits, and back
+// again for the Task. Nothing here allocates on the Elm heap before that call, so the arguments are not rooted here;
+// the function called roots the ones it keeps.
+//
+//===----------------------------------------------------------------------===//
 
 #include "KernelExports.h"
 #include "NativeDriver.hpp"

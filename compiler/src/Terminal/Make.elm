@@ -8,7 +8,7 @@ module Terminal.Make exposing
     , addSettingFlags, settingsChomper, shortFlags
     , kernelPackage, parseKernelPackage
     , localPackage, parseLocalPackage
-    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
     )
 
 {-| The `eco make` command: it compiles a project's Elm code and writes the
@@ -16,28 +16,31 @@ output the flags ask for.
 
 What is built depends on whether any files are named. With none, the project
 must be a package, and its exposed modules are built, with their documentation
-written to the `--docs` file when one is given. With files named, those files
-are the roots of the build, and the result is written in the form `--output`
-selects; `--docs` is then rejected (`MakeDocsWithFileNames`).
+written to the `--docs` file when one is given. No other output is written then,
+even with `--output`. With files named, those files are the roots of the build,
+and the result is written in the form `--output` selects; `--docs` is then
+rejected (`MakeDocsWithFileNames`).
 
-The output form is decided by the output file's name alone (see
-`parseOutput`). A `.js` file gets JavaScript, a `.html` file a page that runs
-one program, a `.mlir` file MLIR, written as bytecode unless `--text-mlir`
-is given, and a `.jar` file a runnable jar for the JVM. A null device gets
-nothing, and any other name is a native executable. With no `--output`, one root that defines `main` gives
-`index.html`, several give `elm.js`, and none give nothing.
+The output form is decided by the output file's name (see `parseOutput`). A
+`.js` file gets JavaScript, a `.html` file a page that runs one program, a
+`.mlir` file MLIR, written as bytecode unless `--text-mlir` is given, and a
+`.jar` file a runnable jar for the JVM. The name of a null device means that no
+output is written, and other names are for the native driver, which makes an
+executable, an object file or a shared library. With no `--output`, one root
+that defines `main` gives `index.html`, several give `elm.js`, and none give
+nothing.
 
 `eco run` (`Terminal.Run`) builds with the output `Run`: as for a native
-executable, but the MLIR is written to a per-run hand-off file
-`eco-run-<Root>-<pid>.mlir` and, once everything else of the command has
-finished, `run` hands it to `Eco.NativeDriver.runJit`, which replaces this
-process with eco-run (plans/eco-run-jit-09-cli.md). That output builds in the
-quiet reporting style, so standard output stays the program's.
+executable, but the MLIR is written to a hand-off file of its own,
+`eco-run-<Root>-<pid>.mlir`. Once the rest of the command has finished, `run`
+hands that file to `Eco.NativeDriver.runJit`, which starts eco-run in place of
+this program. That output builds in the quiet reporting style, because standard
+output is the program's.
 
-MLIR, jar and native output take the _typed path_: the front end keeps types
-through optimization, which the MLIR back end needs and JavaScript output does
-not. A native executable is made by writing MLIR to a temporary file inside the
-project's `eco-stuff` directory and handing that file to
+MLIR, jar and native output and `eco run` take the _typed path_: the front end
+keeps types through optimization, which the MLIR back end needs and JavaScript
+output does not. Native output is made by writing MLIR to a temporary file
+inside the project's `eco-stuff` directory and handing that file to
 `Eco.NativeDriver.lowerAndLink`; a jar the same way, through
 `Eco.NativeDriver.lowerToJar`. A jar build compiles under the JVM profile
 (`Compiler.Config.jvmProfile`, applied by `Builder.Eco.Config.loadForJar`) and,
@@ -45,9 +48,12 @@ without `--builddir`, in the build dir `jvm`, so that native and jar builds of
 one project keep separate caches.
 
 A _build dir_ is a name, given with `--builddir`, for a subdirectory of
-`eco-stuff` with its own caches and lock, so that separate builds of one
-project can run side by side. The whole build runs holding that directory's
-lock, as `Builder.Stuff.withRootLockBuildDir` describes.
+`eco-stuff` with its own caches, so that separate builds of one project can run
+side by side. Nothing keeps two builds out of the same directory: no lock is
+taken. Builds in dev mode (`SettingsMode`) keep their caches in a folder `dev`
+inside the build dir, or inside the project's own cache folder when no build dir
+is given. A build with the setting `incremental` off, as with `--optimize` it is by
+default, writes no such caches (`incrementalByDefault`).
 
 Most of the file is the chain of steps from the flags to a finished build, and
 the parsers for the flags' values.
@@ -92,7 +98,7 @@ the parsers for the flags' values.
 
 # Build Modes
 
-@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
 
 -}
 
@@ -136,11 +142,11 @@ import Utils.Task.Extra as Task
 {-| Every flag of the `make` command, as parsed from the command line.
 
 `docs` is only used when no files are named, since only a package build writes
-documentation. `exposedTypes` names the file that
-`Builder.ExposedTypes.write` fills with the exposed values of the roots of a
-build from paths, whatever the output. `localPackage` holds the `--local-package` mappings, each from a
-package name to the directory the package is read from. `settings` holds the
-compiler settings given as flags (`Builder.Eco.Config.subset`), each as the
+documentation. `exposedTypes` is only used when files are named: it is the file
+that `Builder.ExposedTypes.write` fills with the exposed values of the roots,
+whatever the output. `localPackage` holds the `--local-package` mappings, each
+from a package name to the directory the package is read from. `settings` holds
+the compiler settings given as flags (`Builder.Eco.Config.subset`), each as the
 change it makes, in the order they are applied after the environment's.
 
 -}
@@ -176,18 +182,18 @@ type Flags
 `JS`, `Html` and `MLIR` carry the file to write. `MLIR` is written as bytecode
 unless `--text-mlir` is given.
 
-`ELF` carries the path of the native executable to write. Despite the name, the
-kind of file is whatever `Eco.NativeDriver.lowerAndLink` makes of that path.
+`ELF` carries the path of the native output to write. Despite the name, the kind
+of file is whatever `Eco.NativeDriver.lowerAndLink` makes of that path.
 
 `Jar` carries the path of the runnable jar to write
-(`Eco.NativeDriver.lowerToJar`): the program's classes and the JVM runtime's,
-started by `java -jar`.
+(`Eco.NativeDriver.lowerToJar`).
 
-`DevNull` builds and writes nothing.
+`DevNull` builds and writes no output. The build can still write its caches, and
+the `--exposed-types` file if one is asked for.
 
 `Run` carries the arguments of the program `eco run` starts, those after its
 `--`. It builds as `ELF` does, in the same modes, and runs the program instead
-of writing an executable (see `run`).
+of writing native output (see `run`).
 
 -}
 type Output
@@ -200,8 +206,8 @@ type Output
     | Run (List String)
 
 
-{-| What `eco run` hands to eco-run once the build is done: the driver
-settings (only the level is used) and the launch.
+{-| What is handed to `Eco.NativeDriver.runJit` once the build is done: the driver
+settings, of which it uses only the level, and the launch.
 -}
 type alias RunLaunch =
     ( Eco.NativeDriver.Settings, Eco.NativeDriver.Launch )
@@ -221,13 +227,13 @@ type ReportType
 -- ====== RUN ======
 
 
-{-| Runs `eco make` on `paths` with `flags`, as the module docstring describes.
-An error is reported and ends the process with failure. When `--stats` is on,
-front-end statistics are printed once the build is done.
+{-| Runs `eco make` on `paths` with `flags`, as the module docstring describes. An
+error is reported and ends the process with failure. With `--stats`, front-end
+statistics are printed once the build is done.
 
-For the output `Run` (`eco run`), the program is then handed to eco-run
-(`startProgram`), after the build has returned from its background-writer
-scope, so every cache write has finished, and after the statistics.
+For the output `Run` (`eco run`), the program is then started with eco-run
+(`Eco.NativeDriver.runJit`). That comes after the statistics, and after the
+build's background writes have finished.
 
 -}
 run : List String -> Flags -> Task Never ()
@@ -249,9 +255,9 @@ run paths ((Flags flagsData) as flags) =
             )
 
 
-{-| Hands a built program to eco-run, which replaces this process; returns
-only to report that eco-run could not be started (`MakeCannotRun`, with the
-kept MLIR file). Does nothing without one.
+{-| Starts a built program with eco-run (`Eco.NativeDriver.runJit`), and does nothing
+when there is none. When eco-run cannot be started, `MakeCannotRun` is reported,
+with the path of the MLIR file.
 -}
 startProgram : Reporting.Style -> Maybe RunLaunch -> Task Never ()
 startProgram style maybeLaunch =
@@ -294,11 +300,11 @@ runWithRoot paths flags stats style maybeRoot =
 {-| The mode the `--debug` and `--optimize` flags select: `Debug` with
 `--debug`, `Prod` with `--optimize`, and `Dev` with neither.
 
-`Prod` carries whether `--debug` was given too. For JavaScript and HTML output
-the two flags together are an error (`MakeCannotOptimizeAndDebug`), as in Elm,
-since there `--debug` is the time-travelling debugger. For native and MLIR
-output they build in optimized mode with uses of `Debug` allowed (see
-`SettingsMode`).
+`Prod` carries whether `--debug` was given too. On the typed path, for native,
+MLIR and jar output and `eco run`, the two flags together build in optimized mode
+with uses of `Debug` allowed (see `SettingsMode`). For any other output they are
+an error (`MakeCannotOptimizeAndDebug`), since for JavaScript `--debug` is the
+time-travelling debugger.
 
 -}
 type DesiredMode
@@ -320,14 +326,10 @@ Optimized mode starts from `Config.default` and uses the build dir as it is.
 The file, the environment and the command line override either mode's
 defaults, setting by setting (`Builder.Eco.Config.load`).
 
-JavaScript, HTML, documentation and builds that write nothing do not read the
-settings that differ between the modes, so they always use
-`OptimizedSettings`: `Config.default` and the project's own cache folder.
-
-Jar output always uses `OptimizedSettings` too: its settings are
-`Config.default` forced to the JVM profile (`Builder.Eco.Config.loadForJar`),
-in the `jvm` build dir (`buildDirFor`), whether or not `--optimize` is given.
-The JVM lowering is tested only from optimized-mode settings.
+Other output always uses `OptimizedSettings`. The JavaScript generator is not
+given the settings at all. A jar's settings are forced to the JVM profile after
+the overrides (`Builder.Eco.Config.loadForJar`), and its build dir is `jvm` when
+no `--builddir` is given.
 
 -}
 type SettingsMode
@@ -335,9 +337,10 @@ type SettingsMode
     | OptimizedSettings
 
 
-{-| Everything about the build that the output step needs once the files are
-built. `paths` are the files as typed (the first is the guest's argv[0] under
-`eco run`), and `noCache` is `--no-cache`.
+{-| Everything about the build that the output step needs once the files are built.
+`paths` are the files as typed. `noCache` says that the build keeps nothing for a
+later one, by `--no-cache` or with `incremental` off (`loadDetailsAndBuild`). Under `eco run`
+the first path is the name the program is started under, its `argv[0]`.
 -}
 type alias BuildContext =
     { root : FilePath
@@ -363,7 +366,7 @@ type alias BuildContext =
 found and not already mapped added to the `--local-package` mappings, inside a
 background-writer scope. The registry policy is `ForceRefresh` with
 `--refresh-registry`, `NormalQuiet` for `eco run`, whose standard output is the
-program's, and `Normal` otherwise.
+program's, and `Normal` for the rest.
 -}
 runHelp : String -> List String -> Reporting.Style -> FEStats.Handle -> Flags -> Task Never (Result Exit.Make (Maybe RunLaunch))
 runHelp root paths style stats (Flags flagsData) =
@@ -393,11 +396,14 @@ runHelp root paths style stats (Flags flagsData) =
             )
 
 
-{-| The build dir of a build before the mode's own folder is added
-(`modeBuildDir`): `--builddir` when given, else `jvm` for jar output, whose
-settings hash differs from every other output's (`Config.forJvm`), so that a
-native and a jar build of one project do not invalidate each other's cached
-details and modules, and else none.
+{-| Returns the build dir of a build before the mode's own folder is added
+(`modeBuildDir`). It is the one given with `--builddir`; without that it is `jvm`
+for jar output, and there is none for other output.
+
+Jar output has a directory of its own because the JVM profile changes the
+settings hash (`Config.hash`), so that a native and a jar build of one project
+sharing a directory would invalidate each other's cached details and modules.
+
 -}
 buildDirFor : Maybe Output -> Maybe String -> Maybe String
 buildDirFor maybeOutput maybeBuildDir =
@@ -409,10 +415,10 @@ buildDirFor maybeOutput maybeBuildDir =
             maybeBuildDir
 
 
-{-| Builds while holding the lock of the build dir (already the mode's own,
-`modeBuildDir`), after checking that `--docs` is not given with files named and
-that `--debug` and `--optimize` are not both given for an output that is not
-native, MLIR or a jar (`checkOptimizeAndDebug`).
+{-| Builds in `maybeBuildDir`, which has the mode's own folder in it already
+(`modeBuildDir`), after checking that `--docs` is not given with files named
+(`checkDocsWithPaths`) and that `--debug` and `--optimize` are not both given for
+an output that does not allow it (`checkOptimizeAndDebug`).
 -}
 runHelpWithScope : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> DesiredMode -> SettingsMode -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> Task Never (Result Exit.Make (Maybe RunLaunch))
 runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope =
@@ -426,37 +432,47 @@ runHelpWithScope root paths style stats noCache desiredMode mode withSourceMaps 
         )
 
 
-{-| Loads the eco config, starting from the defaults of `mode` and, for jar
-output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
-project details, then builds.
+{-| Loads the eco config, starting from `startSettings` and, for jar output,
+forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the project
+details, then builds.
+
+The build writes no caches with `noCache`, and on the typed path
+(`shouldUseTypedOpt`) also with `incremental` off. JavaScript and HTML output
+ignore `incremental`.
+
 -}
 loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make (Maybe RunLaunch)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
     (case maybeOutput of
         Just (Jar _) ->
-            EcoConfigLoader.loadForJar (modeDefaults mode) configSource root
+            EcoConfigLoader.loadForJar (startSettings maybeOutput desiredMode mode) configSource root
 
         _ ->
-            EcoConfigLoader.load (modeDefaults mode) configSource root
+            EcoConfigLoader.load (startSettings maybeOutput desiredMode mode) configSource root
     )
         |> Task.andThen
             (\ecoConfig ->
+                let
+                    oneShot : Bool
+                    oneShot =
+                        noCache || (shouldUseTypedOpt maybeOutput && not ecoConfig.incremental)
+                in
                 FEStats.withPhase stats
                     FEStats.PhaseDeps
-                    (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
-                    |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+                    (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
+                    |> Task.andThen (buildWithDetails root paths style stats oneShot withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
             )
 
 
-{-| Builds the package's exposed modules when `paths` is empty, and otherwise
-builds `paths` and writes the output.
+{-| Builds the package's exposed modules when `paths` is empty, writing no output but
+the documentation, and otherwise builds `paths` and writes the output.
 -}
 buildWithDetails : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> Config.EcoConfig -> DesiredMode -> Details.Details -> Task Exit.Make (Maybe RunLaunch)
 buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode details =
     let
         ctx : BuildContext
         ctx =
-            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir ecoConfig stats paths noCache
+            BuildContext root style withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir desiredMode (debugPolicy desiredMode) details localPackages textMlir (withoutCaches noCache ecoConfig) stats paths noCache
     in
     case paths of
         [] ->
@@ -467,6 +483,19 @@ buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybe
         p :: ps ->
             FEStats.withPhase stats FEStats.PhaseLocal (buildPaths noCache style root maybeBuildDir maybeKernelPackage details (shouldUseTypedOpt maybeOutput) stats (NE.Nonempty p ps))
                 |> Task.andThen (handleArtifacts ctx)
+
+
+{-| Returns the configuration with `incremental` turned off when `noCache` is set, and
+unchanged otherwise. That turns off the MLIR fragment cache and the monomorphizer's
+state file. The setting has no part in `Config.hash`.
+-}
+withoutCaches : Bool -> Config.EcoConfig -> Config.EcoConfig
+withoutCaches noCache ecoConfig =
+    if noCache then
+        { ecoConfig | incremental = False }
+
+    else
+        ecoConfig
 
 
 {-| Tells whether the build takes the typed path, which it does for MLIR, jar
@@ -539,8 +568,8 @@ handleOutput ctx artifacts =
 
 
 {-| Writes the output for a build with no `--output`: `index.html` for one root
-that defines `main`, `elm.js` for several, and nothing for none. Roots without
-a `main` are left out.
+that defines `main`, `elm.js` for several, and nothing for none. The report names
+only the roots that define `main`.
 -}
 handleDefaultOutput : BuildContext -> Build.Artifacts -> Task Exit.Make ()
 handleDefaultOutput ctx artifacts =
@@ -658,7 +687,8 @@ handleMlirOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-{-| The driver settings of the configuration's `native` settings.
+{-| Returns the configuration's `native` settings in the form the native driver takes,
+where `parallelOpt` is a number.
 -}
 nativeSettings : Config.NativeConfig -> Eco.NativeDriver.Settings
 nativeSettings native =
@@ -677,18 +707,18 @@ nativeSettings native =
     }
 
 
-{-| Builds a native executable at `target`. Fails with
-`MakeNonMainFilesIntoJavaScript` when any root does not define `main`.
+{-| Builds native output at `target`. Fails with `MakeNonMainFilesIntoJavaScript`
+when any root does not define `main`.
 
 The program is written as MLIR, text with `--text-mlir` and bytecode
 otherwise, to `eco-<name>.mlir` in the `build` directory of the build dir, or of
-the project's stuff directory when no build dir is given, where `<name>` is the
+the project's stuff directory when there is no build dir, where `<name>` is the
 file name of `target`. After the pre-link collection that
 `Builder.GcPoints.preLink` describes, that file is handed to
 `Eco.NativeDriver.lowerAndLink` along with `target`, the first root's module
-name and the configuration's `native` settings. A failure there is reported as `GenerateNativeDriverError`. The temporary
-file is removed only on success, so after a failure it is still there to
-reproduce the problem with.
+name and the configuration's `native` settings. A failure there is reported as
+`GenerateNativeDriverError`. The temporary file is removed only on success, so
+after a failure it is still there to reproduce the problem with.
 
 -}
 handleElfOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
@@ -783,18 +813,14 @@ handleElfOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
+{-| Builds a runnable jar at `target`. Fails with `MakeNonMainFilesIntoJavaScript`
+when any root does not define `main`.
 
-{-| Builds a runnable jar at `target`. Fails with
-`MakeNonMainFilesIntoJavaScript` when any root does not define `main`.
-
-As `handleElfOutput`, the program is written as MLIR (bytecode, or text with
-`--text-mlir`) to `eco-<name>.mlir` in the `build` directory of the build dir,
-and that file is handed to `Eco.NativeDriver.lowerToJar` with `target` and the
-first root's module name; there is no pre-link collection, since the JVM
-lowering is small beside the native one. A failure there is reported as
-`GenerateJvmDriverError`, and the temporary file is removed only on success.
-The success report names `target` like every other output, plus the command
-that runs it.
+As in `handleElfOutput`, the program is written as MLIR to `eco-<name>.mlir` in
+the `build` directory of the build dir, and that file is removed only on success.
+It is handed to `Eco.NativeDriver.lowerToJar`, without a pre-link collection, and
+a failure there is reported as `GenerateJvmDriverError`. The success report is
+`Builder.Reporting.reportGenerateJar`'s.
 
 -}
 handleJarOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
@@ -882,18 +908,18 @@ handleJarOutput ctx target artifacts =
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
 
 
-
-{-| Writes the program of `eco run` and returns what `run` hands to eco-run.
-Fails with `MakeRunNoMain` when the root does not define `main`.
+{-| Writes the program of `eco run` and returns what `run` hands to eco-run. Fails
+with `MakeRunNoMain` when a root does not define `main`.
 
 The program is written as MLIR bytecode to the hand-off file
-`eco-run-<Root>-<pid>.mlir` in the `build` directory of the build dir (the
-mode's, as for native output), `<pid>` being this process's id: the exec keeps
-the pid, so concurrent runs of one root never share a file, and eco-run deletes
-it once read (`--delete-input`). The launch names the guest's argv[0] (the
-first path as typed), the unit cache (`jit-cache` in the build dir, or none
-under `--no-cache`) and the guest's arguments. There is no pre-link collection:
-the process is replaced.
+`eco-run-<Root>-<pid>.mlir` in the `build` directory of the build dir, or of the
+project's stuff directory when there is no build dir. `<pid>` is this process's
+id, so that runs of one root going on at the same time do not share a file. The
+file is not deleted here (see `Eco.NativeDriver.Launch`).
+
+The launch names the program after the first path as typed, and carries the
+program's arguments and the directory for eco-run's cache: `jit-cache` beside
+`build`, or none with `--no-cache`.
 
 -}
 handleRunOutput : BuildContext -> List String -> Build.Artifacts -> Task Exit.Make (Maybe RunLaunch)
@@ -963,9 +989,8 @@ handleRunOutput ctx guestArgs artifacts =
 -- ====== GET INFORMATION ======
 
 
-{-| Returns the reporting style for `--report` and the output: JSON for
-`Json`, the quiet style for `eco run` (which has no `--report`), and the
-terminal style otherwise.
+{-| Returns the reporting style for `--report` and the output: the JSON style for
+`Json`, else the quiet style for `eco run` and the terminal style for the rest.
 -}
 getStyle : Maybe ReportType -> Maybe Output -> Task Never Reporting.Style
 getStyle report maybeOutput =
@@ -993,22 +1018,14 @@ checkDocsWithPaths paths maybeDocs =
             Task.succeed ()
 
 
-{-| The level `eco run` hands to eco-run. A build at its mode's default level
-hands over the mode and not a level (`runtime/src/codegen/EcoNativeAPI.h`):
+{-| Returns the level `eco run` hands to `Eco.NativeDriver.runJit`.
 
-  - optimized mode at `-O2` sends the code `-2`, which asks for `eco-run
-    --optimize`;
-  - dev mode and debug mode at `-O0` send `-1`, which leaves the level out.
+A build at its mode's default level hands over a code in place of a level. In
+optimized mode it is -2, which starts eco-run with `--optimize`, and in dev mode
+-1, which leaves the level to eco-run. Any other level is handed over as it is.
 
-In both eco-run starts every part of the program at `-O0` and compiles the hot
-parts again at `-O2` while it runs. When tiering is off it compiles every part
-at the mode's level: `-O2` in optimized mode, `-O0` in dev mode. Any other
-level is passed as `-O<n>`, and eco-run does not tier at an explicit level.
-
-`--optimize -O2` cannot be told from `--optimize` here, nor `-O0` from no flag
-in dev mode, because the settings merge the mode's default with the file, the
-environment and the flags. Both ask for the mode; `ECO_RUN_TIER=off` gives the
-one level for every part.
+The settings no longer say where the level came from, so a default level given
+explicitly, such as `-O2` with `--optimize`, is treated like the default.
 
 -}
 runLevel : DesiredMode -> Config.NativeConfig -> Int
@@ -1030,8 +1047,8 @@ runLevel mode native =
 
 
 {-| Returns the mode the `--debug` and `--optimize` flags select. Both together
-are `Prod { debugAllowed = True }`; `checkOptimizeAndDebug` rejects that for
-the outputs where it has no meaning.
+are `Prod { debugAllowed = True }`, which `optimizeAndDebugConflict` finds fault
+with for some outputs.
 -}
 getMode : Bool -> Bool -> DesiredMode
 getMode debug optimize =
@@ -1049,10 +1066,9 @@ getMode debug optimize =
             Prod { debugAllowed = False }
 
 
-{-| Fails with `MakeCannotOptimizeAndDebug` when `--optimize` and `--debug` are
-both given for an output that is not native or MLIR: JavaScript, HTML, the
-default output, documentation, or no output. For native and MLIR output the
-pair is an optimized build that allows `Debug`.
+{-| Fails with `MakeCannotOptimizeAndDebug` when `optimizeAndDebugConflict` finds
+that `--optimize` and `--debug` are both given for an output that does not allow
+it.
 -}
 checkOptimizeAndDebug : Maybe Output -> DesiredMode -> Task Exit.Make ()
 checkOptimizeAndDebug maybeOutput desiredMode =
@@ -1063,8 +1079,10 @@ checkOptimizeAndDebug maybeOutput desiredMode =
         Task.succeed ()
 
 
-{-| Tells whether `--optimize` and `--debug` are both given for an output that
-is not native or MLIR, which `checkOptimizeAndDebug` rejects.
+{-| Tells whether `--optimize` and `--debug` are both given for an output that does
+not allow it. Native, MLIR and jar output and `eco run` do: there the pair is an
+optimized build that may use `Debug`. For any other output, or with no
+`--output`, it is a conflict.
 -}
 optimizeAndDebugConflict : Maybe Output -> DesiredMode -> Bool
 optimizeAndDebugConflict maybeOutput desiredMode =
@@ -1076,8 +1094,8 @@ optimizeAndDebugConflict maybeOutput desiredMode =
             False
 
 
-{-| Returns the `SettingsMode` of a build: dev mode for native or MLIR output
-without `--optimize`, and optimized mode otherwise.
+{-| Returns the `SettingsMode` of a build: dev mode for native output, MLIR output and
+`eco run` without `--optimize`, and optimized mode otherwise.
 -}
 settingsMode : Maybe Output -> DesiredMode -> SettingsMode
 settingsMode maybeOutput desiredMode =
@@ -1096,7 +1114,7 @@ settingsMode maybeOutput desiredMode =
                 OptimizedSettings
 
 
-{-| The settings a mode starts from: `Config.devDefaults` in dev mode and
+{-| Returns the settings a mode starts from: `Config.devDefaults` in dev mode and
 `Config.default` in optimized mode.
 -}
 modeDefaults : SettingsMode -> Config.EcoConfig
@@ -1109,11 +1127,42 @@ modeDefaults mode =
             Config.default
 
 
-{-| The build dir a mode keeps its build state in. Optimized mode uses the
-`--builddir` given, or none. Dev mode uses a `dev` folder inside it:
+{-| Returns the settings a build starts from: its mode's defaults (`modeDefaults`) with
+`incremental` as `incrementalByDefault` has it.
+-}
+startSettings : Maybe Output -> DesiredMode -> SettingsMode -> Config.EcoConfig
+startSettings maybeOutput desiredMode mode =
+    let
+        defaults : Config.EcoConfig
+        defaults =
+            modeDefaults mode
+    in
+    { defaults | incremental = incrementalByDefault maybeOutput desiredMode }
+
+
+{-| Tells whether a build keeps caches for a later one unless told otherwise. It does
+without `--optimize`, and always under `eco run`, since a program is run again and
+again. It goes by the flag and not by the `SettingsMode`, because a jar has optimized
+settings with or without `--optimize`.
+-}
+incrementalByDefault : Maybe Output -> DesiredMode -> Bool
+incrementalByDefault maybeOutput desiredMode =
+    case ( maybeOutput, desiredMode ) of
+        ( Just (Run _), _ ) ->
+            True
+
+        ( _, Prod _ ) ->
+            False
+
+        _ ->
+            True
+
+
+{-| Returns the build dir a mode keeps its build state in, given the build's own.
+Optimized mode uses that one, or none. Dev mode uses a `dev` folder inside it:
 `eco-stuff/<version>/dev`, or `eco-stuff/<version>/<builddir>/dev`.
-`parseBuildDir` refuses `dev` as a `--builddir`, so no optimized build can
-share dev mode's folder.
+`parseBuildDir` refuses `dev` as a `--builddir`, so an optimized build cannot be
+given dev mode's folder.
 -}
 modeBuildDir : SettingsMode -> Maybe String -> Maybe String
 modeBuildDir mode maybeBuildDir =
@@ -1135,17 +1184,16 @@ devFolder =
     "dev"
 
 
-{-| The folder of `eco run`'s object cache inside the stuff dir (and inside each `--builddir`
-and `dev` folder); `eco-run` gets it as `--cache-dir`
-(plans/eco-run-jit-13-warm-start-cache.md).
+{-| The name of the folder for eco-run's cache of machine code, inside the build dir,
+or inside the project's stuff directory when there is no build dir.
 -}
 jitCacheFolder : String
 jitCacheFolder =
     "jit-cache"
 
 
-{-| Whether the native path rejects the project's uses of `Debug`: it does for
-`--optimize` without `--debug`.
+{-| Returns what the typed path does about the project's uses of `Debug`: it rejects
+them for `--optimize` without `--debug`, and allows them otherwise.
 -}
 debugPolicy : DesiredMode -> Generate.DebugPolicy
 debugPolicy desiredMode =
@@ -1389,7 +1437,7 @@ toBuilder backend withSourceMaps leadingLines root maybeBuildDir details desired
 -- ====== PARSERS ======
 
 
-{-| The parser for the value of `--report`.
+{-| The description of the value of `--report`, for help and error messages.
 -}
 reportType : Parser
 reportType =
@@ -1412,7 +1460,7 @@ parseReportType string =
         Nothing
 
 
-{-| The parser for the value of `--output`.
+{-| The description of the value of `--output`, for help and error messages.
 -}
 output : Parser
 output =
@@ -1459,7 +1507,7 @@ parseOutput name =
         Just (ELF name)
 
 
-{-| The parser for the value of `--docs`.
+{-| The description of the value of `--docs`, for help and error messages.
 -}
 docsFile : Parser
 docsFile =
@@ -1471,8 +1519,8 @@ docsFile =
         }
 
 
-{-| Reads a `--docs` value, accepting a name that ends in `.json` with something
-before the extension.
+{-| Reads a `--docs` value, accepting a name that ends in `.json`, but not `.json`
+alone.
 -}
 parseDocsFile : String -> Maybe String
 parseDocsFile name =
@@ -1483,7 +1531,7 @@ parseDocsFile name =
         Nothing
 
 
-{-| The parser for the value of `--exposed-types`.
+{-| The description of the value of `--exposed-types`, for help and error messages.
 -}
 exposedTypesFile : Parser
 exposedTypesFile =
@@ -1495,15 +1543,15 @@ exposedTypesFile =
         }
 
 
-{-| Reads an `--exposed-types` value, accepting a name that ends in `.json`
-with something before the extension, as `parseDocsFile` does.
+{-| Reads an `--exposed-types` value, accepting a name that ends in `.json`, but not
+`.json` alone.
 -}
 parseExposedTypesFile : String -> Maybe String
 parseExposedTypesFile =
     parseDocsFile
 
 
-{-| The parser for the value of `--builddir`.
+{-| The description of the value of `--builddir`, for help and error messages.
 -}
 buildDir : Parser
 buildDir =
@@ -1516,8 +1564,8 @@ buildDir =
 
 
 {-| Reads a `--builddir` value, accepting any non-empty name with no `/` or `\`
-other than `dev` and `jit-cache`, which are dev mode's folder (`modeBuildDir`) and the
-object cache of `eco run` (`jitCacheFolder`).
+other than `dev`, which is dev mode's folder (`modeBuildDir`), and `jit-cache`,
+which is the folder of eco-run's cache.
 -}
 parseBuildDir : String -> Maybe String
 parseBuildDir dir =
@@ -1531,7 +1579,8 @@ parseBuildDir dir =
         Just dir
 
 
-{-| The parser for the value of `--config`, the path of an eco config file.
+{-| The description of the value of `--config`, the path of an eco config file, for
+help and error messages.
 -}
 configFlag : Parser
 configFlag =
@@ -1623,7 +1672,7 @@ shortFlags =
     [ ( "O", "opt-level" ) ]
 
 
-{-| The description of a setting flag's value, named `value`, for its help and
+{-| Returns the description of a setting flag's value, named `value`, for its help and
 error messages, which show the setting's example values.
 -}
 settingParser : String -> EcoConfigLoader.Setting -> Parser
@@ -1636,8 +1685,8 @@ settingParser value setting =
         }
 
 
-{-| The parser for the value of `--kernel-package`, a package name written
-`author/project`.
+{-| The description of the value of `--kernel-package`, a package name written
+`author/project`, for help and error messages.
 -}
 kernelPackage : Parser
 kernelPackage =
@@ -1662,8 +1711,8 @@ parseKernelPackage str =
             Nothing
 
 
-{-| The parser for the value of `--local-package`, written
-`author/project=path`. The flag may be repeated, once per package.
+{-| The description of the value of `--local-package`, written `author/project=path`,
+for help and error messages.
 -}
 localPackage : Parser
 localPackage =
@@ -1703,7 +1752,8 @@ parseLocalPackage str =
             Nothing
 
 
-{-| Tells whether `path` has the extension `ext` with something before it.
+{-| Tells whether `path` has the extension `ext` and is more than the extension
+alone. A directory counts, so `out/.json` has the extension `.json`.
 -}
 hasExt : String -> String -> Bool
 hasExt ext path =

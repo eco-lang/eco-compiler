@@ -1,10 +1,21 @@
 module JsonValueFormsTest exposing (main)
 
-{-| A `Json.Encode.Value` behaves as JavaScript's whichever way it was built (plans/json-value-native-representation.md
-step 0; HEAP_093): a `__proto__` key is an ordinary key when parsed and dropped by `Encode.object` (JavaScript
-assigns it to the prototype); a lone surrogate is kept in a key as in a string; `-0` survives `Decode.float`;
-NaN and the infinities encode as `null`; `""` is a string Value, an object key and a field name; `decodeValue`
-round-trips parsed and built Values; and `Debug.toString` prints a Value as `<internals>`.
+{-| Cases in which a `Json.Encode.Value` has to behave as JavaScript's does, some built by the
+parser and some by `Json.Encode`.
+
+eco has its own representation of a Value natively, so what comes for free from a JavaScript object
+has to be done on purpose there. The rows check that:
+
+  - a `__proto__` key is an ordinary key when parsed, and is dropped by `Encode.object`, since
+    JavaScript assigns it to the prototype;
+  - a lone surrogate is kept in a key, as it is in a String;
+  - `-0` survives `Decode.float`, seen as `1 / x`, and is written as `0`;
+  - NaN and the infinities encode as `null`;
+  - `""` works as a String Value, an object key and a field name;
+  - parsed and built Values pass unchanged through a decoder, with the keys that are array indexes
+    written first;
+  - built Values can be decoded by index and by field;
+  - `Debug.toString` prints a Value as `<internals>`.
 
 -}
 
@@ -29,6 +40,9 @@ import Json.Decode as D
 import Json.Encode as E
 
 
+{-| Returns `text` parsed to a Value and written again without spaces, or the error if it does not
+parse.
+-}
 roundTrip : String -> String
 roundTrip text =
     case D.decodeString D.value text of
@@ -39,6 +53,8 @@ roundTrip text =
             D.errorToString e
 
 
+{-| Logs the rows.
+-}
 report : ()
 report =
     let

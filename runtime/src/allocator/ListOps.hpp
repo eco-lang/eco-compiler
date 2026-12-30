@@ -1,32 +1,35 @@
-// Operations on Elm `List` values for runtime and kernel C++: building, reading, transforming,
-// combining, folding and sorting lists on the garbage-collected heap.
+// C++ code in the runtime and the kernels sometimes has to build, search, join, cut or sort an Elm `List`. To do that
+// by hand it would have to know every form a list can take, and keep its references good while the garbage collector
+// moves objects. The functions here do both. Most are modelled on those of Elm's `List` module, but some of these are
+// narrower, as their comments say.
 //
-// Two facts shape every function here.
+// A list is a chain of nodes that ends at `[]`, a constant with no object behind it. There are two kinds of node, and
+// one list may mix them. A *list cell* (`Cons`) holds one element. A *chunk view* (`ConsChunk`) stands for a run of
+// elements stored side by side in a separate object. `HeapHelpers.hpp` has the cursors that walk both. The functions
+// here that return a list may use either form, except where a comment promises list cells. The form does not affect
+// what the list contains.
 //
-// First, a list's spine is not a plain chain of cons cells. It may mix cons cells (`Tag_Cons`, one
-// element each) with chunk views (`Tag_ConsChunk`, a run of elements stored in a backing array), and
-// it ends at `[]`, the Empty constant. `alloc::ListCursor` and `alloc::RootedListCursor` walk both kinds
-// of node, and the chunked layout and its rules are stated with those cursors and with
-// `alloc::listChunkChain` in `HeapHelpers.hpp`. Each element carries a 2-bit slot kind: 0 boxed (an
-// HPointer), 1 Int, 2 Float, 3 Char. Functions that copy elements keep each element's kind. A new value
-// described only as boxed or not (`bool is_boxed`), such as a `map` callback's result or a `singleton`
-// argument, gets the kind Int if unboxed, so those functions cannot produce a Float or Char element.
+// Each element has a *slot kind*, a number that says how to read its 64 bits: 0 for a *boxed* element, which is an
+// `HPointer`, 1 for a raw Int, 2 for a raw Float and 3 for a raw Char. A function that copies elements into a new
+// list keeps their kinds, apart from `sort`. A value that C++ code supplies with only a `bool` to say whether it is
+// boxed, such as the result of a `map` callback, is taken to be an Int if it is not boxed. Such a value therefore
+// cannot become a Float or Char element.
 //
-// Second, almost any allocation may run a collection that moves nursery objects, and a callback passed
-// to a function here may allocate. The rules for holding values across that are owned by
-// `HeapHelpers.hpp` (Patterns 1 to 3). Here they mean that a function taking a callback keeps every
-// value it has collected so far rooted while the callback runs, so the callback may allocate. Collected
-// values are held in an `alloc::RootedElems` until the result list is built with
-// `alloc::listFromUnboxables`. The exception is a fold's accumulator, which is not rooted here. A
-// callback receives its arguments by value; a boxed value it keeps across its own allocations is its own
-// to root.
+// `HeapHelpers.hpp` defines the terms *GC point*, *current* and *root*, and the rules for references that go with them.
+// Here the rules mean three things:
 //
-// Lists are immutable, so a result may share structure with an argument: `append` shares its second
-// list, `drop` returns a suffix of its argument, and several functions return their argument itself in
-// a trivial case, as each says. Every function uses the calling thread's heap.
+// - Every boxed argument must be current. After a function that is a GC point returns, the caller's own copies of its
+//   arguments are stale unless the caller rooted them, and the result is not rooted.
+// - A callback may allocate. While one runs, all that the function still needs from the list, and the values it has
+//   collected for a new list, are rooted.
+// - A callback gets its arguments by value. If it needs a boxed one, a fold's accumulator included, after a GC point
+//   of its own, it must root its copy. A boxed value that it returns must be current.
 //
-// Several functions are narrower than the Elm function they are named after: `sum`, `product`,
-// `maximum`, `minimum` and `sort` read element bits as an Int, and the sorts are not stable.
+// An Elm list does not change once it is built, so a result may share nodes with an argument, or be an argument. The
+// comments of `append`, `drop` and the others concerned say when.
+//
+// A function that allocates, or that takes a callback, uses the calling thread's heap and roots, so that thread must
+// have a heap.
 
 #ifndef ECO_LIST_OPS_H
 #define ECO_LIST_OPS_H
@@ -43,14 +46,16 @@ namespace ListOps {
 // Construction
 // ============================================================================
 
-// Returns the one-element list `[value]`, where `value` is boxed when `is_boxed` is true and an Int when
-// it is false. A GC point.
+/// Returns the one-element list `[value]`, made of one list cell. `value` is boxed if `is_boxed` is true and otherwise
+/// an Int. A GC point.
 inline HPointer singleton(Unboxable value, bool is_boxed) {
     return alloc::cons(value, alloc::listNil(), is_boxed);
 }
 
-// Returns the Ints from `low` to `high` inclusive, as cons cells, or `[]` when `low` is greater than
-// `high`. A GC point.
+/// Returns the list of the Ints from `low` to `high`, both included, or `[]` if `low` is greater than `high`. The list
+/// is made of list cells. A GC point unless it is `[]`.
+///
+/// `low` must be greater than the smallest `i64`. Otherwise the loop counter overflows, which is undefined behaviour.
 inline HPointer range(i64 low, i64 high) {
     if (low > high) return alloc::listNil();
 
@@ -61,9 +66,8 @@ inline HPointer range(i64 low, i64 high) {
     return result;
 }
 
-// Returns a list of `n` copies of `value`, as cons cells, or `[]` when `n` is not positive. `value` is
-// boxed when `is_boxed` is true and an Int when it is false; a boxed `value` must be current and is
-// rooted across the allocations. A GC point.
+/// Returns a list of `n` copies of `value`, or `[]` if `n` is not positive. The list is made of list cells. `value` is
+/// boxed if `is_boxed` is true and otherwise an Int. A GC point unless the list is `[]`.
 inline HPointer repeat(i64 n, Unboxable value, bool is_boxed) {
     if (n <= 0) return alloc::listNil();
 
@@ -82,14 +86,13 @@ inline HPointer repeat(i64 n, Unboxable value, bool is_boxed) {
 // Access
 // ============================================================================
 
-// Returns whether `list` is `[]`.
+/// Returns whether `list` is `[]`.
 inline bool isEmpty(HPointer list) {
     return alloc::isNil(list);
 }
 
-// Returns the number of elements in `list`, counting up to the first node that is neither a cons cell
-// nor a chunk view. Walks cons cells one at a time and takes the rest from the first chunk view's
-// length. Does not allocate.
+/// Returns the number of elements in `list`. A chunk view records the length of the list from there on, so only the
+/// list cells before the first view are walked. An object that is not a list node counts as the end. Never collects.
 inline i64 length(HPointer list) {
     i64 count = 0;
     HPointer current = list;
@@ -98,7 +101,7 @@ inline i64 length(HPointer list) {
         void* node = Allocator::resolveFast(current);
         Header* hdr = getHeader(node);
         if (hdr->tag == Tag_ConsChunk) {
-            // A view's `len` counts every element from it to the end of the list, so the walk stops here.
+            // `len` is the length of the whole list from this view on, not of its run.
             count += static_cast<ConsChunk*>(node)->len;
             break;
         }
@@ -110,134 +113,149 @@ inline i64 length(HPointer list) {
     return count;
 }
 
-// Returns `Just` the first element of `list`, with its slot kind, or `Nothing` when `list` is empty. A GC
-// point.
+/// Returns `Just` the first element of `list`, with its slot kind, or `Nothing` if `list` is `[]`. A GC point unless
+/// `list` is `[]`.
 HPointer head(HPointer list);
 
-// Returns `Just` the list after the first element of `list`, or `Nothing` when `list` is `[]`. Taking the
-// tail of a chunk view may allocate a new view. A GC point.
+/// Returns `Just` the list after the first element of `list`, or `Nothing` if `list` is `[]`. The tail is shared with
+/// `list`, though it may start with a new chunk view. A GC point unless `list` is `[]`.
 HPointer tail(HPointer list);
 
-// Returns `Just` the element at zero-based position `index` in `list`, with its slot kind, or `Nothing`
-// when `index` is negative or not less than the length. A GC point.
+/// Returns `Just` the element at position `index` of `list`, counting from 0, with its slot kind. Returns `Nothing` if
+/// `index` is negative or is not less than the length. The time taken grows with `index`. A GC point unless the result
+/// is `Nothing`.
 HPointer getAt(i64 index, HPointer list);
 
-// Returns `Just` the last element of `list`, with its slot kind, or `Nothing` when `list` is `[]`. A GC
-// point.
+/// Returns `Just` the last element of `list`, with its slot kind, or `Nothing` if `list` is `[]`. Visits every element.
+/// A GC point unless `list` is `[]`.
 HPointer last(HPointer list);
 
 // ============================================================================
 // Transform
 // ============================================================================
 
-// A function from one element, given with whether it is boxed, to a new element. Nothing in this
-// component takes one.
+/// A function from an element, and whether it is boxed, to a new element. Nothing in this component takes one.
 using Mapper = std::function<Unboxable(Unboxable, bool)>;
-// A function from one element, given with whether it is boxed, to a new element and whether that is
-// boxed. A result that is not boxed is stored as an Int.
+/// The callback of `map`: a function from an element, and whether it is boxed, to a new element, and whether that is
+/// boxed. A new element that is not boxed is taken to be an Int. It may allocate, under the rules for callbacks in the
+/// file comment.
 using MapperWithBoxed = std::function<std::pair<Unboxable, bool>(Unboxable, bool)>;
 
-// Returns the list of `mapper`'s results for the elements of `list`, in order. Each result is boxed or an
-// Int, as `mapper` says; a Float or Char result is stored with kind Int. `mapper` is called once per
-// element, from first to last, and may allocate. Returns `[]` for `[]`. A GC point.
+/// Returns the list of what `mapper` returns for each element of `list`, in order. Each new element is boxed or an Int,
+/// as `mapper` says; the bits of a raw Float or Char would be stored as an Int. `mapper` is called once per element,
+/// from first to last. A GC point unless `list` is `[]`.
 HPointer map(MapperWithBoxed mapper, HPointer list);
 
-// A function from an element's zero-based position, the element and whether it is boxed, to a new
-// element and whether that is boxed. A result that is not boxed is stored as an Int.
+/// The callback of `indexedMap`: a `MapperWithBoxed` that is first given the element's position in the list, counting
+/// from 0.
 using IndexedMapper = std::function<std::pair<Unboxable, bool>(i64, Unboxable, bool)>;
 
-// Returns what `map` returns, with each element's zero-based position also passed to `mapper`. A GC
-// point.
+/// Returns what `map` returns, but also passes `mapper` the position of each element. A GC point unless `list` is `[]`.
 HPointer indexedMap(IndexedMapper mapper, HPointer list);
 
-// A test of one element, given with whether it is boxed. It may allocate.
+/// A test of an element, given with whether it is boxed. It may allocate, under the rules for callbacks in the file
+/// comment.
 using Predicate = std::function<bool(Unboxable, bool)>;
 
-// Returns the elements of `list` for which `pred` returns true, in order and with their slot kinds.
-// `pred` is called once per element, from first to last. Returns `[]` for `[]`. A GC point.
+/// Returns a new list of the elements of `list` for which `pred` returns true, in order and with their slot kinds.
+/// `pred` is called once per element, from first to last. A GC point unless `list` is `[]`.
 HPointer filter(Predicate pred, HPointer list);
 
-// A function from one element, given with whether it is boxed, to a `Maybe`: `Nothing`, or a `Just`
-// holding the value to keep. It may allocate.
+/// The callback of `filterMap`: a function from an element, and whether it is boxed, to a `Maybe`, which is `Nothing`
+/// or a heap object for `Just` the value to keep. It may allocate, under the rules for callbacks in the file comment.
 using FilterMapper = std::function<HPointer(Unboxable, bool)>;
 
-// Returns the values inside the `Just` results of `mapper` over `list`, in order, each with the slot kind
-// its `Just` holds it with. A result that is a constant, such as `Nothing`, is dropped, and so is any
-// heap result that is not a Custom with constructor 0. `mapper` is called once per element, from first
-// to last. Returns `[]` for `[]`. A GC point.
+/// Returns the list of the values that `mapper` wraps in `Just` for the elements of `list`, in order, each with the
+/// slot kind it has in its `Just`. `mapper` is called once per element, from first to last. A GC point unless `list` is
+/// `[]`.
+///
+/// A `Just` is recognised as a `Custom` object with constructor index 0. Any other result is dropped, which includes
+/// every embedded constant.
 HPointer filterMap(FilterMapper mapper, HPointer list);
 
 // ============================================================================
 // Combine
 // ============================================================================
 
-// Returns `a ++ b`. The elements of `a` are copied with their slot kinds and `b` is shared, not copied.
-// Returns `b` itself when `a` is `[]`, and `a` itself when `b` is `[]`. A GC point.
+/// Returns the elements of `a` followed by those of `b`. The elements of `a` are copied, with their slot kinds, and `b`
+/// is shared. Returns `b` itself if `a` is `[]`, and otherwise `a` itself if `b` is `[]`. A GC point unless one of them
+/// is `[]`.
 HPointer append(HPointer a, HPointer b);
 
-// Returns the elements of every list in `listOfLists`, in order, as one new list. Every element of
-// `listOfLists` must be a list. A GC point.
+/// Returns a new list of the elements of every list in `listOfLists`, in order and with their slot kinds. Every
+/// element of `listOfLists` must be a list; nothing checks it. Unlike `append`, it copies the last list too. A GC
+/// point unless the result is `[]`.
 HPointer concat(HPointer listOfLists);
 
-// Returns `list` with `sep` between each pair of adjacent elements, or `list` itself when it has fewer
-// than two elements. `sep` is boxed when `sep_is_boxed` is true and an Int when it is false, and must be
-// current when boxed. A GC point.
+/// Returns a new list of the elements of `list`, with their slot kinds and with `sep` between each two neighbours.
+/// `sep` is boxed if `sep_is_boxed` is true and otherwise an Int. If `list` has one element the result is `list`
+/// itself, and if it has none the result is `[]`. A GC point in all other cases.
 HPointer intersperse(Unboxable sep, bool sep_is_boxed, HPointer list);
 
-// Returns the list of pairs `(a, b)` taking one element from each of `listA` and `listB` in step, as long
-// as the shorter list. Each pair keeps its elements' slot kinds, and the list is cons cells. Despite the
-// name, no function is applied. A GC point.
+/// Returns the list of the pairs `(a, b)` of the elements at the same position in `listA` and `listB`. It is as long as
+/// the shorter list, and is made of list cells. The elements keep their slot kinds in the pairs. Despite the name, no
+/// function is applied. A GC point unless one of the lists is `[]`.
 HPointer map2(HPointer listA, HPointer listB);
 
-// Returns the list of triples `(a, b, c)` taking one element from each of `listA`, `listB` and `listC` in
-// step, as long as the shortest. As with `map2`, the slot kinds are kept, the list is cons cells, and no
-// function is applied. A GC point.
+/// Returns the list of the triples `(a, b, c)` of the elements at the same position in `listA`, `listB` and `listC`. It
+/// is as long as the shortest list, and is made of list cells. The elements keep their slot kinds in the triples.
+/// Despite the name, no function is applied. A GC point unless one of the lists is `[]`.
 HPointer map3(HPointer listA, HPointer listB, HPointer listC);
 
 // ============================================================================
 // Sub-lists
 // ============================================================================
 
-// Returns a new list of the first `n` elements of `list`, or all of them when it has fewer, with their
-// slot kinds. Returns `[]` when `n` is not positive. A GC point.
+/// Returns a new list of the first `n` elements of `list`, with their slot kinds, or of all of them if there are fewer
+/// than `n`. Returns `[]` if `n` is not positive. A GC point unless the result is `[]`.
 HPointer take(i64 n, HPointer list);
 
-// Returns `list` without its first `n` elements, or `[]` when it has no more than `n`. The result is
-// `list` itself when `n` is not positive, and otherwise a suffix of it, shared, except when `n` ends
-// inside a chunk view's run: then one new view is allocated for the rest of that run. Returns `[]` on
-// reaching a node that is neither a cons cell nor a chunk view. Visits each spine node once rather than
-// each element. A GC point.
+/// Returns `list` without its first `n` elements, or `[]` if it has no more than `n`. If `n` is not positive the result
+/// is `list` itself.
+///
+/// A result other than `[]` shares its elements with `list`. It is one of the nodes of `list`, unless it has to start
+/// inside the run of a chunk view. It then starts with a new view of the rest of that run, and only then is this a GC
+/// point. The walk passes over a run in one step. If it meets an object that is not a list node, the result is `[]`.
 HPointer drop(i64 n, HPointer list);
 
-// Returns the pair `(passing, failing)` of the elements of `list` for which `pred` returns true and
-// false, each in order and with their slot kinds. `pred` is called once per element, from first to last.
-// A GC point.
+/// Returns the pair `(passing, failing)` of two new lists: the elements of `list` for which `pred` returns true, and
+/// those for which it returns false. Both are in order, and the elements keep their slot kinds. `pred` is called once
+/// per element, from first to last. A GC point.
 HPointer partition(Predicate pred, HPointer list);
 
-// Returns the pair `(firsts, seconds)` of the first and second fields of the pairs in `listOfPairs`, in
-// order and with the slot kinds the pairs hold them with. Every element must be a boxed `Tuple2`; its tag
-// is not checked. A GC point.
+/// Returns the pair `(firsts, seconds)` of two new lists: the first fields of the pairs in `listOfPairs`, and the
+/// second fields. Both are in order, and the fields keep their slot kinds. A GC point.
+///
+/// Every element must be a reference to a `Tuple2`. Nothing checks that, but an element that is an embedded constant is
+/// skipped.
 HPointer unzip(HPointer listOfPairs);
 
 // ============================================================================
-// Fold
+// Folds and aggregates
 // ============================================================================
 
-// A step of a fold: from one element, whether it is boxed, and the accumulator, to the next accumulator.
-// It may allocate.
+/// One step of a fold: a function from an element, whether it is boxed, and the accumulator, to the next accumulator.
+/// It may allocate, under the rules for callbacks in the file comment.
 using Folder = std::function<Unboxable(Unboxable, bool, Unboxable)>;
 
-// Returns the result of applying `fold` to each element of `list` from first to last, starting from
-// `acc`. The accumulator is not rooted here; a caller whose accumulator is a heap pointer must keep it
-// valid across `fold`'s allocations itself. A GC point if `fold` allocates.
+/// Returns the accumulator after `fold` has been applied to each element of `list`, from first to last, starting with
+/// `acc`. For `[]` that is `acc`.
+///
+/// The accumulator is not rooted here, because its type does not say whether it is an `HPointer`. There is no GC point
+/// between one call of `fold` and the next, so what `fold` returns reaches the next call, or the caller, unchanged. A
+/// GC point if `fold` is one.
 Unboxable foldl(Folder fold, Unboxable acc, HPointer list);
 
-// Returns the result of applying `fold` to each element of `list` from last to first, starting from
-// `acc`. As with `foldl`, the accumulator is not rooted here. A GC point if `fold` allocates.
+/// Returns the accumulator after `fold` has been applied to each element of `list`, from last to first, starting with
+/// `acc`. For `[]` that is `acc`. The accumulator is treated as in `foldl`. A GC point if `fold` is one.
+///
+/// `fold` must not throw, because the roots this function pushes would then be left on the thread's root stack. The C++
+/// memory it takes is in proportion to the number of nodes in `list`.
 Unboxable foldr(Folder fold, Unboxable acc, HPointer list);
 
-// Returns the sum of the unboxed elements of `list`, each read as an Int; boxed elements are skipped. A
-// Float or Char element's bits are added as if they were an Int. Does not allocate.
+/// Returns the sum of the raw elements of `list`, each read as an Int, or 0 if there are none. Boxed elements are
+/// skipped. It is meant for a list of Ints: the bits of a Float or Char are added as if they were an Int. The running
+/// total must stay within an `i64`, because overflow is undefined behaviour here. Never collects.
 inline i64 sum(HPointer list) {
     i64 total = 0;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
@@ -246,9 +264,8 @@ inline i64 sum(HPointer list) {
     return total;
 }
 
-// Returns the product of the unboxed elements of `list`, each read as an Int, or 1 when there are none;
-// boxed elements are skipped. A Float or Char element's bits are multiplied as if they were an Int. Does
-// not allocate.
+/// Returns the product of the raw elements of `list`, each read as an Int, or 1 if there are none. Which elements
+/// count, and the limit on the running total, are as for `sum`. Never collects.
 inline i64 product(HPointer list) {
     i64 total = 1;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
@@ -257,23 +274,24 @@ inline i64 product(HPointer list) {
     return total;
 }
 
-// Returns `Just` the element of `list` whose 64-bit slot, read as a signed Int, is largest, with its slot
-// kind, or `Nothing` when `list` is `[]`. The comparison is correct only for a list of Ints: boxed
-// elements are compared by their HPointer bits, and Floats by their bits. A GC point.
+/// Returns `Just` the largest element of `list`, with its slot kind, or `Nothing` if `list` is `[]`. A GC point unless
+/// `list` is `[]`.
+///
+/// Elements are compared by their 64 bits as signed integers, which is the order of Ints. It is not Elm's order for
+/// Floats or for boxed elements.
 HPointer maximum(HPointer list);
 
-// Returns `Just` the element of `list` whose 64-bit slot, read as a signed Int, is smallest, as `maximum`
-// does for the largest, or `Nothing` when `list` is `[]`. A GC point.
+/// Returns `Just` the smallest element of `list`, with its slot kind, or `Nothing` if `list` is `[]`. Elements are
+/// compared as in `maximum`. A GC point unless `list` is `[]`.
 HPointer minimum(HPointer list);
 
 // ============================================================================
 // Membership
 // ============================================================================
 
-// Returns whether `pred` returns true for every element of `list`; true for `[]`. Stops at the first
-// element for which it returns false. `pred` may allocate.
+/// Returns whether `pred` returns true for every element of `list`, which is so for `[]`. Calls `pred` from the first
+/// element on, and stops when it returns false. A GC point if `pred` is one.
 inline bool all(Predicate pred, HPointer list) {
-    // The cursor roots the spine; the guard roots a boxed element while `pred` runs.
     alloc::RootedListCursor cursor(list);
     Unboxable head;
     u8 kind;
@@ -290,10 +308,9 @@ inline bool all(Predicate pred, HPointer list) {
     return true;
 }
 
-// Returns whether `pred` returns true for some element of `list`; false for `[]`. Stops at the first
-// element for which it returns true. `pred` may allocate.
+/// Returns whether `pred` returns true for at least one element of `list`, which is not so for `[]`. Calls `pred` from
+/// the first element on, and stops when it returns true. A GC point if `pred` is one.
 inline bool any(Predicate pred, HPointer list) {
-    // Rooted as in `all`.
     alloc::RootedListCursor cursor(list);
     Unboxable head;
     u8 kind;
@@ -313,45 +330,46 @@ inline bool any(Predicate pred, HPointer list) {
 
 
 // ============================================================================
-// Sorting
+// Reversal and sorting
 // ============================================================================
 
-// Returns the elements of `list` in reverse order, with their slot kinds, or `list` itself when it has
-// fewer than two elements. A GC point.
+/// Returns the elements of `list` in reverse order, with their slot kinds, or `list` itself if it has fewer than two. A
+/// GC point unless it returns `list` itself.
 HPointer reverse(HPointer list);
 
-// Returns the elements of `list` sorted in ascending order of their 64-bit slots read as signed Ints, as
-// a list of Ints. The result is correct only for a list of Ints: every element, whatever its kind, is
-// read and stored back as an Int. A GC point.
+/// Returns a new list of the elements of `list` in ascending order. It is only for a list of Ints: the 64 bits of every
+/// element, whatever its slot kind, are read as an Int and stored as one. A GC point unless `list` is `[]`.
 HPointer sort(HPointer list);
 
-// A function from one element, given with whether it is boxed, to the Int key it is sorted by. It may
-// allocate.
+/// The callback of `sortBy`: a function from an element, and whether it is boxed, to the Int that the element is sorted
+/// by. It may allocate, under the rules for callbacks in the file comment. It must return the same key each time it is
+/// given the same element.
 using KeyExtractor = std::function<i64(Unboxable, bool)>;
 
-// Returns the elements of `list`, with their slot kinds, sorted in ascending order of `keyFn`'s key. The
-// sort is not stable: elements with equal keys may change order. `keyFn` is called twice per comparison,
-// not once per element. A GC point.
+/// Returns a new list of the elements of `list`, with their slot kinds, in ascending order of the keys that `keyFn`
+/// returns. The sort is not stable: elements with equal keys may change order. `keyFn` is called twice for each
+/// comparison, not once per element. A GC point unless `list` is `[]`.
 HPointer sortBy(KeyExtractor keyFn, HPointer list);
 
-// A comparison of two elements, each given with whether it is boxed, returning a negative number when the
-// first sorts before the second, zero when they are equal, and a positive number otherwise. It may
-// allocate.
+/// The callback of `sortWith`: a function from two elements, each followed by whether it is boxed, to a negative number
+/// if the first sorts before the second, to zero if they are equal, and otherwise to a positive number. It may
+/// allocate, under the rules for callbacks in the file comment.
+///
+/// "Sorts before" must be a strict weak ordering, and the answer for two elements must be the same each time.
 using Comparator = std::function<int(Unboxable, bool, Unboxable, bool)>;
 
-// Returns the elements of `list`, with their slot kinds, sorted in the order `cmp` defines, which must be
-// a strict weak ordering. The sort is not stable: elements `cmp` finds equal may change order. A GC
-// point.
+/// Returns a new list of the elements of `list`, with their slot kinds, in the order that `cmp` defines. The sort is
+/// not stable: elements that `cmp` finds equal may change order. A GC point unless `list` is `[]`.
 HPointer sortWith(Comparator cmp, HPointer list);
 
 // ============================================================================
-// Utilities
+// Conversion to C++ vectors
 // ============================================================================
 
-// Returns the elements of `list`, first to last, each paired with its 2-bit slot kind (0 boxed, not a
-// boolean), so that a list built from the vector can keep every element's kind.
-//
-// Does not allocate on the heap. The boxed values are not rooted and are stale after the next GC point.
+/// Returns the elements of `list`, from first to last, each with its slot kind. The number is the kind itself, so 0
+/// means boxed. `alloc::listFromUnboxables` builds a list from such a vector.
+///
+/// Never collects. The boxed values in the vector are not rooted, so they are stale after the next GC point.
 inline std::vector<std::pair<Unboxable, u8>> toVector(HPointer list) {
     std::vector<std::pair<Unboxable, u8>> result;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
@@ -360,8 +378,8 @@ inline std::vector<std::pair<Unboxable, u8>> toVector(HPointer list) {
     return result;
 }
 
-// Returns every element of `list`, first to last, read as an Int whatever its slot kind. Meaningful only
-// for a list of Ints. Does not allocate on the heap.
+/// Returns the 64 bits of each element of `list` as an Int, from first to last, whatever its slot kind. It is meant for
+/// a list of Ints. `alloc::listFromInts` builds a list from such a vector. Never collects.
 inline std::vector<i64> toIntVector(HPointer list) {
     std::vector<i64> result;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
@@ -369,9 +387,6 @@ inline std::vector<i64> toIntVector(HPointer list) {
     }
     return result;
 }
-
-// A list is built from a vector with alloc::listFromUnboxables, alloc::listFromPointers or
-// alloc::listFromInts.
 
 } // namespace ListOps
 } // namespace Elm

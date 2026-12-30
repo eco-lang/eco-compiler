@@ -1,8 +1,9 @@
 module HashIdentityGenericTest exposing (main)
 
-{-| HashIdentityTest.elm's program with ECO_HASH_INLINE=0: every `eco.hash` calls the runtime walker
-instead of computing an Int, Float, Char or Bool hash inline. Its CHECK lines must stay identical to
-HashIdentityTest.elm's.
+{-| Runs the program of HashIdentityTest with `ECO_HASH_INLINE=0`, which makes compiled code call
+the runtime for the hash of an Int, Float, Char or Bool instead of computing it inline. The `CHECK`
+lines must stay identical to those of HashIdentityTest: the two together show that the inline code
+and the runtime give the same numbers.
 
 -}
 
@@ -21,6 +22,8 @@ import Task
 import TestHash
 
 
+{-| A type with a constant, a constructor with a Float field and one with a record field.
+-}
 type Shape
     = Dot
     | Circle Float
@@ -32,6 +35,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the hashes of the corpus, grouped by type.
+-}
 report : () -> ()
 report () =
     let
@@ -50,8 +55,8 @@ report () =
         _ =
             Debug.log "strings" ([ TestHash.hash (""), TestHash.hash ("a"), TestHash.hash ("hello world"), TestHash.hash (String.repeat 5000 "xy") ])
 
-        -- Three Strings with one raw CRC32C, so one String hash (built by solving the CRC's linear system:
-        -- experiments/string-hash-lab/v4ref.py collide 8): SeqDictCollisionTest and SeqDictMapTest use them.
+        -- Three different Strings with one CRC32C and one length, so one hash. They were found by
+        -- solving the CRC's linear system. Tests of SeqDict and Kv use them as colliding keys.
         _ =
             Debug.log "collide" [ TestHash.hash "collisio", TestHash.hash "klsygdlo", TestHash.hash "fskwtmhm" ]
 

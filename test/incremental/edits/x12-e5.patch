@@ -1,0 +1,13 @@
+--- a/Compiler/IR/Kernel/Intrinsics.elm
++++ b/Compiler/IR/Kernel/Intrinsics.elm
+@@ -246,8 +246,8 @@
+ whether, and as what, the call is an intrinsic.
+ -}
+ kernelIntrinsic : Name.Name -> Name.Name -> List Mono.MonoType -> Mono.MonoType -> Maybe (Intrinsic Mono.MonoType)
+-kernelIntrinsic home name argTypes resultType =
+-    kernelIntrinsicOn home name (List.map (\ty -> ( ty, ty )) argTypes) resultType
++kernelIntrinsic home name argTys resultType =
++    kernelIntrinsicOn home name (List.map (\ty -> ( ty, ty )) argTys) resultType
+ 
+ 
+ {-| Returns the value of the kernel value `name` from kernel module `home` when

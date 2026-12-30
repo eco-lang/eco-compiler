@@ -139,7 +139,7 @@ function processDirectiveCases() {
     throws('BOXES test may not unset ECO_INLINE_ALLOC', () => p('-- BOXES: 0\n-- UNSETENV: ECO_INLINE_ALLOC\n'),
         /may not name ECO_INLINE_ALLOC/);
     eq('ECO_INLINE_ALLOC allowed without BOXES', p('-- ENV: ECO_INLINE_ALLOC=0\n').env, [['ECO_INLINE_ALLOC', '0']]);
-    eq('native-only directives ignored', p('-- XFAIL-NATIVE: x\n-- BOXES: 1\n-- XFAIL-BOXES: y\n-- TEXT-MLIR: z\n' +
+    eq('native-only directives ignored', p('-- XFAIL-NATIVE: x\n-- BOXES: 1\n-- XFAIL-BOXES: y\n-- TEXT-MLIR: z\n-- CONFIG: {}\n' +
         '-- SKIP-JS: j\n-- SKIP-AOT: a\n-- DIVERGENCE: d\n-- ELM: e\n-- CHECK-MLIR: eco.x\n-- CHECK: a\n').skip, null);
     eq('SKIP-JVM', p('-- SKIP-JVM: needs threads\n').skip, { cls: 'skip-jvm', reason: 'SKIP-JVM: needs threads' });
     throws('SKIP-JVM without reason', () => p('-- SKIP-JVM:  \n'), /SKIP-JVM: needs a reason/);

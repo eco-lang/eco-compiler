@@ -17,12 +17,12 @@ translates the body of a `let` that binds a function before the function
 itself, so each use is emitted with a type whose annotations can be weaker than
 those of the instance it is bound to. Only afterwards is the right-hand side
 translated, once for each type the function is used at, giving one definition
-per instance (`f`, `f$1`, ...), or once at its declared type if it is unused; a
-tail-recursive function gets a single definition. Copying each instance's
+per instance (`f`, `f$1`, ...), or once if it is unused. Copying each instance's
 annotations onto its uses is _use enrichment_, and `flushLocalMultiEnrich` in
 `Compiler.Monomorphize.Solver.Translate` does it; a let-function in the body
 of another hands its enrichment to the enclosing one, so that the outermost
-does it for all of them in a single walk of its body.
+does it for all of them in a single walk of its body. It copies nothing from the
+definition of a tail-recursive function, a `MonoTailDef`.
 
 The property is this: for a use `MonoVarLocal n t` in the body of a `let` whose
 definition is `MonoDef n rhs`, `Mono.overlayAnnotations t (Mono.typeOf rhs)`

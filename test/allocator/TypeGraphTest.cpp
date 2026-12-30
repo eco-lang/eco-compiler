@@ -1,12 +1,47 @@
-/**
- * Tests for the type-graph readers (runtime TypeGraph.hpp), the elm/core container builders
- * (ElmCoreContainers.hpp) and the Dynamic heap object (DynamicHeap.hpp), plans/dynamic.md steps 1-2.
- *
- * Each test registers a hand-built graph (TypeGraphFixture.hpp) and builds values with the runtime's own
- * allocation helpers, in the forms compiled code gives them: records in layout order with unboxed
- * primitives, Maybe's Nothing as the Empty constant, nullary constructors as null-cons words, erased
- * wrappers as their field, tagged words (HEAP_086).
- */
+// The compiler stores some types in compact forms, and a heap object does not say what its Elm type is. Printing,
+// building and inspecting a value at run time therefore rest on the program's type graph, the runtime's table of its
+// types, and on several pieces of C++ that must agree about the forms. If they disagreed, a value would be read as
+// something else, or an Array or Dict made in C++ would be misread by Elm code, often without a crash. These tests
+// check the pieces against each other and against values laid out by hand:
+//
+//   - the walker, `tg::view` with its cursors (`TypeGraph.hpp`), which reads a value one level at a time;
+//   - `alloc::buildElmArray`, `alloc::dictFromSorted` and `alloc::compareComparable` (`ElmCoreContainers.hpp`);
+//   - `dyn::Builder` (`DynamicBuilder.hpp`), which builds a value from a stream of parts;
+//   - the `Dynamic` object, a value kept with its type id (`DynamicHeap.hpp`), and the kernels that read it.
+//
+// Each test starts a new heap and registers the graph that `Common` describes by hand, so no compiled program is
+// needed. Some terms used below:
+//
+//   - A *slot kind* says how a field is stored: 0 for a heap word, 1 for a raw Int, 2 for a raw Float, 3 for a raw
+//     Char.
+//   - A *null-cons word* is a constant that holds an index. In these tests it stands for a constructor without fields
+//     and holds that constructor's index. Some such constructors have another constant: `Nothing` of an ordinary
+//     `Maybe` is the Empty constant.
+//   - An *erased* type has one constructor of one field, and its value is stored as that field.
+//   - A *nullable* type has a constructor without fields, stored as a constant, the *null word*, and one with a single
+//     field, stored as that field.
+//   - In a *tagged union* the heap word itself carries the constructor's index, in bits 43-52. A *bare* constructor is
+//     its field's word with the index added, and has no object of its own.
+//
+// What the tests establish:
+//
+//   - The walker reads a record, `Maybe Int`, a type with one constructor without fields, and the metadata of a few
+//     types; it reports a Json.Value as opaque and a function as a function.
+//   - The walker reads an erased type in a record, both constructors of a tagged union, and both of a nullable type.
+//   - The cursors give back, in order, the elements of a List, of Arrays of 0 to 1,100 Ints and of Dicts of 0 to 1,000
+//     entries. Those Dicts satisfy the two red-black rules, and the root of each one with entries is Black.
+//   - `compareComparable` orders Ints, Floats with NaN and the zeros, Strings, Lists of Int and an (Int, String) tuple.
+//   - Dynamics are compared by `==`, two equal ones hash alike, and a tagged payload keeps its tag through collections.
+//   - The builder makes records, Lists, Dicts, Sets, Arrays, tuples and constructors, 10,000 nested constructors and a
+//     List of 1,000,000 Ints, and refuses six wrong inputs.
+//   - The builder makes the erased, nullable and tagged forms that the walker reads.
+//   - The Dynamic kernels declared below give the expected answers for a record, a constructor and some of the types of
+//     `Common`.
+//
+// Among what is not tested: a type id outside the graph, except in one call of the `typeKind` kernel; type variables;
+// `Char`; `Hash.Hashed` values; a nullable type whose null word is a null-cons or spare word; the `startShift` field of
+// an Array; whether a Red node of a Dict is a right child, which a tree made by elm/core's `Dict.insert` never has and
+// which can make `Dict.remove` lose entries; the builder's JSON, Bytes and `Dynamic` parts; and its other two stores.
 
 #include "TypeGraphTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
@@ -26,6 +61,8 @@
 #include <string>
 #include <vector>
 
+// The kernels under test, which no header declares. Each heap word is passed and returned as its 64 bits. Their
+// contracts are at their definitions in `DynamicExports.cpp`.
 extern "C" {
 uint64_t Eco_Kernel_Dynamic_from_typed(uint64_t v, int64_t typeId);
 uint64_t Eco_Kernel_Dynamic_witnessFor_typed(uint64_t unit, int64_t typeId);
@@ -52,9 +89,15 @@ using fixture::ScopedGraph;
 
 namespace {
 
+/// Returns `p` in the type that the runtime's exported functions take. Its bits are unchanged.
 HPtr hp(HPointer p) { return HPtr::fromHPointer(p); }
+/// Returns whether `a` and `b` are equal by the kernel function behind Elm's `==`.
 bool equal(HPointer a, HPointer b) { return boolValueBits(Elm_Kernel_Utils_equal(hp(a), hp(b)).toBits()) != 0; }
 
+/// Returns the text of `v` printed as a value of the type `type`, which is a type id of the registered graph.
+///
+/// A GC point, which is a call that may collect. Each UTF-16 unit is cut to its low 8 bits, so only ASCII text is
+/// right.
 std::string toStringTyped(HPointer v, uint32_t type) {
     HPointer s = eco_value_to_string_typed(hp(v), static_cast<int64_t>(type)).toHPointer();
     std::string out;
@@ -66,8 +109,13 @@ std::string toStringTyped(HPointer v, uint32_t type) {
     return out;
 }
 
+/// Returns a new Elm String of the UTF-8 text `s`, or the Empty constant for "". The word is not rooted. A GC point.
 HPointer str(const char* s) { return alloc::allocStringFromUTF8(s); }
 
+/// Returns the text of the Elm String that the heap word `bits` refers to, each UTF-16 unit cut to its low 8 bits.
+///
+/// Any embedded constant gives "". Any other `bits` must be a current word that refers to a String; a constructor index
+/// in it is ignored.
 std::string strOf(uint64_t bits) {
     std::string out;
     if (isConstantBits(bits)) return out;
@@ -78,19 +126,24 @@ std::string strOf(uint64_t bits) {
     return out;
 }
 
-// The types most tests share.
+/// The types that the tests use, described by hand in one type graph.
+///
+/// Each `t` member is the type id of one type. The constructor adds every type but does not lay the graph out: a test
+/// calls `fg.finish()` once and registers the result with a `ScopedGraph`. The graph points into `fg`, so the `Common`
+/// must outlive its registration and must not be moved while registered.
 struct Common {
-    FixtureGraph fg;
+    FixtureGraph fg;  ///< Owns the graph's arrays and strings.
     uint32_t tInt, tFloat, tString, tUnit, tListInt, tRecord, tMaybeInt, tShape, tColour, tDictIntInt, tSetInt,
         tJsArrayInt, tNode, tJsArrayNode, tArrayInt, tQ, tRecQ, tTagged, tNullable, tTupleIS, tValue, tFn;
 
+    /// Adds the types to `fg` and records their ids.
     Common() {
         tInt = fg.prim(EcoPrimKind::Int);
         tFloat = fg.prim(EcoPrimKind::Float);
         tString = fg.prim(EcoPrimKind::String);
         tUnit = fg.prim(EcoPrimKind::Unit);
         tListInt = fg.list(tInt);
-        // { name : String, age : Int } in heap layout order: the unboxed Int first.
+        // { name : String, age : Int }, with the fields given in layout order: the raw Int comes first.
         tRecord = fg.record({{"age", tInt}, {"name", tString}});
         tMaybeInt = fg.custom("Maybe.Maybe", {{"Just", 0, {tInt}}, {"Nothing", 1, {}}}, EcoTypeKind::Custom,
                               EcoBuiltin::Maybe, 0, {tInt});
@@ -115,11 +168,12 @@ struct Common {
         tArrayInt = fg.custom("Array.Array", {{"Array_elm_builtin", 0, {tInt, tInt, tJsArrayNode, tJsArrayInt}}},
                               EcoTypeKind::Custom, EcoBuiltin::Array, 0, {tInt});
         tQ = fg.custom("Main.Q", {{"Q", 0, {tFloat}}}, EcoTypeKind::Wrapper);
-        // { a : String, q : Q } with Q erased: q is an unboxed Float, first.
+        // { a : String, q : Q } with `type Q = Q Float` erased, so `q` is a raw Float and comes first.
         tRecQ = fg.record({{"q", tQ}, {"a", tString}});
-        // type T = B | A String, a tagged union whose A is bare (HEAP_086).
+        // type T = B | A String, a tagged union whose A is bare.
         tTagged = fg.custom("Main.T", {{"B", 0, {}}, {"A", 1, {tString}, true}}, EcoTypeKind::Tagged);
-        // Maybe String made nullable with Empty as its null word.
+        // Maybe String made nullable with Empty as its null word. Empty is also the word of "", so this graph cannot
+        // tell `Just ""` from `Nothing`, and no test uses `Just ""`.
         tNullable = fg.nullable(tString, "Nothing", "Just", false, 0);
         tTupleIS = fg.tuple({tInt, tString});
         tValue = fg.custom("Json.Encode.Value", {{"Value", 0, {}}}, EcoTypeKind::Custom, EcoBuiltin::JsonValue);
@@ -127,7 +181,7 @@ struct Common {
         tListMaybeInt = fg.list(tMaybeInt);
         tTree = fg.reserve();
         fg.customAt(tTree, "Main.Tree", {{"Leaf", 0, {}}, {"Node", 1, {tTree, tInt, tTree}}});
-        // type U = P Int Int | R String Int | S, a tagged union with boxed constructors at index 0 and 1.
+        // type U = P Int Int | R String Int | S, a tagged union in which P and R have objects of their own.
         tTaggedBoxed = fg.custom("Main.U", {{"P", 0, {tInt, tInt}}, {"R", 1, {tString, tInt}}, {"S", 2, {}}},
                                  EcoTypeKind::Tagged);
         tListTagged = fg.list(tTagged);
@@ -135,6 +189,11 @@ struct Common {
     uint32_t tListMaybeInt, tTree, tTaggedBoxed, tListTagged;
 };
 
+/// Checks how the walker reads a record, `Maybe Int` and `Main.Shape`, and what it reports for their metadata.
+///
+/// Children are checked by slot kind, and by value except for the Float in `Circle`. The metadata checked is the
+/// name of `Main.Shape`, that a record type has none, and the type argument and builtin of `Maybe Int`.
+/// A value at the Json.Value type must be `Opaque`, and one at a function type `Function`.
 void test_walker_record_and_custom() {
     initAllocator();
     Common c;
@@ -155,7 +214,7 @@ void test_walker_record_and_custom() {
     TEST_ASSERT(name.kind == 0 && name.type == c.tString && strOf(name.bits) == "Ann");
     TEST_ASSERT(toStringTyped(rec, c.tRecord) == "{ age = 42, name = \"Ann\" }");
 
-    // Maybe: Nothing is the Empty constant; Just holds an unboxed Int.
+    // Maybe: Nothing is the Empty constant; Just holds a raw Int.
     tg::View nothing = tg::view(tg::Slot{hpBits(alloc::nothing()), 0, c.tMaybeInt});
     TEST_ASSERT(nothing.form == tg::Form::Ctor && std::string(nothing.ctorName) == "Nothing" && nothing.count == 0);
     HPointer just = alloc::justKind(alloc::unboxedInt(5), 1);
@@ -164,7 +223,7 @@ void test_walker_record_and_custom() {
     tg::Slot j0 = tg::child(jv, 0);
     TEST_ASSERT(j0.kind == 1 && static_cast<i64>(j0.bits) == 5);
 
-    // A nullary constructor of a type with fields: a null-cons word (HEAP_044).
+    // Square is a null-cons word, although Circle has an object.
     tg::View sq = tg::view(tg::Slot{nullConsWordFor(1), 0, c.tShape});
     TEST_ASSERT(sq.form == tg::Form::Ctor && std::string(sq.ctorName) == "Square");
     HPointer circle = alloc::custom1(0, Unboxable{.f = 1.5}, 2);
@@ -172,7 +231,6 @@ void test_walker_record_and_custom() {
     TEST_ASSERT(cv.form == tg::Form::Ctor && std::string(cv.ctorName) == "Circle");
     TEST_ASSERT(tg::child(cv, 0).kind == 2);
 
-    // Metadata.
     TEST_ASSERT(std::string(tg::typeName(c.tShape)) == "Main.Shape");
     TEST_ASSERT(tg::typeName(c.tRecord) == nullptr);
     TEST_ASSERT(tg::typeArgCount(c.tMaybeInt) == 1 && tg::typeArg(c.tMaybeInt, 0) == c.tInt);
@@ -181,12 +239,17 @@ void test_walker_record_and_custom() {
     TEST_ASSERT(tg::view(tg::Slot{0, 0, c.tFn}).form == tg::Form::Function);
 }
 
+/// Checks that the walker reports the declared constructors of an erased, a tagged and a nullable type, for words made
+/// by hand in those forms.
+///
+/// The erased type is a field of a record, whose children must come in the order of the field names and not of the
+/// slots. The typed printer must also show it.
 void test_walker_optimised_forms() {
     initAllocator();
     Common c;
     ScopedGraph scope(c.fg.finish());
 
-    // An erased wrapper (MONO_031) in a record: the q slot is an unboxed Float, read as `Q 2.5`.
+    // An erased type in a record: the slot of `q` holds a raw Float, which is read as `Q 2.5`.
     std::vector<Unboxable> vals(2);
     vals[0].f = 2.5;
     vals[1].p = str("x");
@@ -203,7 +266,7 @@ void test_walker_optimised_forms() {
     TEST_ASSERT(qf.kind == 2 && f == 2.5 && qf.type == c.tFloat);
     TEST_ASSERT(toStringTyped(rec, c.tRecQ) == "{ a = \"x\", q = Q 2.5 }");
 
-    // A tagged union (HEAP_086): B is the null-cons word 0; A "s" is the String's word tagged with 1.
+    // A tagged union: B is the null-cons word of index 0, and A "s" is the String's word with index 1 added.
     tg::View bv = tg::view(tg::Slot{nullConsWordFor(0), 0, c.tTagged});
     TEST_ASSERT(bv.form == tg::Form::Ctor && std::string(bv.ctorName) == "B" && bv.count == 0);
     HPointer s = str("s");
@@ -212,13 +275,19 @@ void test_walker_optimised_forms() {
     TEST_ASSERT(av.form == tg::Form::Ctor && std::string(av.ctorName) == "A" && av.count == 1);
     TEST_ASSERT(strOf(tg::child(av, 0).bits) == "s");
 
-    // A nullable Maybe String: Nothing is the null word, Just "t" is the String itself.
+    // A nullable Maybe String: Nothing is the null word, and Just "t" is the String itself.
     tg::View nn = tg::view(tg::Slot{hpBits(alloc::nothing()), 0, c.tNullable});
     TEST_ASSERT(nn.form == tg::Form::Ctor && std::string(nn.ctorName) == "Nothing" && nn.count == 0);
     tg::View nj = tg::view(tg::Slot{hpBits(str("t")), 0, c.tNullable});
     TEST_ASSERT(std::string(nj.ctorName) == "Just" && nj.count == 1 && strOf(tg::child(nj, 0).bits) == "t");
 }
 
+/// Checks that the cursors give back what `listFromInts`, `buildElmArray` and `dictFromSorted` were given, that the
+/// Dicts satisfy the two red-black rules, and that the root of each one with entries is Black.
+///
+/// The elements, keys and values are Ints. The Array sizes include 31, 32 and 33, because one `Leaf` node holds 32
+/// elements. Only 1,100 fills more than 32 such nodes and so needs a second level. The length field of each Array is
+/// checked too, but not its `startShift`.
 void test_cursors_and_builders() {
     initAllocator();
     Common c;
@@ -269,8 +338,9 @@ void test_cursors_and_builders() {
             ++i;
         }
         TEST_ASSERT(i == n);
-        // Red-black: every path from the root has the same number of Black nodes, and no Red node has a
-        // Red child.
+        // Every path from the root to an empty subtree must have the same number of Black nodes, and no Red node may
+        // have a Red child. An entry of `stack` is a subtree's word, the Black nodes above it, and whether its parent
+        // is Red. A colour is a null-cons word, of index 0 for Red and 1 for Black.
         int blackHeight = -1;
         bool ok = true;
         std::vector<std::pair<uint64_t, std::pair<int, bool>>> stack{{hpBits(dict), {0, false}}};
@@ -292,11 +362,16 @@ void test_cursors_and_builders() {
         TEST_ASSERT(ok);
         if (n > 0) {
             const Custom* root = static_cast<const Custom*>(Allocator::instance().resolve(dict));
-            TEST_ASSERT(nullConsTagBits(static_cast<uint64_t>(root->values[0].i)) == 1);  // the root is Black
+            TEST_ASSERT(nullConsTagBits(static_cast<uint64_t>(root->values[0].i)) == 1);
         }
     }
 }
 
+/// Checks the order that `compareComparable` gives to Ints, Floats, Strings, Lists of Int and (Int, String) tuples.
+///
+/// A boxed Int must equal the raw one. -0 equals +0, and NaN equals NaN and is above 1e300. A String or List is above a
+/// shorter one that it begins with. The tuples have equal first elements, so the second decides. The Strings, Lists and
+/// tuples are not rooted, so the test relies on these few allocations not starting a collection.
 void test_compare_comparable() {
     initAllocator();
     Common c;
@@ -330,13 +405,18 @@ void test_compare_comparable() {
     TEST_ASSERT(alloc::compareComparable(t1, 0, t2, 0, c.tTupleIS) == 1);
 }
 
+/// Checks equality and hashing of Dynamics, that a Dynamic keeps the constructor index in its payload's word through
+/// three minor collections and a major one, and the layout of a Witness.
+///
+/// Hashes are compared for one pair of equal Dynamics, before the collections. The two Dynamics of different types have
+/// payloads that differ in kind and bits too.
 void test_dynamic_heap() {
     Allocator& a = initAllocator();
     Common c;
     ScopedGraph scope(c.fg.finish());
     RootSet& roots = a.getRootSet();
 
-    // Two Int payloads, each held raw (HEAP_092: a Dynamic never holds a boxed primitive), are equal and hash alike.
+    // Two Dynamics that hold the same raw Int, made by the two functions that take a payload in its own kind.
     HPointer d1 = dyn::makeDynamicSlot(c.tInt, alloc::unboxedInt(5), 1);
     roots.addRoot(&d1);
     HPointer d2 = dyn::dynamicOfSlot(tg::Slot{5, 1, c.tInt});
@@ -344,11 +424,11 @@ void test_dynamic_heap() {
     TEST_ASSERT(dyn::typeIdOf(d1) == c.tInt);
     TEST_ASSERT(equal(d1, d2));
     TEST_ASSERT(eco_hash_value(hp(d1)) == eco_hash_value(hp(d2)));
-    // A payload at another type id is unequal.
     HPointer d3 = dyn::makeDynamicSlot(c.tFloat, alloc::unboxedFloat(5.0), 2);
     TEST_ASSERT(!equal(d1, d3));
 
-    // A tagged payload keeps its tag bits across collections; the same address with another tag differs.
+    // `dt1` holds A "tagged". `dt0` holds the same address with index 0, which is no value of the type: it is there to
+    // show that equality looks at the index.
     HPointer s = str("tagged");
     roots.addRoot(&s);
     HPointer tagged1 = hpFromBits(hpBits(s) | (1ULL << 43));
@@ -367,12 +447,12 @@ void test_dynamic_heap() {
     TEST_ASSERT(!equal(dt1, dt0));
     TEST_ASSERT(equal(d1, d2));
 
-    // A spare word is not the Empty constant (HEAP_085).
+    // A spare word is Empty with a level in bits 43-52, and must not be equal to Empty itself.
     HPointer de = dyn::makeDynamic(c.tNullable, alloc::nothing());
     HPointer dsp = dyn::makeDynamic(c.tNullable, hpFromBits(hpBits(alloc::nothing()) | (1ULL << NULL_CONS_SHIFT)));
     TEST_ASSERT(!equal(de, dsp));
 
-    // A Witness is a plain ctor-0 Custom with an unboxed Int.
+    // A Witness is a `Custom` with constructor tag 0 and its type id as a raw Int.
     HPointer w = dyn::makeWitness(c.tShape);
     const Custom* wc = static_cast<const Custom*>(a.resolve(w));
     TEST_ASSERT(wc->ctor == 0 && wc->header.size == 1 && customSlotKind(wc, 0) == 1 &&
@@ -385,12 +465,18 @@ void test_dynamic_heap() {
     roots.removeRoot(&d1);
 }
 
+/// Checks the values that `dyn::Builder` makes for types in their ordinary forms, and what it refuses.
+///
+/// Most results are checked by their printed text. The Array is checked with a cursor, and the 10,000 nested `Node`s
+/// and the List of 1,000,000 Ints by walking them. A minor collection runs while the builder holds the String of the
+/// first record. The collection among the nested `Node`s comes before any part has been given, so the builder then
+/// holds no values.
 void test_builder() {
     Allocator& a = initAllocator();
     Common c;
     ScopedGraph scope(c.fg.finish());
 
-    {  // A record, fields given out of order, with a collection between parts.
+    {  // A record whose fields are not given in layout order, with a collection between them.
         dyn::Builder b;
         TEST_ASSERT(b.beginRecord(c.tRecord));
         TEST_ASSERT(b.selectField("name"));
@@ -403,7 +489,7 @@ void test_builder() {
         TEST_ASSERT(b.finish(&v));
         TEST_ASSERT(toStringTyped(v, c.tRecord) == "{ age = 42, name = \"Ann\" }");
     }
-    {  // List (Maybe Int): Just as a Custom with an unboxed Int, Nothing as the Empty constant.
+    {  // A List (Maybe Int), with Just begun by `beginMaybe` and by its name.
         dyn::Builder b;
         TEST_ASSERT(b.beginList(c.tListMaybeInt));
         TEST_ASSERT(b.beginMaybe(c.tMaybeInt, true) && b.putInt(1) && b.end());
@@ -414,7 +500,7 @@ void test_builder() {
         TEST_ASSERT(b.finish(&v));
         TEST_ASSERT(toStringTyped(v, c.tListMaybeInt) == "[Just 1,Nothing,Just 3]");
     }
-    {  // A Dict from unsorted keys with a duplicate (the last value wins), and a Set.
+    {  // A Dict and a Set from unsorted keys with a duplicate. The last value given for a key is kept.
         dyn::Builder b;
         TEST_ASSERT(b.beginDict(c.tDictIntInt));
         for (auto [k, v] : std::vector<std::pair<i64, i64>>{{3, 30}, {1, 10}, {3, 33}, {2, 20}})
@@ -431,7 +517,7 @@ void test_builder() {
         TEST_ASSERT(s.finish(&sv));
         TEST_ASSERT(toStringTyped(sv, c.tSetInt) == "Set.fromList [1,2,3]");
     }
-    {  // An Array, a tuple and constructors.
+    {  // An Array, a tuple, the empty List and constructors.
         dyn::Builder b;
         TEST_ASSERT(b.beginArray(c.tArrayInt));
         for (i64 i = 0; i < 1000; ++i) TEST_ASSERT(b.putInt(i));
@@ -464,7 +550,7 @@ void test_builder() {
         TEST_ASSERT(sq.finish(&square));
         TEST_ASSERT(hpBits(square) == nullConsWordFor(1));
     }
-    {  // Deep nesting and a long list use no native recursion.
+    {  // Deep nesting and a long List, neither of which may exhaust the C++ stack.
         dyn::Builder b;
         const int depth = 10000;
         for (int d = 0; d < depth; ++d) {
@@ -483,7 +569,7 @@ void test_builder() {
         uint64_t w = hpBits(tree);
         while (!isConstantBits(w)) {
             const Custom* node = static_cast<const Custom*>(a.resolve(hpFromBits(w)));
-            TEST_ASSERT(node->values[1].i == depth - 1 - seen);  // the innermost Node is closed first
+            TEST_ASSERT(node->values[1].i == depth - 1 - seen);  // The innermost Node is closed first.
             ++seen;
             w = static_cast<uint64_t>(node->values[0].i);
         }
@@ -503,7 +589,7 @@ void test_builder() {
         }
         TEST_ASSERT(n == 1000000 && sum == 1000000LL * 999999 / 2);
     }
-    {  // Errors.
+    {  // What is refused. The first failure spends a builder, so each case has its own.
         dyn::Builder b;
         TEST_ASSERT(b.beginRecord(c.tRecord) && b.selectField("age") && b.putInt(1));
         TEST_ASSERT(!b.end());
@@ -514,21 +600,27 @@ void test_builder() {
         dyn::Builder u;
         TEST_ASSERT(!u.beginCtor(c.tShape, "Triangle"));
         dyn::Builder o;
-        TEST_ASSERT(!o.beginCtor(c.tTagged, "C"));  // no such constructor
+        TEST_ASSERT(!o.beginCtor(c.tTagged, "C"));
         dyn::Builder f;
         HPointer none;
         TEST_ASSERT(!f.finish(&none));
-        dyn::Builder g;  // a failed call spends a builder, so a fresh one
+        dyn::Builder g;
         TEST_ASSERT(g.beginList(c.tListInt) && !g.finish(&none));
     }
 }
 
-// The builder builds the optimised forms exactly as the walker reads them (plans/json-value-native-representation.md
-// step 7.2): an erased wrapper as its field, a nullable type's null word and bare value, a tagged union's words.
+/// Checks that `dyn::Builder` makes the erased, nullable and tagged forms. The record, `A`, `P`, `R` and the List are
+/// read back through the walker or the printer, though of `P` only the second field is read. The other values are
+/// checked by their words or by the objects they refer to.
+///
+/// The heap is the small one of `pressureHeapConfig`. Collections are forced while a value is being built. The one in
+/// the first record comes when the builder holds only a raw Float and a constant; those in the `R` value and in the
+/// List of 2,000 elements come when it holds Strings.
 void test_builder_optimised_forms() {
     Allocator& a = initAllocator(pressureHeapConfig());
     Common c;
     ScopedGraph scope(c.fg.finish());
+    // Runs `steps` on a new builder, which it must leave with one finished value, and returns that value, not rooted.
     auto build = [](auto&& steps) {
         dyn::Builder b;
         TEST_ASSERT(steps(b));
@@ -537,7 +629,7 @@ void test_builder_optimised_forms() {
         return v;
     };
 
-    // { a : String, q : Q } with Q erased: q is an unboxed Float, as the walker test's hand-built record.
+    // { a : String, q : Q } with Q erased must equal the same record laid out by hand.
     HPointer rec = build([&](dyn::Builder& b) {
         return b.beginRecord(c.tRecQ) && b.selectField("q") && b.beginCtor(c.tQ, "Q") && b.putFloat(2.5) && b.end() &&
                (a.minorGC(), true) && b.selectField("a") && b.putString(str("x")) && b.end();
@@ -549,21 +641,22 @@ void test_builder_optimised_forms() {
     vals[1].p = str("x");
     HPointer handMade = alloc::record(vals, std::vector<u8>{2, 0});
     TEST_ASSERT(equal(rec, handMade));
-    // A Q on its own is its Float, boxed by `finish`.
+    // A Q on its own is its Float, which `finish` boxes. This process permits boxed primitives.
     HPointer q = build([&](dyn::Builder& b) { return b.beginCtor(c.tQ, "Q") && b.putFloat(1.5) && b.end(); });
     TEST_ASSERT(static_cast<ElmFloat*>(Allocator::instance().resolve(q))->value == 1.5);
 
-    // A nullable Maybe String: Nothing is the null word, Just "t" the String itself.
+    // A nullable Maybe String: Nothing is the null word, and Just "t" is the String itself.
     HPointer nothingN = build([&](dyn::Builder& b) { return b.beginCtor(c.tNullable, "Nothing"); });
     TEST_ASSERT(hpBits(nothingN) == hpBits(alloc::nothing()));
     HPointer justN = build([&](dyn::Builder& b) { return b.beginCtor(c.tNullable, "Just") && b.putString(str("t")) && b.end(); });
     TEST_ASSERT(alloc::isString(Allocator::instance().resolve(justN)) && strOf(hpBits(justN)) == "t");
     {
-        dyn::Builder b;  // the value constructor's argument must be boxed
+        dyn::Builder b;  // Refused because the argument must be a String.
         TEST_ASSERT(b.beginCtor(c.tNullable, "Just") && !b.putInt(1));
     }
 
-    // A tagged union with a bare constructor: B is the null-cons word 0, A "s" the String's word tagged with 1.
+    // A tagged union with a bare constructor: B is the null-cons word of index 0, and A "s" is the String's word with
+    // index 1 added.
     HPointer bWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTagged, "B"); });
     TEST_ASSERT(hpBits(bWord) == nullConsWordFor(0));
     HPointer aWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTagged, "A") && b.putString(str("s")) && b.end(); });
@@ -571,7 +664,8 @@ void test_builder_optimised_forms() {
     tg::View av = tg::view(tg::Slot{hpBits(aWord), 0, c.tTagged});
     TEST_ASSERT(av.form == tg::Form::Ctor && std::string(av.ctorName) == "A" && strOf(tg::child(av, 0).bits) == "s");
 
-    // Boxed constructors: P (index 0) untagged, R (index 1) tagged, S the null-cons word 2.
+    // Constructors with objects of their own. P has index 0, so its word is the plain pointer; the word of R carries
+    // index 1. S is the null-cons word of index 2.
     HPointer p = build([&](dyn::Builder& b) { return b.beginCtor(c.tTaggedBoxed, "P") && b.putInt(1) && b.putInt(2) && b.end(); });
     TEST_ASSERT(wordTag(hpBits(p)) == 0);
     tg::View pv = tg::view(tg::Slot{hpBits(p), 0, c.tTaggedBoxed});
@@ -586,7 +680,7 @@ void test_builder_optimised_forms() {
     HPointer sWord = build([&](dyn::Builder& b) { return b.beginCtor(c.tTaggedBoxed, "S"); });
     TEST_ASSERT(hpBits(sWord) == nullConsWordFor(2));
 
-    // Nested: a list of tagged values, with collections between the parts.
+    // A List of tagged values, with a collection at every 500th element.
     HPointer list = build([&](dyn::Builder& b) {
         bool ok = b.beginList(c.tListTagged);
         for (int i = 0; i < 2000 && ok; ++i) {
@@ -609,7 +703,7 @@ void test_builder_optimised_forms() {
     TEST_ASSERT(i == 2000);
 }
 
-// The Strings of an Elm List of Strings.
+/// Returns the texts of the Elm List of Strings `list`, a current heap word, each as `strOf` gives it.
 std::vector<std::string> strings(uint64_t list) {
     std::vector<std::string> out;
     alloc::ListCursor c(hpFromBits(list));
@@ -620,6 +714,7 @@ std::vector<std::string> strings(uint64_t list) {
     return out;
 }
 
+/// Returns the elements of the Elm List of Ints `list`, a current heap word, whether they are raw or boxed.
 std::vector<i64> intsOf(uint64_t list) {
     std::vector<i64> out;
     alloc::ListCursor c(hpFromBits(list));
@@ -630,6 +725,12 @@ std::vector<i64> intsOf(uint64_t list) {
     return out;
 }
 
+/// Checks the Dynamic kernels on a record, on the constructor `Circle`, and on some of the type ids of `Common`.
+///
+/// The record's children are read after a collection. For the child that `childAt` gives, only the type is checked. The
+/// kind codes checked are those of Int, String, Array, Dict, Set, record, custom, function and opaque types, and of an
+/// id that is not in the graph. The variants of `from` and `unsafeValue` for raw values, `fieldTypes` and
+/// `functionArgs` are not called.
 void test_dynamic_kernels() {
     Allocator& a = initAllocator();
     Common c;
@@ -655,7 +756,7 @@ void test_dynamic_kernels() {
     for (alloc::ListCursor lc(kids); !lc.done(); lc.next()) kidWords.push_back(hpBits(lc.current().p));
     TEST_ASSERT(kidWords.size() == 2);
     TEST_ASSERT(Eco_Kernel_Dynamic_typeIdOf(kidWords[0]) == static_cast<int64_t>(c.tInt));
-    // The Int child is boxed in its Dynamic: the payload is always kind 0.
+    // The child holds its Int raw, and `unsafeValue` boxes it to return a heap word. This process permits that.
     TEST_ASSERT(static_cast<const ElmInt*>(a.resolve(hpFromBits(Eco_Kernel_Dynamic_unsafeValue(kidWords[0]))))->value == 42);
     TEST_ASSERT(strOf(Eco_Kernel_Dynamic_unsafeValue(kidWords[1])) == "Ann");
     uint64_t age = Eco_Kernel_Dynamic_childAt(0, hpBits(d));

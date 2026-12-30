@@ -1,9 +1,3 @@
-//===- EcoProgramStore.cpp - The program-item serialiser -------------------===//
-//
-// See EcoProgramStore.h.
-//
-//===----------------------------------------------------------------------===//
-
 #include "EcoProgramStore.h"
 
 #include "EcoLazyEngine.h"
@@ -27,9 +21,12 @@ namespace eco::jit {
 
 namespace {
 
+/// The store whose thread this is, or null on any other thread. It stays set on a parked thread, whose store may have
+/// been destroyed.
 thread_local ProgramStore *tlStore = nullptr;
 
-// As a compile thread (HEAP_106): no handler of the program's runs here.
+/// Blocks signals on the calling thread, so that the program's handlers for them do not run on it. The signals that
+/// report a crash are left as they are. Does nothing on Windows.
 void blockAsynchronousSignals() {
 #if !defined(_WIN32)
     sigset_t set;
@@ -42,27 +39,29 @@ void blockAsynchronousSignals() {
 
 } // namespace
 
-/**
- * The module item's output: the cache's sink (the temporary file, R-B36), with the test holds
- * inside the write.
- */
+/// The stream through which MLIR writes the module item into the cache's sink, which saves collecting the item in a
+/// string first. It also carries out the test holds that act inside the write.
+///
+/// It keeps references to the sink and the store, which must outlive it. A failed write is not reported here: the
+/// sink's `commit` then stores nothing.
 class ProgramStore::HoldStream final : public llvm::raw_ostream {
 public:
+    /// Creates a stream that writes to `sink` for `store`.
     HoldStream(ProgramItemSink &sink, ProgramStore &store) : sink_(sink), store_(store) {
         SetBufferSize(1 << 16);
     }
     ~HoldStream() override { flush(); }
 
 private:
+    /// The hold comes once, in the call that brings the bytes written to 4096 or more, or in the first for a recipe.
     void write_impl(const char *ptr, size_t size) override {
         sink_.write(ptr, size);
         pos_ += size;
-        if (held_ || pos_ < 4096)
+        if (held_ || (pos_ < 4096 && store_.job_.recipe.empty()))
             return;
         held_ = true;
         switch (store_.job_.hold) {
         case ProgramStoreHold::InModuleWrite: {
-            // Until exit is asked; then the write runs to its end, which exit waits for (U15).
             std::unique_lock<std::mutex> lock(store_.mu_);
             store_.cv_.wait(lock, [&] { return store_.exiting_; });
             break;
@@ -77,9 +76,9 @@ private:
     uint64_t current_pos() const override { return pos_; }
 
     ProgramItemSink &sink_;
-    uint64_t pos_ = 0;
+    uint64_t pos_ = 0;    ///< Bytes passed to the sink.
     ProgramStore &store_;
-    bool held_ = false;
+    bool held_ = false;   ///< Whether the point of the hold has been passed, with a hold or without.
 };
 
 std::unique_ptr<ProgramStore> ProgramStore::start(ProgramStoreJob job) {
@@ -108,7 +107,7 @@ ProgramStore::~ProgramStore() {
         isParked = phase_ == Phase::Parked;
     }
     if (isParked)
-        thread_.detach();   // parked for ever; it touches nothing of this object again
+        thread_.detach();   // It sleeps for ever, so it could not be joined.
     else
         thread_.join();
 }
@@ -174,7 +173,6 @@ void ProgramStore::park(const char *reason, void (*beforePark)(const char *reaso
     if (beforePark)
         beforePark(reason);
     {
-        // Nothing more is stored, and exit never waits for a parked thread.
         std::lock_guard<std::mutex> lock(mu_);
         phase_ = Phase::Parked;
     }
@@ -212,7 +210,7 @@ void ProgramStore::run() {
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (exiting_) {
-                phase_ = Phase::Done;   // `finish` below
+                phase_ = Phase::Done;
             } else {
                 phase_ = Phase::ModuleWrite;
             }
@@ -221,12 +219,16 @@ void ProgramStore::run() {
             finish();
             return;
         }
-        // Straight into the cache's temporary file (R-B36): no copy of the item in memory.
         std::unique_ptr<ProgramItemSink> sink = job_.cache->streamModule(job_.key);
         bool written = false;
         if (sink) {
             HoldStream os(*sink, *this);
-            llvm::Error err = writeProgramModule(job_.module, os, ProgramModuleFormat::Bytecode);
+            llvm::Error err = llvm::Error::success();
+            if (job_.recipe.empty())
+                err = writeProgramModule(job_.module, os, ProgramModuleFormat::Bytecode);
+            else
+                os << job_.recipe;
+            os.flush();
             written = !err;
             llvm::consumeError(std::move(err));
         }
@@ -237,7 +239,7 @@ void ProgramStore::run() {
         cv_.notify_all();
         std::optional<Digest> id;
         if (written && !exiting())
-            id = sink->commit();   // else the sink removes the file
+            id = sink->commit();   // Without this the sink discards the item.
         sink.reset();
         if (!id) {
             finish();
@@ -263,11 +265,8 @@ void ProgramStore::run() {
         handOver(ProgramItem::Facts, encodeSplitFacts(*job_.facts));
     if (job_.storeExterns && !exiting())
         handOver(ProgramItem::Externs, encodeExternNames(job_.externs));
-    // The manifest (A4): rewritten while it changes, at most once a second, until exit or settle.
-    // Encoded from plain memory, so nothing waits for it at exit. The tier facts (S9) when a tier
-    // thread offers them.
     {
-        uint64_t stored = job_.manifestLoaded;   // a manifest loaded unchanged is not rewritten
+        uint64_t stored = job_.manifestLoaded;
         bool first = true;
         for (;;) {
             bool settle;
@@ -290,6 +289,7 @@ void ProgramStore::run() {
             first = false;
             if (haveTierFacts)
                 handOver(ProgramItem::TierFacts, std::move(tierFacts));
+            // Read before the manifest is encoded, so that an entry added in between still counts as a change.
             const uint64_t g = job_.manifest ? job_.manifest->generation() : 0;
             if (job_.manifest && g != stored && job_.manifest->size() > 0) {
                 job_.cache->store(job_.key, ProgramItem::Manifest, setId, job_.manifest->encode());

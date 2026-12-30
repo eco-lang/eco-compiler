@@ -134,9 +134,8 @@ makeDef name args body =
 
 The definition's free type variables are not passed in. They are collected from
 the argument types and `resultType`: every type variable and record extension
-variable named in them. In an alias application both the alias's arguments and
-its body are searched, so a `Holey` body contributes the alias's own parameter
-names.
+variable named in them. An alias application contributes the variables of its
+arguments, not those of its body.
 
 -}
 makeTypedDef : Name.Name -> List ( Can.Pattern, Can.Type Name ) -> Can.Expr -> Can.Type Name -> Can.Def

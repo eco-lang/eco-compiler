@@ -2,13 +2,16 @@ module SourceIR.MonoFailsCases exposing (expectBeforeMonoSuite, expectRejectedSu
 
 {-| Programs that the build's steps after `Compiler.Compile` must reject, each
 with the report it must be rejected with: the monomorphization module of the
-negative catalogue (`SourceIR.Suite.RejectedSuites`).
+negative catalogue (`SourceIR.Suite.RejectedSuites`). Without them, the compiler
+could crash on such a program, or go on making specializations for a long time, or
+report something else, and no test of a valid program would notice.
 
 These programs get through every phase of `Compiler.Compile`; they fail in
 the steps of `Compiler.Pipeline.Steps`, which `Builder.Generate` reports as a
-`GenerateMonomorphizationError`, under the title `Builder.Reporting.Exit`
-chooses from the message: `STAGE ARITY LIMIT` for the closure stage arity
-limit, `MONOMORPHIZATION ERROR` otherwise.
+`GenerateMonomorphizationError`. `Builder.Reporting.Exit` chooses the title from
+the message. The two titles here are `STAGE ARITY LIMIT`, for a closure with too
+many parameters and captured variables, and `MONOMORPHIZATION ERROR`, for a
+message with no title of its own.
 
 `expectBeforeMonoSuite` gives the programs, less the closure program, to the
 checks of the stages before monomorphization (type checking, PostSolve,
@@ -17,30 +20,30 @@ all pass. `expectRejectedSuite` gives a check each program with its
 `SourceIR.Suite.Rejection.Rejection`, the title and a fragment of the
 message; `TestLogic.Reporting.ExpectedRejectionTest` checks that these steps,
 under the default configuration, and no earlier stage reject each program with
-that report. `expectSuite` gives a check only the programs. Each defines
-`testValue`, which the test pipeline's synthetic `main` uses.
+that report. `expectSuite` gives a check only the programs. Every program
+defines `testValue`, which the test pipeline's synthetic `main` uses.
 
 The cases, by group:
 
-  - "Polymorphic recursion" (`MONOMORPHIZATION ERROR`, finding F13): programs
-    whose specializations would grow without end, which the solver engine
-    reports as polymorphic recursion, naming the function: a mutually
-    recursive pair over a non-regular type (from the former polymorphic-recursion
-    test of `Compiler.Monomorphize.SpecWatchdogTest`), a function calling its
-    partner twice at growing types (finding F7), and growth through a pair, a
-    record, a `Maybe` and a function (from the former tests of
-    `Compiler.Monomorphize.Solver.EngineSpecWatchdogTest`). The tests of the
-    watchdogs under small limits stay in those unit tests, since no catalogue
-    run sets limits.
-  - "Closure stage limit" (`STAGE ARITY LIMIT`, HEAP\_078): a closure capturing
+  - "Polymorphic recursion" (`MONOMORPHIZATION ERROR`): programs whose
+    specializations would grow without end, which the solver engine reports as
+    polymorphic recursion: a mutually recursive pair over a non-regular type
+    (one whose constructor holds the type at a different argument), a function
+    calling its partner twice at growing types, and growth through a pair, a
+    record, a `Maybe` and a function. The first two cases check which function
+    the report names; the other four check only that it names one in `Test`.
+  - "Closure stage limit" (`STAGE ARITY LIMIT`): two closures that each capture
     700 local polymorphic functions, within the limit when canonicalization
-    counts it but holding 2,100 captured specializations after
-    monomorphization, from the former `Compiler.Monomorphize.ClosureLimitTest`.
-    It is generated source of about 2,800 lines and takes a few seconds.
+    counts them but holding 2,100 captured specializations each after
+    monomorphization. The program is generated source of about 3,500 lines and
+    is slow to compile.
 
-Among what is not tested: the spec watchdogs' breadth and type-node limits,
-which need a configuration of their own, and the checks that run only under
-`mono.validate`.
+Among what is not tested: the limits on how many specializations one function
+may have and how large their types may be, which need a configuration that no
+catalogue run sets (`Compiler.Monomorphize.SpecWatchdogTest` and
+`Compiler.Monomorphize.Solver.EngineSpecWatchdogTest` test them); the checks that
+run only under `mono.validate`; and, for the closure program, the source
+positions in the report and that it lists both closures.
 
 -}
 
@@ -89,12 +92,12 @@ expectSuite expectFn condStr =
 
 
 {-| `expectSuite` without the "Closure stage limit" group, for the checks of
-the stages before monomorphization, which every program here passes: type
-checking, PostSolve, pattern-match checking, typed optimization and the
+the stages before monomorphization, which every program here passes, among them
+type checking, PostSolve, pattern-match checking, typed optimization and the
 pre-mono passes. The standard catalogue cannot hold these programs, since
-monomorphization rejects them, so only this suite runs those stages' checks
-on polymorphic recursion over non-regular types. The closure
-program is left out because it takes seconds per run and adds only width.
+monomorphization rejects them, so this suite is what brings polymorphic
+recursion at growing types to those stages' checks. The closure program is left
+out because it is slow to compile and adds only width.
 -}
 expectBeforeMonoSuite : (Src.Module -> Expectation) -> String -> Test
 expectBeforeMonoSuite expectFn condStr =
@@ -129,7 +132,7 @@ groups =
 
 
 {-| Programs whose specializations would grow without end, which the solver
-engine reports as polymorphic recursion (finding F13) at the default limits.
+engine reports as polymorphic recursion at the default limits.
 -}
 polymorphicRecursionCases : List RejectedCase
 polymorphicRecursionCases =
@@ -174,8 +177,7 @@ is:
         depth (Deeper 1 Nil)
 
 `depth` at `Nested a` demands `helper` at the same `a`, which demands `depth`
-at `Nested (List a)`, and so on with one more `List` each time. From the
-former polymorphic-recursion test of `Compiler.Monomorphize.SpecWatchdogTest`.
+at `Nested (List a)`, and so on with one more `List` each time.
 
 -}
 polyRecModule : Src.Module
@@ -239,12 +241,16 @@ testValueDef =
     }
 
 
-{-| F7: `branch : Int -> a -> Int` calls `viaList : Int -> List a -> Int`
-twice in one body, at `[ x ]` and `[ [ x ] ]`, and `viaList` calls `branch`
-back. From the former `Compiler.Monomorphize.Solver.EngineSpecWatchdogTest`.
-The lambda-set signature inference once unified the two members' types as one
-monomorphic unit, which made the type infinite and overflowed the stack before
-any watchdog could trip.
+{-| A program in which `branch : Int -> a -> Int` calls
+`viaList : Int -> List a -> Int` twice in one body, at `[ x ]` and `[ [ x ] ]`,
+and `viaList` calls `branch` back.
+
+The lambda-set signature inference
+(`Compiler.Monomorphize.Solver.LssInfer.applyCalleeAt`) treats the two functions
+as one unit in which each has a single type. Unifying their calls here makes that
+type infinite, so an inference that kept it would overflow the stack before
+monomorphization could report the recursion.
+
 -}
 polyRecTwoCalls : String
 polyRecTwoCalls =
@@ -272,8 +278,7 @@ testValue =
 
 {-| Programs whose polymorphic recursion grows the argument type through a
 pair, a record, a `Maybe` and a function, each with the type growing once per
-turn of a two-member cycle. From the former
-`Compiler.Monomorphize.Solver.EngineSpecWatchdogTest`.
+turn of a two-member cycle. Each is paired with the name of its shape.
 -}
 growingShapes : List ( String, String )
 growingShapes =
@@ -313,9 +318,8 @@ testValue =
 -- ============================================================================
 
 
-{-| A closure that becomes wider than the runtime's stage limit only after
-specialization (HEAP\_078), from the former
-`Compiler.Monomorphize.ClosureLimitTest`.
+{-| The one case whose closures become wider than the runtime's stage limit
+only after specialization.
 -}
 closureLimitCases : List RejectedCase
 closureLimitCases =
@@ -328,13 +332,14 @@ closureLimitCases =
 {-| A program whose `testValue` binds `count` local identity functions `f1` …
 `f(count)`, each generalized, and a lambda that calls every one of them at
 `Int`, `String` and `Float`, in one list it sums; a second lambda, `direct`,
-does the same. The first lambda's body is a `let`, which carries no source
-region of its own, so its report takes the region of the first sub-expression
-that has one; the second's body is the call itself, whose region is used
-directly. Canonicalization counts one capture per local, which for 700 is
-within `Compiler.IR.Runtime.HeapLimits.maxStageArity` (2047); after
-specialization each local is three captured specializations, so the closure
-holds 2,100 captures plus its parameter.
+does the same. The two differ in where the position in their report comes from
+(`Compiler.Monomorphize.ValidateLimits`). The first lambda's body is a `let`,
+which carries no source region of its own, so its report takes the region of
+the first sub-expression that has one; the second's body is the call itself,
+whose region is used directly. Canonicalization counts one capture per local,
+which for 700 is within `Compiler.IR.Runtime.HeapLimits.maxStageArity` (2047);
+after specialization each local is three captured specializations, so each
+closure holds 2,100 captures plus its parameter.
 -}
 closureLimitSource : Int -> String
 closureLimitSource count =

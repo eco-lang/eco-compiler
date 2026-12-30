@@ -1,31 +1,40 @@
 module StringInPlace exposing (benchEqMixed, benchSliceWalk)
 
-{-| String operations that eco's runtime does without copying (plans/string-rope-search-in-place.md,
-W0), on the text of `StringSearch`.
+{-| Times String operations that a runtime can do without copying the text: cutting a String into
+pieces, and comparing Strings that were made in different ways. The text is the one
+that `StringSearch.text` makes, in chunks of 4,096 UTF-16 units.
 
-  - `benchSliceWalk` (string-slice-walk) consumes a 256 Ki-unit UTF-16 String as a hand-written
-    parser does, `size` rounds: chunk by chunk with `String.left` and `String.dropLeft`, by
-    `String.slice` windows, and unit by unit with `String.uncons`. eco answers each of these with a
-    slice of the one String rather than a copy.
-  - `benchEqMixed` (string-eq-mixed) compares a million-unit text held in three forms, a rope (built
-    by `++`), UTF-8 (decoded from Bytes) and a slice of a UTF-16 String, with each other (equal) and
-    with the same three forms of a text that differs in its last unit, by `==` and `compare`, `size`
-    rounds. eco reads two Strings of different forms side by side without flattening either.
+  - `benchSliceWalk` (string-slice-walk) goes through a text of 64 chunks in pieces, as a
+    handwritten parser might.
+  - `benchEqMixed` (string-eq-mixed) compares equal and unequal texts of 256 chunks with `==`, `/=`
+    and `compare`. The two sides of a comparison were made in different ways.
 
-Checked against the generator: every chunk's tail is the one `StringSearch.chunkTail` gives, the
-count of `|` read by `uncons` is the generator's, and the comparisons give `True`, `False`, `GT` and
-`LT` as the texts were built.
+A workload takes a number of rounds and returns whether its checks passed in all of them. What the
+checks expect follows from how the text is built.
 
 -}
 
 import StringSearch
 
 
+{-| The length of a chunk of the text, in UTF-16 units.
+-}
 chunkLen : Int
 chunkLen =
     4096
 
 
+{-| Goes through a text of 64 chunks, as `StringSearch.forceUtf16` returns it, in pieces, and returns
+whether the pieces were right in every round.
+
+A round first takes the text apart chunk by chunk with `String.left` and `String.dropLeft`, and
+compares the last 16 units of each chunk with `StringSearch.chunkTail`. It then takes the first four
+chunks apart one character at a time with `String.uncons`, and counts the `|` among them.
+
+The same 16 units of each chunk are also cut out with `String.slice` and compared. That is written
+outside the round, as one test whose answer the rounds share.
+
+-}
 benchSliceWalk : Int -> Bool
 benchSliceWalk rounds =
     let
@@ -50,7 +59,7 @@ benchSliceWalk rounds =
         bySlice =
             List.all (\i -> String.slice (i * chunkLen + chunkLen - 16) ((i + 1) * chunkLen) hay == StringSearch.chunkTail i) is
 
-        -- `|` in the first `steps` units: two per chunk.
+        -- The number of units to read: four chunks, with two `|` in each.
         steps =
             4 * chunkLen
 
@@ -89,6 +98,14 @@ benchSliceWalk rounds =
         == rounds
 
 
+{-| Compares two texts of 256 chunks, each made in three ways, and returns whether the eight
+comparisons of a round gave the expected answers in every round.
+
+The second text differs from the first only in its last unit, where `!` replaces a `>`, so it orders
+before the first. The three ways are the text as `++` built it, the text decoded from Bytes, and a
+slice of a longer String. The two sides of a comparison were made in different ways.
+
+-}
 benchEqMixed : Int -> Bool
 benchEqMixed rounds =
     let
@@ -98,7 +115,7 @@ benchEqMixed rounds =
         len =
             String.length x
 
-        -- `x` with its last unit, `>` (chunk 255 has a tag), replaced by `!`, which orders before it.
+        -- The last unit of `x` is `>`, because chunk 255 has a tag, and `!` orders before `>`.
         y =
             String.left (len - 1) x ++ "!"
 

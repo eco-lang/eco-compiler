@@ -1,9 +1,9 @@
-// The minor collection of region mode, with region mode's setup, growth, and the two hooks a stop-the-world major
-// collection calls (`majorRedirect`, `zapDeadAfterMajor`). NurseryRegions.hpp defines the extents, their states and
+// The minor collection of region mode, with region mode's setup, growth, and the two functions a stop-the-world major
+// collection uses (`majorRedirect`, `zapDeadAfterMajor`). NurseryRegions.hpp defines the extents, their states and
 // the roles an address can have.
 //
-// A minor collection gives each survivor extent a role from its state, and moves it on at the end. With k the
-// tenure age and m the number of this minor:
+// A minor collection gives survivor extents roles from their states, and moves the extents named below on at the end.
+// With k the tenure age and m the number of this minor:
 //
 //   during minor m:  the first Free extent      -> Fill    (eden's survivors, prior fill's builders: generation m)
 //                    Young of age k             -> Hand    (the hand-over: generation m-k)
@@ -11,14 +11,31 @@
 //                    Tenuring                   -> Retire  (generation m-k-1, already tenured)
 //   at its end:      Fill -> Young of age 1, Age -> age + 1, Hand -> Tenuring, Retire -> Free
 //
-// What the minor does with a reference depends on the role of its target (`evacuateR`). An object in eden, or in
-// the builder area of the previous fill, is copied into the fill: a survivor upwards from the fill's base, a
-// builder downwards from its end into the fill's builder area. Objects in the Hand and Age extents stay where they
-// are, and the references to them are recorded for the tenure job. A reference into the Retire extent is replaced
+// What the minor does with a reference depends on the role of its target (`evacuateR`). An object in eden, or in the
+// builder area of the previous fill, is copied into the fill: a survivor upwards from the fill's base, a builder
+// downwards from its end into the fill's builder area. Objects in the Hand and Age extents stay where they are. What
+// the tenure job needs to know of the references to them is recorded. A reference into the Retire extent is replaced
 // by the old-generation copy its tenure job made. The minor itself never promotes.
 //
-// The copying runs on `markwork::runMarkerLoop` through `RegionEnv`, on one thread or on the old generation's gang,
-// with the claim and publish protocol of MinorWork.hpp deciding which thread copies each object.
+// A young large object is not copied either. It joins the extent being filled at the first minor that reaches it when
+// it is not a builder, and ages with that extent (`reachYoungLargeR`).
+//
+// The copying runs on `markwork::runMarkerLoop` through `RegionEnv`, on one thread or on the process's mark gang. The
+// calling thread evacuates every root before the drain, and merges the results after it. During the drain the extents
+// and their roles do not change. Apart from the control of the run, what the threads of the run write in common is:
+//
+//   - the header word of an object to be copied, through the claim and publish protocol of MinorWork.hpp, which
+//     decides which thread copies it;
+//   - the fill: survivor space is taken from `tospace_` and builder space from `RegionState::bld_bottom`, both with
+//     atomic operations. A copy belongs to the thread that made it until its grey entry is shared;
+//   - the grey entries that a thread has moved to its deque, where others can steal them;
+//   - what is recorded about young large objects, under `ylos_mu_`.
+//
+// The lists and counts that a thread builds up are in its own `MinorWorker` and `region::RegionWorker`, which the
+// calling thread merges after the drain. The field of a grey entry says what kind of object it names: one of the `kCol`
+// values, preceded by the chunk number in the entry of a chunk.
+//
+// The codes in the failure messages, such as `TV1` and `PM2`, name the consistency check that failed.
 
 #include "NurserySpace.hpp"
 #include "ValueHash.hpp"
@@ -38,7 +55,7 @@
 #include "PermanentSpace.hpp"
 #include "StackMapRoots.hpp"
 
-bool nursery_poison_enabled();   // NurserySpace.cpp
+bool nursery_poison_enabled();   // Defined in NurserySpace.cpp, with its contract.
 
 namespace Elm {
 
@@ -49,20 +66,21 @@ using region::Role;
 
 namespace {
 
-// Returns the header whose bits are the word `w`.
+/// Returns the header whose bits are the word `w`.
 inline Header headerOfWord(uint64_t w) {
     Header h;
     std::memcpy(&h, &w, sizeof(h));
     return h;
 }
-// Returns the bits of `h` as one word.
+/// Returns the bits of `h` as one word.
 inline uint64_t wordOfHeader(const Header& h) {
     uint64_t w;
     std::memcpy(&w, &h, sizeof(w));
     return w;
 }
 
-// Prints `what` and the four values to stderr as a fatal region-nursery error, then aborts.
+/// Prints `what` to stderr, with two addresses and two numbers that identify the failure, and aborts. `what` must not
+/// be null. The addresses may be, and are only printed.
 [[noreturn]] void regionFatal(const char* what, const void* a = nullptr, const void* b = nullptr,
                               uint64_t x = 0, uint64_t y = 0) {
     std::fprintf(stderr, "[gc] FATAL: region nursery: %s (%p %p %llu %llu)\n", what, a, b,
@@ -72,9 +90,12 @@ inline uint64_t wordOfHeader(const Header& h) {
 }
 
 #if ECO_HEAP_VALIDATE
-// Aborts if `obj`, a Hand or Age survivor that `slot` refers to, was turned into a filler by
-// `zapDeadAfterMajor` (HEAP_074): its header has `Tag_Free`, or its first word is the zap's 0xD8
-// poison because it lies inside a filler that covers several dead objects.
+/// Aborts if `obj`, an address in a Hand or Age extent that `slot` refers to, is found to be a filler: a collection
+/// took the object there for dead, yet something still refers to it. Validate builds only.
+///
+/// A filler that starts at `obj` is known by its tag. A place inside a longer one is known if it holds the 0xD8
+/// poison that `zapDeadAfterMajor` puts after a filler's header. The merge of a tenure job adds no poison, so a place
+/// inside one of its fillers may go unnoticed. The address of `slot` is only printed.
 inline void regionZappedTripwire(void* obj, HPointer& slot) {
     uint64_t hw;
     std::memcpy(&hw, obj, sizeof(hw));
@@ -83,11 +104,13 @@ inline void regionZappedTripwire(void* obj, HPointer& slot) {
 }
 #endif
 
-// Returns the size of the largest old-generation size class for `c`, and stores the number of
-// classes in `*n_classes` if that is not null. After the small classes, the medium classes double
-// from MEDIUM_CLASS_BASE for as long as they do not exceed `c.large_object_threshold`. The region
-// minor aborts at a survivor larger than this (HEAP_069), which would have no old-generation
-// size class to be tenured into.
+/// Returns the cell size in bytes of the largest old-generation size class under config `c`, and stores the number of
+/// classes in `*n_classes` if that is not null.
+///
+/// The medium classes, which follow the small ones, double from `MEDIUM_CLASS_BASE`. Those above
+/// `c.large_object_threshold` are not in use, and there are at most `NUM_MEDIUM_CLASSES_MAX`. This is the size limit
+/// of a survivor in region mode: `copyClaimedR` aborts at a larger one, which would have no size class to be promoted
+/// into.
 size_t largestClassBytes(const HeapConfig& c, size_t* n_classes) {
     size_t n = NUM_SMALL_CLASSES;
     size_t cap = MAX_SMALL_SIZE;
@@ -126,8 +149,7 @@ void RegionState::rebuildRoles(bool in_minor_roles) {
         }
         role_of_k[X.k] = static_cast<uint8_t>(r);
     }
-    // In a minor the previous fill's builder area is PrevBuilders, evacuated
-    // like eden. Every other builder area takes its extent's role.
+    // `roleOf` tests for the previous fill's builder area by offset, because the rest of that extent has another role.
     prev_k = ~0u;
     prev_bld_off = SIZE_MAX;
     if (in_minor_roles && prev >= 0) {
@@ -172,7 +194,7 @@ void NurserySpace::initRegions() {
     R.rw.resize(OldGenSpace::kMaxMinorWorkers);
     R.rebuildRoles(false);
 
-    // contains() covers the whole slot block (roleOf != NotMine); the high
+    // `contains` then covers the whole slot, gaps between extents included, as `RegionState::contains` does. The high
     // range is empty.
     low_base_ = R.set.slot_base;
     low_end_ = R.set.slot_base + (static_cast<size_t>(R.n_ext) << R.stride_log2);
@@ -188,8 +210,7 @@ void NurserySpace::initRegions() {
     bump_.end = computeAllocEnd();
 #if ENABLE_GC_STATS
     stats.nursery_size_bytes = 2 * R.set.capacity;
-    // A test hook, in statistics builds only: ECO_TEST_TENURE_STOP_AFTER
-    // makes every tenure job stop early (test_tenure_force_stop_after_).
+    // In statistics builds a test can set `test_tenure_force_stop_after_` from the environment.
     {
         static const uint64_t stop_after = [] {
             const char* e = std::getenv("ECO_TEST_TENURE_STOP_AFTER");
@@ -210,9 +231,8 @@ void NurserySpace::regionCheckAndGrow() {
     RegionState& R = *rg_;
     const size_t cap = R.set.capacity;
     if (cap == 0) return;
-    // The same float comparison as the semi-space checkAndGrow, on object
-    // bytes (S_m counts no fillers), so growth does not depend on how many
-    // threads copied.
+    // `S_m` counts object bytes and no fillers, so growth does not depend on how many threads copied. The comparison
+    // is in `float`, as in the semi-space form of `checkAndGrow`.
     const float occupancy = static_cast<float>(R.S_m) / static_cast<float>(cap);
     if (occupancy <= growth_threshold_) return;
     if (cap >= growth_ceiling_bytes_) return;
@@ -263,11 +283,13 @@ void NurserySpace::zapDeadAfterMajor(OldGenSpace& og) {
     const uint64_t t0 = gc::GCHelperPool::nowNs();
     uint64_t n = 0, bytes = 0;
     auto flush = [&](char* lo, char* hi) {
-        // One filler per maximal dead run (u32 sizes: split a run over 2 GiB).
+        // One filler covers a whole run of dead objects, unless the run is over 2 GiB: a filler's size must fit in
+        // the 32 bits of `Header::size`.
         while (lo < hi) {
             const size_t len = std::min<size_t>(static_cast<size_t>(hi - lo), size_t{1} << 31);
             writeFiller(lo, len);
-#if ECO_HEAP_VALIDATE   // a resurrected reference then hits POISON / the Free check in evacuateR
+#if ECO_HEAP_VALIDATE
+            // The next minor then aborts if it meets a reference to an object in the run (`regionZappedTripwire`).
             if (len > sizeof(Header)) std::memset(lo + sizeof(Header), 0xD8, len - sizeof(Header));
 #endif
             lo += len;
@@ -275,7 +297,10 @@ void NurserySpace::zapDeadAfterMajor(OldGenSpace& og) {
     };
     for (unsigned u = 0; u < R.n_surv; ++u) {
         region::Extent& X = R.x[u];
-        if (X.state != region::XState::Young) continue;   // Tenuring: merged, retires next minor
+        // The Tenuring extent is skipped too. The mark was redirected from its objects to their copies
+        // (`majorRedirect`), so that it did not reach them does not mean that they are dead. The extent retires at the
+        // next minor.
+        if (X.state != region::XState::Young) continue;
         char* gap = nullptr;
         for (char* p = X.base; p < X.surv_top;) {
             const size_t sz = getObjectSize(p);
@@ -294,6 +319,7 @@ void NurserySpace::zapDeadAfterMajor(OldGenSpace& og) {
         if (gap != nullptr) flush(gap, X.surv_top);
     }
 #if P1_CENSUS_COMPILED
+    // The recorded hashes no longer match the memory that is now fillers.
     R.census.clear();
 #endif
     const uint64_t dt = gc::GCHelperPool::nowNs() - t0;
@@ -303,12 +329,12 @@ void NurserySpace::zapDeadAfterMajor(OldGenSpace& og) {
     R.rs.major_zap_ns += dt;
     if (dt > R.rs.major_zap_ns_max) R.rs.major_zap_ns_max = dt;
     syncRegionStats();
-    ECO_TLA_TRACE("mzap", "zapped", n);   // M5 trace: MJ_Mark's zap (TraceTenurePause)
+    ECO_TLA_TRACE("mzap", "zapped", n);   // trace event: the number of objects that became fillers
 }
 // TLA-REGION(NR.zapDeadAfterMajor) end
 
 // ---------------------------------------------------------------------------
-// TV7: the region form of the stale-pointer detector
+// The stale-pointer check
 // ---------------------------------------------------------------------------
 #if ECO_HEAP_VALIDATE
 void NurserySpace::regionAssertValidPointer(void* ptr) const {
@@ -358,15 +384,20 @@ void NurserySpace::regionAssertValidPointer(void* ptr) const {
 // ---------------------------------------------------------------------------
 
 // TLA-REGION(NR.RegionEnv) begin
-// The environment through which `markwork::runMarkerLoop` drains a region minor's grey entries. Member i
-// works from `minor_workers_[i]`: its private stack first, then its deque, then steals; each entry is
-// scanned by `scanEntryR`. It refers to `ns`, which must outlive it.
+/// The environment through which `markwork::runMarkerLoop` drains the grey entries of a region minor. Member `i` of
+/// the run works from the slot `minor_workers_[i]`.
+///
+/// It refers to the nursery `ns`, which must outlive it.
 struct NurserySpace::RegionEnv {
+    /// Selects the parallel form of the loop, with stealing and the termination protocol. A run with one member uses
+    /// it too, and then has no one to steal from.
     static constexpr bool kParallel = true;
     NurserySpace& ns;
+    /// Returns the counters of member `i`, which last as long as the nursery.
     mk::MarkerCounters& counters(unsigned i) { return ns.minor_workers_[i]->ctr; }
-    // Returns member i's next own entry, publishing half of its private stack
-    // to its deque every 64 pops.
+    /// Returns the newest entry of member `i`'s private stack, or an entry from its deque if the stack is empty, or
+    /// `kEmpty` if both are. Every 64th entry taken from the stack is followed by `publishHalfP`. Member `i`'s thread
+    /// only.
     uint64_t takeOwn(unsigned i) {
         MinorWorker& w = *ns.minor_workers_[i];
         if (w.stack.size() != w.head) {
@@ -378,14 +409,23 @@ struct NurserySpace::RegionEnv {
         }
         return w.deque.take();
     }
+    /// Returns an entry stolen from member `v`'s deque, `kEmpty` if that looked empty, or `kAbort` if another thread
+    /// won the race for the entry.
     uint64_t stealFrom(unsigned v) { return ns.minor_workers_[v]->deque.steal(); }
-    bool anyWork() {   // only stealable work wakes an idle worker
+    /// Returns whether any member's deque looks non-empty.
+    ///
+    /// Private entries are not counted, since an idle member woken for them could not take them. The run cannot end
+    /// while there are any, because a member moves its own to its deque before it goes idle.
+    bool anyWork() {
         for (unsigned i = 0; i < ns.par_n_; ++i)
             if (!ns.minor_workers_[i]->deque.emptyApprox()) return true;
         return false;
     }
-    // Prefetches the eden and PrevBuilders children of the object entry `e`
-    // (for a Custom, of its first four fields), when prefetching is enabled.
+    /// Prefetches those objects that the object of entry `e` refers to which this minor copies, that is, those in eden
+    /// or in the builder area of the previous fill.
+    ///
+    /// It does so only if `prefetch_children_` is set and the object is a list cell, a pair or a custom value. Of a
+    /// custom value only the first four fields are considered. Does nothing for a chunk entry.
     void prefetch(uint64_t e) {
         if (!ns.prefetch_children_ || mk::isChunk(e)) return;
         void* obj = mk::entryAddr(e);
@@ -420,14 +460,16 @@ struct NurserySpace::RegionEnv {
                 break;
         }
     }
+    /// Scans `e` for member `self`.
     void scan(unsigned self, uint64_t e) { ns.scanEntryR(*ns.minor_workers_[self], e); }
+    /// Moves member `self`'s private entries to its deque.
     void publishAll(unsigned self) { ns.publishAllP(*ns.minor_workers_[self]); }
 };
 // TLA-REGION(NR.RegionEnv) end
 
 namespace {
-// What `regionWorkerEntry` gives each gang member of a region minor. Both
-// pointers must outlive the gang run.
+/// The arguments of a region minor's gang run, shared by all its members. Neither pointer may be null. The nursery, the
+/// control and this object must outlive the run.
 struct RegionRunArgs {
     NurserySpace* ns;
     mk::SliceControl* ctl;
@@ -452,8 +494,7 @@ void* NurserySpace::resolveRetire(void* t, region::RegionWorker* rw) {
     }
     char* d = tw::lookup(R.shadowWord(xi, t), X.gen);
     if (d == nullptr) {
-        // TV1 (every build): the target was not tenured; after retirement it
-        // would dangle.
+        // Checked in every build: the extent is about to be reused, and the reference would be left dangling.
         regionFatal("TV1: resolve found no forwarding for a tenured-extent object "
                     "(its tenure job missed it)", t, nullptr, X.gen);
     }
@@ -470,9 +511,8 @@ void* NurserySpace::copyClaimedR(MinorWorker& w, region::RegionWorker& rw, void*
     if (hd.tag > Tag_Forward) regionFatal("invalid tag in a claimed object", obj, nullptr, hd.tag);
 #endif
     const size_t size = getObjectSizeFromHeader(&hd);
-    // TV9 (every build): every object in eden or a builder area has age 0,
-    // since a builder's copy keeps age 0. The copy below gets age 1 at most,
-    // so the pause never promotes.
+    // Checked in every build. An object is born with age 0, and the copy of a builder keeps it. An object that is not a
+    // builder gets age 1 here and is not copied by a minor again.
     if (__builtin_expect(hd.age != 0, 0)) regionFatal("TV9: an eden / builder-area object with age != 0", obj, nullptr, hd.age, hd.tag);
     char* dst;
     uint32_t col;
@@ -482,20 +522,22 @@ void* NurserySpace::copyClaimedR(MinorWorker& w, region::RegionWorker& rw, void*
         dst = b;
         ++rw.n_bld;
         rw.b_bld += size;
-        col = kColBuilder;   // age stays 0 (HEAP_BUILDER_002)
+        // The age stays 0: the next minor copies this object again if it reaches it, and the check above requires
+        // age 0.
+        col = kColBuilder;
     } else {
         const size_t cls = OldGenSpace::sizeClass(size);
         if (__builtin_expect(size > region_large_cap_ || cls >= NUM_SIZE_CLASSES, 0)) {
-            // TV9 (every build): the region cap makes this unreachable.
+            // Checked in every build. Callers of `allocate` must keep each object within `regionLargeCap`.
             regionFatal("TV9: a nursery object without an old-gen size class", obj, nullptr, size, hd.tag);
         }
         dst = mw::labAllocate(tospace_, w.lab, w.lc, size, &NurserySpace::writeFiller);
         hd.age = 1;
         if (size < 16) {
             ++rw.under16;
-            // A 16-byte shadow granule needs every survivor >= 16 B.
-            // HEAP_071 makes that hold for every heap: validate builds abort at
-            // any granule so a new header-only layout fails the validate gate.
+            // No live object should be smaller than 16 bytes. With shadow granules of 16 bytes or more, a smaller
+            // survivor could share its shadow entry with the object next to it, so every build aborts. Validate builds
+            // abort at any granule, so that they catch a new object layout that can be a bare header.
             if (ECO_HEAP_VALIDATE || R.shadow_shift > 3) regionFatal("a survivor under 16 B with a 16-byte shadow granule", obj, nullptr, size, hd.tag);
         }
         ++rw.class_count[cls];
@@ -514,6 +556,8 @@ void* NurserySpace::copyClaimedR(MinorWorker& w, region::RegionWorker& rw, void*
         w.lb_seen.push_back(body);
         if (!hd.builder) rw.lb_bodies.push_back(body);
     }
+    // The header in place now reads BUSY, so the copy's header is built from `hw`, and only the rest is copied. Both
+    // must be written before `publish`, whose release store makes them visible to the threads that wait for the copy.
     std::memcpy(static_cast<char*>(dst) + sizeof(Header), static_cast<char*>(obj) + sizeof(Header),
                 size - sizeof(Header));
     const uint64_t nw = wordOfHeader(hd);
@@ -540,7 +584,8 @@ void NurserySpace::evacuateR(MinorWorker& w, region::RegionWorker& rw, HPointer&
     switch (R.roleOf(obj)) {
         case Role::NotMine: {
             char* p = static_cast<char*>(obj);
-            if (p < heap_base_ || p >= heap_base_ + heap_reserved_) return;   // permanent space
+            if (p < heap_base_ || p >= heap_base_ + heap_reserved_) return;   // Not in the heap, e.g. permanent space.
+            // Tested without `ylos_mu_`: nothing changes the bounding box during the drain.
             if (__builtin_expect(par_oldgen_->mayBeYoungLarge(obj), 0)) reachYoungLargeR(w, rw, obj);
             return;
         }
@@ -550,14 +595,14 @@ void NurserySpace::evacuateR(MinorWorker& w, region::RegionWorker& rw, HPointer&
             for (;;) {
                 if (mw::isForwardWord(hw)) {
                     if (hw == mw::kBusy) { hw = waitPublishedP(w, obj); continue; }
-                    slot = retarget(slot, mw::fwdAddr(hw));   // keeps a tagged word's bits 43-52 (HEAP_086)
+                    slot = retarget(slot, mw::fwdAddr(hw));
                     return;
                 }
                 if (mw::claim(obj, hw)) break;
                 ++w.claim_races;
             }
             void* dst = copyClaimedR(w, rw, obj, hw);
-            slot = retarget(slot, dst);   // keeps a tagged word's bits 43-52 (HEAP_086)
+            slot = retarget(slot, dst);
             const Header* dh = getHeader(dst);
             if (nurseryTagHasChildren(dh->tag))
                 pushGreyP(w, mk::objEntry(dst, dh->builder ? kColBuilder : kColSurv));
@@ -565,30 +610,33 @@ void NurserySpace::evacuateR(MinorWorker& w, region::RegionWorker& rw, HPointer&
         }
         case Role::Hand:
 #if ECO_HEAP_VALIDATE
-            regionZappedTripwire(obj, slot);   // HEAP_074
+            regionZappedTripwire(obj, slot);
 #endif
-            // A slot in a survivor copy or a young large object that stays
-            // young goes to H so the merge can rewrite it. For
-            // any other holder (a root, a builder, a hand-over YLOS object)
-            // only the target goes to S.
+            // `slot` still holds the old address after the tenure job has copied the object. If the holder is a
+            // survivor's copy or a young large object that stays young, the slot goes to `H`, and the merge updates
+            // it. Neither holder moves before then, so the slot's address stays good. For any other holder only the
+            // target goes to `S`. The next minor visits the roots, and the builders that are still live, again and
+            // updates them, and the merge updates the slots of a hand-over young large object as it promotes it. A
+            // root's slot must not be kept: it can be a local variable (see the JIT roots in `minorGCRegion`).
             if (col == kColSurv || col == kColYoungYlos) rw.H.push_back(reinterpret_cast<uint64_t*>(&slot));
             else rw.S.push_back(obj);
             return;
         case Role::Age:
 #if ECO_HEAP_VALIDATE
-            regionZappedTripwire(obj, slot);   // HEAP_074
+            regionZappedTripwire(obj, slot);
 #endif
-            // An ageing object stays; it is a mark source of this minor's job
-            // (never a heal slot: a fill-copy holder is found by the mark of
-            // its own target's hand-over).
+            // If this minor hands an extent over, its tenure job starts its mark of the ageing extents from this
+            // object. The slot need not be recorded. If its holder is not a root or a builder and is still live when
+            // the object's extent is handed over, the holder is then in an ageing extent, or is a young large object
+            // of one, and the mark of that job finds the slot.
             rw.SA.push_back(obj);
             return;
         case Role::Retire:
             slot = retarget(slot, resolveRetire(obj, &rw));
             return;
         case Role::Fill:
-            // Already a copy. A root slot can be listed twice (two root sets,
-            // duplicate stack-map slots): its second visit lands here.
+            // The slot has been updated already. One root slot can be listed twice, in two root sets or by two
+            // stack-map records, and its second visit ends here.
             return;
         default:
             regionFatal("TV7: a stale nursery pointer met by the region minor", obj, &slot,
@@ -604,10 +652,15 @@ void NurserySpace::reachYoungLargeR(MinorWorker& w, region::RegionWorker& rw, vo
     {
         std::lock_guard<std::mutex> g(ylos_mu_);
         OldGenSpace::LargeBodyMeta* m = par_oldgen_->youngLargeMeta(obj);
-        if (m == nullptr) return;   // an old object inside the bounding box
+        if (m == nullptr) return;   // An old object inside the bounding box.
         ++w.ylos_reach_calls;
-        // A hand-over member (generation m-k): reached, scanned read-only
-        // (its Hand targets go to S); promoted at the next merge.
+        // The start of the minor gave the members of the hand-over and ageing extents this minor's colour, so that they
+        // are not swept. The two membership tests must therefore come before the colour test, which would take them
+        // for objects already reached.
+        //
+        // A member of the hand-over extent is scanned so that its references into that extent go to `S`. The scan is
+        // expected only to read it. Having been reached, it is recorded as one for the merge of this minor's tenure
+        // job to promote.
         const long k = tw::ylosFind(R.hand_ylos, obj);
         if (k >= 0) {
             if (R.hand_ylos_reached[static_cast<size_t>(k)]) return;
@@ -615,25 +668,29 @@ void NurserySpace::reachYoungLargeR(MinorWorker& w, region::RegionWorker& rw, vo
             ++rw.ylos_handover_reached;
             e = mk::objEntry(obj, kColHandYlos);
         } else if (!R.age_ylos.empty() && tw::ylosFind(R.age_ylos, obj) >= 0) {
-            // An ageing generation's member (coloured by the hand-over
-            // preparation, so this test comes before the colour test): the
-            // job's mark scans it; the pause only records it.
+            // A member of an ageing extent is only recorded here. If this minor's tenure job marks the ageing
+            // extents, that mark scans it.
             rw.SA.push_back(obj);
             return;
         } else {
-            if (m->color == minor_color_) return;   // already reached this minor
+            if (m->color == minor_color_) return;   // Already reached in this minor.
             m->color = minor_color_;
-            Header hv = loadHeaderRelaxed(obj);   // CR-019: whole-word relaxed access (HEAP_062)
+            // The header is read and written as one relaxed atomic word (`loadHeaderRelaxed`), as in the parallel
+            // semi-space minor, where a sweep may read it at the same time without `ylos_mu_`. No sweep runs during
+            // this drain.
+            Header hv = loadHeaderRelaxed(obj);
             if (hv.builder) {
-                e = mk::objEntry(obj, kColBuilder);   // scanned in place every reach
+                e = mk::objEntry(obj, kColBuilder);   // Scanned in place, once per minor. It joins no extent.
             } else {
 #if ECO_HEAP_VALIDATE
                 if (hv.age != 0) regionFatal("a young large object reached first with age != 0", obj, nullptr, hv.age);
 #endif
                 hv.age = 1;
                 storeHeaderRelaxed(obj, hv);
-                m->join_minor = R.minor_seq;          // HEAP_072: this incarnation's generation
-                rw.ylos_gen.push_back(obj);           // joins generation m
+                // `ylos_gen` lists members by address, and a major can free one and its cell be used again. The minor's
+                // number tells the member from a newer object at the same address (`youngLargeMember`).
+                m->join_minor = R.minor_seq;
+                rw.ylos_gen.push_back(obj);
                 w.ylos_young.push_back(obj);
                 e = mk::objEntry(obj, kColYoungYlos);
             }
@@ -664,9 +721,12 @@ void NurserySpace::spineRunR(MinorWorker& w, region::RegionWorker& rw, Cons* pre
             break;
         }
         const Header hd = headerOfWord(hw);
+        // A builder's copy must be scanned as a builder's (`kColBuilder`), and the run scans its copies as survivors'.
         if (hd.tag != Tag_Cons || hd.builder) { evacuateR(w, rw, prev->tail, pcol); break; }
         if (k == MINOR_SPINE_RUN) {
-            pushGreyP(w, mk::objEntry(prev, pcol));   // its scan continues the spine
+            // The scan of the last copy continues the spine. Another thread may steal the entry as soon as it is
+            // shared, so this thread must not touch that copy again.
+            pushGreyP(w, mk::objEntry(prev, pcol));
             ++w.spine_splits;
             truncated = true;
             break;
@@ -681,6 +741,7 @@ void NurserySpace::spineRunR(MinorWorker& w, region::RegionWorker& rw, Cons* pre
         ++k;
     }
     if (needs_heads && k > 0) {
+        // After a truncated run the last copy's head is left to the scan of its entry.
         const size_t m = truncated ? k - 1 : k;
         Cons* c = first;
         for (size_t i = 0; i < m; ++i) {
@@ -697,6 +758,7 @@ void NurserySpace::scanEntryR(MinorWorker& w, uint64_t e) {
     void* obj = mk::entryAddr(e);
     Header* hdr = getHeader(obj);
     if (mk::isChunk(e)) {
+        // The field of a chunk entry is the chunk's number times 8, plus the kind of the object.
         const uint32_t f = mk::entryField(e);
         const uint64_t k = f >> 3;
         const uint32_t col = f & 7;
@@ -728,6 +790,7 @@ void NurserySpace::scanEntryR(MinorWorker& w, uint64_t e) {
             if ((hdr->unboxed & 0x3) != 0) break;
             ListBacking* lb = static_cast<ListBacking*>(obj);
             u32 hi = hdr->size;
+            // Every chunk but the first becomes a grey entry of its own, so that other threads can scan it.
             if (hdr->size - lb->hd > MINOR_CHUNK_ELEMS) {
                 for (uint64_t k = 1; lb->hd + k * MINOR_CHUNK_ELEMS < hdr->size; ++k) {
                     pushGreyP(w, mk::chunkEntry(obj, static_cast<uint32_t>((k << 3) | col)));
@@ -742,6 +805,7 @@ void NurserySpace::scanEntryR(MinorWorker& w, uint64_t e) {
             ElmArray* arr = static_cast<ElmArray*>(obj);
             if ((arr->header.unboxed & 0x3) != 0) break;
             u32 hi = arr->length;
+            // As for a list backing.
             if (arr->length > MINOR_CHUNK_ELEMS) {
                 for (uint64_t k = 1; k * MINOR_CHUNK_ELEMS < arr->length; ++k) {
                     pushGreyP(w, mk::chunkEntry(obj, static_cast<uint32_t>((k << 3) | col)));
@@ -760,7 +824,7 @@ void NurserySpace::scanEntryR(MinorWorker& w, uint64_t e) {
 // TLA-REGION(NR.scanEntryR) end
 
 // ---------------------------------------------------------------------------
-// The region minor (P§3.5)
+// The region minor
 // ---------------------------------------------------------------------------
 
 // TLA-REGION(NR.minorGCRegion) begin
@@ -777,7 +841,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     R.in_minor = true;
 #if ECO_HEAP_VALIDATE
     in_minor_gc_ = true;
-    // Pre-walk of eden (region form of preEvacuationFromSpaceWalk).
+    // Eden is checked before anything is copied, so that a corrupt object is reported where the mutator left it.
     for (char* p = R.eden_base; p < bump_.ptr;) {
         const Header* h = getHeader(p);
         const size_t sz = getObjectSize(p);
@@ -819,15 +883,15 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     ++R.minor_seq;
     ++R.rs.minors;
 
-    // ---- assign this minor's roles ----
+    // ---- Roles, as the file comment gives them ----
     R.fill = R.hand = R.retire = R.prev = -1;
     unsigned nonfree = 0;
     for (unsigned u = 0; u < R.n_surv; ++u) {
         const int i = static_cast<int>(u);
         switch (R.x[u].state) {
             case region::XState::Young:
-                if (R.x[u].age == R.tenure_age) R.hand = i;   // G_{m-k}
-                if (R.x[u].age == 1) R.prev = i;              // G_{m-1}: its builders
+                if (R.x[u].age == R.tenure_age) R.hand = i;
+                if (R.x[u].age == 1) R.prev = i;              // Its builders are copied like eden.
                 ++nonfree;
                 break;
             case region::XState::Tenuring: R.retire = i; ++nonfree; break;
@@ -846,21 +910,23 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     R.bld_bottom.store(R.fill_end, std::memory_order_relaxed);
     R.rebuildRoles(true);
 
-    // ---- hand-over preparation ----
+    // ---- Large bodies and young large objects of the extents that stay in place ----
+    // This minor does not visit most of the objects in the Hand and Age extents, so it would not find what they keep
+    // alive outside the nursery. The large bodies and young large objects that the extents list are therefore given
+    // this minor's colour here, so that `sweepNurseryLargeBodies` leaves them alone at the end of this minor.
     R.hand_ylos.clear();
     R.hand_ylos_reached.clear();
     if (R.hand >= 0) {
         region::Extent& Hx = R.x[R.hand];
-        // lb_bodies names bodies by ADDRESS; a major may have freed one and a YLOS
-        // may sit at its cell now: markLargeBodySeen colours kind-0 entries only
-        // (HEAP_072 amended, CR-037), so that YLOS is reached and scanned as young.
+        // `lb_bodies` lists bodies by address. A major may have freed one, and a young large object may now be in its
+        // cell. `markLargeBodySeen` leaves such an object alone. With this minor's colour it would be taken for one
+        // already reached, and its references would not be scanned.
         if (!test_no_body_remark_) {
             for (const HPointer& b : Hx.lb_bodies) oldgen.markLargeBodySeen(b, minor_color_);
         }
         for (void* y : Hx.ylos_gen) {
-            // Freed by a major in between (dead): gone from the index, or its
-            // cell reused by a newer YLOS object (HEAP_072), which is NOT a
-            // generation member and must be reached and scanned as young.
+            // Null if a major has freed the member. A newer young large object may then have the same address. It does
+            // not belong to this extent, and must be reached and scanned as any other.
             OldGenSpace::LargeBodyMeta* m = oldgen.youngLargeMember(y, Hx.gen_minor);
             if (m == nullptr) continue;
             m->color = minor_color_;
@@ -871,20 +937,17 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
                   [](const tw::YlosEntry& a, const tw::YlosEntry& b) { return a.obj < b.obj; });
         R.hand_ylos_reached.assign(R.hand_ylos.size(), 0);
     }
-    // The ageing generations keep their large bodies and YLOS
-    // objects until their own hand-over (re-coloured every minor; the sweep
-    // frees neither), and their YLOS members form this minor's age snapshot.
+    // The same for the Age extents. This is repeated at every minor until they are handed over.
     R.age_ylos.clear();
     for (unsigned u = 0; u < R.n_surv; ++u) {
         const int i = static_cast<int>(u);
         region::Extent& Ax = R.x[u];
         if (Ax.state != region::XState::Young || i == R.hand) continue;
-        // As at the hand-over: kind-0 (body) entries only (CR-037, HEAP_072).
         if (!test_no_body_remark_) {
             for (const HPointer& b : Ax.lb_bodies) oldgen.markLargeBodySeen(b, minor_color_);
         }
         for (void* y : Ax.ylos_gen) {
-            OldGenSpace::LargeBodyMeta* m = oldgen.youngLargeMember(y, Ax.gen_minor);   // HEAP_072
+            OldGenSpace::LargeBodyMeta* m = oldgen.youngLargeMember(y, Ax.gen_minor);
             if (m == nullptr) continue;
             m->color = minor_color_;
             R.age_ylos.push_back(tw::YlosEntry{static_cast<const char*>(y),
@@ -894,8 +957,10 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     std::sort(R.age_ylos.begin(), R.age_ylos.end(),
               [](const tw::YlosEntry& a, const tw::YlosEntry& b) { return a.obj < b.obj; });
 
-    // ---- worker count: one unless eden + PrevBuilders bytes are enough and
-    // the fill holds them with an estimate of LAB waste ----
+    // ---- The number of workers ---- `minorThreads()`, but one if the space to be collected holds less than
+    // `minor_parallel_min_bytes`, dead objects included, or if the fill might not have room for all of them together
+    // with the most that the LABs can waste. `chooseMinorWorkers` explains the bound. Builders do not go through a
+    // LAB, but they take room in the same extent, so they are counted.
     const size_t eden_bytes = static_cast<size_t>(bump_.ptr - R.eden_base);
     const size_t hb_bytes = R.prev >= 0 ? R.x[R.prev].bld_bytes : 0;
     const size_t s_in = eden_bytes + hb_bytes;
@@ -922,8 +987,9 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
         R.rw[i].reset();
     }
 
-    // A lazy-sweep slice before the drain: sweep_work_budget /
-    // minor_sweep_divisor per object in last_minor_promoted_.
+    // If the old generation is being swept, one slice of the sweep is done here, before the copying starts. The
+    // serial semi-space minor sweeps as it promotes. This minor promotes nothing, so its slice is sized by the number
+    // of objects that the last merged tenure job promoted.
     if (oldgen.gc_phase_ == GCPhase::Sweeping) {
         const size_t d = oldgen.config_->minor_sweep_divisor;
         const size_t per = (d == 0) ? 0 : oldgen.config_->sweep_work_budget / d;
@@ -931,8 +997,9 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
         if (budget > 0) oldgen.lazySweep(NUM_SIZE_CLASSES, budget);
     }
 
-    // The fill: LABs at the base; with one worker a single LAB of the whole
-    // extent and no direct claims (no fillers: exact).
+    // Survivors are taken from the whole extent, although builders are taken from its other end. That the two have not
+    // met is checked once the LABs are closed. A lone worker's LAB is the whole extent, and no object bypasses it for
+    // its size, so no LAB is ever retired and no filler is left among the copies.
     if (n == 1) {
         tospace_.reset(R.fill_base, R.fill_end, R.set.capacity);
         tospace_.direct_min = SIZE_MAX;
@@ -944,7 +1011,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     if (T) rec->par_sweep_ns = lap();
 #endif
 
-    // ---- roots, serial on worker 0, in the semi-space minor's order ----
+    // ---- The roots, on this thread alone as worker 0, in the order of the semi-space minor ----
     MinorWorker& w0 = *minor_workers_[0];
     region::RegionWorker& rw0 = R.rw[0];
     for (HPointer* root : root_set.getRoots()) evacuateR(w0, rw0, *root, kColRoot);
@@ -952,11 +1019,13 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     for (uint64_t* root : root_set.getJitRoots()) {
         const uint64_t raw = *root;
         if (isConstantBits(raw) || raw == 0) continue;
-        // A tagged word (HEAP_086) is decoded to its address for the range test, and keeps its tag.
+        // The word may carry a constructor index above its address. The range test needs the address alone, and
+        // `evacuateR` keeps the index.
         char* p = static_cast<char*>(hpToAddr(hpFromBits(raw)));
         if (p < heap_base_ || p >= heap_base_ + heap_reserved_) continue;
         HPointer hp = hpFromBits(raw);
-        evacuateR(w0, rw0, hp, kColRoot);   // a Hand target stays (S holds it)
+        // `hp` is a local copy. That is safe because `evacuateR` keeps no slot of a root (`kColRoot`).
+        evacuateR(w0, rw0, hp, kColRoot);
         *root = hpBits(hp);
     }
     for (const auto& range : root_set.getStackRootRanges()) {
@@ -981,7 +1050,11 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     }
 #endif
 
-    // ---- distribute + drain ----
+    // ---- The drain ----
+    // Worker 0's private entries are dealt round-robin. Any it has already shared stay in its deque. This thread may
+    // push to the other workers' deques because no other thread uses them until the run below starts. With more than
+    // one worker, `GCMarkGang::run` posts the run under the gang's lock, and that makes the pushes visible to the
+    // members. This thread takes part as member 0, and `run` returns when every member has.
     {
         std::vector<uint64_t> greys;
         greys.swap(w0.stack);
@@ -1014,7 +1087,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
         w.deque.reset();
     }
 
-    // ---- close the LABs ----
+    // ---- Closing the LABs ----
     uint64_t filler = 0;
     {
         minorwork::Lab labs[OldGenSpace::kMaxMinorWorkers];
@@ -1027,7 +1100,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     if (top > bld_lo) regionFatal("the fill overflowed: survivors collided with the builder area", top, bld_lo);
     copy_ptr_ = top;
 
-    // ---- merge the workers' results, in worker order ----
+    // ---- Merging what the workers recorded, in worker order ----
     std::vector<void*> S_all;
     std::vector<uint64_t*> H_all;
     std::vector<void*> SA_all;
@@ -1065,6 +1138,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
         p.idle_sleeps += w.ctr.idle_sleeps;
 #endif
     }
+    // Not done by the workers themselves, because `markLargeBodySeen` takes no lock.
     for (unsigned i = 0; i < n; ++i)
         for (const HPointer& b : minor_workers_[i]->lb_seen) oldgen.markLargeBodySeen(b, minor_color_);
     F.surv_top = top;
@@ -1095,8 +1169,10 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     }
 #endif
 #if ECO_HEAP_VALIDATE
-    // PM1/PM3 over the fill, and PM2: no copy points into eden, the previous
-    // fill's builder area, the retiring extent, or a Stale address.
+    // Walks the fill. The messages name three checks. PM1: there are as many objects as the workers counted. PM2: no
+    // copy refers to eden, the previous fill's builder area, the retiring extent or an unused part of the nursery.
+    // PM3: the survivor part parses from object to object, and its filler bytes are those counted. The others check
+    // that the survivor part holds no builder and only objects of age 1, and the builder area only builders of age 0.
     {
         uint64_t objs = 0, fill_seen = 0;
         auto checkChildren = [&](char* p) {
@@ -1149,11 +1225,11 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     }
 #endif
 
-    // ---- epilogue ----
-    checkAndGrow();   // -> regionCheckAndGrow (S_m / capacity)
+    // ---- The end of the minor ----
+    checkAndGrow();   // Compares `S_m`, set above, with the capacity.
 
-    // Free the retiring extent (G_{m-k-1}). The drain has already resolved
-    // every reference into it that it met, the last reads of its shadow.
+    // The retiring extent becomes Free. The roots and the drain have redirected every reference into it that they met,
+    // and nothing reads its shadow for this use of the extent again.
     if (R.retire >= 0) {
         region::Extent& Xr = R.x[R.retire];
 #if ECO_HEAP_VALIDATE
@@ -1164,7 +1240,11 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
         Xr.state = region::XState::Free;
     }
 
-    // Eden: flip to the other eden, leaving this one unused for a minor, or reuse in place.
+    // With eden flip the other eden takes over, and this one stays unused until the end of the next minor, so that a
+    // stale reference into it can be caught. Without it the same eden is used again. New objects are placed over
+    // whatever was left there, unless the environment asks for zeroes (`ECO_NURSERY_BULK_CLEAR`), which are written
+    // as far as that eden has been used, or in validate builds for poison (`ECO_NURSERY_POISON`), which takes
+    // precedence.
     {
 #if ENABLE_GC_STATS
         const uint64_t tz = GCStats::nowSinceProcessStartNs();
@@ -1203,7 +1283,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
 #endif
     }
 
-    // endMinor: Fill -> Young(1), Age: age + 1, Hand -> Tenuring, Retire -> Free.
+    // The Hand and Age extents move on, as the file comment gives it. The fill's state is still Free here.
     for (unsigned u = 0; u < R.n_surv; ++u) {
         const int i = static_cast<int>(u);
         region::Extent& X = R.x[u];
@@ -1234,7 +1314,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
     bump_.end = computeAllocEnd();
 #if ECO_HEAP_VALIDATE
     in_minor_gc_ = false;
-    regionEndMinorValidate(oldgen);   // TV2 on the new Tenuring extent, old-gen walk
+    regionEndMinorValidate(oldgen);
 #endif
 #if P1_CENSUS_COMPILED
     if (censusEnabled()) censusRecordRegion(oldgen);
@@ -1260,6 +1340,7 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
 #if ENABLE_GC_PHASE_TIMERS
     const uint64_t t_lb = T ? GCStats::nowSinceProcessStartNs() : 0;
 #endif
+    // This must come after every stamp of this minor's colour, the last of which are made in the merge of `lb_seen`.
     oldgen.sweepNurseryLargeBodies(minor_color_);
 #if ECO_HEAP_VALIDATE
     validateYoungLarge(oldgen);
@@ -1279,16 +1360,14 @@ void NurserySpace::minorGCRegion(OldGenSpace& oldgen, const StackMapRoots& stack
 // TLA-REGION(NR.minorGCRegion) end
 
 #if ECO_HEAP_VALIDATE
-// TV2: hand-over closure. Every child of every object in the new Tenuring
-// extent's survivor part is in that part or outside the region nursery.
-// TV2Y covers the Young extents. On every 64th call, HEAP_005: no marked
-// object in a uniform old-generation block points into the region nursery.
+// The messages name three checks, made in this order. TV2Y covers the Young extents, TV2 the Tenuring extent, and
+// HEAP_005 the old generation. The objects of each that are walked must also pass `validateCanonicalKinds`.
 void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
     RegionState& R = *rg_;
-    // TV2Y: every non-free object of a Young extent points,
-    // inside the slot block, only into a Young or Tenuring survivor part or the
-    // Fresh builder area: a dead ageing object is zapped at the merge after
-    // the hand-over that found it dead, before it can hold a retired address.
+    // TV2Y: within the nursery, an object of a Young extent refers only to the survivor part of a Young or Tenuring
+    // extent, or to the builder area of the Young extent of age 1. That holds for dead objects too. One that the ageing
+    // mark of a tenure job found dead is made a filler when the job is merged, which is before the extent that the job
+    // tenured is freed.
     auto youngOk = [&](const char* c) {
         const int j = R.extentOf(c);
         if (j < 0) return false;
@@ -1304,7 +1383,7 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
             for (char* p = lo; p < hi;) {
                 const size_t sz = getObjectSize(p);
                 if (getHeader(p)->tag != Tag_Free) {
-                    validateCanonicalKinds(p, "region minor (young survivor)");   // G1
+                    validateCanonicalKinds(p, "region minor (young survivor)");
                     forEachChildSlot(p, [&](HPointer& hp) {
                         if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                         char* c = static_cast<char*>(Allocator::fromPointerRaw(hp));
@@ -1322,13 +1401,14 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
         check(X.base, X.surv_top);
         if (X.age == 1) check(X.bld_lo, X.bld_hi);
     }
+    // TV2: within the nursery, a survivor in the Tenuring extent refers only to survivors in the same extent.
     for (unsigned i = 0; i < R.n_surv; ++i) {
         region::Extent& X = R.x[i];
         if (X.state != region::XState::Tenuring) continue;
         for (char* p = X.base; p < X.surv_top;) {
             const size_t sz = getObjectSize(p);
             if (getHeader(p)->tag != Tag_Free) {
-                validateCanonicalKinds(p, "region minor (tenuring survivor)");   // G1
+                validateCanonicalKinds(p, "region minor (tenuring survivor)");
                 forEachChildSlot(p, [&](HPointer& hp) {
                     if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                     char* c = static_cast<char*>(Allocator::fromPointerRaw(hp));
@@ -1344,24 +1424,26 @@ void NurserySpace::regionEndMinorValidate(OldGenSpace& oldgen) {
             p += sz;
         }
     }
-    // HEAP_005 over the old gen (every 64th minor: the walk is O(old gen)).
+    // Apart from what is skipped below, no marked object in a uniform old-generation block refers to the nursery's
+    // memory. The walk covers the old generation, so it is made only on every 64th call, counted over the whole
+    // process.
     static uint64_t tick = 0;
     if ((++tick & 63) != 0) return;
     oldgen.syncCursorLiveBytes();
     for (size_t pos = 0; pos < oldgen.blocks_.size(); ++pos) {
         const BlockId id = oldgen.blocks_.idAt(pos);
         const BlockInfo& blk = oldgen.blocks_.info(id);
-        if (blk.alloc_state == OldGenSpace::kAllocTenure) continue;   // a running job's copies
+        if (blk.alloc_state == OldGenSpace::kAllocTenure) continue;   // Granted to a tenure job.
         const bool uniform = !blk.is_large && blk.size_class < oldgen.num_size_classes_;
-        if (!uniform) continue;   // mixed blocks: header parse is unsafe mid-sweep
+        if (!uniform) continue;   // Parsing a mixed block header by header is not safe during a sweep.
         const size_t cell = OldGenSpace::classToSize(blk.size_class);
         for (char* p = blk.start; p + cell <= blk.end_of_objects; p += cell) {
             if (!oldgen.isMarkedInBlockRelaxed(id, p)) continue;
             uint64_t raw;
             std::memcpy(&raw, p, sizeof(raw));
             if (raw == 0 || getHeader(p)->tag >= Tag_Forward) continue;
-            if (oldgen.youngLargeMeta(p) != nullptr) continue;   // young (YLOS)
-            // G1 (HEAP_046), over the old generation; its children are old too (HEAP_005, below).
+            if (oldgen.youngLargeMeta(p) != nullptr) continue;   // A young large object may refer to the nursery.
+            // Children in the nursery are not read by this check. The walk below aborts at them.
             validateCanonicalKinds(p, "region minor (old gen, every 64th)",
                                    [&](const void* c) { return !R.contains(static_cast<const char*>(c)); });
             forEachChildSlot(p, [&](HPointer& hp) {

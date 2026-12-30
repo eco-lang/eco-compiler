@@ -2,33 +2,39 @@ module SourceIR.KernelIntrinsicCases exposing (expectSuite)
 
 {-| Programs that refer to `Elm.Kernel.*` names directly, most of them in a
 call, so that a compiler stage given them meets each kernel reference with no
-elm/core wrapper in between.
+elm/core wrapper in between. The test pipeline has no bodies for most library
+functions, so a program that calls elm/core instead brings few kernel
+references to the later stages, and a kernel or an argument type they handle
+wrongly could go unnoticed.
 
 A kernel function is one the runtime implements rather than Elm code. A program
 names it by a qualified name whose module is a kernel module, such as
 `Elm.Kernel.Basics.add`. Canonicalization turns such a name into a kernel
 reference only in a module of a kernel package, one authored by `elm`,
 `elm-explorations` or `eco`; anywhere else the name is reported as not found.
-It does not check that the name exists (`findVarQual`), and for some names
+(`TestLogic.TestPipeline` compiles these programs as modules of `eco/example`.)
+Canonicalization does not check that the name exists (`findVarQual`), and for some names
 used here `elm-kernel` exports no function and there is no intrinsic:
-`Basics.identity`, `always` and `clamp`;
+`Basics.identity`, `always`, `clamp` and `logBase`;
 `List.map`, `foldl`, `foldr`, `singleton`, `length` and `range`; and every
 `Tuple` name. Their cases exercise only the compiler's handling of the
 reference.
 
-For the kernel modules `Basics`, `Bitwise`, `Utils`, `JsArray`, `List`, `Char`
-and `String`, the MLIR back end may emit a call as an inline operation, an
-_intrinsic_, instead of a call into the kernel, choosing by the argument and
-result types (`Compiler.IR.Kernel.Intrinsics.kernelIntrinsicOn`). Because the
-choice depends on those types, many functions here are called once with `Int`
-and once with `Float` arguments.
+For some functions of the kernel modules `Basics`, `Bitwise`, `Utils`,
+`JsArray`, `List`, `Char` and `String`, among others, the MLIR back end may emit
+a call as an inline operation, an _intrinsic_, instead of a call into the
+kernel, choosing by the argument and result types
+(`Compiler.IR.Kernel.Intrinsics.kernelIntrinsicOn`). Because the choice
+depends on those types, many functions here are called once with `Int` and once
+with `Float` arguments.
 
 Each case is a module built by `makeKernelModule`: a module named `Test` whose
-one top-level value, `testValue`, has no annotation and is defined as the kernel
-reference or call. The type checker leaves a kernel reference unconstrained
-unless it has a row in `Compiler.Type.KernelIntrinsics`, and none of the kernels
-called here has one, so the type checker does not check the arguments against
-the kernel's real type. Some arguments would be wrong in a running program:
+one top-level value, `testValue`, has no annotation. In most cases it is defined
+as the kernel reference or call itself. The type checker leaves a kernel
+reference unconstrained unless it has a row in
+`Compiler.Type.KernelIntrinsics`, and none of the kernels called here has one,
+so the type checker does not check the arguments against the kernel's real type.
+Some arguments would be wrong in a running program:
 `JsArray.unsafeSet` writes index 0 of the empty array, and the `Bytes.encode`
 and `Bytes.decode` cases pass `Int` literals where the kernels take an encoder,
 a decoder and bytes.
@@ -66,8 +72,8 @@ cases, by group:
     and `Char.toCode` applied to the result of `Char.fromCode`.
   - `Char.toCode`, `Char.fromCode`, `Utils.compare` and `Utils.lt` applied to
     a lambda's argument inside `List.map` over a list of `Char` (or, for
-    `fromCode`, `Int`) literals, so that the `Char` operand is not a constant
-    and the back end cannot fold the op away.
+    `fromCode`, `Int`) literals, so that the operand is not a constant and
+    the back end cannot fold the op away.
   - `Bytes.encode` and `Bytes.decode` on `Int` literals.
   - `Debug.log` with a `String` tag on a unit value and on a record, so that
     the kernel's result is a unit and a record, and on an `Int`, and
@@ -622,7 +628,7 @@ stringCases expectFn =
     ]
 
 
-{-| Returns the cases whose `Char` kernel takes a lambda's argument, as
+{-| Returns the cases whose kernel takes a lambda's argument, as
 `List.map (\c -> op c ...) items`: `Char.toCode` and `Char.fromCode`, and
 `Utils.compare` and `Utils.lt` against `'m'`.
 -}

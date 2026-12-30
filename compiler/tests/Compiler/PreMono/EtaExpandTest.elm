@@ -79,7 +79,7 @@ What the tests establish:
   - For `d = 5`, with `d : Int`, `noSpine` is exactly one more than for the
     same fixture without `d` (`testValue : Int` is itself declined as
     `noSpine`), and the body of `d` is not a lambda.
-  - On `chainModule`'s graph, `kernelAlias` is exactly 2, the harness's two
+  - On the first test's fixture, `kernelAlias` is exactly 2, the harness's two
     kernel-alias nodes, and both still have a bare `VarKernel` body after the
     pass.
   - For `mkU8 = U8` and `mkU32 = U32`, two constructors of a custom type,
@@ -92,9 +92,10 @@ What the tests establish:
     otherwise equal metrics.
 
 Among what is not tested: a kernel alias written in the fixture itself; that a
-declined tail-recursive definition's body is
-unchanged; the `etaOnly` allow-list; recursive values in a `Cycle`; and whether
-the expanded graph can still be monomorphized.
+declined tail-recursive definition's body is unchanged; the `etaOnly`
+allow-list; recursive values in a `Cycle`; the limit on how many parameters an
+expansion may reach, which `Compiler.PreMono.EtaExpandStageCapTest` covers; and
+whether the expanded graph can still be monomorphized.
 
 -}
 
@@ -268,8 +269,7 @@ continuationSuite =
 {-| The tests of the recursive definitions. For `sequenceModule`, `cycleDefs`
 is above zero, the `Cycle`'s `case` has a `jumps` entry, and in its function
 definitions every `andThen` call has three arguments and every `pure` and
-`sequence` call two. For `tailDefModule`,
-`tailDef` is above zero.
+`sequence` call two. For `tailDefModule`, `tailDef` is above zero.
 -}
 cycleSuite : Test
 cycleSuite =
@@ -379,8 +379,8 @@ gateSuite =
 `noSpine` is one more than for `noSpineControlModule`, which lacks only `d`,
 and the body of `d` is not a lambda. For `chainModule`, `kernelAlias` is
 exactly 2, the harness's two kernel-alias nodes, and both nodes still have a
-bare `VarKernel` body after the pass. For `ctorAliasModule`, `ctorAlias` is at least 2, and neither the body of
-`mkU8` nor that of `mkU32` is a lambda.
+bare `VarKernel` body after the pass. For `ctorAliasModule`, `ctorAlias` is at
+least 2, and neither the body of `mkU8` nor that of `mkU32` is a lambda.
 -}
 scopeSuite : Test
 scopeSuite =
@@ -424,9 +424,9 @@ scopeSuite =
         , Test.test "a constructor alias is refused (ctorAlias)" <|
             \_ ->
                 -- `mkU8 = U8` has the shape of elm/bytes' `unsignedInt8 = U8`.
-                -- Expanding a bare constructor gains no arity, and the pass
-                -- leaves it alone so that passes recognising a call by the
-                -- global's name, such as bytes fusion, still see it.
+                -- Expanding a bare constructor is not expected to gain anything,
+                -- and the pass leaves it alone so that passes recognising a call
+                -- by the global's name, such as bytes fusion, still see it.
                 withMetrics ctorAliasModule
                     (\m ->
                         if m.ctorAlias >= 2 then
@@ -808,7 +808,7 @@ children expr =
         TOpt.If branches final _ ->
             List.concatMap (\( c, t ) -> [ c, t ]) branches ++ [ final ]
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ bound _ ->
                     [ bound ]

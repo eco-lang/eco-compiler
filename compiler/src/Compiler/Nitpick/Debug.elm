@@ -1,16 +1,18 @@
 module Compiler.Nitpick.Debug exposing (hasDebugUses, typedDebugModules)
 
-{-| Finds whether a module uses `Debug`, so that a build which forbids `Debug`
-can reject it.
+{-| Finds the modules that use `Debug`, so that a build which forbids it can
+reject them.
 
-A use of a `Debug` function survives optimization as a `VarDebug` expression
-(see `Compiler.IR.Optimized` and `Compiler.IR.Typed.Optimized`). `hasDebugUses`
-searches one module's erased local graph for such an expression, for the
-JavaScript path; `typedDebugModules` searches the typed graph the native path
-builds, whose erased graphs are stubs. Both look looking inside every definition, port, recursive
-group, nested expression and pattern-match decision tree. Nothing else counts:
-kernel references, shaders and the nodes that carry no expression are never
-reported.
+In an optimized graph, a reference that another module makes to a value of
+`Debug` is a `VarDebug` expression (see `Compiler.IR.Optimized` and
+`Compiler.IR.Typed.Optimized`). `hasDebugUses` searches the erased graph of one
+module for one, and `typedDebugModules` the typed graph of a whole program. Both
+search the code of definitions and recursive groups, with the expressions nested
+in it. An erased port node holds its decoder or encoder, which is searched too;
+a typed port node holds no code.
+
+Only a `VarDebug` counts. A reference to a kernel function does not, whatever
+the function does.
 
 
 # Detection
@@ -34,8 +36,8 @@ import Maybe.Extra as Maybe
 -- ====== HAS DEBUG USES ======
 
 
-{-| Returns whether any node of the module's local graph contains a `VarDebug`
-expression, that is, a use of any `Debug` function.
+{-| Returns whether any node of the module's graph contains a `VarDebug`
+expression.
 -}
 hasDebugUses : Opt.LocalGraph -> Bool
 hasDebugUses (Opt.LocalGraph _ graph _) =
@@ -43,8 +45,8 @@ hasDebugUses (Opt.LocalGraph _ graph _) =
 
 
 {-| Returns whether a graph node contains a `VarDebug` expression. Constructor,
-enum, box, link, effect manager and kernel nodes hold no expression and are
-always `False`.
+enum, box, link, effect manager and kernel nodes hold no expression, so they
+give `False`.
 -}
 nodeHasDebug : Opt.Node -> Bool
 nodeHasDebug node =
@@ -83,8 +85,8 @@ nodeHasDebug node =
             hasDebug expr
 
 
-{-| Returns whether an expression contains a `VarDebug` anywhere inside it.
-A shader is never searched.
+{-| Returns whether an expression is a `VarDebug` or has one among the
+expressions nested in it.
 -}
 hasDebug : Opt.Expr -> Bool
 hasDebug expression =
@@ -216,10 +218,9 @@ deciderHasDebug decider =
 -- ====== TYPED GRAPHS ======
 
 
-{-| Returns, sorted and without repeats, the modules of package `pkg` (the
-project being built) whose nodes in the typed global graph contain a `VarDebug`
-expression. Nodes of other packages, the dependencies, are not searched, as
-`hasDebugUses`' callers do not search them either.
+{-| Returns the names of the modules of package `pkg` that have a node in the
+graph containing a `VarDebug` expression, sorted and without repeats. Nodes of
+other packages are not searched.
 -}
 typedDebugModules : Pkg.Name -> TOpt.GlobalGraph id -> List ModuleName.Raw
 typedDebugModules pkg (TOpt.GlobalGraph nodes _ _ _) =
@@ -237,7 +238,7 @@ typedDebugModules pkg (TOpt.GlobalGraph nodes _ _ _) =
 
 
 {-| Returns whether a typed graph node contains a `VarDebug` expression. Nodes
-that carry no expression are always `False`.
+that carry no expression, ports among them, give `False`.
 -}
 typedNodeHasDebug : TOpt.Node id -> Bool
 typedNodeHasDebug node =
@@ -273,8 +274,8 @@ typedNodeHasDebug node =
             False
 
 
-{-| Returns whether a typed expression contains a `VarDebug` anywhere inside
-it. A shader is never searched.
+{-| Returns whether a typed expression is a `VarDebug` or has one among the
+expressions nested in it.
 -}
 typedHasDebug : TOpt.Expr id -> Bool
 typedHasDebug expression =
@@ -336,7 +337,7 @@ typedHasDebug expression =
         TOpt.If conds finally _ ->
             List.any (\( c, e ) -> typedHasDebug c || typedHasDebug e) conds || typedHasDebug finally
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             typedDefHasDebug def || typedHasDebug body
 
         TOpt.Destruct _ expr _ ->

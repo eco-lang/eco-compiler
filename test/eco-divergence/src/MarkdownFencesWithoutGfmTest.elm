@@ -1,8 +1,12 @@
 module MarkdownFencesWithoutGfmTest exposing (main)
 
-{-| A fenced code block with `githubFlavored = Nothing` (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked knows fences only in its GFM mode and reads the fence as a code span; CommonMark (md4c, commonmark-java) always has fenced code blocks.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| A fenced code block is recognised natively and on the JVM even with `githubFlavored = Nothing`,
+because fences are part of CommonMark, which eco's renderers there follow. `marked` knows fences
+only in its GitHub-flavoured mode, and here reads the fence as a code span.
+
+The DIVERGENCE line is what `marked`, the package's JavaScript renderer, gives for the same text, in
+the form of the CHECK line. test/scripts/marked-reference.js prints it without the outer `<div>`.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p><code>code</code></p>\n</div>
@@ -16,6 +20,8 @@ import Stream
 import System
 
 
+{-| Plain Markdown, with the GitHub-flavoured mode off, which is what this test is about.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Nothing

@@ -69,8 +69,8 @@ placeholders (`eco.allocate*`, `eco.incref`, ...) are never compiler output and 
 | `func.func` | `is_kernel`, `eco.caf_memo` | binding, memo |
 
 Known and ignored: `eco.shadow_roots`, `eco.gc_leaf`, `eco.list_chunks`, `eco.logical_*_types`,
-`eco.flags_type` (flags reach the runtime through `@__eco_register_ports`); other function attributes
-draw one warning each. `slot_kinds` is verified by the eco verifier, not consulted.
+`eco.ordinary_maybes` (only the native kernels need the short forms), `eco.flags_type` (flags reach the
+runtime through `@__eco_register_ports`); other function attributes draw one warning each. `slot_kinds` is verified by the eco verifier, not consulted.
 
 ### 1.4 Semantics reproduced bit for bit
 

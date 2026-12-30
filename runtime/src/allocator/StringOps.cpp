@@ -16,11 +16,7 @@ namespace Elm {
 namespace StringOps {
 
 // ============================================================================
-// Constructors of the forms, and flattening
-// ============================================================================
-
-// ============================================================================
-// Hashes given at build (StringOps.hpp; plans/hash-reuse-explicit-vs-cached.md §4.1.5 policies 3 and 4)
+// Hash states given when a String is built
 // ============================================================================
 
 BuildHashConfig& buildHashConfig() {
@@ -44,8 +40,8 @@ u32 partRaw(void* s, BuildHashing& bh) {
         if (v != 0) return v;
     }
     if (n < kStringHashSlotMinUnits) {
-        // A short part: hashed directly, within the budget. A short slice, view or rope has a slot,
-        // which is filled too (a content-determined write, HEAP_088).
+        // A short slice, view or rope has a slot, and so may a short leaf. Filling it is safe although the String is
+        // not new, because the state depends only on the units.
         if (n > bh.budget) return 0;
         bh.budget -= n;
         bh.hashed += n;
@@ -54,8 +50,7 @@ u32 partRaw(void* s, BuildHashing& bh) {
         return v;
     }
     if (!bh.hashUnknown) return 0;
-    // A long part with an empty slot: hashed, and its slot filled, so that the next build from it reads
-    // nothing (a content-determined write after publication, HEAP_088's exception to P1).
+    // `stringRaw` fills the slot too, so that the next build from this part need not read its units.
     bh.hashed += n;
     return stringRaw(s);
 }
@@ -66,13 +61,12 @@ void ComposeCheck::add(void* s, const BuildHashConfig& hc) {
     const u32 n = h->size;
     if (n == 0) return;
     if (n < kStringHashSlotMinUnits) {
-        // A short String may have a filled slot (a slice, view or rope, or a flat String with
-        // `kHashSlotFlag`); `slotRaw` is 0 for one without a slot.
+        // `slotRaw` is 0 for a String without a slot. A short slice, view, rope or large String has one, and so does
+        // a short leaf whose header has `kHashSlotFlag`.
         if (slotRaw(s) != 0) {
             anchors++;
         } else {
             shortUnits += n;
-            // Over the budget: nothing will compose, so the caller stops adding parts.
             if (shortUnits > hc.shortBudget) blocked = true;
         }
     } else {
@@ -93,6 +87,10 @@ HPointer giveBuiltHash(HPointer r, u32 raw, int site, u64 hashed) {
     return r;
 }
 
+// ============================================================================
+// Constructors of the forms, and flattening
+// ============================================================================
+
 HPointer makeLeafFromBuffer(const u16* data, u32 len) {
     if (len == 0) return alloc::emptyString();
     return alloc::allocString(data, len);
@@ -104,8 +102,8 @@ HPointer makeSlice(HPointer base, u32 offset, u32 len) {
     size_t total_size = sizeof(ElmStringSlice);
     total_size = (total_size + 7) & ~7;
 
-    // eco_alloc_with_roots keeps `base` alive through roots[] and updates it there if a
-    // collection moves it.
+    // If the allocation collects, `eco_alloc_with_roots` keeps `base` alive and corrects it in `roots`, so `base` is
+    // read back from there. `makeRope` and `makeUtf8View` do the same.
     uint64_t roots[1];
     std::memcpy(&roots[0], &base, sizeof(base));
 
@@ -125,7 +123,6 @@ HPointer appendRope(HPointer a, HPointer b) {
     const u32 lb = static_cast<Header*>(bo)->size;
     auto isRope = [](void* o) { return static_cast<Header*>(o)->tag == Tag_StringRope; };
 
-    // A short `b` joins `a`'s right leaf.
     if (lb <= kRopeLeafMergeMax && isRope(ao)) {
         ElmStringRope* r = static_cast<ElmStringRope*>(ao);
         HPointer left = r->left;
@@ -136,7 +133,6 @@ HPointer appendRope(HPointer a, HPointer b) {
             return makeRope(left, leaf);
         }
     }
-    // A short `a` joins `b`'s left leaf.
     if (la <= kRopeLeafMergeMax && isRope(bo)) {
         ElmStringRope* r = static_cast<ElmStringRope*>(bo);
         HPointer right = r->right;
@@ -166,8 +162,7 @@ HPointer makeRope(HPointer left, HPointer right) {
     if (leftLen == 0) return right;
     if (rightLen == 0) return left;
 
-    // Read the children's heights and leaf counts before allocating, while the resolved pointers
-    // are still valid.
+    // The heights and leaf counts are read before the allocation, while the words are still current.
     auto heightLeafOf = [&](HPointer hp) -> std::pair<u32, u32> {
         if (alloc::isEmbeddedConstant(hp)) return {0, 0};
         void* obj = Allocator::resolveFast(hp);
@@ -185,8 +180,8 @@ HPointer makeRope(HPointer left, HPointer right) {
     u32 newHeight = std::min<u32>(1 + std::max(lh, rh), kRopeHeightMax);
     u32 newLeafCount = lc + rc;
 
-    // The rope's raw state from its children's when both are known (policy 4). A long child is never read
-    // here: a rope exists so as not to copy it.
+    // Whatever the configuration says, a long child is never hashed here: a rope is meant to cost little however long
+    // its children are.
     u32 raw = 0;
     u64 hashed = 0;
     const BuildHashConfig& hc = buildHashConfig();
@@ -226,8 +221,6 @@ HPointer makeUtf8View(HPointer base, u32 byteOffset, u32 len) {
     if (len == 0) return alloc::emptyString();
     auto& allocator = Allocator::instance();
 
-    // A slice or view as base is replaced by its own base, as alloc::makeByteBufferSlice does for
-    // Bytes slices.
     void* base_obj = Allocator::resolveFast(base);
     if (base_obj) {
         Header* h = static_cast<Header*>(base_obj);
@@ -265,7 +258,8 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot) {
         return alloc::allocString(wide.data(), len);
     }
 
-    // One byte: the shared one-unit String (P8.2), when there is one. Its slot is filled, as a literal's.
+    // An entry is the Empty constant where there is no shared String. An entry that is one always has a hash slot, so
+    // `slot` need not be looked at.
     if (len == 1 && bytes[0] < 0x80) {
         const u64 w = eco_g_ascii_unit_strings[bytes[0]];
         if (!isEmptyBits(w)) return hpFromBits(w);
@@ -274,16 +268,14 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot) {
     const bool flagged = slot && len < kStringHashSlotMinUnits;
     size_t total_size = flatStringByteSize(len, sizeof(u8), flagged);
     if (total_size >= allocator.getLargeObjectThreshold()) {
-        // There is no large UTF-8 form, so this becomes a large UTF-16 String. `bytes` is copied
-        // into `wide` before the allocation, so a collection cannot invalidate it.
+        // There is no large UTF-8 leaf.
         std::vector<u16> wide(len);
         Utf8::widenAscii(bytes, len, wide.data());
         return alloc::allocString(wide.data(), len);
     }
 
-    // Bytes inside the heap range may move in the allocation below, so they are copied first: to
-    // the stack when short, and otherwise to C++ memory. Bytes outside it are copied straight into
-    // the leaf.
+    // The allocation below may move or free bytes inside the heap range, so they are copied out first. Bytes outside
+    // it are read after the allocation.
     const u8* src = bytes;
     u8 small[256];
     std::vector<u8> big;
@@ -309,8 +301,7 @@ HPointer makeUtf8LeafFromBytes(const u8* bytes, u32 len, bool slot) {
     return allocator.wrap(leaf);
 }
 
-// Declared, with its contract, in HeapHelpers.hpp; defined here because it builds the UTF-8 forms
-// with makeUtf8LeafFromBytes and makeUtf8View.
+// Declared in HeapHelpers.hpp, and defined here because it needs the functions that build the UTF-8 forms.
 bool tryMakeAsciiString(const char* data, size_t len, HPointer* out) {
     auto& allocator = Allocator::instance();
     if (!allocator.getConfig().utf8_strings_enabled) return false;
@@ -322,15 +313,14 @@ bool tryMakeAsciiString(const char* data, size_t len, HPointer* out) {
         *out = makeUtf8LeafFromBytes(bytes, static_cast<u32>(len));
         return true;
     }
-    // makeUtf8LeafFromBytes would widen a leaf this large to UTF-16, so the bytes go into large
-    // Bytes instead, and the String is a view of all of them.
+    // `makeUtf8LeafFromBytes` would widen this many bytes to UTF-16.
     HPointer buf = alloc::allocByteBuffer(bytes, len);
     *out = makeUtf8View(buf, 0, static_cast<u32>(len));
     return true;
 }
 
 AsciiOut allocAsciiOut(size_t len) {
-    // A zero-length leaf would be a header-only 8-byte object (HEAP_071).
+    // A leaf of no bytes would be only a header, and no object may be as small as that.
     assert(len > 0 && "allocAsciiOut: empty strings are the Empty constant");
     auto& allocator = Allocator::instance();
     size_t leafSize = flatStringByteSize(len, sizeof(u8));
@@ -341,7 +331,8 @@ AsciiOut allocAsciiOut(size_t len) {
         initStringHashSlot(leaf);
         return AsciiOut{allocator.wrap(leaf), leaf->bytes, static_cast<u32>(len), true};
     }
-    // At or above the threshold, allocByteBufferBlank makes large Bytes, whose body is pinned.
+    // `allocByteBufferBlank` makes large Bytes of this many. Its size is that of a leaf without a hash slot, so within
+    // a few bytes of the threshold it may still make a small ByteBuffer, which can move as a leaf can.
     alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(len);
     return AsciiOut{bb.hp, bb.bytes, static_cast<u32>(len), false};
 }
@@ -352,7 +343,6 @@ HPointer finishAsciiOut(const AsciiOut& out) {
         assert(!(out.dst[i] & 0x80) && "AsciiOut result must be all-ASCII");
 #endif
     if (out.isLeaf) return out.hp;
-    // makeUtf8View keeps out.hp alive across its allocation and does not read the bytes.
     return makeUtf8View(out.hp, 0, out.len);
 }
 
@@ -364,18 +354,15 @@ HPointer flattenToLeaf(HPointer s) {
 
     Header* hdr = static_cast<Header*>(obj);
     if (hdr->tag == Tag_String) return s;
-    // A large String is already flat; copying it would only make another large String.
     if (hdr->tag == Tag_LargeStringHeader) return s;
     if (hdr->size == 0) return alloc::emptyString();
 
-    // Copy the units out before allocating, while `obj` is still valid. The copy has the same units, so
-    // it keeps `obj`'s hash (policy 3).
     if (isUtf8(obj))
         GC_STATS_UTF8_WIDEN_SITE(UTF8_WIDEN_ENSURE_FLAT, hdr->size);
     std::u16string buf = toStdU16String(obj);
     const u32 raw = buildHashConfig().propagate ? slotRaw(obj) : 0;
 
-    // Nothing on the Elm heap is read after the allocation, so `s` need not be rooted.
+    // The units are in C++ memory by now, so `s` need not be rooted.
     return giveBuiltHash(alloc::allocString(reinterpret_cast<const u16*>(buf.data()), buf.size()), raw,
                          kBuildPropagate, 0);
 }
@@ -388,14 +375,11 @@ HPointer ensureFlat(HPointer s) {
     if (hdr->tag == Tag_String) return s;
     if (hdr->tag == Tag_LargeStringHeader) return s;
     if (hdr->tag == Tag_StringUtf8View || hdr->tag == Tag_StringUtf8Leaf) {
-        // Widened whatever its length, so a result that is not a slice or rope is always a flat
-        // UTF-16 form. The widening is counted in flattenToLeaf, so it is not counted here.
         return flattenToLeaf(s);
     }
     if (hdr->size <= Allocator::instance().getConfig().string_flatten_limit) {
         return flattenToLeaf(s);
     }
-    // Too long to copy: the slice or rope is returned as it is.
     return s;
 }
 
@@ -403,15 +387,12 @@ HPointer ensureFlat(HPointer s) {
 // Slicing
 // ============================================================================
 
-// Returns a new String holding the `n` UTF-16 units from unit `off` of `owner`, a UTF-16 leaf or a
-// large String. `n` must be positive. The result is a UTF-8 leaf when the units are all ASCII, `n`
-// is at most 512 (the stack buffer) and UTF-8 Strings are enabled, so that an ASCII run cut from a
-// UTF-16 String does not make the operations it later enters widen; otherwise it is a UTF-16
-// String. The UTF-8 path copies the units to the stack before it allocates. The UTF-16 path roots
-// `owner` across its allocation and reads the units afterwards from `owner` re-resolved, so a
-// collection there neither moves the source under the copy nor, for a large String, frees its
-// body. The UTF-8 leaf has a hash slot (HEAP_088): a short slice is most often an identifier cut from
-// source, which is hashed every time a type or key holding it is. A GC point.
+/// Returns a String that holds a copy of the `n` units from unit `off` of `owner`, which must be a UTF-16 leaf or a
+/// large String. `n` must be more than 0, and the units must lie inside `owner`. A GC point.
+///
+/// If there are at most 512, all ASCII, and UTF-8 Strings are enabled, `makeUtf8LeafFromBytes` makes it, so that an
+/// ASCII piece of a UTF-16 String does not make later operations widen. The result then has a hash slot, which serves
+/// a String that is hashed again and again, such as an identifier. Otherwise it is a UTF-16 String.
 static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
     auto& allocator = Allocator::instance();
     if (n <= 512 && allocator.getConfig().utf8_strings_enabled) {
@@ -424,6 +405,7 @@ static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
             return makeUtf8LeafFromBytes(buf, static_cast<u32>(n), /*slot=*/true);
         }
     }
+    // Rooting `owner` also keeps the body of a large String, which the copy below reads.
     alloc::BlankString out;
     {
         Elm::StackRootGuard guard(&owner);
@@ -433,19 +415,18 @@ static HPointer tinyFromFlat(HPointer owner, size_t off, size_t n) {
     return out.hp;
 }
 
-// The body of `slice`, `sliceCopy` and `sliceShare`: `mode` 0 decides copy or share by the tiny
-// limit, 1 always copies, 2 always shares (a rope of shared pieces for a rope). The rope recursion
-// passes `mode` on.
+/// Returns the units of `str` from `start` up to `end`, as `slice` describes. The whole range gives `str` itself, and
+/// an empty one the Empty constant. Any other is copied if `mode` is 1, shared if it is 2, and if it is 0 copied only
+/// up to `string_tiny_slice_limit` units. A shared range of a rope is made from its children in the same mode. A GC
+/// point.
 static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
     if (!str) return alloc::emptyString();
     Header* hdr = static_cast<Header*>(str);
     i64 len = static_cast<i64>(hdr->size);
 
-    // Normalize negative indices.
     if (start < 0) start = std::max(i64(0), len + start);
     if (end < 0) end = std::max(i64(0), len + end);
 
-    // Clamp.
     start = std::max(i64(0), std::min(start, len));
     end = std::max(i64(0), std::min(end, len));
 
@@ -457,9 +438,6 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
     const bool copyRange =
         mode == 1 || (mode == 0 && slice_len <= allocator.getConfig().string_tiny_slice_limit);
 
-    // UTF-8 (ASCII) forms: the unit index is the byte offset. Tiny ranges copy
-    // a fresh UTF-8 leaf, with a hash slot as in tinyFromFlat; larger ranges share
-    // the source via a UTF-8 view. No transcode, result stays UTF-8.
     if (hdr->tag == Tag_StringUtf8View || hdr->tag == Tag_StringUtf8Leaf) {
         if (copyRange) {
             auto pr = utf8Bytes(str);
@@ -471,14 +449,12 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
             return makeUtf8View(baseHp, static_cast<u32>(start),
                                 static_cast<u32>(slice_len));
         }
-        // View: collapse onto the view's own base + adjusted byte offset.
         ElmStringUtf8View* v = static_cast<ElmStringUtf8View*>(str);
         HPointer baseHp = v->base;
         u32 baseOffset = v->offset + static_cast<u32>(start);
         return makeUtf8View(baseHp, baseOffset, static_cast<u32>(slice_len));
     }
 
-    // A short range is copied: a slice object would cost about as much as the copy.
     if (copyRange) {
         if (hdr->tag == Tag_String || hdr->tag == Tag_LargeStringHeader)
             return tinyFromFlat(allocator.wrap(str), static_cast<size_t>(start), slice_len);
@@ -497,8 +473,6 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
             return tinyFromFlat(slc->base, static_cast<size_t>(baseOffset) + static_cast<size_t>(start),
                                 slice_len);
         }
-        // A rope: copy the `slice_len` units from `start`, reached by one walk down the rope rather
-        // than by reading every segment before it.
         HPointer srcHp = allocator.wrap(str);
         alloc::BlankString out;
         {
@@ -523,14 +497,11 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
         HPointer baseHp = allocator.wrap(str);
         return makeSlice(baseHp, static_cast<u32>(start), static_cast<u32>(slice_len));
     }
-    // The slice's base is the large String's header, never its body: a body is kept alive only
-    // through its header, so a slice referring to the body would not stop it being freed.
     if (hdr->tag == Tag_LargeStringHeader) {
         HPointer headerHp = allocator.wrap(str);
         return makeSlice(headerHp, static_cast<u32>(start), static_cast<u32>(slice_len));
     }
 
-    // A slice of a slice is a slice of the inner slice's base.
     if (hdr->tag == Tag_StringSlice) {
         ElmStringSlice* slc = static_cast<ElmStringSlice*>(str);
         HPointer baseHp = slc->base;
@@ -538,8 +509,9 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
         return makeSlice(baseHp, baseOffset, static_cast<u32>(slice_len));
     }
 
-    // A rope: recurse into the child that holds the range, or slice both and join them. The
-    // recursion depth is at most the rope's height.
+    // A rope: slice the child that holds the range, or both. The recursion can go as deep as the rope is high, and
+    // nothing limits that height. Every level holds at least one slot of the thread's root stack, and nothing here
+    // checks that there is room.
     HPointer self = allocator.wrap(str);
     Elm::StackRootGuard rootSelf(&self);
     void* topObj = Allocator::resolveFast(self);
@@ -559,12 +531,9 @@ static HPointer sliceMode(void* str, i64 start, i64 end, int mode) {
         return sliceMode(rightObj, start - leftLen, end - leftLen, mode);
     }
 
-    // Spans both children: build a rope of (left[start..leftLen) ++ right[0..end-leftLen)).
     HPointer leftPiece = sliceMode(leftObj, start, static_cast<i64>(leftLen), mode);
     Elm::StackRootGuard rootLeft(&leftPiece);
-    // Re-derive the right child from the rooted `self`: the recursive slice
-    // above allocates whenever start > 0, and a GC there moves the child —
-    // the pre-recursion `rightHp` snapshot would be stale.
+    // The slice above may have collected, so the right child is read again from the rooted `self`.
     rightHp = static_cast<ElmStringRope*>(Allocator::resolveFast(self))->right;
     void* rightObj = Allocator::resolveFast(rightHp);
     HPointer rightPiece = sliceMode(rightObj, 0, end - static_cast<i64>(leftLen), mode);
@@ -578,21 +547,20 @@ HPointer sliceCopy(void* str, i64 start, i64 n) { return sliceMode(str, start, s
 HPointer sliceShare(void* str, i64 start, i64 n) { return sliceMode(str, start, start + n, 2); }
 
 // ============================================================================
-// The remaining operations
+// Concatenation
 // ============================================================================
 
-// Returns the Strings in `parts` joined in order, as a tree of ropes: the Empty constant for none,
-// and the one String itself for one.
-//
-// Each String is pushed onto a stack with a count of the parts it holds, and while the top entry
-// holds at least as many parts as the one below it the two are joined into one rope: a binary
-// counter, so the tree is ⌈log2 n⌉ high for n parts whatever their sizes. (Ranking by size instead
-// built a chain of n − 1 joins for equal or decreasing sizes.) The caller must root `parts`, which
-// is read after allocations; the stack is rooted here. A GC point.
+/// Returns the Strings in `parts` joined in order, as a tree of ropes, or the Empty constant if there are none, or
+/// the one String if there is only one.
+///
+/// The caller must keep `parts` rooted, because it is read after allocations. For n parts the tree adds at most ⌈log2
+/// n⌉ levels above them, whatever their sizes. A GC point.
 static HPointer buildBalancedRope(std::vector<HPointer>& parts) {
     if (parts.empty()) return alloc::emptyString();
     if (parts.size() == 1) return parts[0];
 
+    // Each entry of `stack` is the String for a run of `parts`, and `counts` says how many parts it covers. While the
+    // top entry covers at least as many as the one below it, the two are joined, as in a binary counter.
     std::vector<HPointer> stack;
     std::vector<size_t> counts;
     stack.reserve(parts.size());
@@ -618,17 +586,18 @@ static HPointer buildBalancedRope(std::vector<HPointer>& parts) {
         counts.push_back(1);
         while (stack.size() >= 2 && counts[counts.size() - 1] >= counts[counts.size() - 2]) mergeTop();
     }
-    // The counts left on the stack strictly decrease towards the top (the binary digits of n), so
-    // joining from the top adds at most one level.
+    // The counts that are left are the binary digits of n, smallest at the top, so joining from the top keeps to the
+    // bound on the height.
     while (stack.size() >= 2) mergeTop();
     return stack[0];
 }
 
-// Returns the UTF-16 leaf `leafHp` as a new UTF-8 form when its units are all ASCII and UTF-8
-// Strings are enabled, and `leafHp` unchanged otherwise, including when it is not a UTF-16 leaf.
-// This keeps an ASCII result built through UTF-16, because one element was a UTF-16 String, from
-// making the operations it later enters widen. Either way the result is given the raw state `raw`
-// (`giveBuiltHash`, census site `site`, `hashed` units read). A GC point.
+/// Returns the String `leafHp` as a new UTF-8 form if it is a UTF-16 leaf, all ASCII, and UTF-8 Strings are enabled,
+/// and otherwise `leafHp` itself. So a result that was built through UTF-16 only because one part was UTF-16 does not
+/// make later operations widen.
+///
+/// Either result is given the hash state `raw`, with `site` and `hashed`, as `giveBuiltHash` describes. A GC point if
+/// it makes a new String.
 static HPointer healAsciiResult(HPointer leafHp, u32 raw, int site, u64 hashed) {
     auto& allocator = Allocator::instance();
     if (!allocator.getConfig().utf8_strings_enabled) return giveBuiltHash(leafHp, raw, site, hashed);
@@ -650,7 +619,6 @@ static HPointer healAsciiResult(HPointer leafHp, u32 raw, int site, u64 hashed) 
 HPointer concat(HPointer stringList) {
     auto& allocator = Allocator::instance();
 
-    // First pass, without allocating: the total length, and whether every element is UTF-8.
     size_t total_len = 0;
     size_t count = 0;
     bool allUtf8 = true;
@@ -667,10 +635,8 @@ HPointer concat(HPointer stringList) {
 
     if (total_len == 0) return alloc::emptyString();
 
-    // The list is walked again after the allocation, so it is rooted across it in both copy paths
-    // below and re-read afterwards.
     if (total_len <= allocator.getConfig().string_flatten_limit) {
-        // The result's raw state from the parts' (policy 4), before anything allocates.
+        // The result's hash state is composed first, while `stringList` is still current.
         u32 raw = 0;
         u64 hashed = 0;
         const BuildHashConfig& hc = buildHashConfig();
@@ -745,7 +711,6 @@ HPointer concat(HPointer stringList) {
         }
     }
 
-    // An all-ones mask marks every slot as an HPointer.
     Elm::StackRootRangeGuard partsGuard(parts.data(), parts.size(), ~0ULL);
     return buildBalancedRope(parts);
 }
@@ -754,11 +719,8 @@ HPointer join(void* sep, HPointer stringList) {
     auto& allocator = Allocator::instance();
     size_t sep_len = sep ? static_cast<Header*>(sep)->size : 0;
 
-    // Wrapped before anything allocates, while `sep` is still valid; each path below roots it.
     HPointer sepHp = sep ? allocator.wrap(sep) : alloc::emptyString();
 
-    // First pass, without allocating: the element count, the total length of the elements, and
-    // whether every element is UTF-8.
     size_t total_len = 0;
     size_t count = 0;
     bool allUtf8 = true;
@@ -775,21 +737,18 @@ HPointer join(void* sep, HPointer stringList) {
 
     if (count == 0) return alloc::emptyString();
     total_len += sep_len * (count - 1);
-    // A non-empty list joins to "" when every element is empty and the separator is empty or
-    // never written, as for one empty element. The result must then be the Empty constant, never a
-    // zero-length object (HEAP_071; allocAsciiOut asserts it).
+    // The elements may all be empty, and the separator empty or, with only one element, not used.
     if (total_len == 0) return alloc::emptyString();
     bool sepUtf8 = (sep_len == 0) || (sep && isUtf8(sep));
 
     if (total_len <= allocator.getConfig().string_flatten_limit) {
-        // The result's raw state from the parts' and the separator's (policy 4), before anything
-        // allocates. The separator's is computed once.
+        // The result's hash state is composed first, while `sep` and `stringList` are still good.
         u32 raw = 0;
         u64 hashed = 0;
         const BuildHashConfig& hc = buildHashConfig();
         ComposeCheck cc;
         if (hc.compose && total_len >= kStringHashSlotMinUnits) {
-            // The separator's units count once: its raw state is computed once.
+            // The separator is added once, because its state is computed once, however often it is used.
             if (sep_len > 0) cc.add(sep, hc);
             for (alloc::ListCursor lc(stringList); !lc.done() && !cc.blocked; lc.next())
                 if (!alloc::isEmptyString(lc.current().p)) cc.add(Allocator::resolveFast(lc.current().p), hc);
@@ -891,21 +850,29 @@ HPointer join(void* sep, HPointer stringList) {
     return buildBalancedRope(parts);
 }
 
-// ===== String search rope census (ECO_STRING_SEARCH_CENSUS=1, plans/string-rope-search-in-place.md W1) =====
-//
-// Counts, for each of the five search operations, its calls and those whose haystack or needle is a
-// rope, and prints the table to stderr at exit. Off unless the variable is `1`; the runtime has one
-// mutator thread, so plain counters suffice.
+// ============================================================================
+// Searching
+// ============================================================================
+
+// A count, for each of the five search operations, of its calls and of how many of them had a rope as the haystack or
+// the needle. It is on if the environment variable `ECO_STRING_SEARCH_CENSUS` is `1`, and if anything was counted, a
+// table is printed to stderr by an `atexit` handler. The counters are plain, so while it is on, all searches must be
+// on one thread at a time.
 namespace search_census {
 
+/// The search operations counted. `OpCount` is their number. The values index `counts` and `kOpNames`.
 enum Op { Contains, StartsWith, EndsWith, Indexes, Split, OpCount };
+/// The names of the operations in the table that is printed, in the order of `Op`.
 const char* const kOpNames[OpCount] = {"contains", "startsWith", "endsWith", "indexes", "split"};
 
+/// The counts for one operation. `ropeHaystackUnits` is the total length of the haystacks that were ropes.
 struct Counts {
     uint64_t calls = 0, ropeHaystack = 0, ropeNeedle = 0, ropeHaystackUnits = 0;
 };
+/// The counts of each operation, indexed by `Op`.
 Counts counts[OpCount];
 
+/// Returns whether the census is on. The environment is read once, at the first call.
 bool enabled() {
     static const bool on = [] {
         const char* v = std::getenv("ECO_STRING_SEARCH_CENSUS");
@@ -914,6 +881,7 @@ bool enabled() {
     return on;
 }
 
+/// Prints the table to stderr. It is the exit handler of the census.
 void print() {
     std::fprintf(stderr, "\n=== String search rope census (ECO_STRING_SEARCH_CENSUS) ===\n");
     std::fprintf(stderr, "  %-11s %12s %14s %12s %16s\n", "op", "calls", "rope haystack", "rope needle",
@@ -927,9 +895,11 @@ void print() {
     }
 }
 
+/// Returns whether `s` is a rope, which null is not.
 bool isRope(void* s) { return s && static_cast<Header*>(s)->tag == Tag_StringRope; }
 
-// Counts one call of `op` with operands `needle` and `haystack` (either may be null).
+/// Counts one call of `op` with the operands `needle` and `haystack`, either of which may be null. Does nothing if
+/// the census is off. The first call that counts registers the exit handler.
 void note(Op op, void* needle, void* haystack) {
     if (!enabled()) return;
     static bool registered = false;
@@ -948,39 +918,51 @@ void note(Op op, void* needle, void* haystack) {
 
 } // namespace search_census
 
-// plans/native-vs-js-gaps-2.md M1: a rope searched again is searched through its flat copy, kept in
-// eco_string_flat's cache (plans/native-vs-js-gaps.md N3), as V8 flattens a cons string on its first search:
-// one contiguous run for the scan kernels, and `split`'s parts slices of it. A one-off search stays in place
-// (plans/string-rope-search-in-place.md). Below kSearchFlatMinUnits a rope is cheap to search in place; above
-// kSearchFlatMaxUnits its copy would cost too much memory.
+// A search of a long rope is made faster by searching a flat copy of it: one run of units for the vector kernels, and
+// pieces for `split` that are slices of one String. But making the copy reads the whole rope and takes memory. So a
+// rope that has no copy yet is searched in place the first time, and `searchHaystack` copies it if it is given it
+// again while `tl_lastSearched` still names it. A rope that a collection has moved since then is not recognised.
+// `eco_string_flat` makes the copy and keeps it in a small cache, where a later search may find it.
+
+/// The shortest rope, in UTF-16 units, that is copied to be searched. A shorter one is cheap to search in place.
 constexpr size_t kSearchFlatMinUnits = 4096;
+/// The longest rope, in UTF-16 units, that is copied to be searched. The copy of a longer one would take too much
+/// memory.
 constexpr size_t kSearchFlatMaxUnits = size_t{8} << 20;
 
-// The word of the last rope searched in place on this thread, and the heap generation it belongs to (a
-// reset heap reuses addresses). Not a root: a stale word only decides whether the next search flattens,
-// which is never wrong.
+/// A rope that may be copied if it is searched again: its `HPointer` as a word, and the `heapGeneration` it belongs
+/// to, since a heap that has been reset uses the same addresses again.
+///
+/// `bits` is not a root, so it may be stale. It is only ever compared, and never resolved. A stale word that happens
+/// to match another rope makes that rope be copied one search early, which does no harm.
 struct LastSearched {
     u64 bits = 0;
     u64 generation = 0;
 };
+/// The last rope of a length that may be copied that `searchHaystack` left to be searched in place on this thread.
+/// `bits` is 0 before the first one, and from the time `searchHaystack` makes a copy until it next leaves a rope so.
 thread_local LastSearched tl_lastSearched;
 
-// Whether `hay` is a rope M1 may search through a flat copy.
+/// Returns whether `hay` is a rope of a length that may be copied to be searched. `hay` must not be null.
 static bool flatSearchCandidate(void* hay) {
     if (!isRope(hay)) return false;
     const size_t n = static_cast<Header*>(hay)->size;
     return n >= kSearchFlatMinUnits && n <= kSearchFlatMaxUnits;
 }
 
-// `hay`, or the flat copy of it eco_string_flat's cache holds. Allocates nothing.
+/// Returns the flat copy of `hay` if `flatSearchCandidate(hay)` and the cache of `eco_string_flat` has one, and
+/// otherwise `hay`. `hay` must not be null. The address is stale after the next GC point.
 static void* cachedFlatHaystack(void* hay) {
     if (!flatSearchCandidate(hay)) return hay;
     const u64 flat = eco_string_flat_cached(hpBits(Allocator::instance().wrap(hay)));
     return flat ? Allocator::resolveFast(hpFromBits(flat)) : hay;
 }
 
-// `hay`, or the flat copy of it when the cache holds one or the previous search on this thread searched
-// it too, made now if need be. A GC point: `needle` (not null) is re-resolved after the copy.
+/// Returns the String to search in place of `hay`. For a rope that `flatSearchCandidate` accepts, that is its flat
+/// copy, if the cache has one or `tl_lastSearched` names this rope. In any other case it is `hay`.
+///
+/// A GC point. `needle` is kept alive and set to its good address afterwards. Neither may be null. The returned
+/// address and `needle` are good until the next GC point.
 static void* searchHaystack(void* hay, void*& needle) {
     if (!flatSearchCandidate(hay)) return hay;
     auto& allocator = Allocator::instance();
@@ -1013,10 +995,9 @@ bool contains(void* needle, void* haystack) {
     if (needle_len == 0) return true;
     if (needle_len > haystack_len) return false;
 
-    // `contains` collects nothing (Facts.elm: GcNone), so a rope's copy is used only if one exists (M1).
+    // Making a copy could collect, which `contains` must not do, so one is used only if it exists.
     haystack = cachedFlatHaystack(haystack);
 
-    // Any pairing of flat, slice and UTF-8 forms: search the units where they lie.
     UnitRun h = unitRun(haystack);
     UnitRun n = unitRun(needle);
     if (h.ok() && n.ok()) {
@@ -1027,7 +1008,6 @@ bool contains(void* needle, void* haystack) {
         return found;
     }
 
-    // A rope on either side: search the haystack segment by segment, a rope needle copied.
     NeedleRun nd(needle);
     bool found = false;
     forEachUnitMatchSegmented(haystack, nd.run, false, [&](size_t) { found = true; return false; });
@@ -1044,8 +1024,6 @@ bool startsWith(void* prefix, void* str) {
     if (prefix_len > str_len) return false;
     if (prefix_len == 0) return true;
 
-    // A rope is read through its flat copy when the cache holds one, or when the previous search on this
-    // thread was of the same rope, as `indexes` and `split` do (M1; P8.1 C2): a GC point.
     str = searchHaystack(str, prefix);
     UnitRun s = unitRun(str);
     UnitRun p = unitRun(prefix);
@@ -1053,7 +1031,6 @@ bool startsWith(void* prefix, void* str) {
         return withUnitRuns(s, p, [&](auto sp, auto pp) { return unitsEqual(sp, pp, prefix_len); });
     }
 
-    // A rope on either side: compare segment by segment, a rope prefix copied.
     NeedleRun nd(prefix);
     return unitsEqualAt(str, 0, nd.run);
 }
@@ -1070,7 +1047,6 @@ bool endsWith(void* suffix, void* str) {
 
     size_t offset = str_len - suffix_len;
 
-    // As in startsWith (P8.1 C2): a GC point.
     str = searchHaystack(str, suffix);
     UnitRun s = unitRun(str);
     UnitRun x = unitRun(suffix);
@@ -1078,26 +1054,19 @@ bool endsWith(void* suffix, void* str) {
         return withUnitRuns(s, x, [&](auto sp, auto xp) { return unitsEqual(sp + offset, xp, suffix_len); });
     }
 
-    // A rope on either side: one walk down the rope to `offset`, then segment by segment.
     NeedleRun nd(suffix);
     return unitsEqualAt(str, offset, nd.run);
 }
 
 HPointer indexes(void* needle, void* haystack) {
     search_census::note(search_census::Indexes, needle, haystack);
-    // An empty needle has no index, as elm/core's `_String_indexes` returns [] when the needle's length is
-    // below 1. A null pointer is the empty string.
     if (!haystack || !needle) return alloc::listNil();
     haystack = searchHaystack(haystack, needle);
 
-    // Occurrences do not overlap: as elm/core's `_String_indexes`, the search resumes after the end
-    // of each match, so `indexes "aa" "aaaa"` is [0,2].
-    //
-    // Any pairing of flat, slice and UTF-8 forms is searched where its units lie, without copying
-    // either String. Most calls find a few indexes, which are kept on the stack.
     UnitRun h = unitRun(haystack);
     UnitRun n = unitRun(needle);
     if (h.ok() && n.ok()) {
+        // The first `kInline` indexes are kept on the stack, so a search that finds fewer than 4 needs no vector.
         constexpr size_t kInline = 16;
         i64 inlineIdx[kInline];
         std::vector<i64> moreIdx;
@@ -1115,7 +1084,8 @@ HPointer indexes(void* needle, void* haystack) {
             });
         });
         if (count > kInline) return alloc::listFromInts(moreIdx);
-        // As listFromInts builds a list too short for a chunk chain, or a longer one.
+        // From 4 elements `listFromInts` may make a chunk chain. A shorter list is built below without the vector it
+        // needs.
         if (count >= 4) return alloc::listFromInts(std::vector<i64>(inlineIdx, inlineIdx + count));
         HPointer result = alloc::listNil();
         for (size_t k = count; k > 0; --k) {
@@ -1124,8 +1094,6 @@ HPointer indexes(void* needle, void* haystack) {
         return result;
     }
 
-    // A rope on either side: search the haystack segment by segment, a rope needle copied; the
-    // list is built after the search.
     std::vector<i64> indices;
     {
         NeedleRun nd(needle);
@@ -1136,8 +1104,10 @@ HPointer indexes(void* needle, void* haystack) {
     return alloc::listFromInts(indices);
 }
 
-// Appends the leaves of the rope `rope` to `leaves`, in order, and the index of each one's first unit
-// to `starts`. Walks with an explicit stack in C++ memory and does not allocate on the Elm heap.
+/// Appends the leaves of the rope `rope`, the Strings in it that are not ropes, to `leaves`, in order, and the index
+/// in `rope` of the first unit of each to `starts`. Empty leaves are left out.
+///
+/// The words in `leaves` are not rooted, so the caller must root them before the next GC point.
 static void collectRopeLeaves(void* rope, std::vector<HPointer>& leaves, std::vector<size_t>& starts) {
     auto& allocator = Allocator::instance();
     std::vector<void*> stack;
@@ -1179,15 +1149,13 @@ HPointer split(void* sep, void* str) {
     }
     str = searchHaystack(str, sep);
 
-    // Phase 1: find the separators without allocating on the Elm heap, so the units' pointers stay
-    // valid for the whole search: in place for any pairing of flat, slice and UTF-8 forms, and
-    // segment by segment when either side is a rope (a rope separator copied).
+    // Phase 1 finds the separators. Nothing in it is a GC point, so the addresses of the units stay good.
     std::vector<size_t> splitPositions;
     UnitRun strRun = unitRun(str);
     UnitRun sepRun = unitRun(sep);
-    // For a rope, also its leaves in order, with the index of each one's first unit: phase 2 slices a
-    // part from the leaf that holds it, since slicing the rope would walk down (or along) it again
-    // for every part, which is quadratic for a long rope built by appending.
+    // The leaves of a rope, with the index of the first unit of each. Phase 2 slices a part from the leaf that holds
+    // it. Slicing the rope would walk down it again for every part, and the height of a rope that grew by appends is
+    // near the number of its leaves.
     std::vector<HPointer> leaves;
     std::vector<size_t> leafStarts;
     if (strRun.ok() && sepRun.ok()) {
@@ -1202,25 +1170,21 @@ HPointer split(void* sep, void* str) {
         if (static_cast<Header*>(str)->tag == Tag_StringRope) collectRopeLeaves(str, leaves, leafStarts);
     }
 
-    // Phase 2: build the parts with slice(), so long parts share the source (slices of its leaves,
-    // or ropes) and short ASCII ones are UTF-8 leaves. slice allocates, so the source and the parts
-    // are rooted and the source is re-resolved for each part.
+    // Phase 2 builds the parts. Making one is a GC point, so the source, its leaves and the parts already made are
+    // rooted, and the String that a slice is taken from is resolved just before it.
     auto& allocator = Allocator::instance();
     size_t numParts = splitPositions.size() + 1;
     std::vector<HPointer> parts(numParts, alloc::listNil());
     HPointer srcHp = allocator.wrap(str);
     auto& rs = allocator.getRootSet();
     size_t saved = rs.stackRangePoint();
-    // One record roots the whole buffer: an all-ones mask covers a range of any length, and
-    // the slots not yet filled hold the Empty constant, which a collection skips.
+    // The slots of `parts` that are not filled yet hold an embedded constant, which a collection skips.
     rs.pushStackRootRange(parts.data(), parts.size(), ~0ULL);
     rs.pushStackRootRange(&srcHp, 1, ~0ULL);
     if (!leaves.empty()) rs.pushStackRootRange(leaves.data(), leaves.size(), ~0ULL);
-    // The part [s, e): from the one leaf that holds it when there is one, otherwise joined from the
-    // pieces of the leaves it covers, so no part walks down the rope from its root (a rope built by
-    // appending is one level deeper per leaf). A part longer than kRopeLeafMergeMax is a rope of
-    // those pieces, so that it is neither copied nor hashed; a shorter one is appended (copied).
-    // Parts come in order, so the leaf index only moves forward.
+    // Makes the part [s, e). In a rope it is a slice of the leaf that holds it, or is joined from slices of the
+    // leaves it covers: with `makeRope`, which copies no units, if the part is longer than `kRopeLeafMergeMax`, and
+    // otherwise with `append`. The parts are made in order, so the leaf index `li` only moves forward.
     size_t li = 0;
     auto part = [&](size_t s, size_t e) -> HPointer {
         if (!leaves.empty() && s < e) {
@@ -1263,7 +1227,7 @@ HPointer toList(void* str) {
     size_t len = buf.size();
     if (len == 0) return alloc::listNil();
 
-    // Count the code points first so that the rooted buffer is sized once.
+    // The code points are counted first, because the buffer must not be reallocated once it is rooted.
     const u16* chars = reinterpret_cast<const u16*>(buf.data());
     size_t count = 0;
     for (size_t i = 0; i < len; ++count) (void)nextCodePoint(chars, len, i);
@@ -1281,8 +1245,8 @@ HPointer toList(void* str) {
     return alloc::listFromPointers(charPtrs);
 }
 
-// The first code point of the non-empty `str`, and in `used` the units it takes: read from the units
-// in place when `str` has one run of them, as codePointAt reads them otherwise.
+/// Returns the first code point of `str`, and stores in `used` how many units it takes. `str` must not be null or
+/// empty.
 static u32 firstCodePoint(void* str, size_t& used) {
     UnitRun r = unitRun(str);
     if (r.ok() && r.n > 0) {
@@ -1315,7 +1279,6 @@ HPointer unconsRest(void* str) {
     (void)firstCodePoint(str, used);
     const u32 restLen = hdr->size - static_cast<u32>(used);
     if (restLen == 0) return alloc::emptyString();
-    // As uncons: a slice or UTF-8 view sharing the units, never a copy.
     auto& allocator = Allocator::instance();
     switch (hdr->tag) {
         case Tag_String:
@@ -1341,14 +1304,11 @@ HPointer uncons(void* str) {
     Header* hdr = static_cast<Header*>(str);
     if (hdr->size == 0) return alloc::nothing();
 
-    // Read the first code point before anything allocates. A UTF-8 form is ASCII (HEAP_032), so
-    // `used` is 1 there, which the UTF-8 branches below rely on.
+    // `used` is 1 for a UTF-8 form, since it is ASCII. The UTF-8 cases below write 1 for it.
     size_t used = 0;
     u32 firstChar = firstCodePoint(str, used);
     u32 restLen = hdr->size - static_cast<u32>(used);
 
-    // Share rather than going through slice(), which would copy a short rest. Uncons applied to
-    // each rest in turn then allocates in total in proportion to the length, not its square.
     if (restLen == 0) {
         HPointer tuple = alloc::tuple2(alloc::unboxedChar(firstChar), alloc::boxed(alloc::emptyString()), 0x3);
         return alloc::just(alloc::boxed(tuple), true);
@@ -1384,17 +1344,14 @@ HPointer uncons(void* str) {
             break;
         }
         default: {
-            // A rope: the rest as slice() makes it.
             HPointer rest = slice(str, static_cast<i64>(used), static_cast<i64>(hdr->size));
             HPointer tuple = alloc::tuple2(alloc::unboxedChar(firstChar), alloc::boxed(rest), 0x3);
             return alloc::just(alloc::boxed(tuple), true);
         }
     }
 
-    // The rest, the tuple and the `Just` in one nursery region (as a closure group is), so one
-    // capacity check and at most one collection, across which only the base needs rooting. The rest
-    // is a slice or a UTF-8 view of the base; a base that is itself one was replaced by its base
-    // above, as makeSlice and makeUtf8View require.
+    // The rest, the tuple and the `Just` are allocated together, so that only the base must be rooted across a
+    // collection.
     static_assert(sizeof(ElmStringSlice) == sizeof(ElmStringUtf8View), "one rest size for both forms");
     constexpr size_t kRest = (sizeof(ElmStringSlice) + 7) & ~size_t{7};
     constexpr size_t kTuple = (sizeof(Tuple2) + 7) & ~size_t{7};
@@ -1421,8 +1378,7 @@ HPointer uncons(void* str) {
         v->hashSlot = 0;
     }
 
-    // 2-bit-per-slot bitmap: field 0 = kind 3 (Char), field 1 = kind 0 (boxed HPointer)
-    // bits[1:0]=11, bits[3:2]=00 => 0x3
+    // The slot kinds of the tuple: 3, a raw Char, for `a`, and 0, boxed, for `b`.
     Tuple2* tuple = reinterpret_cast<Tuple2*>(region + kRest);
     initHeaderForTag(getHeader(tuple), Tag_Tuple2, kTuple);
     tuple->header.unboxed = 0x3;
@@ -1443,8 +1399,7 @@ HPointer map(CharToCharMapper mapFunc, void* str) {
     u32 len = rawLen(str);
     if (len == 0) return alloc::emptyString();
 
-    // A mapped Char may take a different number of units than its source, so the result is
-    // built in C++ memory and allocated once at the end.
+    // A code point may be replaced by one that takes more units or fewer, so the length is not known until the end.
     auto buf = toStdU16String(str);
     const u16* p = reinterpret_cast<const u16*>(buf.data());
     size_t n = buf.size();
@@ -1462,8 +1417,6 @@ HPointer filter(CharPredicate pred, void* str) {
     auto& allocator = Allocator::instance();
     HPointer srcHp = allocator.wrap(str);
 
-    // UTF-8: count what is kept, allocate once, then copy it. `pred` does not allocate, so the bytes
-    // stay put during the count; they are fetched again after allocAsciiOut.
     if (isUtf8(str) && allocator.getConfig().utf8_strings_enabled) {
         auto pr = utf8Bytes(Allocator::resolveFast(srcHp));
         u32 kept = 0;
@@ -1482,7 +1435,7 @@ HPointer filter(CharPredicate pred, void* str) {
         return finishAsciiOut(out);
     }
 
-    // UTF-16: copied first, because a surrogate pair may straddle two segments of a rope.
+    // The units are copied first, because a surrogate pair may lie across two segments of a rope.
     auto buf = toStdU16String(Allocator::resolveFast(srcHp));
     const u16* p = reinterpret_cast<const u16*>(buf.data());
     size_t n = buf.size();
@@ -1504,8 +1457,6 @@ HPointer filter(CharPredicate pred, void* str) {
 Unboxable foldl(CharFolder fold, Unboxable acc, void* str) {
     if (!str) return acc;
     Unboxable result = acc;
-    // `fold` may allocate, so the bytes are copied into C++ memory first, as the units are on the
-    // UTF-16 path.
     if (isUtf8(str)) {
         auto pr = utf8Bytes(str);
         std::string snap(reinterpret_cast<const char*>(pr.first), pr.second);
@@ -1553,7 +1504,7 @@ std::string toStdString(void* str) {
     const u16* p = reinterpret_cast<const u16*>(buf.data());
     const size_t n = buf.size();
 
-    // First pass: the exact UTF-8 length, so that the result is allocated once at its size.
+    // The length in UTF-8 is counted first, so that the result is allocated once.
     size_t out_bytes = 0;
     for (size_t i = 0; i < n; ++i) {
         u16 c = p[i];
@@ -1608,15 +1559,14 @@ std::string toStdString(void* str) {
 
 namespace {
 
-// Returns the index of the first of the `n` units at which `a` and `b`, each of width `TA`/`TB`
-// (`u8` for a UTF-8 run, whose bytes are its units, or `u16`), differ, or `n` when they agree.
-// Same widths take `memcmp` first; mixed widths compare blocks of 32 units without a branch per
-// unit, then find the unit within the first block that differs.
+/// Returns the index of the first of the `n` units at which `a` and `b` differ, or `n` if they are all the same. `TA`
+/// and `TB` are each `u8`, for ASCII bytes, or `u16`.
 template <class TA, class TB>
 inline size_t firstDiff(const TA* a, const TB* b, size_t n) {
     if constexpr (std::is_same_v<TA, TB>) {
         if (std::memcmp(a, b, n * sizeof(TA)) == 0) return n;
     } else {
+        // Blocks of 32 units are compared without a branch for each unit, which a compiler can turn into vector code.
         constexpr size_t kBlock = 32;
         size_t i = 0;
         for (; i + kBlock <= n; i += kBlock) {
@@ -1634,14 +1584,14 @@ inline size_t firstDiff(const TA* a, const TB* b, size_t n) {
     return n;
 }
 
-// The segments of a String, produced one at a time, in order: a rope's leaves come from an
-// in-order walk with an explicit stack, so a comparison that stops early never visits the rest. The
-// stack holds at most the rope's height plus one entries; a rope whose stored height is below
-// `kRopeHeightMax` (63, where the stored height stops counting) fits the 64 entries on the C++ stack,
-// and only a taller one uses a `std::vector`. Does not allocate on the Elm heap, so the pointers stay
-// valid while it is used.
+/// A walk over the segments of a String that gives them one at a time, in order, so that a comparison that stops
+/// early never visits the rest of a rope.
+///
+/// It keeps raw addresses, so a GC point ends its use, and the String must be reachable until then. Copying a cursor
+/// makes an independent one at the same place.
 class SegCursor {
 public:
+    /// Starts before the first segment of `str`. For null there are none.
     explicit SegCursor(void* str) {
         if (!str) return;
         Header* h = static_cast<Header*>(str);
@@ -1651,7 +1601,8 @@ public:
         }
         push(str);
     }
-    // Moves to the next non-empty segment, into `seg`; false when there is none.
+    /// Stores the next segment that is not empty in `seg` and returns true, or returns false if there are no more, and
+    /// leaves `seg` as it was. The segment stays good only as long as `SegView` says.
     bool next(SegView& seg) {
         while (void* top = pop()) {
             if (static_cast<Header*>(top)->tag == Tag_StringRope) {
@@ -1670,12 +1621,17 @@ public:
     }
 
 private:
-    static constexpr u32 kFixed = 64;
-    void* fixed_[kFixed];
-    u32 n_ = 0;
-    bool useDeep_ = false;
-    std::vector<void*> deep_;
+    // The stack of subtrees still to visit holds at most one more than the height of the rope. If the stored height is
+    // below `kRopeHeightMax` it is the true height, and `fixed_` is large enough. Otherwise `deep_` is used instead.
 
+    /// The capacity of `fixed_`: enough for every rope whose stored height is below `kRopeHeightMax`.
+    static constexpr u32 kFixed = 64;
+    void* fixed_[kFixed];   ///< The stack, if `useDeep_` is false. The addresses are not owned.
+    u32 n_ = 0;             ///< The number of entries in `fixed_`.
+    bool useDeep_ = false;
+    std::vector<void*> deep_;   ///< The stack, if `useDeep_` is true. The addresses are not owned.
+
+    /// Pushes the String `o`, which must not be null.
     void push(void* o) {
         if (useDeep_) {
             deep_.push_back(o);
@@ -1684,6 +1640,7 @@ private:
             fixed_[n_++] = o;
         }
     }
+    /// Removes the top of the stack and returns it, or returns null if the stack is empty.
     void* pop() {
         if (useDeep_) {
             if (deep_.empty()) return nullptr;
@@ -1695,11 +1652,11 @@ private:
     }
 };
 
-// Walks the segments of `a` and `b` side by side, comparing the overlap of the current two as one
-// run. Returns true with the two differing units in `ca` and `cb` at the first unit where they
-// differ, and false when one runs out first or both end together. Segments are taken one at a time,
-// so a difference near the start costs no walk over the rest of a rope. Does not allocate on the Elm
-// heap, so the segment pointers stay valid.
+/// Returns whether `a` and `b` differ at some unit before the end of the shorter one, and if so stores the units at
+/// the first such place, that of `a` in `ca` and that of `b` in `cb`. Otherwise `ca` and `cb` are left as they were.
+/// Null has no units.
+///
+/// The segments are taken one at a time, so a difference near the start costs no walk over the rest of a rope.
 bool firstMismatch(void* a, void* b, u16& ca, u16& cb) {
     SegCursor ac(a), bc(b);
     SegView sa{}, sb{};
@@ -1734,14 +1691,11 @@ bool firstMismatch(void* a, void* b, u16& ca, u16& cb) {
 
 bool equalSlow(void* a, void* b) {
     Header* ha = static_cast<Header*>(a);
-    // Each side one contiguous run of UTF-16 units. singleSegmentView gives null for a UTF-8 form
-    // or rope, which then takes the segment walk below.
     auto [aPtr, aLen] = singleSegmentView(a);
     auto [bPtr, bLen] = singleSegmentView(b);
     if (aPtr && bPtr) {
         return std::memcmp(aPtr, bPtr, ha->size * sizeof(u16)) == 0;
     }
-    // The lengths are equal (the caller's precondition), so no mismatch means equal.
     u16 ca, cb;
     return !firstMismatch(a, b, ca, cb);
 }
@@ -1749,7 +1703,6 @@ bool equalSlow(void* a, void* b) {
 int compareSlow(void* a, void* b) {
     Header* ha = static_cast<Header*>(a);
     Header* hb = static_cast<Header*>(b);
-    // A byte compares as the unit it stands for; a String orders before a longer one it begins.
     u16 ca, cb;
     if (firstMismatch(a, b, ca, cb)) return static_cast<int>(ca) - static_cast<int>(cb);
     return static_cast<int>(ha->size) - static_cast<int>(hb->size);
@@ -1757,24 +1710,35 @@ int compareSlow(void* a, void* b) {
 
 
 // ============================================================================
-// Dispatched search kernels (plans/native-vs-js-gaps.md N4)
+// Search kernels for each level of the instruction set
 // ============================================================================
 
 #ifdef ECO_UNIT_SEARCH_DISPATCH
 namespace unit_search {
 namespace {
 
+/// Expands to the attribute that lets a function use AVX2, whatever the build's target is. Such a function may be
+/// called only if `supported(Tier::Avx2)`.
 #define ECO_T_AVX2 __attribute__((target("avx2,bmi,bmi2,popcnt")))
+/// Expands to the attribute that lets a function use AVX-512F and AVX-512BW. Such a function may be called only if
+/// `supported(Tier::Avx512)`.
 #define ECO_T_AVX512 __attribute__((target("avx2,bmi,bmi2,popcnt,avx512f,avx512bw")))
 
+/// The test of one block of positions with SSE2. Its functions `cand` return what `candidates` returns for the same
+/// arguments, and read the same units.
 struct IsaSse2 {
+    /// Tests a haystack of ASCII bytes.
     template <bool One>
     static u64 cand(const u8* h, size_t off, u16 first, u16 last) { return candidates<One>(h, off, first, last); }
+    /// Tests a haystack of UTF-16 units.
     template <bool One>
     static u64 cand(const u16* h, size_t off, u16 first, u16 last) { return candidates<One>(h, off, first, last); }
 };
 
+/// The test of one block of positions with AVX2. Its functions `cand` return what `candidates` returns for the same
+/// arguments, and read the same units.
 struct IsaAvx2 {
+    /// Tests a haystack of ASCII bytes.
     template <bool One>
     ECO_T_AVX2 static u64 cand(const u8* h, size_t off, u16 first, u16 last) {
         const __m256i f = _mm256_set1_epi8(static_cast<char>(first));
@@ -1789,6 +1753,7 @@ struct IsaAvx2 {
         }
         return m;
     }
+    /// Tests a haystack of UTF-16 units.
     template <bool One>
     ECO_T_AVX2 static u64 cand(const u16* h, size_t off, u16 first, u16 last) {
         const __m256i f = _mm256_set1_epi16(static_cast<short>(first));
@@ -1813,7 +1778,10 @@ struct IsaAvx2 {
     }
 };
 
+/// The test of one block of positions with AVX-512. Its functions `cand` return what `candidates` returns for the
+/// same arguments, and read the same units.
 struct IsaAvx512 {
+    /// Tests a haystack of ASCII bytes.
     template <bool One>
     ECO_T_AVX512 static u64 cand(const u8* h, size_t off, u16 first, u16 last) {
         __mmask64 k = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(h), _mm512_set1_epi8(static_cast<char>(first)));
@@ -1821,6 +1789,7 @@ struct IsaAvx512 {
             k = _mm512_mask_cmpeq_epi8_mask(k, _mm512_loadu_si512(h + off), _mm512_set1_epi8(static_cast<char>(last)));
         return static_cast<u64>(k);
     }
+    /// Tests a haystack of UTF-16 units.
     template <bool One>
     ECO_T_AVX512 static u64 cand(const u16* h, size_t off, u16 first, u16 last) {
         const __m512i f = _mm512_set1_epi16(static_cast<short>(first));
@@ -1837,6 +1806,9 @@ struct IsaAvx512 {
 
 static_assert(kBlock == 64 && kBits == 1, "the x86 kernels test 64 positions a block, one bit each");
 
+/// Does the work of a `ScanBytes` or a `ScanWide`, as `Hu` is `u8` or `u16`, testing each block with
+/// `Isa::cand<One>`. It is always inlined, so that it is compiled for the instruction set of the kernel that calls
+/// it.
 template <class Isa, bool One, class Hu>
 [[gnu::always_inline]] inline size_t scanBody(const Hu* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last,
                                               u64* mask) {
@@ -1852,6 +1824,12 @@ template <class Isa, bool One, class Hu>
     return i;
 }
 
+/// Defines the kernel `NAME`, a function of type `ScanBytes` or `ScanWide` as `HU` is `u8` or `u16`, with the
+/// attribute `ATTR` and the block test `ISA`. `ONE` says whether it is for a needle of one unit. It is a macro
+/// because the attribute must be written on each function.
+///
+/// In the names below, `B` is for bytes and `W` for UTF-16 units, and 1 is for a needle of one unit and 0 for a
+/// longer one.
 #define ECO_SCAN(NAME, ATTR, ISA, ONE, HU)                                                                     \
     ATTR size_t NAME(const HU* h, size_t i, size_t lastStart, size_t off, u16 first, u16 last, u64* m) {        \
         return scanBody<ISA, ONE, HU>(h, i, lastStart, off, first, last, m);                                    \
@@ -1870,11 +1848,15 @@ ECO_SCAN(avx512W0, ECO_T_AVX512, IsaAvx512, false, u16)
 ECO_SCAN(avx512W1, ECO_T_AVX512, IsaAvx512, true, u16)
 #undef ECO_SCAN
 
+/// The kernels that use SSE2, which every x86-64 CPU has.
 const Kernels kSse2{{sse2B0, sse2B1}, {sse2W0, sse2W1}};
+/// The kernels that use AVX2.
 const Kernels kAvx2{{avx2B0, avx2B1}, {avx2W0, avx2W1}};
+/// The kernels that use AVX-512.
 const Kernels kAvx512{{avx512B0, avx512B1}, {avx512W0, avx512W1}};
 
-// Whether the CPU and the OS support `t` (CPUID leaf 7, and XCR0 for the saved register state).
+/// Returns whether the CPU has the instructions of level `t`, as CPUID reports them, and the operating system saves
+/// the registers they use, as the register XCR0 reports.
 bool supported(Tier t) {
     if (t == Tier::Sse2) return true;
     unsigned a = 0, b = 0, c = 0, d = 0;
@@ -1889,8 +1871,11 @@ bool supported(Tier t) {
     return avx512 && (xlo & 0xE6) == 0xE6;  // and the opmask and ZMM state
 }
 
+/// Returns the kernels of level `t`, a constant that is valid until the process ends.
 const Kernels& kernelsOf(Tier t) { return t == Tier::Avx512 ? kAvx512 : t == Tier::Avx2 ? kAvx2 : kSse2; }
 
+/// Returns the level to use at first, as `kernels` describes: from `ECO_UNIT_SEARCH` if it names a supported level,
+/// and otherwise the highest that is supported.
 Tier detect() {
     if (const char* e = std::getenv("ECO_UNIT_SEARCH")) {
         const std::string v(e);
@@ -1903,6 +1888,8 @@ Tier detect() {
     return Tier::Sse2;
 }
 
+/// Returns the level in use, detected at the first call. The reference is valid until the process ends, and
+/// `forceTierForTesting` writes through it.
 Tier& chosen() {
     static Tier t = detect();
     return t;

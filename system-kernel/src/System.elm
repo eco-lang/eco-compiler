@@ -35,16 +35,15 @@ A _simple program_ runs a single task and then ends. It is made with
         System.simpleProgram
             (\env -> Stream.logLine "Hello, world!" env.stdout)
 
-A program runs while it is waiting for something it asked for, and ends when it is not. It is
-waiting while a task it started has not finished, such as a read, a write, an `accept`, a
-sleep, an HTTP request or a child process it spawned; while it subscribes to something that can
-still deliver, such as new connections on an open listener, messages on an open WebSocket or
-changes to a watched file; and while it owes an answer to an HTTP request it was given.
-Opening something does not keep a program running: an open listener with no `accept` waiting
-and no subscription, or an open connection with no read or write in progress, does not.
-Connections, datagrams and requests that arrive while nothing asks for them are held for later
-and do not keep a program running either. Some subscriptions never keep a program running,
-because they wait for things the program did not ask for; their docs say so.
+A program runs while it is waiting for something it asked for, and ends when it is not. It can be
+waiting for a task, such as a read from a socket, an `accept`, a sleep, an HTTP request or a
+`ChildProcess.run`; for a subscription that can still deliver, such as new connections on an open
+listener, messages on an open WebSocket or changes to a watched file; or for its own answer to an
+HTTP request it was given. Opening something does not keep a program running: an open listener with
+no `accept` waiting and no subscription, or an open connection with no read or write in progress,
+does not. Connections, datagrams and requests that arrive while nothing asks for them can be held
+for later, and do not keep a program running either. Some subscriptions never keep a program
+running, because they wait for things the program did not ask for; their docs say so.
 
 When nothing is left to wait for, the program has an _empty event loop_ and ends, unless it
 subscribes to [`onEmptyEventLoop`](#onEmptyEventLoop), which is told once and can ask to be
@@ -56,11 +55,12 @@ ends, a `Time.every` subscription while it exists, and an `elm/http` request whi
 flight. `Http.track` adds nothing of its own: a tracker with no request in flight does not keep
 the program running.
 
-eco compiles a program either to native code or to JavaScript run by Node. Where the two
-behave differently, the docstrings say so. A native program can also be embedded in a host
-application, which then owns the process. An embedded program does not end when it runs out of
-work: it runs until the host stops it or it calls [`exitWithCode`](#exitWithCode). Embedding
-also changes what exiting and signals do, as the functions below describe.
+eco has three _backends_: it compiles a program to native code, to a jar for the Java virtual
+machine (the JVM), or to JavaScript run by Node. A sentence here that names a backend is about that
+one. A native program can also be embedded in a host application, which then owns the process. An
+embedded program does not end when it runs out of work: it runs until the host stops it or it
+calls [`exitWithCode`](#exitWithCode). Embedding also changes what exiting and signals do, as the
+functions below describe.
 
 A program that is not made with [`program`](#program) or [`simpleProgram`](#simpleProgram), such
 as a `Platform.worker` with other flags, gets the same environment from the task
@@ -110,19 +110,21 @@ import Time
 started, and its standard streams.
 
   - `applicationPath` is the path of the running program. On the native backend it is the
-    executable, with symbolic links resolved where the system allows it, or `Path.empty` where
-    it cannot be read, which includes every system other than Linux, macOS and Windows. On the
-    JavaScript backend it is the path of the compiled JavaScript file, with symbolic links
-    resolved where possible, or of the `node` executable when the program is not loaded as a
-    CommonJS module. The text is read with [`Path.fromPosixString`](Path#fromPosixString) on every
-    system. Under `eco run` it is the path of the `eco-run` binary, not of any file of the
-    program.
+    executable, with symbolic links resolved on Linux and, where possible, on macOS, or
+    `Path.empty` where it cannot be read, which includes every system other than Linux, macOS and
+    Windows. On the JVM backend it is the program's jar, or the `java` executable when no jar is
+    found; the Java system property `eco.application.path` overrides both. On the JavaScript
+    backend it is the path of the compiled JavaScript file, with symbolic links resolved where
+    possible, or of the `node` executable when the program is not loaded as a CommonJS module. The
+    text is read with [`Path.fromPosixString`](Path#fromPosixString) on every system. Under
+    `eco run` it is the path of the `eco-run` binary, not of any file of the program.
   - `args` holds the command line arguments. On the native backend, on Linux, macOS and
     Windows, it is the process's C `argv`, so it starts with the program as it was invoked;
-    elsewhere the list is empty. Embedded
-    in a host application, it is the host's `argv`. Under `eco run` it is the program name
-    followed by the arguments after `--`. On the JavaScript backend it is Node's
-    `process.argv` without the `node` executable, so it starts with the script.
+    elsewhere the list is empty. Embedded in a host application, it is the host's `argv`. Under
+    `eco run` it is the program name followed by the arguments after `--`. On the JVM backend it
+    is the path of the jar or executable that `applicationPath` names, followed by the program's
+    arguments. On the JavaScript backend it is Node's `process.argv` without the `node`
+    executable, so it starts with the script.
   - `startTime` is read once, when the environment is built just before `init`, so `init` does
     not need to ask for the time.
   - `stdout`, `stderr` and `stdin` are three separate streams over the process's standard
@@ -148,8 +150,8 @@ it. `Win32` is Windows and `Darwin` is macOS; `Linux`, `FreeBSD`, `OpenBSD`, `Su
 `Aix` are the systems they name.
 
 `UnknownPlatform` carries the name of any other platform, as the backend reported it. On the
-native backend the platform is fixed when the program is compiled, and one this type does not
-name is reported as `UnknownPlatform "unknown"`.
+native and JVM backends that name is `"unknown"`. On the native backend the platform is fixed when
+the program is compiled.
 
 -}
 type Platform
@@ -200,9 +202,9 @@ it. `X64` is 64-bit x86 and `IA32` 32-bit x86; `Arm` and `Arm64` are 32-bit and 
 64-bit PowerPC; `S390` and `S390x` are 31-bit and 64-bit IBM mainframe (s390) processors.
 
 `UnknownArchitecture` carries the name of any other architecture, as the backend reported it.
-On the native backend the architecture is fixed when the program is compiled; 64-bit RISC-V is
-reported as `UnknownArchitecture "riscv64"`, and any other architecture this type does not
-name as `UnknownArchitecture "unknown"`.
+On the native and JVM backends 64-bit RISC-V is reported as `UnknownArchitecture "riscv64"`, and
+any other architecture this type does not name as `UnknownArchitecture "unknown"`. On the native
+backend the architecture is fixed when the program is compiled.
 
 -}
 type CpuArchitecture
@@ -277,8 +279,8 @@ environment =
 {-| Reads the environment variables of the running process, mapping each variable's name to
 its value.
 
-The variables are read when the task runs, not when the program starts. On the native backend
-an entry with no `=` is read as a name with the empty value.
+The variables are read when the task runs, not when the program starts. On the native backend,
+and on the JVM backend under Linux, an entry with no `=` is read as a name with the empty value.
 
 -}
 environmentVariables : Task x (Dict String String)
@@ -288,7 +290,8 @@ environmentVariables =
         |> Task.mapError never
 
 
-{-| The flags decoder of every program whose flags are an [`Environment`](#Environment).
+{-| The flags decoder of a program whose flags are an [`Environment`](#Environment), when it is
+compiled to JavaScript.
 
 It looks unused, but the eco compiler refers to it by name and uses it in place of the JSON
 decoder it would make for ordinary flags. It ignores the flags JSON and builds the environment
@@ -301,8 +304,9 @@ environmentDecoder =
     Json.Decode.map toEnvironment Json.Decode.value
 
 
-{-| The native twin of [`environmentDecoder`](#environmentDecoder): the flags of every program
-whose flags are an [`Environment`](#Environment), when it is compiled to native code.
+{-| Builds the flags of a program whose flags are an [`Environment`](#Environment), when it is
+compiled to native code or for the JVM, as [`environmentDecoder`](#environmentDecoder) does for
+JavaScript.
 
 It looks unused, but the eco compiler refers to it by name, and the runtime calls it with `()`
 before `init`, in place of the host flags such a program does not take. It builds the
@@ -507,9 +511,11 @@ rearmEmptyEventLoop =
 signal (`SIGINT`, the signal a terminal sends on Ctrl+C).
 
 While the subscription exists, the signal no longer ends the program, so ending it is up to the
-program. The subscription does not keep the program running. On the native backend it has no
-effect on Windows or when the program is embedded in a host application: it never fires, and
-the signal is handled as it would be without it.
+program. The subscription does not keep the program running.
+
+On the native backend the subscription has no effect under Windows or when the program is embedded
+in a host application, nor on the JVM backend when `java` was started with `-Xrs`: it never fires,
+and the signal is handled as it would be without it.
 
 -}
 onSignalInterrupt : msg -> Sub msg
@@ -521,9 +527,11 @@ onSignalInterrupt msg =
 signal (`SIGTERM`, the request to shut down that service managers and the `kill` command send).
 
 While the subscription exists, the signal no longer ends the program, so ending it is up to the
-program. The subscription does not keep the program running. On the native backend it has no
-effect on Windows or when the program is embedded in a host application: it never fires, and
-the signal is handled as it would be without it.
+program. The subscription does not keep the program running.
+
+On the native backend the subscription has no effect under Windows or when the program is embedded
+in a host application, nor on the JVM backend when `java` was started with `-Xrs`: it never fires,
+and the signal is handled as it would be without it.
 
 -}
 onSignalTerminate : msg -> Sub msg
@@ -536,12 +544,13 @@ onSignalTerminate msg =
 --
 -- The Elm effect-manager bodies in this package run only on the JS backend. On the native
 -- backend each effect module is served by a C++ manager registered under the module's name,
--- here "System" (src/eco-system/System/SystemManager.{hpp,cpp}), which replaces init,
--- onEffects, onSelfMsg, cmdMap and subMap below and reads MyCmd and MySub by constructor position
--- and field layout: keep SystemManager.hpp in sync with them. On JS, each kind of subscription
--- keeps one listener process while it has subscribers: a kernel binding that never completes,
--- killed when the last subscription of that kind goes away, that notifies the manager through
--- `Platform.sendToSelf`. An event that arrives with no subscriber is dropped.
+-- here "System" (src/eco-system/System/SystemManager.{hpp,cpp}), and on the JVM backend by a Java
+-- one (SystemManager in jvm/src/eco/kernel/system/System.java). They replace init, onEffects,
+-- onSelfMsg, cmdMap and subMap below and read MyCmd and MySub by constructor position and field
+-- layout: keep SystemManager.hpp and System.java in sync with them. On JS, each kind of
+-- subscription keeps one listener process while it has subscribers: a kernel binding that never
+-- completes, killed when the last subscription of that kind goes away, that notifies the manager
+-- through `Platform.sendToSelf`. An event that arrives with no subscriber is dropped.
 
 
 {-| The one command this module's manager runs: `Execute` spawns its task as a process of its
@@ -748,15 +757,15 @@ onSelfMsg router event state =
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: both kernels rely on exactly these argument and result
--- shapes.
+-- The annotations fix the kernel ABI: the C++, Java and JS kernels rely on exactly these argument
+-- and result shapes.
 
 
 
 {-| Reports, in one call, the platform and architecture names, the application path, the
 arguments, the start time in milliseconds since the epoch, and the ids of the stdin, stdout
 and stderr stream pairs. It returns a plain tuple, not a task, because it runs while the flags
-are decoded. The stream pairs are made on the first call, and later calls reuse them while they
+are built. The stream pairs are made on the first call, and later calls reuse them while they
 exist.
 -}
 kEnvironmentNow : Json.Decode.Value -> ( ( String, String, String ), ( List String, Int ), ( Int, Int, Int ) )
@@ -801,8 +810,8 @@ kRearmEmptyEventLoop =
     Eco.Kernel.System.rearmEmptyEventLoop
 
 
--- JS-only kernels, used by the effect-manager bodies above (the native backend drops those
--- bodies, so these have no C++ counterpart).
+-- JS-only kernels, used by the effect-manager bodies above (the other backends drop those bodies,
+-- so these have no C++ or Java counterpart).
 
 
 {-| Makes a task that never completes and, each time the program has an empty event loop while

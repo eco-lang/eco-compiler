@@ -1,29 +1,31 @@
 module Compiler.MonoOpt.EraseWrappersTest exposing (suite)
 
-{-| Tests for the type rewriting and the meets rule of
-`Compiler.MonoOpt.EraseWrappers` (plans/constructor-representation-levels.md
-E1a, E1b).
+{-| Tests for `Compiler.MonoOpt.EraseWrappers`, which represents a value of a type
+such as `type W = W String` as the value it wraps. An erasure that missed a use of
+the type, or that gave one value two representations, would build a value one way
+and read it another.
 
-The tests establish:
+A _wrapper_ is a custom type with one constructor of one field.
 
-  - `eraseType` replaces an erasable wrapper by its field, inside a list, a
-    record, a function's parameters and result, and a wrapper of a wrapper,
-    and keeps a function type's stage shape;
-  - a type that mentions no erasable wrapper is returned as it is;
-  - on a monomorphized program (`type W = W String`, built and unwrapped),
-    `erase` erases `W` and `check` (MONO_031) finds nothing; a node added
-    afterwards whose type still mentions `W` is reported;
-  - `consistentWith` keeps an erasure no meet contradicts, drops an unboxed
-    erasure that meets a type variable inside a list (an interior meet), keeps
-    one that meets a type variable at the root (call-boundary boxing repairs
-    that), and drops an erased instantiation that meets an instantiation of
-    the same wrapper that is not erased;
-  - on a program with a wrapper inside a `Maybe` (`Maybe W`, `type W = W
-    { n : Int }`), the kernel-visibility set and the meets carried over the
-    erasure (`EraseWrappers.translateKv`, `RepresentationMeets.translate`)
-    lead `NullableMaybe` to the same nullable types and counts as a second
-    collection on the erased graph (plans/constructor-representation-levels.md
-    §13 R2).
+The tests on types use a hand-made erasure, `erasable`, which erases `Box String`,
+`Box (Box String)` and `Q`, a wrapper of a `Float`. They establish:
+
+  - `eraseType` replaces a wrapper by its field at the root, twice for a wrapper of
+    a wrapper, and inside a list, a record, and a function's parameters and result,
+    where the function type keeps its stages.
+  - `eraseType` returns `List Int`, which mentions no wrapper, as it is.
+
+Two tests erase a program monomorphized with the representation passes off:
+
+  - `exposingProgram` has `W`, a wrapper of a `( Char, String )`, and a `Maybe W`. Erasing `W`
+    makes that the `Maybe ( Char, String )` that `String.uncons` returns in the ordinary form. The
+    program never calls `String.uncons`, and still the type is not made nullable.
+  - `checkProgram` builds and unwraps a `W String`. One type constructor is erased and
+    `check` finds nothing. With a node added whose type is the erased one, `check`
+    reports one violation.
+
+Among what is not tested: tuples in `eraseType`, `erase` with `allowUnboxed` on, a
+cyclic wrapper, and the printing of an erased type by `Debug.toString`.
 
 -}
 
@@ -33,54 +35,56 @@ import Compiler.AST.SourceBuilder
         ( TypedDef
         , callExpr
         , caseExpr
+        , chrExpr
         , ctorExpr
         , intExpr
         , makeModuleWithTypedDefsUnionsAliases
         , pAnything
-        , recordExpr
-        , tRecord
-        , accessExpr
         , pCtor
         , pVar
         , strExpr
         , tLambda
+        , tTuple
         , tType
+        , tupleExpr
         , varExpr
         )
-import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.KernelVisible as KernelVisible
-import Compiler.MonoOpt.NullableMaybe as NullableMaybe
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
+import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Dict
 import Expect
 import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The module that `Box` and `Q` are declared in.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "project" ) "Main"
 
 
+{-| Returns the type `Box t`.
+-}
 box : Mono.MonoType -> Mono.MonoType
 box t =
     Mono.mCustom home "Box" [ t ]
 
 
+{-| The type `Q`, whose erasure in `erasable` is a raw `Float`.
+-}
 q : Mono.MonoType
 q =
     Mono.mCustom home "Q" []
 
 
-var : Mono.MonoType
-var =
-    Mono.MVar TypeIds.firstMVarId Mono.CEcoValue
-
-
+{-| The erasure of `Box String`, `Box (Box String)` and `Q` to their fields.
+-}
 erasable : EraseWrappers.Erasable
 erasable =
     EraseWrappers.erasableFromList
@@ -90,11 +94,15 @@ erasable =
         ]
 
 
+{-| Builds a function type of one stage from the parameter types and the result.
+-}
 fn : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 fn =
     Mono.mFunction Mono.topSynth
 
 
+{-| The tests, on types first and on two whole programs last.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.EraseWrappers"
@@ -117,95 +125,28 @@ suite =
             \_ ->
                 EraseWrappers.eraseType erasable (Mono.mList Mono.MInt)
                     |> Expect.equal (Mono.mList Mono.MInt)
-        , test "consistentWith keeps an uncontradicted erasure" <|
+        , test "a Maybe that the erasure turns into the one of String.uncons is not made nullable" <|
             \_ ->
-                EraseWrappers.consistentWith [] erasable
-                    |> EraseWrappers.erasableSize
-                    |> Expect.equal 3
-        , test "an unboxed erasure meeting a type variable inside a list is dropped" <|
-            \_ ->
-                EraseWrappers.consistentWith [ { a = q, b = var, root = False, spec = 0, site = "t", via = RepresentationMeets.ViaOther } ] erasable
-                    |> (\e -> EraseWrappers.isErasable e q)
-                    |> Expect.equal False
-        , test "an unboxed erasure only moved through a listed kernel alias's type variable is kept (F4)" <|
-            \_ ->
-                -- The meet reaches the pass as the pipeline gives it, through `collect`/`translate`, which
-                -- drop a move-only meet.
-                EraseWrappers.consistentWith (RepresentationMeets.translate identity [ { a = q, b = var, root = False, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "JsArray" "push" } ]) erasable
-                    |> (\e -> EraseWrappers.isErasable e q)
-                    |> Expect.equal True
-        , test "an unboxed erasure met through an unlisted kernel alias's type variable is dropped" <|
-            \_ ->
-                EraseWrappers.consistentWith [ { a = q, b = var, root = False, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "Debugger" "unsafeCoerce" } ] erasable
-                    |> (\e -> EraseWrappers.isErasable e q)
-                    |> Expect.equal False
-        , test "an unboxed erasure met through a Debug alias's type variable is dropped" <|
-            \_ ->
-                EraseWrappers.consistentWith [ { a = q, b = var, root = False, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "Debug" "toString" } ] erasable
-                    |> (\e -> EraseWrappers.isErasable e q)
-                    |> Expect.equal False
-        , test "an unboxed erasure meeting a type variable at the root is kept" <|
-            \_ ->
-                EraseWrappers.consistentWith [ { a = q, b = var, root = True, spec = 0, site = "t", via = RepresentationMeets.ViaOther } ] erasable
-                    |> (\e -> EraseWrappers.isErasable e q)
-                    |> Expect.equal True
-        , test "an erased instantiation meeting a kept one of the same wrapper is dropped" <|
-            \_ ->
-                let
-                    tentative =
-                        EraseWrappers.erasableFromList
-                            [ ( box Mono.MString, Mono.MString )
-                            , ( box Mono.MInt, Mono.MInt )
+                case Pipeline.runToMonoWith (Pipeline.withoutReprPasses Pipeline.productionConfig) exposingProgram of
+                    Err msg ->
+                        Expect.fail ("Compilation failed: " ++ msg)
+
+                    Ok { globalTypeEnv, monoGraph } ->
+                        let
+                            (Mono.MonoGraph g) =
+                                monoGraph
+
+                            choices =
+                                RepresentationChoice.choose Pipeline.productionConfig globalTypeEnv g.ctorShapes Array.empty
+
+                            nullable =
+                                Maybe.map (\n -> Mono.layoutMapFoldl (\t _ acc -> t :: acc) [] n.nullable) choices.nullable
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal (EraseWrappers.erasableSize choices.plan.erasable) 1
+                            , \_ -> Expect.equal nullable (Just [])
                             ]
-
-                    meets =
-                        -- `Box Int` meets a type variable inside a list, so it stays a heap value; then
-                        -- `Box String`, which some value is viewed as along with `Box Int`, must too.
-                        [ { a = box Mono.MInt, b = var, root = False, spec = 0, site = "t", via = RepresentationMeets.ViaOther }
-                        , { a = box Mono.MString, b = box Mono.MInt, root = True, spec = 0, site = "t", via = RepresentationMeets.ViaOther }
-                        ]
-                in
-                EraseWrappers.consistentWith meets tentative
-                    |> EraseWrappers.erasableSize
-                    |> Expect.equal 0
-            , test "kernel visibility and meets carried over the erasure lead to the nullable decision a recollection does" <|
-        \_ ->
-            case Pipeline.runToMonoWith (Pipeline.withoutReprPasses Pipeline.productionConfig) carryProgram of
-                Err msg ->
-                    Expect.fail ("Compilation failed: " ++ msg)
-
-                Ok { globalTypeEnv, monoGraph } ->
-                    let
-                        kv =
-                            KernelVisible.compute globalTypeEnv monoGraph
-
-                        meets =
-                            RepresentationMeets.collect monoGraph
-
-                        ( erased, stats, e ) =
-                            EraseWrappers.eraseKeeping { allowUnboxed = False, meetsOk = identity, meets = meets } kv monoGraph
-
-                        decide k m =
-                            NullableMaybe.run { userTypes = False } k m erased
-                                |> (\( Mono.MonoGraph g, nstats ) ->
-                                        ( Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) [] g.repr.nullable |> List.sort
-                                        , nstats
-                                        )
-                                   )
-
-                        carried =
-                            decide (EraseWrappers.translateKv e kv)
-                                (RepresentationMeets.translate (EraseWrappers.eraseType e) meets)
-
-                        recollected =
-                            decide (KernelVisible.compute globalTypeEnv erased) (RepresentationMeets.collect erased)
-                    in
-                    Expect.all
-                        [ \_ -> Expect.equal stats.erasedCtors 1
-                        , \_ -> Expect.equal (List.length (Tuple.first carried)) 1
-                        , \_ -> Expect.equal carried recollected
-                        ]
-                        ()
+                            ()
     , test "erase leaves no erased type behind, and check reports one put back (MONO_031)" <|
         \_ ->
             case Pipeline.runToMonoWith (Pipeline.withoutReprPasses Pipeline.productionConfig) checkProgram of
@@ -215,8 +156,8 @@ suite =
                 Ok { globalTypeEnv, monoGraph } ->
                     let
                         ( erased, stats ) =
-                            EraseWrappers.erase { allowUnboxed = False, meetsOk = identity, meets = [] }
-                                (KernelVisible.compute globalTypeEnv monoGraph)
+                            EraseWrappers.erase { allowUnboxed = False }
+                                (visibleTypes globalTypeEnv monoGraph)
                                 monoGraph
 
                         (Mono.MonoGraph g) =
@@ -261,26 +202,18 @@ checkProgram =
         []
 
 
-{-| `type W = W { n : Int }`, `get : Maybe W -> Int` (a case on `Just (W r)`),
-`testValue = get (Just (W { n = 1 })) + get Nothing`: once `W` is erased, the
-`Maybe` holds the record and is made nullable.
+{-| `type W = W ( Char, String )`, `get : Maybe W -> Int` (a case on `Just w`),
+`testValue = get (Just (W ( 'a', "b" )))`.
 -}
-carryProgram : Src.Module
-carryProgram =
+exposingProgram : Src.Module
+exposingProgram =
     let
-        tW =
-            tType "W" []
-
         get : TypedDef
         get =
             { name = "get"
             , args = [ pVar "m" ]
-            , tipe = tLambda (tType "Maybe" [ tW ]) (tType "Int" [])
-            , body =
-                caseExpr (varExpr "m")
-                    [ ( pCtor "Just" [ pCtor "W" [ pVar "r" ] ], accessExpr (varExpr "r") "n" )
-                    , ( pAnything, intExpr 0 )
-                    ]
+            , tipe = tLambda (tType "Maybe" [ tType "W" [] ]) (tType "Int" [])
+            , body = caseExpr (varExpr "m") [ ( pCtor "Just" [ pVar "w" ], intExpr 1 ), ( pAnything, intExpr 0 ) ]
             }
     in
     makeModuleWithTypedDefsUnionsAliases "TestMod"
@@ -288,10 +221,15 @@ carryProgram =
         , { name = "testValue"
           , args = []
           , tipe = tType "Int" []
-          , body =
-                callExpr (varExpr "get")
-                    [ callExpr (ctorExpr "Just") [ callExpr (ctorExpr "W") [ recordExpr [ ( "n", intExpr 1 ) ] ] ] ]
+          , body = callExpr (varExpr "get") [ callExpr (ctorExpr "Just") [ callExpr (ctorExpr "W") [ tupleExpr (chrExpr "a") (strExpr "b") ] ] ]
           }
         ]
-        [ { name = "W", args = [], ctors = [ { name = "W", args = [ tRecord [ ( "n", tType "Int" [] ) ] ] } ] } ]
+        [ { name = "W", args = [], ctors = [ { name = "W", args = [ tTuple (tType "Char" []) (tType "String" []) ] } ] } ]
         []
+
+
+{-| Returns the kernel-visible types of a graph.
+-}
+visibleTypes : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KernelVisible.KvSet
+visibleTypes typeEnv (Mono.MonoGraph g) =
+    KernelVisible.ofShapes typeEnv g.ctorShapes

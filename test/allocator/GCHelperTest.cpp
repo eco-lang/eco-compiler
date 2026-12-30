@@ -1,12 +1,43 @@
-/**
- * threaded-gc-03 (plans/threaded-gc-03-helper-threads.md): the GC helper
- * pool, the PageWork state machine (deferred decommit U1, commit-ahead U2)
- * over fake page ops, and the allocator-level mode equivalence
- * (GC_DET_001: modes 0/1/2 and 2+jitter make identical GC decisions).
- *
- * Configs are built programmatically; unit tests never see ECO_HEAP_CONFIG
- * in the old gen (initAllocator -> reset installs the raw config).
- */
+// The collector hands page work to helper threads: it gives released old-generation memory back to the operating
+// system late, and maps memory ahead of need. A race there would show only as rare corruption, and a decision that
+// depended on how far a helper had got would make two runs of the same program collect differently. These tests look
+// for both.
+//
+// Terms. An *extent* is a run of old-generation pages. One that was released and whose pages are not yet discarded is
+// *Pending*; once a job to discard it has been posted it is *Posted*. A *sync point* is a call to
+// `PageWork::syncPoint`, which posts jobs; the allocator makes one at the end of a GC pause. The *commit-ahead window*
+// is the range above the old-generation bump pointer that is already mapped. The *mode* is `gc_thread_mode`: in mode 0
+// there is no `PageWork` and released pages are discarded at once, in mode 1 (Sync) jobs run inline on the caller, and
+// in mode 2 (Concurrent) on a worker thread.
+//
+// Fixture. The pool and the allocator are process-wide. `freshPool` and `closePool` first put the allocator in mode 0,
+// so that it has no page work of its own (the default is mode 2), and then stop the pool. The `PageWork` tests run
+// over `FakeOps`, which logs page operations on addresses that are never dereferenced. The allocator tests use the
+// real heap, and most of them run `runModeWorkload` on it. Heap configurations are built in code: `initAllocator`
+// installs the one it is given and applies neither `ECO_HEAP_CONFIG` nor the `ECO_GC_*` overrides to it, though
+// `ECO_TEST_MINOR_THREADS` still changes the minor workers.
+//
+// What the tests establish:
+//
+// - Configuration: which helper settings `validate` refuses, what `applyGcThreadEnv` accepts, and that six JSON keys
+//   reach their fields.
+// - `GCHelperPool`: the thread a job runs on in each mode; FIFO order with one worker, with and without jitter; that
+//   `drain` waits for every job; the stall counters; that a child process ends abnormally after posting a Done job or
+//   configuring the pool twice with different values; and that a forked child can run jobs.
+// - `PageWork`: cancelling a discard, ageing by sync points and by majors, the Pending cap, the three waits (for a
+//   posted discard, an overlapping populate and a free job slot), `drainAll(true)`, the arithmetic of the window, and
+//   that no window opens when the probe populate fails.
+// - Allocator: the same workload gives the same counters in modes 1 and 2, and in mode 0 those counters or, if
+//   `ModeRun::nowait` is not 0 for mode 1, a subset of them, with and without explicit releases; an explicit release
+//   lowers the resident set; in one mode 1 run no two of the old-generation ranges committed overlap; and a child
+//   process in which a heap owns a Pending extent ends abnormally.
+// - Statistics: one minimum-mutator-utilisation figure computed by hand, with and without a helper stall.
+//
+// Tests that read GC statistics are empty unless `ENABLE_GC_STATS` is set, and each test that also needs Linux, a
+// POSIX system or `ECO_HEAP_VALIDATE` says so. An empty test counts as passed.
+//
+// Among what is not tested: pinning a worker to a CPU, a commit of the window that fails, a discard that fails, the
+// `PageWorkHooks`, and calling `noteNoWait` directly.
 
 #include "GCHelperTest.hpp"
 
@@ -48,15 +79,22 @@ using Elm::gc::PageWork;
 
 namespace {
 
+/// Returns a valid configuration for a small heap in `gc_thread_mode` `mode`, with `ahead` bytes of commit-ahead (0
+/// turns it off).
+///
+/// In modes 1 and 2 a released extent is posted for discard once more than two sync points, or more than the default
+/// number of majors, have passed.
 HeapConfig modeConfig(uint32_t mode, size_t ahead = 0);
 
-// Quiesce the allocator's own page work (default configs run mode 2) so the
-// pool can be restarted underneath it.
+/// Resets the allocator to a mode 0 heap, which drains and destroys its page work, so that the pool can be stopped.
 void quiesceAllocator() {
     initAllocator(modeConfig(0));
 }
 
-// A fresh, unconfigured pool configured to `mode`.
+/// Stops the process's pool if it is configured, and configures it again with the given values and no CPU pinning.
+///
+/// The allocator is left in mode 0. The returned reference is to `GCHelperPool::instance()`, which is never destroyed.
+/// The pool's statistics start at zero.
 GCHelperPool& freshPool(HelperMode mode, unsigned threads = 1, unsigned jitter = 0) {
     quiesceAllocator();
     auto& pool = GCHelperPool::instance();
@@ -65,6 +103,7 @@ GCHelperPool& freshPool(HelperMode mode, unsigned threads = 1, unsigned jitter =
     return pool;
 }
 
+/// Puts the allocator in mode 0, waits for every job in the pool, and leaves the pool unconfigured.
 void closePool() {
     quiesceAllocator();
     auto& pool = GCHelperPool::instance();
@@ -74,9 +113,14 @@ void closePool() {
     }
 }
 
+/// A helper job that calls a function, counted in the statistics under `HelperClient::Test`.
+///
+/// As for any `HelperJob`, it must stay alive and unmoved from `post` until it is Done.
 struct FnJob : HelperJob {
     std::function<void()> fn;
+    /// Calls the function of `j`, which must be an `FnJob`.
     static void call(HelperJob* j) { static_cast<FnJob*>(j)->fn(); }
+    /// Creates an Idle job that will call `f`.
     explicit FnJob(std::function<void()> f) : fn(std::move(f)) {
         run = &FnJob::call;
         client = HelperClient::Test;
@@ -84,14 +128,15 @@ struct FnJob : HelperJob {
 };
 
 #if !defined(_WIN32)
-// Runs `body` in a forked child; returns true iff the child died abnormally
-// (abort / signal) or exited non-zero.
+/// Runs `body` in a forked child and returns whether the child was ended by a signal or exited with a non-zero status.
+///
+/// It does not show what ended the child: the child's stderr is discarded, so the message is not checked. `body` must
+/// not throw, because nothing here catches the exception in the child. Waits for the child with no time limit.
 bool childAborts(const std::function<void()>& body) {
     std::fflush(stdout);
     std::fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
-        // Silence the expected abort message.
         FILE* devnull = std::freopen("/dev/null", "w", stderr);
         (void)devnull;
         body();
@@ -103,20 +148,25 @@ bool childAborts(const std::function<void()>& body) {
 }
 #endif
 
-// ---------------------------------------------------------------------------
-// Fake page ops: a log of (op, p, n) plus a gate that can hold any op.
-// ---------------------------------------------------------------------------
+/// Page operations that touch no memory: each call is logged, and discards or populates can be held at a gate.
+///
+/// `ops` returns the `PageOps` that call into this object, which must outlive every `PageWork` built from them.
+/// Operations may run on a helper thread while the test's thread calls `open` or `count`.
 struct FakeOps {
+    /// The kind of a page operation.
     enum Op { Discard, Populate, Commit };
+    /// One logged operation on the range `[p, p+n)`.
     struct Entry { Op op; char* p; size_t n; };
+    /// Guards `log`. Also held to read the gate, and to change it once a job may be running.
     std::mutex m;
-    std::vector<Entry> log;
+    std::vector<Entry> log;   ///< The operations logged so far; one held at the gate is not yet in it.
     std::condition_variable gate_cv;
-    bool block_discard = false, block_populate = false;
+    bool block_discard = false, block_populate = false;   ///< Whether such an operation waits at a shut gate.
     bool gate_open = true;
-    bool populate_ok = true;
-    std::atomic<int> entered{0};
+    bool populate_ok = true;       ///< What `populate` returns.
+    std::atomic<int> entered{0};   ///< Operations begun, including those held at the gate.
 
+    /// Counts an operation of kind `op` as begun, and if that kind is blocked waits until the gate is open.
     void hold(Op op) {
         std::unique_lock<std::mutex> lk(m);
         const bool blocked = (op == Discard && block_discard) ||
@@ -124,35 +174,42 @@ struct FakeOps {
         entered.fetch_add(1);
         if (blocked) gate_cv.wait(lk, [&] { return gate_open; });
     }
+    /// Opens the gate and releases every operation held at it.
     void open() {
         std::lock_guard<std::mutex> lk(m);
         gate_open = true;
         gate_cv.notify_all();
     }
+    /// Logs the operation `op` on `[p, p+n)`, after waiting at the gate if it must.
     void record(Op op, char* p, size_t n) {
         hold(op);
         std::lock_guard<std::mutex> lk(m);
         log.push_back({op, p, n});
     }
+    /// Returns how many operations of kind `op` are logged: those starting at `p`, or all of them if `p` is null.
     size_t count(Op op, char* p = nullptr) {
         std::lock_guard<std::mutex> lk(m);
         size_t c = 0;
         for (auto& e : log) if (e.op == op && (p == nullptr || e.p == p)) ++c;
         return c;
     }
+    /// Logs a discard on the `FakeOps` that `ctx` points to, and returns true.
     static bool discard(void* ctx, char* p, size_t n) {
         static_cast<FakeOps*>(ctx)->record(Discard, p, n);
         return true;
     }
+    /// Logs a populate on the `FakeOps` that `ctx` points to, and returns its `populate_ok`.
     static bool populate(void* ctx, char* p, size_t n) {
         auto* f = static_cast<FakeOps*>(ctx);
         f->record(Populate, p, n);
         return f->populate_ok;
     }
+    /// Logs a commit on the `FakeOps` that `ctx` points to, and returns true.
     static bool commit(void* ctx, char* p, size_t n) {
         static_cast<FakeOps*>(ctx)->record(Commit, p, n);
         return true;
     }
+    /// Returns page operations that act on this object, and keep a pointer to it.
     gc::PageOps ops() {
         gc::PageOps o;
         o.discard = &discard;
@@ -163,10 +220,16 @@ struct FakeOps {
     }
 };
 
-// Fake addresses: nothing is ever dereferenced.
+/// Returns the start of the `k`th fake extent, `kExt` bytes after the one before it. The address is never dereferenced.
+/// `X(0)` is a multiple of 2 MiB, and so is `X(k)` when `k` is a multiple of 4.
 char* X(size_t k) { return reinterpret_cast<char*>(uintptr_t{0x100000000000ull} + k * (512 * 1024)); }
+/// The size in bytes of one fake extent: 512 KiB, the distance between `X(k)` and `X(k + 1)`.
 constexpr size_t kExt = 512 * 1024;
 
+/// Returns a `PageWork` configuration with decommit on and no ageing by majors.
+///
+/// `delay` is in sync points, with `UINT32_MAX` for no ageing. `cap` limits the Pending bytes, and `ahead` is the size
+/// of the commit-ahead window in bytes; 0 turns either off.
 gc::PageWorkConfig pwConfig(uint32_t delay, size_t cap = 0, size_t ahead = 0) {
     gc::PageWorkConfig c;
     c.decommit = true;
@@ -176,6 +239,8 @@ gc::PageWorkConfig pwConfig(uint32_t delay, size_t cap = 0, size_t ahead = 0) {
     return c;
 }
 
+/// Calls `f(pool, mode)` twice, with a fresh one-worker pool in Sync mode and then in Concurrent mode, closing the pool
+/// after each call. If `f` throws, the pool is left as it is.
 template <typename F>
 void inBothModes(F&& f) {
     for (HelperMode m : {HelperMode::Sync, HelperMode::Concurrent}) {
@@ -188,9 +253,15 @@ void inBothModes(F&& f) {
 }  // namespace
 
 // ============================================================================
-// Step 1 — configuration
+// Configuration
 // ============================================================================
 
+/// Checks that `validate` accepts the default configuration and refuses five bad helper settings.
+///
+/// The settings are mode 3, 0 and 65 threads, CPU -2, and a commit-ahead size that is not a multiple of the page size.
+/// Also checks that `applyGcThreadEnv` takes a mode and a jitter given as text, that a null mode leaves the mode alone
+/// while a null jitter sets it to 0, and that five malformed or out-of-range values throw. Except on Windows, also
+/// checks that six keys of a JSON file reach their fields. `decommit_delay_majors` is not among them.
 Testing::TestCase testHelperConfigValidation(
     "threaded-gc-03: HeapConfig helper keys parse, validate, and ECO_GC_THREAD overrides",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -215,7 +286,7 @@ Testing::TestCase testHelperConfigValidation(
         TEST_ASSERT(e.gc_thread_mode == 2);
         TEST_ASSERT(jitter == 500);
         applyGcThreadEnv(e, jitter, nullptr, nullptr);
-        TEST_ASSERT(e.gc_thread_mode == 2);   // unset leaves the value
+        TEST_ASSERT(e.gc_thread_mode == 2);
         TEST_ASSERT(jitter == 0);
         auto envBad = [](const char* m, const char* j) {
             HeapConfig c;
@@ -230,7 +301,6 @@ Testing::TestCase testHelperConfigValidation(
         TEST_ASSERT(envBad(nullptr, "100001"));
 
 #if !defined(_WIN32)
-        // JSON round trip of all six keys.
         char path[] = "/tmp/eco-gc03-cfg-XXXXXX";
         int fd = mkstemp(path);
         TEST_ASSERT(fd >= 0);
@@ -254,9 +324,11 @@ Testing::TestCase testHelperConfigValidation(
     });
 
 // ============================================================================
-// Step 2 — GCHelperPool
+// GCHelperPool
 // ============================================================================
 
+/// Checks that in Sync mode a job is Done when `post` returns, ran on the posting thread, and is waited for without a
+/// stall. Also checks that it is counted once.
 Testing::TestCase testHelperPoolSyncRunsInline(
     "threaded-gc-03: Sync mode runs a posted job inline on the caller",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -272,6 +344,8 @@ Testing::TestCase testHelperPoolSyncRunsInline(
         closePool();
     });
 
+/// Checks that in Concurrent mode a job runs on another thread, and that after `resetForReuse` it can be posted again.
+/// Each run is counted.
 Testing::TestCase testHelperPoolConcurrentRunsOnWorker(
     "threaded-gc-03: Concurrent mode runs a posted job on a worker",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -284,12 +358,14 @@ Testing::TestCase testHelperPoolConcurrentRunsOnWorker(
         TEST_ASSERT(ran_on != std::this_thread::get_id());
         TEST_ASSERT(pool.stats().client[2].jobs.load() == 1);
         j.resetForReuse();
-        pool.post(j);            // a Done-then-reset job can be re-posted
+        pool.post(j);
         pool.wait(j, true);
         TEST_ASSERT(pool.stats().client[2].jobs.load() == 2);
         closePool();
     });
 
+/// Checks that `drain` returns only after all of 1000 posted jobs are Done, each having run once, with 1 and with 4
+/// workers. Order is checked only with 1 worker, where it must be the order of posting.
 Testing::TestCase testHelperPoolFifoAndDrain(
     "threaded-gc-03: jobs run FIFO on one worker; drain waits for all (1 and 4 workers)",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -315,6 +391,10 @@ Testing::TestCase testHelperPoolFifoAndDrain(
         }
     });
 
+/// Checks that waiting for a running 20 ms job is counted as one stall, at least 10 ms long and outside a pause, and
+/// that waiting for it again, once Done, is not counted.
+///
+/// The figures depend on timing: the wait must begin within about 10 ms of the job's start.
 Testing::TestCase testHelperPoolStallAccounting(
     "threaded-gc-03: a wait that blocks is a stall; a wait on a Done job is not",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -333,6 +413,8 @@ Testing::TestCase testHelperPoolStallAccounting(
         closePool();
     });
 
+/// Checks that one worker runs 200 jobs in the order of posting when each is delayed by a pseudo-random time below 500
+/// us.
 Testing::TestCase testHelperPoolJitterKeepsFifo(
     "threaded-gc-03: jitter delays jobs but one worker still runs them FIFO",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -347,6 +429,10 @@ Testing::TestCase testHelperPoolJitterKeepsFifo(
         closePool();
     });
 
+/// Checks that a child process ends abnormally when it posts a job that is already Done, and when it configures the
+/// pool a second time with different values.
+///
+/// Which check ended the child is not known (see `childAborts`). The test is empty on Windows.
 Testing::TestCase testHelperPoolStateMachineAsserts(
     "threaded-gc-03: posting a job that is not Idle aborts",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -365,9 +451,12 @@ Testing::TestCase testHelperPoolStateMachineAsserts(
     });
 
 // ============================================================================
-// Step 4 — PageWork over fake ops
+// PageWork over fake page operations
 // ============================================================================
 
+/// Checks that reusing a Pending extent cancels its discard: it is no longer tracked, it is never discarded, and its
+/// bytes are counted as cancelled. A second extent, not reused, is discarded once, and a later reuse of it reports
+/// `AfterDiscard`.
 Testing::TestCase testPageWorkReleaseThenCancel(
     "HEAP_059: a reuse before the discard is posted cancels it (no discard, pages resident)",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -388,6 +477,8 @@ Testing::TestCase testPageWorkReleaseThenCancel(
         });
     });
 
+/// Checks, for delays D of 0, 1 and 4, that an extent released after sync point e is posted at sync point e + D + 1,
+/// not before, and is discarded exactly once. In Sync mode the discard has run by the time that sync point returns.
 Testing::TestCase testPageWorkDelaySemantics(
     "HEAP_059: an extent released at epoch e is posted at sync point e + D + 1",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -396,8 +487,8 @@ Testing::TestCase testPageWorkDelaySemantics(
                 FakeOps f;
                 PageWork pw(f.ops(), pwConfig(d), pool);
                 const uint64_t e = 10;
-                pw.syncPoint(e, X(100), X(1000), true);        // epoch_ = e
-                pw.onRelease(X(3), kExt, true);                // released at epoch e
+                pw.syncPoint(e, X(100), X(1000), true);
+                pw.onRelease(X(3), kExt, true);
                 for (uint64_t s = e + 1; s <= e + 6; ++s) {
                     pw.syncPoint(s, X(100), X(1000), true);
                     const bool posted = !pw.isPendingOrPosted(X(3)) ||
@@ -409,7 +500,7 @@ Testing::TestCase testPageWorkDelaySemantics(
                         TEST_ASSERT(pw.counters().discard_posted_extents == 1);
                     }
                     if (m == HelperMode::Sync && s == e + d + 1) {
-                        TEST_ASSERT(f.count(FakeOps::Discard, X(3)) == 1);   // ran in syncPoint
+                        TEST_ASSERT(f.count(FakeOps::Discard, X(3)) == 1);
                     }
                 }
                 pw.drainAll(false);
@@ -418,6 +509,9 @@ Testing::TestCase testPageWorkDelaySemantics(
         });
     });
 
+/// Checks ageing by majors alone, with a delay of 1. An extent released before the first major is counted stays Pending
+/// through 37 more sync points with no new major, and is discarded after the second major. One reused in between is not
+/// discarded.
 Testing::TestCase testPageWorkDelayMajors(
     "HEAP_059: with decommit_delay_majors = 1 an extent survives one major cycle unused, then is posted",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -427,19 +521,24 @@ Testing::TestCase testPageWorkDelayMajors(
             c.delay_majors = 1;
             PageWork pw(f.ops(), c, pool);
             pw.syncPoint(1, /*majors*/ 0, X(100), X(1000), true);
-            pw.onRelease(X(7), kExt, true);                  // released during major #1's pause
+            pw.onRelease(X(7), kExt, true);                  // before the sync point that ends major 1's pause
             pw.onRelease(X(8), kExt, true);
-            pw.syncPoint(2, 1, X(100), X(1000), true);        // end of the pause containing major #1
+            pw.syncPoint(2, 1, X(100), X(1000), true);
             for (uint64_t e = 3; e < 40; ++e) pw.syncPoint(e, 1, X(100), X(1000), true);
             TEST_ASSERT(pw.counters().discard_posted_extents == 0);
-            pw.onReuse(X(8), kExt, true);                     // reused within the cycle
-            pw.syncPoint(40, 2, X(100), X(1000), true);       // major #2 ends
+            pw.onReuse(X(8), kExt, true);
+            pw.syncPoint(40, 2, X(100), X(1000), true);
             pw.drainAll(false);
             TEST_ASSERT(f.count(FakeOps::Discard, X(7)) == 1);
             TEST_ASSERT(f.count(FakeOps::Discard, X(8)) == 0);
         });
     });
 
+/// Checks that reusing an extent whose discard is running blocks until the discard ends, then reports `AfterDiscard`
+/// and leaves the extent untracked. The wait is counted once by `PageWork` and once by the pool.
+///
+/// The discard is held at the gate. That the reuse blocks is judged from its not having returned after 50 ms, and the
+/// counts hold only if the reusing thread starts to wait before the discard job is Done.
 Testing::TestCase testPageWorkReuseWaitsForPostedDiscard(
     "HEAP_059: reusing an extent whose discard is in flight waits for the job",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -450,7 +549,7 @@ Testing::TestCase testPageWorkReuseWaitsForPostedDiscard(
         {
             PageWork pw(f.ops(), pwConfig(0), pool);
             pw.onRelease(X(5), kExt, true);
-            pw.syncPoint(1, X(100), X(1000), true);   // posts the discard; it blocks
+            pw.syncPoint(1, X(100), X(1000), true);
             while (f.entered.load() == 0) std::this_thread::yield();
             std::atomic<bool> returned{false};
             PageWork::Reuse got = PageWork::Reuse::Cancelled;
@@ -473,6 +572,8 @@ Testing::TestCase testPageWorkReuseWaitsForPostedDiscard(
         closePool();
     });
 
+/// Checks that three Pending extents, 512 KiB over the cap in all, are brought back to the cap by discarding only the
+/// one released first, and that with ageing off no later sync point discards another.
 Testing::TestCase testPageWorkPendingCap(
     "HEAP_059: pending bytes over the cap are posted oldest-first regardless of age",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -490,10 +591,15 @@ Testing::TestCase testPageWorkPendingCap(
             TEST_ASSERT(pw.counters().pending_bytes == 2 * kExt);
             for (uint64_t e = 2; e < 50; ++e) pw.syncPoint(e, X(100), X(1000), true);
             pw.drainAll(false);
-            TEST_ASSERT(f.count(FakeOps::Discard) == 1);   // D = never: no aging
+            TEST_ASSERT(f.count(FakeOps::Discard) == 1);
         });
     });
 
+/// Checks that releasing an extent inside the window blocks while the window is still being populated, and that
+/// releasing one outside it does not wait.
+///
+/// The populate is held at the gate. As in the test of reuse, blocking is judged after 50 ms, and the count of waits
+/// holds only if the releasing thread starts to wait before the populate job is Done.
 Testing::TestCase testPageWorkReleaseWaitsForOverlappingPopulate(
     "HEAP_060: a release overlapping an in-flight populate waits; others do not",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -502,17 +608,16 @@ Testing::TestCase testPageWorkReleaseWaitsForOverlappingPopulate(
         f.block_populate = true;
         {
             PageWork pw(f.ops(), pwConfig(4, 0, 4 * 1024 * 1024), pool);
-            TEST_ASSERT(pw.counters().populate_supported);   // probe ran (not gated yet)
+            TEST_ASSERT(pw.counters().populate_supported);   // the constructor's probe ran with the gate open
             {
                 std::lock_guard<std::mutex> lk(f.m);
                 f.gate_open = false;
             }
             const int before = f.entered.load();
-            char* bump = X(64);   // 2 MiB-aligned fake address
+            char* bump = X(64);   // a multiple of 2 MiB, so the window's end needs no rounding
             pw.syncPoint(1, bump, X(4096), true);     // commit + populate [bump, bump+4M)
             while (f.entered.load() < before + 2) std::this_thread::yield();
             TEST_ASSERT(pw.windowEnd() == bump + 4 * 1024 * 1024);
-            // Outside the window: no wait.
             pw.onRelease(X(10), kExt, true);
             TEST_ASSERT(pw.counters().release_waits == 0);
             std::atomic<bool> returned{false};
@@ -527,6 +632,12 @@ Testing::TestCase testPageWorkReleaseWaitsForOverlappingPopulate(
         closePool();
     });
 
+/// Checks how much `onFreshBump` leaves to commit: nothing for a range inside the window, the part past its end for a
+/// range that crosses it, and all of a range above it.
+///
+/// Also checks that the first sync point commits and populates once from the bump pointer, and that the next one, with
+/// the bump pointer inside the window, commits once more, starting at the old end. The sizes of the commits are not
+/// checked.
 Testing::TestCase testPageWorkFreshBumpWindow(
     "HEAP_060: bumps inside the commit-ahead window commit nothing; a straddle commits the rest",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -543,15 +654,11 @@ Testing::TestCase testPageWorkFreshBumpWindow(
             char* from = nullptr;
             TEST_ASSERT(pw.onFreshBump(bump, kExt, &from) == 0);
             TEST_ASSERT(pw.onFreshBump(bump + ahead - kExt, kExt, &from) == 0);
-            // A 1 MiB request straddling the window end.
             const size_t n = pw.onFreshBump(bump + ahead - kExt, 2 * kExt, &from);
             TEST_ASSERT(n == kExt);
             TEST_ASSERT(from == bump + ahead);
-            // Entirely above the window.
             TEST_ASSERT(pw.onFreshBump(bump + 2 * ahead, kExt, &from) == kExt);
             TEST_ASSERT(from == bump + 2 * ahead);
-            // Next sync point with the bump inside the window tops up from
-            // the old window end, never re-committing below it.
             pw.syncPoint(2, bump + kExt, X(4096), true);
             pw.drainAll(false);
             TEST_ASSERT(f.count(FakeOps::Commit, bump + ahead) == 1);
@@ -559,6 +666,12 @@ Testing::TestCase testPageWorkFreshBumpWindow(
         });
     });
 
+/// Checks that a sync point with a discard to post blocks while all `kJobSlots` jobs are in flight, and that once the
+/// gate is open and the jobs are drained, `kJobSlots + 1` discards have run, as many as extents were released.
+///
+/// One discard is held at the gate and the other jobs are queued behind it. Blocking is judged after 50 ms, and the
+/// count of waits holds only if the sync point starts to wait for a slot before the first job is Done. Which slot it
+/// waits for is not checked.
 Testing::TestCase testPageWorkSlotFullWaits(
     "threaded-gc-03: a ninth in-flight job waits for the oldest slot",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -587,6 +700,8 @@ Testing::TestCase testPageWorkSlotFullWaits(
         closePool();
     });
 
+/// Checks that with four extents still Pending `drainAll(true)` makes four discards, none of them starting at the
+/// extent that was reused, and leaves nothing tracked, no Pending bytes and every job slot Idle.
 Testing::TestCase testPageWorkDrainAllDiscardsPending(
     "HEAP_059: drainAll(true) discards every pending extent and leaves nothing tracked",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -594,7 +709,7 @@ Testing::TestCase testPageWorkDrainAllDiscardsPending(
             FakeOps f;
             PageWork pw(f.ops(), pwConfig(UINT32_MAX), pool);
             for (size_t k = 0; k < 5; ++k) pw.onRelease(X(k), kExt, true);
-            pw.onReuse(X(2), kExt, true);   // cancelled: must not be discarded
+            pw.onReuse(X(2), kExt, true);
             pw.drainAll(true);
             TEST_ASSERT(pw.trackedCount() == 0);
             TEST_ASSERT(pw.allSlotsIdle());
@@ -604,6 +719,8 @@ Testing::TestCase testPageWorkDrainAllDiscardsPending(
         });
     });
 
+/// Checks that when the constructor's probe populate fails, a sync point commits nothing and opens no window, and
+/// `onFreshBump` leaves the whole range to the caller.
 Testing::TestCase testPageWorkPopulateUnsupported(
     "HEAP_060: without MADV_POPULATE_WRITE no window is ever opened",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -622,7 +739,7 @@ Testing::TestCase testPageWorkPopulateUnsupported(
     });
 
 // ============================================================================
-// Step 5 / 7 — allocator level
+// The allocator on the real heap
 // ============================================================================
 
 namespace {
@@ -631,7 +748,7 @@ HeapConfig modeConfig(uint32_t mode, size_t ahead) {
     HeapConfig cfg;
     cfg.alloc_buffer_size       = 32 * 1024;
     cfg.nursery_block_count     = 8;
-    cfg.nursery_max_block_count = cfg.nursery_block_count;   // a region heap slot fits (plans/region-nursery-everywhere.md)
+    cfg.nursery_max_block_count = cfg.nursery_block_count;   // keeps a region nursery's slot small enough for this heap
     cfg.initial_old_gen_size    = 64 * 1024;
     cfg.max_heap_size           = 256ULL * 1024 * 1024;
     cfg.large_object_threshold  = 8 * 1024;
@@ -644,26 +761,35 @@ HeapConfig modeConfig(uint32_t mode, size_t ahead) {
 }
 
 #if ENABLE_GC_STATS  // every caller reads the GC counters
+/// What one `runModeWorkload` run did: the counters that the mode tests compare.
+///
+/// Neither comparison looks at `cancelled`, `nowait` or `x_pending_nonzero`.
 struct ModeRun {
     uint64_t minors, majors, promoted, allocated, bytes_alloc, inuse_peak, hiwater;
-    uint64_t released, fresh, reuse_total, cancelled;
-    uint64_t checksum;
-    // CR-007: the no-wait acquire's decisions (modes 1/2 with decommit on, in
-    // a parallel promotion with n > 1): Pending reuses + fresh bumps +
-    // fallbacks. Zero in mode 0 and at n = 1.
+    uint64_t released, fresh, reuse_total, cancelled;   ///< Bytes of old-generation pages.
+    uint64_t checksum;                                  ///< The sum of the values of all the rooted Ints, read back.
+    /// Not 0 if the run chose any extent without waiting: the bytes of Pending extents reused and of fresh bumps, plus
+    /// the number of fallbacks to the ordinary first fit.
+    ///
+    /// Modes 1 and 2 choose this way only during a promotion by more than one worker. Mode 0 never does, having no
+    /// `PageWork`.
     uint64_t nowait = 0;
-    // HEAP_076 (explicit_every > 0): the explicit releases' reports, summed.
+    /// The number of explicit releases, and the sums of three figures from their reports.
     uint64_t x_calls = 0, x_live = 0, x_inuse_after = 0, x_released = 0;
-    uint64_t x_pending_nonzero = 0;   // calls that left pending bytes behind (must be 0)
-    // Object-level quantities only (GC_DET_001 at N > 1: placement counters
-    // -- hiwater, fresh, reuse -- may differ from mode 0, which has no
-    // PageWork and so no no-wait policy).
+    uint64_t x_pending_nonzero = 0;   ///< Explicit releases that left bytes Pending.
+    /// Returns whether both runs collected, allocated, promoted and released the same amounts and read the same
+    /// values.
+    ///
+    /// It leaves out the figures that depend on which extent was chosen: the peak in use, the high-water mark, fresh
+    /// and reused bytes, and the bytes in use after an explicit release. Those may differ between mode 0 and the other
+    /// modes when `nowait` is not 0.
     bool sameObjects(const ModeRun& o) const {
         return minors == o.minors && majors == o.majors && promoted == o.promoted &&
                allocated == o.allocated && bytes_alloc == o.bytes_alloc &&
                released == o.released && checksum == o.checksum &&
                x_calls == o.x_calls && x_live == o.x_live && x_released == o.x_released;
     }
+    /// Returns whether both runs agree on everything `sameObjects` compares and on the figures it leaves out.
     bool operator==(const ModeRun& o) const {
         return minors == o.minors && majors == o.majors && promoted == o.promoted &&
                allocated == o.allocated && bytes_alloc == o.bytes_alloc &&
@@ -675,22 +801,29 @@ struct ModeRun {
     }
 };
 
-// Deterministic churn: cohorts of rooted Ints live for two rounds, so every
-// major releases whole all-dead blocks that the following minors reacquire.
-// explicit_every = k > 0 (HEAP_076): at r % k == k - 1, after the round's
-// minors, collectMinor() then collectMajorAndRelease() in place of the
-// round's major.
+/// Runs a fixed workload on a new heap in mode `mode` and returns what the collector did.
+///
+/// Each of 24 rounds allocates 12,000 Ints and roots every second one; a round's roots are dropped two rounds later,
+/// so that majors find dead blocks to release, and those of the last two rounds after the last collection. A round ends
+/// with two minors, and every third round then runs a major. With `explicit_every` set to k > 0, every kth round
+/// follows its two minors with `collectMinor` and `collectMajorAndRelease` in place of any `majorGC` call of its own,
+/// and asserts that the reports are of the right kind and that `collectMajorAndRelease` ran a major. `jitter` is the
+/// pool's jitter in microseconds and `ahead` the commit-ahead size in bytes.
+///
+/// The heap and the pool are left as the run used them.
 ModeRun runModeWorkload(uint32_t mode, uint32_t jitter, size_t ahead = 0,
                         int explicit_every = 0) {
     HeapConfig cfg = modeConfig(mode, ahead);
     auto& pool = GCHelperPool::instance();
     if (pool.configured()) {
-        initAllocator(modeConfig(0));   // drain + destroy the previous PageWork
+        // This drains the old PageWork's jobs: the pool aborts if stopped with one unfinished.
+        initAllocator(modeConfig(0));
         pool.shutdownForTesting();
     }
     if (mode != 0) pool.configure(static_cast<HelperMode>(mode), 1, -1, jitter);
-    auto& alloc = initAllocator(cfg);
-    // getCombinedStats accumulates across resets: measure deltas.
+    auto& alloc = initAllocator(cfg);   // keeps the pool and its jitter, as the other pool settings are the defaults
+    // The heaps' counters accumulate across resets, so the run is measured from here. The allocator's own figures read
+    // below (peak, high-water mark, page supply, cancelled bytes) start again at each reset.
     const GCStats base = alloc.getCombinedStats();
     constexpr int kRounds = 24;
     constexpr int kPerRound = 12000;
@@ -721,9 +854,7 @@ ModeRun runModeWorkload(uint32_t mode, uint32_t jitter, size_t ahead = 0,
         alloc.minorGC();
         const bool explicit_round =
             explicit_every > 0 && r % explicit_every == explicit_every - 1;
-        // An explicit round replaces the round's own major (r % 6 == 5 is
-        // always an r % 3 == 2 round): otherwise that major has released
-        // everything and the explicit call measures nothing.
+        // Were the round's own major to run too, the explicit release might find nothing to release.
         if (r % 3 == 2 && !explicit_round) alloc.majorGC();
         if (explicit_round) {
             const GCReport mi = alloc.collectMinor();
@@ -771,6 +902,17 @@ ModeRun runModeWorkload(uint32_t mode, uint32_t jitter, size_t ahead = 0,
 #endif  // ENABLE_GC_STATS
 }  // namespace
 
+/// Checks that the timing of helper threads changes no GC decision, by running one workload in modes 0, 1 and 2, in
+/// mode 2 with jitter, and in mode 2 with commit-ahead, which opens no window where populating is not supported.
+///
+/// The runs outside mode 0 must agree in every counter of `ModeRun::operator==`, and in `nowait`. Mode 0 must agree
+/// with mode 1 as fully when `nowait` is 0 for mode 1, and otherwise by `sameObjects`. Cancelled bytes must be 0 in
+/// mode 0 and equal and above 0 in modes 1, 2 and 2 with jitter; with commit-ahead they are not compared. The mode 0
+/// run must have run at least 5 majors, and released and reused pages, so that there is something to compare.
+///
+/// Once the checks that the mode 0 run did enough have passed, the counters are printed if a comparison by
+/// `ModeRun::operator==` or `sameObjects` fails, and also whenever `nowait` is not 0 for mode 1. The test is empty
+/// unless `ENABLE_GC_STATS` is set.
 Testing::TestCase testDecommitModesAgreeOnCounters(
     "GC_DET_001: modes 0, 1, 2 and 2+jitter make identical GC decisions",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -792,11 +934,8 @@ Testing::TestCase testDecommitModesAgreeOnCounters(
                 (unsigned long long)m.fresh, (unsigned long long)m.reuse_total,
                 (unsigned long long)m.cancelled, (unsigned long long)m.checksum);
         };
-        // CR-007 (register-fixes 6.3): with parallel minors (ECO_TEST_MINOR_THREADS
-        // > 1) modes 1/2 apply the no-wait acquire policy and mode 0 does not, so
-        // mode 0 is compared on object-level quantities only; modes 1, 2, 2+jitter
-        // and 2+ahead must stay identical in every counter, the policy's included
-        // (it reads pending_ membership only: job-blind).
+        // Happens only when several workers promote, as ECO_TEST_MINOR_THREADS can make them. The choice depends on
+        // which extents are Pending, never on the state of a job, so the runs outside mode 0 must still agree.
         const bool nowait_ran = m1.nowait != 0;
         if (!((nowait_ran ? m0.sameObjects(m1) : m0 == m1) && m1 == m2 && m2 == m2j && m2 == m2a) ||
             nowait_ran) {
@@ -821,6 +960,13 @@ Testing::TestCase testDecommitModesAgreeOnCounters(
 #endif
     });
 
+/// Checks that `collectMajorAndRelease` makes the same decisions in modes 0, 1 and 2 and in mode 2 with jitter, by
+/// running the workload with an explicit release in every sixth round.
+///
+/// The runs are compared as in `testDecommitModesAgreeOnCounters`, without a commit-ahead run and without the
+/// cancelled bytes. The mode 0 run must have made 4 explicit releases, whose released bytes and live bytes must each
+/// add up to more than 0. In every run each explicit release must leave no bytes Pending. The test is empty unless
+/// `ENABLE_GC_STATS` is set.
 Testing::TestCase testExplicitReleaseModesAgree(
     "GC_DET_001: collectMajorAndRelease makes identical decisions in modes 0, 1, 2 and 2+jitter",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -846,10 +992,8 @@ Testing::TestCase testExplicitReleaseModesAgree(
         TEST_ASSERT(m0.x_calls == 4);
         TEST_ASSERT(m0.x_released > 0);
         TEST_ASSERT(m0.x_live > 0);
-        // pending bytes are 0 immediately after every call, in every mode
         TEST_ASSERT(m0.x_pending_nonzero == 0 && m1.x_pending_nonzero == 0 &&
                     m2.x_pending_nonzero == 0 && m2j.x_pending_nonzero == 0);
-        // every decision (and the majors after each call) agrees across modes
         if (nowait_ran) TEST_ASSERT(m0.sameObjects(m1));
         else TEST_ASSERT(m0 == m1);
         TEST_ASSERT(m1 == m2);
@@ -860,6 +1004,17 @@ Testing::TestCase testExplicitReleaseModesAgree(
 #endif
     });
 
+/// Checks that `collectMajorAndRelease` gives the memory of dead objects back to the operating system, in modes 0 and
+/// 2.
+///
+/// The heap holds up to 240 byte buffers of 1 MiB, written so that their pages are resident, whose roots are then
+/// dropped. The call must lower the process's resident set, read from `/proc/self/statm`, by at least 1 MiB for every
+/// two buffers, and report at least that much released and discarded, a lower resident set after the discard than
+/// before the call, nothing Pending, and at least one major.
+///
+/// The number of buffers is 16 less than half the old generation's cap in MiB, or 0 for a cap of 64 MiB or less. That
+/// cap is 512 MiB, or less if the process's first heap reserved less for its old generation. If the number is under 32
+/// the test prints SKIP and passes without checking. The test is empty except on Linux.
 Testing::TestCase testExplicitReleaseReturnsMemory(
     "HEAP_076: collectMajorAndRelease returns a dead 256 MB old gen to the OS (statm)",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -873,13 +1028,8 @@ Testing::TestCase testExplicitReleaseReturnsMemory(
             return n == 2 ? static_cast<size_t>(res) * static_cast<size_t>(sysconf(_SC_PAGESIZE)) : 0;
         };
         constexpr size_t kMiB = 1024 * 1024;
-        // 256 x 1 MiB, rooted, then dropped; the drop must be >= half of it.
-        // The old-gen cap is first-init-wins for the test process (the
-        // reservation), so a filtered run that first initialised a small heap
-        // scales the heap down to half the cap.
-        // Mode 0 (inline discard) and mode 2 with the production decommit
-        // schedule (delay one MAJOR, never by syncs): without the explicit
-        // drain the shrink's releases would stay resident until the next major.
+        // Mode 0 discards as it releases. Mode 2 runs here with the default schedule, ageing by one major and never by
+        // sync points, so without the explicit discard the released pages would stay resident until a later major.
         for (uint32_t mode : {0u, 2u}) {
             HeapConfig cfg = modeConfig(mode);
             cfg.max_heap_size = 1024ULL * kMiB;
@@ -908,7 +1058,7 @@ Testing::TestCase testExplicitReleaseReturnsMemory(
                 TEST_ASSERT(obj != nullptr);
                 ByteBuffer* buf = static_cast<ByteBuffer*>(obj);
                 buf->header.size = static_cast<u32>(payload);
-                std::memset(buf->bytes, 0xAB, payload);   // resident
+                std::memset(buf->bytes, 0xAB, payload);
                 keep.push_back(AllocatorTestAccess::toPointer(obj));
                 alloc.getRootSet().addRoot(&keep.back());
             }
@@ -944,15 +1094,24 @@ Testing::TestCase testExplicitReleaseReturnsMemory(
     });
 
 namespace {
+/// The start and size of every range seen by `recordCommit` since the test last cleared it.
 std::vector<std::pair<char*, size_t>> g_commits;
+/// Appends the range `[p, p+n)` to `g_commits`. It is installed as `Allocator::commit_observer_for_testing`, which the
+/// allocator calls with its mutex held.
 void recordCommit(char* p, size_t n) { g_commits.emplace_back(p, n); }
 }  // namespace
 
+/// Checks that with 2 MiB of commit-ahead configured no two ranges of the old generation that the allocator commits
+/// overlap, since a second commit could replace pages already in use.
+///
+/// The workload runs once, in mode 1. Where populating is not supported no window is opened, and only ordinary commits
+/// are compared; where it is, some fresh bytes must also have come from the window. The test is empty unless it is
+/// built for Linux with `ENABLE_GC_STATS`.
 Testing::TestCase testCommitAheadNeverRemapsWindow(
     "HEAP_060: with commit-ahead on, no commitAt range overlaps an earlier one",
     []() { G1SyntheticHeapScope g1Synthetic;
 #if defined(__linux__) && ENABLE_GC_STATS
-        initAllocator(modeConfig(0));   // settle: no pool, nothing in flight
+        initAllocator(modeConfig(0));
         closePool();
         g_commits.clear();
         Allocator::commit_observer_for_testing = &recordCommit;
@@ -973,19 +1132,23 @@ Testing::TestCase testCommitAheadNeverRemapsWindow(
 #endif
     });
 
+/// Checks that a child process ends abnormally when a heap is made to own the first 32 KiB of a Pending extent and a
+/// minor collection is then run. The page-work validator looks for such an extent at each sync point.
+///
+/// What ended the child is not known (see `childAborts`). The workload is first run unharmed in this process, where a
+/// validator that fired wrongly would abort the test program. The test is empty unless it is built with
+/// `ECO_HEAP_VALIDATE` and `ENABLE_GC_STATS`, for a system other than Windows.
 Testing::TestCase testPageWorkValidatorCatchesOwnedTrackedExtent(
     "HEAP_059 V2: a tracked (pending) extent that a heap owns aborts at the next sync point",
     []() { G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE && !defined(_WIN32) && ENABLE_GC_STATS
-        // Clean run first: the validator stays quiet on a correct workload.
         runModeWorkload(1, 0);
         TEST_ASSERT(childAborts([] {
             HeapConfig cfg = modeConfig(1);
-            cfg.decommit_delay_syncs = UINT32_MAX;   // keep extents pending
+            cfg.decommit_delay_syncs = UINT32_MAX;   // so that the major's released extents stay Pending
             auto& pool = GCHelperPool::instance();
             if (pool.configured()) pool.shutdownForTesting();
             auto& alloc = initAllocator(cfg);
-            // Grow the old gen, then free it all so a major releases blocks.
             std::vector<HPointer> keep;
             keep.reserve(40000);
             for (int i = 0; i < 40000; ++i) {
@@ -999,10 +1162,10 @@ Testing::TestCase testPageWorkValidatorCatchesOwnedTrackedExtent(
             alloc.majorGC();
             char* victim = nullptr;
             alloc.pageWork()->forEachTracked([&](char* p, size_t, int) { if (!victim) victim = p; });
-            if (victim == nullptr) _exit(0);   // nothing released: the test proves nothing
+            if (victim == nullptr) _exit(0);   // nothing is Pending: a normal exit fails the test
             auto* og = AllocatorTestAccess::getOldGen(alloc);
             OldGenSpaceTestAccess::pushUnassignedForTesting(*og, victim, victim + 32 * 1024);
-            alloc.minorGC();                 // sync point -> V2 must abort
+            alloc.minorGC();                 // its sync point runs the validator
             _exit(0);
         }));
         initAllocator(modeConfig(0));
@@ -1010,6 +1173,12 @@ Testing::TestCase testPageWorkValidatorCatchesOwnedTrackedExtent(
 #endif
     });
 
+/// Checks the minimum mutator utilisation (MMU) against values worked out by hand. It is the share of a time window
+/// left to the program, taken over windows of one length and at its smallest.
+///
+/// Over 100 ms with a 10 ms pause at 0 and a 10 ms stall at 20 ms, the 30 ms MMU must be 2/3 for the pause alone and
+/// 1/3 with the stall added. Also checks that `merge` carries the stall over. The test is empty unless
+/// `ENABLE_GC_STATS` is set.
 Testing::TestCase testMmuIncludesHelperStalls(
     "threaded-gc-03: the MMU over pauses + outside-pause stalls matches a hand computation",
     []() { G1SyntheticHeapScope g1Synthetic;
@@ -1024,21 +1193,27 @@ Testing::TestCase testMmuIncludesHelperStalls(
         both.insert(both.end(), t.stall_events.begin(), t.stall_events.end());
         const double u_pause = GCPhaseTotals::mmu(pauses, 100 * ms, 30 * ms);
         const double u_both = GCPhaseTotals::mmu(both, 100 * ms, 30 * ms);
-        TEST_ASSERT(std::abs(u_pause - 2.0 / 3.0) < 1e-9);   // worst 30 ms window holds 10 ms
-        TEST_ASSERT(std::abs(u_both - 1.0 / 3.0) < 1e-9);    // [0, 30) holds 20 ms
+        TEST_ASSERT(std::abs(u_pause - 2.0 / 3.0) < 1e-9);   // the worst 30 ms window holds 10 ms of pause
+        TEST_ASSERT(std::abs(u_both - 1.0 / 3.0) < 1e-9);    // [0, 30) ms holds 20 ms of pause and stall
         GCPhaseTotals m;
         m.merge(t);
         TEST_ASSERT(m.stall_events.size() == 1);
 #endif
     });
 
+/// Checks that a child forked while the pool's workers are running can post and drain 50 jobs, each of which runs.
+///
+/// A forked child has none of its parent's threads, so a pool that did not start new workers would leave the jobs
+/// unrun and the child blocked. The child is killed, and the test fails, if it has not exited after about 10 s. The
+/// parent then posts one more job and waits for it with no time limit, so workers lost in the parent would hang the
+/// test. The test is empty on Windows.
 Testing::TestCase testHelperPoolSurvivesFork(
     "threaded-gc-03: after fork() the child restarts its helper workers (no lost jobs)",
     []() { G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         auto& pool = freshPool(HelperMode::Concurrent, 2);
         FnJob warm([] {});
-        pool.post(warm);             // workers now running in the parent
+        pool.post(warm);             // the first post starts the workers
         pool.wait(warm, true);
         std::fflush(stdout);
         pid_t pid = fork();
@@ -1051,7 +1226,6 @@ Testing::TestCase testHelperPoolSurvivesFork(
             _exit(ran.load() == 50 ? 0 : 3);
         }
         int status = 0;
-        // A lost-worker bug hangs the child: bound the wait.
         for (int i = 0; i < 200; ++i) {
             if (waitpid(pid, &status, WNOHANG) == pid) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1059,7 +1233,7 @@ Testing::TestCase testHelperPoolSurvivesFork(
         }
         TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         FnJob after([] {});
-        pool.post(after);            // the parent's workers are still alive
+        pool.post(after);
         pool.wait(after, true);
         closePool();
 #endif

@@ -3,20 +3,21 @@ module Compiler.IR.Typed.TypeIntern exposing
     , emptyTypes, emptyIds, internType, internRow, row, size
     )
 
-{-| One module's `Can.Type`s hash-consed bottom-up, so that a type-table builder
-(`Compiler.IR.Typed.TypeTable`) finds a type's row by number instead of by
-walking the type.
+{-| The same type can be on many nodes of a module, and a type table
+(`Compiler.IR.Typed.TypeTable`) stores it once. This module gives each distinct
+type a number, its _id_, so that a type whose id is known need not be walked
+again to find its place in the table.
 
-Each distinct type is a `Row`: its constructor with each child type replaced by
-the child's id, the number the `Types` interner (`Interned`) gave it. Two types
-get one id exactly when they are equal under `==`, since a row keeps everything
-`==` compares: the whole arrow slot (not `Can.arrowSlotToInt` of it), a record
-field's index, the extension variable, alias argument names, and whether an
-alias body is `Holey` or `Filled`.
+Types are numbered from the inside out. A `Row` is one type with the types
+directly inside it replaced by their ids, and `Types` is an interner of rows
+(`Interned`), which gives equal rows one id. A row keeps everything that `==`
+compares, the whole arrow slot included, so two types interned into the same
+growing interner get one id exactly when they are equal.
 
-`TypeIds` is what the arrow-root stamping (`SolverRoots.stampAndInternNodes`)
-hands the typed-graph encoder: the interner, and for each root solver variable,
-indexed by the variable, every stamped type made for it with its id.
+`TypeIds` carries ids from the place where types are made to the place where
+the table is built. `Compiler.Type.SolverRoots.stampAndInternNodes` makes it
+while it writes solver roots into the arrows of a module's types, which is
+called _stamping_ them.
 
 
 # Rows
@@ -39,7 +40,26 @@ import Dict
 import Interned exposing (Interner)
 
 
-{-| A type with its children as ids. Records list their fields in field-name order.
+{-| One canonical type, with each type directly inside it given by its id.
+
+`RLambda` holds the arrow's slot, then the argument and the result.
+
+`RVar` is a type variable.
+
+`RType` is a named type applied to its arguments.
+
+`RRecord` holds, for each field, its name, the index its `Can.FieldType`
+carries, and its type. The fields must be in order of name, or equal records
+could have different rows. The last part is the extension variable.
+
+`RUnit` is the unit type.
+
+`RTuple` has a third id only for a triple.
+
+`RAlias` is a use of an alias: the alias's module and name, each parameter name
+with its argument, whether the body is `Can.Filled` (`True`) or `Can.Holey`
+(`False`), and the body.
+
 -}
 type Row
     = RLambda TypeIds.ArrowSlot Int Int
@@ -51,13 +71,20 @@ type Row
     | RAlias ModuleName.Canonical Name (List ( Name, Int )) Bool Int
 
 
-{-| The interner of one module's rows.
+{-| The distinct rows of one module, each with its id. Ids count up from 0 in the
+order the rows were added.
 -}
 type alias Types =
     Interner Row
 
 
-{-| The interner, and each root solver variable's first stamped type with its id.
+{-| The interned types of one module, and the ids of the types stamped for each
+solver variable.
+
+`byVar` is indexed by the variable that stands for all those the solver unified
+with it. Each entry lists the types stamped for that variable with their ids.
+There can be several, and an entry is empty when none was stamped.
+
 -}
 type alias TypeIds =
     { types : Types
@@ -65,35 +92,36 @@ type alias TypeIds =
     }
 
 
-{-| No rows.
+{-| The interner with no rows.
 -}
 emptyTypes : Types
 emptyTypes =
     Interned.empty
 
 
-{-| No rows and no variables.
+{-| The `TypeIds` with no rows and no variables.
 -}
 emptyIds : TypeIds
 emptyIds =
     { types = Interned.empty, byVar = Array.empty }
 
 
-{-| The number of distinct rows.
+{-| Returns the number of distinct rows.
 -}
 size : Types -> Int
 size =
     Interned.size
 
 
-{-| The row with id `gid`. Every id the interner gave has one.
+{-| Returns the row with id `gid`, or `Nothing` when `types` has given no such id.
 -}
 row : Int -> Types -> Maybe Row
 row gid types =
     Maybe.map Interned.value (Interned.byId gid types)
 
 
-{-| Interns `r`, whose children are already interned.
+{-| Returns the id of `r` and the interner that holds it. The ids inside `r` must
+come from `types`.
 -}
 internRow : Row -> Types -> ( Int, Types )
 internRow r types =
@@ -104,7 +132,8 @@ internRow r types =
     ( Interned.id i, types1 )
 
 
-{-| Interns `t` and all its subtypes, children first, and returns its id.
+{-| Returns the id of `t` and the interner that holds `t` and every type inside
+it.
 -}
 internType : Can.Type Name -> Types -> ( Int, Types )
 internType t types =

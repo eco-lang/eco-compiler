@@ -9,12 +9,11 @@ xs) :: List.map item xs`. `plusHundred` writes `x + 100` and `timesTwo` writes
 
 ## eco
 
-Fused bytes encoding reifies the item function's body without compiling its
-`let`s, and resolves a variable left unbound first from the lets it collected,
-then from any inlined body (`findLetInInlineBodies` in
-compiler/src/Compiler/GenerateMlir/Expr.elm). Taking the first `let` named `w`
-anywhere in the program would give both item encoders the same `w`
-(plans/kv-stores-and-interning.md §2.6).
+Fused bytes encoding looks through the item function's `let`s to find its
+writes, and puts each binding around the writes that read it (`letInNode` in
+compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm). Taking the first
+`let` named `w` anywhere in the program would give both item encoders the same
+`w`.
 
 -}
 
@@ -27,6 +26,8 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Writes `x + 100` as a byte, through a `let` named `w`.
+-}
 plusHundred : Int -> E.Encoder
 plusHundred x =
     let
@@ -36,6 +37,8 @@ plusHundred x =
     E.unsignedInt8 w
 
 
+{-| Writes `x * 2` as a byte, through a `let` named `w`.
+-}
 timesTwo : Int -> E.Encoder
 timesTwo x =
     let
@@ -45,16 +48,22 @@ timesTwo x =
     E.unsignedInt8 w
 
 
+{-| Encodes a length-prefixed list with `plusHundred`.
+-}
 encodeFirst : List Int -> Bytes
 encodeFirst xs =
     E.encode (E.sequence (E.unsignedInt32 BE (List.length xs) :: List.map plusHundred xs))
 
 
+{-| Encodes a length-prefixed list with `timesTwo`.
+-}
 encodeSecond : List Int -> Bytes
 encodeSecond xs =
     E.encode (E.sequence (E.unsignedInt32 BE (List.length xs) :: List.map timesTwo xs))
 
 
+{-| Reads back the two bytes after the length, or gives `[]` if the decode fails.
+-}
 twoBytes : Bytes -> List Int
 twoBytes bytes =
     D.decode (D.map3 (\_ a b -> [ a, b ]) (D.unsignedInt32 BE) D.unsignedInt8 D.unsignedInt8) bytes

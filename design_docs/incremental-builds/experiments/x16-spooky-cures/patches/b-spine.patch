@@ -1,0 +1,18 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm src/Compiler/Monomorphize/Solver/Translate.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-27 18:46:55.869512924 +0000
+@@ -4491,8 +4491,12 @@
+                         let
+                             ( anno2, s2 ) =
+                                 case anno of
+-                                    Mono.LSet _ ->
+-                                        ( anno, Engine.bumpArgFlowCensus "regid|alreadySet" s1 )
++                                    Mono.LSet [ m ] ->
++                                        if m == mid then
++                                            ( anno, Engine.bumpArgFlowCensus "regid|alreadySet" s1 )
++
++                                        else
++                                            ( Mono.LSet [ mid ], Engine.bumpArgFlowCensus "regid|replaced" s1 )
+ 
+                                     _ ->
+                                         ( Mono.LSet [ mid ], Engine.bumpArgFlowCensus "regid|stamped" s1 )

@@ -1,9 +1,56 @@
-// EcoJIT on JITLink (plans/eco-run-jit-11-jitlink.md, step 1, CGEN_105): JitLink/*. The packed
-// slab memory manager, the per-link record, eco's eh-frame registration with LLVM libunwind, the
-// link order (unwind data, stack map section, events), failures that leave nothing behind, and
-// the linker selection. Cases that load a program through the lazy engine run in a forked child
-// (one engine per process, ForkedChild.hpp); the others build an engine themselves. Linux only:
-// elsewhere each case reports itself skipped.
+// `EcoJIT` links a program's objects into the running process, by default with LLVM's JITLink on Linux x86-64. Eco
+// supplies much of what surrounds the linker: the memory, the registration of unwind data, the stack maps for the
+// collector, and the order in which a new object becomes known. A fault there tends to show far from the link that
+// caused it, as a crash in other code, a failed stack walk or a hang. These tests check that layer directly.
+//
+// The fixtures:
+//
+// - Most cases make an engine with a stack map of its own and link small objects compiled from LLVM IR. `smallUnit(n)`
+//   is the usual one: a function `u<n>` that adds `n`, with a stack map record and unwind data.
+// - Cases that load a whole program use the lazy engine. A process may have only one of those at a time, so they run in
+//   a forked child, which also keeps the environment variables they set out of the other tests. The program is
+//   `chainModule(n)`, a chain of `n` functions that returns `n`, or in lazyDataSlices a variant of it with more
+//   globals.
+// - Two cases drive the memory manager alone, with link graphs made by hand (`rawGraph`).
+// - `TestPlugin` is a JITLink plugin that counts graphs and can add passes or make a link fail. `Events` is a listener
+//   that keeps the description of each object.
+//
+// What the tests establish:
+//
+// - linkerSelection: the two names of linkers are read, another is refused, JITLink is the default here, and an
+//   explicit choice of RuntimeDyld is taken.
+// - linkPluginsNeedJITLink: a plugin factory is called once, before any link, and RuntimeDyld refuses plugins.
+// - ehFrameClassify: which `.eh_frame` sections can be registered as a whole.
+// - ehFrameRegisterLookup and teardownDeregisters: the public libunwind finds a linked function, and does not find it
+//   once the engine is destroyed.
+// - oneEhRegistrationPerObject: Eco's own functions register each object's unwind data once.
+// - slabMapperUnit, slabPlacement: the code of two units is packed, a data range of the first lies in the upper half of
+//   the slab, the ranges of twenty units lie in the slab, an object that is too large is refused, and allocation
+//   actions run once.
+// - crossObjectHiddenData: a 32-bit reference to another object's hidden global works in the slab, and not over 3 GiB.
+// - oneGraphPerLink: a run starts as many graphs as it links objects, and a missing definition does not start another.
+// - stubCallsRelaxed, farCallThroughStub: calls to a stub, and to a unit more than 128 MiB away, arrive.
+// - stackPerLink: a link succeeds on a thread with a stack of 256 KiB.
+// - stackMapFromRecord: the stack map holds the sections of a whole run until the engine is destroyed.
+// - publishOrder: unwind data is registered first, then the stack map section is added, then the listeners are told.
+// - failedLinkLeavesNoSection, badStackMapFailsLink, failuresReturn: failed links report an error, and the last
+//   of these sets a limit of 10 seconds. The first two check that no stack map section and no event is left behind.
+// - unwindCrossesJit and exceptionCrossesJit: a stack walk and a C++ exception pass through two JIT frames.
+// - debugPluginNoHang: a run with LLVM's plugin for debug objects ends.
+// - initSectionKeepsCodeRunning, prioritisedInitArrayRefused: objects whose initialisers would be lost are refused, and
+//   code linked before such a refusal still runs.
+// - twoCodeGraphsRefused, managerExhaustion: the memory manager takes one graph with code at a time, and recovers from
+//   an allocation that fails partway.
+// - dataSlicesCrossRefs, dataSliceFailureLeavesNothing, dataSliceRefusals, lazyDataSlices: objects of data that refer
+//   to each other are linked together, fail together, or are refused, and a program runs whose data is cut up like
+//   that.
+//
+// Among what is not tested: the choice of linker by the environment variable `ECO_JIT_LINKER`; whether
+// failedLinkLeavesNoSection's failed link withdraws its unwind data; the memory manager's layout `Pages`; links on
+// fresh pages; and JITLink on arm64.
+//
+// The cases need Linux on x86-64. In a build for another platform `registerJitLinkTests` adds cases that only print
+// that they are skipped, and pass. The cases share global variables, so no two may run at the same time in one process.
 
 #include "JitTests.hpp"
 #include "JitTestSupport.hpp"
@@ -14,6 +61,7 @@
 #include "../../runtime/src/jit/EcoJIT.h"
 #include "../../runtime/src/jit/EcoJITLink.h"
 #include "../../runtime/src/jit/EcoProgramLoader.h"
+#include "../../runtime/src/codegen/EcoUnitLowering.h"
 #include "../../runtime/src/jit/EcoStubBlock.h"
 
 #include "llvm/BinaryFormat/ELF.h"
@@ -51,19 +99,24 @@
 using JitTestSupport::compileIR;
 using JitTestSupport::objectBuffer;
 
+/// Returns `x` + 2. JIT code calls it under the name `abs_fn` or through a stub.
 extern "C" int64_t ecoJitLinkTestAbs(int64_t x) { return x + 2; }
 
 namespace {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-// A host function JIT code calls: throws, or walks the stack with the public libunwind and counts
-// the frames whose pc lies in the JIT code slab [gSlabLo, gSlabHi).
+/// The bounds of the code slab in which `ecoJitLinkTestWalk` counts frames: the first address, and the one past the
+/// end.
 uint64_t gSlabLo = 0, gSlabHi = 0;
+/// The number of JIT frames that the last call of `ecoJitLinkTestWalk` found.
 int gJitFramesSeen = 0;
 
+/// Throws a `std::runtime_error` with the text "x". JIT code calls it as `host_fn`.
 extern "C" int64_t ecoJitLinkTestThrow(int64_t) { throw std::runtime_error("x"); }
 
+/// Returns `x`, after walking up the stack, at most 64 frames, with the public libunwind. `gJitFramesSeen` receives the
+/// number of frames whose pc lies in [`gSlabLo`, `gSlabHi`). JIT code calls it as `host_fn`.
 extern "C" int64_t ecoJitLinkTestWalk(int64_t x) {
     unw_context_t ctx;
     unw_cursor_t cursor;
@@ -80,7 +133,10 @@ extern "C" int64_t ecoJitLinkTestWalk(int64_t x) {
     return x;
 }
 
-// Builds an engine on JITLink with `map`, `listener` and `plugins`.
+/// Creates an engine that links with JITLink into a slab of `slabBytes` bytes. Fails the test if it cannot be made or
+/// uses another linker.
+///
+/// The engine keeps references to `map` and `listener`, which must outlive it. `listener` may be null for none.
 std::unique_ptr<eco::EcoJIT> makeEngine(Elm::StackMap &map, uint64_t slabBytes,
                                         eco::jit::JitObjectListener *listener = nullptr,
                                         std::vector<eco::jit::LinkPluginFactory> plugins = {}) {
@@ -98,7 +154,8 @@ std::unique_ptr<eco::EcoJIT> makeEngine(Elm::StackMap &map, uint64_t slabBytes,
     return std::move(*e);
 }
 
-// A unit with a stack map record and unwind data: reads hidden @g, calls @abs_fn.
+/// LLVM IR for an object whose function `fa` reads the hidden global `g`, which `kDataB` defines, and returns it plus
+/// `abs_fn(x)`. It has a stack map record and unwind data.
 const char *kUnitA = R"ir(
 @g = external hidden global i64
 declare i64 @abs_fn(i64)
@@ -112,6 +169,8 @@ define i64 @fa(i64 %x) uwtable {
 }
 )ir";
 
+/// LLVM IR for an object that defines the hidden global `g`, 40, and a function `fb` that returns it. It has a stack
+/// map record and unwind data.
 const char *kDataB = R"ir(
 @g = hidden global i64 40
 declare void @llvm.experimental.stackmap(i64, i32, ...)
@@ -122,7 +181,7 @@ define i64 @fb() uwtable {
 }
 )ir";
 
-// A small unit numbered `n`, with a stack map record and unwind data.
+/// Returns LLVM IR for a function `u<n>` that returns its argument plus `n`, with a stack map record and unwind data.
 std::string smallUnit(int n) {
     const std::string s = std::to_string(n);
     return "declare void @llvm.experimental.stackmap(i64, i32, ...)\n"
@@ -131,8 +190,13 @@ std::string smallUnit(int n) {
            "  %r = add i64 %x, " + s + "\n  ret i64 %r\n}\n";
 }
 
-// The address of the first stack map record of the stack map section in [lo, hi) whose first
-// function lies in [codeLo, codeHi), or 0 (the layout: JitObjectEventsTest.cpp).
+/// Returns the code address of the first record in the stack map section at [lo, hi), or 0 if the bytes do not look
+/// like one: too short to reach the address offset of the first record, not version 3, without functions or records, or
+/// with a first function outside [codeLo, codeHi).
+///
+/// The section has a header of 16 bytes with the version and three counts, then 24 bytes for each function, starting
+/// with its address, then 8 bytes for each constant, then the records. A record holds the offset of its address in its
+/// function at byte 8. The first record is taken to belong to the first function.
 uint64_t firstRecordAddress(uint64_t lo, uint64_t hi, uint64_t codeLo, uint64_t codeHi) {
     if (hi - lo < 16) return 0;
     const auto *p = reinterpret_cast<const uint8_t *>(lo);
@@ -151,7 +215,8 @@ uint64_t firstRecordAddress(uint64_t lo, uint64_t hi, uint64_t codeLo, uint64_t 
     return fn + offset;
 }
 
-// The first stack map record address of a linked object, or 0.
+/// Returns the code address of the first stack map record of `o`, or 0 if `firstRecordAddress` finds none in its
+/// data ranges.
 uint64_t objectRecordAddress(const eco::jit::JitObject &o) {
     uint64_t codeLo = ~0ull, codeHi = 0;
     for (auto [lo, hi] : o.code) {
@@ -163,25 +228,28 @@ uint64_t objectRecordAddress(const eco::jit::JitObject &o) {
     return 0;
 }
 
-/**
- * Keeps each event.
- */
+/// A listener that keeps a copy of the description of each object, in the order they are announced.
+///
+/// It has no lock, so `objects` must not be read while a link can run on another thread.
 struct Events : eco::jit::JitObjectListener {
     std::vector<eco::jit::JitObject> objects;
-    std::function<void(const eco::jit::JitObject &)> also;
+    std::function<void(const eco::jit::JitObject &)> also;   ///< Called with each object too, unless it is empty.
     void objectLinked(const eco::jit::JitObject &o) override {
         objects.push_back(o);
         if (also) also(o);
     }
 };
 
-// A plugin with a hook at modifyPassConfig and an optional failing notifyEmitted.
+/// A JITLink plugin that counts the graphs it sees, and on request adds passes to them or makes a link fail.
+///
+/// `configure` and `failGraph` must be set while no link runs.
 class TestPlugin : public llvm::orc::LinkGraphLinkingLayer::Plugin {
 public:
+    /// Called for each graph with the passes it will go through, which it may add to. May be empty.
     std::function<void(llvm::jitlink::LinkGraph &, llvm::jitlink::PassConfiguration &)> configure;
-    std::string failGraph;   // notifyEmitted fails for the graph of this name, if set
-    std::string lastGraph;
-    std::atomic<int> graphs{0};
+    std::string failGraph;       ///< The name of a graph whose link fails when it is emitted; empty for none.
+    std::string lastGraph;       ///< The name of the graph seen last.
+    std::atomic<int> graphs{0};  ///< The number of graphs seen, those that later failed included.
     void modifyPassConfig(llvm::orc::MaterializationResponsibility &, llvm::jitlink::LinkGraph &G,
                           llvm::jitlink::PassConfiguration &config) override {
         ++graphs;
@@ -203,6 +271,7 @@ public:
                                      llvm::orc::ResourceKey) override {}
 };
 
+/// Returns a plugin factory that gives every engine the same plugin, `p`.
 eco::jit::LinkPluginFactory factoryFor(std::shared_ptr<TestPlugin> p) {
     return [p](llvm::orc::LLJIT &, llvm::orc::ObjectLinkingLayer &)
                -> llvm::Expected<std::shared_ptr<llvm::orc::LinkGraphLinkingLayer::Plugin>> {
@@ -210,10 +279,14 @@ eco::jit::LinkPluginFactory factoryFor(std::shared_ptr<TestPlugin> p) {
     };
 }
 
-// An allocation action and its deallocation, counted; the action also snapshots `gOrderProbe`.
+/// How often `testFinalizeAction` and `testDeallocAction` have run in this process.
 std::atomic<int> gFinalizeActions{0}, gDeallocActions{0};
+/// Called by `testFinalizeAction` each time it runs, unless it is empty.
 std::function<void()> gOrderProbe;
 
+/// Counts a finalisation in `gFinalizeActions` and calls `gOrderProbe`. JITLink's memory manager runs it as an
+/// allocation action, so it has the form ORC asks for. `data` and `size` are its serialised arguments, of which it
+/// has none.
 llvm::orc::shared::CWrapperFunctionBuffer testFinalizeAction(const char *data, size_t size) {
     using namespace llvm::orc::shared;
     return WrapperFunction<SPSError()>::handle(data, size, []() -> llvm::Error {
@@ -224,6 +297,7 @@ llvm::orc::shared::CWrapperFunctionBuffer testFinalizeAction(const char *data, s
         .release();
 }
 
+/// Counts a deallocation in `gDeallocActions`. It is the counterpart of `testFinalizeAction` and has the same form.
 llvm::orc::shared::CWrapperFunctionBuffer testDeallocAction(const char *data, size_t size) {
     using namespace llvm::orc::shared;
     return WrapperFunction<SPSError()>::handle(data, size, []() -> llvm::Error {
@@ -233,7 +307,9 @@ llvm::orc::shared::CWrapperFunctionBuffer testDeallocAction(const char *data, si
         .release();
 }
 
-// Adds the counted action pair to every graph, after eco's own actions.
+/// Makes the graph run `testFinalizeAction` when its memory is finalised and `testDeallocAction` when it is
+/// deallocated. It is meant for `TestPlugin::configure`. The engine's own plugins come first, so their finalisation
+/// actions run before this one.
 void addCountedActions(llvm::jitlink::LinkGraph &, llvm::jitlink::PassConfiguration &config) {
     config.PostFixupPasses.push_back([](llvm::jitlink::LinkGraph &G) -> llvm::Error {
         using namespace llvm::orc;
@@ -247,7 +323,10 @@ void addCountedActions(llvm::jitlink::LinkGraph &, llvm::jitlink::PassConfigurat
     });
 }
 
-// Runs `body` on a new thread, failing after `seconds` if it has not finished (a hang).
+/// Runs `body` on a new thread and returns when it has finished. If that takes more than `seconds`, prints a message
+/// that names `what` and ends the whole process with status 99, in the parent as well as in a forked child.
+///
+/// `body` must not throw, because nothing catches an exception on that thread.
 void withWatchdog(int seconds, const std::function<void()> &body, const std::string &what) {
     std::mutex mu;
     std::condition_variable cv;
@@ -268,12 +347,15 @@ void withWatchdog(int seconds, const std::function<void()> &body, const std::str
     t.join();
 }
 
+/// Runs `scenario` in a forked child, and fails the test with the child's stderr unless it returns 0.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
+/// Checks `cond` in a scenario for `inChild`. If it is false, prints it with its line and returns 1 from the enclosing
+/// function, which must return `int`.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -282,7 +364,12 @@ void inChild(const std::function<int()> &scenario) {
         }                                                                                      \
     } while (0)
 
-// The chain program of JitObjectEvents (main -> f0 -> ... -> f59 -> @id through @idp), shorter.
+/// Returns an MLIR program whose `main` returns `n`, which must be at least 1: main -> f0 -> f1 -> ... -> f<n-1> ->
+/// `@id`.
+///
+/// `main` passes 0 down the chain, and each `f` adds 1 to what comes back. The last one calls `@id`, which returns
+/// its argument, through the pointer in the global `@idp`. So the data unit has a global to define, and the chain
+/// contains an indirect call. With `ECO_JIT_UNIT_MAX_OPS` set to 0 each function is a unit of its own.
 std::string chainModule(int n) {
     std::string m = "module {\n"
                     "  llvm.func @id(%x: i64) -> i64 {\n    llvm.return %x : i64\n  }\n"
@@ -306,6 +393,7 @@ std::string chainModule(int n) {
     return m;
 }
 
+/// Loads `chainModule(n)` with the settings `o`, except that the linker is JITLink and messages start with "JitLink: ".
 llvm::Expected<eco::jit::LinkedProgram> loadChain(int n, eco::jit::LoadOptions o) {
     o.fatalPrefix = "JitLink: ";
     o.engine.linker = eco::jit::JITLinkerKind::JITLink;
@@ -314,7 +402,9 @@ llvm::Expected<eco::jit::LinkedProgram> loadChain(int n, eco::jit::LoadOptions o
 
 //===----------------------------------------------------------------------===//
 
-// linkerSelection: the two spellings, a bad value naming ECO_JIT_LINKER, the Linux default.
+/// linkerSelection: `parseJITLinker` reads "rtdyld" and "jitlink", and refuses "x" with an exact text that names
+/// `ECO_JIT_LINKER`. The default is JITLink, and `selectJITLinker` returns RuntimeDyld when it is asked for it. The
+/// variable itself is not set here.
 void testLinkerSelection() {
     auto r = eco::jit::parseJITLinker("rtdyld");
     TEST_ASSERT(r && *r == eco::jit::JITLinkerKind::RuntimeDyld);
@@ -330,8 +420,8 @@ void testLinkerSelection() {
     TEST_ASSERT(chosen && *chosen == eco::jit::JITLinkerKind::RuntimeDyld);
 }
 
-// linkPluginsNeedJITLink: a factory runs once, before the first link, with the layer; under
-// RuntimeDyld `create` refuses plugins.
+/// linkPluginsNeedJITLink: a plugin factory is called once, with the engine's layer and before any graph, and its
+/// plugin then sees the one graph of a link. With RuntimeDyld `EcoJIT::create` refuses plugins.
 void testLinkPluginsNeedJITLink() {
     Elm::StackMap map;
     int calls = 0;
@@ -360,8 +450,8 @@ void testLinkPluginsNeedJITLink() {
         TEST_FAIL("wrong refusal: " + text);
 }
 
-// Builds `.eh_frame` bytes: one CIE and `fdes` FDEs (each `len` bytes long after its length
-// word) referring to it, then a terminator if `terminate`.
+/// Returns the bytes of an `.eh_frame` section: `groups` CIEs of 16 bytes, then `fdes` FDEs of 24 bytes that refer to
+/// the CIEs in turn, then a terminator if `terminate`. The records hold only zeros after their first two words.
 std::vector<uint8_t> ehFrame(int groups, int fdes, bool terminate) {
     std::vector<uint8_t> b;
     auto word = [&](uint32_t v) {
@@ -385,8 +475,9 @@ std::vector<uint8_t> ehFrame(int groups, int fdes, bool terminate) {
     return b;
 }
 
-// ehFrameClassify: one CIE with its FDEs and a terminator is one section; two interleaved CIE
-// groups, a missing terminator or a record past the end go one FDE at a time.
+/// ehFrameClassify: one CIE with three FDEs and a terminator can be registered as one section, and the FDEs are
+/// counted. FDEs that alternate between two CIEs, a missing terminator, and a last FDE that runs past the end call
+/// for one registration per FDE.
 void testEhFrameClassify() {
     size_t n = 0;
     auto one = ehFrame(1, 3, true);
@@ -404,7 +495,7 @@ void testEhFrameClassify() {
                 eco::jit::EHFrameMode::PerFDE);
 }
 
-// The public unwinder's procedure info for `pc`: its start, or 0 when it has none.
+/// Returns the start of the function that the public libunwind finds for `pc`, or 0 if it finds none.
 uint64_t procStart(uint64_t pc) {
     unw_context_t ctx;
     unw_cursor_t cursor;
@@ -416,8 +507,8 @@ uint64_t procStart(uint64_t pc) {
     return info.start_ip;
 }
 
-// ehFrameRegisterLookup, teardownDeregisters: after a link, the public libunwind finds the unit's
-// function from its FDE; after the engine is gone it does not.
+/// ehFrameRegisterLookup and teardownDeregisters: after a link the public libunwind finds the unit's function by an
+/// address inside it, and once the engine is destroyed it does not.
 void testEhFrameRegisterLookup() {
     uint64_t fa = 0;
     {
@@ -433,8 +524,11 @@ void testEhFrameRegisterLookup() {
     if (procStart(fa + 1) == fa) TEST_FAIL("the FDE is still registered after the engine is gone");
 }
 
-// oneEhRegistrationPerObject: each object with an `.eh_frame` is registered exactly once (no
-// second EH-frame plugin, Julia 273b0d0534), as one section.
+/// oneEhRegistrationPerObject: linking five objects with unwind data adds five to the counts of registered sections,
+/// each registered as a whole.
+///
+/// This guards against registering an object twice. The counts cover only `registerEHFrameSection`, so a second plugin
+/// that calls the unwinder in another way would not show.
 void testOneEhRegistrationPerObject() {
     Elm::StackMap map;
     auto e = makeEngine(map, 16u << 20);
@@ -449,10 +543,13 @@ void testOneEhRegistrationPerObject() {
     TEST_ASSERT(after.section - before.section == 5);
 }
 
-// slabMapperUnit (the packed memory manager): two small units' code is packed (the second
-// starts within 64 bytes after the first ends), data comes from the slab's top, an object larger
-// than the slab fails naming ECO_RUN_CODE_SLAB_MB ("JIT code slab full"), and an allocation
-// action runs once at finalisation and its deallocation once at teardown.
+/// slabMapperUnit: the second of two small units has its code at most 64 bytes after the code of the first, and the
+/// first data range listed for the first unit starts in the upper half of the slab. A counted allocation action runs
+/// once for each unit when it is linked, and its deallocation once when the engine is destroyed.
+///
+/// An object with 8 MiB of data is refused by a slab of 4 MiB, with a text that names `ECO_RUN_CODE_SLAB_MB`, and code
+/// linked before still runs. That refusal comes from the engine's check before the link; managerExhaustion covers the
+/// memory manager's own.
 void testSlabMapperUnit() {
     Elm::StackMap map;
     auto plugin = std::make_shared<TestPlugin>();
@@ -487,7 +584,8 @@ void testSlabMapperUnit() {
     TEST_ASSERT(gDeallocActions - d0 == 2);
 }
 
-// slabPlacement: every symbol and range of every object lies inside the slab.
+/// slabPlacement: the ranges and symbols of twenty units, and the address of each one's first stack map record, lie
+/// in the slab. The stack map and the engine both count twenty sections, and the listener is told of twenty objects.
 void testSlabPlacement() {
     Elm::StackMap map;
     Events ev;
@@ -509,7 +607,8 @@ void testSlabPlacement() {
     TEST_ASSERT(map.numSections() == 20 && e->stackMapSectionCount() == 20);
 }
 
-// Returns whether `object` has a relocation of `type` against `symbol`.
+/// Returns whether the object file with the bytes `object` has a relocation of `type` against `symbol`. Fails the
+/// test if it is not an object file.
 bool hasRelocation(const std::string &object, const std::string &symbol, uint64_t type) {
     auto obj = llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(object, "probe"));
     if (!obj) TEST_FAIL("not an object: " + llvm::toString(obj.takeError()));
@@ -524,12 +623,15 @@ bool hasRelocation(const std::string &object, const std::string &symbol, uint64_
     return false;
 }
 
-/**
- * A memory manager placing each graph `gap` bytes above the previous one in a reservation of
- * its own: references between graphs are then out of a 32-bit reach.
- */
+/// A memory manager that places each graph `gap` bytes above the one before, so that with a `gap` well over 2 GiB a
+/// 32-bit pc-relative reference cannot reach from one small graph to another.
+///
+/// It reserves room for four graphs when it is made and gives it back when it is destroyed; a layer that uses it must
+/// be gone by then. It checks neither the reservation nor the number of graphs, and it does not run the deallocation
+/// actions of a graph that was finalised.
 class FarMemoryManager final : public llvm::jitlink::JITLinkMemoryManager {
 public:
+    /// Reserves 4 * `gap` bytes of address space. `gap` must be a multiple of the page size.
     explicit FarMemoryManager(uint64_t gap) : gap_(gap) {
         base_ = static_cast<uint8_t *>(mmap(nullptr, 4 * gap, PROT_NONE,
                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
@@ -548,8 +650,12 @@ public:
             at += n ? n : 4096;
         }
         if (auto err = layout.apply()) return done(std::move(err));
+        /// A graph's memory between allocation and finalisation. The graph must outlive it. Finalising runs the
+        /// graph's actions and, if they succeed, drops their deallocation counterparts. The handle it gives means
+        /// nothing.
         struct Alloc : InFlightAlloc {
             llvm::jitlink::LinkGraph &g;
+            /// Creates the allocation of `G`, to which it keeps a reference.
             explicit Alloc(llvm::jitlink::LinkGraph &G) : g(G) {}
             void finalize(OnFinalizedFunction f) override {
                 auto d = llvm::orc::shared::runFinalizeActions(g.allocActions());
@@ -567,12 +673,14 @@ public:
 
 private:
     uint64_t gap_;
-    uint8_t *base_ = nullptr;
-    unsigned next_ = 0;
+    uint8_t *base_ = nullptr;   ///< The start of the reservation, which this object owns.
+    unsigned next_ = 0;         ///< The number of graphs placed so far.
 };
 
-// crossObjectHiddenData: a unit reads a hidden global of another object by PC32 and runs; the
-// same two objects, placed 3 GiB apart by a bare session, fail with Delta32 out of range.
+/// crossObjectHiddenData: a unit whose object holds a 32-bit pc-relative reference to a hidden global of another object
+/// links after it, runs, and reads the global. When the two objects are placed 3 GiB apart instead, the second fails to
+/// link, with an error that contains "Delta32" or "out of range". So the slab's limited size is what makes the first
+/// part work.
 void testCrossObjectHiddenData() {
     Elm::StackMap map;
     const std::string a = compileIR(kUnitA), b = compileIR(kDataB);
@@ -589,7 +697,7 @@ void testCrossObjectHiddenData() {
         if (!addrs) TEST_FAIL(llvm::toString(addrs.takeError()));
         TEST_ASSERT(reinterpret_cast<int64_t (*)(int64_t)>((*addrs)[0])(0) == 42);
     }
-    // The negative control: a bare JITLink session whose memory manager spreads graphs 3 GiB apart.
+    // The negative control uses a bare JITLink session, because a code slab cannot be longer than 2 GiB.
     using namespace llvm::orc;
     auto es = std::make_unique<ExecutionSession>(cantFail(SelfExecutorProcessControl::Create()));
     std::string errors;
@@ -613,9 +721,11 @@ void testCrossObjectHiddenData() {
     cantFail(es->endSession());
 }
 
-// oneGraphPerLink: in lazy and eager runs every link materialises exactly one graph (the
-// counting plugin sees as many graphs as there are linked objects); a unit linked before the
-// object defining its data fails with the lookup's error, not a second graph.
+/// oneGraphPerLink: when a chain of 60 functions runs, in lazy and in eager mode, the plugin sees one graph fewer than
+/// there are object events. The odd one is the stub block, which the engine writes itself. The totals are compared, not
+/// the graphs of each link.
+///
+/// A unit linked without the object that defines its data fails with "Symbols not found" after one graph.
 void testOneGraphPerLink() {
     for (bool eager : {false, true}) {
         inChild([eager] {
@@ -652,13 +762,14 @@ void testOneGraphPerLink() {
     TEST_ASSERT(plugin->graphs == 1);
 }
 
-// stubCallsRelaxed: a unit calling an absolute symbol (a stub of the stub block) links and runs;
-// the call either goes straight to the symbol (relaxed) or to a stub of the unit's own graph.
+/// stubCallsRelaxed: a unit that calls an absolute symbol, a stub in the slab like those of the stub block, links and
+/// runs. A scan of its bytes must find what looks like a call, either straight to that stub or to a byte 0xff in the
+/// unit's own code, as a jump there would begin. Which of the two it is, the test prints and does not judge.
 void testStubCallsRelaxed() {
     Elm::StackMap map;
     auto e = makeEngine(map, 16u << 20);
     const uint64_t target = reinterpret_cast<uint64_t>(&ecoJitLinkTestAbs);
-    // A trampoline in the slab, as the stub block is: jmp *(target).
+    // The stub is `jmp *0(%rip)`, which jumps to the address stored right after it.
     eco::jit::CodeSlab &slab = e->codeSlab();
     uint8_t *tramp = slab.allocateCode(16, 16);
     TEST_ASSERT(tramp != nullptr);
@@ -681,7 +792,7 @@ define i64 @caller(i64 %x) {
     auto c = e->lookupAll({"caller"});
     if (!c) TEST_FAIL(llvm::toString(c.takeError()));
     TEST_ASSERT(reinterpret_cast<int64_t (*)(int64_t)>((*c)[0])(1) == 4);
-    // Find the call: e8 rel32 whose target is the trampoline (relaxed) or a jump in the unit.
+    // Looks at every byte 0xe8 as if it began a `call rel32`.
     bool relaxed = false, throughStub = false;
     for (auto [lo, hi] : o->code)
         for (uint64_t p = lo; p + 5 <= hi; ++p) {
@@ -698,7 +809,7 @@ define i64 @caller(i64 %x) {
     std::fprintf(stderr, "JitLink/stubCallsRelaxed: %s\n", relaxed ? "relaxed" : "through a JITLink stub");
 }
 
-// stackPerLink: a link on a thread with a 256 KiB stack succeeds.
+/// stackPerLink: a link on a thread with a stack of 256 KiB succeeds.
 void testStackPerLink() {
     Elm::StackMap map;
     auto e = makeEngine(map, 16u << 20);
@@ -707,6 +818,7 @@ void testStackPerLink() {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 256 * 1024);
+    /// What the thread is given. The pointers refer to locals that outlive it, and none is null.
     struct Arg {
         eco::EcoJIT *e;
         const std::string *obj;
@@ -725,9 +837,12 @@ void testStackPerLink() {
     if (!error.empty()) TEST_FAIL("the link failed: " + error);
 }
 
-// stackMapFromRecord: after a lazy run the private map holds the engine's sections, each unit's
-// first record is found, `.init_array` survives pruning (the call census's initialiser), and
-// after the engine is gone the map is empty.
+/// stackMapFromRecord: after a lazy run of a chain of 40 functions, the engine's stack map holds as many sections as
+/// the engine says it added, at least 40, and finds the first record of each object that has one. Once the engine is
+/// destroyed the map is empty.
+///
+/// The call census is on, because it gives objects an initialiser. At least one object must report an `.init_array`,
+/// which shows that JITLink did not drop the section although nothing refers to it.
 void testStackMapFromRecord() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -764,8 +879,8 @@ void testStackMapFromRecord() {
     });
 }
 
-// publishOrder: in a finalize action that runs after eco's, the unit's eh-frame is registered and
-// its stack map section not yet added; in objectLinked both are (unwind, stack map, events).
+/// publishOrder: when a finalisation action that follows the engine's own runs, the unit's unwind data is registered
+/// and its stack map section is not yet added. When the listener is told, both are done.
 void testPublishOrder() {
     Elm::StackMap map;
     auto plugin = std::make_shared<TestPlugin>();
@@ -793,8 +908,9 @@ void testPublishOrder() {
     TEST_ASSERT(sectionsInEvent == 1 && ehInEvent == ehInAction);
 }
 
-// failedLinkLeavesNoSection: a plugin failing notifyEmitted for one unit fails its link with the
-// injected text; no section and no event for it; the same object links once the plugin is quiet.
+/// failedLinkLeavesNoSection: a plugin's error when a unit is emitted fails the link and appears in its text. The unit
+/// leaves no stack map section and no event, and the same object links once the plugin no longer fails. Whether the
+/// failed unit's unwind data is withdrawn is not checked.
 void testFailedLinkLeavesNoSection() {
     Elm::StackMap map;
     Events ev;
@@ -816,7 +932,8 @@ void testFailedLinkLeavesNoSection() {
     TEST_ASSERT(ev.objects.size() == 2 && map.numSections() == 2);
 }
 
-// An object whose `.llvm_stackmaps` starts with version 2: the stack map refuses it.
+/// LLVM IR for an object with a `.llvm_stackmaps` section of version 2, which the stack map refuses. Its function
+/// `ubad` has unwind data.
 const char *kBadStackMap = R"ir(
 @bad = constant [16 x i8] c"\02\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00", section ".llvm_stackmaps", align 8
 @llvm.used = appending global [1 x ptr] [ptr @bad], section "llvm.metadata"
@@ -825,8 +942,8 @@ define i64 @ubad(i64 %x) uwtable {
 }
 )ir";
 
-// badStackMapFailsLink: the link fails naming the refused stack map section; no section, no
-// event; the tracker's removal undid the unwind registration.
+/// badStackMapFailsLink: an object whose stack map section is refused fails to link, with a text that says so. It
+/// leaves no section and no event, and its unwind data is deregistered.
 void testBadStackMapFailsLink() {
     Elm::StackMap map;
     Events ev;
@@ -842,8 +959,11 @@ void testBadStackMapFailsLink() {
     TEST_ASSERT(after.deregistered == before.deregistered + 1);
 }
 
-// failuresReturn: a missing symbol, a full slab and a bad stack map each return an error within
-// 10 s; the texts name the missing symbol and ECO_RUN_CODE_SLAB_MB.
+/// failuresReturn: a link with a missing symbol, one that finds the slab full, and one with a bad stack map each give
+/// an error, and each part ends within 10 seconds. The first error must contain "Symbols not found" and the second
+/// `ECO_RUN_CODE_SLAB_MB`; of the third only its presence is checked.
+///
+/// A part that takes longer ends the whole test process, not only this case.
 void testFailuresReturn() {
     Elm::StackMap map;
     auto e = makeEngine(map, 1u << 20);
@@ -878,9 +998,8 @@ define i64 @um(i64 %x) {
     if (bad.empty()) TEST_FAIL("the bad stack map linked");
 }
 
-// unwindCrossesJit, exceptionCrossesJit: JIT outer -> inner -> a host function; the public
-// libunwind walks from the host function through both JIT frames; a C++ exception thrown by the
-// host function crosses both JIT frames to the test.
+/// LLVM IR for `outer`, which calls `inner`, which calls `host_fn`. Each of the two adds 1 to the result. Both have
+/// unwind data and keep a frame pointer.
 const char *kOuterInner = R"ir(
 declare i64 @host_fn(i64)
 define i64 @inner(i64 %x) uwtable "frame-pointer"="all" {
@@ -895,6 +1014,9 @@ define i64 @outer(i64 %x) uwtable "frame-pointer"="all" {
 }
 )ir";
 
+/// unwindCrossesJit and exceptionCrossesJit: a host function called from JIT code through `outer` and `inner` walks
+/// the stack with the public libunwind and finds exactly two frames in the slab. In a second engine the host function
+/// throws, and the exception reaches this test through both frames.
 void testUnwindAndExceptionCrossJit() {
     for (bool exception : {false, true}) {
         Elm::StackMap map;
@@ -925,8 +1047,11 @@ void testUnwindAndExceptionCrossJit() {
     }
 }
 
-// debugPluginNoHang: with LLVM's ELFDebugObjectPlugin (which waits for its own allocation), a
-// lazy run finishes within 30 s: the slab's memory manager finalises synchronously.
+/// debugPluginNoHang: with LLVM's `ELFDebugObjectPlugin`, a lazy run of a chain of 20 functions ends within 30
+/// seconds and returns 20.
+///
+/// For each graph that plugin makes a debug object with an allocation of its own. The test guards against a link that
+/// waits for ever for such an allocation. The slab's memory manager completes each step before it returns.
 void testDebugPluginNoHang() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -954,13 +1079,15 @@ void testDebugPluginNoHang() {
             result = (int)p->entry();
         }, "a run with the debug object plugin");
         std::fprintf(stderr, "JitLink/debugPluginNoHang: result %d\n", result);
-        CHILD_CHECK(result == 20);   // the load and the run succeeded (11 review L11)
+        CHILD_CHECK(result == 20);   // -2 if the load failed
         return 0;
     });
 }
 
-// farCallThroughStub: two units placed more than 128 MiB apart in the slab, one calling the
-// other, link and run (the arm64 Branch26 reach; on x86-64 any distance in the slab reaches).
+/// farCallThroughStub: a unit calls another that lies more than 128 MiB below it in the slab, and gets its result.
+///
+/// 128 MiB is the reach of a direct call on arm64, where such a call needs a stub. On x86-64, the only processor this
+/// is built for, a call reaches any place in the slab, and the test does not look for a stub.
 void testFarCallThroughStub() {
     Elm::StackMap map;
     auto e = makeEngine(map, 512u << 20);
@@ -971,8 +1098,8 @@ define i64 @far_callee(i64 %x) {
 }
 )ir"), "unit-callee"), {"far_callee"});
     if (!callee) TEST_FAIL(llvm::toString(callee.takeError()));
-    // A filler of 130 MiB of code space between the two units (test-only, never touched).
-    // Sealed at once: the filler shares its first page with the callee's code.
+    // 130 MiB of code space, never written, to keep the two units apart. It must be sealed at once: its first page also
+    // holds the end of the callee, which cannot run while that page is writable.
     uint8_t *filler = e->codeSlab().allocateCode(130u << 20, 16);
     TEST_ASSERT(filler != nullptr && e->codeSlab().sealCode(filler, 130u << 20));
     auto caller = e->linkObject(objectBuffer(compileIR(R"ir(
@@ -990,11 +1117,12 @@ define i64 @far_caller(i64 %x) {
 }
 
 //===----------------------------------------------------------------------===//
-// 11 review fixes (/tmp/ecorun/11-review/REVIEW.md, L1-L4, L7-L10)
+// Refused initialisers, the memory manager alone, and data slices
 //===----------------------------------------------------------------------===//
 
-// initSectionKeepsCodeRunning (L1): an object refused for a `.ctors` or `.preinit_array` section,
-// linked after a unit whose code ends inside a page, leaves that unit's code executable.
+/// initSectionKeepsCodeRunning: an object with a `.ctors` or `.preinit_array` section is refused with a text that
+/// names the section, and a unit linked before it still runs. That unit's code ends inside a page, which the refused
+/// link would have shared: a refusal that left the page writable would make the unit crash. Hence the forked child.
 void testInitSectionKeepsCodeRunning() {
     inChild([] {
         Elm::StackMap map;
@@ -1019,8 +1147,9 @@ void testInitSectionKeepsCodeRunning() {
     });
 }
 
-// prioritisedInitArrayRefused (L4): a constructor in `.init_array.<n>` (where a priority puts
-// it under useInitArray), which the engine does not run: the object is refused, naming it.
+/// prioritisedInitArrayRefused: an object with a section `.init_array.100`, the form that holds initialisers with a
+/// priority, is refused with a text that names the kind of section. The engine would not report such a section, so its
+/// initialisers would never run and nobody would be told.
 void testPrioritisedInitArrayRefused() {
     Elm::StackMap map;
     auto e = makeEngine(map, 4u << 20);
@@ -1042,9 +1171,12 @@ define i64 @ranp() {
         TEST_FAIL("wrong refusal: " + text);
 }
 
-// A link graph with one executable block of `code` bytes (a function returning its argument
-// plus 2 at its start, int3 after) and, if `data` > 0, a zero-filled read-write block of `data`
-// bytes in a section of finalize lifetime (placed after the code by BasicLayout).
+/// Builds a link graph by hand, with a block of `code` bytes in `.text`: a function that returns its argument plus 2,
+/// and after it bytes 0xcc. `code` must be at least 5.
+///
+/// If `data` is not 0, the graph also has a block of `data` zero bytes that is writable. Its lifetime is `Finalize`,
+/// which makes `BasicLayout` place it after the code. `bytes` receives the contents of `.text`. The graph refers to
+/// them, so `bytes` must stay unchanged as long as the graph is used.
 std::unique_ptr<llvm::jitlink::LinkGraph> rawGraph(const std::string &name, size_t code,
                                                    uint64_t data, std::vector<char> &bytes) {
     using namespace llvm;   // MemProt's bitwise operators
@@ -1066,7 +1198,8 @@ std::unique_ptr<llvm::jitlink::LinkGraph> rawGraph(const std::string &name, size
     return g;
 }
 
-// The address of the first block of `g`'s `.text` after allocation.
+/// Returns the address of the first block of `g`'s `.text`, which is final once `g` has been allocated. Fails the
+/// test if there is none.
 uint64_t textAddress(llvm::jitlink::LinkGraph &g) {
     for (llvm::jitlink::Section &sec : g.sections())
         if (sec.getName() == ".text")
@@ -1075,8 +1208,8 @@ uint64_t textAddress(llvm::jitlink::LinkGraph &g) {
     return 0;
 }
 
-// twoCodeGraphsRefused (L2): the slab memory manager refuses a second allocation with code while
-// one is in flight, and accepts it once the first is finalised (or abandoned).
+/// twoCodeGraphsRefused: the memory manager refuses a graph with code while another is allocated and not finalised. It
+/// accepts one again after the first is finalised, and after another is abandoned. The first graph's code then runs.
 void testTwoCodeGraphsRefused() {
     auto slab = eco::jit::CodeSlab::create(4u << 20);
     if (!slab) TEST_FAIL(llvm::toString(slab.takeError()));
@@ -1108,10 +1241,11 @@ void testTwoCodeGraphsRefused() {
     if (llvm::Error err = mm->deallocate(std::move(*f4))) TEST_FAIL(llvm::toString(std::move(err)));
 }
 
-// managerExhaustion (L10): the memory manager's own full-slab path (not EcoJIT's up-front check):
-// a graph whose code fits and whose data does not fails naming ECO_RUN_CODE_SLAB_MB, its placed
-// code is filled with traps and readable, earlier code still runs, and the next graph with code
-// is accepted (nothing left in flight).
+/// managerExhaustion: the memory manager fails a graph whose code fits in the slab and whose data does not, with a text
+/// that names `ECO_RUN_CODE_SLAB_MB`. The code it had already placed is filled with bytes 0xcc and is readable. Code
+/// finalised before still runs, and the next graph with code is accepted and runs.
+///
+/// `EcoJIT` checks the room before a link, so this path is reached here by calling the memory manager directly.
 void testManagerExhaustion() {
     auto slab = eco::jit::CodeSlab::create(1u << 20);
     if (!slab) TEST_FAIL(llvm::toString(slab.takeError()));
@@ -1131,7 +1265,7 @@ void testManagerExhaustion() {
     if (text.find("JIT code slab full") == std::string::npos ||
         text.find("ECO_RUN_CODE_SLAB_MB") == std::string::npos)
         TEST_FAIL("wrong error: " + text);
-    // The failed graph's code was placed right after the first graph's, then trapped.
+    // The failed graph's code was placed right after the 64 bytes of the first graph's.
     TEST_ASSERT((*slab)->usedBytes() > usedBefore);
     const auto *placed = reinterpret_cast<const uint8_t *>(first + 64);
     for (int i = 0; i < 256; ++i)
@@ -1147,19 +1281,21 @@ void testManagerExhaustion() {
     if (llvm::Error err = mm->deallocate(std::move(*f3))) TEST_FAIL(llvm::toString(std::move(err)));
 }
 
-// Two data objects that refer to each other's globals: A defines @a (the address of B's @b), B
-// defines @b = 7 and @c (the address of A's @a).
+/// LLVM IR for two objects of data that refer to each other. `kSliceA` defines `a`, which holds the address of `b`.
+/// `kSliceB` defines `b`, which is 7, and `c`, which holds the address of `a`.
 const char *kSliceA = "@b = external global i64\n@a = global ptr @b\n";
 const char *kSliceB = "@a = external global ptr\n@b = global i64 7\n@c = global ptr @a\n";
 
+/// Returns the address of the symbol `name` in `o`, or 0 if it has none.
 uint64_t symbolOf(const eco::jit::JitObject &o, const std::string &name) {
     for (const auto &s : o.symbols)
         if (s.name == name) return s.address;
     return 0;
 }
 
-// dataSlicesCrossRefs (L3, L7): linkDataObjects links slices that refer to each other, returns
-// them in input order, one event per slice in that order, and the references resolve.
+/// dataSlicesCrossRefs: `linkDataObjects` links two objects that refer to each other, given in either order. It
+/// returns them and tells the listener of them in the order given, the globals hold the right addresses and values,
+/// and no stack map section is added.
 void testDataSlicesCrossRefs() {
     Elm::StackMap map;
     Events ev;
@@ -1203,8 +1339,8 @@ void testDataSlicesCrossRefs() {
     TEST_ASSERT(map.numSections() == 0);
 }
 
-// dataSliceFailureLeavesNothing (L3): one slice refers to a missing global: the link fails, no
-// event is sent, the other slice's globals are not defined, and the good slices link afterwards.
+/// dataSliceFailureLeavesNothing: if one of two objects refers to a missing global, the link fails, there is no
+/// event, and the global of the other object is not defined. That object then links together with the one it needs.
 void testDataSliceFailureLeavesNothing() {
     Elm::StackMap map;
     Events ev;
@@ -1228,8 +1364,9 @@ void testDataSliceFailureLeavesNothing() {
     TEST_ASSERT(ev.objects.size() == 2);
 }
 
-// dataSliceRefusals (L3, L8, L9): a slice holding code, or a stack map section, is refused before
-// anything is published; a slice that defines no global is left out, not counted as unlinked.
+/// dataSliceRefusals: `linkDataObjects` refuses an object with code and one with a stack map section, with a text
+/// that names the object, and leaves no event and no section. An object that defines no global is left out of the
+/// result, and the others are linked.
 void testDataSliceRefusals() {
     Elm::StackMap map;
     Events ev;
@@ -1269,30 +1406,51 @@ void testDataSliceRefusals() {
     }
 }
 
-// The chain program with three more data globals, each pointing at the next (@idp3 -> @idp2 ->
-// @idp -> @id): with one global per data slice, the last function reaches @id across slices.
+/// Returns the names of three globals, `idp` first, that fall into three different data slices when three globals are
+/// cut up with at most one to a slice on average.
+///
+/// That gives four slices, and a hash of its name decides which one a global goes to. So the other two names, of the
+/// form `idp<k>`, are found by trying numbers from 2 up.
+std::vector<std::string> slicedChainGlobals() {
+    const unsigned slices = eco::dataSliceCount(3, 1);
+    std::vector<std::string> names{"idp"};
+    std::set<unsigned> used{eco::dataSliceOf("idp", slices)};
+    for (int k = 2; names.size() < 3; ++k) {
+        const std::string n = "idp" + std::to_string(k);
+        if (used.insert(eco::dataSliceOf(n, slices)).second)
+            names.push_back(n);
+    }
+    return names;
+}
+
+/// Returns `chainModule(n)` changed so that its last function reaches `@id` through three globals, each in a data
+/// slice of its own. With the names g of `slicedChainGlobals`, g[2] holds the address of g[1], which holds that of
+/// g[0], `@idp`, which holds that of `@id`.
 std::string slicedChainModule(int n) {
     std::string m = chainModule(n);
+    const std::vector<std::string> g = slicedChainGlobals();
     const std::string decl = "  llvm.mlir.global internal constant @idp() : !llvm.ptr {\n"
                              "    %f = llvm.mlir.addressof @id : !llvm.ptr\n"
                              "    llvm.return %f : !llvm.ptr\n  }\n";
     std::string more = decl;
-    for (int k = 2; k <= 3; ++k)
-        more += "  llvm.mlir.global internal constant @idp" + std::to_string(k) + "() : !llvm.ptr {\n"
-                "    %f = llvm.mlir.addressof @idp" + (k == 2 ? std::string("") : std::to_string(k - 1)) +
-                " : !llvm.ptr\n    llvm.return %f : !llvm.ptr\n  }\n";
+    for (int k = 1; k <= 2; ++k)
+        more += "  llvm.mlir.global internal constant @" + g[k] + "() : !llvm.ptr {\n"
+                "    %f = llvm.mlir.addressof @" + g[k - 1] + " : !llvm.ptr\n    llvm.return %f : !llvm.ptr\n  }\n";
     m.replace(m.find(decl), decl.size(), more);
     const std::string load = "    %pp = llvm.mlir.addressof @idp : !llvm.ptr\n";
     m.replace(m.find(load), load.size(),
-              "    %p3 = llvm.mlir.addressof @idp3 : !llvm.ptr\n"
+              "    %p3 = llvm.mlir.addressof @" + g[2] + " : !llvm.ptr\n"
               "    %p2 = llvm.load %p3 : !llvm.ptr -> !llvm.ptr\n"
               "    %pp = llvm.load %p2 : !llvm.ptr -> !llvm.ptr\n");
     return m;
 }
 
-// lazyDataSlices (L3, L7): LoadOptions::dataSliceGlobals = 1 slices the data unit of a lazy run
-// into one object per global; the program reaches its function across the slices; one event and
-// one objects.csv row (with its own hash) per slice. Under RuntimeDyld the option fails the load.
+/// lazyDataSlices: with `LoadOptions::dataSliceGlobals` set to 1, a lazy run of `slicedChainModule(30)` returns 30,
+/// so its last function reached `@id` across the slices. At least three objects of the data unit are announced. The
+/// unit log's `.objects.csv` has one row for each of them, with a hash of 16 characters that no other of the rows
+/// has.
+///
+/// With RuntimeDyld, `objectLoweringOptionsFor` refuses the option with an exact text. No load is tried.
 void testLazyDataSlices() {
     inChild([] {
         setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
@@ -1317,7 +1475,7 @@ void testLazyDataSlices() {
         for (const auto &x : ev.objects)
             slices += x.name.rfind("eco-data.", 0) == 0;
         std::fprintf(stderr, "lazyDataSlices: %d slices\n", slices);
-        CHILD_CHECK(slices >= 3);   // @idp, @idp2, @idp3 at least
+        CHILD_CHECK(slices >= 3);   // @idp and the two others, each in a slice of its own
         p->finishForExit();
         std::FILE *f = std::fopen((prefix + ".objects.csv").c_str(), "r");
         CHILD_CHECK(f != nullptr);
@@ -1348,11 +1506,14 @@ void testLazyDataSlices() {
     if (text != "LoadOptions::dataSliceGlobals needs the JITLink linker") TEST_FAIL("wrong error: " + text);
 }
 
+/// Adds the case `fn` to `suite` under the name `name`, a string literal, which is put after "JitLink/".
 #define JITLINK_CASE(name, fn) suite.add(Testing::TestCase("JitLink/" name, fn))
 
 #else
 
+/// Stands in for every case where the tests cannot run: prints that it is skipped, and passes.
 void skipped() { std::fprintf(stderr, "JitLink: skipped (not Linux x86-64)\n"); }
+/// Adds `skipped` to `suite` under the name of the case. `fn` is not used, because its function does not exist here.
 #define JITLINK_CASE(name, fn) suite.add(Testing::TestCase("JitLink/" name, skipped))
 
 #endif

@@ -126,8 +126,8 @@ Every change that adds a kernel function follows these steps. `<pkg>` is the fol
 9. Every type the C++ builds or reads by layout, and every dummy single-constructor type of a
    module that imports a kernel, goes in `kernelOwned`, with a comment citing the C++ file. A
    dummy type also goes in `opaqueTypes`, and in `functionBearingTypes` if its values hold
-   closures. Run `python3 scripts/check-kernel-opaque.py` (it scans `~/.eco/*/packages`) and make
-   it pass.
+   closures. Run `python3 scripts/check-kernel-opaque.py ~/.eco/<version>/packages` and make it
+   pass.
 10. Add a `kernelUse` entry: in `transparentKernels` if the C++ never builds or looks inside a
     custom value, else in `inspectingKernels` with the types it builds or reads (records it reads
     by field index count: their field order is alphabetical; a `Maybe` it reads is

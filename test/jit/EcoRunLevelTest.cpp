@@ -1,39 +1,53 @@
-/**
- * The level and tier policy of an eco-run invocation (suite JitRunLevel).
- *
- * An eco-run with no `-O<n>` is in one of eco's two modes, dev mode or (with
- * `--optimize`) optimized mode, and both start every unit at -O0 and tier hot
- * units to -O2 (user ruling U8). When tiering is off for any reason known
- * before the load, dev mode lowers every unit at -O0 and `--optimize` every
- * unit at -O2. Without these tests `--optimize` could silently become
- * untiered -O0 (a 2x slower program for a user who asked for optimized
- * code), dev mode could stop tiering or run at -O2 when it cannot tier, an
- * explicit `-O<n>` could start tiering, or a test host could tier without
- * being asked.
- *
- * No program is loaded: `parseCommandLine` and `chooseRunLevel` are pure, and
- * every fact about the process (environment, platform, tracer, membarrier) is
- * scripted through `TierInputs`. Environment variables are not set; the
- * `ECO_RUN_TIER` rows pass the value through `TierProbes::environment`.
- *
- * What the tests establish:
- *  - the table of plans/eco-run-tiering-10-switch-on.md, Design 2, as amended
- *    by U8: no level and --optimize give -O0 tiered; -O0 gives -O0 untiered
- *    with reason `default`; with --tier=off, ECO_RUN_TIER=off, --eager, one
- *    compile thread, the wrong platform, the call census, a refused
- *    membarrier, and (under a sampling detector) no timer or a tracer, no
- *    level gives -O0 and --optimize -O2, untiered with that reason; -O2 and
- *    -O2 --tier=on stay plain -O2; -O0 --tier=on tiers; the later of
- *    --optimize and -O<n> wins.
- *  - an --optimize run is never left at untiered -O0, and a run with no level
- *    is at -O0 whether it tiers or not, over every combination of the
- *    scripted answers.
- *  - under the default detector a tracer does not turn tiering off (the
- *    counting detector sends no signal).
- *  - the loader alone leaves an undecided policy off (test hosts never tier
- *    by default), whatever the modes mean in the driver.
- *  - `tierPreflight` gives the same answer when asked twice.
- */
+// Tests for how `eco-run` turns its command line into an optimisation level and a decision to tier (suite
+// JitRunLevel).
+//
+// Tiering means that every unit, a piece of the program that the JIT compiles as one, starts at a low base level, and
+// that units found to be busy can be compiled again at -O2 while the program runs. What finds the busy units is called
+// the detector. The default one counts, and a sampling one interrupts the program with a signal.
+//
+// An `eco-run` without `-O<n>` is in one of two modes: dev mode, or optimized mode if `--optimize` is given. Both
+// ask for tiering from -O0, unless `--tier=off` is given, or `ECO_RUN_TIER` is `off` and there is no `--tier`. They
+// differ in what happens if the run is known before the load not to tier: dev mode stays at -O0, and optimized mode
+// takes -O2 for the whole program. Of several level options, `-O<n>` or `--optimize`, the last one wins. If that is
+// an `-O<n>`, it is the base level, and the run tiers only if asked to.
+//
+// A mistake in this decision need not change what a program prints, only how fast it starts or runs. Without
+// these tests `--optimize` could come to mean -O0 without tiering, or an explicit level could start to tier, unnoticed.
+//
+// The fixture. No program is loaded. Each command line is read by the real `parseCommandLine`, and `chooseRunLevel`
+// decides from the result and a `TierInputs`, in which a test scripts what the decision needs to know about the
+// process: whether the run is lazy, which means that a unit is normally compiled when one of its functions is first
+// called and not before the program starts, the number of compile threads, the value of `ECO_RUN_TIER`, the
+// platform, the call census (a diagnostic mode of the lowering), the sample signal and timer, a tracer such as a
+// debugger, and the pre-flight, which asks whether the kernel lets the process use `membarrier`. The tests set no
+// environment variable, but `parseCommandLine` does read the real environment. A value it does not allow, in
+// `ECO_RUN_TIER` or `ECO_RUN_SPECULATE` for example, makes the tests that parse a command line fail.
+//
+// What the tests establish:
+// - table: the level, policy and reason for 19 command lines, in a process where nothing else prevents tiering. No
+//   level option and `--optimize` tier from -O0, unless `--tier=off`, an eager run or one compile thread prevents it;
+//   then the level is 0 without a level option and 2 with `--optimize`. `-O0` and `-O2` alone do not tier. `--tier=on`
+//   makes `-O0` and `-O1` tier, but not `-O2` and `-O3`. Of `--optimize` and `-O1`, the later one wins.
+// - environment: `ECO_RUN_TIER` decides for both modes and for `-O0` when there is no `--tier`, `--tier` overrides it,
+//   and `on` does not make `-O2` tier.
+// - processReasons: the wrong platform, the call census and a refused pre-flight each turn tiering off, with that
+//   reason, in both modes. So does a missing timer for a sampling detector. A missing signal, which gives the timer's
+//   reason, and a tracer are tried with `--optimize` only. The pre-flight is not asked in three runs that do not ask
+//   for tiering.
+// - tracerUnderCounting: under the default detector, a tracer and the lack of a signal and a timer do not prevent
+//   tiering. The same process under the sampling detector does not tier.
+// - optimizeNeverUntieredO0: over the combinations it tries, a run tiers only if all the scripted answers are good, and
+//   an untiered run is at -O2 with `--optimize` and at -O0 without.
+// - loaderDefaultStaysOff: `resolveTierPolicyWith`, which the program loader uses too, does not tier when neither its
+//   caller nor `ECO_RUN_TIER` decides.
+// - preflightTwice: two calls of the real `tierPreflight` in one process agree, and on Linux x86-64 they do not refuse
+//   tiering.
+//
+// Among what is not tested: how a real run fills in `TierInputs`, so nothing here checks that `--eager` makes a run
+// eager or that `--jit-threads=1` gives one thread; `RunLevel::loaderTier` for a run with an explicit level; and the
+// error for a bad `ECO_RUN_TIER`.
+//
+// `test/main.cpp` leaves this suite out on macOS. On Windows preflightTwice checks nothing.
 
 #include "JitTests.hpp"
 
@@ -55,13 +69,20 @@ using eco::run::chooseRunLevel;
 using eco::run::RunLevel;
 using eco::run::TierInputs;
 
+/// Returns true. It scripts a signal or timer that the process can have.
 bool yes() { return true; }
+/// Returns false. It scripts a signal or timer that the process cannot have.
 bool no() { return false; }
+/// Returns 0, which as an answer to `TierProbes::tracerPid` means that no process traces this one.
 long noTracer() { return 0; }
+/// Returns 1, a process id, which as an answer to `TierProbes::tracerPid` means that this process is traced.
 long tracer() { return 1; }
 
-// A process in which tiering can run, under the default (counting) detector:
-// no signal, timer or tracer question is asked.
+/// Returns the inputs of a lazy run with four compile threads in a process where nothing prevents tiering and
+/// `ECO_RUN_TIER` is not set.
+///
+/// The questions about the signal, the timer and the tracer are null, so they are not asked, as under a detector that
+/// only counts.
 TierInputs goodInputs() {
     TierInputs in;
     in.lazy = true;
@@ -73,7 +94,8 @@ TierInputs goodInputs() {
     return in;
 }
 
-// The same under a sampling detector, whose three probes are asked.
+/// Returns `goodInputs()` with the questions of a sampling detector added: the signal and the timer can be had, and
+/// there is no tracer.
 TierInputs samplingInputs() {
     TierInputs in = goodInputs();
     in.probes.reserveSignal = &yes;
@@ -82,6 +104,10 @@ TierInputs samplingInputs() {
     return in;
 }
 
+/// Returns the options that `eco-run` reads from `args` followed by the program path `p.mlir`. The file is not opened.
+///
+/// Fails the test if the command line is refused, which a bad value in one of the environment variables that
+/// `parseCommandLine` checks also causes.
 eco::run::Options parse(const std::vector<const char *> &args) {
     std::vector<const char *> argv{"eco-run"};
     argv.insert(argv.end(), args.begin(), args.end());
@@ -94,6 +120,7 @@ eco::run::Options parse(const std::vector<const char *> &args) {
     return o;
 }
 
+/// Returns `args` as a command line for a failure message, without the program path.
 std::string show(const std::vector<const char *> &args) {
     std::string s = "eco-run";
     for (const char *a : args)
@@ -101,6 +128,10 @@ std::string show(const std::vector<const char *> &args) {
     return s;
 }
 
+/// Fails the test unless `chooseRunLevel`, given the options in `args` and the inputs `in`, reports no error and gives
+/// the base level `level`, the policy `tier` and the reason `why`.
+///
+/// `what` names the case in the failure message. `RunLevel::loaderTier` is not checked.
 void expect(const std::string &what, const std::vector<const char *> &args, const TierInputs &in,
             unsigned level, TierPolicy tier, TierOff why) {
     const RunLevel r = chooseRunLevel(parse(args), in);
@@ -114,6 +145,11 @@ void expect(const std::string &what, const std::vector<const char *> &args, cons
         TEST_FAIL(what + ": " + show(args) + ": got " + got + ", want " + want);
 }
 
+/// Checks the decision for each command line below. Apart from laziness and the number of threads, every answer about
+/// the process is good.
+///
+/// `chooseRunLevel` takes laziness and the number of threads from the inputs, not from the options. The rows with
+/// `--eager` and `--jit-threads=1` therefore script the matching input as well, and it is the input that they test.
 void testTable() {
     const TierInputs good = goodInputs();
     expect("no level", {}, good, 0, TierPolicy::On, TierOff::None);
@@ -153,6 +189,7 @@ void testTable() {
     expect("-O1 on", {"-O1", "--tier=on"}, good, 1, TierPolicy::On, TierOff::None);
 }
 
+/// Checks how a scripted `ECO_RUN_TIER` of `off` or `on` combines with the modes, `-O0`, `-O2` and `--tier`.
 void testEnvironment() {
     TierInputs off = goodInputs();
     off.probes.environment = "off";
@@ -170,6 +207,11 @@ void testEnvironment() {
     expect("env off, dev, flag on", {"--tier=on"}, off, 0, TierPolicy::On, TierOff::None);
 }
 
+/// Checks that a fact about the process that rules tiering out is given as the reason, and that the base level is then
+/// 2 with `--optimize` and 0 in the runs without it.
+///
+/// Also checks that the pre-flight is not asked in three runs in which tiering is off already, and that a run under a
+/// sampling detector tiers if the signal and the timer can be had and there is no tracer.
 void testProcessReasons() {
     TierInputs in = goodInputs();
     in.probes.platform = false;
@@ -185,7 +227,6 @@ void testProcessReasons() {
     expect("membarrier, dev", {}, in, 0, TierPolicy::Off, TierOff::CoreSync);
     expect("membarrier, dev opt-in", {"--tier=on"}, in, 0, TierPolicy::Off, TierOff::CoreSync);
     expect("membarrier, -O0 opt-in", {"-O0", "--tier=on"}, in, 0, TierPolicy::Off, TierOff::CoreSync);
-    // The pre-flight is not asked when tiering is off anyway.
     in.preflight = []() -> TierOff {
         TEST_FAIL("the pre-flight was asked for an untiered run");
         return TierOff::None;
@@ -193,7 +234,6 @@ void testProcessReasons() {
     expect("no pre-flight, -O0", {"-O0"}, in, 0, TierPolicy::Off, TierOff::Default);
     expect("no pre-flight, dev off", {"--tier=off"}, in, 0, TierPolicy::Off, TierOff::Flag);
     expect("no pre-flight, flag", {"--optimize", "--tier=off"}, in, 2, TierPolicy::Off, TierOff::Flag);
-    // A sampling detector (test hosts) also needs the timer and no tracer.
     in = samplingInputs();
     expect("sampling", {"--optimize"}, in, 0, TierPolicy::On, TierOff::None);
     in.probes.timer = &no;
@@ -207,8 +247,11 @@ void testProcessReasons() {
     expect("tracer, sampling", {"--optimize"}, in, 2, TierPolicy::Off, TierOff::Debugger);
 }
 
-// The default detector counts and sends no signal: a run under a debugger
-// tiers (the probes `tierProbesFor` gives it ask nothing about a tracer).
+/// Checks that both modes tier under the default detector in a process that is traced and can have neither the sample
+/// signal nor the timer. That detector counts and does not sample, so `tierProbesFor` drops the three questions.
+///
+/// The same process under `TierDetect::Sample` does not tier. The reason checked there is `Timer`, not `Debugger`,
+/// because the signal is asked about before the tracer.
 void testTracerUnderCounting() {
     TierProbes process;
     process.platform = true;
@@ -223,9 +266,15 @@ void testTracerUnderCounting() {
     expect("tracer, sample", {"--optimize"}, in, 2, TierPolicy::Off, TierOff::Timer);
 }
 
-// Over every combination of the scripted answers and flags: --optimize is at
-// -O0 exactly when it tiers, and at -O2 otherwise; a run with no level (dev
-// mode) is at -O0 either way.
+/// Checks that a run in one of the two modes is at -O0 if it tiers, and otherwise at -O2 with `--optimize` and at -O0
+/// without, for every combination of 7 sets of options, 3 states of `ECO_RUN_TIER` and 128 sets of answers.
+///
+/// Each bit of `bits` makes one answer bad: laziness, threads, platform, census, timer, tracer or pre-flight. The
+/// sample signal can always be had here, and no run is at an explicit level, because the `-O0` in one set is overridden
+/// by `--optimize`.
+///
+/// Also checks that a run tiers only if every answer is good, that an untiered run has some reason, though not which,
+/// and that the loader is given the policy that was chosen.
 void testOptimizeNeverUntieredO0() {
     const std::vector<std::vector<const char *>> flagSets = {
         {"--optimize"}, {"--optimize", "--tier=off"}, {"--optimize", "--tier=on"}, {"-O0", "--optimize"},
@@ -262,14 +311,18 @@ void testOptimizeNeverUntieredO0() {
                     TEST_FAIL(show(flags) + ": the loader is not told what was chosen");
             }
     TEST_ASSERT(rows == 7 * 3 * 128);
-    // Tiered only with every answer good: --optimize, -O0 --optimize and no flag unless
-    // ECO_RUN_TIER=off (2 each), --tier=on with and without --optimize in all three environments
-    // (3 each), --tier=off never.
+    // With good answers, `--optimize`, `-O0 --optimize` and no option tier unless ECO_RUN_TIER is `off` (2 each), the
+    // two sets with `--tier=on` tier whatever it is (3 each), and those with `--tier=off` never do.
     TEST_ASSERT(tiered == 12);
 }
 
-// A test host hands the loader an undecided policy: it stays off, whatever
-// the modes mean in the eco-run driver.
+/// Checks that `resolveTierPolicyWith` answers `Off`, for the reason `Default`, if neither the requested policy nor
+/// `ECO_RUN_TIER` decides, in a lazy run from -O0 with four threads on a platform that can tier.
+///
+/// The loader decides with the same function, so a host that leaves the policy undecided does not tier by default,
+/// although `chooseRunLevel` takes an undecided run in a mode as asking for tiering. The loader itself is not called
+/// here. Also checks that `kDefaultTierPolicy`, the policy for an explicit level when neither `--tier` nor
+/// `ECO_RUN_TIER` decides, is `Off`.
 void testLoaderDefaultStaysOff() {
     TierProbes probes;
     probes.platform = true;
@@ -283,8 +336,12 @@ void testLoaderDefaultStaysOff() {
     TEST_ASSERT(eco::jit::kDefaultTierPolicy == TierPolicy::Off);
 }
 
-// In a forked child: the pre-flight registers the process with the kernel for good, and other
-// suites of this binary check a process that has not registered.
+/// Checks that two calls of the real `tierPreflight` in one process give the same answer, and that on Linux x86-64 the
+/// answer is `None`, no objection to tiering. A kernel or sandbox there that refuses `membarrier` therefore fails this
+/// test.
+///
+/// The calls are made in a forked child, because the pre-flight registers the process with the kernel for good, and
+/// another suite of this binary checks a process that has not registered. On Windows the test checks nothing.
 void testPreflightTwice() {
 #if !defined(_WIN32)
     const ForkedChild::ChildResult r = ForkedChild::runInChild([] {
@@ -295,7 +352,6 @@ void testPreflightTwice() {
         if (first != TierOff::None && first != TierOff::CoreSync)
             return 2;
 #if defined(__linux__) && defined(__x86_64__)
-        // This host tiers (every tier leg of the gates relies on it).
         if (first != TierOff::None)
             return 3;
 #endif

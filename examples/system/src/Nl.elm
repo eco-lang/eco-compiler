@@ -5,6 +5,9 @@ module Nl exposing (main)
     eco make src/Nl.elm --output=nl && printf 'one\ntwo\n' | ./nl
     or: printf 'one\ntwo\n' | eco run src/Nl.elm
 
+It shows a loop written as a task that calls itself, and an end of input that arrives as an error:
+`Stream.readLine` fails with `Stream.Closed` when there are no more lines.
+
 -}
 
 import Stream
@@ -12,12 +15,15 @@ import System
 import Task exposing (Task)
 
 
+{-| The program: one task that numbers the lines from 1.
+-}
 main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram (\env -> numberLines env 1)
 
 
-{-| Read a line, print it with its number, and go on until stdin is closed.
+{-| Prints the remaining lines of stdin with their numbers, counting from `n`, until stdin ends or
+a read fails.
 -}
 numberLines : System.Environment -> Int -> Task Never ()
 numberLines env n =
@@ -34,7 +40,10 @@ numberLines env n =
             )
 
 
-{-| The next line of stdin, or `Nothing` at its end (or after reporting a read error).
+{-| Reads the next line of stdin, or gives `Nothing` when there is none.
+
+A read error also gives `Nothing`, once it has been reported on stderr and the exit status set to 1.
+
 -}
 nextLine : System.Environment -> Task Never (Maybe String)
 nextLine env =

@@ -1,15 +1,15 @@
 module CrashOverAppliedTest exposing (main)
 
-{-| `crash : String -> a` applied to three Strings, so that `a` is a function
-type and the one-parameter kernel is over-applied, the shape of the compiler's
-own `System.Crash.crash "Module" "function" "message"`
-(plans/primitive-boxing-elimination.md). The kernel stage's result is a
-closure, never an Int, Float or Char, whatever the final result type is: the
-call must use `Eco_Kernel_Crash_crash` with an `!eco.value` result, not a
-primitive variant (found by the Stage 7a self-build: an `eco.papExtend` of an
-`i64`, in the compiler's `convertCanTypeNameToMVarId`, whose result is an
-erased wrapper over Int and whose crash forwards through another module,
-reproduced by `lookupId`). The crash branches are never taken.
+{-| A crash function of type `String -> a` applied to three Strings, so that `a` is itself a
+function type and the crash kernel, which takes one argument, gets more than it takes.
+
+The kernel's own result here is a function, whatever type the whole expression has. Code generation
+that chose the kernel's Int variant because the whole expression is an Int would then apply an
+`i64` as a closure. The CHECK-MLIR-NOT line asserts that no `eco.papExtend` applies an `i64`.
+
+`pick` and `pickInt` have a tuple and an Int as the final result, through `myCrash` in this module.
+`lookupId` has a wrapper over Int, through a crash function in another module. The crash branches
+are not taken, and the other CHECK lines give the results of the branches that are.
 
 -}
 
@@ -23,11 +23,15 @@ import Eco.Crash
 import Html
 
 
+{-| Ends the program through `Eco.Crash.crash`, with `s` as the message.
+-}
 myCrash : String -> a
 myCrash s =
     Eco.Crash.crash s
 
 
+{-| Returns `( n, "x" )` for a positive `n`, and otherwise crashes at a tuple type.
+-}
 pick : Int -> ( Int, String )
 pick n =
     if n > 0 then
@@ -37,6 +41,8 @@ pick n =
         myCrash "a" "b" "c"
 
 
+{-| Returns `n + 1` for a positive `n`, and otherwise crashes at Int.
+-}
 pickInt : Int -> Int
 pickInt n =
     if n > 0 then
@@ -46,6 +52,8 @@ pickInt n =
         myCrash "a" "b" "c"
 
 
+{-| Returns `Id n` for a positive `n`, and otherwise crashes at `Id`, through the helper module.
+-}
 lookupId : Int -> Id
 lookupId n =
     if n > 0 then
@@ -55,6 +63,8 @@ lookupId n =
         CrashOverAppliedHelper.crash "Analysis" "lookupId" "unbound"
 
 
+{-| Returns the Int inside an `Id`.
+-}
 idValue : Id -> Int
 idValue (Id n) =
     n

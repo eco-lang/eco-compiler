@@ -5,10 +5,11 @@ the call, without a capture (`encodeTriples`) and with one (`encodeScaled`).
 
 ## eco
 
-Fusion compiles the lambda's body inside the loop and never generates the closure, but the
+Fusion compiles the lambda's body inside the loop and does not generate the closure there, but the
 `List.map` specialization the monomorphizer made for it is still emitted and names the lambda as its
-callee, so the backend reported "references undefined fast evaluator" (PR #54 part 1;
-plans/fused-encoder-item-bindings.md).
+callee. The lambda must therefore be defined all the same (`queueSkippedLambdas` in
+compiler/src/Compiler/GenerateMlir/Expr.elm); otherwise the backend rejects the program with
+"references undefined fast evaluator".
 
 -}
 
@@ -21,17 +22,21 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Writes three times each number as a byte.
+-}
 encodeTriples : List Int -> Bytes
 encodeTriples xs =
     E.encode (E.sequence (List.map (\x -> E.unsignedInt8 (x * 3)) xs))
 
 
+{-| Writes `k` times each number as 16 bits; the lambda captures `k`.
+-}
 encodeScaled : Int -> List Int -> Bytes
 encodeScaled k xs =
     E.encode (E.sequence (List.map (\x -> E.unsignedInt16 BE (x * k)) xs))
 
 
-{-| `n` values, each read by `item`.
+{-| Decodes `n` values, each read by `item`, or gives `[]` if the decode fails.
 -}
 decodeN : Int -> D.Decoder Int -> Bytes -> List Int
 decodeN n item bytes =

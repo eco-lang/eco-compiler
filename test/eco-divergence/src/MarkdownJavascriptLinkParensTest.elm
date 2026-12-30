@@ -1,8 +1,15 @@
 module MarkdownJavascriptLinkParensTest exposing (main)
 
-{-| A sanitized `javascript:` link whose destination has parentheses (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked's link rule stops the destination at the first `)` and its sanitize test then drops the link, leaving the second `)` as text; CommonMark balances the parentheses, so eco drops the whole link.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| A `javascript:` link whose destination contains parentheses, under `sanitize`. CommonMark
+allows balanced parentheses in a destination, so eco must drop the whole link and leave an empty
+paragraph.
+
+`marked` ends the destination at the first `)`. It drops the link too, but the second `)` stays
+behind as text.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p>)</p>\n</div>
@@ -16,6 +23,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

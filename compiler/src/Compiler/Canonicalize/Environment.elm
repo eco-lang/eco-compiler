@@ -6,34 +6,34 @@ module Compiler.Canonicalize.Environment exposing
     , findType, findTypeQual, findCtor, findCtorQual, findBinop
     )
 
-{-| Canonicalization resolves every name a module mentions to its _home_, the
-module that defines it, so it needs a record of what each name in scope
-currently means. This module defines that record, the environment `Env`, and
-the lookups canonicalization makes in it.
+{-| Canonicalization works out what each name in a module refers to, so it needs
+a record of what the names in scope mean at each point. This module defines that
+record, the environment `Env`, and lookups in it. The module that defines a name
+is the name's _home_.
 
 A name can be in scope in two ways. An _exposed_ name is written bare, as
 `Just`. A _qualified_ name is written with a prefix, as `Maybe.Just`, where the
 prefix is an import's alias or, without one, its module name. The environment
 keeps the two apart: one table per kind of name for exposed names, and for
-qualified names one table per prefix. Values, types and constructors can be
-written either way; operators are only ever exposed.
+qualified names one table per prefix. Operators have no qualified table, since
+they are only ever exposed.
 
-Two imports can bring in one name from two different modules. That name is
-_ambiguous_. Ambiguity is not an error until the name is used, so the
-environment records it, as an `Info` holding every home, and the lookup that
-meets it reports the error. `mergeInfo` is how two entries for one name are
+One name can stand for definitions in two different modules, brought in by two
+imports. Such a name is _ambiguous_. Ambiguity is not an error until the name is
+used, so the environment records it, together with the homes, and the lookup
+that meets it reports the error. `mergeInfo` is how two entries for one name are
 combined.
 
 Values are kept apart from the other kinds of name because a module's own
 definitions and the variables bound inside its expressions live in the same
 table as the imported values. A value is _foreign_ when it is imported,
-_top-level_ when the module defines it, and _local_ when it is bound inside an
-expression, by an argument, a pattern or a `let`.
-`addLocals` adds local names, and it is where shadowing is checked.
+_top-level_ when it is at the module's own top level, and _local_ when it is
+bound inside a definition, by an argument, a pattern or a `let`. `addLocals`
+adds local names, and it is where shadowing is checked.
 
 The environment is built elsewhere: `Compiler.Canonicalize.Environment.Foreign`
 builds it from the imports, and `Compiler.Canonicalize.LocalEnvironment` adds
-the module's own declarations.
+the module's own types, values and constructors.
 
 
 # Results
@@ -90,13 +90,12 @@ type alias EResult i w a =
 -- ====== ENVIRONMENT ======
 
 
-{-| Everything a module can refer to at one point in its source, and what each
-name means there.
+{-| The names in scope at one point in a module's source, and what each means
+there.
 
 `home` is the module being canonicalized. `vars` holds every value that can be
-written bare: imported, top-level and local alike, as `Var` describes. The
-qualified values in `q_vars` carry only their type annotations, because a
-qualified name is always foreign.
+written bare: imported, top-level and local alike, as `Var` describes. `q_vars`
+holds only imported values, so it has no use for a `Var`.
 
 -}
 type alias Env =
@@ -180,9 +179,9 @@ mergeInfo info1 info2 =
 
 {-| What a value name written bare refers to.
 
-`Local` is a name bound inside an expression, and `TopLevel` a name the module
-binds at its top level. Each carries the region where the name is bound, which
-a `Shadowing` error reports.
+`Local` is a name bound inside a definition, and `TopLevel` a name at the
+module's own top level. Each carries the region that a `Shadowing` error shows
+as the earlier binding.
 
 `Foreign` is an imported value, with its home and its type annotation.
 
@@ -222,11 +221,11 @@ type Type
 
 {-| What a constructor name refers to.
 
-`RecordCtor` is the constructor function a type alias of a closed record
-defines: `type alias P = { x : Int }` defines `P : Int -> P`. An alias of an
-extensible record defines none. It carries the home, the alias's type
-parameters, and the function's type, which takes the fields in order and
-returns the alias.
+`RecordCtor` is the constructor function of a type alias whose body is written
+as a closed record: `type alias P = { x : Int }` defines `P : Int -> P`. An
+alias of an extensible record defines none, and neither does an alias of `P`. It
+carries the home, the alias's type parameters, and the function's type, which
+takes the fields in the order the alias declares them and returns the alias.
 
 `Ctor` is a constructor of a custom type. It carries the home, the name of the
 type, the type's full definition, the constructor's position among the type's
@@ -309,8 +308,8 @@ addLocals names env =
 {-| Looks up a type name written bare at `region`.
 
 An ambiguous name fails with `AmbiguousType`, and a name not in scope with
-`NotFoundType`, which lists the type names in scope, bare and qualified, as
-suggestions.
+`NotFoundType`, which carries the type names in scope, bare and qualified, to
+suggest from.
 
 -}
 findType : A.Region -> Env -> Name.Name -> EResult i w Type
@@ -358,8 +357,8 @@ findTypeQual region { types, q_types } prefix name =
 {-| Looks up a constructor name written bare at `region`.
 
 An ambiguous name fails with `AmbiguousVariant`, and a name not in scope with
-`NotFoundVariant`, which lists the constructor names in scope, bare and
-qualified, as suggestions.
+`NotFoundVariant`, which carries the constructor names in scope, bare and
+qualified, to suggest from.
 
 -}
 findCtor : A.Region -> Env -> Name.Name -> EResult i w Ctor
@@ -407,7 +406,7 @@ findCtorQual region { ctors, q_ctors } prefix name =
 {-| Looks up an operator symbol used at `region`.
 
 An ambiguous symbol fails with `AmbiguousBinop`, and one not in scope with
-`NotFoundBinop`, which lists the operators in scope as suggestions.
+`NotFoundBinop`, which carries the operators in scope to suggest from.
 
 -}
 findBinop : A.Region -> Env -> Name.Name -> EResult i w Binop
@@ -427,8 +426,9 @@ findBinop region { binops } name =
 -- ====== TO POSSIBLE NAMES ======
 
 
-{-| Returns the names a not-found error suggests: every name in `exposed`, and
-every name in `qualified` under its prefix. Ambiguous names are included.
+{-| Returns the names a not-found error draws its suggestions from: those in
+`exposed`, and those in `qualified` under their prefixes, ambiguous names
+included.
 -}
 toPossibleNames : Exposed a -> Qualified a -> Error.PossibleNames
 toPossibleNames exposed qualified =

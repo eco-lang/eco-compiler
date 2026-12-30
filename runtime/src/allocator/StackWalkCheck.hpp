@@ -1,8 +1,22 @@
-// The GC stack walk's differential mode (HEAP_101, plans/eco-run-jit-08-jit-frame-walk.md): with
-// ECO_GC_WALK_CHECK=1, and in every ECO_HEAP_VALIDATE build, the collector walks each stack twice, once in
-// frame-record (Fast) mode and once with the unwinder alone, and aborts on any difference between the two
-// walks' record frames, root slots or way of ending. A `Trace` is what one walk saw; `firstDifference`
-// compares two; `classifyWalkEnd` says which ends of a walk are fatal. Pure: no allocator state, no I/O.
+// A collection finds the heap pointers in the stack frames of compiled code by walking the thread's frames, and a
+// walk that goes wrong can miss some of them without any sign. This component helps to notice such a mistake: it
+// judges whether a walk ended in an acceptable way, and compares two walks of the same stack.
+//
+// The two walks are those of `StackUnwind::Cursor::Walk`. An unwinder walk leaves every frame by looking up
+// its unwind data. Where `ECO_FP_WALK` is 1, a Fast walk can also leave a frame by its frame record, the saved frame
+// pointer and return address. Where it is 0, both walks are unwinder walks, so a mistake that the unwinder makes in
+// both does not show as a difference.
+//
+// The frames compared are the record frames, those for which the compiler wrote a stack-map record saying where the
+// frame's heap pointers are. Both walks should find the same record frames and end in the same way. If they recorded
+// root slots, which are the places in the stack that hold heap pointers, those should be the same too.
+//
+// Making both walks is called check mode. The runtime is in it in every `ECO_HEAP_VALIDATE` build, and otherwise when
+// the environment variable `ECO_GC_WALK_CHECK` is set to anything but an empty text or `0`. The end of a walk can be
+// judged outside check mode too.
+//
+// The functions here only report. They work on what a walk recorded, and do not read the stack, use the Elm heap,
+// write any output or end the process. Acting on a fault is left to the caller.
 
 #ifndef ECO_STACK_WALK_CHECK_H
 #define ECO_STACK_WALK_CHECK_H
@@ -17,15 +31,25 @@
 
 namespace Elm::StackWalkCheck {
 
-// A frame with a stack-map record: its return address (or, innermost, its pc), sp and fp.
+/// The registers of one record frame, as the walk saw them.
+///
+/// `ip` is a return address, except in the frame the walk started from, where it is an address in the function that
+/// was running. `sp` and `fp` are the stack pointer and the frame pointer.
 struct Frame {
     uintptr_t ip = 0;
     uintptr_t sp = 0;
     uintptr_t fp = 0;
 };
 
-// What one walk saw: its record frames in order, the root slots it kept in order, how it ended and the
-// pc of the frame it ended at.
+/// What one walk of a stack saw.
+///
+/// `recordFrames` and `slots` are in the order the walk met them. `slots` holds addresses in the walked stack. They
+/// are compared and never read through here, and they mean something only while the frames they lie in are live. A walk
+/// may record no slots, so an empty `slots` does not show that the frames held no heap pointers.
+///
+/// `endIp` is the cursor's instruction pointer when the walk ended, which need not be in a record frame. It is 0 after
+/// a walk that ended as `WalkEnd::Outermost`, and also if it could not be read. Whoever makes a trace must set `end`
+/// and `endIp` after the walk: until then the trace reads as one that ended at the outermost frame.
 struct Trace {
     std::vector<Frame> recordFrames;
     std::vector<void*> slots;
@@ -33,6 +57,10 @@ struct Trace {
     uintptr_t endIp = 0;
 };
 
+/// Returns a short English description of `e` for a message, or "?" if `e` is not one of the enumerators.
+///
+/// The text for `WalkEnd::Corrupt` speaks of a frame record, but that end can also come from a bad unwinder step. The
+/// pointer is to a string literal, so it stays valid for as long as the program runs.
 inline const char* walkEndName(StackUnwind::WalkEnd e) {
     switch (e) {
     case StackUnwind::WalkEnd::Outermost: return "outermost";
@@ -44,7 +72,8 @@ inline const char* walkEndName(StackUnwind::WalkEnd e) {
     return "?";
 }
 
-// Up to `maxFrames` record frames of `t`, then its end, on one line.
+/// Returns one line of text about `t`: its first `maxFrames` record frames, with "..." if there are more, then the
+/// numbers of record frames and slots, and how and where the walk ended. The slots themselves are not listed.
 inline std::string describeTrace(const Trace& t, size_t maxFrames = 8) {
     std::string out;
     char buf[96];
@@ -61,9 +90,11 @@ inline std::string describeTrace(const Trace& t, size_t maxFrames = 8) {
     return out;
 }
 
-// Whether two ends agree: Floor and Outermost are the same clean end; NoInfo matches only NoInfo at the
-// same pc; Corrupt matches Corrupt at the same pc; Forbidden matches nothing (it is fatal before any
-// comparison).
+/// Returns whether `a` and `b` ended in the same way. Their frames and slots are not looked at.
+///
+/// `WalkEnd::Floor` and `WalkEnd::Outermost` count as the same end, wherever each walk was. `NoInfo` agrees only with
+/// `NoInfo`, and `Corrupt` only with `Corrupt`, and only at the same `endIp`. `Forbidden` agrees with nothing, not even
+/// itself, because `classifyWalkEnd` finds it fatal for any walk.
 inline bool sameEnd(const Trace& a, const Trace& b) {
     using StackUnwind::WalkEnd;
     auto clean = [](WalkEnd e) { return e == WalkEnd::Floor || e == WalkEnd::Outermost; };
@@ -72,7 +103,12 @@ inline bool sameEnd(const Trace& a, const Trace& b) {
     return a.end == b.end && a.endIp == b.endIp;
 }
 
-// The first difference between the Fast walk's trace and the unwinder walk's, or nothing when they agree.
+/// Returns a description of the first difference between the traces of a Fast walk and an unwinder walk, or
+/// `std::nullopt` if they agree.
+///
+/// The record frames are compared first, then their number, then the slots, then their number, and last the ends, as
+/// `sameEnd` does. Both walks must have started from the same place, had the same floor, the stack address beyond
+/// which nothing need be walked, and chosen slots by the same rule, or they may differ without either being wrong.
 inline std::optional<std::string> firstDifference(const Trace& fast, const Trace& unwinder) {
     char buf[200];
     const size_t nf = fast.recordFrames.size(), nu = unwinder.recordFrames.size();
@@ -112,14 +148,29 @@ inline std::optional<std::string> firstDifference(const Trace& fast, const Trace
     return std::nullopt;
 }
 
-// Whether an end of a walk is acceptable, and if not, which fatal error it is.
+/// The judgement `classifyWalkEnd` gives on how a walk ended: acceptable, or which kind of fatal error it is.
+///
+/// `FatalCorrupt` stands for a `WalkEnd::Corrupt`, and `FatalForbidden` for a `WalkEnd::Forbidden`. `FatalEarly` means
+/// that the walk had a floor, a stack address beyond which nothing need be walked, and stopped without being seen to
+/// reach it, so it may have missed frames.
 enum class EndVerdict { Accept, FatalCorrupt, FatalEarly, FatalForbidden };
 
-// `floorSet`: the walk had a floor (eco::runProgram's initGlobals and callMain); `fastWalk`: it was a Fast walk;
-// `checking`: it ran in check mode. Forbidden is fatal for any walk; Corrupt from a Fast walk; NoInfo and Outermost
-// with a floor set, for a Fast walk or in check mode (a production unwinder walk keeps today's silent end). Outermost
-// counts because the frames above the floor exist and none has a return address of 0: a walk that leaves an
-// outermost frame below the floor (a 0 read through a failed register read or bad CFI) dropped the frames between.
+/// Returns whether a walk may end with `end`, and if not, which fatal error that is.
+///
+/// `floorSet` says whether the walk had a floor (`StackUnwind::WalkOptions::floor`), `fastWalk` whether its cursor was
+/// in Fast mode (`StackUnwind::Cursor::fastMode`), which it never is where `ECO_FP_WALK` is 0, and `checking` whether
+/// it was made in check mode. The fatal ends are:
+///
+/// - `Forbidden`, for any walk.
+/// - `Corrupt`, for a Fast walk. From an unwinder walk it is accepted, in check mode too.
+/// - `NoInfo` and `Outermost`, if a floor was set and the walk was a Fast one or made in check mode.
+///
+/// Every other end is accepted. In particular, `NoInfo` and `Outermost` are accepted from an unwinder walk outside
+/// check mode, even if it had a floor.
+///
+/// `Outermost` is in the last item of the list because a floor must be set in a frame that still has a caller. A walk
+/// that runs out of callers before it gets there has missed the frames between, for example because wrong unwind data
+/// or a register it could not read made a return address look like 0.
 inline EndVerdict classifyWalkEnd(StackUnwind::WalkEnd end, bool floorSet, bool fastWalk, bool checking) {
     using StackUnwind::WalkEnd;
     if (end == WalkEnd::Forbidden) return EndVerdict::FatalForbidden;

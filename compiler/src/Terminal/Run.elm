@@ -1,29 +1,27 @@
 module Terminal.Run exposing (flags, parse, errorNote)
 
-{-| The command line of `eco run` (plans/eco-run-jit-09-cli.md):
+{-| `eco run` compiles a program and runs it, so its command line holds arguments
+for two programs, eco and the one that is run:
 
     eco run <elm-file> [flags] [-- <program arguments>]
 
-The arguments are split at the first `--` (`Terminal.Terminal.splitAtSeparator`).
-Everything after it belongs to the program that is run, untouched, flags and
-later `--` included. The part before it has its short flags expanded (`-O2`)
-and is chomped as `eco make`'s command line is: exactly one `.elm` file and
-the flags below. The result is `Terminal.Make.Flags` with the output
-`Make.Run <program arguments>`, which `Terminal.Make.run` builds and hands to
-eco-run.
+This module tells them apart. The arguments are split at the first `--`
+(`Terminal.Terminal.splitAtSeparator`). What follows it belongs to the program that
+is run and is passed on unchanged, flags and later `--` included. What comes before
+it is eco's: one `.elm` file and the flags `flags` describes, with `-O` as a short
+form of `--opt-level`.
 
-The flags are `make`'s `--debug`, `--optimize`, `--builddir`,
-`--local-package`, `--config`, `--stats`, `--no-cache` and the setting flags
-(`Make.addSettingFlags`, with `-O`). `--no-cache` also keeps eco-run from using
-its compiled-program cache. `make`'s `--output`, `--report`, `--docs`,
-`--sourcemaps`, `--Xpackage-errors`, `--kernel-package`, `--text-mlir` and
-`--refresh-registry` are not accepted, so they are reported as unknown flags.
-`--split-codegen` and `--parallel-opt` are accepted and validated as for
-`make`, and have no effect: eco-run lowers each function on first use.
+The result of `parse` is a `Terminal.Make.Flags` whose output is `Make.Run` with
+the program's arguments. `Terminal.Make.run` builds the program and starts it with
+another executable, eco-run.
 
-A flag eco does not know, or a second file, is most likely an argument meant
-for the program and given without `--`; `errorNote` gives the note that says
-so.
+The flags are some of `eco make`'s, and their values are read as `eco make` reads
+them. Here `--no-cache`, like `--incremental=off`, also keeps eco-run from using its cache of compiled code,
+and `--split-codegen` and `--parallel-opt` do not change how the program is run. A
+flag of `eco make` that is not among them, such as `--output`, is reported as unknown.
+
+A flag eco does not know, or a second file, may well be an argument meant for the
+program and given without `--`. `errorNote` gives the note that says so.
 
 @docs flags, parse, errorNote
 
@@ -37,8 +35,8 @@ import Terminal.Terminal.Helpers as Terminal
 import Terminal.Terminal.Internal as Internal
 
 
-{-| The flags of `eco run`, as its help lists them and as unknown flags are
-checked against.
+{-| The flags of `eco run`, as its help lists them and as `parse` checks for unknown
+flags. A flag added here also needs a chomper in `parse`.
 -}
 flags : Internal.Flags
 flags =
@@ -49,13 +47,14 @@ flags =
         |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel). May be given more than once.")
         |> Terminal.more (Terminal.flag "config" Make.configFlag "Path to an eco-config.json with tunable compiler settings (default: eco-config.json beside elm.json).")
         |> Terminal.more (Terminal.onOff "stats" "Print front-end timing stats to stderr before the program starts.")
-        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run.")
+        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run. The same as --incremental=off, and it wins over --incremental=on.")
         |> Make.addSettingFlags
 
 
-{-| Parses the arguments of `eco run` (those after `run`): the `.elm` file and
-the flags of `eco make` that `eco run` takes, with the output `Make.Run` holding
-the arguments after the first `--`.
+{-| Parses the arguments that follow `eco run` into the `.elm` file and the flags of
+the build, whose output is `Make.Run` with the arguments after the first `--`. The
+other flags of `eco make` that `eco run` does not take are set as if they were not
+given.
 -}
 parse : List String -> Result Internal.Error ( FilePath, Make.Flags )
 parse chunks =
@@ -106,9 +105,9 @@ parse chunks =
         |> Tuple.second
 
 
-{-| The notes to print after `err`: for an unknown flag, or for arguments
-beyond the one file, a note that arguments for the program go after `--`;
-none otherwise.
+{-| Returns the notes to print after `err`. For an unknown flag, or for arguments
+beyond the one file, there is one, which says that arguments for the program go
+after `--`. For any other error there are none.
 -}
 errorNote : Internal.Error -> List String
 errorNote err =
@@ -132,7 +131,7 @@ errorNote err =
             []
 
 
-{-| Whether an argument error is arguments left over after the file.
+{-| Tells whether `argError` reports arguments left over after the file.
 -}
 isExtras : Internal.ArgError -> Bool
 isExtras argError =

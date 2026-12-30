@@ -9,43 +9,47 @@ module Compiler.LocalOpt.Typed.Expression exposing
 and this module lowers one expression of a definition into the typed optimized
 AST of `Compiler.IR.Typed.Optimized` with that type attached.
 
-Every node it builds carries a _meta_: the node's `Can.Type`, and where one is
-known, its _solver variable_, the type checker's variable for that expression.
-Both come from two tables indexed by canonical node id, _exprTypes_ (each
-expression's or pattern's solved type) and _exprVars_ (its solver variable), as
+A node of that AST carries a _meta_: a `Can.Type` and, where one is known, a
+_solver variable_, the type checker's variable for the expression. Both are
+looked up by canonical node id: the type of an expression or pattern in
+_exprTypes_, and its solver variable in _exprVars_, as
 `Compiler.IR.Typed.Canonical` describes. The typed canonical AST wraps only a
-definition's top expression, so each sub-expression is wrapped with
-`Compiler.Type.TypedCanonical.toTypedExpr` as it is reached. A type missing
-from a table, a local name not in scope, or a top-level name with no annotation
-crashes the compiler; there is no error value.
+definition's top expression, so a sub-expression is wrapped with
+`Compiler.Type.TypedCanonical.toTypedExpr` when it is reached. There is no
+error value: a type, local name or annotation that is needed and missing
+crashes the compiler.
 
-Most nodes take the type at the expression itself. The exceptions follow from
-where a correct type can be found:
+A node is typed, in general, as the table types its expression. Among the
+exceptions:
 
-  - A local variable is typed by its binding, not its use: each binder (a
-    function argument, a destructured name, a `let` or `let rec` name) is added
-    to the local type environment of `Compiler.LocalOpt.Typed.Names` before its
-    scope is lowered.
+  - A local variable is typed by its binding, not its use: a binder (a
+    function argument, a name bound in a pattern, a `let` or `let rec` name) is
+    added to the local type environment of `Compiler.LocalOpt.Typed.Names`
+    before its scope is lowered.
   - A reference to a name in the current `Cycle` is a `VarCycle` typed with the
     name's annotation.
-  - `Char` and `String` literals carry the fixed `Char` and `String` types.
-  - A kernel reference, a `Debug` function, a number literal and an operator
-    reference carry the type checker's type at the use. The kernel type
-    environment is passed through the lowering functions but never read.
+  - `Char` and `String` literals, `()`, and `True` and `False` carry fixed types.
+  - The operator of a binary operation that stays a call is typed from its
+    operands and the result, and the `negate` of a unary minus from the result.
+    Neither reference has a solver variable.
+  - A `TailCall` is typed with the result type of the function it calls.
 
 Four operators written as operators (a `Can.Binop`) are rewritten rather than
 called. `&&` and `||` become an `If` with a synthesized `Bool` literal, so
 that the right operand is evaluated only when needed. `|>` and `<|` become the
-application they denote, so that a rewritten pipe is never a call to
-`Basics.apR` or `Basics.apL`; they are only a way to avoid brackets. The same
-operators used as values, as in `List.foldl (&&)`, stay references to
-`Basics.and`, `Basics.or`, `Basics.apR` and `Basics.apL`.
+application they denote. The same operators used as values, as in
+`List.foldl (&&)`, stay references to `Basics.and`, `Basics.or`, `Basics.apR`
+and `Basics.apL`.
 
 A function definition's patterns are lowered by `destructArgs` to one named
 argument each and a list of `Destructor`s that bind the names inside the
-patterns. `optimizePotentialTailCall` lowers a definition whose body calls
-itself in tail position to a `TailDef` whose tail-position self-calls with a
-full set of arguments are `TailCall`s.
+patterns.
+
+`optimizePotentialTailCall` lowers a function that may call itself. A call of
+the function's own name in tail position, with as many arguments as the
+function has parameters, becomes a `TailCall`, and a function with such a call
+becomes a `TailDef`. The operands of a binary operation, a pipe included, are
+not in tail position here.
 
 @docs Cycle, Annotations
 @docs optimize, optimizePotentialTailCall
@@ -82,20 +86,17 @@ import Utils.Main as Utils
 -- ====== TYPES ======
 
 
-{-| The names of a recursive group of top-level definitions whose references
-are lowered to `VarCycle`.
-
-The caller decides which names are in it. A reference to a top-level name in
-the set becomes a `VarCycle`, and so does a local variable whose name is in it.
-
+{-| The top-level names whose references are lowered to `VarCycle` instead of
+`VarGlobal`. The caller decides which names are in it.
 -}
 type alias Cycle =
     EverySet String Name.Name
 
 
-{-| The type annotations of the module's top-level definitions, by name.
+{-| The type annotations of the module's top-level values, by name.
 
-Here it gives the type of a `VarCycle` reference.
+Lowering an expression takes only the type of a `VarCycle` from here, but it
+crashes if a name it looks up has no entry.
 
 -}
 type alias Annotations =
@@ -115,8 +116,8 @@ buildFunctionType argTypes resultType =
 
 
 {-| Returns what is left of `tipe` after removing `n` argument types from the
-front. It stops early, returning what remains, if `tipe` stops being a function
-type.
+front. It stops early at anything that is not a `Can.TLambda`, an alias of a
+function type included, and returns that.
 -}
 peelFunctionType : Int -> Can.Type Name -> Can.Type Name
 peelFunctionType n tipe =
@@ -153,11 +154,10 @@ the lowering of `|>` and `<|`.
 
 When `optFn` is already a `Call`, the argument is appended to its arguments, so
 `x |> f a b` becomes the single call `f a b x`, the shape `f a b x` written
-directly would give. A one-argument call of the call `f a b` would instead
-extend a partial application where a direct call is available. A function that
-is not a `Call` gets a new one-argument `Call` at `region`; an extended call
-keeps its own region. Either way the call's meta is `tipe` and `tv`, the type
-and variable of the whole operator expression.
+directly would give. A function that is not a `Call` gets a new one-argument
+`Call` at `region`; an extended call keeps its own region. Either way the
+call's meta is `tipe` and `tv`, the type and variable of the whole operator
+expression.
 
 -}
 applyOneMore : A.Region -> Can.Type Name -> Maybe Vars.Variable -> TOpt.Expr Name -> TOpt.Expr Name -> TOpt.Expr Name
@@ -178,8 +178,8 @@ It is how a local function definition gets a solver variable for its function
 type: the search runs over a `let` body for uses of the bound name, or over a
 recursive definition's own body for a reference to its own name. The variable
 found is the one recorded at that occurrence, so for a polymorphic `let`
-function it is the variable of that one use. Canonical names cannot shadow
-one another, so every occurrence found refers to the same binding.
+function it is the variable of that one use. The search does not track scopes:
+canonicalization rejects a local name that shadows another.
 
 -}
 findVarLocalTvar : Name -> ExprVars -> Can.Expr -> Maybe Vars.Variable
@@ -309,7 +309,6 @@ findVarLocalTvar targetName exprVars (A.At _ info) =
                         )
                         branches
 
-        -- Let expressions (no shadow concern — canonicalization forbids shadowing)
         Can.Let def body ->
             case findVarLocalTvarInDef targetName exprVars def of
                 Just v ->
@@ -395,12 +394,12 @@ firstJustMap f list =
 
 
 {-| Lowers a typed canonical expression into a typed optimized expression,
-recording its dependencies and new names in the tracker.
+registering dependencies and drawing fresh names in the tracker.
 
-The result's own meta is the type and solver variable on the typed canonical
-node, except where the module docstring says a node is typed otherwise.
-`exprTypes` and `exprVars` type the sub-expressions. `home` is the module of a
-`VarCycle` made from a local variable whose name is in `cycle`.
+The module docstring says how nodes are typed. `exprTypes` and `exprVars` are
+the tables for the sub-expressions. A reference to a top-level name in `cycle`
+becomes a `VarCycle`, which is not registered as a dependency. The kernel type
+environment and the module name are passed along but not read.
 
 -}
 optimize : KernelTypes.KernelTypeEnv -> Annotations -> ExprTypes -> ExprVars -> ModuleName.Canonical -> Cycle -> TCan.Expr -> Names.Tracker (TOpt.Expr Name)
@@ -417,8 +416,8 @@ optimizeExpr : KernelTypes.KernelTypeEnv -> Annotations -> ExprTypes -> ExprVars
 optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tvar expr =
     case expr of
         Can.VarLocal name ->
-            Names.lookupLocalType name
-                |> Names.map (\localType -> TOpt.TrackedVarLocal region name { tipe = localType, tvar = tvar })
+            -- The type of this use. That of a `let` name's definition can be more general.
+            Names.pure (TOpt.TrackedVarLocal region name { tipe = tipe, tvar = tvar })
 
         Can.VarTopLevel varHome name ->
             let
@@ -433,7 +432,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
 
         Can.VarKernel kernelPrefix kernelHome name ->
             -- The use-site type, not one stored per kernel: a polymorphic kernel
-            -- reached through several aliases has a different type at each.
+            -- reached through several aliases can have a different type at each.
             Names.registerKernel kernelHome (TOpt.VarKernel region kernelPrefix kernelHome name { tipe = tipe, tvar = tvar })
 
         Can.VarForeign foreignHome name _ ->
@@ -443,16 +442,13 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             Names.registerCtor region ctorHome (A.At region name) index opts tipe tvar
 
         Can.VarDebug debugHome name _ ->
-            -- The use-site type, as for a kernel: the lambda
-            -- `Compiler.PreMono.TypedDebugValues` builds for a `Debug` value
-            -- takes its types from it (plans/eco-span-02-canonical-kinds.md P7).
+            -- The use-site type, as for a kernel.
             Names.registerDebug name debugHome region tipe tvar
 
         Can.VarOperator _ opHome name _ ->
-            -- Typed at its use site like any other global reference, not with
-            -- the operator's scheme: the scheme's variables (`number` for `*`)
-            -- would be read as the enclosing definition's variables of the
-            -- same name downstream.
+            -- Typed at its use site, not with the operator's scheme: the
+            -- scheme's variables (`number` for `*`) would be read as the
+            -- enclosing definition's variables of the same name downstream.
             Names.registerGlobal region opHome name tipe tvar
 
         Can.Chr chr ->
@@ -484,9 +480,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                     )
 
         -- `&&`, `||`, `|>` and `<|` are rewritten as the module docstring
-        -- describes. Each specialization of `apR` or `apL` would be a copy of
-        -- `\x f -> f x` or `\f x -> f x`; the JavaScript backend does the
-        -- same rewrite in its code generator.
+        -- describes.
         Can.Binop _ binopHome name _ left right ->
             let
                 optimizeArg =
@@ -537,13 +531,13 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             else
                 -- The operator reference is typed at this use, from the type
                 -- checker's types for the two operand occurrences and the
-                -- result type, as every other global reference is; its scheme
-                -- (`number -> number -> number` for `*`) names variables that
-                -- downstream passes would read as the enclosing definition's
-                -- variables of the same name. The operand types come from the
-                -- typed canonical nodes, not the optimized operands: a
-                -- let-bound polymorphic local's optimized reference carries
-                -- the local's generalized type, not its type at this use.
+                -- result type; its scheme (`number -> number -> number` for
+                -- `*`) names variables that downstream passes would read as
+                -- the enclosing definition's variables of the same name. The
+                -- operand types come from the typed canonical nodes, not the
+                -- optimized operands: a let-bound polymorphic local's optimized
+                -- reference carries the local's generalized type, not its type
+                -- at this use.
                 let
                     useType =
                         Can.tLambda (typedExprType left) (Can.tLambda (typedExprType right) tipe)
@@ -639,7 +633,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe defNodeTvar)
+                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -655,17 +649,17 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                             (\tailCallDef ->
                                 Names.withVarTypes defBindings
                                     (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let tailCallDef obody { tipe = tipe, tvar = tvar })
+                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
                         (List.foldl
-                            (\def bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe Nothing) bod
+                            (\( grouping, def ) bod ->
+                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
                             )
                             (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            defs
+                            (groupings defs)
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -686,12 +680,8 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                                         (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
                                         |> Names.map
                                             (\obody ->
-                                                let
-                                                    boundExprType =
-                                                        TOpt.typeOf oBoundExpr
-                                                in
-                                                TOpt.Let
-                                                    (TOpt.Def nameRegion name oBoundExpr boundExprType)
+                                                TOpt.Let TOpt.Alone
+                                                    (TOpt.Def nameRegion name oBoundExpr patternType)
                                                     (List.foldr (wrapDestruct tipe) obody destructs)
                                                     { tipe = tipe, tvar = tvar }
                                             )
@@ -721,10 +711,11 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                 |> Names.andThen
                     (\temp ->
                         optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars scrutinee)
+                            |> Names.andThen scrutineeRoot
                             |> Names.andThen
-                                (\optScrutinee ->
-                                    case optScrutinee of
-                                        TOpt.TrackedVarLocal _ root _ ->
+                                (\( optScrutinee, maybeRoot ) ->
+                                    case maybeRoot of
+                                        Just root ->
                                             Names.traverse (optimizeBranch root) branches
                                                 |> Names.map (\optBranches -> Case.optimize temp root optBranches tipe tvar)
 
@@ -736,7 +727,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
                                                             scrutineeType =
                                                                 TOpt.typeOf optScrutinee
                                                         in
-                                                        TOpt.Let
+                                                        TOpt.Let TOpt.Alone
                                                             (TOpt.Def region temp optScrutinee scrutineeType)
                                                             (Case.optimize temp temp optBranches tipe tvar)
                                                             { tipe = tipe, tvar = tvar }
@@ -870,8 +861,8 @@ A call in tail position whose function is the name `rootName` and whose
 argument count equals the parameter count becomes a `TailCall` pairing each
 parameter with its new value, typed `resultType`. Tail position passes through
 `if` branches, `case` branches and the bodies of `let`, `let rec` and `let`
-destructuring; every other expression, and every non-tail part of these, is
-lowered by `optimize`.
+destructuring, and through nothing else: a self call under `&&`, `||` or a pipe
+is lowered to an ordinary `Call`.
 
 -}
 optimizeTail :
@@ -967,7 +958,7 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe defNodeTvar)
+                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -983,17 +974,17 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                             (\tailCallDef ->
                                 Names.withVarTypes defBindings
                                     (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let tailCallDef obody { tipe = tipe, tvar = tvar })
+                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
                         (List.foldl
-                            (\def bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle def tipe Nothing) bod
+                            (\( grouping, def ) bod ->
+                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
                             )
                             (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            defs
+                            (groupings defs)
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -1014,12 +1005,8 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                                         (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
                                         |> Names.map
                                             (\obody ->
-                                                let
-                                                    boundExprType =
-                                                        TOpt.typeOf oBoundExpr
-                                                in
-                                                TOpt.Let
-                                                    (TOpt.Def nameRegion name oBoundExpr boundExprType)
+                                                TOpt.Let TOpt.Alone
+                                                    (TOpt.Def nameRegion name oBoundExpr patternType)
                                                     (List.foldr (wrapDestruct tipe) obody destructs)
                                                     { tipe = tipe, tvar = tvar }
                                             )
@@ -1048,10 +1035,11 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                 |> Names.andThen
                     (\temp ->
                         optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars scrutinee)
+                            |> Names.andThen scrutineeRoot
                             |> Names.andThen
-                                (\optScrutinee ->
-                                    case optScrutinee of
-                                        TOpt.TrackedVarLocal _ root _ ->
+                                (\( optScrutinee, maybeRoot ) ->
+                                    case maybeRoot of
+                                        Just root ->
                                             Names.traverse (optimizeBranch root) branches
                                                 |> Names.map (\optBranches -> Case.optimize temp root optBranches tipe tvar)
 
@@ -1063,7 +1051,7 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
                                                             scrutineeType =
                                                                 TOpt.typeOf optScrutinee
                                                         in
-                                                        TOpt.Let
+                                                        TOpt.Let TOpt.Alone
                                                             (TOpt.Def region temp optScrutinee scrutineeType)
                                                             (Case.optimize temp temp optBranches tipe tvar)
                                                             { tipe = tipe, tvar = tvar }
@@ -1080,52 +1068,64 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
 
 
 {-| Returns the name a `let` definition binds and the type to put in scope for
-it: the function type from its argument types to its body type.
+it: the function type from its argument types to its body type, or the body
+type alone when it has no arguments.
 
-An annotated definition takes these from its annotation; an unannotated one from
-the types of its argument patterns and body in `exprTypes`, crashing if one is
-missing.
+The types are those of its argument patterns and body in `exprTypes`; it crashes if one
+is missing. An annotated definition does not take them from its annotation: the type
+checker can have renamed a variable of it, and a name must mean one variable in a whole
+top-level definition (`Compiler.PreMono.AssignMVarIds`).
 
 -}
 getDefNameAndType : ExprTypes -> Can.Def -> ( Name, Can.Type Name )
 getDefNameAndType exprTypes def =
+    let
+        typeOfNode what id =
+            case Array.get id exprTypes |> Maybe.andThen identity of
+                Just t ->
+                    t
+
+                Nothing ->
+                    System.Crash.crash ("Expression.getDefNameAndType: " ++ what ++ " type")
+
+        fromNodes name args (A.At _ bodyInfo) =
+            ( name
+            , buildFunctionType
+                (List.map (\(A.At _ patInfo) -> typeOfNode "arg" patInfo.id) args)
+                (typeOfNode "body" bodyInfo.id)
+            )
+    in
     case def of
-        Can.Def (A.At _ name) args (A.At _ bodyInfo) ->
-            let
-                argTypes =
-                    List.map
-                        (\(A.At _ patInfo) ->
-                            case Array.get patInfo.id exprTypes |> Maybe.andThen identity of
-                                Just t ->
-                                    t
+        Can.Def (A.At _ name) args body ->
+            fromNodes name args body
 
-                                Nothing ->
-                                    System.Crash.crash "Expression.extractDefNameAndType: arg type"
-                        )
-                        args
+        Can.TypedDef (A.At _ name) _ typedArgs body _ ->
+            fromNodes name (List.map Tuple.first typedArgs) body
 
-                bodyType =
-                    case Array.get bodyInfo.id exprTypes |> Maybe.andThen identity of
-                        Just t ->
-                            t
 
-                        Nothing ->
-                            System.Crash.crash "Expression.extractDefNameAndType: body type"
-            in
-            ( name, buildFunctionType argTypes bodyType )
+{-| Pairs each definition of a recursive group with the grouping of its `Let`. The
+first definition gets the innermost `Let`, so it alone has no next one.
+-}
+groupings : List Can.Def -> List ( TOpt.Grouping, Can.Def )
+groupings defs =
+    List.indexedMap
+        (\i def ->
+            ( if i == 0 then
+                TOpt.Alone
 
-        Can.TypedDef (A.At _ name) _ typedArgs _ resultType ->
-            let
-                argTypes =
-                    List.map Tuple.second typedArgs
-            in
-            ( name, buildFunctionType argTypes resultType )
+              else
+                TOpt.WithNext
+            , def
+            )
+        )
+        defs
 
 
 {-| Returns the already lowered `body` inside a `Let` binding the lowered
 definition `def`, typed `resultType`.
 
-`defNodeTvar`, when given, is the solver variable of a function definition.
+`defNodeTvar`, when given, is the solver variable for the definition's function
+type. It is not used for a definition with no arguments.
 
 -}
 optimizeDef :
@@ -1135,18 +1135,19 @@ optimizeDef :
     -> ExprVars
     -> ModuleName.Canonical
     -> Cycle
+    -> TOpt.Grouping
     -> Can.Def
     -> Can.Type Name
     -> Maybe Vars.Variable
     -> TOpt.Expr Name
     -> Names.Tracker (TOpt.Expr Name)
-optimizeDef kernelEnv annotations exprTypes exprVars home cycle def resultType defNodeTvar body =
+optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def resultType defNodeTvar body =
     case def of
         Can.Def (A.At region name) args expr ->
-            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name args expr resultType defNodeTvar body
+            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name args expr resultType defNodeTvar body
 
         Can.TypedDef (A.At region name) _ typedArgs expr _ ->
-            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name (List.map Tuple.first typedArgs) expr resultType defNodeTvar body
+            optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name (List.map Tuple.first typedArgs) expr resultType defNodeTvar body
 
 
 {-| Builds the `Let` for `optimizeDef` from a definition's parts.
@@ -1165,6 +1166,7 @@ optimizeDefHelp :
     -> ExprVars
     -> ModuleName.Canonical
     -> Cycle
+    -> TOpt.Grouping
     -> A.Region
     -> Name
     -> List Can.Pattern
@@ -1173,7 +1175,7 @@ optimizeDefHelp :
     -> Maybe Vars.Variable
     -> TOpt.Expr Name
     -> Names.Tracker (TOpt.Expr Name)
-optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name args expr resultType defNodeTvar body =
+optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle grouping region name args expr resultType defNodeTvar body =
     let
         defBodyTvar : Maybe Vars.Variable
         defBodyTvar =
@@ -1206,7 +1208,7 @@ optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name 
                             exprType =
                                 TOpt.typeOf oexpr
                         in
-                        TOpt.Let (TOpt.Def region name oexpr exprType) body { tipe = resultType, tvar = letTvar }
+                        TOpt.Let grouping (TOpt.Def region name oexpr exprType) body { tipe = resultType, tvar = letTvar }
                     )
 
         _ ->
@@ -1243,17 +1245,15 @@ optimizeDefHelp kernelEnv annotations exprTypes exprVars home cycle region name 
                                         ofunc =
                                             TOpt.TrackedFunction Nothing argNamesWithTypes wrappedBody { tipe = funcType, tvar = funcTvar }
                                     in
-                                    TOpt.Let (TOpt.Def region name ofunc funcType) body { tipe = resultType, tvar = letTvar }
+                                    TOpt.Let grouping (TOpt.Def region name ofunc funcType) body { tipe = resultType, tvar = letTvar }
                                 )
                     )
 
 
 {-| Lowers the one definition of a `let rec` with `optimizePotentialTailCall`.
 
-For an unannotated definition the type passed on is the function type
-`getDefNameAndType` builds. For an annotated one it is the annotation's result
-type as the `TypedDef` holds it, after the argument types. Its solver variable
-is that of a reference to its own name found in its body, else the body's
+The type passed on is the one `getDefNameAndType` gives. The solver variable is
+that of a reference to its own name found in its body, else the body's
 variable.
 
 -}
@@ -1306,12 +1306,12 @@ optimizePotentialTailCallDef kernelEnv annotations exprTypes exprVars home cycle
 {-| Lowers the definition `name` with parameter patterns `args`, body `body` and
 type `defType`.
 
-If the lowered body contains a `TailCall` to `name` in tail position, the
-result is a `TailDef`; otherwise it is a `Def` of a `TrackedFunction`. Either
-way the stored type is `defType` as given, and its `TailCall`s and
-destructuring wrappers are typed `defType` with one argument type removed per
-pattern. The solver variable is `name`'s entry in `annotationVars`, or else the
-body's.
+A call of `name` in tail position with one argument for each pattern in `args`
+becomes a `TailCall`. If there is one, the result is a `TailDef`; otherwise it
+is a `Def` of a `TrackedFunction`. Either way the stored type is `defType` as
+given. The `TailCall`s to `name`, and the `Destruct`s for the names in `args`,
+are typed `defType` with one argument type removed per pattern. The solver
+variable is `name`'s entry in `annotationVars`, or else the body's.
 
 -}
 optimizePotentialTailCall :
@@ -1378,9 +1378,9 @@ optimizePotentialTailCall kernelEnv annotations exprTypes exprVars home cycle re
             )
 
 
-{-| Tells whether `expr` has a `TailCall` to `funcName` in tail position: in
-an `if` or `case` branch, including every `case` jump, or the body of a `Let`
-or `Destruct`.
+{-| Tells whether `expr` is a `TailCall` to `funcName` or has one in tail
+position: in an `if` or `case` branch, including every `case` jump, or the body
+of a `Let` or `Destruct`.
 -}
 hasTailCall : Name -> TOpt.Expr Name -> Bool
 hasTailCall funcName expr =
@@ -1392,7 +1392,7 @@ hasTailCall funcName expr =
             List.any (\( _, branch ) -> hasTailCall funcName branch) branches
                 || hasTailCall funcName final
 
-        TOpt.Let _ body _ ->
+        TOpt.Let _ _ body _ ->
             hasTailCall funcName body
 
         TOpt.Destruct _ body _ ->
@@ -1424,6 +1424,30 @@ decidecHasTailCall funcName decider =
 
         TOpt.FanOut _ tests fallback ->
             decidecHasTailCall funcName fallback || List.any (Tuple.second >> decidecHasTailCall funcName) (NE.toList tests)
+
+
+{-| Returns the scrutinee of a `case`, with its name when it is a local that the `case` can
+read as it is. A local of a `let` can be used at another type than it is bound at; such a use
+has to stay a reference, so that the monomorphizer sees its type.
+-}
+scrutineeRoot : TOpt.Expr Name -> Names.Tracker ( TOpt.Expr Name, Maybe Name )
+scrutineeRoot scrutinee =
+    case scrutinee of
+        TOpt.TrackedVarLocal _ root meta ->
+            Names.lookupLocalType root
+                |> Names.map
+                    (\bound ->
+                        ( scrutinee
+                        , if bound == meta.tipe then
+                            Just root
+
+                          else
+                            Nothing
+                        )
+                    )
+
+        _ ->
+            Names.pure ( scrutinee, Nothing )
 
 
 {-| Wraps `expr` in a `Destruct` applying `destructor`, typed `bodyType` and
@@ -1480,8 +1504,8 @@ makeDestructorMeta exprVars patId tipe =
 and the `Destructor`s, in order, that bind the names inside them.
 
 A variable pattern or an alias pattern names the argument itself. Any other
-pattern gets a generated name, and its destructors read from that name. An
-argument's type is its pattern's type in `exprTypes`; a missing type crashes.
+pattern gets a generated name. An argument's type is its pattern's type in
+`exprTypes`; a missing type crashes.
 
 -}
 destructArgs : ExprTypes -> ExprVars -> List Can.Pattern -> Names.Tracker ( List ( A.Located Name, Can.Type Name ), List (TOpt.Destructor Name) )
@@ -1554,12 +1578,12 @@ A pattern built during optimization has a negative id; with `maybeParentPatId`
 it is typed by that pattern instead. Such a pattern is the tail of a list
 pattern, and has the same list type as the pattern it was built from.
 
-`maybeType`, when given, is the type of a variable pattern, used instead of a
-lookup. A constructor argument is passed its own pattern type this way.
+`maybeType` is read only for a variable pattern, whose type it is, when given,
+instead of a lookup. A constructor argument is passed its own pattern type this way.
 
-When `path` is not a `Root`, a tuple, list, cons or multi-argument constructor
-pattern first binds it to a generated name, so that the inner destructors read
-from a root.
+When `path` is not a `Root`, a tuple, cons or non-empty list pattern, or a
+constructor pattern whose argument count is not one, first binds it to a
+generated name, so that the inner destructors read from a root.
 
 -}
 destructHelpWithType : ExprTypes -> ExprVars -> Maybe Int -> Maybe (Can.Type Name) -> TOpt.Path -> Can.Pattern -> List (TOpt.Destructor Name) -> Names.Tracker (List (TOpt.Destructor Name))
@@ -1721,8 +1745,8 @@ destructHelpWithType exprTypes exprVars maybeParentPatId maybeType path (A.At re
                                     )
 
 
-{-| Prepends the destructors for the two parts `a` and `b` of a pair or a cons
-pattern read from `path`, with container `hint`. `parentPatId` is the whole
+{-| Prepends the destructors for the two parts `a` and `b` of a pair, cons
+or list pattern read from `path`, with container `hint`. `parentPatId` is the whole
 pattern's id, which types the generated name a non-root `path` is bound to.
 -}
 destructTwo : ExprTypes -> ExprVars -> Int -> TOpt.ContainerHint -> TOpt.Path -> Can.Pattern -> Can.Pattern -> List (TOpt.Destructor Name) -> Names.Tracker (List (TOpt.Destructor Name))

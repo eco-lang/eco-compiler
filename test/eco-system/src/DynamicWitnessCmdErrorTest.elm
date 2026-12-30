@@ -1,8 +1,8 @@
 module DynamicWitnessCmdErrorTest exposing (main)
 
-{-| `Dynamic.to` at a record holding a `Cmd` is rejected: a `Cmd`'s values hold functions its declaration
-doesn't show (`Visibility.functionBearingTypes`, plans/dynamic.md). Native only.
-
+{-| `Dynamic.to` at a record holding a `Cmd` must be a compile error in a build that has run-time
+types. The declaration of `Cmd` shows no function, but its values hold functions, so it has to be
+rejected as a function type is.
 -}
 
 -- SKIP-JS: native compile-time check
@@ -15,6 +15,8 @@ import System
 import Task
 
 
+{-| The rejected use: a record with a `Cmd` in it, taken out of a Dynamic.
+-}
 recovered : Result Dynamic.Error { cmd : Cmd (), n : Int }
 recovered =
     Dynamic.to (Dynamic.from { cmd = Cmd.none, n = 1 })

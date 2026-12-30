@@ -1,16 +1,16 @@
 module TestLogic.Generate.CodeGen.ProjectionHeapLayoutConsistency exposing (expectProjectionHeapLayoutConsistency)
 
 {-| Checks a compiled program for places where a list could be read with the
-wrong idea of how its elements are stored. Every problem message is tagged
-`[REP_BOUNDARY_003]`.
+wrong idea of how its elements are stored.
 
 A list element is _unboxed_ when it is held as a raw machine value rather than
 as a pointer to a heap object. The MLIR back end builds a list cell with its
 head unboxed or boxed according to the MLIR type of the head value, and
 `eco.project.list_head` reads a head back at the type the reading code
 expects. Code compiled for boxed elements that is handed a list with unboxed
-heads, or the reverse, misreads those heads. This module looks for that at
-the calls of the monomorphized graph; it examines no MLIR op.
+heads can take a raw number for a pointer, and in the reverse case a pointer for a
+number. This module looks for such a mismatch at the calls of the monomorphized
+graph; it examines no MLIR op.
 
 An element type is _unboxable_ here when its ABI type from
 `Types.monoTypeToAbi` is unboxed, which holds for `MInt`, `MFloat`, `MChar` and
@@ -28,13 +28,15 @@ branches held inline in a decision tree.
 There is deliberately no check across specializations. One function may
 legitimately have a specialization for `List Int` and another for a list of an
 erased variable: `count [ 1, 2 ] + count []` gives both, and each is separate
-code that only ever receives lists of its own element type. Only a call can
-hand a list to code expecting the other layout.
+code that should only receive lists of its own element type. The fault to look
+for is a list handed to code expecting the other layout, and the check looks
+for it at calls of a global.
 
 Among what is not checked:
 
   - a call through a local variable, a closure or a kernel, and a tail call;
-  - a list nested inside another type, such as a tuple.
+  - a list nested inside another type, such as a tuple;
+  - two element types that differ but are both unboxed, such as `Int` and `Float`.
 
 @docs expectProjectionHeapLayoutConsistency
 
@@ -50,9 +52,9 @@ import Hash
 import TestLogic.TestPipeline exposing (runToMlir)
 
 
-{-| Passes when the call check finds no problem in the optimized graph compiled from `srcModule`. Otherwise it fails
-with every problem found, one per line, or with the error when compilation
-fails.
+{-| Returns an expectation that passes when the call check finds no problem in
+the optimized graph compiled from `srcModule`. Otherwise it fails with every
+problem found, one per line, or with the error when compilation fails.
 -}
 expectProjectionHeapLayoutConsistency : Src.Module -> Expectation
 expectProjectionHeapLayoutConsistency srcModule =

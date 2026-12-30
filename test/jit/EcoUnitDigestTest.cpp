@@ -1,17 +1,55 @@
 //===- EcoUnitDigestTest.cpp - Content digests and unit facts of the cache -===//
 //
-// The eco-run object cache keys a unit by BLAKE3 of its unit module printed
-// in generic form, and stores the unit's facts as text
-// (plans/eco-run-jit-13-warm-start-cache.md, Design 2, JITC_001). These cases
-// check that the digest sees every change that can change an object, ignores
-// the context, cannot be changed by MLIR's printing options, and that the
-// facts round-trip and refuse malformed text.
+// Tests for the texts and digests that decide whether `eco-run` may reuse a cached object.
 //
-//   usage: eco-unit-digest-test
+// The JIT compiles a program in units and can keep each unit's object for a later run. Three things about a unit take
+// part. The *content digest* identifies the unit's MLIR module. The *request key lines* are text that describes how
+// the unit is to be lowered: at tier 0, which is quick code, or tier 1, which is optimised code, and with which
+// optional forms. Both go into the key the object is stored under. The *unit facts* are what the engine has to know
+// about the object, kept beside it as text. If a digest or a key line missed a difference, a run could silently use an
+// object made from other code or with other options. If the facts were read back wrongly, the engine would work from
+// wrong names.
 //
-// Prints PASS <case> or FAIL <case>: <why>, then the counts; exits 1 on a
-// failure. The field-count assertions of EcoUnitLoweringKey.cpp are checked
-// when that file compiles (KeyFieldCounts).
+// The fixture. This is a program of its own, `eco-unit-digest-test`, which takes no arguments and uses no test
+// framework. The target `run-eco-unit-digest-test` runs it. It prints `PASS <case>` or `FAIL <case>: <why>` for each
+// case, then the counts, and exits with 1 if a case failed. Nothing is lowered and no cache is opened. The digest cases
+// parse LLVM dialect modules, each into a context of its own, and most edit the text `kBase`. The other cases fill in
+// `UnitRequest` and `LoweredUnit` objects by hand.
+//
+// What the cases establish, by the names they print:
+// All digest cases are about both digests, that of the text and that of the structure.
+// - SameTextSameDigest: the same text parsed in two contexts has the same digest.
+// - EachPartOfTheStructureCounts, DistinctAttributesCount: the digests change with one attribute, type, operand, operand
+//   order, successor, operation name, symbol or declaration, and with which of two alias scopes an operation names.
+// - ConstantChanges, AttributeChanges, HiddenDeclChanges, LocationCounts: the digest changes with the value of a
+//   constant, an attribute on a declaration, hidden visibility on a declaration, and the source location of one
+//   operation.
+// - OrderChanges: the digest changes when two function definitions are swapped, which also moves their lines.
+// - LargeConstantNotElided: two constants of 100,000 elements that differ in the last one have different digests, also
+//   after a command line that asks MLIR's printer to leave out large constants.
+// - FactsRoundTrip: the facts of `sampleUnit` and of an empty unit are read back equal, and encoding the same unit
+//   twice gives the same text.
+// - FactsHostile: nine malformed texts are refused, and `bodies` of the unit given to the decoder keeps its value.
+// - KeyFieldCounts: default options give 6 lines for the object lowering, 4 for code generation and 8 for a request,
+//   and the first set does not mention `verbose`.
+// - Tier0RequestLinesUnchanged: the lines of a default request, exactly.
+// - HotRequestKey, CountingRequestKey, LoopSwapRequestKey, LoopEntryRequestKey, ProfilingRequestKey,
+//   FeedbackRequestKey: a request for tier 1, or for an optional form, has the text of the request without it and one
+//   line more. A request for one loop entry has two more. The two counting forms, `Sites` against `Entries` and
+//   against `LazySites`, two loop entries, and two feedback digests give different texts.
+// - RequestKeyInjective: in two examples, a function name that holds the separator of the name list, or a newline, does
+//   not give the text of another list or an extra line.
+// - LoopSwapRequestKey also, and SwapSitesFacts: the facts about loop swapping, the move of a running loop from tier-0
+//   to tier-1 code, are read back equal. They are sections after the text of the unit without them. A second `swap`
+//   section is refused, and so is a `swap-sites` section that has the wrong count, comes twice or has no `swap` before
+//   it.
+// - ProfileSectionAlone, ProfileAfterSwap: the profile layout, which says what the words that count call targets mean,
+//   is read back equal, alone and together with both swap sections. Alone, its text is compared exactly.
+// - ProfileBeforeSwapRefused: a `profile` section before `swap`, a second one, and five malformed layouts are refused.
+//
+// Among what is not tested: that a different key makes the cache miss; the reason for which a malformed text is
+// refused; that a refused text leaves members other than `bodies` alone; a section count larger than the number of
+// lines left; and a request in which a lowering option differs from its default.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,8 +73,10 @@ namespace {
 
 using eco::jit::Digest;
 
+/// The number of cases that have passed and that have failed so far.
 int passed = 0, failed = 0;
 
+/// Prints the result of the case `name` and counts it. `why` is printed only if `ok` is false.
 void result(const char *name, bool ok, const std::string &why = "") {
     if (ok) {
         std::printf("PASS %s\n", name);
@@ -47,29 +87,51 @@ void result(const char *name, bool ok, const std::string &why = "") {
     }
 }
 
-// The digest of `text` parsed into a fresh context; false if it does not parse.
-bool digestOf(const std::string &text, Digest &out) {
+/// The two digests of one module.
+struct Digests {
+    Digest content{}, structure{};
+    bool operator==(const Digests &) const = default;
+};
+
+/// Writes to `out` the content digest and the structure digest of `text`, parsed into a context of its own, and returns
+/// whether it parsed. If it did not, `out` is unchanged. With `locations` false, all source locations are removed first.
+bool digestOf(const std::string &text, Digests &out, bool locations = true) {
     mlir::MLIRContext ctx;
     ctx.loadDialect<mlir::LLVM::LLVMDialect>();
     mlir::OwningOpRef<mlir::ModuleOp> m = mlir::parseSourceString<mlir::ModuleOp>(text, &ctx);
     if (!m)
         return false;
-    out = eco::jit::unitContentDigest(*m);
+    if (!locations)
+        m->walk([&](mlir::Operation *op) {
+            op->setLoc(mlir::UnknownLoc::get(&ctx));
+            for (mlir::Region &region : op->getRegions())
+                for (mlir::Block &block : region)
+                    for (mlir::BlockArgument arg : block.getArguments())
+                        arg.setLoc(mlir::UnknownLoc::get(&ctx));
+        });
+    out = {eco::jit::unitContentDigest(*m), eco::jit::moduleStructureDigest(*m)};
     return true;
 }
 
-// Whether `a` and `b` parse and have different digests.
-bool differ(const std::string &a, const std::string &b, std::string &why) {
-    Digest da, db;
-    if (!digestOf(a, da) || !digestOf(b, db)) {
+/// Returns whether `a` and `b` both parse and differ in both digests. If not, `why` receives the reason. Otherwise it is
+/// unchanged. `locations` is as for `digestOf`.
+bool differ(const std::string &a, const std::string &b, std::string &why, bool locations = true) {
+    Digests da, db;
+    if (!digestOf(a, da, locations) || !digestOf(b, db, locations)) {
         why = "does not parse";
         return false;
     }
-    if (da == db)
-        why = "same digest";
-    return da != db;
+    if (da.content == db.content)
+        why = "same content digest";
+    else if (da.structure == db.structure)
+        why = "same structure digest";
+    else
+        return true;
+    return false;
 }
 
+/// A module with a declaration, `callee`, and two definitions, `f` and `g`. Four of the digest cases edit it as text,
+/// so the strings they search for must stay in it.
 const char *kBase = R"(module {
   llvm.func @callee(i64) -> i64
   llvm.func @f(%arg0: i64) -> i64 {
@@ -85,6 +147,7 @@ const char *kBase = R"(module {
 }
 )";
 
+/// Returns `s` with the first `from` in it replaced by `to`, or `s` as it is if `from` does not occur.
 std::string replaced(std::string s, const std::string &from, const std::string &to) {
     size_t at = s.find(from);
     if (at != std::string::npos)
@@ -92,6 +155,7 @@ std::string replaced(std::string s, const std::string &from, const std::string &
     return s;
 }
 
+/// Returns a module with one global constant of 100,000 integers, the last of which is `last`.
 std::string largeGlobal(int last) {
     std::string s = "module {\n  llvm.mlir.global internal constant @big(dense<[";
     for (int i = 0; i < 100000; ++i) {
@@ -103,6 +167,9 @@ std::string largeGlobal(int last) {
     return s;
 }
 
+/// Returns a unit with facts in all sections that are always written, except `leafDecls`, which is empty. Some of its
+/// strings hold a backslash, a newline, or the bytes 0x01 and 0xff, which the text form has to escape. It has no swap
+/// facts and no profile layout.
 eco::LoweredUnit sampleUnit() {
     eco::LoweredUnit u;
     u.bodies = {"__eco_body.a", "__eco_body.b\\c", std::string("__eco_body.x\ny\x01z")};
@@ -114,6 +181,8 @@ eco::LoweredUnit sampleUnit() {
     return u;
 }
 
+/// Returns whether `a` and `b` agree in the facts that are always written. The swap facts and the profile layout are
+/// not compared.
 bool sameFacts(const eco::LoweredUnit &a, const eco::LoweredUnit &b) {
     return a.bodies == b.bodies && a.gcReport.stampedDefs == b.gcReport.stampedDefs &&
            a.gcReport.allDefs == b.gcReport.allDefs && a.gcReport.leafDecls == b.gcReport.leafDecls &&
@@ -122,12 +191,82 @@ bool sameFacts(const eco::LoweredUnit &a, const eco::LoweredUnit &b) {
 
 } // namespace
 
+/// Runs the cases in order, prints the counts, and returns 1 if a case failed and 0 otherwise.
 int main() {
     std::string why;
     {
-        Digest a, b;
+        Digests a, b;
         bool ok = digestOf(kBase, a) && digestOf(kBase, b) && a == b;
         result("SameTextSameDigest", ok, "two contexts gave two digests");
+    }
+    {
+        // Each edit changes one thing of a module without locations, and nothing else would show it.
+        const std::string base = R"(module attributes {llvm.target_triple = "a"} {
+  llvm.mlir.global internal constant @t() {addr_space = 0 : i32} : !llvm.struct<(ptr, i64)> {
+    %0 = llvm.mlir.undef : !llvm.struct<(ptr, i64)>
+    %1 = llvm.mlir.addressof @f : !llvm.ptr
+    %2 = llvm.mlir.constant(4 : i64) : i64
+    %3 = llvm.insertvalue %1, %0[0] : !llvm.struct<(ptr, i64)>
+    %4 = llvm.insertvalue %2, %3[1] : !llvm.struct<(ptr, i64)>
+    llvm.return %4 : !llvm.struct<(ptr, i64)>
+  }
+  llvm.func @g(i64, i64) -> i64
+  llvm.func @f(%a: i64, %b: i64, %c: i1) -> i64 {
+    %0 = llvm.sub %a, %b : i64
+    llvm.cond_br %c, ^bb1(%0 : i64), ^bb2(%a : i64)
+  ^bb1(%x: i64):
+    llvm.return %x : i64
+  ^bb2(%y: i64):
+    %1 = llvm.add %y, %b {llvm.note = "n"} : i64
+    llvm.return %1 : i64
+  }
+}
+)";
+        const std::vector<std::pair<std::string, std::string>> edits = {
+            {"triple = \"a\"", "triple = \"b\""},
+            {"internal constant @t", "constant @t"},
+            {"constant(4 : i64)", "constant(5 : i64)"},
+            {"@f : !llvm.ptr", "@g : !llvm.ptr"},
+            {"llvm.return %4", "llvm.return %3"},
+            {"@g(i64, i64)", "@g(i64, i32)"},
+            {"@g(i64, i64) -> i64\n", "@g(i64, i64) -> i64\n  llvm.func @h()\n"},
+            {"llvm.sub %a, %b", "llvm.sub %b, %a"},
+            {"llvm.sub %a", "llvm.mul %a"},
+            {"^bb1(%0 : i64), ^bb2(%a : i64)", "^bb2(%0 : i64), ^bb1(%a : i64)"},
+            {"^bb1(%0 : i64), ^bb2(%a : i64)", "^bb1(%0 : i64), ^bb2(%b : i64)"},
+            {"note = \"n\"", "note = \"m\""},
+            {"note = \"n\"", "nota = \"n\""},
+            {"{llvm.note = \"n\"} ", ""},
+        };
+        Digests x, y;
+        std::string all;
+        if (!digestOf(base, x, false) || !digestOf("\n\n" + base, y, false) || !(x == y))
+            all = "the locations were not removed; ";
+        for (const auto &[from, to] : edits) {
+            std::string w;
+            if (replaced(base, from, to) == base || !differ(base, replaced(base, from, to), w, false))
+                all += "'" + from + "' to '" + to + "': " + w + "; ";
+        }
+        result("EachPartOfTheStructureCounts", all.empty(), all);
+    }
+    {
+        // Two scopes that print alike when each is printed alone. The function names the first or the second.
+        const std::string base = R"(#d = #llvm.alias_scope_domain<id = distinct[0]<>>
+#a = #llvm.alias_scope<id = distinct[1]<>, domain = #d>
+#b = #llvm.alias_scope<id = distinct[2]<>, domain = #d>
+module {
+  llvm.func @f(%p: !llvm.ptr) {
+    %0 = "llvm.load"(%p) <{alias_scopes = [#a], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    %1 = "llvm.load"(%p) <{alias_scopes = [#b], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    %2 = "llvm.load"(%p) <{alias_scopes = [#a], ordering = 0 : i64}> : (!llvm.ptr) -> i64
+    llvm.return
+  }
+}
+)";
+        std::string w;
+        const bool ok = differ(base, replaced(base, "%2 = \"llvm.load\"(%p) <{alias_scopes = [#a]",
+                                              "%2 = \"llvm.load\"(%p) <{alias_scopes = [#b]"), w, false);
+        result("DistinctAttributesCount", ok, w);
     }
     result("ConstantChanges", differ(kBase, replaced(kBase, "37 : i64", "38 : i64"), why), why);
     result("AttributeChanges",
@@ -137,7 +276,8 @@ int main() {
                   why),
            why);
     {
-        // Swap the two definitions.
+        // The two definitions are swapped. The parser gives each operation its line and column as its location, so the
+        // locations of the definitions differ from those in `kBase` too.
         std::string swapped = R"(module {
   llvm.func @callee(i64) -> i64
   llvm.func @g() -> i64 {
@@ -157,7 +297,8 @@ int main() {
     {
         const std::string a = largeGlobal(7), b = largeGlobal(8);
         bool ok = differ(a, b, why);
-        // Printing options a host may register must not elide the constant.
+        // The option sets a default that applies to every later print in this process, unless the caller overrides it.
+        // Whether it was accepted is not checked.
         mlir::registerAsmPrinterCLOptions();
         const char *argv[] = {"eco-unit-digest-test", "--mlir-elide-elementsattrs-if-larger=4"};
         llvm::cl::ParseCommandLineOptions(2, argv, "", &llvm::nulls());
@@ -189,6 +330,9 @@ int main() {
     }
     {
         const std::string good = eco::jit::encodeUnitFacts(sampleUnit());
+        // Two names say more than the texts do. "section out of order" has an unknown section name where `stamped-defs`
+        // is expected. In "count beyond the lines" the count is one too high but not more than the lines that are left,
+        // so the next section's header is read as a name, and that section is then missing.
         std::vector<std::pair<const char *, std::string>> hostile = {
             {"wrong header", replaced(good, "eco-unit-facts=2", "eco-unit-facts=1")},
             {"two diagnostics lines", replaced(good, "diagnostics=1\n", "diagnostics=2\nx\n")},
@@ -220,8 +364,7 @@ int main() {
         result("FactsHostile", ok, w);
     }
     {
-        // The static assertions of EcoUnitLoweringKey.cpp hold (it compiled); the lines are the
-        // fields the plan keys.
+        // The number of fields in each struct is checked when EcoUnitLoweringKey.cpp is compiled, not here.
         std::string lines, codegen, request;
         eco::ObjectLoweringOptions o;
         bool ok = eco::jit::appendObjectLoweringKey(o, lines);
@@ -238,8 +381,7 @@ int main() {
         result("KeyFieldCounts", ok, lines + codegen + request);
     }
     {
-        // A tier-1 request (CGEN_107) is the same request plus one `bodyPrefix` line, so its
-        // key differs from tier 0's.
+        // The prefix of the body names is what makes this a tier-1 request.
         eco::UnitRequest r;
         r.moduleName = "eco-unit-x";
         r.owned = {"x", "y"};
@@ -254,13 +396,12 @@ int main() {
                   hot.find("bodyPrefix=", at + 1) == std::string::npos &&
                   (at == 0 || hot[at - 1] == '\n') && hot != cold &&
                   cold.find("bodyPrefix") == std::string::npos &&
-                  // the other eight lines are tier 0's, in order
+                  // Without that line, the text is that of tier 0.
                   hot.substr(0, at) + hot.substr(at + want.size()) == cold;
         result("HotRequestKey", ok, hot);
     }
     {
-        // A counted request (CGEN_108) is the same request plus one `counting` line, different
-        // for the two forms, so counted, loop-counted and uncounted objects never share a key.
+        // The forms are to count entries to functions, and to count passes through loops as well.
         eco::UnitRequest r;
         r.moduleName = "eco-unit-x";
         r.owned = {"x", "y"};
@@ -271,6 +412,7 @@ int main() {
         r.counting = eco::UnitCounting::EntriesAndLoops;
         eco::jit::appendUnitRequestKey(r, loops);
         auto count = [](const std::string &s) { return std::count(s.begin(), s.end(), '\n'); };
+        // A line that is missing gives "?", which is not the text of any request.
         auto without = [](std::string s, const std::string &line) {
             const size_t at = s.find(line);
             return at == std::string::npos ? std::string("?") : s.erase(at, line.size());
@@ -282,9 +424,8 @@ int main() {
         result("CountingRequestKey", ok, entries + loops);
     }
     {
-        // A request with a loop-swap form (CGEN_109) is the same request plus one `loopSwap`
-        // line, different for the two forms; and a unit's swap facts round-trip as an optional
-        // last section that a unit without them does not have.
+        // `Sites` is a tier-0 form and `Entries` a tier-1 form. The key lines do not depend on that, so one request
+        // stands for both.
         eco::UnitRequest r;
         r.moduleName = "eco-unit-x";
         r.owned = {"x", "y"};
@@ -317,10 +458,7 @@ int main() {
         result("LoopSwapRequestKey", ok, sites + entries + with);
     }
     {
-        // The lazy forms (CGEN_110): `lazy-sites` is one more `loopSwap` value, different from
-        // `sites`; an entry request is the request plus a `loopSwap=entry` and a `loopEntry`
-        // line, so two entries of one unit have different keys; a request without the forms
-        // keeps its bytes.
+        // In the lazy scheme each loop entry is an object of its own, so two entries of one unit need different keys.
         eco::UnitRequest r;
         r.moduleName = "eco-hot-x";
         r.owned = {"x", "y"};
@@ -347,10 +485,7 @@ int main() {
         result("LoopEntryRequestKey", ok, lazy + e0 + e1);
     }
     {
-        // The lazy forms' site digests (CGEN_110) round-trip as an optional `swap-sites`
-        // section directly after `swap`, one line per entry; the eager facts text is byte for
-        // byte what it was; the decoder refuses the section with the wrong count or without
-        // `swap`.
+        // The lazy scheme adds a digest for each loop entry. They go into a section `swap-sites` directly after `swap`.
         eco::LoweredUnit u = sampleUnit(), back;
         u.swap.digest = "0123456789abcdef";
         u.swap.entries = {"__eco_loop.0.a", "__eco_loop.1.b"};
@@ -376,10 +511,10 @@ int main() {
         result("SwapSitesFacts", ok, lazy);
     }
     {
-        // The lines of a tier-0 request are byte for byte the ones written before
-        // UnitRequest::bodyPrefix existed (plans/eco-run-tiering-02-hot-objects.md), so no
-        // cached tier-0 entry changed key. A new line in tier-0 requests fails here: that is a
-        // key change to make on purpose (with the key version), not by adding a field.
+        // Lines like these are part of the key of a cached tier-0 object. A line added to all requests fails here, so
+        // that such a change is made only on purpose. When the same text would come to stand for different objects,
+        // the number in the first line of the engine key must be raised as well (see
+        // `eco::run::cache::computeEngineKey`).
         eco::UnitRequest r;
         r.moduleName = "eco-unit-x";
         r.owned = {"x", "y"};
@@ -389,15 +524,14 @@ int main() {
                                    "owned=x\x1fy\n"
                                    "lowering.optLevel=2\n"
                                    "lowering.flavour=Jit\n"
-                                   "lowering.unitMaxOps=1024\n"
+                                   "lowering.unitMaxOps=0\n"
                                    "lowering.functionSections=1\n"
                                    "lowering.dataSliceGlobals=0\n"
                                    "lowering.jitInlineTls=0\n";
         result("Tier0RequestLinesUnchanged", lines == golden, lines);
     }
     {
-        // The request lines are injective in the owned names (13 review K10): a name holding the
-        // separator 0x1f, or a newline, never gives the lines of another list.
+        // The names are joined with the byte 0x1f.
         auto linesOf = [](std::vector<std::string> owned) {
             eco::UnitRequest r;
             r.moduleName = "eco-unit-x";
@@ -413,8 +547,7 @@ int main() {
         result("RequestKeyInjective", ok, one + "|" + two + "|" + nl);
     }
     {
-        // CGEN_112. ProfilingRequestKey: a profiled request is the same request plus one
-        // `profiling=targets` line; an unprofiled one keeps its bytes.
+        // ProfilingRequestKey.
         eco::UnitRequest r;
         r.moduleName = "eco-unit-x";
         r.owned = {"x", "y"};
@@ -430,8 +563,7 @@ int main() {
                plain.find("profiling") == std::string::npos &&
                    without(targets, "profiling=targets\n") == plain,
                targets);
-        // FeedbackRequestKey: a tier-1 request with feedback is the same request plus one
-        // `feedback=<digest>` line; two digests, two keys.
+        // FeedbackRequestKey. Only the digest decides the line, so the two feedbacks can have the same text.
         eco::UnitRequest h;
         h.moduleName = "eco-hot-x";
         h.owned = {"x"};
@@ -454,11 +586,7 @@ int main() {
                f1);
     }
     {
-        // CGEN_112. The profile layout round-trips as an optional last section `profile`, alone
-        // or after `swap` and `swap-sites`; the facts of a unit without one are unchanged; the
-        // decoder refuses it before `swap`, twice, and malformed layouts (a site's words outside
-        // the block or overlapping, a function without a site, a token that is not a site: the
-        // branch edges of P3, removed by U20).
+        // The second function has a lost site, one whose counting code could not be placed, and no words for it.
         eco::LoweredUnit u = sampleUnit(), back;
         const std::string base = eco::jit::encodeUnitFacts(u);
         u.profile.words = 22;
@@ -493,6 +621,9 @@ int main() {
         result("ProfileAfterSwap", ok, after);
         const std::string prof = alone.substr(base.size());
         ok = true;
+        // In order: `profile` before `swap`; `profile` twice; a function without the line of its sites; a site whose
+        // words end beyond the block; two sites whose words overlap; a function with no site; a token that does not
+        // begin with `s`, as a site does.
         for (const std::string &text :
              {base + prof + "swap=2\nx\ny\n", alone + prof,
               base + "profile=2\nwords 1 skipped 0\nf 0 00112233445566ff 2 0\n",

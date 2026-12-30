@@ -1,18 +1,17 @@
 //===- DomExports.cpp - C exports of Eco.Kernel.Dom ------------------------===//
 //
-// The C exports behind the kernel module `Eco.Kernel.Dom`, which let Elm code treat `elm/html` and
-// `elm/svg` values as the `Html.Dom` types it can inspect and render.
+// `Html` and `Svg` values are opaque to Elm code: a program can build a page but cannot look inside it. The Elm module
+// `Html.Dom` (`system-kernel/src/Html/Dom.elm`) opens them up, as values of its types `Node` and `Fact`, and turns them
+// into HTML text. This file holds the C functions of the kernel module `Eco.Kernel.Dom`, which it is built on.
 //
-// The module rests on one fact about the heap: a native VirtualDom node or attribute is a `Custom` object
-// whose constructor tags and field layout are exactly those of `Html.Dom.Node` and `Html.Dom.Fact`, as
-// `VirtualDomLayout.hpp` defines them. Converting between the two is therefore no work at all, and
-// `fromNode` and `fromAttribute` return their argument unchanged.
+// A `VirtualDom.Node` is one node of a page, and `Html msg` and `Svg msg` are other names for it. A
+// `VirtualDom.Attribute` is one attribute, property, style or event handler of an element. The C++ kernel of
+// elm/virtual-dom builds both with the heap layout that the Elm compiler gives `Html.Dom.Node` and `Html.Dom.Fact`, so
+// looking at one as the other needs no conversion. That agreement is made by hand, and `VirtualDomLayout.hpp` says what
+// must change together. Nothing here checks it.
 //
-// The kernel `toString` (behind `Html.Dom.htmlToString`) renders a node to HTML with
-// `Elm::Kernel::VirtualDom::writeHtml`. That writer does not allocate on the Eco heap or call Elm code,
-// so no collection can move the tree while it is read. The result String is built only after the walk has finished.
-//
-// None of the exports keeps state between calls.
+// The JavaScript target does not use this file. Its counterpart is `system-kernel/src/Eco/Kernel/Dom.js`, which has to
+// copy a tree into `Html.Dom` values, because the nodes of elm/virtual-dom are laid out differently there.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,29 +24,32 @@ using namespace Eco::System;
 
 extern "C" {
 
-/// Returns `node`, a `VirtualDom.Node msg`, as an `Html.Dom.Node`. The word is returned unchanged, because
-/// the two types share one heap layout.
+/// Returns `node`, a `VirtualDom.Node msg`, as an `Html.Dom.Node`. The result is the same heap word, not a copy of the
+/// tree.
 uint64_t Eco_Kernel_Dom_fromNode(uint64_t node) {
     ECO_KERNEL_GUARD(
         return node;
     )
 }
 
-/// Returns `fact`, a `VirtualDom.Attribute msg`, as an `Html.Dom.Fact`. The word is returned unchanged, because
-/// the two types share one heap layout.
+/// Returns `fact`, a `VirtualDom.Attribute msg`, as an `Html.Dom.Fact`. The result is the same heap word, not a copy.
 uint64_t Eco_Kernel_Dom_fromAttribute(uint64_t fact) {
     ECO_KERNEL_GUARD(
         return fact;
     )
 }
 
-/// Returns the HTML text of `node`, a `VirtualDom.Node msg`, as a String. What is written, and what is
-/// skipped, is as `Elm::Kernel::VirtualDom::writeHtml` describes.
+/// Returns the HTML text of `node`, a `VirtualDom.Node msg`, as an Elm String. In a native program this is the function
+/// behind `Html.Dom.htmlToString`; `Html.Dom.toString` is written in Elm. The documentation of the Elm module
+/// `Html.Dom` describes the rules for what is written.
+///
+/// Must be called on the thread that runs Elm code. Making the String may start a garbage collection. If C++ memory
+/// runs out, the process ends with a fatal error.
 uint64_t Eco_Kernel_Dom_toString(uint64_t node) {
     ECO_KERNEL_GUARD(
         std::string out;
         ::Elm::Kernel::VirtualDom::writeHtml(node, out);
-        // Building the String is the first Eco heap allocation, so it must come after the walk.
+        // `node` is not rooted: `writeHtml` cannot start a collection, and `node` is not used after this allocation.
         return enc(alloc::allocStringFromUTF8(out));
     )
 }

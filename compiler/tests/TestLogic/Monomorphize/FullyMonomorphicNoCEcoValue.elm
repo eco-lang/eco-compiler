@@ -15,32 +15,31 @@ holds a variable is skipped.
 (`EngineSolver`, the default), and `expectFullyMonomorphicNoCEcoValueSubst`
 with `TestLogic.TestPipeline.runToMonoStage5`, which uses the substitution
 engine (`EngineSubst`). Both then make the same checks. In each such
-specialization they search
-its _signature_ for an `MVar _ CEcoValue` (a variable whose values are always
-boxed) or an `MVar _ CNumber` (a variable known only to be a number): the
-node's own type, the parameter types of a `MonoTailFunc`, and, for a
-`MonoDefine` whose body is a closure, that closure's type and parameter types.
-A constructor or enum node has its own type checked. A variable in any of
-these means the specialization's key was computed wrongly or its substitution
-was not applied to the node, which invariant MONO\_024 rules out. Each type is
-searched to any depth.
+specialization they search its _signature_ for an `MVar _ CEcoValue` (a variable
+whose values are always boxed) or an `MVar _ CNumber` (a variable known only to
+be a number): the node's own type, the parameter types of a `MonoTailFunc`, and,
+for a `MonoDefine` whose body is a closure, that closure's type and parameter
+types. A constructor or enum node has its own type checked. A variable in any of
+these means that the specialization's key was computed wrongly, or that what the
+key says of the variable did not reach the node. Each type is searched to any
+depth.
 
 Separately, every registry entry's key type is searched for an
 `MVar _ CNumber`, fully monomorphic or not. Both engines keep a number variable
 as a residual until `Compiler.Monomorphize.Prune` closes it to `MInt`, and
-Prune closes `registry.reverseMapping` as well as the nodes (MONO\_028), so a
-key that still holds one is a residual Prune failed to close. Without this
-check such a key would only be skipped as not fully monomorphic.
+Prune closes `registry.reverseMapping` as well as the nodes, so a key that still
+holds one is a residual Prune failed to close. Without this check such a key
+would only be skipped as not fully monomorphic.
 
-Among what is not checked: the types inside a body. MONO\_024 as written asks
-for no `CEcoValue` variable anywhere in the node, but correct output has them
-there: an empty list or a `let`-bound function whose type is never constrained
-(`let add x y = x`, whose `y` stays a variable), and the result of a comparison
-operator in the programs that hit the known TYPE\_007/POST\_010 typing gap. A
-`CNumber` variable cannot survive anywhere, because
-`Compiler.Monomorphize.Prune.pruneUnreachableSpecs` turns each one into `MInt`
-and crashes if one is left. `MonoExtern` nodes and effect-manager leaves are
-not checked.
+Among what is not checked: the types inside a body. A `CNumber` variable there is
+Prune's to close, and nothing here looks for one it left. A rule of no
+`CEcoValue` variable anywhere in the node would be too strong, because correct
+output has them there: in an empty list or a `let`-bound function whose type is
+never constrained (`let add x y = x`, whose `y` stays a variable), and in the
+result of a comparison operator in the programs that hit a known gap in the type
+checker, where a type variable recorded for an expression is in no constraint,
+or comes from no enclosing type scheme. `MonoExtern` nodes and effect-manager
+leaves are not checked either.
 
 @docs expectFullyMonomorphicNoCEcoValue, expectFullyMonomorphicNoCEcoValueSubst, Violation
 
@@ -56,12 +55,14 @@ import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| One signature type found holding a type variable.
+{-| One type found holding a type variable: a type in a signature, or a registry
+key type.
 
-`context` names the specialization by its SpecId and key type, then `closure`
-for a type of the node's closure, then the position the type was found in.
-`message` gives the position, the whole type and the ids of the variables, a
-`CNumber` one marked `(number)`.
+`context` names the specialization by its SpecId and key type, then says
+`registry key`, or gives the position in the signature, after `closure` for a
+type of the node's closure. `message` gives the whole type and the ids of the
+variables, a `CNumber` one marked `(number)`, and for a signature the position
+again.
 
 -}
 type alias Violation =
@@ -72,9 +73,9 @@ type alias Violation =
 
 {-| Compiles `srcModule` with `TestLogic.TestPipeline.runToMono` and passes
 when no specialization with a fully monomorphic key type holds a type variable
-in its signature, as the module docstring describes. If `runToMono` returns an
-error, it fails with that error, and otherwise with a count and list of the
-violations.
+in its signature and no registry key type holds a number variable, as the module
+docstring describes. If `runToMono` returns an error, it fails with that error,
+and otherwise with a count and list of the violations.
 -}
 expectFullyMonomorphicNoCEcoValue : Src.Module -> Expectation
 expectFullyMonomorphicNoCEcoValue =
@@ -112,8 +113,8 @@ expectWith runner srcModule =
 
 {-| Returns, in SpecId order, a violation for every registry key type that
 holds a number variable, and the violations in every specialization of the
-graph whose key type is fully monomorphic. An empty registry slot, which is a pruned
-specialization, and a SpecId with no node are skipped.
+graph whose key type is fully monomorphic. An empty registry slot, which is a
+pruned specialization, and a SpecId with no node are skipped.
 -}
 checkFullyMonomorphicNoCEcoValue : Mono.MonoGraph -> List Violation
 checkFullyMonomorphicNoCEcoValue (Mono.MonoGraph data) =

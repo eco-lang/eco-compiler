@@ -16,7 +16,7 @@ its writable. A stream-table entry is a stream pair, with a writable side and a 
 a connection's readable and writable are two different pairs rather than the two sides of one.
 
 Kernels hand these values to Elm, and take their arguments, as nested tuples rather than records.
-This module names the tuples it decodes:
+The docstrings here use these names for some of the tuples:
 
   - _FErr_, `( code, message )`: a failure.
   - _EpT_, `( kind, text, port )`: an endpoint.
@@ -28,11 +28,11 @@ The decoders turn these tuples into `Error`, `Connection`, `Listener` and the `S
 endpoint types, and the packers turn the TCP option records into the argument tuples of the TCP
 and TLS kernels, so the modules that call those kernels share one copy of each.
 
-`Error` is the error of `Socket`, `Socket.Tcp`, `Socket.Unix`, `Socket.Udp`, `Socket.Tls`,
-`WebSocket` and `Http.Server.upgradeRequest`. A kernel's failure arrives as an FErr and is decoded
-by `toError`. Some errors are instead made in Elm by the modules that use them, without any kernel
-reporting them: `Socket.Tcp.connectToHost`, for one, fails with its own `ENOTFOUND` for a name
-without addresses.
+`Error` is the error of `Socket`, `Socket.Tcp`, `Socket.Unix` and `Socket.Udp`. `Socket.Tls` and
+`WebSocket` have error types of their own, which wrap it. `toError` makes an `Error` from an
+FErr. Some errors are instead made in Elm by the modules that use them, without any kernel reporting
+them: `Socket.Tcp.connectToHost`, for one, has its own `ENOTFOUND` for a lookup that succeeds with
+no addresses.
 
 Two packers turn an optional number of milliseconds into the kernels' "0 is none", and they do not
 agree on what `Just` a non-positive value means: a connect timeout of `Just 0` is no timeout, but a
@@ -74,7 +74,9 @@ type Listener
 {-| A failed socket operation: a code saying what went wrong and a message for people to read.
 
 The code is usually an errno name such as `"ECONNREFUSED"`, a resolver code such as
-`"ENOTFOUND"`, a TLS code, or an `ERR_*` name.
+`"ENOTFOUND"`, a TLS code, or an `ERR_*` name. `onPath` is `True` when the failure is that of a
+Unix domain socket's path, as `onUnixPath` decides. `Socket.errorKind` then reads the code as a
+file-system error.
 
 -}
 type Error
@@ -92,7 +94,7 @@ type UdpSocket
 -- DECODERS
 
 
-{-| Builds an `Error` from an FErr, `( code, message )`.
+{-| Builds an `Error` from an FErr, `( code, message )`, not marked as a failure of a path.
 -}
 toError : ( String, String ) -> Error
 toError ( code, message ) =
@@ -106,9 +108,8 @@ error code message =
     Error { code = code, message = message, onPath = False }
 
 
-{-| Marks a Unix domain socket's error as a failure of its path when its code is one a path gives
-(ENOENT, ENOTDIR, ELOOP, EROFS, ENAMETOOLONG, EACCES), so that `Socket.errorKind` reports it as
-`AddressPathFailed` with the file-system kind (plans/eco-system-typed-api.md S2).
+{-| Marks a Unix domain socket's error as a failure of its path when its code is one of those
+listed here, so that `Socket.errorKind` reports it as `AddressPathFailed` with the file-system kind.
 -}
 onUnixPath : Error -> Error
 onUnixPath (Error e) =

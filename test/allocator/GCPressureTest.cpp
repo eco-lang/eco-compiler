@@ -1,19 +1,36 @@
-/**
- * Sustained-pressure GC tests.
- *
- * These tests fill the nursery many times to trigger many minor GCs, keep
- * a fraction of allocations rooted so they get promoted, fill the old gen
- * to drive multiple major GC cycles, and verify object integrity throughout.
- *
- * All tests use `pressureHeapConfig()` which intentionally caps nursery and
- * old-gen sizes to a few MiB so the workloads finish quickly while still
- * exercising every GC path.
- *
- * Group A — Allocator-API pressure tests (raw alloc.allocate / alloc::*).
- * Group B — eco_alloc_* runtime entry points.
- * Group C — Old-gen-focused (size classes, large pinned, fragmentation).
- * Group D — Integration/mixed workloads.
- */
+// One collection rarely shows a missed root or a badly copied object. These tests run many collections over a small
+// heap, minor (of the nursery) and major (of the old generation), and then look for lost or damaged objects.
+//
+// Fixture: every test starts from a fresh heap made by `initAllocator(pressureHeapConfig())`. It has 16 KiB blocks, a
+// region nursery configured to start at 256 KiB, an old generation that starts at 256 KiB and may grow to 32 MiB, and
+// a large-object threshold of 16 KiB. The nursery may grow too. Tests keep objects alive by registering the address of
+// an `HPointer` with `addRoot`. The slot must not move while it is registered, so vectors that hold roots reserve
+// their space first. Most of the objects are boxed Ints. Each test opens a `G1SyntheticHeapScope`. In a build with
+// `ECO_HEAP_VALIDATE` it turns off, on the test's thread, `validateListSlotKind` and `validateCanonicalKinds`, which
+// look for boxed primitives in lists, arrays, `ElmHashed` objects and `Dynamic` payloads. No test here stores one
+// there.
+//
+// `main.cpp` runs each case in a process of its own, so a crash fails one case only and no case sees another's heap.
+//
+// What the tests establish:
+//
+// - Allocator calls: rooted Ints keep their values and reach the old generation; they keep their values over three
+//   majors; the old generation's bytes in use grow past 256 KiB without falling or passing the cap; a major
+//   lowers its allocated bytes once cycles of Tuple2s are unreachable.
+// - `eco_alloc_*` functions: rooted Ints survive amid garbage of nine other kinds. So do the captures of a closure,
+//   the fields of a record of mixed kinds, the units of Strings, a list of 5,000 cells, and the constructor index
+//   and field count of Customs.
+// - Old generation: bytes in use grow by at most a quarter after half the objects die; the body of a large Bytes value
+//   never moves and keeps its contents; objects of two sizes keep their tags; majors run as rooted Ints build up.
+// - Mixed workloads: rooted Ints survive a random sequence of operations, four rates of retention, and collection
+//   through a stack root range; sweep counters do not fall; a polling loop runs at least five minors.
+//
+// Among what is not tested:
+//
+// - That freed cells are reused or merged, that the occupancy trigger or a failed allocation starts a major, and that
+//   the panic sweep runs. The tests named after these pass without them, as their comments say.
+// - The semi-space nursery.
+// - Any count of collections in a build without `ENABLE_GC_STATS`, where the assertions on counters check nothing.
 
 #include "GCPressureTest.hpp"
 
@@ -25,9 +42,9 @@
 #include <sstream>
 #include <vector>
 
-// Loud assertion: prints the failed condition + file:line to stderr before
-// throwing, so the silent catch in TestCase::runWithResult doesn't swallow
-// the diagnostic.
+/// Throws `std::runtime_error` if `cond` is false, after writing the condition and its position to stderr.
+///
+/// It is a macro so that the message has the condition's text and the line of the use. `cond` is evaluated once.
 #define GCP_ASSERT(cond)                                                    \
     do {                                                                    \
         if (!(cond)) {                                                      \
@@ -39,8 +56,9 @@
         }                                                                   \
     } while (0)
 
-// An assertion on the GC counters. Without ENABLE_GC_STATS there are no counters (the helpers
-// below return zeros), so it checks nothing; `sizeof` keeps its operands referenced.
+// Assertions on the collector's counters: `GCP_STATS_ASSERT` is `GCP_ASSERT`, and `RC_STATS_ASSERT` is `RC_ASSERT`,
+// for use inside a rapidcheck property. Without `ENABLE_GC_STATS` there are no counters, so they check nothing and do
+// not evaluate `cond`; `sizeof` keeps the names in it used.
 #if ENABLE_GC_STATS
 #define GCP_STATS_ASSERT(cond) GCP_ASSERT(cond)
 #define RC_STATS_ASSERT(cond) RC_ASSERT(cond)
@@ -67,9 +85,10 @@ namespace {
 // Helpers shared by pressure tests
 // ============================================================================
 
-// Convert HPointer (as bits) to raw pointer through the resolve path.
-// Mirrors the helper in RuntimeExportsTest.cpp; kept local to avoid a
-// translation-unit dependency.
+/// Returns the address of the object that the heap word `bits` refers to, or null if `bits` is 0 or an embedded
+/// constant whose `constant` field is not 0. The address is stale after the next call that may collect.
+///
+/// `bits` must not be the word for False, whose `constant` field is 0: `Allocator::resolve` asserts against it.
 void* hptrBitsToRaw(uint64_t bits) {
     if (bits == 0) return nullptr;
     HPointer hp;
@@ -78,10 +97,11 @@ void* hptrBitsToRaw(uint64_t bits) {
     return Allocator::instance().resolve(hp);
 }
 
-// Returns the per-thread GCStats snapshot. Combined-stats only includes
-// thread-local heaps that still exist; for a single-threaded test that is
-// fine. Stats from previous reset cycles do not pollute the result because
-// initAllocator() resets and re-creates the thread heap.
+/// Returns the collector's statistics for the whole process, or zeros without `ENABLE_GC_STATS`.
+///
+/// The counters that this file reads include those of every heap that an earlier `initAllocator` call destroyed. A test
+/// that makes several heaps must compare against a figure taken after the last call, or its count includes the earlier
+/// heaps.
 GCStats currentStats() {
 #if ENABLE_GC_STATS
     return Allocator::instance().getCombinedStats();
@@ -90,28 +110,30 @@ GCStats currentStats() {
 #endif
 }
 
-// Convenience: how many minor GCs ran since the heap was reset.
+/// Returns the number of minor collections since the process started, 0 without `ENABLE_GC_STATS`.
 uint64_t minorGCCount() {
     return currentStats().minor_gc_count;
 }
 
+/// Returns the number of major collections since the process started, 0 without `ENABLE_GC_STATS`.
 uint64_t majorGCCount() {
     return currentStats().major_gc_count;
 }
 
+/// Returns the bytes allocated since the process started, 0 without `ENABLE_GC_STATS`.
 uint64_t bytesAllocated() {
     return currentStats().bytes_allocated;
 }
 
-// Allocate a single ElmInt with known value through the raw allocator.
+/// Allocates a boxed Int holding `value` through `Allocator::allocate`, which may collect. The result is not rooted, so
+/// it is stale after the next call that may collect.
 HPointer allocIntDirect(Allocator& alloc, i64 value) {
     void* obj = alloc.allocate(sizeof(ElmInt), Tag_Int);
     static_cast<ElmInt*>(obj)->value = value;
     return AllocatorTestAccess::toPointer(obj);
 }
 
-// Verifies that an HPointer-rooted slot still points to an ElmInt with the
-// expected value, after any number of GCs may have moved or promoted it.
+/// Asserts that `root` refers to a boxed Int holding `expected`. `root` must not be an embedded constant.
 void assertIntRoot(HPointer& root, i64 expected) {
     void* obj = readBarrier(root);
     GCP_ASSERT(obj != nullptr);
@@ -126,15 +148,14 @@ void assertIntRoot(HPointer& root, i64 expected) {
 // Group A — Allocator-API pressure tests
 // ============================================================================
 
+/// Allocates 200,000 Ints, roots 1 in 50 (2%, not the 10% of the name), and runs a minor every 2,000. Checks that at
+/// least 30 minors ran, and that every rooted Int keeps its value and ends in the old generation.
 Testing::TestCase testNurseryChurnPromotesRootedFraction(
     "Pressure: nursery churn promotes a 10% rooted fraction across many minor GCs",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Allocate enough to fill the (256 KiB) semi-space dozens of times.
-        // Each ElmInt is 16 B; 200000 allocations = ~3 MiB of throughput,
-        // which is many fills.
         constexpr size_t kAllocs = 200000;
         constexpr size_t kRootEvery = 50;
 
@@ -143,13 +164,11 @@ Testing::TestCase testNurseryChurnPromotesRootedFraction(
         roots.reserve(kAllocs / kRootEvery + 1);
         expected.reserve(kAllocs / kRootEvery + 1);
 
-        // Pre-reserve roots so we never reallocate (which would invalidate
-        // the pointers registered with addRoot).
+        // `addRoot` keeps the address of the slot, so `roots` must not reallocate.
         roots.reserve(kAllocs / kRootEvery + 16);
         expected.reserve(kAllocs / kRootEvery + 16);
 
-        // Drive minor GCs explicitly every few thousand allocations so we
-        // don't rely on the threshold-trigger path for the count target.
+        // Explicit minors, so that the count below does not depend on when the nursery fills.
         constexpr size_t kBatchSize = 2000;
         for (size_t i = 0; i < kAllocs; ++i) {
             HPointer hp = allocIntDirect(alloc, static_cast<i64>(i));
@@ -166,13 +185,12 @@ Testing::TestCase testNurseryChurnPromotesRootedFraction(
         const uint64_t minors_before_drain = minorGCCount();
         GCP_STATS_ASSERT(minors_before_drain >= 30);
 
-        // Drain: run enough explicit minor GCs to ensure every survivor
-        // exceeded promotion age.
+        // With the minor that ended the loop, the newest Ints go through PROMOTION_AGE + 2 minors. The region
+        // nursery needs that many: it promotes in a job that one minor starts and the next one merges.
         for (u32 i = 0; i <= PROMOTION_AGE; ++i) {
             alloc.minorGC();
         }
 
-        // All rooted ints should now live in old gen with values intact.
         for (size_t i = 0; i < roots.size(); ++i) {
             assertIntRoot(roots[i], expected[i]);
             void* obj = readBarrier(roots[i]);
@@ -182,22 +200,23 @@ Testing::TestCase testNurseryChurnPromotesRootedFraction(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
     });
 
+/// Allocates 30,000 Ints, roots 1 in 5, and polls for a collection at each rooted one, then runs three majors, each
+/// after two minors. Checks that the count of majors is at least 3, that the collector counted some freed bytes, and
+/// that every rooted Int keeps its value.
+///
+/// The three explicit majors are enough for the count, so it does not show that promotion triggers one. Growth of the
+/// old generation is not checked.
 Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
     "Pressure: heavy promotion drives >=3 major GCs and old-gen growth", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Retain ~40% of allocations. With a 256 KiB initial old gen and
-        // 16 B ElmInts, each live cohort consumes ~6.4 KiB per 1000 allocs.
-        // 30000 allocs * 0.4 * 16 B = ~192 KiB live; combined with internal
-        // metadata pressure this crosses the 75% trigger several times.
         constexpr size_t kAllocs = 30000;
         constexpr size_t kRootEvery = 5;
 
         std::vector<HPointer> roots;
         std::vector<i64> expected;
-        // Reserve up front so the underlying buffer never reallocates;
-        // otherwise &roots.back() would be invalidated by future push_backs.
+        // `addRoot` keeps the address of the slot, so `roots` must not reallocate.
         roots.reserve(kAllocs / kRootEvery + 16);
         expected.reserve(kAllocs / kRootEvery + 16);
 
@@ -210,14 +229,12 @@ Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
                 roots.push_back(hp);
                 expected.push_back(static_cast<i64>(i));
                 alloc.getRootSet().addRoot(&roots.back());
-                // Promote rooted slot quickly by driving safepoint polls.
                 if (alloc.shouldCollectAtSafepoint()) {
                     alloc.collectAtSafepoint();
                 }
             }
         }
 
-        // Force a few major GCs to deterministically reach the count target.
         for (int i = 0; i < 3; ++i) {
             for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
             alloc.majorGC();
@@ -226,7 +243,6 @@ Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
         GCP_STATS_ASSERT(majorGCCount() >= 3);
         GCP_STATS_ASSERT(currentStats().bytes_freed > 0);
 
-        // All rooted ints must still be intact.
         for (size_t i = 0; i < roots.size(); ++i) {
             assertIntRoot(roots[i], expected[i]);
         }
@@ -234,15 +250,17 @@ Testing::TestCase testMajorGCTriggersAfterPromotionFloodAllocator(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
     });
 
+/// Roots all of 80,000 Ints and runs a minor every 1,000. After each allocation, checks that the old generation's bytes
+/// in use have not fallen and do not exceed its cap. Then checks that they passed 256 KiB, the configured initial size,
+/// and that every root still refers to an Int. The Ints' values are not checked.
+///
+/// The test runs no explicit major. Bytes in use can fall in general, when the old generation releases blocks.
 Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
     "Pressure: old gen grows monotonically under promotion without exceeding cap",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Retain a large fraction so old-gen committed grows. Each ElmInt
-        // is 16 B; we aim for far more than the initial 256 KiB worth of
-        // live data so at least one capacity grow occurs.
         constexpr size_t kAllocs = 80000;
         constexpr size_t kRootEvery = 1;
 
@@ -259,13 +277,10 @@ Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
                 roots.push_back(hp);
                 alloc.getRootSet().addRoot(&roots.back());
             }
-            // Drive minor GCs so survivors get promoted into old gen,
-            // which is what actually grows committed bytes.
+            // Only promotion fills the old generation here.
             if ((i + 1) % 1000 == 0) {
                 alloc.minorGC();
             }
-            // Track committed bytes; should never decrease (committed only
-            // grows; sweep-time release is not in this allocator yet).
             size_t committed = alloc.getOldGenCommittedBytes();
             GCP_ASSERT(committed >= prev_committed);
             GCP_ASSERT(committed <= old_gen_cap);
@@ -273,14 +288,11 @@ Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
             prev_committed = committed;
         }
 
-        // Drain to old gen.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
 
-        // Committed should have grown past the initial commit (256 KiB).
         GCP_ASSERT(observed_max_committed > 256 * 1024);
         GCP_ASSERT(observed_max_committed <= old_gen_cap);
 
-        // All rooted slots intact and resolvable.
         for (auto& r : roots) {
             void* obj = readBarrier(r);
             GCP_ASSERT(obj != nullptr);
@@ -290,22 +302,17 @@ Testing::TestCase testOldGenGrowsTowardCapWithoutFailure(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
     });
 
+/// Builds 200 pairs of Tuple2s that refer to each other, runs enough minors to promote them, unroots them and runs a
+/// major. Checks that the old generation's allocated bytes were above 0 before the major and are lower after it. It
+/// does not check that every pair was freed.
 Testing::TestCase testCyclicGarbageBetweenGenerations(
     "Pressure: cyclic Tuple2 garbage in old gen is reclaimed by major GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Build N pairs of mutually-referencing Tuple2 boxes. Each pair is
-        // anchored only via a sentinel root we control; once we drop the
-        // sentinel, the cycle is unreachable.
         constexpr size_t kPairs = 200;
 
-        // Sentinel array of HPointers we will root then unroot. We push them
-        // as a stack-root range so all pair pointers survive nursery GCs
-        // during construction.
-        // Sentinels live on the heap; root them via long-lived addRoot
-        // calls so we don't need a 200-bit stack-range mask. (Stack-range
-        // mask is 64-bit; long-lived roots have no such limit.)
+        // One root per pair keeps both of its tuples alive.
         std::vector<HPointer> sentinels(kPairs);
         for (auto& s : sentinels) {
             s = alloc::listNil();
@@ -313,16 +320,14 @@ Testing::TestCase testCyclicGarbageBetweenGenerations(
         }
 
         for (size_t i = 0; i < kPairs; ++i) {
-            // Two Tuple2 boxes that reference each other. boxed-boxed slots:
-            // unboxed_mask = 0 (both fields are HPointers).
-            // Allocate placeholder a first as Nil so b can reference it.
+            // Both fields are boxed, and hold Nil until `b` exists.
             HPointer a = alloc::tuple2(alloc::boxed(alloc::listNil()),
                                         alloc::boxed(alloc::listNil()), 0);
-            // Re-pin a across b's allocation.
+            // Allocating `b` may move `a`.
             StackRootGuard g(&a);
             HPointer b = alloc::tuple2(alloc::boxed(a), alloc::boxed(a), 0);
 
-            // Now wire the cycle: a.fields = [b, b].
+            // Close the cycle. `a` may be written because no collection has run since `b` was allocated.
             void* a_obj = alloc.resolve(a);
             Tuple2* a_t = static_cast<Tuple2*>(a_obj);
             a_t->a.p = b;
@@ -331,30 +336,22 @@ Testing::TestCase testCyclicGarbageBetweenGenerations(
             sentinels[i] = a;
         }
 
-        // Promote everything to old gen. Need promotion_age + 1 cycles
-        // (each minor GC ages survivors by 1; promotion fires when age
-        // reaches promotion_age at the start of a cycle, so we need one
-        // extra cycle for the actual evacuation to old gen).
+        // PROMOTION_AGE + 2 minors. The region nursery promotes in a job that one minor starts and the next one
+        // merges.
         for (u32 j = 0; j <= PROMOTION_AGE + 1; ++j) alloc.minorGC();
 
-        // Capture occupancy before dropping references. allocated_bytes
-        // is now bumped on every old-gen allocation, so this is meaningful
-        // immediately after promotion (no pre-measurement sweep needed).
         const size_t old_gen_with_cycles = alloc.getOldGenAllocatedBytes();
         GCP_ASSERT(old_gen_with_cycles > 0);
 
-        // Drop all sentinels — the cycles are now unreachable.
         for (auto& s : sentinels) {
             alloc.getRootSet().removeRoot(&s);
         }
 
-        // Force major GC to reclaim cycles.
         alloc.majorGC();
 
         const size_t old_gen_after_collect = alloc.getOldGenAllocatedBytes();
 
-        // Sanity: most of the cycle bytes are gone. We do not demand 0
-        // because internal allocator metadata may live in old gen too.
+        // Not 0: the test does not require every byte to be freed.
         GCP_ASSERT(old_gen_after_collect < old_gen_with_cycles);
         GCP_STATS_ASSERT(majorGCCount() >= 1);
     });
@@ -363,13 +360,17 @@ Testing::TestCase testCyclicGarbageBetweenGenerations(
 // Group B — eco_alloc_* runtime tests
 // ============================================================================
 
+/// Allocates 5,000 objects of ten kinds in turn through the `eco_alloc_*` functions, with a minor every 500, then runs
+/// two more minors. Checks that at least 5 minors ran and that the rooted objects keep their tags and the Ints their
+/// values.
+///
+/// Every tenth object is rooted and the kinds repeat every ten, so only Ints are ever rooted. The checks of the other
+/// nine kinds are not reached, and those objects serve only as garbage.
 Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
     "Pressure: mixed eco_alloc_* churn survives many minor GCs", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // 5000 allocations across all primitive eco_alloc_* entry points,
-        // root every 10th, drive enough minor GCs to age survivors.
         constexpr size_t kAllocs = 5000;
         constexpr size_t kRootEvery = 10;
 
@@ -405,8 +406,8 @@ Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
                                               static_cast<uint64_t>(i + 2),
                                               0x15);  // all Int
                         break;
-                // 1 field, not 0: a 0-field heap Custom is not a legal shape
-                // (HEAP_044 — nullary ctors are embedded null-cons constants).
+                // One field, because a Custom object must have at least one. Compiled programs represent a constructor
+                // without fields as an embedded constant.
                 case 6: h = eco_alloc_custom(static_cast<uint32_t>(i & 0xFF),
                                               1);
                         break;
@@ -426,9 +427,7 @@ Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
                 roots.push_back(e);
                 alloc.getRootSet().addRoot(&roots.back().slot);
             }
-            // Force minor GCs at fixed intervals so the count target doesn't
-            // depend on the threshold heuristic (which fires rarely with
-            // a partly-empty nursery).
+            // Explicit minors, so that the count below does not depend on when the nursery fills.
             if ((i + 1) % 500 == 0) {
                 alloc.minorGC();
             }
@@ -436,10 +435,8 @@ Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
 
         GCP_STATS_ASSERT(minorGCCount() >= 5);
 
-        // Promote everyone.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
 
-        // Verify each root by tag and (where applicable) value.
         for (auto& e : roots) {
             void* obj = readBarrier(e.slot);
             GCP_ASSERT(obj != nullptr);
@@ -468,10 +465,13 @@ Testing::TestCase testEcoAllocChurnSurvivesManyMinorGCs(
         for (auto& e : roots) alloc.getRootSet().removeRoot(&e.slot);
     });
 
+/// Makes 100 rooted closures, each capturing four boxed Ints, then runs minors over garbage and a major. Checks each
+/// closure's `max_values` and `n_values` and the value of every captured Int, and that at least 5 minors and 1 major
+/// ran. The closures' function address is not that of a function, so they are never called.
 Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
     "Pressure: eco_alloc_closure captures stay valid across minor and major GCs",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr uint32_t kCaptures = 4;
@@ -485,9 +485,8 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
         roots.reserve(kClosures);
 
         for (size_t i = 0; i < kClosures; ++i) {
-            // Allocate four ints first so we have stored HPointers to
-            // capture; root them on the stack so the closure allocation
-            // doesn't invalidate them.
+            // The captures are rooted only once all four exist, so this relies on no collection running while they are
+            // allocated.
             HPointer captures[kCaptures];
             std::vector<i64> vals(kCaptures);
             for (uint32_t k = 0; k < kCaptures; ++k) {
@@ -495,20 +494,15 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
                 captures[k] =
                     eco_alloc_int(vals[k]).toHPointer();
             }
-            // Closure with kCaptures slots.
+            // Allocating the closure may move the captures.
             StackRootRangeGuard g(captures, kCaptures,
                                   (1ULL << kCaptures) - 1ULL);
             HPtr cl_h = eco_alloc_closure_fn(reinterpret_cast<void*>(0xC10510),
                                            kCaptures, /*result_kind=*/0);
             GCP_ASSERT(cl_h.toBits() != 0);
-            // Store each captured HPointer as a boxed capture.
-            //
-            // closureCapture, NOT eco_store_field: the collector's closure
-            // scan bounds on n_values, and closureCapture is what maintains
-            // it (append at n_values, then increment). eco_store_field
-            // writes the slot and leaves n_values alone, so the captures
-            // below would never be traced and this test's own assertions
-            // would fail once the scan stopped over-scanning to max_values.
+            // `closureCapture` and not `eco_store_field`: the collector scans a closure's first `n_values` slots.
+            // `closureCapture` raises that count and `eco_store_field` does not, so a capture stored with the latter
+            // would not be traced.
             HPointer cl_hp = cl_h.toHPointer();
             void* clPtr = readBarrier(cl_hp);
             GCP_ASSERT(clPtr != nullptr);
@@ -521,14 +515,12 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
             alloc.getRootSet().addRoot(&roots.back().slot);
         }
 
-        // Drive minor GCs.
         for (size_t round = 0; round < 5; ++round) {
             for (size_t k = 0; k < 4000; ++k) {
                 (void)eco_alloc_int(static_cast<i64>(k));
             }
             alloc.minorGC();
         }
-        // Drive at least one major GC.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
 
@@ -541,10 +533,7 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
             Closure* cl = static_cast<Closure*>(obj);
             GCP_ASSERT(cl->header.tag == Tag_Closure);
             GCP_ASSERT(cl->max_values == kCaptures);
-            // Pin the invariant the closure scan bounds on: slots below
-            // n_values are written and live. If a writer ever stops
-            // maintaining n_values, the captures below go untraced and are
-            // reclaimed — which is what this test exists to catch.
+            // The collector traces only the slots below `n_values`.
             GCP_ASSERT(cl->n_values == kCaptures);
             for (uint32_t k = 0; k < kCaptures; ++k) {
                 HPointer slot;
@@ -560,10 +549,12 @@ Testing::TestCase testEcoAllocClosureCapturesSurviveGC(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r.slot);
     });
 
+/// Makes 100 rooted records of six fields, two boxed Ints, two raw Ints and two raw Floats, then runs minors over
+/// garbage and a major. Checks each record's tag and field count and the value of every field.
 Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
     "Pressure: eco_alloc_record with mixed boxed/i64/f64 fields survives GC",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         // Six fields per record. Each slot's kind lives at bits [2i, 2i+1]:
@@ -591,7 +582,8 @@ Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
         roots.reserve(kRecords);
 
         for (size_t i = 0; i < kRecords; ++i) {
-            // Pre-allocate two boxed ElmInts for the boxed slots.
+            // Rooted only once both exist, so this relies on no collection running while the second is allocated.
+            // Allocating the record may move them.
             i64 b0 = static_cast<i64>(i * 7 + 1);
             i64 b3 = static_cast<i64>(i * 11 + 13);
             HPointer hp0 = eco_alloc_int(b0).toHPointer();
@@ -618,7 +610,6 @@ Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
             alloc.getRootSet().addRoot(&roots.back().slot);
         }
 
-        // Allocate massive garbage between, drive several minor + a major GC.
         for (size_t round = 0; round < 4; ++round) {
             for (size_t k = 0; k < 6000; ++k) {
                 (void)eco_alloc_int(static_cast<i64>(k));
@@ -634,7 +625,6 @@ Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
             GCP_ASSERT(rec->header.tag == Tag_Record);
             GCP_ASSERT(rec->header.size == kFields);
 
-            // Boxed field 0
             HPointer hp0;
             std::memcpy(&hp0, &rec->values[0].i, sizeof(hp0));
             void* o0 = readBarrier(hp0);
@@ -659,9 +649,11 @@ Testing::TestCase testEcoAllocRecordWithMixedFieldsAfterGC(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r.slot);
     });
 
+/// Allocates 200 rooted Strings of 1 to 768 units, all below the large-object threshold, with garbage between them,
+/// then runs two minors and a major. Checks each String's tag, length and every unit.
 Testing::TestCase testEcoAllocStringChurnAndPromotion(
     "Pressure: eco_alloc_string churn at varied sizes survives major GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kSizes[] = {1, 8, 64, 256, 768};
@@ -690,13 +682,11 @@ Testing::TestCase testEcoAllocStringChurnAndPromotion(
             roots.push_back({s.toHPointer(), len, fp});
             alloc.getRootSet().addRoot(&roots.back().slot);
 
-            // Inject garbage between live strings.
             for (size_t g = 0; g < 200; ++g) {
                 (void)eco_alloc_int(static_cast<i64>(g));
             }
         }
 
-        // Promote, then sweep.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
         GCP_STATS_ASSERT(majorGCCount() >= 1);
@@ -716,15 +706,17 @@ Testing::TestCase testEcoAllocStringChurnAndPromotion(
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r.slot);
     });
 
+/// Builds a list of 5,000 raw Ints by prepending, with a minor every 500 cells, then runs two minors and a major.
+/// Checks that at least 5 minors ran, and that the first 5,000 cells are `Cons` objects holding the expected values in
+/// order. The walk stops there, without checking that the last tail is Nil.
 Testing::TestCase testEcoAllocConsListLongPromotion(
     "Pressure: 5000-element eco_alloc_cons list integrity across GCs", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kLen = 5000;
 
-        // Build the list head-first, prepending. Each iteration may trigger
-        // a minor GC, but the head HPointer is stack-rooted so it survives.
+        // `head` is the only root, and the cells behind it are reached through it.
         HPointer head = alloc::listNil();
         alloc.getRootSet().addRoot(&head);
 
@@ -735,22 +727,18 @@ Testing::TestCase testEcoAllocConsListLongPromotion(
                                      HPtr::fromBits(prev_bits), 1);
             GCP_ASSERT(h.toBits() != 0);
             head = h.toHPointer();
-            // Drive minor GCs every 500 cons cells so the cons list ends
-            // up split across multiple generations.
+            // Minors during the construction leave cells of different ages in one list.
             if ((i + 1) % 500 == 0) {
                 alloc.minorGC();
             }
         }
 
-        // Stats: many minor GCs should have fired during list construction.
         GCP_STATS_ASSERT(minorGCCount() >= 5);
 
-        // Force several promotions and a major GC.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
 
-        // Walk the list. Values are stored unboxed in the head slot
-        // (head_kind=1 → Int).
+        // The heads are raw Ints, and the last one prepended comes first.
         size_t expected_idx = kLen - 1;
         size_t walked = 0;
         HPointer cur = head;
@@ -771,9 +759,12 @@ Testing::TestCase testEcoAllocConsListLongPromotion(
         alloc.getRootSet().removeRoot(&head);
     });
 
+/// Allocates 600 rooted Customs with constructor indexes 0 to 255 and 1 to 5 fields, with garbage between them, then
+/// runs two minors and a major. Checks each one's tag, constructor index and field count, both in the object and, for
+/// the tag and index, through `eco_get_header_tag` and `eco_get_custom_ctor`. The fields, all Nil, are not checked.
 Testing::TestCase testEcoAllocCustomManyConstructors(
     "Pressure: eco_alloc_custom across many constructor tags survives GC", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         constexpr size_t kCustoms = 600;
@@ -788,13 +779,12 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
 
         for (size_t i = 0; i < kCustoms; ++i) {
             uint32_t ctor = static_cast<uint32_t>(i % 256);
-            // 1..5 fields: a 0-field heap Custom is not a legal shape
-            // (HEAP_044 — nullary ctors are embedded null-cons constants).
+            // 1 to 5, because a Custom object must have at least one field. Compiled programs represent a constructor
+            // without fields as an embedded constant.
             uint32_t fc = static_cast<uint32_t>(i % 5) + 1;
             HPtr h = eco_alloc_custom(ctor, fc);
             GCP_ASSERT(h.toBits() != 0);
-            // Initialize boxed fields to Nil so GC scanning never tries to
-            // resolve uninitialized memory.
+            // The allocation leaves the fields unwritten, and the collector would follow what is in them.
             HPointer nil_h = alloc::listNil();
             for (uint32_t k = 0; k < fc; ++k) {
                 eco_store_field(h, k, HPtr::fromHPointer(nil_h));
@@ -802,7 +792,6 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
             roots.push_back({h.toHPointer(), ctor, fc});
             alloc.getRootSet().addRoot(&roots.back().slot);
 
-            // Between every 50 customs, spew garbage.
             if (i % 50 == 0) {
                 for (size_t g = 0; g < 1000; ++g) {
                     (void)eco_alloc_int(static_cast<i64>(g));
@@ -810,7 +799,6 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
             }
         }
 
-        // Promote and major-collect.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
 
@@ -821,7 +809,6 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
             GCP_ASSERT(c->header.tag == Tag_Custom);
             GCP_ASSERT(c->ctor == r.ctor);
             GCP_ASSERT(c->header.size == r.fields);
-            // eco_get_header_tag and eco_get_custom_ctor should agree.
             HPtr hp = HPtr::fromHPointer(r.slot);
             GCP_ASSERT(eco_get_header_tag(hp) == Tag_Custom);
             GCP_ASSERT(eco_get_custom_ctor(hp) == r.ctor);
@@ -834,15 +821,18 @@ Testing::TestCase testEcoAllocCustomManyConstructors(
 // Group C — Old-gen-focused tests
 // ============================================================================
 
+/// Roots 200 Customs of each of six field counts, runs two minors, unroots every second one and runs a major,
+/// then allocates a second batch half as large and runs two more minors. Checks that the old generation's bytes in
+/// use grew by at most a quarter since before the major.
+///
+/// The second batch is never rooted, so it dies in the nursery. The test therefore does not show that the freed cells
+/// are reused.
 Testing::TestCase testOldGenSizeClassChurn(
     "Pressure: old-gen size classes are reused after sweep without growth", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Fill old gen with allocations sized to exercise multiple small
-        // and medium classes by promoting custom records of varying sizes.
-        // No 0-field entry: a 0-field heap Custom is not a legal shape
-        // (HEAP_044 — nullary ctors are embedded null-cons constants).
+        // No entry is 0, because a Custom object must have at least one field.
         const std::vector<uint32_t> field_counts = {1, 2, 4, 8, 16, 24};
         constexpr size_t kPerClass = 200;
 
@@ -862,20 +852,16 @@ Testing::TestCase testOldGenSizeClassChurn(
             }
         }
 
-        // Promote.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         const size_t committed_before = alloc.getOldGenCommittedBytes();
 
-        // Unroot half: leaves alternating live/dead pattern so the sweep
-        // populates each class's free list.
+        // Every second object of each size dies.
         for (size_t i = 0; i < roots.size(); i += 2) {
             alloc.getRootSet().removeRoot(&roots[i]);
             roots[i] = alloc::listNil();
         }
         alloc.majorGC();
 
-        // Allocate a fresh batch at the same sizes; they should slot into
-        // the freshly populated free lists without growing committed bytes.
         std::vector<HPointer> reused;
         reused.reserve(field_counts.size() * kPerClass / 2);
         for (uint32_t fc : field_counts) {
@@ -885,25 +871,26 @@ Testing::TestCase testOldGenSizeClassChurn(
                 reused.push_back(h.toHPointer());
             }
         }
-        // Promote the reused batch to compare apples to apples.
+        // `reused` is not registered as roots, so these minors find the batch dead.
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
 
         const size_t committed_after = alloc.getOldGenCommittedBytes();
         GCP_ASSERT(committed_after <= committed_before * 5 / 4);
 
-        // Cleanup remaining live roots.
         for (size_t i = 1; i < roots.size(); i += 2) {
             alloc.getRootSet().removeRoot(&roots[i]);
         }
     });
 
+/// Makes five rooted Bytes values of 16 KiB, which puts them over the large-object threshold, and runs four majors
+/// among minors and garbage. Checks that each body lies in the old generation, stays at the same address and keeps its
+/// bytes, and that at least 4 majors ran.
 Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
     "Pressure: large pinned ByteBuffers don't move across major GCs", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Allocate several byte buffers above the large-object threshold
-        // (default 8 KiB).
+        // With the object's header, over the 16 KiB threshold of `pressureHeapConfig`.
         constexpr size_t kLargeSize = 16 * 1024;
         constexpr size_t kCount = 5;
 
@@ -922,29 +909,24 @@ Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
             }
             HPointer hp = alloc::allocByteBuffer(data.data(), kLargeSize);
             void* obj = alloc.resolve(hp);
-            // Above the split-header threshold (HEAP_026), allocByteBuffer
-            // returns a Tag_LargeByteHeader in the nursery whose body lives
-            // pinned in old gen. Walk through the header to find the body
-            // for the pin/old-gen invariants.
+            // A large Bytes value is a small `LargeByteHeader` in the nursery that refers to a pinned body in the old
+            // generation. The body is what must not move.
             void* body = obj;
             if (getHeader(obj)->tag == Tag_LargeByteHeader) {
                 body = largeBodyAddr(static_cast<LargeByteHeader*>(obj));
             }
-            // plans/large-object-space.md D4: a split body is header-less
-            // payload in a raw (pinned) block; an unsplit object is pinned.
+            // A separate body has no object header, so there is no `pin` bit to test.
             GCP_ASSERT(getHeader(obj)->tag == Tag_LargeByteHeader
                            ? AllocatorTestAccess::getOldGen(alloc)->isRawBody(body)
                            : getHeader(body)->pin == 1);
             GCP_ASSERT(alloc.isInOldGen(body));
 
-            // Track the body's stable address (pinned), not the header's
-            // (the header can move across minor GCs).
+            // The body's address, because the header object may move.
             pinned.push_back({hp, reinterpret_cast<uintptr_t>(body),
                               std::move(data)});
             alloc.getRootSet().addRoot(&pinned.back().slot);
         }
 
-        // Churn small allocations and run multiple major GCs.
         for (size_t round = 0; round < 4; ++round) {
             for (size_t k = 0; k < 4000; ++k) {
                 (void)eco_alloc_int(static_cast<i64>(k));
@@ -957,8 +939,6 @@ Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
         for (auto& p : pinned) {
             void* hdr_obj = alloc.resolve(p.slot);
             GCP_ASSERT(hdr_obj != nullptr);
-            // Resolve through the split header (if present) to the payload
-            // (plans/large-object-space.md D4: a header-less body).
             const void* addr = nullptr;
             const u8* bytes = nullptr;
             if (getHeader(hdr_obj)->tag == Tag_LargeByteHeader) {
@@ -974,7 +954,6 @@ Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
                 GCP_ASSERT(b->header.size == kLargeSize);
             }
             GCP_ASSERT(addr != nullptr);
-            // Pinned BODY address must not have changed across major GCs.
             GCP_ASSERT(reinterpret_cast<uintptr_t>(addr) == p.initial_addr);
             for (size_t k = 0; k < kLargeSize; ++k) {
                 GCP_ASSERT(bytes[k] == p.expected[k]);
@@ -984,13 +963,18 @@ Testing::TestCase testLargeObjectPinnedAcrossMajorGC(
         for (auto& p : pinned) alloc.getRootSet().removeRoot(&p.slot);
     });
 
+/// Allocates 1,000 Customs of 12 fields with every second one rooted, runs two minors and a major, then allocates five
+/// rooted Bytes values of 6 KiB and collects again. Checks only tags: that the Bytes values are Bytes and the rooted
+/// Customs are Customs.
+///
+/// It does not test coalescing. The unrooted Customs die in the nursery and leave no gaps in the old generation, and a
+/// 6 KiB object is below the large-object threshold, so it is allocated in the nursery. Nothing checks where promotion
+/// then puts it.
 Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
     "Pressure: stripe-pattern free space gets coalesced across major GCs", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // Phase 1: allocate many records of the same size, every other one
-        // unrooted, so post-GC the old gen has alternating free/live cells.
         constexpr uint32_t kFc = 12;
         constexpr size_t kCount = 1000;
 
@@ -1011,17 +995,12 @@ Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
 
-        // Phase 2: allocate a smaller number of objects whose size needs
-        // a free cell larger than each gap. Successful allocations indicate
-        // the sweep coalesced adjacent garbage into bigger free cells, or
-        // that the BBoP allocator transparently pulled from spare pages.
-        constexpr size_t kBigSize = 6 * 1024;  // medium class
+        constexpr size_t kBigSize = 6 * 1024;
         constexpr size_t kBigCount = 5;
         std::vector<HPointer> bigs;
         bigs.reserve(kBigCount);
         for (size_t i = 0; i < kBigCount; ++i) {
-            // Allocate via raw allocator since there's no eco_alloc for raw
-            // sizes; treat as Tag_ByteBuffer with body bytes.
+            // `kBigSize` includes the ByteBuffer's header.
             std::vector<u8> data(kBigSize - sizeof(ByteBuffer));
             for (size_t k = 0; k < data.size(); ++k) {
                 data[k] = static_cast<u8>((i * 17 + k) & 0xFF);
@@ -1037,8 +1016,7 @@ Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
         for (auto& b : bigs) {
             void* obj = alloc.resolve(b);
             GCP_ASSERT(obj != nullptr);
-            // alloc::allocByteBuffer returns a split header at this size; the
-            // body's tag is Tag_ByteBuffer.
+            // At this size it is a plain ByteBuffer. The other case is for a lower large-object threshold.
             Tag t = static_cast<Tag>(getHeader(obj)->tag);
             GCP_ASSERT(t == Tag_ByteBuffer || t == Tag_LargeByteHeader);
             if (t == Tag_LargeByteHeader) {
@@ -1057,21 +1035,21 @@ Testing::TestCase testFragmentationAndCoalescingAfterRepeatedSweeps(
         for (auto& b : bigs) alloc.getRootSet().removeRoot(&b);
     });
 
+/// Runs two scenarios, neither of which shows that a trigger works.
+///
+/// The first roots half of 30,000 Ints and runs a minor and a major every 2,000, and checks that the count of majors
+/// rose. The explicit calls are enough for that. The Ints are not checked.
+///
+/// The second allocates 60 rooted Bytes values of 256 KiB, unroots half of them and allocates 60 more. It accepts
+/// either a major started by a failed allocation or any major at all. The count of majors includes the first
+/// scenario's, so the assertion cannot fail once that has run. The contents of the values are not checked.
 Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
     "Pressure: major GC runs trigger via occupancy and alloc-failure paths", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
-        // Scenario A: gradual fill via promotions, with safepoint polls
-        // and explicit major GC drives. The threshold-based occupancy
-        // trigger requires committing past 75% of the *full* old-gen cap
-        // (which is heap_reserved/2, set at the singleton's first init —
-        // typically 12 GB for the default; resets keep that). So we don't
-        // assert on the occupancy trigger counter here. Instead we assert
-        // that at least one major GC ran from the explicit drive path.
+        G1SyntheticHeapScope g1Synthetic;
         {
             auto& alloc = initAllocator(pressureHeapConfig());
             const uint64_t before_major = currentStats().major_gc_count;
 
-            // 50% retention floods the old gen via promotion.
             constexpr size_t kAllocs = 30000;
             std::vector<HPointer> roots;
             roots.reserve(kAllocs / 2 + 16);
@@ -1092,25 +1070,17 @@ Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
             for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
         }
 
-        // Scenario B: large-object allocation that exhausts old gen forces
-        // the alloc-failure fallback path. We deliberately allocate large
-        // pinned byte buffers until one of them must trigger the fallback.
         {
             auto& alloc = initAllocator(pressureHeapConfig());
             const uint64_t before_fail =
                 currentStats().major_gc_alloc_failure_triggers;
 
-            // Each buffer is half a megabyte; pressureHeapConfig() starts
-            // with 256 KiB committed and can grow toward 32 MiB. Filling
-            // most of that with rooted pinned objects then asking for one
-            // more should walk through the alloc-failure path at least
-            // once during growth.
+            // Both rounds together are 30 MiB, below the old generation's cap of 32 MiB, so an allocation need not
+            // fail.
             constexpr size_t kHugeSize = 256 * 1024;
-            constexpr size_t kCount = 60;  // up to 15 MiB total
+            constexpr size_t kCount = 60;
 
-            // Reserve for both rounds so the underlying buffer never moves
-            // (otherwise the pointers we registered with addRoot during
-            // round 1 would be invalidated by round 2's push_backs).
+            // Room for both rounds, because `addRoot` keeps the addresses of the slots.
             std::vector<HPointer> live;
             live.reserve(2 * kCount + 16);
             std::vector<u8> data(kHugeSize, 0xAB);
@@ -1120,7 +1090,6 @@ Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
                 live.push_back(hp);
                 alloc.getRootSet().addRoot(&live.back());
             }
-            // Drop half, then ask for more — the allocator must reclaim.
             for (size_t i = 0; i < live.size(); i += 2) {
                 alloc.getRootSet().removeRoot(&live[i]);
                 live[i] = alloc::listNil();
@@ -1134,8 +1103,6 @@ Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
 
             const uint64_t after_fail =
                 currentStats().major_gc_alloc_failure_triggers;
-            // Either the alloc-fail path fired, or the major GC ran
-            // (occupancy could also reclaim before failure).
             GCP_STATS_ASSERT(after_fail > before_fail || majorGCCount() >= 1);
 
             for (auto& r : live) {
@@ -1150,30 +1117,41 @@ Testing::TestCase testMajorGCInitiatedByOccupancyAndAllocFailure(
 
 namespace {
 
-// Small deterministic PRNG so the workload is repeatable.
+/// A small pseudo-random generator (xorshift) whose whole sequence follows from its seed, so that a failing case can be
+/// run again.
 struct PRNG {
     uint64_t state;
+    /// Starts the sequence for `seed`. A fixed value replaces 0, from which xorshift gives only zeros.
     explicit PRNG(uint64_t seed) : state(seed ? seed : 0xDEADBEEFCAFEBABEULL) {}
+    /// Returns the next 64-bit number of the sequence.
     uint64_t next() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         return state;
     }
+    /// Returns the next number reduced to the range 0 to `n` - 1. `n` must not be 0.
     uint32_t range(uint32_t n) { return static_cast<uint32_t>(next() % n); }
 };
 
 }  // namespace
 
+/// Runs a random sequence of operations: allocating garbage Ints, Floats and Chars, rooting and unrooting Ints, polling
+/// for a collection, and running minors and majors. Checks the tag and value of every rooted Int during the sequence
+/// and at its end, and that the count of minors is at least 1. That count covers the whole process, so from the second
+/// case on it includes the earlier cases.
+///
+/// rapidcheck generates the seed and a 16-bit number that sets the length, 500 to 3,500 operations. The number grows
+/// with the generator size, so at the runner's default size of 50 the length stays below about 760. Only Ints are
+/// rooted.
 Testing::TestCase testRandomizedPressureWorkload(
     "Pressure: rapidcheck-driven random eco_alloc_* workload preserves rooted state",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         Testing::rcCheck([](uint64_t seed, uint16_t op_count_raw) {
             auto& alloc = initAllocator(pressureHeapConfig());
             PRNG rng(seed);
 
-            // Bound the workload: 500..3500 ops per case.
             const size_t op_count = 500 + (op_count_raw % 3001);
 
             struct Tracked {
@@ -1182,6 +1160,8 @@ Testing::TestCase testRandomizedPressureWorkload(
                 i64 ival;
             };
             std::vector<Tracked> rooted;
+            // `addRoot` keeps the address of the slot, so `rooted` must not reallocate. About one operation in ten
+            // roots an Int, so a quarter is ample, but nothing checks it.
             rooted.reserve(op_count / 4);
 
             auto rootInt = [&](i64 v) {
@@ -1200,22 +1180,20 @@ Testing::TestCase testRandomizedPressureWorkload(
                     case 0:
                     case 1:
                     case 2: {
-                        // Allocate garbage int.
                         (void)eco_alloc_int(static_cast<i64>(rng.next()));
                         break;
                     }
                     case 3: {
-                        // Allocate rooted int.
                         rootInt(static_cast<i64>(rng.next()));
                         break;
                     }
                     case 4: {
-                        // Drop a rooted int (if any).
+                        // Unroot a random Int by moving the last entry into its place.
                         if (!rooted.empty()) {
                             size_t idx = rng.range(rooted.size());
                             alloc.getRootSet().removeRoot(&rooted[idx].slot);
                             rooted[idx] = rooted.back();
-                            // Reactivate moved root entry.
+                            // The moved entry has a new address, so its registration must move too.
                             if (idx != rooted.size() - 1) {
                                 alloc.getRootSet().removeRoot(
                                     &rooted.back().slot);
@@ -1226,7 +1204,6 @@ Testing::TestCase testRandomizedPressureWorkload(
                         break;
                     }
                     case 5: {
-                        // Garbage float/char/cons.
                         (void)eco_alloc_float(static_cast<double>(rng.next()));
                         (void)eco_alloc_char(rng.range(0x110000));
                         break;
@@ -1242,12 +1219,10 @@ Testing::TestCase testRandomizedPressureWorkload(
                         break;
                     }
                     case 8: {
-                        // Force a major GC every so often.
                         if (rng.range(8) == 0) alloc.majorGC();
                         break;
                     }
                     case 9: {
-                        // Mid-flight integrity check.
                         for (auto& r : rooted) {
                             void* obj = readBarrier(r.slot);
                             RC_ASSERT(static_cast<bool>(obj));
@@ -1260,7 +1235,6 @@ Testing::TestCase testRandomizedPressureWorkload(
                 }
             }
 
-            // Final integrity check.
             for (auto& r : rooted) {
                 void* obj = readBarrier(r.slot);
                 RC_ASSERT(static_cast<bool>(obj));
@@ -1275,9 +1249,14 @@ Testing::TestCase testRandomizedPressureWorkload(
         });
     });
 
+/// Allocates 8,000 Ints for each of four rates of retention, 1, 10, 50 and 90 in every 100, on a new heap each time,
+/// and runs two minors and a major. Checks the value of every rooted Int, that the old generation's allocated bytes are
+/// below 200 KiB at 1%, and that they are above 50 KiB at 90%.
+///
+/// The 8,000 Ints take 125 KiB altogether, so the bound at 1% does not show that the garbage was freed.
 Testing::TestCase testRetentionRateSweep(
     "Pressure: retention-rate sweep verifies survival semantics", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         const std::vector<int> percentages = {1, 10, 50, 90};
 
         for (int pct : percentages) {
@@ -1291,7 +1270,6 @@ Testing::TestCase testRetentionRateSweep(
 
             for (size_t i = 0; i < kAllocs; ++i) {
                 HPointer hp = allocIntDirect(alloc, static_cast<i64>(i));
-                // Deterministic retention by index modulo 100.
                 if (static_cast<int>(i % 100) < pct) {
                     rooted.push_back(hp);
                     expected.push_back(static_cast<i64>(i));
@@ -1301,19 +1279,14 @@ Testing::TestCase testRetentionRateSweep(
             for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
             alloc.majorGC();
 
-            // All retained values still intact.
             for (size_t i = 0; i < rooted.size(); ++i) {
                 assertIntRoot(rooted[i], expected[i]);
             }
 
-            // Sanity: with low retention the post-major old-gen committed
-            // bytes are smaller than with high retention.
             const size_t old_gen_alloc =
                 alloc.getOldGenAllocatedBytes();
             (void)old_gen_alloc;
 
-            // Coarse expectation: live bytes scale with pct. Translate to
-            // bounds: with 1% retention, allocated < 0.1 MiB; with 90%, > 0.05 MiB.
             if (pct == 1) {
                 GCP_ASSERT(old_gen_alloc < 200 * 1024);
             }
@@ -1325,13 +1298,13 @@ Testing::TestCase testRetentionRateSweep(
         }
     });
 
+/// Roots 32 Ints as one stack root range and runs 8 minors over garbage. Checks that at least 5 minors ran, and that
+/// every slot of the range still leads to its Int. It does not check that the Ints moved.
 Testing::TestCase testStackRootRangeUnderPressure(
     "Pressure: stack-range HPointers are updated by GC under heavy churn", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
-        // 32 stack-resident HPointers; force at least 5 minor GCs while
-        // they stay live.
         constexpr size_t kStackRoots = 32;
         HPointer stack_buf[kStackRoots];
         std::vector<i64> expected(kStackRoots);
@@ -1345,7 +1318,6 @@ Testing::TestCase testStackRootRangeUnderPressure(
         eco_gc_push_stack_range(reinterpret_cast<uint64_t*>(stack_buf),
                                 kStackRoots, mask);
 
-        // Drive at least 5 minor GCs by allocating piles of garbage.
         const uint64_t before = minorGCCount();
         for (size_t round = 0; round < 8; ++round) {
             for (size_t k = 0; k < 4000; ++k) {
@@ -1355,8 +1327,6 @@ Testing::TestCase testStackRootRangeUnderPressure(
         }
         GCP_STATS_ASSERT(minorGCCount() - before >= 5);
 
-        // Each stack root must have been updated to the post-evacuation
-        // location and resolve to the original int value.
         for (size_t i = 0; i < kStackRoots; ++i) {
             void* obj = readBarrier(stack_buf[i]);
             GCP_ASSERT(obj != nullptr);
@@ -1368,25 +1338,25 @@ Testing::TestCase testStackRootRangeUnderPressure(
     });
 
 // ============================================================================
-// Group E — Adaptive lazy-sweep pacing (plans/dynamic-pressure-aware-sweep.md)
+// Group E — Lazy-sweep pacing
 // ============================================================================
 
-// Verifies that the panic path fires when the bag-page acquisition has
-// failed and pending sweep work remains, and that the dynamic mutator
-// budget records non-trivial activity. Doubles as the calibration harness
-// for `SWEEP_BYTES_PER_ALLOC_BYTE` — the printed MB allocated / MB swept
-// ratio is the signal for tuning that constant.
+/// Leaves a heap with 4,096 rooted Ints after a major, empties the old generation's bag of spare pages, and allocates
+/// 8,000 more Ints. Checks only that the counters of bytes swept by allocation, and by the panic sweep, did not fall.
+///
+/// The panic sweep is what an old-generation allocation falls back on when no free cell and no new page can be had and
+/// blocks are still unswept. This test does not show that it runs: counters that only grow cannot fail the assertions,
+/// the old generation can still acquire pages from the `Allocator`, and the new Ints are allocated in the nursery and
+/// never rooted.
 Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
     "Pressure: panic sweep finishes pending sweep work when growth is impossible",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
         auto* heap = AllocatorTestAccess::getThreadHeap(alloc);
         GCP_ASSERT(heap != nullptr);
         auto& og = heap->getOldGen();
 
-        // Build a heap with a high garbage fraction so post-mark there is
-        // a lot of unswept garbage to reclaim.
         constexpr size_t kRoots = 4096;
         std::vector<HPointer> roots;
         roots.reserve(kRoots);
@@ -1394,16 +1364,13 @@ Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
             HPointer hp = allocIntDirect(alloc, static_cast<i64>(i));
             roots.push_back(hp);
             alloc.getRootSet().addRoot(&roots.back());
-            // Two garbage allocs per live alloc.
             (void)allocIntDirect(alloc, -1);
             (void)allocIntDirect(alloc, -1);
         }
         for (u32 j = 0; j <= PROMOTION_AGE; ++j) alloc.minorGC();
         alloc.majorGC();
 
-        // Force the "no growth available + pending sweep" precondition by
-        // draining unassigned bag pages. Subsequent allocations cannot grow
-        // capacity, so any free-list misses fall through to the panic path.
+        // This empties only the pages already acquired.
         const size_t drained =
             OldGenSpaceTestAccess::drainUnassignedBlocksForTest(og);
         (void)drained;
@@ -1413,9 +1380,6 @@ Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
         const uint64_t mutator_sweep_before =
             currentStats().total_lazy_sweep_bytes_in_mutator;
 
-        // Drive a wave of new allocations. They run through
-        // `sweepOnDemandAllocate` (mutator budget) and, when the bag is
-        // empty + sweep still has pending work, the panic path.
         for (size_t i = 0; i < 8000; ++i) {
             HPointer hp = allocIntDirect(alloc, static_cast<i64>(i));
             (void)hp;
@@ -1426,49 +1390,41 @@ Testing::TestCase testPanicSweepDrivesAllocationToCompletion(
         const uint64_t panic_after =
             currentStats().total_panic_sweep_bytes;
 
-        // Mutator-budget sweep activity must have accrued: with mixed
-        // garbage and a small heap, the dynamic budget is the only path
-        // that drives lazy sweep on the allocation slow path.
         GCP_STATS_ASSERT(mutator_sweep_after >= mutator_sweep_before);
-        // Panic counter is allowed to remain zero on a workload where the
-        // dynamic budget alone closed the gap before bag-page exhaustion.
-        // We assert only the weaker invariant: the counter is monotonic.
         GCP_STATS_ASSERT(panic_after >= panic_before);
 
         for (auto& r : roots) alloc.getRootSet().removeRoot(&r);
     });
 
+/// Allocates 30 bursts of 2,000 garbage Ints, each followed by a poll that collects if a collection is wanted. Checks
+/// that at least 5 minors ran and that some bytes were counted as allocated.
+///
+/// When the poll wants no collection, a slow allocation runs a minor instead, so the count alone does not show that
+/// polling collects.
 Testing::TestCase testSafepointPollingDrainsPressure(
     "Pressure: shouldCollectAtSafepoint+collectAtSafepoint drains nursery", []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& alloc = initAllocator(pressureHeapConfig());
 
         const uint64_t before = minorGCCount();
 
-        // Mix of fast allocation bursts followed by safepoint polls.
         constexpr size_t kBursts = 30;
         constexpr size_t kPerBurst = 2000;
 
         for (size_t b = 0; b < kBursts; ++b) {
             for (size_t i = 0; i < kPerBurst; ++i) {
+                // This returns a null word when the nursery is full, which is ignored.
                 (void)eco_alloc_int_fast(static_cast<i64>(i));
             }
-            // Drain via the safepoint poll path.
             if (alloc.shouldCollectAtSafepoint()) {
                 alloc.collectAtSafepoint();
             } else {
-                // No collection wanted means the nursery had room; the
-                // burst was small relative to the nursery. Force at least
-                // one minor GC anyway via slow allocation to keep stats
-                // moving.
+                // `eco_alloc_int_slow` always runs a minor.
                 (void)eco_alloc_int_slow(0);
             }
         }
 
         const uint64_t after = minorGCCount();
-        // We don't require an exact count, but at least a few collections
-        // must have run.
         GCP_STATS_ASSERT(after - before >= 5);
-        // Allocation counter advances.
         GCP_STATS_ASSERT(bytesAllocated() > 0);
     });

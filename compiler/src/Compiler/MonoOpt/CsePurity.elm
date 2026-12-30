@@ -4,35 +4,36 @@ module Compiler.MonoOpt.CsePurity exposing
     , costOf, countLocalUses
     )
 
-{-| Common subexpression elimination (CSE) merges structurally equal
-expressions into one shared value, and this module decides which calls it may
-merge without changing what the program does.
+{-| Common subexpression elimination (CSE) merges structurally equal expressions
+into one shared value, which is right only if the program cannot tell that the
+work was done once. This module tests an expression for that. Its answer is an
+approximation.
 
-CSE aims to merge only calls whose repeated evaluation cannot be observed, and
-this module approximates that. Two kinds of callee need two kinds of answer.
+Two kinds of callee need two kinds of answer.
 
-A kernel, a function implemented outside Elm, is judged by its row in
-`Compiler.IR.Kernel.Facts`: it is accepted only if `hoistableFor` is
-`True`, and an unlisted kernel is not.
+A kernel, a function implemented outside Elm, that the expression itself mentions
+is judged by its row in `Compiler.IR.Kernel.Facts`: it is accepted only if
+`hoistableFor` is `True`, which it is not for a kernel without a row.
 
 A global spec, one specialization of a top-level Elm definition, is judged
 transitively, because a function that calls `Debug.log` somewhere inside it
 looks as innocent at its call site as one that does not. `analyze` therefore
-works over the whole spec graph. It gives each spec with a body a direct
-verdict, which is that the body mentions no `Debug` kernel outside closure
-captures, and records every global spec the body mentions as a callee outside
-closure captures. It then repeatedly marks unsafe any spec with an unsafe
-callee, until nothing changes. Unsafety, the _poison_, travels from callee to
-caller, and a spec only ever moves from safe to unsafe, so this terminates. The
-direct verdict looks for `Debug` and nothing else: a spec whose body calls some
-other kernel with effects is not poisoned by it.
+works over the whole spec graph. A spec with a body starts as safe if the body
+mentions no `Debug` kernel, and the global specs the body mentions, called or
+not, are its callees. `analyze` then repeatedly marks unsafe any spec with an
+unsafe callee, until nothing changes. Unsafety travels from callee to caller,
+and a spec only ever moves from safe to unsafe, so this terminates.
 
-`analyze` finds the call edges itself from the spec bodies and does not read
-the graph's `callEdges`, `specHasEffects` or `specValueUsed`.
+Some things are not seen. A spec whose body mentions a kernel with effects
+outside `Debug` is not made unsafe by it. The expressions a closure captures are
+not looked at, though its body is. And a call of a function value that is not
+named at the call, such as a parameter, is accepted whatever function it holds.
+
+`analyze` finds the callees itself from the spec bodies and does not read the
+graph's `callEdges`, `specHasEffects` or `specValueUsed`.
 
 The rest of the module is a cost measure, `costOf`, and a use counter,
-`countLocalUses`. The child traversal `foldChildren` is shared by `scanBody`,
-`isSafeExpr` and `countLocalUses`; `costOf` walks expressions separately.
+`countLocalUses`.
 
 @docs Oracle, analyze, safeSpecCount
 @docs isSafeCall, isSafeExpr
@@ -52,20 +53,22 @@ import Dict
 {-| The answers `analyze` computes for one graph: two sets of spec ids, for two
 different questions.
 
-`safeSpecs` holds the specs in which no `Debug` kernel was found, directly or
-through the global specs they mention, outside closure captures and function
-values passed in. Constructor and enumeration specs are in it. This set is
-sound for the `List.map` template only together with that template's own rule
-about arguments, as the `List.map` template licence did (removed by plans/eco-span-05).
+A spec in `safeSpecs` is one in which no `Debug` kernel was found, directly or
+through the global specs it mentions. Constructor and enumeration specs are in
+the set. It is not proof that a call reaches no `Debug` kernel: the captured
+expressions of a closure are not looked at, and neither is a function the spec
+gets as an argument or reads out of a value.
 
 `mergeableSpecs` holds the specs two structurally equal calls of which may
 become one value. It is computed in the same way but leaves out constructor
-and enumeration specs. Merging two constructions makes two allocations one, and
-equality compares by pointer before it compares contents, so two merged values
-holding `NaN` would compare equal where two separate ones do not.
+and enumeration specs, and so also the specs found to mention one, directly or
+through other specs. For constructors the reason is that one value can be told
+from two: a value that holds a `NaN` can compare equal to itself, and two built
+separately need not. Values built by a tuple, record or list expression are not left out.
 
-A spec id absent from either set is unsafe for that question, including the id
-of a `MonoExtern` or `MonoManagerLeaf` spec, which is never in either.
+A spec id absent from a set is unsafe for that question. The id of a `MonoExtern`
+or `MonoManagerLeaf` spec is in neither, nor is that of a spec found to mention
+one.
 
 -}
 type alias Oracle =
@@ -85,9 +88,9 @@ safeSpecCount oracle =
 -- KERNEL CALLS
 
 
-{-| Returns whether the kernel `name` in module `prefix.Kernel.home` may be
-merged, which is its `KernelFacts` row's `hoistable` fact, and `False` for an
-unlisted kernel.
+{-| Returns whether equal calls of the kernel `name` in module `prefix.Kernel.home`
+may be merged, as `KernelFacts.hoistableFor` answers, which is `False` for a
+kernel without a row.
 -}
 kernelCseSafe : Name -> Name -> Name -> Bool
 kernelCseSafe prefix home name =
@@ -101,10 +104,11 @@ kernelCseSafe prefix home name =
 {-| Builds the `Oracle` for a graph.
 
 A spec with a body starts in both sets when its body mentions no `Debug`
-kernel outside closure captures. A constructor or enumeration spec starts in
-`safeSpecs` only. Any other spec, and an empty slot in the graph, starts in
-neither. Each set is then reduced separately: a spec with a body is removed
-while any spec its body mentions is absent, until a full pass removes nothing.
+kernel, not counting the expressions its closures capture. A constructor or
+enumeration spec starts in `safeSpecs` only. Any other spec, and an empty slot in
+the graph, starts in neither. Each set is then reduced separately: a spec with a
+body is removed when a spec its body mentions, again not counting captures, is
+absent, until a full pass removes nothing.
 
 -}
 analyze : Mono.MonoGraph -> Oracle
@@ -223,12 +227,13 @@ bodyOf node =
             Nothing
 
 
-{-| Returns whether `root` mentions no `Debug` kernel, and the ids of the
-global specs it mentions, whether called or only referred to.
+{-| Returns whether `root` mentions no `Debug` kernel, and the ids of the global
+specs it mentions, whether called or only referred to. An id is listed once per
+mention.
 
-The walk stops collecting at the first `Debug` kernel, so the list is complete
-only when the verdict is `True`. Expressions inside a closure's captures are
-not visited, as `foldChildren` describes.
+The walk stops collecting at the first `Debug` kernel, so after a `False` the
+list can be incomplete. The expressions a closure captures are not visited, as
+`foldChildren` describes, so what they mention is in neither answer.
 
 -}
 scanBody : MonoExpr -> ( Bool, List Int )
@@ -257,12 +262,12 @@ scanBody root =
 
 {-| Returns whether an expression may be merged with a structurally equal one.
 
-Every kernel it mentions must be `hoistable` in `KernelFacts`, every global spec
+Each kernel it mentions must pass `KernelFacts.hoistableFor`, each global spec
 it mentions must be in the oracle's `mergeableSpecs`, and it must contain no
-closure and no tail call. Kernels inside a called global spec are not checked
-here; that spec's place in `mergeableSpecs` stands for them, and it records
-only that no `Debug` kernel was found in that spec or the global specs it
-mentions.
+closure and no tail call. Kernels inside a mentioned global spec are not checked
+here; that spec's place in `mergeableSpecs` stands for them, and it says nothing
+about kernels outside `Debug`. A call through a local variable is accepted
+whatever function the variable holds.
 
 -}
 isSafeExpr : Oracle -> MonoExpr -> Bool
@@ -345,8 +350,10 @@ costOf expr =
 {-| Returns the number of `MonoVarLocal` occurrences of `name` in `root`.
 
 Names are compared without regard to scope, so a reference to a different
-binding with the same name is counted too. References inside a closure's
-captures are not counted, as `foldChildren` describes.
+binding with the same name is counted too. Among the uses not counted are those in an
+expression a closure captures, the variable a `case` matches, and the root of a
+destructuring or decision-tree path. So 0 does not prove that the variable is
+unused.
 
 -}
 countLocalUses : Name -> MonoExpr -> Int
@@ -369,8 +376,8 @@ countLocalUses name root =
 
 {-| Folds `f` over the immediate sub-expressions of `expr`, left to right.
 
-A `case` contributes the expressions in its decider's inline leaves and then its
-branches. A `let` contributes the bound expression of its definition and then
+A `case` contributes the expressions in its decider's inline leaves and then the
+branches in its jump list. A `let` contributes the bound expression of its definition and then
 its body. A closure contributes only its body: the expressions it captures are
 not visited.
 
@@ -438,9 +445,9 @@ foldChildren f acc expr =
             List.foldl f acc (Mono.tupleToList items)
 
 
-{-| Folds `f` over the expressions in a decider's inline leaves, success branch
-before failure branch and tests before fallback. A jump leaf contributes
-nothing.
+{-| Folds `f` over the expressions in a decider's inline leaves, a `Chain`'s success
+side before its failure side and a `FanOut`'s edges before its fallback. A jump
+leaf contributes nothing.
 -}
 foldDecider : (MonoExpr -> a -> a) -> a -> Mono.Decider Mono.MonoChoice -> a
 foldDecider f acc decider =

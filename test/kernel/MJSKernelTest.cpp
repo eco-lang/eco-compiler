@@ -1,24 +1,38 @@
-/**
- * Unit tests of elm-explorations/linear-algebra's MJS kernel (elm-explorations-kernel/src/linear-algebra/
- * MJSExports.cpp; plans/eco-0.3.0-elm-explorations-03-linear-algebra-on-tensor.md, step 6).
- *
- * - Every one of the 86 exports is called once on fixed inputs and its result compared, bit for bit, with
- *   what the package's own MJS.js computes on node. The expected bits (`kExpected`) are the output of
- *       node test/kernel/mjs-reference.js
- *   which loads ~/.eco/<ver>/packages/elm-explorations/linear-algebra/1.0.3/src/Elm/Kernel/MJS.js; its
- *   inputs are `Inputs` below (keep the two in step). The three trigonometric kernels (makePerspective,
- *   makeRotate, rotate) are compared within 4 ulp instead (ruling M6: the C++ library's sin, cos and tan
- *   may differ from V8's in the last bit); every other result must be identical.
- * - The FMA canary: `m4x4inverse` of `Inputs::M`. Compiled with FMA contraction (clang's default where the
- *   target has FMA, e.g. -march=x86-64-v3), elements 7 and 10 of that inverse each change in the last bit
- *   (0x...9d0c -> 0x...9d0a, 0x...815d -> 0x...815c, checked 2026-12-16 with clang 14). The case pins node's
- *   bits, so it fails in any build that contracts MJSExports.cpp.
- * - Record slot orders: fields are laid out by name, so a Vec4 record's slot 0 is `w` and a Mat4 record's
- *   slot 4*(r-1)+(c-1) is m_rc; `fromRecord` reads a slot holding a boxed Float.
- * - Operands in PermanentSpace (a promoted CAF, as `Matrix4.identity` may be) are read like heap ones.
- * - Allocation (Design 8): kernels called 10^5 times under the smallest nursery, their operands moved by
- *   the collections their own allocations trigger.
- */
+// The native vector and matrix kernels of elm-explorations/linear-algebra must give the numbers that `MJS.js`, the
+// package's JavaScript kernel, gives. A formula that adds in another order, or that the compiler rounds differently,
+// may be wrong only in the last bits of its result, so most results are compared bit by bit.
+//
+// The expected bits are the table `kExpected`. It is the output of
+//
+//     node test/kernel/mjs-reference.js
+//
+// which runs the package's own `MJS.js` on the same operands. The script and this file each spell the operands out,
+// here in `Inputs`, `calls` and the constants between them, and the two must be kept the same by hand. A Vec2, Vec3 or
+// Vec4 is an F64 tensor of 2, 3 or 4 elements. A Mat4 is an F64 tensor of shape 4 by 4 that holds the matrix column by
+// column.
+//
+// What the cases check:
+//
+// - `test_every_export` calls each of the 86 kernels on one set of operands, and `m4x4inverse` on two more. The results
+//   must have the bits in the table, except those of `m4x4makePerspective`, `m4x4makeRotate` and `m4x4rotate`. These
+//   call the C++ library's tan, sin or cos, which may differ from JavaScript's, and may be up to 4 ulps away. An ulp is
+//   the distance from one double to the next.
+// - `test_fma_canary` compares the inverse of `Inputs::M` alone. A compiler may fuse a multiplication and an addition
+//   into one operation, FMA, that rounds once instead of twice. If every addition and subtraction of the inverse is
+//   fused, elements 7 and 10 are among those that change. Only a build whose target has FMA can fail in this way.
+// - `test_record_orders` checks which slot of a record holds which element. Slots are in the order of the field names,
+//   so slot 0 of a Vec4's record is `w`, and the record of a Mat4 holds the matrix row by row. It also checks that each
+//   `fromRecord` kernel reads a record in which one slot holds a boxed Float, a heap object of its own.
+// - `test_permanent_operands` passes operands that are in `PermanentSpace`, outside the collected heap. A top-level
+//   Elm constant such as `Matrix4.identity` may be there.
+// - `test_gc_during_use` makes 10^5 calls of `v3add`, then 10^5 rounds of `m4x4translate3`, `m4x4inverse` and
+//   `m4x4mul`, with a small nursery, so that collections run between uses of the operands.
+//
+// Every case opens a `G1SyntheticHeapScope`, inside which `validateListSlotKind` and `validateCanonicalKinds`, two
+// checks for boxed primitives, check nothing on the case's thread.
+//
+// Among what is not tested: NaN and infinite operands, a zero vector to normalize, and a parallel `up` in
+// `m4x4makeLookAt`. Only the first loop of `test_gc_during_use` checks that an operand moved.
 
 #include "MJSKernelTest.hpp"
 
@@ -49,14 +63,17 @@ namespace Export = Elm::Kernel::Export;
 
 namespace {
 
-// ---- The expected results: `node test/kernel/mjs-reference.js` (vectors and matrices in storage order,
-// records in slot order, Nothing as no element).
+// ---- The expected results
 
+/// The result that one call must have, as the bits of its doubles.
+///
+/// The elements of a vector or matrix are in storage order, and the fields of a record in slot order.
 struct Expected {
-    const char* name;
-    std::vector<uint64_t> bits;
+    const char* name;           ///< The key of the call in the map that `calls` returns.
+    std::vector<uint64_t> bits; ///< Empty for a result of `Nothing`.
 };
 
+/// The results that `MJS.js` gives, as `mjs-reference.js` prints them: one row for each call in `calls`.
 const Expected kExpected[] = {
     {"v2", {0x3fe6666666666666ULL, 0xbff4cccccccccccdULL}},
     {"v2getX", {0x3ff8000000000000ULL}},
@@ -148,28 +165,35 @@ const Expected kExpected[] = {
     {"m4x4makeBasis", {0x3ff8000000000000ULL, 0xc002000000000000ULL, 0x4009000000000000ULL, 0x0000000000000000ULL, 0x3fb999999999999aULL, 0x3fe6666666666666ULL, 0xbfd3333333333333ULL, 0x0000000000000000ULL, 0x3fc999999999999aULL, 0x3ff0000000000000ULL, 0x3fb999999999999aULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x3ff0000000000000ULL}},
 };
 
+/// Returns the bits of `d`.
 uint64_t bitsOf(double d) {
     uint64_t b;
     std::memcpy(&b, &d, 8);
     return b;
 }
 
+/// Returns `b` as `0x` and 16 hexadecimal digits.
 std::string hex(uint64_t b) {
     char buf[24];
     std::snprintf(buf, sizeof buf, "0x%016llx", static_cast<unsigned long long>(b));
     return buf;
 }
 
+/// Returns the heap word `p` in the form that kernels take. It is stale once a collection moves the object.
 HPtr hp(HPointer p) { return HPtr::fromHPointer(p); }
 
-// An F64 tensor of shape `dims` holding `xs`, built without the kernel under test.
+/// Returns a new F64 tensor of shape `dims` that holds `xs`, made without the kernels under test. It may collect.
+///
+/// `xs` must have as many elements as the product of `dims`, which is not checked.
 HPointer tensor(std::vector<i64> dims, const std::vector<double>& xs) {
     alloc::BlankTensor b = alloc::allocTensorBlank(TDT_F64, static_cast<u32>(dims.size()), dims.data());
     std::memcpy(b.data, xs.data(), xs.size() * 8);
     return b.hp;
 }
 
-// The elements of the F64 tensor `v`, after checking its shape.
+/// Returns the elements of the tensor `v`, and fails the case unless it is an F64 tensor of shape `dims`.
+///
+/// `v` must refer to a tensor. Nothing is allocated on the Elm heap.
 std::vector<double> elements(HPtr v, std::vector<i64> dims) {
     const ElmTensor* t = alloc::tensorOf(v.toHPointer());
     if (t->dtype != TDT_F64 || t->rank != dims.size()) TEST_FAIL("result: not an F64 tensor of the expected rank");
@@ -181,12 +205,16 @@ std::vector<double> elements(HPtr v, std::vector<i64> dims) {
     return out;
 }
 
+/// Returns the elements of the Vec2 `v`, as `elements` does.
 std::vector<double> v2(HPtr v) { return elements(v, {2}); }
+/// Returns the elements of the Vec3 `v`, as `elements` does.
 std::vector<double> v3(HPtr v) { return elements(v, {3}); }
+/// Returns the elements of the Vec4 `v`, as `elements` does.
 std::vector<double> v4(HPtr v) { return elements(v, {4}); }
+/// Returns the elements of the Mat4 `v`, column by column, as `elements` does.
 std::vector<double> m4(HPtr v) { return elements(v, {4, 4}); }
 
-// The slots of a record of `n` unboxed Floats.
+/// Returns the slots of the record `v`, and fails the case unless it has `n` slots that all hold raw, unboxed Floats.
 std::vector<double> recordSlots(HPtr v, u32 n) {
     const Record* r = static_cast<const Record*>(Export::toPtr(v.toBits()));
     if (!r || r->header.tag != Tag_Record || r->header.size != n) TEST_FAIL("result: not a record of the expected size");
@@ -198,35 +226,51 @@ std::vector<double> recordSlots(HPtr v, u32 n) {
     return out;
 }
 
-// The matrix inside a `Maybe Mat4`: none for Nothing.
+/// Returns the elements of the matrix inside `v`, a `Maybe Mat4`, or no elements if `v` is `Nothing`.
+///
+/// Any embedded constant is taken for `Nothing`. Fails the case if `v` is an object other than a `Just` with one boxed
+/// field, or if the tensor in that field, which must be one, is not a Mat4.
 std::vector<double> maybeM4(HPtr v) {
     void* p = Export::toPtr(v.toBits());
-    if (!p) return {};   // Nothing (the Empty constant)
+    if (!p) return {};
     const Custom* just = static_cast<const Custom*>(p);
     if (just->header.tag != Tag_Custom || just->ctor != 0 || just->header.size != 1 || customSlotKind(just, 0) != 0)
         TEST_FAIL("result: not Just with a boxed field");
     return m4(HPtr::fromHPointer(just->values[0].p));
 }
 
-// A record of unboxed Floats `xs` (slot order), the field `boxedSlot` (if any) holding a boxed Float.
+/// Returns a new record whose slots hold the Floats `xs`, in slot order. It may collect.
+///
+/// The Floats are raw, except that the one in slot `boxedSlot` is a boxed Float. No slot is boxed if it is negative.
 HPointer floatRecord(const std::vector<double>& xs, int boxedSlot = -1) {
     std::vector<Unboxable> values(xs.size());
     std::vector<u8> kinds(xs.size(), 2);
     for (size_t i = 0; i < xs.size(); i++) values[i].f = xs[i];
     if (boxedSlot >= 0) {
-        values[boxedSlot].p = alloc::allocFloat(xs[boxedSlot]);   // unit tests may box (BoxPolicy.hpp)
+        values[boxedSlot].p = alloc::allocFloat(xs[boxedSlot]);   // Allowed: the test program permits boxes.
         kinds[boxedSlot] = 0;
     }
     return alloc::record(values, kinds);
 }
 
-// ---- The inputs (mjs-reference.js), rooted for the life of a case.
+// ---- The operands
 
+/// The heap operands of the calls in `calls`, with the same values as those of `mjs-reference.js`.
+///
+/// Each operand is a root of the calling thread's heap from construction to destruction, so a collection updates the
+/// member when it moves the operand. An `Inputs` must not be copied, because the roots are the addresses of its operand
+/// members. The heap must not be reset while it exists.
+///
+/// The number in a name is that of the elements, and a `REC` is a record. `M` and `N` are matrices. `N` is affine, its
+/// last row being 0, 0, 0, 1, and `M` is not. The determinant of `SINGULAR` is 0, and that of `NEG_ZERO_DET` comes out
+/// as -0.
 struct Inputs {
     HPointer A2, B2, A3, B3, C3, A4, B4, M, N, SINGULAR, NEG_ZERO_DET, REC2, REC3, REC4, REC16;
-    RootSet& roots;
+    RootSet& roots; ///< The root set of the calling thread's heap, which must outlive this object.
 
+    /// Makes and roots the operands on the heap of the calling thread, which must already have been set up in `a`.
     explicit Inputs(Allocator& a) : roots(a.getRootSet()) {
+        // All are rooted first, because each allocation below may move the operands already made.
         for (HPointer* p : all()) {
             *p = alloc::unit();
             roots.addRoot(p);
@@ -242,10 +286,10 @@ struct Inputs {
         N = tensor({4, 4}, {0.9, -0.1, 0.33, 0, 0.2, 1.1, -0.7, 0, 0.45, 0.6, 1.3, 0, -2.5, 0.75, 3.1, 1});
         SINGULAR = tensor({4, 4}, {1, 2, 3, 4, 2, 4, 6, 8, 0.5, 0.25, 0.125, 1, 3, 1, 4, 1});
         NEG_ZERO_DET = tensor({4, 4}, {-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-        REC2 = floatRecord({0.1, -0.2});                 // x, y
-        REC3 = floatRecord({0.1, -0.2, 0.3});            // x, y, z
-        REC4 = floatRecord({0.4, 0.1, -0.2, 0.3});       // w, x, y, z
-        std::vector<double> m16;                         // m11, m12, ..., m44: m_rc = 10r + c + 0.5
+        REC2 = floatRecord({0.1, -0.2});                 // Slots x, y.
+        REC3 = floatRecord({0.1, -0.2, 0.3});            // Slots x, y, z.
+        REC4 = floatRecord({0.4, 0.1, -0.2, 0.3});       // Slots w, x, y, z.
+        std::vector<double> m16;                         // Row by row; row r, column c holds 10r + c + 0.5.
         for (int r = 1; r <= 4; r++)
             for (int c = 1; c <= 4; c++) m16.push_back(10 * r + c + 0.5);
         REC16 = floatRecord(m16);
@@ -253,16 +297,24 @@ struct Inputs {
     ~Inputs() {
         for (HPointer* p : all()) roots.removeRoot(p);
     }
+    /// Returns the addresses of the operand members, valid for the life of this object.
     std::vector<HPointer*> all() {
         return {&A2, &B2, &A3, &B3, &C3, &A4, &B4, &M, &N, &SINGULAR, &NEG_ZERO_DET, &REC2, &REC3, &REC4, &REC16};
     }
 };
 
+/// Float operands that several calls share: `k` is a scale factor. The others are elements, or amounts for each axis.
 const double k = 0.3, x = 0.7, y = -1.3, z = 2.9, w = 0.11;
+/// The planes of `makeFrustum` and `makeOrtho`, in the order of their parameters: left, right, bottom, top, near, far.
 const double FR[6] = {-1.1, 1.3, -0.7, 0.9, 0.5, 100.25};
 
-// Each case's call, by the name of its `kExpected` row. The operands are read through the roots at the
-// call, and each result is read before anything else allocates.
+/// Returns one function for each row of `kExpected`, by the row's name. It calls a kernel and returns the elements of
+/// the result.
+///
+/// The functions refer to `in`, which must outlive them. Those that return one number also refer to the local `f`,
+/// which is gone by the time they are called. `f` captures nothing, so it has no state to read. Each function reads its
+/// heap operands from `in` when it is called, so collections between calls do no harm, and reads its result before
+/// anything else is allocated on the Elm heap.
 std::map<std::string, std::function<std::vector<double>()>> calls(Inputs& in) {
     std::map<std::string, std::function<std::vector<double>()>> c;
     auto f = [](double d) { return std::vector<double>{d}; };
@@ -360,11 +412,14 @@ std::map<std::string, std::function<std::vector<double>()>> calls(Inputs& in) {
     return c;
 }
 
+/// Returns whether `name` is a row whose kernel calls tan, sin or cos, and so is compared within 4 ulps.
 bool isTrig(const std::string& name) {
     return name == "m4x4makePerspective" || name == "m4x4makeRotate" || name == "m4x4rotate";
 }
 
-// The distance in ulps between two finite doubles of the same sign (or both zero).
+/// Returns how many doubles apart `a` and `b` are, or `UINT64_MAX` if their signs differ. It is 0 for 0 and -0.
+///
+/// Neither should be NaN, for which the number means nothing.
 uint64_t ulps(double a, double b) {
     if (a == b) return 0;
     if (std::signbit(a) != std::signbit(b)) return UINT64_MAX;
@@ -372,7 +427,13 @@ uint64_t ulps(double a, double b) {
     return x > y ? x - y : y - x;
 }
 
-// Runs the cases `names` (all when empty) and fails with every mismatch.
+/// Makes the calls of the rows `names`, or of all rows if `names` is empty, on a newly reset heap, and compares each
+/// result with the row.
+///
+/// Fails the case after the last row with a list of the elements that differ, or, for a result of another length, the
+/// two lengths. A result that its function in `calls` rejects, such as a tensor of another shape, or a row that has no
+/// function there, fails the case at once, without the list. The case also fails if no row was run. A name in `names`
+/// without a row is ignored as long as another has one.
 void runCases(const std::vector<std::string>& names) {
     Allocator& a = initAllocator();
     Inputs in(a);
@@ -403,16 +464,21 @@ void runCases(const std::vector<std::string>& names) {
     if (!failures.empty()) TEST_FAIL("results differ from MJS.js on node:\n" + failures);
 }
 
-// ---- Cases
+// ---- The cases
 
+/// Checks all the rows of `kExpected`, and that there are 88 of them.
 void test_every_export() { G1SyntheticHeapScope g1Synthetic;
-    // 86 kernels, 88 rows: m4x4inverse has three (Just, a singular matrix, a det of -0).
+    // One row for each of the 86 kernels, and two more for `m4x4inverse`: a determinant of 0, and one of -0.
     TEST_ASSERT(sizeof(kExpected) / sizeof(kExpected[0]) == 88);
     runCases({});
 }
 
+/// Checks that `m4x4inverse` of `Inputs::M` has the bits of its row in `kExpected`, and that the row itself has the
+/// expected bits in elements 7 and 10.
+///
+/// The check of the row guards against a table made again from fused arithmetic. The kernel is compiled with fusing
+/// turned off. The case is there to fail if that setting is lost and the compiler fuses.
 void test_fma_canary() { G1SyntheticHeapScope g1Synthetic;
-    // The two elements a contracted build gets wrong (see the file comment), checked by name too.
     const Expected* e = nullptr;
     for (const Expected& x : kExpected)
         if (std::string(x.name) == "m4x4inverse") e = &x;
@@ -421,15 +487,18 @@ void test_fma_canary() { G1SyntheticHeapScope g1Synthetic;
     runCases({"m4x4inverse"});
 }
 
+/// Checks the slot orders of the Vec4 and Mat4 records, that `m4x4fromRecord` undoes `m4x4toRecord`, and that the four
+/// `fromRecord` kernels read a boxed Float in one slot.
+///
+/// Of the Mat4 with a boxed slot, only the element from that slot is checked.
 void test_record_orders() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
-    // Vec4: slots w, x, y, z.
     HPointer v = tensor({4}, {1, 2, 3, 4});
     roots.addRoot(&v);
     std::vector<double> s = recordSlots(Elm_Kernel_MJS_v4toRecord(hp(v)), 4);
     TEST_ASSERT(s == (std::vector<double>{4, 1, 2, 3}));
-    // Mat4: element e = 4*(c-1) + (r-1) holds 100 + e, so m_rc is at slot 4*(r-1) + (c-1).
+    // Each element of the matrix holds 100 plus its place in storage, which is column by column.
     std::vector<double> xs;
     for (int e = 0; e < 16; e++) xs.push_back(100 + e);
     HPointer m = tensor({4, 4}, xs);
@@ -437,11 +506,10 @@ void test_record_orders() { G1SyntheticHeapScope g1Synthetic;
     s = recordSlots(Elm_Kernel_MJS_m4x4toRecord(hp(m)), 16);
     for (int r = 1; r <= 4; r++)
         for (int c = 1; c <= 4; c++) TEST_ASSERT(s[4 * (r - 1) + (c - 1)] == 100 + 4 * (c - 1) + (r - 1));
-    // toRecord then fromRecord is the identity.
     HPointer rec = Elm_Kernel_MJS_m4x4toRecord(hp(m)).toHPointer();
     roots.addRoot(&rec);
     TEST_ASSERT(m4(Elm_Kernel_MJS_m4x4fromRecord(hp(rec))) == xs);
-    // fromRecord reads a boxed Float slot: x of a Vec2, w of a Vec4, z of a Vec3, m32 of a Mat4.
+    // The boxed slots are x of the Vec2, z of the Vec3, w of the Vec4, and m32, row 3 and column 2, of the Mat4.
     HPointer r2 = floatRecord({0.5, -0.25}, 0);
     roots.addRoot(&r2);
     TEST_ASSERT(v2(Elm_Kernel_MJS_v2fromRecord(hp(r2))) == (std::vector<double>{0.5, -0.25}));
@@ -453,17 +521,21 @@ void test_record_orders() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(v4(Elm_Kernel_MJS_v4fromRecord(hp(r4))) == (std::vector<double>{1, 2, 3, 9}));
     std::vector<double> m16;
     for (int i = 0; i < 16; i++) m16.push_back(i + 0.5);
-    HPointer r16 = floatRecord(m16, 4 * 2 + 1);   // m32
+    HPointer r16 = floatRecord(m16, 4 * 2 + 1);   // Row by row.
     roots.addRoot(&r16);
     const std::vector<double> got = m4(Elm_Kernel_MJS_m4x4fromRecord(hp(r16)));
-    TEST_ASSERT(got[4 * 1 + 2] == 9.5);   // m32: column 2, row 3
+    TEST_ASSERT(got[4 * 1 + 2] == 9.5);   // Column by column.
     for (HPointer* p : {&v, &m, &rec, &r2, &r3, &r4, &r16}) roots.removeRoot(p);
 }
 
+/// Checks that `v3getZ`, `v3mul4x4` and `m4x4mul` give the right results for operands in `PermanentSpace`.
+///
+/// The operands get there through `eco_caf_promote`, and the case checks that they did. It therefore fails if the
+/// environment variable `ECO_CAF_PERMANENT` turns promotion off.
 void test_permanent_operands() { G1SyntheticHeapScope g1Synthetic;
     Allocator& a = initAllocator();
     RootSet& roots = a.getRootSet();
-    // A promoted CAF (Matrix4.identity may be one) lives in PermanentSpace; kernels read it in place.
+    // Static, because `eco_caf_promote` may make the slot a root, which outlives this function.
     static uint64_t slot3 = 0, slot16 = 0;
     HPointer v = tensor({3}, {1.5, -2.25, 3.125});
     roots.addRoot(&v);
@@ -482,12 +554,16 @@ void test_permanent_operands() { G1SyntheticHeapScope g1Synthetic;
     roots.removeRoot(&id);
 }
 
+/// Checks the results of two loops of 10^5 rounds under a nursery of the smallest size `scaledHeapConfig` gives.
+///
+/// The first loop adds a rooted vector to a sum, which must come out exact, and the vector must have moved by the end.
+/// The second moves a matrix along x by 1 in each round, inverts another matrix, and multiplies the first by the
+/// identity. It checks the x translation of each inverse, and three elements of the final matrix.
 void test_gc_during_use() { G1SyntheticHeapScope g1Synthetic;
-    Allocator& a = initAllocator(scaledHeapConfig(0));   // the smallest nursery
+    Allocator& a = initAllocator(scaledHeapConfig(0));
     RootSet& roots = a.getRootSet();
     constexpr int kIterations = 100000;
 
-    // acc := v3add acc b, 10^5 times: 48-byte results, many minor collections.
     HPointer acc = tensor({3}, {0, 0, 0});
     roots.addRoot(&acc);
     HPointer b = tensor({3}, {0.5, -1, 0.25});
@@ -500,11 +576,9 @@ void test_gc_during_use() { G1SyntheticHeapScope g1Synthetic;
         want[1] = want[1] + -1;
         want[2] = want[2] + 0.25;
     }
-    TEST_ASSERT(a.resolve(b) != b0);   // the operand moved: collections ran during the loop
+    TEST_ASSERT(a.resolve(b) != b0);   // Different only if a collection ran.
     TEST_ASSERT(v3(hp(acc)) == (std::vector<double>{want[0], want[1], want[2]}));
 
-    // m := translate3 1 0 0 m and m := the inverse inside Just of a translation, with a rooted matrix
-    // operand: 144-byte tensors and the Just around them.
     HPointer m = Elm_Kernel_MJS_m4x4identity().toHPointer();
     roots.addRoot(&m);
     HPointer t = Elm_Kernel_MJS_m4x4makeTranslate3(2, 0, 0).toHPointer();

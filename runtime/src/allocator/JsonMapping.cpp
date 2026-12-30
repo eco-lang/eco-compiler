@@ -1,9 +1,3 @@
-//===- JsonMapping.cpp - JSON forms built at run time, and Json.Auto's mapping -===//
-//
-// See JsonMapping.hpp.
-//
-//===----------------------------------------------------------------------===//
-
 #include "JsonMapping.hpp"
 
 #include "Crc32c.hpp"
@@ -31,16 +25,18 @@ HPointer makeFloat(f64 v) {
 
 namespace {
 
-// An ElmArray of the `n` rooted slots of `s` from `from`. A GC point; `s` is read after it.
+/// Returns an ElmArray of the `n` words in `s` from slot `from` on. A GC point.
 HPointer elmArrayOfSlots(alloc::RootedSlots& s, size_t from, size_t n) {
     HPointer arr = alloc::allocArray(n);
     ElmArray* a = static_cast<ElmArray*>(Allocator::resolveFast(arr));
+    // `s` is read only now, because the allocation may have updated its slots.
     for (size_t i = 0; i < n; ++i) a->elements[i].p = s[from + i];
     a->length = static_cast<u32>(n);
     return arr;
 }
 
-// A Custom of ctor `ctor` with two boxed fields, rooted across the allocation.
+/// Returns a `Custom` with the tag `ctor` and the boxed fields `a` and `b`. A GC point; the function roots `a` and `b`
+/// itself.
 HPointer custom2(u16 ctor, HPointer a, HPointer b) {
     uint64_t roots[2] = {hpBits(a), hpBits(b)};
     Custom* obj = static_cast<Custom*>(eco_alloc_with_roots(Tag_Custom, wideByteSize(Tag_Custom, 2), roots, 2, 0x3));
@@ -81,7 +77,7 @@ HPointer buildObjectForm(alloc::RootedSlots& s, size_t from, size_t m) {
 HPointer buildObjectFormWithKeys(HPointer keys, HPointer values) { return custom2(kObject, keys, values); }
 
 HPointer makeView(uint32_t typeId, HPointer payload) {
-    // Slot 0 the type id (an unboxed Int), slot 1 the payload, rooted across the allocation.
+    // The mask marks only the payload as a root: slot 0, the type id, is a raw Int.
     uint64_t roots[2] = {static_cast<uint64_t>(typeId), hpBits(payload)};
     Custom* obj = static_cast<Custom*>(eco_alloc_with_roots(Tag_Custom, wideByteSize(Tag_Custom, 2), roots, 2, 0x2));
     obj->ctor = kView;
@@ -95,7 +91,9 @@ HPointer makeView(uint32_t typeId, HPointer payload) {
 
 namespace {
 
-// Calls `f(unit)` for each UTF-16 unit of `s`.
+/// Calls `f` with each UTF-16 unit of `s`, a `u16`, in order. `f` must not run a GC point.
+///
+/// UTF-8 text must be well formed; nothing here checks it. No byte past its end is read in any case.
 template <class F>
 void forEachUnit(const Str& s, F&& f) {
     switch (s.form) {
@@ -231,12 +229,14 @@ int strCompare(const Str& a, const Str& b) {
 
 namespace {
 
+/// Returns the node of a null.
 Node scalarNull() {
     Node n;
     n.kind = NodeKind::Null;
     return n;
 }
 
+/// Returns the node of the string `s`.
 Node scalarString(const Str& s) {
     Node n;
     n.kind = NodeKind::String;
@@ -245,9 +245,14 @@ Node scalarString(const Str& s) {
     return n;
 }
 
-// The text of the sentinel for the type `id`, kept for the life of the thread so a node may point at it. The cache
-// is on the heap behind a thread_local pointer, to keep static TLS small (test/scripts/check-static-tls.sh).
+/// Returns the text in the sentinel for the type `id`. It is good for as long as the calling thread runs, so a node may
+/// point to it.
+///
+/// Each thread keeps the texts it has made, by type id, and does not make one again when another type graph is
+/// registered.
 const char* sentinelText(uint32_t id) {
+    // Only a pointer to the map is thread-local, because a program that is loaded as a shared library has little room
+    // for thread-local storage.
     static thread_local std::unique_ptr<std::unordered_map<uint32_t, std::string>> cachePtr;
     if (!cachePtr) cachePtr = std::make_unique<std::unordered_map<uint32_t, std::string>>();
     std::unordered_map<uint32_t, std::string>& cache = *cachePtr;
@@ -260,6 +265,7 @@ const char* sentinelText(uint32_t id) {
     return it->second.c_str();
 }
 
+/// Returns the node of the sentinel for the type of `s`.
 Node sentinel(const tg::Slot& s) {
     Node n;
     n.src = Node::Src::Sentinel;
@@ -268,6 +274,7 @@ Node sentinel(const tg::Slot& s) {
     return n;
 }
 
+/// Returns a node of the kind `kind`, an array or object, whose contents are in `s` in the way that `src` says.
 Node container(Node::Src src, NodeKind kind, const tg::Slot& s) {
     Node n;
     n.src = src;
@@ -276,6 +283,7 @@ Node container(Node::Src src, NodeKind kind, const tg::Slot& s) {
     return n;
 }
 
+/// Returns whether `type` is the primitive type `k`. False for an id that is not `tg::valid`.
 bool isPrim(uint32_t type, EcoPrimKind k) {
     if (!tg::valid(type)) return false;
     const EcoTypeInfo& t = tg::info(type);
@@ -303,6 +311,8 @@ uint32_t maybePayloadType(uint32_t id) {
 
 namespace {
 
+/// Returns the node of `s`, whose type must be `Primitive`. An Int, Float or Char may be raw or in a box, as the kind
+/// of `s` says.
 Node primNode(const tg::Slot& s) {
     Node n;
     switch (tg::info(s.type).data.primitive.prim_kind) {
@@ -623,10 +633,12 @@ bool equal(uint64_t a, uint64_t b, bool (*other)(uint64_t, uint64_t)) {
     return true;
 }
 
-// ---- Materialising (allocating) ---------------------------------------------------------------------------
+// ---- Building Values from nodes ---------------------------------------------------------------------------
 
 namespace {
 
+/// Returns the String that holds `s`: the word itself for the form `Word`, and otherwise one made from the text or
+/// code point. It may collect.
 HPointer stringOf(const Str& s) {
     switch (s.form) {
     case Str::Form::Word: return hpFromBits(s.word);
@@ -636,6 +648,7 @@ HPointer stringOf(const Str& s) {
     return alloc::emptyString();
 }
 
+/// Returns the sentinel for the type `type` as a plain object. A GC point.
 HPointer sentinelObject(uint32_t type) {
     alloc::RootedSlots s(4);
     s.push(alloc::allocStringFromUTF8(sentinelText(type)));
@@ -643,9 +656,11 @@ HPointer sentinelObject(uint32_t type) {
     return buildObjectForm(s, 0, 1);
 }
 
+/// Returns the array or object node `n` as a plain form whose children are the Values that `materialize` gives. The
+/// members of an object are in the order JavaScript lists them. A GC point.
 HPointer materializeLevel(const Node& n);
 
-// The Value of the node `n`, whose words are current. A GC point.
+/// Returns the Value of `n`, as `valueOf` does.
 HPointer materialize(const Node& n) {
     switch (n.src) {
     case Node::Src::Word: return hpFromBits(n.word);
@@ -666,20 +681,24 @@ HPointer materialize(const Node& n) {
     }
 }
 
-// A child read by a cursor, with the indices of its heap words in a rooted buffer, so it can be brought up to
-// date after an allocation.
+/// A child that a cursor has returned, with what is needed to bring it up to date after a GC point: the places of its
+/// heap words in a rooted buffer.
 struct Saved {
     Str key;
     Node node;
+    // The indices in the buffer of the words of `key`, `node.word`, `node.slot` and `node.slot2`. `SIZE_MAX` means that
+    // the word is not in the buffer, because it is absent or cannot go stale.
     size_t rKey = SIZE_MAX, rWord = SIZE_MAX, rSlot = SIZE_MAX, rSlot2 = SIZE_MAX;
 };
 
+/// Appends the word `w`, which must be current, to `roots`, and returns its index there.
 size_t rootWord(alloc::RootedSlots& roots, uint64_t w) {
     roots.push(hpFromBits(w));
     return roots.size() - 1;
 }
 
-// The one level of the array or object node `n`, as a plain form. A GC point.
+// The children are all read, and their words rooted, before anything is allocated on the Elm heap, because the cursor
+// would not survive a GC point. Each child is then brought up to date just before it is used.
 HPointer materializeLevel(const Node& n) {
     std::vector<Saved> kids;
     alloc::RootedSlots roots(16);
@@ -719,7 +738,8 @@ HPointer materializeLevel(const Node& n) {
         refresh(s);
         out.push(stringOf(s.key));
     }
-    // JavaScript's member order: array-index keys first (a Dict with String keys may have them).
+    // The members are in the cursor's order so far. JavaScript's differs only if a key is an array index, as a Dict's
+    // may be. No key is present twice, so each has an id of its own.
     std::vector<uint64_t> index(m);
     std::vector<uint32_t> ids(m), keyFrom, valueFrom;
     bool anyIndex = false;
@@ -744,17 +764,18 @@ HPointer materializeLevel(const Node& n) {
 
 HPointer valueOf(const Node& n) { return materialize(n); }
 
-// Whether `s`, of a List, tuple or record type, is a JSON array or object whatever its value, and so its view: the
-// answer `nodeOfSlot` and `materialize` give, without building a Node and a tg::View for it. A List is never
-// peeled; a tuple or record passes the shape test `tg::view` makes (failing it, the general path writes the
-// sentinel). Such types carry no builtin kind and no opaque flag; both are tested anyway.
+/// Returns whether `s` can be made a JSON view at once: true only if `nodeOfSlot` would give a `Typed` node with the
+/// slot `s` itself.
+///
+/// It is a shortcut past the general path for Lists, tuples and records, and makes the same tests of their shape as
+/// `tg::view`. False means that the general path must decide.
 static bool viewsAtOnce(const tg::Slot& s) {
     if (!tg::valid(s.type)) return false;
     const EcoTypeInfo& t = tg::info(s.type);
     if (t.kind != EcoTypeKind::List && t.kind != EcoTypeKind::Tuple && t.kind != EcoTypeKind::Record) return false;
     if (tg::builtinOf(s.type) != EcoBuiltin::None || tg::isOpaque(s.type)) return false;
     if (t.kind == EcoTypeKind::List) return true;
-    if (t.kind == EcoTypeKind::Record && isConstantBits(s.bits)) return true;  // the empty record
+    if (t.kind == EcoTypeKind::Record && isConstantBits(s.bits)) return true;  // The empty record.
     if (s.kind != 0 || s.bits == 0 || isConstantBits(s.bits)) return false;
     const u32 tag = getHeader(Allocator::resolveFast(hpFromBits(s.bits)))->tag;
     if (t.kind == EcoTypeKind::Record) return tag == Tag_Record;

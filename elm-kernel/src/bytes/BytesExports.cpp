@@ -1,28 +1,29 @@
 //===- BytesExports.cpp - C-linkage exports for Bytes module ---------------===//
 //
-// The elm/bytes kernel functions that compiled Elm code calls, over the runtime's ByteBuffer values.
-// They are the path taken where the compiler's bytes fusion does not apply.
+// The compiler can turn many elm/bytes encoders and decoders into code that reads or writes the bytes directly, which
+// is called bytes fusion. The rest are ordinary Elm values that must be interpreted when the program runs, and this
+// file does that for native programs. It implements the Bytes functions declared in `KernelExports.h`, which states
+// their contracts, and the two functions of `allocator/ElmBytesRuntime.h` with which fused code writes the parts of an
+// encoder that were not fused.
 //
-// Encoding is in two steps. The `write_*` functions build nodes of an encoder tree, a
-// `Bytes.Encode.Encoder` value: a Custom whose ctor is an `EncoderTag` and whose fields have the
-// layout of the matching Elm constructor, so a tree built here and one built by Elm code are read
-// the same way. `encode` then sizes the tree, allocates one buffer of that size, and writes the tree
-// into it without allocating again. Sizing is cheap because a sequence node and a String node carry
-// their byte width in field 0.
+// An encoder is a tree: a value of the Elm type `Bytes.Encode.Encoder`, whose nodes are numbers, Strings, Bytes and
+// sequences of encoders. Each node is a Custom object, and its constructor index is an `EncoderTag`. Elm code builds
+// nodes with the constructors of that type, and the `write_*` functions here build nodes of the same layout, so both
+// are read the same way. Encoding first asks the root for its size in bytes, then allocates one buffer of that size
+// and writes the tree into it without allocating on the Elm heap again. The size is found without a walk, because a
+// sequence node and a String node hold theirs in field 0.
 //
-// Decoding runs a decoder closure over `(bytes, 0)`. Each primitive read takes the buffer and an
-// offset, and returns `Tuple2(newOffset, value)`, the offset first. A read that fails (past the end,
-// a negative offset or length, or malformed UTF-8 for `read_string`), and `Bytes.Decode.fail`, do not
-// return: they throw `Elm::BytesDecodeFailure`, which only `decode` catches, turning the whole decode
-// into Nothing.
+// A decoder is a closure that takes the Bytes and an offset, and returns `Tuple2(newOffset, value)`, the offset first.
+// `decode` applies one at offset 0. A read that fails does not return: it throws `Elm::BytesDecodeFailure`, as
+// `Bytes.Decode.fail` does, and the nearest enclosing `decode` catches it and returns Nothing. So no Elm code between
+// the two has to test for failure.
 //
-// Endianness arrives in two forms. A read's `isLE` is a Bool, True meaning little-endian. An encoder
-// node holds an `Endianness` value, whose ctor 0 is `LE` and 1 is `BE`.
+// Endianness arrives in two forms. The `isLE` of a read is a Bool, True for little-endian. The encoder node of a
+// multi-byte number holds a value of the Elm type `Endianness`, whose constructor 0 is `LE` and 1 is `BE`.
 //
-// Pointers into the heap taken here, such as a `ByteBufferView` or `U16View`, stay valid only until
-// the next allocation, which may move the object. Every function either finishes with them before it
-// allocates, roots the handle across the allocation and resolves it again afterwards, or hands the
-// bytes to a callee that copies them before it allocates.
+// A pointer into a heap object, such as the `data` of a `ByteBufferView`, may be stale after an allocation on the Elm
+// heap, which may move the object. The functions here finish with such a pointer before they allocate, or find it
+// again afterwards from a rooted word.
 //
 //===----------------------------------------------------------------------===//
 
@@ -40,15 +41,17 @@
 #include <cstdlib>
 #include <cstring>
 
-// The byte swaps of the reads and writes below turn little-endian host words into big-endian bytes and back.
+// The reads and writes below copy a number's bytes as the host holds them, and swap them only for big-endian data.
+// That is right only on a little-endian host.
 static_assert(std::endian::native == std::endian::little,
               "Eco assumes a little-endian host (Bytes swaps, HPointer layout)");
 
-// The runtime's `elm_bytebuffer_len`, declared in `allocator/ElmBytesRuntime.h` with an `HPtr`
-// parameter, here with its bits.
+// `allocator/ElmBytesRuntime.h` owns this function and its contract, and declares it with an `HPtr` parameter. Here
+// the parameter is the bits of that `HPtr`.
 extern "C" uint32_t elm_bytebuffer_len(uint64_t bb);
 
-// Runtime functions this file calls, declared here rather than through their headers.
+// These repeat declarations of `allocator/RuntimeExports.h`, which states the contracts. Only
+// `eco_apply_closure_typed` is called here.
 namespace Elm { struct EvalParamLayout; }
 extern "C" HPtr eco_apply_closure_typed(HPtr closure_hptr, int64_t* typed_args,
                                         uint32_t num_args,
@@ -63,8 +66,10 @@ using namespace Elm::Kernel;
 // ============================================================================
 // Helpers
 // ============================================================================
+//
+// The `make...` functions here and below return the word of the object they allocate. The word is not rooted.
 
-/// Returns whether `isLE`, the word of a Bool, is True, which a read takes to mean little-endian.
+/// Returns whether `isLE`, the word of a Bool, is True, which asks a read for little-endian order.
 static bool isLittleEndian(uint64_t isLE) {
     return Elm::boolValueBits(isLE) != 0;
 }
@@ -91,38 +96,36 @@ static uint64_t makeTuple2_if(int64_t a, double b) {
     return Export::encode(Allocator::instance().wrap(t));
 }
 
-/// Allocates and returns `Tuple2(a, b)` with `a` an unboxed Int and `b` boxed. `b` is rooted across
-/// the allocation.
+/// Allocates and returns `Tuple2(a, b)` with `a` an unboxed Int and `b` boxed. `b` is rooted across the allocation.
 static uint64_t makeTuple2_ip(int64_t a, HPointer b) {
-    // Only slot 1, `b`, is marked as an HPointer.
+    // The mask 0x2 marks only slot 1, `b`, as an HPointer.
     uint64_t roots[2] = { static_cast<uint64_t>(a), 0 };
     std::memcpy(&roots[1], &b, sizeof(b));
     Tuple2* t = static_cast<Tuple2*>(
         eco_alloc_with_roots(Tag_Tuple2, sizeof(Tuple2), roots, 2, 0x2));
     std::memcpy(&b, &roots[1], sizeof(b));
-    t->header.unboxed = 1;  // only field a unboxed
+    t->header.unboxed = 1;  // slot 0 Int (01) + slot 1 boxed (00)
     t->a.i = a;
     t->b.p = b;
     return Export::encode(Allocator::instance().wrap(t));
 }
 
-/// Returns a read-only view of the bytes of `bytes`, the word of a Bytes value in any of its forms,
-/// so that `data[i]` is byte `i` whether the value is a flat buffer, a large one or a slice. The empty
-/// Bytes, an embedded constant, gives a null `data` and a length of 0.
+/// Returns a view of the bytes of the Bytes value whose word is `bytes`, whether it is stored flat, large or as a
+/// slice. The empty Bytes, an embedded constant, gives a null `data` and a length of 0.
 ///
-/// The view is valid until the next allocation.
+/// The view must not be used after an allocation on the Elm heap.
 static alloc::ByteBufferView resolveByteBufferView(uint64_t bytes) {
     return alloc::byteBufferView(alloc::resolveBytesOrNull(Export::decode(bytes)));
 }
 
 // ============================================================================
-// Encoder tree walker for non-fused Bytes.Encode.encode fallback
+// Encoder trees
 // ============================================================================
 
-/// The ctor of each kind of encoder-tree node.
+/// The kind of an encoder node, which is its constructor index.
 ///
-/// The values are the declaration order of the constructors of the Elm `Encoder` type, and must
-/// match it, since Elm code builds nodes too.
+/// The values are the positions of the constructors in the declaration of the Elm type `Bytes.Encode.Encoder`. Elm
+/// code builds nodes too, so they must stay the same as that declaration. The compiler does not check it.
 enum EncoderTag : u16 {
     ENC_I8   = 0,
     ENC_I16  = 1,
@@ -137,20 +140,19 @@ enum EncoderTag : u16 {
     ENC_BYTES = 10,
 };
 
-/// Returns whether `endianness`, an `Endianness` value, is `BE`, ctor 1.
+/// Returns whether `endianness`, a value of the Elm type `Endianness`, is `BE`.
 ///
-/// Both constructors have no fields, so the value is a null-cons word holding the ctor, not a heap
-/// object, and is read without resolving anything.
+/// Neither constructor of that type has fields, so the value is not a heap object: its word holds the constructor
+/// index, 0 for `LE` and 1 for `BE`.
 static bool endiannessHPointerToBool(HPointer endianness) {
     return nullConsTagBits(hpBits(endianness)) == 1;
 }
 
-/// Returns the number of bytes `writeEncoder` writes for the encoder node `c`, or 0 for an unknown
-/// ctor.
+/// Returns the number of bytes that `writeEncoder` writes for the encoder node `c`, or 0 if its constructor index is
+/// not an `EncoderTag`. `c` must not be null.
 ///
-/// The cost does not depend on the size of the tree. A sequence node (`Seq Int (List Encoder)`) and a
-/// String node (`Utf8 Int String`) carry their width in field 0, and a Bytes node's width is the
-/// length of its buffer. Does not allocate.
+/// The tree below `c` is not walked. A sequence node, `Seq Int (List Encoder)`, and a String node, `Utf8 Int String`,
+/// hold their size in field 0, which is trusted. Does not allocate.
 static size_t encoderSize(Custom* c) {
     switch (c->ctor) {
         case ENC_I8:   return 1;
@@ -171,15 +173,18 @@ static size_t encoderSize(Custom* c) {
     }
 }
 
-/// Writes the bytes of the encoder tree `encoder` into `buf`, starting at `offset`, and advances
-/// `offset` past them. An unknown ctor writes nothing.
+/// Writes the bytes of the encoder tree `encoder` into `buf`, starting at `offset`, and advances `offset` past them. A
+/// node whose constructor index is not an `EncoderTag` writes nothing.
 ///
-/// `buf` must have room for `encoderSize(encoder)` bytes from `offset`. Does not allocate, so `buf`
-/// and `encoder` stay valid throughout.
+/// Neither pointer may be null, except that `buf` may be if there is nothing to write. `buf` must have room for
+/// `encoderSize(encoder)` bytes from `offset`, which is not checked. A surrogate that is not part of a high-low pair
+/// is written as three bytes, which are not valid UTF-8. Calls itself for each element of a sequence, so the depth of
+/// the C++ stack grows with the nesting of sequences.
+///
+/// Does not allocate on the Elm heap, so `buf` and `encoder` may point into it.
 static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
 
-    // For the multi-byte numbers field 0 is the `Endianness` (a boxed slot holding a null-cons word)
-    // and field 1 is the unboxed Int or Float.
+    // In the node of a multi-byte number, field 0 is the `Endianness` and field 1 the unboxed Int or Float.
     switch (encoder->ctor) {
         case ENC_I8:
         case ENC_U8: {
@@ -225,7 +230,6 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
             break;
         }
         case ENC_SEQ: {
-            // ListCursor walks the list without allocating.
             for (alloc::ListCursor l(encoder->values[1].p); !l.done(); l.next()) {
                 void* subPtr = Allocator::resolveFast(l.current().p);
                 writeEncoder(static_cast<Custom*>(subPtr), buf, offset);
@@ -233,14 +237,13 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
             break;
         }
         case ENC_UTF8: {
-            // The empty String is an embedded constant, which cannot be resolved, and has nothing to
-            // write.
+            // The empty String is an embedded constant, which must not be resolved.
             if (alloc::isEmptyString(encoder->values[1].p)) {
                 break;
             }
             void* strPtr = Allocator::resolveFast(encoder->values[1].p);
 
-            // A UTF-8 form holds only ASCII, so its bytes are already the encoding.
+            // A String stored as UTF-8 holds only ASCII, so its bytes are already the encoding.
             if (Elm::StringOps::isUtf8(strPtr)) {
                 auto pr = Elm::StringOps::utf8Bytes(strPtr);
                 std::memcpy(buf + offset, pr.first, pr.second);
@@ -248,9 +251,9 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
                 break;
             }
 
-            // A flat leaf is read in place; nothing below allocates, so `chars` stays valid. Any
-            // other form is copied out once with toStdU16String. A surrogate that is not part of a
-            // high-low pair is written as a three-byte sequence.
+            // Flat UTF-16 is read in place, which is safe because nothing below allocates on the Elm heap. A slice or
+            // a rope is copied to C++ memory. The loop must write exactly the bytes that the String width function
+            // counts, because the buffer was sized with that count.
             const u16* chars = nullptr;
             size_t nchars = 0;
             std::u16string snapshot_storage;
@@ -301,18 +304,7 @@ static void writeEncoder(Custom* encoder, u8* buf, size_t& offset) {
 }
 
 // ============================================================================
-// Decoder read functions
-// ============================================================================
-//
-// A read takes `(bytes, offset)`, or `(arg, bytes, offset)` when it has an argument (`isLE` or a
-// length). The argument comes first because the Elm decoder combinators partially apply a read to
-// it and later call the result with the buffer and offset.
-//
-// Every parameter is a 64-bit word; `isLE` is the word of a Bool. A read that succeeds returns
-// `Tuple2(newOffset, value)`, `newOffset` an unboxed Int. One that fails throws instead.
-
-// ============================================================================
-// extern "C" exports
+// Widths and host endianness
 // ============================================================================
 
 extern "C" {
@@ -321,9 +313,8 @@ HPtr Elm_Kernel_Bytes_width(HPtr bytes) {
     return HPtr::fromBits(static_cast<uint64_t>(elm_bytebuffer_len(bytes.toBits())));
 }
 
-/// Returns a Task that succeeds with `le` on a little-endian host and with `be` on a big-endian one. elm/bytes
-/// calls it as `Elm.Kernel.Bytes.getHostEndianness LE BE`. The host is tested here, when the Task is built; it
-/// does no IO, so it is a plain succeeded Task rather than a binding.
+// The host is tested when the Task is built, not when it runs. The answer cannot change and finding it does no IO, so
+// a Task that has already succeeded is enough.
 HPtr Elm_Kernel_Bytes_getHostEndianness(HPtr le, HPtr be) {
     uint16_t test = 1;
     bool isLE = (*reinterpret_cast<uint8_t*>(&test) == 1);
@@ -341,14 +332,13 @@ int64_t Elm_Kernel_Bytes_getStringWidth(HPtr str) {
     void* ptr = Export::toPtr(strBits);
     if (!ptr) return 0;
 
-    // A UTF-8 form holds only ASCII, so its width is its length.
+    // A String stored as UTF-8 holds only ASCII, so its width is its length.
     if (Elm::StringOps::isUtf8(ptr)) {
         return static_cast<int64_t>(Elm::StringOps::length(ptr));
     }
 
-    // A flat leaf is read in place; nothing below allocates, so `chars_data` stays valid. Any other
-    // form is copied out once with toStdU16String. A surrogate that is not part of a high-low pair
-    // counts as 3 bytes, as writeEncoder writes it.
+    // Flat UTF-16 is read in place, which is safe because nothing below allocates on the Elm heap. A slice or a rope
+    // is copied to C++ memory. The count must be what `writeEncoder` writes, 3 bytes for a lone surrogate included.
     const u16* chars_data = nullptr;
     size_t utf16_length = 0;
     std::u16string snapshot_storage;
@@ -389,23 +379,24 @@ int64_t Elm_Kernel_Bytes_getStringWidth(HPtr str) {
     return utf8_bytes;
 }
 
-/// Reports that an encoding of `size` bytes is larger than a Bytes value can be, and aborts.
-///
-/// A ByteBuffer's length is a u32 (`header.size`), so no Bytes value holds more than `UINT32_MAX` bytes.
+// ============================================================================
+// Encoding and decoding
+// ============================================================================
+
+/// Prints to stderr that an encoding of `size` bytes is larger than a Bytes value can be, and aborts.
 [[noreturn]] static void bytesTooLarge(size_t size) {
     std::fprintf(stderr, "eco: Bytes.Encode: an encoding of %zu bytes exceeds the 4 GiB Bytes limit\n", size);
     std::abort();
 }
 
-/// Returns `size`, the width of an encoding, after checking that it fits a Bytes value (`bytesTooLarge`).
+/// Returns `size`, the number of bytes in an encoding, or aborts with a message if it is over `UINT32_MAX`. The
+/// length of a Bytes value is held in 32 bits, so none can be longer.
 static size_t checkedEncodingSize(size_t size) {
     if (size > UINT32_MAX) bytesTooLarge(size);
     return size;
 }
 
-// The two encoder-tree operations declared in `allocator/ElmBytesRuntime.h`, which owns their
-// contract. Each resolves the encoder and hands it to encoderSize or writeEncoder. A width over
-// `UINT32_MAX` does not fit the u32 result or a Bytes value, and aborts (`bytesTooLarge`).
+// The next two functions are declared in `allocator/ElmBytesRuntime.h`, which states their contracts.
 
 extern "C" u32 elm_encoder_size(HPtr encoderVal) {
     HPointer h = Export::decode(encoderVal.toBits());
@@ -418,7 +409,8 @@ extern "C" u32 elm_encoder_write_into(HPtr encoderVal, u8* dst) {
     Custom* enc = static_cast<Custom*>(Allocator::resolveFast(h));
     size_t offset = 0;
     writeEncoder(enc, dst, offset);
-    // A backstop: the caller sized `dst` with elm_encoder_size, which already refused such a width.
+    // This check comes after the bytes are written, so it does not protect `dst`. `elm_encoder_size`, with which
+    // `dst` is to be sized, aborts for such an encoding first.
     return static_cast<u32>(checkedEncodingSize(offset));
 }
 
@@ -427,7 +419,7 @@ HPtr Elm_Kernel_Bytes_encode(HPtr encoderVal) {
 
     size_t totalSize = checkedEncodingSize(encoderSize(static_cast<Custom*>(Allocator::resolveFast(h))));
 
-    // The encoder tree is rooted across the allocByteBufferBlank allocation and resolved again after it.
+    // The allocation may move the encoder, so it is rooted meanwhile and resolved again afterwards.
     alloc::BlankByteBuffer dst;
     {
         StackRootRangeGuard guard(&h, 1, 0x1);
@@ -440,22 +432,20 @@ HPtr Elm_Kernel_Bytes_encode(HPtr encoderVal) {
     return HPtr::fromBits(Export::encode(dst.hp));
 }
 
-HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
-    auto& allocator = Allocator::instance();
-
-    // The decoder is applied to (bytes, 0), the offset passed as an unboxed Int. A combined decoder
-    // may be a partial application rather than a plain two-argument function, so it goes through
-    // eco_apply_closure_typed, which accepts both.
+/// Runs the decoder function `decoder` on `bytes` from offset 0. Returns whether it succeeded, and then sets `pair` to
+/// the pair of the new offset and the value, which is not rooted. May collect.
+static bool runDecoder(HPtr decoder, HPtr bytes, HPointer& pair) {
+    // The arguments are the Bytes, a boxed value, and the offset 0, a raw Int. The decoder may be a closure that
+    // already holds some arguments, such as a multi-byte read holding its `isLE`, and `eco_apply_closure_typed`
+    // handles that.
     static constexpr auto kLayoutBoxedInt = Elm::makeEvalParamLayout<2>(0, {0, 1});
     const auto* layout = Elm::asLayout(&kLayoutBoxedInt);
     int64_t args[2] = { static_cast<int64_t>(bytes.toBits()), 0 };
 
-    // Failure is a non-local exit: a failing read or `fail` throws BytesDecodeFailure from wherever it
-    // sits under the combinators, and it is caught here, so no combinator sees a missing tuple. The
-    // frames it unwinds are compiled Elm code and the closure-apply trampolines. Those push kernel
-    // root-stack entries, range records and scratch entries that they pop on a normal return, and the
-    // throw skips those pops, so both root-stack cursors and the scratch stack are put back to their
-    // state on entry.
+    // A failing read or `fail` throws from however deep it is called, and the exception can unwind compiled Elm code
+    // and the runtime functions that apply closures. Such code can push entries on the thread's two root stacks and its
+    // scratch stack, and pop them only when it returns normally. The throw skips those pops, so all three stacks are
+    // put back here as they were on entry.
     const EcoRootMark rootMark = ecoRootMark();
     const int64_t scratchMark = eco_scratch_mark();
     uint64_t result;
@@ -464,52 +454,67 @@ HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
     } catch (const Elm::BytesDecodeFailure&) {
         ecoRootRelease(rootMark);
         eco_scratch_abandon(scratchMark);
-        return HPtr::fromBits(Export::encode(alloc::nothing()));
+        return false;
     }
 
-    // A decoder that returns rather than throws gives Tuple2(newOffset, value). An embedded constant
-    // in its place is reported as Nothing rather than resolved.
-    HPointer resultHP = Export::decode(result);
-    if (resultHP.ptr_ind != 0) {
-        return HPtr::fromBits(Export::encode(alloc::nothing()));
+    // An embedded constant in place of the pair has no object to resolve, and is taken as a failure.
+    pair = Export::decode(result);
+    return pair.ptr_ind == 0;
+}
+
+HPtr Elm_Kernel_Bytes_decode(HPtr decoder, HPtr bytes) {
+    HPointer pair;
+    if (!runDecoder(decoder, bytes, pair)) {
+        return HPtr::fromBits(Export::encode(alloc::nothing()));  // ordinary Maybe: any type, the caller knows it is not nullable
     }
 
-    // The result tuple is rooted across the allocation of the Just and resolved again after it. The
-    // Just's one field takes the tuple's field b with its slot kind.
+    // The value is copied from the pair to the `Just` with its slot kind, so a raw Int, Float or Char stays raw. The
+    // pair is rooted while the `Just` is allocated.
     size_t justSize = sizeof(Custom) + sizeof(Unboxable);
     justSize = (justSize + 7) & ~7;
 
     uint64_t roots[1];
-    std::memcpy(&roots[0], &resultHP, sizeof(resultHP));
+    std::memcpy(&roots[0], &pair, sizeof(pair));
     Custom* just = static_cast<Custom*>(
         eco_alloc_with_roots(Tag_Custom, justSize, roots, 1, 0x1));
-    std::memcpy(&resultHP, &roots[0], sizeof(resultHP));
+    std::memcpy(&pair, &roots[0], sizeof(pair));
     just->header.size = 1;
     just->ctor = 0;  // Just
 
-    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(resultHP));
+    Tuple2* tuple = static_cast<Tuple2*>(Allocator::resolveFast(pair));
 
     uint32_t bKind = Elm::tupleFieldKind(tuple->header.unboxed, 1);
-    just->unboxed = bKind;  // slot 0 kind matches source slot 1 kind
+    just->unboxed = bKind;
     just->values[0] = tuple->b;
 
-    return HPtr::fromBits(Export::encode(allocator.wrap(just)));
+    return HPtr::fromBits(Export::encode(Allocator::instance().wrap(just)));
+}
+
+HPtr Elm_Kernel_Bytes_decodeNullable(HPtr decoder, HPtr bytes, HPtr nullWord) {
+    HPointer pair;
+    if (!runDecoder(decoder, bytes, pair)) return nullWord;
+    const Tuple2* tuple = static_cast<const Tuple2*>(Allocator::resolveFast(pair));
+    assert(Elm::tupleFieldKind(tuple->header.unboxed, 1) == 0 && "the payload of a nullable type is boxed");
+    return HPtr::fromHPointer(tuple->b.p);
 }
 
 HPtr Elm_Kernel_Bytes_decodeFailure() {
     throw Elm::BytesDecodeFailure{};
 }
 
-// --- arity 2 read functions: (bytes, offset) ---
-
-// Each numeric read copies the bytes into an integer, byte-swaps it when the requested order is
-// big-endian, and reinterprets it. The swap assumes a little-endian host, which the `static_assert`
-// at the top of this file enforces. A negative offset, or one with fewer bytes after it than the
-// width, fails the read.
+// ============================================================================
+// Reads
+// ============================================================================
+//
+// `isLE` or `length` comes before the Bytes and the offset because the Elm decoder is the read applied to that
+// argument alone, which leaves a function of the Bytes and the offset.
+//
+// A read of a multi-byte number copies the bytes into an unsigned integer, swaps them if the order asked for is
+// big-endian, and then reinterprets the bits.
 
 /// Fails the current read by throwing `Elm::BytesDecodeFailure`.
 ///
-/// It is typed as returning `HPtr` so that a read can write `return decoderNothing();`.
+/// It never returns. The return type lets a read write `return decoderNothing();`.
 [[noreturn]] static HPtr decoderNothing() {
     throw Elm::BytesDecodeFailure{};
 }
@@ -526,8 +531,6 @@ HPtr Elm_Kernel_Bytes_read_u8(HPtr bytes, int64_t offset) {
     if (offset < 0 || static_cast<size_t>(offset) + 1 > v.length) return decoderNothing();
     return HPtr::fromBits(makeTuple2_ii(offset + 1, static_cast<int64_t>(v.data[offset])));
 }
-
-// --- arity 3 read functions: (isLE_or_length, bytes, offset) ---
 
 HPtr Elm_Kernel_Bytes_read_i16(HPtr isLE, HPtr bytes, int64_t offset) {
     auto v = resolveByteBufferView(bytes.toBits());
@@ -596,19 +599,19 @@ HPtr Elm_Kernel_Bytes_read_f64(HPtr isLE, HPtr bytes, int64_t offset) {
 }
 
 HPtr Elm_Kernel_Bytes_read_bytes(int64_t length, HPtr bytes, int64_t offset) {
-    // makeByteBufferSlice gives a slice over the source without copying, or a copy for a range
-    // shorter than MAKE_BYTEBUFFER_SLICE_MIN_LEN bytes.
     auto v = resolveByteBufferView(bytes.toBits());
     if (offset < 0 || length < 0 || static_cast<size_t>(offset) + static_cast<size_t>(length) > v.length) return decoderNothing();
     HPointer srcHP = Export::decode(bytes.toBits());
+    // Despite the name, a short range is copied rather than made a slice. `srcHP` need not be rooted here, because it
+    // is not used after the call.
     HPointer sliceHP = alloc::makeByteBufferSlice(srcHP,
         static_cast<u32>(offset), static_cast<u32>(length));
     return HPtr::fromBits(makeTuple2_ip(offset + length, sliceHP));
 }
 
 HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
-    // An empty string is the empty-String constant, not a zero-length heap String, which equality
-    // would not treat as equal to it. A zero length is accepted at any offset, with no bounds check.
+    // A zero length succeeds at any offset, so it is taken before the bounds check. The empty String is an embedded
+    // constant, and a String object of length 0 must not be made (`alloc::emptyString`).
     if (length == 0) {
         return HPtr::fromBits(makeTuple2_ip(offset, alloc::emptyString()));
     }
@@ -620,8 +623,8 @@ HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
         return decoderNothing();
     }
 
-    // The decode itself is shared with the fused decoders' elm_utf8_decode (ElmBytesRuntime.cpp), so the
-    // two paths reject the same input and return the same String forms.
+    // Fused decoders use the same function, through `elm_utf8_decode`, so both accept the same bytes and make the same
+    // forms of String.
     HPointer result;
     if (!Elm::decodeUtf8Bytes(srcHP, static_cast<u32>(offset), static_cast<u32>(length), result)) {
         return decoderNothing();
@@ -629,13 +632,14 @@ HPtr Elm_Kernel_Bytes_read_string(int64_t length, HPtr bytes, int64_t offset) {
     return HPtr::fromBits(makeTuple2_ip(offset + length, result));
 }
 
-// --- write functions: create Encoder tree nodes (Custom types) ---
+// ============================================================================
+// Encoder nodes
+// ============================================================================
 //
-// Each node has the layout of the Elm `Encoder` constructor with the same ctor, which is what
-// writeEncoder reads.
+// Each node made here has the layout of the Elm `Encoder` constructor with the same index, which is what `encoderSize`
+// and `writeEncoder` read. A number is stored whole, and `writeEncoder` narrows it if the kind is narrower.
 
-/// Allocates and returns an encoder node with ctor `tag` and one unboxed Int field, `value`. Used for
-/// the 8-bit writes.
+/// Allocates and returns an encoder node of kind `tag` whose one field is `value`, an unboxed Int.
 static uint64_t makeEncoder1(u16 tag, int64_t value) {
     size_t size = sizeof(Custom) + sizeof(Unboxable);
     size = (size + 7) & ~7;
@@ -643,13 +647,13 @@ static uint64_t makeEncoder1(u16 tag, int64_t value) {
         eco_alloc_with_roots(Tag_Custom, size, nullptr, 0, 0));
     enc->header.size = 1;
     enc->ctor = tag;
-    enc->unboxed = 1;  // value is unboxed
+    enc->unboxed = 1;  // slot 0 Int (01)
     enc->values[0].i = value;
     return Export::encode(Allocator::instance().wrap(enc));
 }
 
-/// Allocates and returns an encoder node with ctor `tag`, the `Endianness` value `endianness` in
-/// boxed field 0, and `value` in unboxed Int field 1. Used for the multi-byte integer writes.
+/// Allocates and returns an encoder node of kind `tag` for a multi-byte integer: field 0 is `endianness`, the word of
+/// an `Endianness` value, and field 1 is `value`, an unboxed Int.
 static uint64_t makeEncoder2_pi(u16 tag, uint64_t endianness, int64_t value) {
     HPointer endHP = Export::decode(endianness);
     size_t size = sizeof(Custom) + 2 * sizeof(Unboxable);
@@ -669,8 +673,8 @@ static uint64_t makeEncoder2_pi(u16 tag, uint64_t endianness, int64_t value) {
     return Export::encode(Allocator::instance().wrap(enc));
 }
 
-/// Allocates and returns an encoder node as `makeEncoder2_pi` does, with `value` in an unboxed Float
-/// field 1. Used for the float writes.
+/// Allocates and returns an encoder node of kind `tag` for a floating-point number: field 0 is `endianness`, the word
+/// of an `Endianness` value, and field 1 is `value`, an unboxed Float.
 static uint64_t makeEncoder2_pf(u16 tag, uint64_t endianness, double value) {
     HPointer endHP = Export::decode(endianness);
     size_t size = sizeof(Custom) + 2 * sizeof(Unboxable);
@@ -690,8 +694,8 @@ static uint64_t makeEncoder2_pf(u16 tag, uint64_t endianness, double value) {
     return Export::encode(Allocator::instance().wrap(enc));
 }
 
-/// Allocates and returns an encoder node with ctor `tag` and one boxed field, the value whose word is
-/// `ptr`. Nothing calls it.
+/// Allocates and returns an encoder node of kind `tag` whose one field is the boxed value with the word `ptr`, which
+/// is rooted across the allocation. Nothing calls it.
 static uint64_t makeEncoder1_p(u16 tag, uint64_t ptr) {
     HPointer payload = Export::decode(ptr);
     size_t size = sizeof(Custom) + sizeof(Unboxable);
@@ -710,8 +714,8 @@ static uint64_t makeEncoder1_p(u16 tag, uint64_t ptr) {
     return Export::encode(Allocator::instance().wrap(enc));
 }
 
-/// Allocates and returns a String encoder node for `str`: its UTF-8 width as an unboxed Int in field
-/// 0, and `str` boxed in field 1.
+/// Allocates and returns a String encoder node: field 0 is the number of bytes `str` takes in UTF-8, an unboxed Int,
+/// and field 1 is `str`, which is rooted across the allocation.
 static uint64_t makeEncoderUtf8(HPtr str) {
     int64_t utf8Size = Elm_Kernel_Bytes_getStringWidth(str);
 
@@ -727,14 +731,14 @@ static uint64_t makeEncoderUtf8(HPtr str) {
     std::memcpy(&strHP, &roots[0], sizeof(strHP));
     enc->header.size = 2;
     enc->ctor = ENC_UTF8;
-    enc->unboxed = 1;  // field 0 unboxed (size), field 1 boxed (string)
+    enc->unboxed = 1;  // slot 0 Int (01) + slot 1 boxed (00)
     enc->values[0].i = utf8Size;
     enc->values[1].p = strHP;
     return Export::encode(Allocator::instance().wrap(enc));
 }
 
-/// Allocates and returns a Bytes encoder node holding `bytes`, the word of a Bytes value, in its one
-/// boxed field.
+/// Allocates and returns a Bytes encoder node whose one field is the Bytes value with the word `bytes`, which is
+/// rooted across the allocation.
 static uint64_t makeEncoderBytes(uint64_t bytes) {
     HPointer payload = Export::decode(bytes);
     size_t size = sizeof(Custom) + sizeof(Unboxable);

@@ -1,8 +1,34 @@
 //===- ProjectTest.cpp - elm.json reading and the generated tests project ----===//
 //
-// Design 4 (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md): the generated elm.json of an
-// application and of a package, the elm-explorations/test checks (missing, too new, too old), the checks of a
-// package's pins against its ranges, eco/test's required packages, and the JSON writer's layout.
+// eco-test builds a project's tests in a second Elm application, whose `elm.json` it generates from the project's own.
+// A wrong version or source directory in that file could show only later, as an error from the compiler about a file
+// the user did not write. These tests check the reading of an `elm.json` and the generating of the new one, declared in
+// `Project.hpp`, and the JSON writer that lays it out, declared in `JsonWrite.hpp`.
+//
+// The fixture is three `elm.json` texts: an application, a package, and an application with a version for each of the
+// package's dependencies. Paths such as `/p` are only computed on, and no test reads or writes a file.
+//
+// What the tests establish, in the order they appear:
+//   - Versions and ranges are read, compared and refused as expected, for a handful of texts of each.
+//   - Reading the application gives the expected kind, number of source directories and Elm version. The versions of
+//     two packages are found among its dependencies, and none is found for a package it does not list.
+//   - Three faulty `elm.json` texts are refused. The message is checked for two of them.
+//   - The generated `elm.json` of the application is exactly the expected text.
+//   - A project that already lists `tests` as a source directory does not get it twice.
+//   - Versions 2.0.0 and 2.2.1 of elm-explorations/test are accepted; 1.2.2, 3.0.0, no version and a text that is not a
+//     version are refused.
+//   - A package that eco/test needs and the project lacks is named in the error.
+//   - Reading the package gives the expected kind, name, version, source directories and test dependency, the versions
+//     chosen for it pass the check against the ranges that were read, and its generated `elm.json` has the expected
+//     kind, Elm version, number of dependencies and version of eco/test.
+//   - A chosen version outside its range, a dependency with no chosen version, and an unreadable range are each
+//     reported.
+//   - The scratch application, from which a package's versions are worked out, starts with two fixed dependencies.
+//   - The JSON writer gives the expected text in the compact and the indented layout, and for a string with escapes.
+//
+// Among what is not tested: finding a project's root, reading and writing files, running `eco install`, which version
+// counts when two sets of dependencies disagree about a package, and a source directory written with a slash at its
+// end.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,6 +41,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
+/// The `elm.json` of an application with two source directories.
+///
+/// Its four sets of dependencies are all in use. elm/html is both a direct dependency and an indirect test dependency,
+/// at the same version, so a merge of the sets has a repeated package to deal with.
 const char* const kApp = R"({
     "type": "application",
     "source-directories": [
@@ -45,6 +75,7 @@ const char* const kApp = R"({
 }
 )";
 
+/// The `elm.json` of a package with two dependencies and one test dependency, each given as a range.
 const char* const kPackage = R"({
     "type": "package",
     "name": "someone/thing",
@@ -62,7 +93,8 @@ const char* const kPackage = R"({
     }
 })";
 
-// The pins a scratch application ends with after installing kPackage's dependencies.
+/// The `elm.json` of an application that stands for the scratch application of `kPackage` once its dependencies are
+/// installed. It has a version inside the range of each of them, and four indirect dependencies.
 const char* const kSolved = R"({
     "type": "application",
     "source-directories": [ "src" ],
@@ -83,6 +115,8 @@ const char* const kSolved = R"({
     "test-dependencies": { "direct": {}, "indirect": {} }
 })";
 
+/// Returns `text` read as an `elm.json`. If it cannot be read, records a failed check and returns whatever was filled
+/// in before the error, so the calling test carries on.
 ElmJson parsed(const std::string& text) {
     ElmJson json;
     std::string error;
@@ -92,10 +126,15 @@ ElmJson parsed(const std::string& text) {
     return json;
 }
 
+/// The packages the tests give to `checkRequired` as those that eco/test depends on. The list is written out here, not
+/// read from eco/test's own `elm.json`.
 const std::vector<std::string> kEcoTestDeps = {"elm/core", "elm/json", "elm/random", "elm-explorations/test"};
 
 } // namespace
 
+/// Checks that a version needs three numbers and nothing after them, that 1.10.0 is above 1.9.9, and that a range
+/// counts a bound with `<=` and not one with `<`, at either end. A range whose variable is not `v`, and a lone version,
+/// are refused as ranges.
 ECO_UNIT_TEST("project/versions-and-ranges") {
     const Version v100{1, 0, 0};
     const Version v105{1, 0, 5};
@@ -121,6 +160,8 @@ ECO_UNIT_TEST("project/versions-and-ranges") {
     ECO_CHECK(!Range::parse("1.0.0"));
 }
 
+/// Checks the kind, the number of source directories and the Elm version, and looks up three packages: a direct test
+/// dependency, an indirect dependency, and one that is not listed, for which the version is empty.
 ECO_UNIT_TEST("project/parse-application") {
     const ElmJson app = parsed(kApp);
     ECO_CHECK(app.kind == ElmJson::Kind::Application);
@@ -131,6 +172,8 @@ ECO_UNIT_TEST("project/parse-application") {
     ECO_CHECK_EQ(pinnedVersion(app, "elm/url"), std::string(""));
 }
 
+/// Checks that malformed JSON, an unknown `type`, and an application without dependencies are refused. The message is
+/// not checked for the unknown `type`.
 ECO_UNIT_TEST("project/parse-errors") {
     ElmJson json;
     std::string error;
@@ -141,6 +184,10 @@ ECO_UNIT_TEST("project/parse-errors") {
     ECO_CHECK(error.find("dependencies") != std::string::npos);
 }
 
+/// Checks the generated root, the source directories with and without a `tests` directory, that `kApp` has every
+/// package eco/test needs, and the whole generated text. In that text the test dependencies are merged into the
+/// ordinary ones, and elm/html, listed twice in `kApp`, is only a direct dependency. Read back, the text gives four
+/// direct and four indirect dependencies.
 ECO_UNIT_TEST("project/application-elm-json") {
     const ElmJson app = parsed(kApp);
     const fs::path root = "/p";
@@ -183,12 +230,14 @@ ECO_UNIT_TEST("project/application-elm-json") {
 }
 )";
     ECO_CHECK_EQ(text, std::string(expected));
-    // The generated text reads back as the same pins.
     const ElmJson back = parsed(text);
     ECO_CHECK_EQ(back.direct.size(), size_t(4));
     ECO_CHECK_EQ(back.indirect.size(), size_t(4));
 }
 
+/// Checks an application that lists `src` and `tests`, with the functions told that the `tests` directory exists. The
+/// list for the generated `elm.json` is compared whole. Of the list of directories a test module may be in, only the
+/// length is checked.
 ECO_UNIT_TEST("project/tests-directory-not-repeated") {
     ElmJson app = parsed(kApp);
     app.sourceDirectories = {"src", "tests"};
@@ -197,6 +246,8 @@ ECO_UNIT_TEST("project/tests-directory-not-repeated") {
     ECO_CHECK_EQ(testSourceDirectories(app, "/p", true).size(), size_t(2));
 }
 
+/// Checks which versions of elm-explorations/test are supported. The message must suggest `eco-test init` when there is
+/// no version, and give the supported range for 3.0.0. It is not checked for 1.2.2 and for `two`.
 ECO_UNIT_TEST("project/test-framework-checks") {
     std::string error;
     ECO_CHECK(checkTestFramework("2.2.1", error));
@@ -209,6 +260,8 @@ ECO_UNIT_TEST("project/test-framework-checks") {
     ECO_CHECK(!checkTestFramework("two", error));
 }
 
+/// Checks that the error names elm/random, which is taken out of the application, and not elm/json, which is still
+/// there.
 ECO_UNIT_TEST("project/missing-required-package") {
     ElmJson app = parsed(kApp);
     app.testIndirect.erase("elm/random");
@@ -218,6 +271,12 @@ ECO_UNIT_TEST("project/missing-required-package") {
     ECO_CHECK(error.find("elm/json") == std::string::npos);
 }
 
+/// Checks the kind, name, version, source directories and test dependency that reading `kPackage` gives, that
+/// `checkPins` accepts the versions in `kSolved`, the list of source directories for the generated `elm.json`, and
+/// parts of that file. Whether the package's ordinary dependencies were read is not checked: `checkPins` looks only at
+/// those that were. The list is compared whole before the file is generated from it, and is not looked at in the file.
+/// The file is read back rather than compared as text: its kind, its Elm version, the number of its dependencies and
+/// the version of eco/test are checked, and there must be no test dependencies.
 ECO_UNIT_TEST("project/package-elm-json") {
     const ElmJson pkg = parsed(kPackage);
     ECO_CHECK(pkg.kind == ElmJson::Kind::Package);
@@ -239,6 +298,8 @@ ECO_UNIT_TEST("project/package-elm-json") {
     ECO_CHECK(generated.testDirect.empty() && generated.testIndirect.empty());
 }
 
+/// Checks the message for three dependencies altered or added in the package: a range that excludes the version in
+/// `kSolved`, a package `kSolved` does not have, and a range that cannot be read.
 ECO_UNIT_TEST("project/package-pins-outside-ranges") {
     ElmJson pkg = parsed(kPackage);
     pkg.packageDependencies["elm/json"] = "1.0.0 <= v < 1.1.0";
@@ -251,6 +312,8 @@ ECO_UNIT_TEST("project/package-pins-outside-ranges") {
     ECO_CHECK(error.find("elm/time: the range \"nonsense\" cannot be read") != std::string::npos);
 }
 
+/// Checks that the scratch application starts with exactly elm/core 1.0.5 and elm/json 1.1.3 as direct dependencies.
+/// Its indirect dependencies are not looked at.
 ECO_UNIT_TEST("project/scratch-elm-json") {
     const ElmJson scratch = parsed(scratchElmJson());
     ECO_CHECK(scratch.kind == ElmJson::Kind::Application);
@@ -259,6 +322,11 @@ ECO_UNIT_TEST("project/scratch-elm-json") {
     ECO_CHECK_EQ(scratch.direct.at("elm/json"), std::string("1.1.3"));
 }
 
+/// Checks one compact value that uses each kind of token, one value indented by two spaces, and one quoted string.
+///
+/// The compact value includes empty containers and the largest unsigned 64-bit integer. The quoted string holds a
+/// backslash, four control characters with short escapes, a letter outside ASCII, which is copied, and a lone surrogate
+/// encoded as three bytes, which becomes a `\ud800` escape.
 ECO_UNIT_TEST("json-write/layouts") {
     std::string compact;
     JsonWriter c(compact);

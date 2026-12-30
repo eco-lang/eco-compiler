@@ -1,53 +1,52 @@
 module Compiler.Monomorphize.Subst.Specialize exposing (specializeNode)
 
-{-| Monomorphization makes one copy of each polymorphic global for every
-concrete type it is used at, and this module makes one such copy: it turns one
-node of the typed optimized graph, requested at one MonoType, into a
-monomorphized node.
+{-| Monomorphization copies polymorphic globals for the types they are used at.
+In the substitution engine, one of the compiler's two monomorphizers, this module
+makes one such copy: it turns one node of the typed optimized graph, requested at
+one MonoType, into a monomorphized node.
 
 To specialize a node is to walk its body under a _substitution_, a map from the
 type variables of its canonical types to MonoTypes (`Compiler.Monomorphize.TypeSubst`
 owns the unification and application rules), starting from the node's type
-unified with the requested type. Canonical types in the body are replaced by
-their MonoTypes under the substitution. Every global the body refers to, at the
-type it is used at there, is put on the worklist as a specialization of its own
-(`Compiler.Monomorphize.State` describes the worklist) rather than specialized
-here. The exception is a recursive group: all its members are specialized
-together, under one shared substitution. A number variable left open stays open;
-this module never defaults it to `Int`.
+unified with the requested type. Many of the MonoTypes in the result are canonical
+types of the body under the substitution. A global the body refers to is not
+specialized here: it is put on the worklist as a specialization of its own, unless
+that specialization has been scheduled before
+(`Compiler.Monomorphize.State` describes the worklist). A recursive group is
+different: its members are specialized together, under one shared substitution. A
+number variable left open is not defaulted to `Int` here.
 
 Most of the file follows from one fact: a type is often known only from how a
 value is used, not from the value itself. A _demand_ is the MonoType a consumer
 requires of an expression, such as a callee's parameter type, the type of the
-conditional a branch belongs to, or a record field's type. Three mechanisms
-carry demands back to the expressions that need them.
+conditional a branch belongs to, or a record field's type. Much of the file
+carries demands back to the expressions that need them.
 
-Some call arguments (field accessors, references to copied `let` definitions,
-and global references or calls whose type is still open) are held back until
-unifying the callee with all the arguments gives each parameter's type, and are
-then specialized against it. A conditional's type, when it has no variables,
-is pushed onto each branch before the branch is specialized.
+Some call arguments (such as field accessors, references to let-bound functions
+being copied, and global references whose type is still open) are held back until
+the callee's type at the call has been worked out, so that its parameter types can
+be used for them. A conditional's type, when it has no variables, is pushed onto
+each branch before the branch is specialized.
 
-Local definitions can be polymorphic too, and are copied per demand. A
-let-bound function is copied once per type its body uses it at, and a let-bound
-value that is not a function, but whose type contains a function and a free
-type variable, once per type it is demanded at. In both cases the body is
-specialized first, with the definition on a stack in the state (`localMulti` or
-`valueMulti`); each use records the copy it needs, and one definition per
-recorded copy is emitted afterwards. A copied value whose type has a number
-variable is a _number-multi target_: each numeric demand on it records its own
-copy. A value whose type is numbers in tuples, records, lists or custom types
-becomes one even when it holds no function; it is
-specialized eagerly with the number left open, and every other numeric demand
-adds a copy. Destructuring a copied value chooses a copy through a _partial
-container_, a type for the whole value that is known only at the destructured
-position.
+Local definitions can be polymorphic too, and some are copied per demand. A
+let-bound definition whose type is written as an arrow can be copied, and so can
+a let-bound value such as a record or tuple, whose type contains a function and a
+free type variable. In both cases the body is specialized first, with the
+definition on a stack in the state (`localMulti` or `valueMulti`), where uses in
+the body can record copies, and one definition per recorded copy is emitted
+afterwards. A copied value whose type has a number variable is a _number-multi
+target_: a use of it at another numeric type can record another copy. A value
+whose type has an open number variable, in a shape such as a tuple, record or list
+of numbers, can become one even when it holds no function; it is specialized
+eagerly with the number left open, and uses at other numeric types can add copies.
+Destructuring a copied value can choose a copy through a _partial container_, a
+type for the whole value that is known only at the destructured position.
 
-Types stay curried: a lambda `\x y -> e` becomes a closure of two parameters
-whose type is a function returning a function. Nothing here makes the two
-agree. A reference to a kernel gets its ABI type, the type that decides which
-of its arguments are boxed (`Compiler.Monomorphize.KernelAbi`), which can
-differ from the type it is used at.
+Types taken from the source stay curried: a lambda `\x y -> e` becomes a closure
+of two parameters whose type is a function returning a function. Nothing here
+makes the two agree. A reference to a kernel gets its ABI type, the type that
+decides which of its arguments are boxed (`Compiler.Monomorphize.KernelAbi`),
+which can differ from the type it is used at.
 
 `specializeNode` is the only export. It reads the global being specialized
 from the state's current global, which the caller sets.
@@ -72,6 +71,7 @@ import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Runtime.CtorTag as CtorTag
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.LocalOpt.Typed.DecisionTree as DT
@@ -98,12 +98,11 @@ import System.Crash
 {-| An argument of a call, either already specialized or held back until the
 callee's parameter types are known.
 
-Some arguments cannot be specialized from their own types: those types are
-still open, and only unifying the callee with all the arguments says what the
-argument must be. Such an argument is held back, and the type it contributes
-to that unification is its own type under the caller's substitution. Once the
-callee's parameter type at this position is known, the argument is specialized
-against it.
+Some arguments should not be specialized from their own types, which can still be
+open: only unifying the callee with all the arguments says what the argument
+must be. Such an argument is held back, and the type it contributes to that
+unification is its own type under the caller's substitution. Once the callee's
+parameter type at this position is known, the argument is specialized against it.
 
 `ResolvedArg` is an argument specialized straight away.
 
@@ -134,9 +133,9 @@ type ProcessedArg
 -- ========== SCHEME INFO ==========
 
 
-{-| Returns the scheme of a callee whose type is `funcCanType`, with every
-variable given a fresh id, so that bindings made at this call site reach no
-other.
+{-| Returns the scheme of a callee whose type is `funcCanType`, with its type
+variables renamed to fresh ids as `TypeSubst.buildSchemeInfo` describes, so that
+bindings made at this call site do not reach another.
 
 For a global the scheme is built once from the global's annotation, cached in
 `accum.schemeCache`, and refreshed with fresh ids on every later use; a global
@@ -274,7 +273,8 @@ isMoreConcrete from to =
 {-| Returns whether `to` has a record with strictly more fields than the
 record at the same position in `from`, including all of `from`'s field names.
 Function and tuple types are compared position by position when their arities
-match; any one position widening is enough.
+match; any one position widening is enough. Lists, custom types and the types of
+record fields are not looked into.
 -}
 recordWidened : Mono.MonoType -> Mono.MonoType -> Bool
 recordWidened from to =
@@ -451,8 +451,9 @@ updateLocalMultiStack defName funcMonoType callSubst stack =
 -- ========== VALUE-MULTI SPECIALIZATION ==========
 
 
-{-| Returns whether a function type occurs anywhere in `canType`, looking
-through aliases. Type variables count as not containing one.
+{-| Returns whether a function type is found in `canType`. An alias is judged by
+its body alone, so a function that is only an argument of a `Holey` alias is not
+found. Type variables count as not containing one.
 -}
 typeContainsLambda : Can.Type MVarId -> Bool
 typeContainsLambda canType =
@@ -499,11 +500,12 @@ hasNonNumberVar mvarEnv canType =
 
 
 {-| Returns whether a let binding of type `defCanType` should be copied once per
-use type (value-multi specialization): its type contains a function and has a
-free type variable of any kind.
+use type (value-multi specialization): `typeContainsLambda` finds a function in
+its type, which also has a free type variable of any kind.
 
-The `let` case of `specializeExpr` asks this only for a binding whose own type
-is not a function.
+The `let` case of `specializeExpr` asks this only for a binding whose type, as
+`getDefCanonicalType` gives it, is not written as an arrow. An alias of a function
+type can reach it.
 
 -}
 shouldUseValueMulti : MVarEnv -> Can.Type MVarId -> Bool
@@ -529,8 +531,8 @@ custom types.
 
 A tuple, record or list qualifies only when every component does, so
 `{ x : number, y : String }` does not. A custom type qualifies when at least
-one argument qualifies and every other argument mentions no number at all
-(`Result e Int` qualifies). Functions, other primitives and boxed variables do
+one argument qualifies and each of the others qualifies or mentions no number at
+all (`Result e Int` qualifies). Functions, other primitives and boxed variables do
 not qualify.
 
 -}
@@ -564,8 +566,8 @@ isNumericFixableShape mt =
 
 
 {-| Returns whether `name` is a number-multi target: an entry on the
-`valueMulti` stack whose type has a free number variable, so each numeric
-demand on it records its own instance.
+`valueMulti` stack whose type has a free number variable, so that uses at
+different numeric types can record different instances.
 -}
 isNumberMultiTarget : Name -> MonoState -> Bool
 isNumberMultiTarget name state =
@@ -675,8 +677,8 @@ resolveNumberMultiVarRef name canType subst state =
                     ( Mono.MonoVarLocal name resolvedShape, stateI )
 
 
-{-| Returns whether `name` is a let-bound value currently being copied once per
-use type (an entry on the `valueMulti` stack).
+{-| Returns whether `name` is a value currently being copied per use type: an
+entry on the `valueMulti` stack, let-bound or bound by a destructuring.
 -}
 isValueMultiTarget : Name -> MonoState -> Bool
 isValueMultiTarget name state =
@@ -773,8 +775,9 @@ not determine left as a fresh variable.
 The constructor's scheme is unified with `leafMono` at that field, so both
 fields of `Pair number number` pin the one shared argument. The constructor is
 looked up in the home module of `rootCanType`. Returns `Nothing` when
-`rootCanType` is not a named type, the constructor is not a `Ctor` or `Box`
-node, or it has no such field.
+`rootCanType` is not itself a custom type (an alias of one is not looked
+through), the constructor is not a `Ctor` or `Box` node, or it has no such
+field.
 
 -}
 customContainerForField : Can.Type MVarId -> Name -> Int -> Mono.MonoType -> MonoState -> Maybe ( Mono.MonoType, MonoState )
@@ -827,15 +830,16 @@ customContainerForField rootCanType ctorName fieldIdx leafMono state =
 
 
 {-| Returns a type for the root of `path` that has `leafMonoType` at the place
-the path leads to and fresh boxed variables (or, for a custom type, fresh type
-arguments) everywhere else: a _partial container_.
+the path leads to, and fresh variables for the other tuple elements and the type
+arguments the leaf does not determine: a _partial container_.
 
-The steps are taken from the one nearest the leaf back to the root. A tuple step puts
-the leaf at its index among fresh variables, a field step makes a one-field
+The steps are taken from the one nearest the leaf back to the root. A tuple step
+puts the leaf at its index among fresh variables, a field step makes a one-field
 record, and a custom-type step goes through `customContainerForField`. An unbox
 step builds the custom type when `rootCanType` names a union with exactly one
-constructor, and otherwise passes the leaf through unchanged. Returns `Nothing`
-for a list index step, or when a custom-type step cannot be built.
+constructor, and passes the leaf through unchanged when it does not or when the
+custom type cannot be built. Returns `Nothing` for a list index step, or when a
+custom-type step cannot be built.
 
 -}
 buildPartialContainer : Can.Type MVarId -> TOpt.Path -> Mono.MonoType -> MonoState -> Maybe ( Mono.MonoType, MonoState )
@@ -946,15 +950,15 @@ buildPartialContainer rootCanType path leafMonoType state =
 {-| Returns the specialized form of a destructuring `dname = <destructorPath
 into rootName>` followed by `body`, where `rootName` is a number-multi target.
 
-The body is specialized first, with `dname` itself pushed as a number-multi
-target whose one instance is its eagerly specialized type (with any number
-variable left open). Each use of `dname` in the body then records an instance
-at the numeric type it demands. Afterwards one `MonoDestruct` is emitted per
-recorded instance: a partial container with that instance's type at the path
-(`buildPartialContainer`) selects an instance of the root, and the destructor
-projects from it. The eager instance's destructor is emitted only when the body
-refers to `dname` under its own name. An instance whose partial container
-cannot be built gets no destructor.
+The body is specialized first, with `dname` itself pushed on the `valueMulti`
+stack with one instance, its eagerly specialized type (with any number variable
+left open). When `dname`'s own type has a number variable, uses of it in the
+body record instances at the numeric types they demand. Afterwards one
+`MonoDestruct` is emitted per recorded instance: a partial container with that
+instance's type at the path (`buildPartialContainer`) selects an instance of the
+root, and the destructor projects from it. The eager instance's destructor is
+emitted only when the body refers to `dname` under its own name. An instance
+whose partial container cannot be built gets no destructor.
 
 -}
 specializeNumberDestruct :
@@ -1122,7 +1126,7 @@ specializeNumberDestruct dname destructorPath destructorMeta rootName rootCanTyp
 
 
 {-| Returns whether `expr` contains a local variable reference to `name`, as
-`MonoTraverse.foldExpr` visits it.
+`Traverse.foldExpr` visits it.
 -}
 exprReferencesLocal : Name -> Mono.MonoExpr -> Bool
 exprReferencesLocal name expr =
@@ -1156,9 +1160,9 @@ setMVarEnv env state =
 
 
 {-| Returns the type of applying a function of type `monoType` to `numArgs`
-arguments: exactly that many parameters are removed, across as many nested
-function types as it takes, so a partial application keeps the rest. A
-non-function type is returned as it is.
+arguments: that many parameters are removed, across as many nested function
+types as it takes, so a partial application keeps the rest. Removal stops at a
+type that is not a function, which is returned as it is.
 -}
 peelCallResult : Int -> Mono.MonoType -> Mono.MonoType
 peelCallResult numArgs monoType =
@@ -1418,17 +1422,17 @@ findInstanceByDestructor funcName pairs =
 becomes under `subst`.
 
 The closure has one parameter per syntactic parameter of this one lambda node,
-so `\x y -> body` gives one closure of two parameters while `\x -> \y -> body`
-gives a closure of one whose body is another closure. Its type is `canType`
-under `subst` unchanged, which is curried, one parameter per arrow: `\x y ->
-body` at `Int -> Int -> Int` has two parameters and the type
-`Int -> (Int -> Int)`. Nothing here makes the two agree.
+so `\x y -> body` gives one closure of two parameters, and a lambda node that is
+the body of another gives a closure of its own. Its type is `canType` under
+`subst` unchanged, which is curried, one parameter per arrow: `\x y -> body` at
+`Int -> Int -> Int` has two parameters and the type `Int -> (Int -> Int)`.
+Nothing here makes the two agree.
 
 The function type is unified back into `subst` before the parameters and body
 are specialized, so what the context fixes about the whole function reaches the
-lambda's own variables. Captures are the free locals of the specialized body
-(`Closure.computeClosureCaptures`), and the closure gets the next anonymous
-lambda id of the current module. Crashes if `lambdaExpr` is not a lambda.
+lambda's own variables. Captures are what `Closure.computeClosureCaptures` finds
+in the specialized body, and the closure's lambda id is made from the state's
+`currentModule` and `lambdaCounter`. Crashes if `lambdaExpr` is not a lambda.
 
 -}
 specializeLambda :
@@ -1577,8 +1581,8 @@ specializeCtorViaScheme ctorName tag arity canType requestedMonoType state =
 
 
 {-| Returns the node that the global `ctorName`, defined by `node`, becomes when
-specialized at `requestedMonoType`, with every specialization its body needs
-enqueued on the worklist.
+specialized at `requestedMonoType`. Global references in its body put the
+specializations they need on the worklist, unless scheduled before.
 
 `ctorName` is the global's own name. It names a constructor's layout, it goes
 into the tag of a constructor or enumeration value, and when `node` is a link
@@ -1596,18 +1600,19 @@ whose field types come from the constructor's type, with fresh variables,
 unified with the request, and whose type is what the requested type returns
 after all the fields are applied. An enumeration value becomes a `MonoEnum`. A
 link is followed to the linked node, keeping the current global; a link to a
-missing node becomes a `MonoExtern` of the requested type. An
-effect manager becomes a `MonoManagerLeaf` naming the current global's module.
+missing node becomes a `MonoExtern` of the requested type. An effect manager
+becomes a `MonoManagerLeaf` naming the current global's module.
 
 A member of a recursive group is specialized together with every other member,
 under one substitution obtained from the requested member, and the other
-members' nodes are stored in the state at their own `SpecId`s rather than
-enqueued. A group whose current global is missing becomes a `MonoExtern`.
+members' nodes are stored in the state at their own `SpecId`s. A reference from
+one member to another can still enqueue it. A group whose current global is
+missing becomes a `MonoExtern`.
 
-A port, requested at a function type of one parameter, becomes a closure with
-no captures that calls the kernel `Platform.leaf` with the port's name and its
-argument (`specializePortNode`). Each port is recorded once in the state's port
-registrations, with its payload type.
+A port, requested at a function type of one parameter, becomes a closure with no
+captures that calls the kernel `Platform.leaf` with the port's name and its
+argument. Each port is recorded once in the state's port registrations, with its
+payload type.
 
 The constructor, enumeration, effect manager and port cases crash when the
 current global is not a `Global`, and a recursive group crashes when the
@@ -1721,11 +1726,10 @@ and an outgoing port `port foo : payload -> Cmd msg` becomes
 
     \p -> Elm_Kernel_Platform_leaf "foo" p
 
-No encoder or decoder runs: the runtime reads and builds the Elm values
-themselves (PORT\_002). The leaf kernel's value parameter is
-`Mono.portLeafValueType`, so the argument is passed boxed whatever the payload
-type is. The port is recorded in the state's port registrations with its payload
-type (`Mono.portPayloadType`).
+The node contains no encoder or decoder for the payload. The leaf kernel's value
+parameter has the type `Mono.portLeafValueType` whatever the payload type is.
+The port is recorded in the state's port registrations with its payload type
+(`Mono.portPayloadType`).
 
 Crashes when the current global is not a `Global` or the requested type is not
 a one-parameter function.
@@ -1837,9 +1841,9 @@ recordPortRegistration reg state =
         { state | accum = { accum | ports = reg :: accum.ports } }
 
 
-{-| Returns the node for the current global, a member of the mutually recursive
-group with values `valueDefs` and functions `funcDefs`, at `requestedMonoType`,
-as `specializeFunctionCycle` builds it.
+{-| Returns the node for the current global, a member of the recursive group
+with values `valueDefs` and functions `funcDefs`, at `requestedMonoType`, as
+`specializeFunctionCycle` builds it.
 
 Returns a `MonoExtern` when there is no current global, and crashes when it is
 an accessor.
@@ -1942,7 +1946,7 @@ specializeValueInCycle requestedCanonical requestedName requestedMonoType shared
         ( nextNodes, accState2 )
 
 
-{-| Returns the node for `requestedName`, a member of a mutually recursive group
+{-| Returns the node for `requestedName`, a member of a recursive group
 in module `requestedCanonical`, at `requestedMonoType`, after specializing every
 member of the group under one shared substitution.
 
@@ -1950,9 +1954,9 @@ The shared substitution comes from unifying the requested member's type, as a
 function in `funcDefs` or a value in `valueDefs`, with the requested type. Every
 function (`specializeFunc`) and then every value (`specializeValueInCycle`) gets
 a node in the state's node array at its own `SpecId`, unless one is there
-already, so the other members are specialized here at the types the shared
-substitution gives them, not through the worklist. Returns a `MonoExtern` if no
-node was made for the requested member.
+already, so the other members are specialized here, at the types the shared
+substitution gives them. A reference from one member to another can still
+enqueue it. Returns a `MonoExtern` if no node was made for the requested member.
 
 -}
 specializeFunctionCycle :
@@ -2045,8 +2049,8 @@ specializeFunctionCycle requestedCanonical requestedName valueDefs funcDefs requ
 (`specializeFuncDefInCycle`).
 
 The node is stored at its registry `SpecId`, keyed by `requestedMonoType` for
-the requested member, so that it matches what callers asked for, and by the
-definition's type under the shared substitution otherwise. A member whose
+the requested member, so that it matches what callers asked for, and otherwise by
+what `getDefCanonicalType` gives, under the shared substitution. A member whose
 `SpecId` already has a node is skipped.
 
 -}
@@ -2481,23 +2485,25 @@ recordMonoTypeFromFields monoFields =
         )
 
 
-{-| Returns `expr` specialized under `subst`, with every global specialization it
-refers to enqueued and every let-bound copy it demands recorded.
+{-| Returns `expr` specialized under `subst`. The state returned has the
+specializations it refers to enqueued and the let-bound copies it asks for
+recorded.
 
-Types are `expr`'s canonical types under `subst`. Where that still leaves a
+Many types are `expr`'s canonical types under `subst`. Where that still leaves a
 variable, many cases take the type from what was specialized instead: a list
 from its first element, a conditional or case from a branch, a let from its
 body, a tail call from the called function's type in scope. Tuples and record
 literals always take their type from their parts, and a record update's type is
-the result fields over the input record's fields. A record access takes the
-field's type from the record's own type when that is more concrete
+the result fields over the input record's fields. A record access can take the
+field's type from the record's own type, when that is more concrete
 (`isMoreConcrete`).
 
-A reference to a global, an enumeration value, a boxed constructor, a member
-of the current recursive group or an accessor whose type is known is enqueued
-(`enqueueSpec`). An accessor whose record type is still open becomes a
-`MonoAccessorValue`, which `Compiler.Monomorphize.ResolveAccessorValues`
-resolves later. A kernel reference gets the type `deriveKernelAbiType` gives it.
+A reference to a global, an enumeration value, a boxed constructor, a member of
+the current recursive group or an accessor is enqueued (`enqueueSpec`), except
+that an accessor `ResolveAccessorValues.accessorTypeNeedsDefer` picks out (its
+record is not known, or its field is itself a function) can become a
+`MonoAccessorValue`, which is left to that module. A kernel reference gets its
+type from `deriveKernelAbiType`.
 
 A call specializes its arguments as `processCallArgs` describes and unifies
 them with the callee. A global with a monomorphic annotation is applied
@@ -2508,21 +2514,22 @@ from a value-multi copy refines that copy; a let-bound function being copied
 per use type unifies only the arguments, because it shares its variables with
 the enclosing scope; anything else goes through a scheme built for it.
 
-A `let` of a function is copied once per type its body uses it at (named
-`name`, `name$1`, ...), or specialized once when the body never uses it. A
-`let` of a non-function value whose type contains a function and a free
-variable is copied once per demanded type (`name`, `name$v1`, ...). A `let`
-whose type has a number variable and a shape `isNumericFixableShape` accepts is
-specialized eagerly and copied again for each other numeric demand. Any other
-`let` is specialized once (`finishEagerLet`). A destructuring whose root is a
-number-multi binding, whose bound value is a single number and whose path
+A `let` whose type, as `getDefCanonicalType` gives it, is written as an arrow is
+copied once per type recorded for it (named `name`, `name$1`, ...), or
+specialized once when none is recorded. Another `let` whose type
+`shouldUseValueMulti` accepts is copied once per recorded type (`name`, `name$v1`,
+...), or specialized once when none is recorded. A `let` whose type has an open
+number variable and a shape `isNumericFixableShape` accepts is specialized eagerly
+and copied again for the other numeric types recorded. Any other `let` is
+specialized once (`finishEagerLet`). A destructuring whose root is a number-multi
+binding, whose bound value is a single number and whose path
 `buildPartialContainer` accepts, is specialized body-first
 (`specializeNumberDestruct`); other destructurings go through
 `specializeGeneralDestruct`.
 
 Every branch of an `if` or `case` is specialized with the conditional's type
-pushed onto it when that type is concrete (`pushExpectedType`). A shader
-becomes unit.
+pushed onto it when that type is concrete (`pushExpectedType`). A shader becomes
+a call of the kernel `WebGL.shader` (`shaderKernelCall`).
 
 -}
 specializeExpr : TOpt.Expr MVarId -> Substitution -> MonoState -> ( Mono.MonoExpr, MonoState )
@@ -2545,7 +2552,7 @@ specializeExpr expr subst state =
                 ( monoType, stateI ) =
                     applySubstFV state subst canType
             in
-            -- An integer literal at Float is its exact value, not toFloat of its wrapped Int (Can.WideInt).
+            -- Not `toFloat value`: the Int of a wide literal need not be the literal's value.
             case monoType of
                 Mono.MFloat ->
                     ( Mono.MonoLiteral (Mono.LFloat (Can.intLiteralAsFloat value wide)) monoType, stateI )
@@ -2681,7 +2688,7 @@ specializeExpr expr subst state =
 
         TOpt.VarCycle region canonical name meta ->
             let
-                -- The member's own definition type, not the reference's.
+                -- Read from the member's definition when one is found.
                 schemeType =
                     case Data.Map.get TOpt.toComparableGlobal (TOpt.Global canonical name) state.ctx.toptNodes of
                         Just (TOpt.Define _ _ defMeta) ->
@@ -3158,13 +3165,16 @@ specializeExpr expr subst state =
             in
             ( Mono.MonoIf monoBranches monoFinal monoType, state2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let _ def body meta ->
             let
+                substDef =
+                    bindEnclosingVars def subst state
+
                 canType =
                     meta.tipe
 
                 ( monoType0, stateL ) =
-                    applySubstFV state subst canType
+                    applySubstFV state substDef canType
 
                 defName =
                     getDefName def
@@ -3191,7 +3201,7 @@ specializeExpr expr subst state =
                             }
 
                         ( monoBody, stateAfterBody ) =
-                            specializeExpr body subst stateForBody
+                            specializeExpr body substDef stateForBody
                     in
                     case stateAfterBody.ctx.localMulti of
                         topEntry :: restOfStack ->
@@ -3199,7 +3209,7 @@ specializeExpr expr subst state =
                                 let
                                     ( monoDef, state1 ) =
                                         specializeDef def
-                                            subst
+                                            substDef
                                             { stateAfterBody
                                                 | ctx =
                                                     let
@@ -3209,7 +3219,7 @@ specializeExpr expr subst state =
                                                     { cab | localMulti = restOfStack }
                                             }
                                 in
-                                finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                                finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                             else
                                 let
@@ -3221,7 +3231,7 @@ specializeExpr expr subst state =
                                             (\info ( defsAcc, stAcc ) ->
                                                 let
                                                     ( mergedSubst, mergedEnv ) =
-                                                        TypeSubst.unifyExtend stAcc.ctx.mvarEnv defCanType info.monoType subst
+                                                        TypeSubst.unifyExtend stAcc.ctx.mvarEnv defCanType info.monoType substDef
 
                                                     ( monoDef0, st1 ) =
                                                         specializeDef def mergedSubst (setMVarEnv mergedEnv stAcc)
@@ -3272,9 +3282,9 @@ specializeExpr expr subst state =
                         [] ->
                             let
                                 ( monoDef, state1 ) =
-                                    specializeDef def subst stateAfterBody
+                                    specializeDef def substDef stateAfterBody
                             in
-                            finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                            finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                 _ ->
                     if shouldUseValueMulti stateL.ctx.mvarEnv defCanType then
@@ -3289,7 +3299,7 @@ specializeExpr expr subst state =
                             -- A destructuring let is a let followed by destructs whose root
                             -- is defName, and they look the root up in the environment.
                             ( prelimDefMonoType, stateI ) =
-                                applySubstFV stateL subst defCanType
+                                applySubstFV stateL substDef defCanType
 
                             stateForBody =
                                 { stateI
@@ -3305,7 +3315,7 @@ specializeExpr expr subst state =
                                 }
 
                             ( monoBody, stateAfterBody ) =
-                                specializeExpr body subst stateForBody
+                                specializeExpr body substDef stateForBody
                         in
                         case stateAfterBody.ctx.valueMulti of
                             topEntry :: restOfStack ->
@@ -3313,7 +3323,7 @@ specializeExpr expr subst state =
                                     let
                                         ( monoDef, state1 ) =
                                             specializeDef def
-                                                subst
+                                                substDef
                                                 { stateAfterBody
                                                     | ctx =
                                                         let
@@ -3323,7 +3333,7 @@ specializeExpr expr subst state =
                                                         { cvmf | valueMulti = restOfStack }
                                                 }
                                     in
-                                    finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 subst monoDef state1
+                                    finishEagerLet stateL body (Just monoBody) defName defCanType monoType0 substDef monoDef state1
 
                                 else
                                     -- `info.monoType` is only the instance key; `info.subst` has
@@ -3400,18 +3410,16 @@ specializeExpr expr subst state =
                             [] ->
                                 System.Crash.crash "Specialize: valueMulti stack underflow in Let"
 
-                    else if hasUnresolvedNumberVar stateL.ctx.mvarEnv defCanType && isNumericFixableShape (Tuple.first (applySubstFV stateL subst defCanType)) then
-                        -- The definition is specialized before the body, not deferred:
-                        -- specializing it after the body would scramble the instance
-                        -- recording of any let-bound function it calls. The eager copy
-                        -- (number variables left open) seeds the value-multi entry, and
-                        -- each other numeric demand in the body adds a copy.
+                    else if hasUnresolvedNumberVar stateL.ctx.mvarEnv defCanType && isNumericFixableShape (Tuple.first (applySubstFV stateL substDef defCanType)) then
+                        -- Unlike in the two cases above, the definition is specialized
+                        -- before the body. The eager copy (number variables left open)
+                        -- seeds the value-multi entry, to which the body can add copies.
                         let
                             ( eagerMonoType0, stateI ) =
-                                applySubstFV stateL subst defCanType
+                                applySubstFV stateL substDef defCanType
 
                             ( eagerDef, stateEager ) =
-                                specializeDef def subst stateI
+                                specializeDef def substDef stateI
 
                             eagerExprMonoType =
                                 monoDefExprType eagerDef
@@ -3434,7 +3442,7 @@ specializeExpr expr subst state =
                                     Mono.specMapSingleton intKey
                                         { freshName = defName
                                         , monoType = eagerMonoType
-                                        , subst = subst
+                                        , subst = substDef
                                         , derivedDestructorNames = Set.empty
                                         }
                                 }
@@ -3453,7 +3461,7 @@ specializeExpr expr subst state =
                                 }
 
                             ( monoBody, stateAfterBody ) =
-                                specializeExpr body subst stateForBody
+                                specializeExpr body substDef stateForBody
                         in
                         case stateAfterBody.ctx.valueMulti of
                             topEntry :: restOfStack ->
@@ -3536,9 +3544,9 @@ specializeExpr expr subst state =
                     else
                         let
                             ( monoDef, state1 ) =
-                                specializeDef def subst stateL
+                                specializeDef def substDef stateL
                         in
-                        finishEagerLet stateL body Nothing defName defCanType monoType0 subst monoDef state1
+                        finishEagerLet stateL body Nothing defName defCanType monoType0 substDef monoDef state1
 
         TOpt.Destruct destructor body meta ->
             let
@@ -3857,9 +3865,8 @@ specializeExpr expr subst state =
             ( Mono.MonoTupleCreate region allExprs monoType, state3 )
 
         TOpt.Shader src attributes uniforms meta ->
-            -- The call of `Elm.Kernel.WebGL.shader` the solver engine builds
-            -- (`Solver.Translate.shaderKernelCall`), with `Mono.topDeclOther` for
-            -- `Mono.topSynth`, as each engine does for `Platform.leaf`.
+            -- The solver engine builds the same call (`Solver.Translate.shaderKernelCall`), but with
+            -- `Mono.topSynth` where this one has `Mono.topDeclOther`.
             let
                 ( monoType, stateS ) =
                     applySubstFV state subst meta.tipe
@@ -3867,12 +3874,10 @@ specializeExpr expr subst state =
             ( shaderKernelCall A.zero src attributes uniforms monoType, stateS )
 
 
-{-| The call of the kernel `Elm.Kernel.WebGL.shader` that a GLSL shader of
-type `shaderType` becomes: its source, unescaped (`Shader.unescape`), and the
-names of its attributes and of its uniforms, as two lists in `EverySet.toList`
-order. The kernel has no alias, so it is called at its reference's type, three
-parameters (MONO\_037). `Compiler.Monomorphize.Solver.Translate` builds the
-same call, which `EngineDiff` requires.
+{-| Builds the call of the kernel `Elm.Kernel.WebGL.shader` that a GLSL shader of
+type `shaderType` becomes. Its three arguments are the shader's source, unescaped
+(`Shader.unescape`), and the names of its attributes and of its uniforms, as two
+lists in `EverySet.toList` order.
 -}
 shaderKernelCall : A.Region -> Shader.Source -> EverySet.EverySet String Name -> EverySet.EverySet String Name -> Mono.MonoType -> Mono.MonoExpr
 shaderKernelCall region (Shader.Source src) attributes uniforms shaderType =
@@ -4000,8 +4005,8 @@ processCallArgs args subst state =
 {-| Adds `arg` to the front of the accumulated arguments and their types.
 
 An accessor is always held back. A reference to a let-bound function being
-copied per use type, or to a number-multi binding, is held back. A global
-reference or a call whose type under `subst` still has variables is held back.
+copied per use type, or to a number-multi binding, is held back. A
+`TOpt.VarGlobal` or a call whose type under `subst` still has variables is held back.
 Everything else, kernels included, is specialized at once and contributes its
 specialized type.
 
@@ -4473,6 +4478,83 @@ getDefCanonicalType def =
 -- ========== DEFINITION SPECIALIZATION HELPERS ==========
 
 
+{-| Returns `subst` extended with types for variables of `def` that belong to an
+enclosing definition, where the locals `def` uses show them.
+
+`Compiler.PreMono.AssignMVarIds` gives each local definition a scope of its own,
+so a variable of an enclosing local function that is not one of the global's own
+can have another id inside `def`. In
+
+    go rs =
+        let
+            keyed =
+                List.map swap rs
+        in
+        keyed
+
+the element type of `rs` is one variable in `go`'s type and another in
+`keyed`'s, and only the first is bound by the copy of `go` being made. Left
+unbound, the second is typed as a boxed value, and if `rs` holds unboxed `Int`s,
+`keyed` reads them as pointers.
+
+The variables are found from the locals `def` uses from outside: the type of each
+at its use is unified with its type in scope. A local still being copied per use
+has no single type and is skipped, and so is a variable whose type there is
+itself still open. A variable `subst` already binds keeps its binding.
+
+-}
+bindEnclosingVars : TOpt.Def MVarId -> Substitution -> MonoState -> Substitution
+bindEnclosingVars def subst state =
+    let
+        ( bodyExpr, bound ) =
+            case def of
+                TOpt.Def _ name expr _ ->
+                    ( expr, [ name ] )
+
+                TOpt.TailDef _ name args expr _ _ ->
+                    ( expr, name :: List.map (\( locName, _ ) -> A.toValue locName) args )
+
+        free =
+            List.foldl Dict.remove (FreeLocals.freeLocals bodyExpr) bound
+
+        bindUse : Name -> Can.Type MVarId -> Substitution -> Substitution
+        bindUse name canType acc =
+            if not (Dict.member name free) || isLocalMultiTarget name state || isValueMultiTarget name state then
+                acc
+
+            else
+                case State.lookupVar name state.ctx.varEnv of
+                    Just monoType ->
+                        TypeSubst.unify state.ctx.mvarEnv canType monoType
+                            |> Tuple.first
+                            |> Dict.filter (\_ t -> not (Mono.containsAnyMVar t))
+                            |> Dict.union acc
+
+                    Nothing ->
+                        acc
+
+        go : TOpt.Expr MVarId -> Substitution -> Substitution
+        go expr acc =
+            List.foldl go
+                (case expr of
+                    TOpt.VarLocal name meta ->
+                        bindUse name meta.tipe acc
+
+                    TOpt.TrackedVarLocal _ name meta ->
+                        bindUse name meta.tipe acc
+
+                    _ ->
+                        acc
+                )
+                (FreeLocals.children expr)
+    in
+    if Dict.isEmpty free then
+        subst
+
+    else
+        go bodyExpr subst
+
+
 {-| Returns the local definition `def` specialized under `subst`, keeping its
 name. A tail-recursive definition's parameters are typed under `subst`, put in
 scope, and unified back into the substitution before its body is specialized.
@@ -4881,7 +4963,8 @@ dtHintToTOptHint hint =
 
 {-| Returns the decision-tree path `dtPath` from the case root `rootName`, with a
 type at every step computed from the step before it, starting from the root's
-type in `varEnv`. Crashes when the root is not in `varEnv`.
+type in `varEnv`. Crashes when the root is not in `varEnv`, or when a step does
+not fit the type it is applied to.
 -}
 specializeDtPath : Intern -> MVarEnv -> Name -> TypedPath.Path -> VarEnv -> TypeEnv.GlobalTypeEnv -> Mono.MonoDtPath
 specializeDtPath intern mvarEnv rootName dtPath varEnv globalTypeEnv =
@@ -5245,8 +5328,7 @@ state's `MVarEnv` when the kernel's home module is always polymorphic
 source ids the variables may be number variables of the enclosing definition
 (`bump n = Debug.log "n" (n + 1)`), which `Compiler.Monomorphize.Prune` would
 close to `MInt` even in a `Float` specialization, giving the kernel an unboxed
-`Int` parameter. The solver engine does the same in
-`Compiler.Monomorphize.Solver.Translate.deriveKernelAbiTypeWith`.
+`Int` parameter.
 -}
 freshenDebugAbi : String -> Mono.MonoType -> MonoState -> ( Mono.MonoType, MonoState )
 freshenDebugAbi home abiType state =
@@ -5281,8 +5363,9 @@ substitution. Under `PreserveVars` it is the type under the substitution only
 when the kernel is in `KernelAbiFacts.suffixSelectingKernels` and that type is
 monomorphic by `isFullyMonomorphicType`, which counts an open number variable
 as monomorphic, and, for a kernel in `KernelAbiFacts.boxedAbiKernels`, has the
-boxed type's top-level ABI (`KernelAbi.sameTopLevelAbi`); otherwise every type variable is boxed
-(`KernelAbi.canTypeToMonoType_preserveVars`), a number variable included.
+boxed type's top-level ABI (`KernelAbi.sameTopLevelAbi`); otherwise every type
+variable is boxed (`KernelAbi.canTypeToMonoType_preserveVars`), a number variable
+included.
 
 -}
 deriveKernelAbiType : Intern -> MVarEnv -> ( String, String ) -> Can.Type MVarId -> Substitution -> Mono.MonoType
@@ -5334,7 +5417,8 @@ toptGlobalToMono (TOpt.Global canonical name) =
 
 
 {-| Returns `def` bound under `newName`. A tail-recursive definition also has
-its self tail calls renamed (`renameTailCalls`).
+its self tail calls renamed (`renameTailCalls`), and any other definition has
+`Traverse.renameLocal` applied to its own expression.
 -}
 renameMonoDef : Name -> Mono.MonoDef -> Mono.MonoDef
 renameMonoDef newName def =
@@ -5348,7 +5432,8 @@ renameMonoDef newName def =
 
 {-| Returns `expr` with every tail call of `oldName` made a tail call of
 `newName`, at any depth, and every tail-recursive local definition named
-`oldName` renamed too; no other reference is renamed.
+`oldName` renamed too; no other reference is renamed. The captures recorded in a
+closure are not visited.
 -}
 renameTailCalls : Name -> Name -> Mono.MonoExpr -> Mono.MonoExpr
 renameTailCalls oldName newName expr =
@@ -5515,11 +5600,12 @@ arraySetGrowing index value arr =
 
 
 {-| Returns `abiType`, the type a kernel used as a function value gets, after
-checking REP_CLOSURE_003, as `Compiler.Monomorphize.Solver.Translate`'s
-`checkKernelValueAbi` does: every `Int`, `Float` or `Char` argument and result
-at the use (`useCanType` under `subst`) is one in `abiType` too, else this
-crashes. The body of a kernel alias is exempt, and the state the use type is
-read with is discarded.
+checking that a closure of it has the kinds of its Elm type: the use
+(`useCanType` under `subst`) must have as many arguments, and an `Int`, `Float` or
+`Char` argument or result there must be one in `abiType` too
+(`KernelAbi.keepsUsePrimitives`), else this crashes. The body of a global defined
+as a `TOpt.VarKernel` alone is exempt, and the state the use type is read with is
+discarded.
 -}
 checkKernelValueAbi : String -> String -> Mono.MonoType -> Can.Type MVarId -> Substitution -> MonoState -> Mono.MonoType
 checkKernelValueAbi home name abiType useCanType subst state =

@@ -26,7 +26,7 @@ After the entry point, a build passes through three stages in order: project det
 
 ### Project details
 
-The project details are the cached record of everything outside the project's own modules: the solved dependency versions, the built packages, and the last known state of each local module. The driver loads them, or regenerates them when they are missing or no longer valid. They stop being valid in two cases. The settings hash differs from the stored one, as [compiler.md](compiler.md) describes. Or the build asks for a different compiled form from the one the details hold: the typed graph for MLIR and native output, or the untyped graph for JavaScript.
+The project details are the cached record of everything outside the project's own modules: the solved dependency versions, the built packages, and the last known state of each local module. The driver loads them, or regenerates them when they are missing or no longer valid. They stop being valid in these cases. The contents of `elm.json` or of a linked local package changed, by their hashes. The settings hash differs from the stored one, as [compiler.md](compiler.md) describes. Or the build asks for a different compiled form from the one the details hold: the typed graph for MLIR and native output, or the untyped graph for JavaScript.
 
 A build writes only the form its output needs. Writing both on every build would add input and output that the build never reads back, and at the scale of a self-compile that cost matters. The price is a rule every reuse decision must keep: a cached package or module counts as reusable only if the artifact for the current form exists. Without that check, a cache written by a JavaScript build reaches a native build that finds no typed artifacts, and the build fails with a corrupt cache.
 
@@ -36,25 +36,29 @@ Eco's own library packages, the kernel package and the system package, are not i
 
 The driver crawls imports outward from the entry modules and starts a task for each module. Each task puts its result into a slot that one task fills and any number of tasks wait on, which the code calls an MVar. Import cycles are reported at the end of the crawl. The compile then runs every module at once: a module waits on the slots of the modules it imports and starts as soon as they are filled, so independent modules compile in parallel without a separate scheduler.
 
-Reuse follows Elm's own scheme, with early cutoff on interfaces. Each module records two times: when it was last compiled, and when its interface, its exported names and types, last changed. A dependency forces a recompile only if its interface changed after this module was last compiled. When a module is recompiled and its interface comes out equal to the cached one, the module keeps its old interface time, so the modules that import it are not rechecked. Editing a function body without changing its type therefore recompiles only that module. The order of the checks is the design:
+Reuse has early cutoff on interfaces: the exported names and types of a module. Each module's entry records the hash of its own interface and, for each import from the project, the hash of the interface it was compiled against, the names it asks that import for, and the hash of the part of the interface those names select. The module is recompiled when an import's interface has another hash and the part it asks for has another hash too. Editing a function body without changing its type therefore recompiles only that module, and so does exposing one more function that no importer writes. Comparing hashes, rather than the numbers of the builds in which things last changed, keeps the answer right however long an importer lagged behind: because it had errors, or because the last builds were of another entry point. The order of the checks is the design:
 
 ```text
 crawl:
-  path, mtime or docs need differ from the recorded state -> changed (parse again)
-  otherwise                                               -> cached
+  content hash differs from the recorded one, or docs needed -> changed (parse again)
+  otherwise                                                  -> cached
 check, once the dependencies' results are in:
-  any dependency's interface changed after this module was last compiled
-                                                          -> recompile
+  some import's interface hash is not the recorded one,
+    and neither is the hash of the part asked of it       -> recompile
   otherwise:
     cached, and this form's artifact exists (typed or untyped) -> reuse
     cached, but the artifact is missing                        -> recompile
     changed                                                    -> compile
 after a compile:
-  old interface equals the new one -> unchanged (interface time kept)
-  otherwise write the interface    -> changed (interface time = this build)
+  old interface equals the new one -> its hash stays, importers are not recompiled
+  otherwise write the interface    -> importers that ask for something that changed recompile
 ```
 
-Checked against `compiler/src/Builder/Build.elm`. The source check compares the recorded modification time for any difference, not for a newer time, so restoring an older file still forces a parse. The "docs need" is whether the build needs the module's documentation. The artifact check is the rule from the previous section, applied per module.
+What a module asks for is found from its parsed source alone: every name written with an import's prefix, every name its `exposing` list has, and, for `exposing (..)`, every name written without a prefix. A list like that can be wrong, and a missed name would mean a stale module. So the list is not only used to compare. The module is compiled against the interfaces cut down to it, and the hash that is recorded is of those same cut-down interfaces. The compiler cannot use what it was not given, so a missed name shows at once as a name that is not found, in clean builds too. Any failure is followed by a second attempt against the whole interfaces, whose result counts. That gives error messages all the names to suggest from. If the second attempt succeeds, the list was wrong: the module is recorded without an asked part, and `--stats` counts it (`ASKED fallback=`), which the tests require to be 0. A clash that the cut hides would not show this way. It cannot occur, because a name is asked of every import that could offer it (CANON_007).
+
+Checked against `compiler/src/Builder/Build.elm`. The source check reads every file and compares a hash of its bytes. Modification times and paths take no part, so a touched file, a file edited and changed back, and a project copied to another place compile nothing, and an edit that keeps the time is not missed. When a file is edited between the crawl and its compile, the entry records no hash, and the next build parses the file again. The "docs need" is whether the build needs the module's documentation. The artifact check is the rule from the previous section, applied per module.
+
+An entry is a claim about module files, and those are written one by one, before the entries are stored at the end of the compile. A build that is killed in between leaves files that no entry describes. So a build puts a marker file beside the entries before it writes the first module file, and removes it once the entries are stored. A build that finds the marker uses no entry and compiles every module once.
 
 Only the per-module half is incremental. Monomorphization, global optimization and code generation each need the whole program to be correct, so they run in full on every build. Making them incremental is a design question of its own, and partial reuse of their results does not belong in the module compile.
 
@@ -74,7 +78,7 @@ Every cached file for a project lives under one directory in the project root, n
 
 Per module the cache holds an interface file and one compiled graph, untyped or typed. The typed graph is the larger. Stored naively it would dominate a cold front-end run, mostly because the same types repeat throughout a module, so each typed file stores every distinct string and type once, in tables at the head of the file ([front-end.md](front-end.md) describes the format). A typed file also holds less than the graph in memory: fields that can be rebuilt are dropped, and come back as inert defaults on load.
 
-Writes go to a temporary file that is then renamed into place, so a crash or a concurrent reader never sees half a file. Each build holds an exclusive lock on its cache directory. Builds that run side by side, such as the end-to-end tests, would otherwise race on the shared cache files, so an option gives each build its own subdirectory with its own lock. Another option runs a one-shot build that writes no cache at all.
+Writes go to a temporary file that is then renamed into place, so a crash or a concurrent reader never sees half a file. Each build holds an exclusive lock on its cache directory. Builds that run side by side, such as the end-to-end tests, would otherwise race on the shared cache files, so an option gives each build its own subdirectory with its own lock. A native, MLIR or jar build of everything pays for these caches and gets nothing back, so the setting `incremental` decides whether one keeps them: off by default with `--optimize`, on otherwise and for `eco run`. The output is the same either way, so the setting has no part in the settings hash. A one-shot build still reads the module files an earlier build left, and changes none.
 
 ## Three hosts, one source
 
@@ -122,11 +126,11 @@ Code:
 - `compiler/src/Builder/Reporting/Exit.elm`: error reports.
 - `compiler/bin/index.js`: the loader of stage 1, which stock `elm make` builds and `compiler/scripts/post-process-stock-elm.js` links eco's JavaScript kernels into (`plans/stage1-direct-kernel-linking.md`).
 - `compiler/src-version/`: the version baseline. `compiler/CMakeLists.txt`: the self-compilation stages and the `build-xhr` and `build-kernel` roots.
-- Options: `--builddir`, `--no-cache`, `--config`, `--local-package`, `--kernel-package`.
+- Options: `--builddir`, `--no-cache`, `--incremental` (`Terminal/Make.elm`'s `incrementalByDefault`), `--config`, `--local-package`, `--kernel-package`.
 
 Documents:
 
 - `design_docs/incremental-builds/`: the incremental scheme and its limits.
 - `compiler/README.md`: covers the compile phases but not the builder, caches or host layer.
 
-Invariants (`design_docs/invariants.csv`): IO_ERR_001, IO_ERR_002, FORBID_IO_001 (host input and output), ECOT_001 to ECOT_003 (typed artifact format), GC_DET_001 and HEAP_076 (explicit collection).
+Invariants (`design_docs/invariants.csv`): IO_ERR_001, IO_ERR_002, FORBID_IO_001 (host input and output), ECOT_001 to ECOT_003 (typed artifact format), BUILD_001 (module reuse), CANON_007 (what a module asks its imports for), GC_DET_001 and HEAP_076 (explicit collection).

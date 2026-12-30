@@ -1,9 +1,13 @@
 module LinearAlgebraVector4Test exposing (main)
 
-{-| Every function of elm-explorations/linear-algebra's `Math.Vector4`, on fixed inputs, including
-`normalize` and `direction` of a zero vector (NaN), sums that are -0 (printed through `1 / x`, so -0
-shows as `-Infinity`), huge and tiny magnitudes, and the record of a Vec4, whose fields are laid out
-natively in the order w, x, y, z. The expected output is stock Elm's.
+{-| The functions of elm-explorations/linear-algebra's `Math.Vector4` give the same numbers as in
+stock Elm, to the last digit.
+
+Each is called on fixed inputs. Beyond ordinary values these include `normalize` of a zero vector
+and `direction` between equal vectors (NaN), results that are 0 or -0 (told apart by logging
+`1 / x`, so -0 shows as `-Infinity`), and huge and tiny magnitudes. The record of a Vec4 is checked
+field by field, because natively its fields are laid out in the order w, x, y, z. The expected
+output is stock Elm's.
 
 -}
 
@@ -48,35 +52,46 @@ natively in the order w, x, y, z. The expected output is stock Elm's.
 import Math.Vector4 as V4 exposing (Vec4, vec4)
 
 
+{-| The main operand. Its first three elements are exact in binary and the last is not.
+-}
 a : Vec4
 a =
     vec4 1.5 -2.25 3.125 0.2
 
 
+{-| The second operand, with elements that are not exact in binary, so results show rounding.
+-}
 b : Vec4
 b =
     vec4 0.1 0.7 -0.3 1.1
 
 
+{-| The zero vector.
+-}
 zero : Vec4
 zero =
     vec4 0 0 0 0
 
 
+{-| A vector whose elements are all -0.
+-}
 negZero : Vec4
 negZero =
     vec4 -0 -0 -0 -0
 
 
-{-| A Vec4 record's fields as a list: `Debug.toString` of the record itself prints the fields in
-JavaScript's insertion order (x, y, z, w) under Elm and in field-name order natively
-(test/eco-divergence/src/LinearAlgebraRecordOrderTest.elm).
+{-| Returns a Vec4 record's fields in the order x, y, z, w. The record itself is not printed,
+because `Debug.toString` shows its fields in JavaScript's insertion order (x, y, z, w) under Elm
+and in field-name order natively, which `test/eco-divergence/src/LinearAlgebraRecordOrderTest.elm`
+covers.
 -}
 fields : { x : Float, y : Float, z : Float, w : Float } -> List Float
 fields r =
     [ r.x, r.y, r.z, r.w ]
 
 
+{-| Returns `1 / x`, which is `-Infinity` for -0 and `Infinity` for 0.
+-}
 inv : Float -> Float
 inv x =
     1 / x
@@ -91,6 +106,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

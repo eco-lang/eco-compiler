@@ -1,7 +1,8 @@
 module TestLogic.LocalOpt.Typed.TypeEqTest exposing (suite)
 
-{-| Tests for `TestLogic.LocalOpt.Typed.TypeEq.alphaEqStrict`, the
-comparison of canonical types up to a one-to-one renaming of type variables. A
+{-| Tests for `TestLogic.LocalOpt.Typed.TypeEq`: for `alphaEqStrict`, the
+comparison of canonical types up to a one-to-one renaming of type variables, and
+for `isInstanceOf`, which allows a type variable to become any type. A
 type check built on it is only as good as the comparison, and a comparison that
 is too loose or too strict passes or fails such a check silently.
 
@@ -24,6 +25,10 @@ What the tests establish:
     `Tagged Int` matches `Tagged String`.
   - Named types in different modules of one package differ: `A.Msg` does not
     match `B.Msg`.
+  - `isInstanceOf`: `Int -> Int` and `b -> b` are instances of `a -> a`, and
+    `Int -> b` is not. `Int -> Int` has no other instance than itself.
+  - `{ x : Int, y : Int }` is an instance of `{ r | x : Int }`, and
+    `{ y : Int }` is not. An alias is expanded first.
 
 Among what is not tested:
 
@@ -40,14 +45,14 @@ import Compiler.IR.Canonical as Can
 import Dict
 import Expect
 import Test exposing (Test)
-import TestLogic.LocalOpt.Typed.TypeEq exposing (alphaEqStrict)
+import TestLogic.LocalOpt.Typed.TypeEq exposing (alphaEqStrict, isInstanceOf)
 
 
 {-| The cases described in the module docstring.
 -}
 suite : Test
 suite =
-    Test.describe "TypeEq.alphaEqStrict"
+    Test.describe "TypeEq"
         [ Test.test "a -> b matches x -> y" <|
             \_ -> Expect.equal True (alphaEqStrict (arrow (v "a") (v "b")) (arrow (v "x") (v "y")))
         , Test.test "a -> a does not match x -> y" <|
@@ -90,6 +95,24 @@ suite =
             \_ ->
                 Expect.equal False
                     (alphaEqStrict (Can.TType (home "A") "Msg" []) (Can.TType (home "B") "Msg" []))
+        , Test.test "isInstanceOf: a type variable becomes one type everywhere" <|
+            \_ ->
+                List.map (\( general, specific ) -> isInstanceOf general specific)
+                    [ ( arrow (v "a") (v "a"), arrow int int )
+                    , ( arrow (v "a") (v "a"), arrow (v "b") (v "b") )
+                    , ( arrow (v "a") (v "a"), arrow int (v "b") )
+                    , ( arrow int int, arrow int int )
+                    , ( arrow int int, arrow (v "a") int )
+                    ]
+                    |> Expect.equal [ True, True, False, True, False ]
+        , Test.test "isInstanceOf: an open record can have further fields, and an alias is expanded" <|
+            \_ ->
+                List.map (isInstanceOf (record [ ( "x", int ) ] (Just "r")))
+                    [ record [ ( "x", int ), ( "y", int ) ] Nothing
+                    , record [ ( "y", int ) ] Nothing
+                    , alias "R" [] (Can.Holey (record [ ( "x", int ) ] Nothing))
+                    ]
+                    |> Expect.equal [ True, False, True ]
         ]
 
 

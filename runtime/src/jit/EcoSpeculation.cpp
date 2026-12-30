@@ -1,5 +1,3 @@
-//===- EcoSpeculation.cpp - Speculative lowering: policy, budgets, priority =//
-
 #include "EcoSpeculation.h"
 
 #include <algorithm>
@@ -16,15 +14,16 @@
 #endif
 
 namespace Elm::gc {
-unsigned availableCpus();   // GCHelperPool.hpp
+unsigned availableCpus();   // Its contract is in allocator/GCHelperPool.hpp.
 }
 
 namespace eco::jit {
 
 namespace {
 
-// Reads the first unsigned number of the file `path`; false if it holds none
-// (for example "max").
+/// Reads the unsigned number at the start of the file `path` into `out`. Returns
+/// false and leaves `out` unchanged if the file cannot be read or does not start
+/// with a number, as when it holds `max`.
 bool readNumber(const std::string &path, uint64_t &out) {
     FILE *f = std::fopen(path.c_str(), "r");
     if (!f)
@@ -38,7 +37,8 @@ bool readNumber(const std::string &path, uint64_t &out) {
 }
 
 #if defined(__linux__)
-// Returns the whole file `path`, or "" if it cannot be read.
+/// Returns the contents of the file `path`, or an empty string if it cannot be
+/// opened. A read error ends the text early. `path` must not be null.
 std::string readText(const char *path) {
     std::string text;
     if (FILE *f = std::fopen(path, "r")) {
@@ -55,7 +55,6 @@ std::string readText(const char *path) {
 } // namespace
 
 uint64_t cgroupMemoryHeadroom(const std::string &cgroupRoot, const std::string &procSelfCgroup) {
-    // The cgroup v2 line is "0::<path>".
     std::string path;
     bool found = false;
     size_t start = 0;
@@ -108,8 +107,8 @@ unsigned speculativeThreadCount(unsigned threads, bool lazy, SpeculatePolicy pol
     if (!lazy || policy == SpeculatePolicy::Off || policy == SpeculatePolicy::Default ||
         threads < 2)
         return 0;
-    // Half of the other threads (SP-4, step 9: with all of them, T - 1, the demand thread
-    // lowered at about twice the time per op on Bench at -O2; Risks row 7's fallback).
+    // Only half, because the speculative threads compete with thread 0, which
+    // compiles for first calls while the program waits.
     return std::min(std::max(1u, (threads - 1) / 2), availableCpuCount() - 1);
 }
 
@@ -129,7 +128,6 @@ uint64_t availableMemoryBytes() {
         }
         std::fclose(f);
     }
-    // The process's own cgroup v2 and every cgroup above it (cgroup v1 is not read).
     avail = std::min(avail, cgroupMemoryHeadroom("/sys/fs/cgroup", readText("/proc/self/cgroup")));
     return avail;
 #else
@@ -139,11 +137,9 @@ uint64_t availableMemoryBytes() {
 
 void setSpeculativePriority() {
 #if defined(__linux__)
-    // Relative to the thread's own nice (inherited from the process), so a
-    // speculative thread is always below thread 0 and the mutator, also under
-    // `nice` or with CAP_SYS_NICE (06 review S5). Best effort: a failure
-    // leaves the thread at the process's priority.
+    // Linux keeps a nice value for each thread, and these calls take a thread id.
     const id_t tid = (id_t)syscall(SYS_gettid);
+    // -1 is also a valid nice value, so only `errno` tells a failure.
     errno = 0;
     const int current = getpriority(PRIO_PROCESS, tid);
     if (current == -1 && errno != 0)

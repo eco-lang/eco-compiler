@@ -1,10 +1,10 @@
 module TestRunThunkTodoNativeTest exposing (main)
 
-{-| A test that reaches `Debug.todo`, run through `Test.Runner`, natively
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md, step 5, D8): native
-`Elm.Kernel.Test.runThunk` cannot catch, so the program ends as `Debug.todo`
-always ends it, with the message on stderr and status 1. The JVM (ruling M1)
-and JavaScript catch it instead (`TestRunThunkTodoCaughtTest`).
+{-| Native code cannot catch a crash, so a test that reaches `Debug.todo` under `Test.Runner` ends
+the whole program. The assertions check that it ends as `Debug.todo` does elsewhere, with its
+message and status 1, and that the line logged after the test is not printed.
+`TestRunThunkTodoCaughtTest` has the behaviour of the JVM and JavaScript, where the test fails and
+the run goes on.
 -}
 
 -- SKIP-JVM: native ends the process by design (D8); the JVM catches (TestRunThunkTodoCaughtTest)
@@ -20,11 +20,15 @@ import Test exposing (Test, test)
 import Test.Runner
 
 
+{-| One test, which reaches `Debug.todo`.
+-}
 suite : Test
 suite =
     test "todo" (\_ -> Debug.todo "unfinished test")
 
 
+{-| Logs `before`, runs the test, and logs `after`, which is not reached.
+-}
 run : () -> ()
 run _ =
     case Test.Runner.fromTest 100 (Random.initialSeed 42) suite of

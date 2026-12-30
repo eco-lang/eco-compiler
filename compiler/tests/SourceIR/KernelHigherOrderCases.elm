@@ -255,8 +255,8 @@ mapWithPartialApplication expectFn _ =
 
 
 {-| Returns a check of `expectFn` against
-`List.filter isPositive [1, 2, 3, 4, 5]`, where `isPositive x = x > 0` is
-defined in a `let`. Every element passes the predicate.
+`List.filter isPositive [0, 1, 0, 2]`, where `isPositive x = x > 0` is
+defined in a `let`. Two elements pass the predicate and two do not.
 -}
 filterWithUserPredicate : (Src.Module -> Expectation) -> (() -> Expectation)
 filterWithUserPredicate expectFn _ =

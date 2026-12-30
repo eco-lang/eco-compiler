@@ -1,0 +1,101 @@
+diff -ru a/Builder/Eco/FEStats.elm b/Builder/Eco/FEStats.elm
+--- a/Builder/Eco/FEStats.elm	2026-12-27 09:59:29.955063868 +0000
++++ b/Builder/Eco/FEStats.elm	2026-12-27 09:59:29.955063868 +0000
+@@ -63,6 +63,7 @@
+ type Handle
+     = Disabled
+     | Enabled (MVar State)
++    | Muted
+ 
+ 
+ {-| A handle that records nothing.
+@@ -81,6 +82,9 @@
+         Disabled ->
+             False
+ 
++        Muted ->
++            False
++
+         Enabled _ ->
+             True
+ 
+@@ -281,6 +285,9 @@
+         Disabled ->
+             Task.succeed ()
+ 
++        Muted ->
++            Task.succeed ()
++
+         Enabled mvar ->
+             Time.now
+                 |> Task.andThen
+@@ -311,6 +318,9 @@
+         Disabled ->
+             task
+ 
++        Muted ->
++            task
++
+         Enabled mvar ->
+             Task.io (IO.writeLn IO.stderr ("Starting " ++ phaseLabel phase ++ "..."))
+                 |> Task.andThen (\_ -> Task.io Time.now)
+@@ -348,6 +358,9 @@
+         Disabled ->
+             Task.succeed () |> Task.andThen thunk
+ 
++        Muted ->
++            Task.succeed () |> Task.andThen thunk
++
+         Enabled mvar ->
+             Task.io (IO.writeLn IO.stderr ("Starting " ++ phaseLabel phase ++ "..."))
+                 |> Task.andThen (\_ -> Task.io Time.now)
+@@ -382,6 +395,9 @@
+         Disabled ->
+             Task.succeed ()
+ 
++        Muted ->
++            Task.succeed ()
++
+         Enabled mvar ->
+             modifyState mvar (\state -> { state | details = Dict.insert (phaseOrd phase) lines state.details })
+ 
+@@ -397,6 +413,9 @@
+         Disabled ->
+             Task.succeed ()
+ 
++        Muted ->
++            Task.succeed ()
++
+         Enabled mvar ->
+             modifyState mvar (\state -> { state | askedFallbacks = state.askedFallbacks + 1 })
+ 
+@@ -428,6 +447,9 @@
+         Disabled ->
+             task
+ 
++        Muted ->
++            task
++
+         Enabled _ ->
+             Task.io Time.now
+                 |> Task.andThen
+@@ -455,6 +477,9 @@
+         Disabled ->
+             Task.succeed ()
+ 
++        Muted ->
++            Task.succeed ()
++
+         Enabled mvar ->
+             let
+                 dtMs =
+@@ -548,6 +573,9 @@
+         Disabled ->
+             Task.succeed ()
+ 
++        Muted ->
++            Task.succeed ()
++
+         Enabled mvar ->
+             Utils.readMVar stateDecoder mvar
+                 |> Task.andThen (IO.writeLn IO.stderr << formatState)

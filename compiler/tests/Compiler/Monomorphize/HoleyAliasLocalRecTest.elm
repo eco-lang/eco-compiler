@@ -1,15 +1,23 @@
 module Compiler.Monomorphize.HoleyAliasLocalRecTest exposing (suite)
 
-{-| Pins two monomorphization fixes on the default (solver) engine. The subst
-engine is a non-default setting and is deliberately not pinned here.
+{-| Tests of two places where monomorphization could give a value the type of
+another, so that an `Int` is read as a `Float` or the reverse. Both run the solver
+engine, the default. The substitution engine is left out on purpose, as a setting that
+is not the default.
 
-  - Multi-parameter Holey aliases in constructor fields:
-    `Analysis.convertCanTypeNameToMVarId` used to give every alias formal the
-    same id, so `Box (Pair Int Float)` got the ctor shape `(Float, Float)`.
-    E2E: test/elm/src/HoleyAliasTwoParamsTest.elm.
-  - A non-tail-recursive local function used at two types: the copy `sumL$1`
-    kept calling `sumL` (the other instance). E2E:
-    test/elm/src/LocalMultiNonTailRecTest.elm.
+The first is a type alias with two parameters in a constructor's field. Such an alias
+is _holey_: its body still names the parameters. If both got one id, both parts of a
+`Pair Int Float` would get the same type. The test checks the field types in the
+constructor shapes of `Box`, `RBox` and `GBox`, of which `GBox` uses its two
+parameters in opposite orders in its two fields.
+
+The second is a local recursive function, not tail recursive, used at `Int` and at
+`Float`. Monomorphization makes a copy for each, named `sumL` and `sumL$1`. The test
+checks that there are at least two copies and that none refers to another's
+name, as it would if a copy's recursive call kept the old name.
+
+The programs `HoleyAliasTwoParamsTest` and `LocalMultiNonTailRecTest` in
+`test/elm/src` run similar code.
 
 -}
 
@@ -26,6 +34,9 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| A program whose constructors `Box`, `RBox` and `GBox` have fields of the
+two-parameter aliases `Pair` and `Rec`.
+-}
 holey : String
 holey =
     """module Test exposing (..)
@@ -57,6 +68,9 @@ testValue =
 """
 
 
+{-| A program that uses the local function `sumL` on a list of `Int` and on a list
+of `Float`.
+-}
 localRec : String
 localRec =
     """module Test exposing (..)
@@ -77,6 +91,9 @@ testValue =
 """
 
 
+{-| Parses `src` as a module of elm/core, compiles it with `engine` and checks the
+graph with `k`. Fails when `src` does not parse or compile.
+-}
 run : String -> (Src.Module -> Result String Mono.MonoGraph) -> (Mono.MonoGraph -> Expect.Expectation) -> () -> Expect.Expectation
 run src engine k _ =
     case Parse.fromByteString (Parse.Package Pkg.core) src of
@@ -92,6 +109,9 @@ run src engine k _ =
                     k g
 
 
+{-| Monomorphizes a module with the solver engine and the production
+configuration, except that the representation passes are off.
+-}
 solver : Src.Module -> Result String Mono.MonoGraph
 solver =
     -- Wrapper erasure would remove the shapes of the wrapper types under test.
@@ -102,7 +122,7 @@ solver =
 -- HOLEY ALIASES
 
 
-{-| The field types of every ctor shape of `name`, one list per shape.
+{-| Returns the field types of every ctor shape of `name`, one list per shape.
 -}
 shapesOf : String -> Mono.MonoGraph -> List (List Mono.MonoType)
 shapesOf name (Mono.MonoGraph g) =
@@ -112,6 +132,8 @@ shapesOf name (Mono.MonoGraph g) =
         |> List.map .fieldTypes
 
 
+{-| Tells whether a type is the tuple `( Int, Float )`.
+-}
 isPairIntFloat : Mono.MonoType -> Bool
 isPairIntFloat t =
     case t of
@@ -122,6 +144,9 @@ isPairIntFloat t =
             False
 
 
+{-| Tells whether a type is a record whose `first` is an `Int` and whose `second`
+is a `Float`.
+-}
 isRecIntFloat : Mono.MonoType -> Bool
 isRecIntFloat t =
     case t of
@@ -132,6 +157,9 @@ isRecIntFloat t =
             False
 
 
+{-| Tells whether a type is a record whose `first` is a `Float` and whose `second`
+is an `Int`.
+-}
 isRecFloatInt : Mono.MonoType -> Bool
 isRecFloatInt t =
     case t of
@@ -142,6 +170,9 @@ isRecFloatInt t =
             False
 
 
+{-| Checks that the graph has a shape for the constructor `name` and that `ok`
+holds for the field types of each one.
+-}
 expectShapes : String -> (List Mono.MonoType -> Bool) -> Mono.MonoGraph -> Expect.Expectation
 expectShapes name ok graph =
     case shapesOf name graph of
@@ -156,6 +187,9 @@ expectShapes name ok graph =
                 Expect.fail (name ++ " has a wrong field type: " ++ String.join "; " (List.map (List.map Mono.monoTypeToDebugString >> String.join ", ") shapes))
 
 
+{-| Checks the shapes of `holey`: `Box` holds `( Int, Float )`, `RBox` a record of
+an `Int` and a `Float`, and `GBox` that tuple and a record of a `Float` and an `Int`.
+-}
 holeyChecks : Mono.MonoGraph -> Expect.Expectation
 holeyChecks =
     Expect.all
@@ -169,8 +203,9 @@ holeyChecks =
 -- LOCAL RECURSION
 
 
-{-| For every `let` definition of a `sumL` instance, the instance names its
-right-hand side references that start with `sumL` but differ from its own.
+{-| Returns the references, in the right-hand side of each `let` definition of a
+`sumL` instance, to a local name that starts with `sumL` but is not the instance's
+own. Each is written `definition -> reference`.
 -}
 foreignSelfRefs : Mono.MonoGraph -> List String
 foreignSelfRefs (Mono.MonoGraph g) =
@@ -217,7 +252,7 @@ foreignSelfRefs (Mono.MonoGraph g) =
         g.nodes
 
 
-{-| The names of the `sumL` instances defined by a `let`.
+{-| Returns the names of the `sumL` instances defined by a `let`.
 -}
 sumLDefs : Mono.MonoGraph -> List String
 sumLDefs (Mono.MonoGraph g) =
@@ -248,6 +283,9 @@ sumLDefs (Mono.MonoGraph g) =
         g.nodes
 
 
+{-| Checks that a graph has at least two `sumL` definitions and that
+`foreignSelfRefs` finds nothing in it.
+-}
 localRecChecks : Mono.MonoGraph -> Expect.Expectation
 localRecChecks =
     Expect.all
@@ -256,6 +294,8 @@ localRecChecks =
         ]
 
 
+{-| One test for each fixture program.
+-}
 suite : Test
 suite =
     Test.describe "Holey alias ctor shapes and local non-tail recursion at two types"

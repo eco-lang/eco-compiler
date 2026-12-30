@@ -220,8 +220,8 @@ holding `Nothing` is left out, so a user-defined function named `map` is never
 recognized.
 
 -}
-recognize : Mono.MonoGraph -> Dict Int Combinator
-recognize (Mono.MonoGraph { registry }) =
+recognize : Mono.SpecializationRegistry -> Dict Int Combinator
+recognize registry =
     Array.toIndexedList registry.reverseMapping
         |> List.foldl
             (\( specId, entry ) acc ->
@@ -252,11 +252,11 @@ count first and ties in alphabetical order.
 
 -}
 report : Mono.MonoGraph -> String
-report graph =
+report (Mono.MonoGraph graph) =
     let
         counts : Dict String Int
         counts =
-            recognize graph
+            recognize graph.registry
                 |> Dict.foldl
                     (\_ comb acc ->
                         let

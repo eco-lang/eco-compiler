@@ -1,29 +1,31 @@
 //===- TimeEffectManager.cpp - Time effect manager implementation ----------===//
 //
-// The native effect manager for Elm's `Time` module: it is what makes a `Time.every` subscription deliver
-// messages.
+// A program that uses elm/time's `Time.every interval tagger` subscription expects `tagger` to be given the current
+// time every `interval` milliseconds, and the message it returns to reach the program. This file is the C++ effect
+// manager that does so. `PlatformRuntime.hpp` says what an effect manager is and what each of its functions is for.
 //
-// `Time` has subscriptions and no commands. Each time the application's subscriptions change, `onEffects` is
-// given the current list, and the manager keeps one entry per distinct interval in `g_intervals`: the
-// interval's taggers (the `Posix -> msg` functions of every subscription with that interval, as elm/time keeps
-// a list of them per interval), the router to send through, and a generation. An interval that stays
-// subscribed keeps its entry, with its taggers and router replaced; one that is dropped is erased.
+// Many subscriptions can share an interval, and the program states its whole list of subscriptions again after each
+// update. The manager therefore keeps one entry per distinct interval, in `g_intervals`, and `onEffects` makes the
+// entries match the latest list. An entry holds the interval's *taggers*, the functions of type `Posix -> msg` from
+// each subscription with that interval, and the *router*, the value through which messages are sent to the program. An
+// interval that stays subscribed keeps its entry, with its taggers and router replaced. One that is dropped is erased.
 //
-// Each entry drives a chain of one-shot timers, one *tick* at a time. A tick is a closure parked with
-// `Scheduler::parkResume`, whose resume token is handed to `TimerService::schedule`. The timer worker thread
-// only ever handles the deadline and the token; when the timer fires, the scheduler runs the tick on the eco
-// thread. The tick builds one `Posix` for the current time, applies each tagger to it, sends each message with
-// `PlatformRuntime::sendToApp`, and schedules the next tick. A tick is scheduled `max(1, interval)`
-// milliseconds ahead (`tickDelayMs`), as Node's `setInterval` clamps its delay.
+// An entry is driven by a *tick chain*: one-shot timers, each of which schedules the next when it has done its work.
+// A tick is a closure parked with `Scheduler::parkResume`, and the token that names it is given to `TimerService`. The
+// timer thread sees only the deadline and the token. The tick itself runs on the eco thread, the thread that runs Elm
+// code. It sends the current time through each tagger and then schedules the next tick, so the time spent handling the
+// messages adds to the time between ticks. The hold of the parked tick keeps the program running meanwhile.
 //
-// A tick knows only its interval and generation. The *generation* is a number given to an entry when it is
-// created; a tick whose interval has no entry, or an entry with another generation, does nothing and ends its
-// chain. When an interval is dropped, its recorded tick is also withdrawn with `withdrawParkedTimer`, which releases
-// its hold on the scheduler.
+// An interval can be dropped while a tick of its chain is outstanding, and even subscribed again before that tick runs.
+// Two things stop the old chain. The tick recorded in the entry is withdrawn, which also releases its hold. And each
+// entry has a *generation*, a number no other entry has had, which its ticks carry: a tick that finds no entry for its
+// interval, or one with another generation, sends nothing and schedules nothing. The second is needed for a tick that
+// was never recorded. When a message sent by a tick makes the program drop the interval, that tick still schedules
+// one more, which no entry records and which holds the program open until it runs.
 //
-// The taggers and routers are heap values held only as encoded words in this C++ map, so a root scanner
-// registered with the allocator updates them when a collection moves them. That scanner takes `g_timerMutex`,
-// which is the rule for the rest of the file: no allocation while holding that mutex.
+// The taggers and routers are heap values that this C++ map refers to by encoded words, so a root scanner reports them
+// to the collector, which updates the words when it moves the objects. The scanner takes `g_timerMutex`, and that gives
+// the rule for the rest of the file: nothing that may allocate on the Elm heap is called while that mutex is held.
 //
 //===----------------------------------------------------------------------===//
 
@@ -56,38 +58,37 @@ namespace {
 
 /// The state of one subscribed interval, the value type of `g_intervals`.
 ///
-/// Every access to an `IntervalState` in `g_intervals` is made holding `g_timerMutex`, and nothing that may
-/// allocate is called while it is held: the root scanner takes the same mutex, and an allocation may run the
-/// scanner on the same thread. Code copies the words it needs out, releases the mutex, then allocates.
+/// An `IntervalState` in `g_intervals` is read and written only with `g_timerMutex` held. Nothing that may allocate on
+/// the Elm heap may be called meanwhile, because an allocation can start a collection, whose root scan would wait for
+/// the same mutex. Code copies out the words it needs, releases the mutex, and only then allocates.
 struct IntervalState {
     double   intervalMs;
-    uint64_t generation;  // The generation a tick must carry to act; fresh when the entry is created.
-    // Encoded HPointers to the `Posix -> msg` closures of the interval's subscriptions, in subscription order,
-    // which is the order each tick sends in.
+    uint64_t generation;  ///< The generation a tick must carry to act. It is set when the entry is created.
+    /// The encoded taggers, in the order of the subscription list, which is the order a tick sends in.
     std::vector<uint64_t> taggerEncs;
-    uint64_t routerEnc;   // Encoded HPointer to the manager's router.
-    // Resume token of the most recently scheduled tick, or 0 if none has been recorded. It is withdrawn when the
-    // interval is dropped.
+    uint64_t routerEnc;   ///< The encoded router.
+    /// The resume token of the entry's latest tick, or 0 before the first is recorded. While that tick runs, the
+    /// token is spent, and withdrawing it does nothing.
     uint64_t tickToken = 0;
 };
 
-/// Guards `g_intervals`.
+/// Guards `g_intervals`, for reading as well as writing.
 static std::mutex g_timerMutex;
-/// The subscribed intervals, keyed by interval in milliseconds with -0.0 folded to +0.0.
+/// The subscribed intervals, keyed by the interval in milliseconds, with -0.0 stored as +0.0. No key is NaN.
 static std::unordered_map<double, IntervalState> g_intervals;
-/// The next generation to give a new entry; generations start at 1.
+/// The generation the next new entry will get. It is never set back, not even by a heap reset.
 static std::atomic<uint64_t> g_nextGeneration{1};
 
-/// The heap generation `g_intervals` and the root scanner belong to; 0 before the first `onEffects`. Eco thread
-/// only.
+/// The value of `Allocator::heapGeneration` for the heap that `g_intervals` and the root scanner belong to, or 0 before
+/// the first `onEffects`. This is not the generation of an entry. Used on the eco thread only, without a lock.
 static uint64_t g_heapGeneration = 0;
 
-/// Makes the manager's state belong to the current heap generation. On the first call in a generation it
-/// registers, with the current root set, a root scanner named "time-effects" that passes the nonzero `taggerEncs`
-/// and `routerEnc` words of every entry in `g_intervals` to the collector, holding `g_timerMutex`. If state from an
-/// earlier generation is left (a heap reset, which only tests make), it is dropped first: every entry is erased
-/// and its recorded tick withdrawn, so its timer is cancelled and its parked closure, a value of the dead heap, is
-/// never called. Later calls in the same generation do nothing.
+/// Makes the manager's state belong to the current heap. Must be called on the eco thread, without `g_timerMutex`.
+///
+/// On the first call for a heap it registers a root scanner with the current root set. The scanner takes
+/// `g_timerMutex` and reports every tagger and router word in `g_intervals` that is not 0. If entries are left from a
+/// heap that has since been reset, which only tests do, they are first erased and their recorded ticks' timers
+/// cancelled. Later calls for the same heap do nothing.
 static void timerSyncHeapGeneration() {
     const uint64_t gen = Elm::Allocator::instance().heapGeneration();
     if (g_heapGeneration == gen) return;
@@ -100,8 +101,8 @@ static void timerSyncHeapGeneration() {
         }
         g_intervals.clear();
     }
-    // After the mutex is released, as in onEffects. The scheduler voided these holds at the reset, so the
-    // withdrawal only cancels the timers.
+    // The scheduler drops its parked closures and voids their holds when it first sees the new heap, so all that this
+    // does is cancel the timers.
     for (uint64_t t : staleTicks) withdrawParkedTimer(t);
     g_heapGeneration = gen;
     Elm::Allocator::instance().getRootSet().addExternalRootScanner(
@@ -119,22 +120,24 @@ static void timerSyncHeapGeneration() {
 
 static void* timerTickEvaluator(void* args[]);
 
-/// Returns the delay, in milliseconds, between two ticks of a `Time.every intervalMs` subscription: Node's
-/// `setInterval` rule (decision D30 of plans/kernel-lib-bug-fixes.md), under which a NaN, infinite or huge
-/// interval (`TimerService::sanitizeDelayMs`) and one below 1 ms all tick every millisecond. Without the clamp
-/// a zero or negative interval would tick as fast as the scheduler can run.
+/// Returns the delay in milliseconds before each tick of an interval of `intervalMs`. This is the rule of Node's
+/// `setInterval`: a delay is at least 1 ms, and one that is NaN, infinite or too large for
+/// `TimerService::sanitizeDelayMs` is 1 ms. Without the minimum, a zero or negative interval would tick as fast as the
+/// scheduler can run.
 static double tickDelayMs(double intervalMs) {
     double d = TimerService::sanitizeDelayMs(intervalMs);
     return d < 1.0 ? 1.0 : d;
 }
 
-/// Schedules one tick for the entry of `intervalMs` with generation `generation`, to run `tickDelayMs(intervalMs)`
-/// milliseconds from now. The tick closure captures the interval and generation raw, in a Float and an Int slot
-/// (plans/primitive-boxing-elimination.md step 6d: no box); it is parked with a hold of kind `Task`, and its
-/// resume token is passed to `TimerService::schedule`. The token is recorded as the entry's `tickToken` if the
-/// entry still has that generation. Allocates.
+/// Schedules a tick that carries `intervalMs` and `generation`, to run `tickDelayMs(intervalMs)` milliseconds from now,
+/// and holds the program open until it has run or been withdrawn. A GC point.
+///
+/// `intervalMs` must be a key as `g_intervals` stores it. If the entry for it still has `generation`, the tick is
+/// recorded there. Otherwise the tick is scheduled all the same, but dropping an interval cannot withdraw it. Must be
+/// called on the eco thread, without `g_timerMutex`.
 static void scheduleTimerTick(double intervalMs, uint64_t generation) {
-    // Nothing allocates between the closure and its captures.
+    // Nothing after this allocates on the Elm heap, so the closure needs no root. The captures are stored raw, in a
+    // Float and an Int slot.
     HPointer tickCl = allocClosure(timerTickEvaluator, /*max_values=*/3);
     if (void* clPtr = Allocator::resolveFast(tickCl)) {
         closureCapture(clPtr, unboxedFloat(intervalMs), Elm::PK_Float);
@@ -145,7 +148,7 @@ static void scheduleTimerTick(double intervalMs, uint64_t generation) {
     uint64_t token = sched.parkResume(tickCl, Elm::Platform::HoldKind::Task, "Time.every");
     TimerService::instance().schedule(tickDelayMs(intervalMs), token);
 
-    // Ticks run on this thread, the eco thread, so this tick cannot have run before its token is recorded.
+    // Ticks run on this thread, so this one cannot have run before its token is recorded.
     std::lock_guard<std::mutex> lock(g_timerMutex);
     auto it = g_intervals.find(intervalMs);
     if (it != g_intervals.end() && it->second.generation == generation) {
@@ -153,14 +156,17 @@ static void scheduleTimerTick(double intervalMs, uint64_t generation) {
     }
 }
 
-/// Runs one tick and returns `Task.succeed ()`. `args[0]` and `args[1]` are the interval (a double's bits) and the
-/// generation (an Int) captured raw by `scheduleTimerTick`; `args[2]`, the value the scheduler resumes the closure
-/// with, is ignored.
+/// Runs one tick and returns `Task.succeed ()`, encoded. A GC point.
 ///
-/// If the interval's entry still has this generation, builds one
-/// `Posix` for the current system time in milliseconds, applies each of the entry's taggers to it in order and
-/// sends each result with `PlatformRuntime::sendToApp`, as elm/time's `onSelfMsg` sends one `Time.now` to every
-/// tagger of the interval; then schedules the next tick. Otherwise it does nothing more, which ends the chain.
+/// `args[0]` and `args[1]` are the interval, as the bits of a double, and the generation, both raw. `args[2]`, the
+/// value the scheduler resumes a parked closure with, is ignored.
+///
+/// If the interval's entry has this generation, the tick reads the system clock once, gives that time to each of the
+/// entry's taggers in order, and sends each message to the program before calling the next tagger. It then schedules
+/// the next tick. Otherwise it does neither, which ends the chain.
+///
+/// The taggers and router are those of the moment the tick began. If one of its own messages changes or drops the
+/// subscription, the rest are still sent, and the next tick is still scheduled.
 static void* timerTickEvaluator(void* args[]) {
     const uint64_t intervalBits = reinterpret_cast<uint64_t>(args[0]);
     (void)args[2];
@@ -168,11 +174,10 @@ static void* timerTickEvaluator(void* args[]) {
     double intervalMs;
     std::memcpy(&intervalMs, &intervalBits, sizeof intervalMs);
     uint64_t generation = reinterpret_cast<uint64_t>(args[1]);
-    if (intervalMs == 0.0) intervalMs = 0.0;  // Folds -0.0 to +0.0, as the map's keys are.
+    if (intervalMs == 0.0) intervalMs = 0.0;  // Turns -0.0 into +0.0, as in the map's keys.
 
-    // The entry's words are only valid until the next allocation (the map's scanner updates the map, not a
-    // copy), so they are decoded into rooted slots before anything allocates: slot 0 is the router, the rest
-    // the taggers in order. One record roots them all, however many there are.
+    // Slot 0 is the router and the rest are the taggers in order. The root scanner updates the words in the map, not a
+    // copy of them, so the copy must be in rooted slots before anything allocates.
     Elm::alloc::RootedSlots rooted;
     {
         std::lock_guard<std::mutex> lock(g_timerMutex);
@@ -193,16 +198,16 @@ static void* timerTickEvaluator(void* args[]) {
             return reinterpret_cast<void*>(Export::encode(succeedTask));
         }
 
-        // `Posix` is `type Posix = Posix Int`: a Custom with constructor 0 and one unboxed Int field. The tagger
-        // reads that field, so it must be given the Custom, not a bare boxed Int.
+        // elm/time declares `type Posix = Posix Int`, so the tagger expects a Custom with constructor 0 and one raw
+        // Int field, not an Int.
         std::vector<Unboxable> vals(1);
         vals[0].i = static_cast<i64>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
         posixHP = custom(/*ctor=*/0, vals, /*kind_bitmap=*/0b01);
 
-        // Each slot is read afresh on each iteration, since the previous one may have collected. The tagger's
-        // message is passed on in its own kind (PLAT_MSG_001).
+        // Every value is read from its root again each time round, since the previous round may have collected. The
+        // message is passed on in the kind the tagger returns, so an Int, Float or Char message stays raw.
         for (size_t i = 1; i < rooted.size(); ++i) {
             const KSlot posixArg = boxedSlot(posixHP);
             const KSlot msg = callClosureK(rooted[i], &posixArg, 1);
@@ -219,8 +224,9 @@ static void* timerTickEvaluator(void* args[]) {
 // Effect Manager Closures
 // ============================================================================
 
-/// The manager's `init`: returns `Task.succeed []`. The manager's Elm state is always `[]`; its real state is
-/// `g_intervals`.
+/// Runs the manager's `init`: returns `Task.succeed []`, encoded. A GC point.
+///
+/// The state that `PlatformRuntime` keeps for this manager is always `[]`. The real state is `g_intervals`.
 static void* timeInitEvaluator(void* args[]) {
     (void)args;
     HPointer nilState = listNil();
@@ -228,27 +234,29 @@ static void* timeInitEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// The manager's `onEffects`, given the router, the commands (ignored), the subscriptions and the state
-/// (ignored), in `args[0]` to `args[3]`. Returns `Task.succeed []`.
+/// Runs the manager's `onEffects`: makes `g_intervals` match the program's current subscriptions, and returns
+/// `Task.succeed []`, encoded. The change is made by this call, not when the Task runs. A GC point.
 ///
-/// Makes `g_intervals` match the `Time.every` subscriptions in the list. Elements with another constructor are
-/// skipped, as are NaN intervals; several subscriptions with the same interval share one entry, which keeps all
-/// their taggers in list order, as elm/time keeps a list of taggers per interval. A dropped interval's entry is
-/// erased and its recorded tick withdrawn. A new interval gets an entry with a fresh generation and its first
-/// tick is scheduled. An interval already present keeps its generation and its tick chain, with its taggers and
-/// router replaced by this call's. Also registers the root scanner on the first call of a heap generation, first
-/// dropping the state of an earlier one (`timerSyncHeapGeneration`).
+/// `args[0]` to `args[3]` are the router, the commands, the subscriptions and the state, each encoded. The commands and
+/// the state are ignored, since Time has no commands and its state is always `[]`.
+///
+/// Subscriptions with equal intervals share one entry, which holds all their taggers in list order. A new interval gets
+/// an entry with a new generation, and its first tick is scheduled, as `scheduleTimerTick` describes. An interval
+/// already present keeps its generation and its next tick, and only its taggers and router are replaced. A dropped
+/// interval's entry is erased and its recorded tick withdrawn. A subscription whose interval is NaN is skipped, so it
+/// never ticks. A list element that is not an `Every` is skipped too.
 static void* timeOnEffectsEvaluator(void* args[]) {
     uint64_t routerEnc = reinterpret_cast<uint64_t>(args[0]);
 
     uint64_t subsEnc = reinterpret_cast<uint64_t>(args[2]);
     HPointer subs = Export::decode(subsEnc);
 
-    // Interval, with -0.0 folded to +0.0, to its encoded taggers in list order. A NaN key would never be found
-    // again, since NaN compares unequal to itself, so NaN intervals are skipped.
+    // The taggers wanted for each interval, under the same keys as `g_intervals`. NaN is unequal to itself, so an entry
+    // under a NaN key could never be found again.
     std::unordered_map<double, std::vector<uint64_t>> normalizedRequested;
 
-    // Nothing in this walk allocates on the heap, so the encoded taggers stay valid until they are stored.
+    // Nothing from here until the words are stored in `g_intervals` allocates on the Elm heap, so the encoded taggers
+    // and router stay valid without roots.
     for (Elm::alloc::ListCursor l(subs); !l.done(); l.next()) {
         void* subPtr = alloc::resolveOrNull(l.current().p);
         if (subPtr) {
@@ -274,8 +282,6 @@ static void* timeOnEffectsEvaluator(void* args[]) {
     {
         std::lock_guard<std::mutex> lock(g_timerMutex);
 
-        // A dropped interval's tick is withdrawn below, after the mutex is released. The generation check in
-        // timerTickEvaluator still stops a tick whose token was not recorded.
         for (auto it = g_intervals.begin(); it != g_intervals.end(); ) {
             if (normalizedRequested.find(it->first) == normalizedRequested.end()) {
                 if (it->second.tickToken != 0) toCancel.push_back(it->second.tickToken);
@@ -294,14 +300,13 @@ static void* timeOnEffectsEvaluator(void* args[]) {
                 });
                 toStart.push_back({ intervalMs, gen });
             } else {
-                // Overwriting drops this map's roots for the old taggers and router.
                 it->second.taggerEncs = std::move(taggerEncs);
                 it->second.routerEnc = routerEnc;
             }
         }
     }
 
-    // Done after g_timerMutex is released, since withdrawParkedTimer may release a scheduler hold.
+    // Not under `g_timerMutex`, since this takes locks of the scheduler and the timer service.
     for (uint64_t t : toCancel) {
         withdrawParkedTimer(t);
     }
@@ -315,25 +320,24 @@ static void* timeOnEffectsEvaluator(void* args[]) {
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// The manager's `onSelfMsg`, given the router, a self-message and the state in `args[0]` to `args[2]`. Returns
-/// `Task.succeed state`. The manager never sends itself messages; ticks call `sendToApp` themselves.
+/// Runs the manager's `onSelfMsg`: returns `Task.succeed state`, encoded, with the state from `args[2]`. A GC point.
+///
+/// `args[0]` and `args[1]`, the router and the message, are ignored. Nothing in this file sends the manager a message,
+/// since a tick sends to the program directly.
 static void* timeOnSelfMsgEvaluator(void* args[]) {
     uint64_t stateEnc = reinterpret_cast<uint64_t>(args[2]);
     HPointer task = Scheduler::instance().taskSucceed(Export::decode(stateEnc));
     return reinterpret_cast<void*>(Export::encode(task));
 }
 
-/// The manager's `subMap`, given a mapper and a subscription in `args[0]` and `args[1]`. For a `Time.every`
-/// subscription, returns a new one with the same interval whose tagger is `mapper (origTagger posix)`
-/// (`composeTaggers`, in its own kinds). Returns the subscription unchanged if it is not a heap object or has another
-/// constructor.
+/// Runs the manager's `subMap`: returns the subscription in `args[1]` with the function in `args[0]` applied to its
+/// messages. All three are encoded. A GC point.
 ///
-/// The new subscription is built with kind bitmap `0b10`, which makes the interval slot a Float and the tagger
-/// slot boxed.
+/// The result is a new `Every` with the same interval, whose tagger applies the original tagger and then the function,
+/// as `composeTaggers` describes. A subscription with another constructor is returned unchanged. The subscription must
+/// be a heap object, not an embedded constant.
 static void* timeSubMapEvaluator(void* args[]) {
 
-    // Every allocation below may move these values, so all three are rooted; origTagger is filled in from
-    // origSub.
     HPointer mapper = Export::decode(reinterpret_cast<uint64_t>(args[0]));
     HPointer origSub = Export::decode(reinterpret_cast<uint64_t>(args[1]));
     HPointer origTagger = listNil();
@@ -346,7 +350,7 @@ static void* timeSubMapEvaluator(void* args[]) {
         return reinterpret_cast<void*>(Export::encode(origSub));
     }
 
-    // `sub` is read before the first allocation; it may be stale after it.
+    // `sub` is a plain address, stale after the first allocation, so both fields are read before it.
     double interval = sub->values[0].f;
     origTagger = sub->values[1].p;
 
@@ -357,6 +361,7 @@ static void* timeSubMapEvaluator(void* args[]) {
     values[0].f = interval;
     values[1].p = composedTagger;
 
+    // Two bits per field: field 0 is a raw Float (2) and field 1 is boxed (0).
     HPointer newSub = custom(CTOR_TIME_EVERY, values, 0b10);
     return reinterpret_cast<void*>(Export::encode(newSub));
 }
@@ -369,9 +374,6 @@ static void* timeSubMapEvaluator(void* args[]) {
 
 extern "C" {
 
-/// Registers this file's closures with `PlatformRuntime` as the effect manager "Time", replacing any manager
-/// registered under that name: `init`, `onEffects`, `onSelfMsg` and `subMap` as above, and `[]` as `cmdMap`,
-/// since Time has no commands.
 void eco_register_time_effect_manager() {
     // Each closure stays rooted across the later allocations, any of which may collect.
     HPointer initCl = allocClosure(timeInitEvaluator, 0);
@@ -390,7 +392,7 @@ void eco_register_time_effect_manager() {
     info.init = Export::encode(initCl);
     info.onEffects = Export::encode(onEffectsCl);
     info.onSelfMsg = Export::encode(onSelfMsgCl);
-    info.cmdMap = Export::encode(listNil());
+    info.cmdMap = Export::encode(listNil());  // Time has no commands to map.
     info.subMap = Export::encode(subMapCl);
 
     PlatformRuntime::instance().registerManager("Time", info);

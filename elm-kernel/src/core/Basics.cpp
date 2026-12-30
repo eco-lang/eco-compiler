@@ -1,7 +1,6 @@
 #include "Basics.hpp"
-// MSVC's <cmath>/<math.h> hides M_E / M_PI behind _USE_MATH_DEFINES — define
-// it BEFORE the first include of <cmath> to pull them in. POSIX libstdc++
-// exposes them unconditionally; the macro is a no-op there.
+// MSVC's <cmath> defines M_E and M_PI only if this macro is defined before the first include of <cmath> or <math.h>, so
+// nothing above this line may include either.
 #define _USE_MATH_DEFINES
 #include <cmath>
 #include <limits>
@@ -84,16 +83,17 @@ double fdiv(double a, double b) {
     return a / b;
 }
 
-long long idiv(long long a, long long b) {  // a / -1 is undefined for the smallest Int; unsigned negation wraps
+long long idiv(long long a, long long b) {
+    // `a / -1` is undefined for the smallest Int. Negating in unsigned arithmetic wraps instead.
     return b == 0 ? 0 : b == -1 ? static_cast<long long>(0ULL - static_cast<unsigned long long>(a)) : a / b;
 }
 
 long long modBy(long long modulus, long long x) {
-    // `%` truncates; adding `modulus` to a remainder of the other sign gives the floored result.
-    // x % -1 is undefined for the smallest Int; a zero modulus gives 0, like the inline lowering.
+    // -1 is a special case because `x % -1` is undefined for the smallest Int.
     if (modulus == 0 || modulus == -1) {
         return 0;
     }
+    // `%` truncates. Adding `modulus` to a remainder of the other sign gives the floored result.
     long long answer = x % modulus;
     if ((answer > 0 && modulus < 0) || (answer < 0 && modulus > 0)) {
         return answer + modulus;
@@ -101,7 +101,8 @@ long long modBy(long long modulus, long long x) {
     return answer;
 }
 
-long long remainderBy(long long divisor, long long x) {  // x % -1 is undefined for the smallest Int
+long long remainderBy(long long divisor, long long x) {
+    // -1 is a special case because `x % -1` is undefined for the smallest Int.
     return (divisor == 0 || divisor == -1) ? 0 : x % divisor;
 }
 
@@ -109,10 +110,10 @@ long long remainderBy(long long divisor, long long x) {  // x % -1 is undefined 
 // Rounding
 // ============================================================================
 
-/// Returns `x` converted to a 64-bit Int saturating: NaN gives 0, a value at or above 2^63 gives the
-/// largest Int, one below -2^63 the smallest, and any other value is truncated toward zero.
+/// Returns `x` as an Int by the saturating conversion that the header's file comment defines.
 ///
-/// A plain cast is undefined outside the Int range, which is why the bounds are tested first.
+/// The bounds are tested before the cast because the cast is undefined for a value outside the Int range. Both bounds,
+/// 2^63 and -2^63, are exact as a `double`; the largest Int, 2^63 - 1, is not.
 static long long saturateToInt(double x) {
     if (x != x) return 0;
     if (x >= 9223372036854775808.0) return std::numeric_limits<long long>::max();
@@ -128,9 +129,8 @@ long long floor(double x) {
     return saturateToInt(std::floor(x));
 }
 
-// Tests x - floor(x) rather than adding 0.5 first, so 0.49999999999999994 is not rounded up
-// as floor(x + 0.5) would round it.
 long long round(double x) {
+    // Not `floor(x + 0.5)`: for 0.49999999999999994 that sum rounds to 1.0, and the result would be 1 instead of 0.
     double f = std::floor(x);
     if (x - f >= 0.5) f += 1.0;
     return saturateToInt(f);

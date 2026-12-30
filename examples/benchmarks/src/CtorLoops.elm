@@ -1,22 +1,26 @@
 module CtorLoops exposing (benchKnown, benchMaybe, benchSret, benchStep, benchTokens, benchWrapper)
 
-{-| Tight loops over custom-type values, one per constructor representation eco can choose, so
-each workload's cost is mostly the constructor itself:
+{-| Times the building and matching of custom type values in small loops that do little else.
 
-  - `ctor-wrapper`: `n` iterations that add into a `Total Int` and measure a `Label String`, two
-    one-constructor wrappers (eco erases both, so neither is built).
-  - `ctor-maybe`: `n` iterations that get a `Maybe Cell`, pass it through `Maybe.andThen` and
-    match it (eco represents `Just c` as `c` itself).
-  - `ctor-step`: a generic `Continue s | Finish a` driver run for `n` steps, whose state is a
-    record (eco makes `Continue` the record's own word, tagged).
-  - `ctor-tokens`: a list of `n` tokens of a four-constructor type, built and then scored (eco
-    makes the one-field constructors their field's word, tagged).
-  - `ctor-sret`: the digit count and sum of `0 .. n-1`, each by a non-tail recursion that returns
-    a `Pair Int Int` (eco returns it through a slot of the caller's).
-  - `ctor-known`: `n` iterations of a `case` on `Rect` and `Square` values built in place (eco
-    folds a `case` on a value whose constructor is known).
+A custom type value need not become an object in memory. A compiler can choose a cheaper form when
+the shape of the type, or the way the value is used, allows it. Each workload has one such shape:
 
-Each is checked at every size against the same figure computed with `Int`s only.
+  - `benchWrapper` uses types with one constructor and one field. The field alone could stand for
+    the value.
+  - `benchMaybe` uses a `Maybe` of a record. The record itself could stand for `Just`.
+  - `benchStep` runs a loop whose step function returns `Continue` with a record or `Finish` with a
+    result. The record, marked with the constructor, could stand for `Continue`.
+  - `benchTokens` uses a type of four constructors, three of which have one field. That field,
+    marked with the constructor, could stand for the value.
+  - `benchSret` uses a recursive function that returns a pair of Ints. The two Ints could be
+    returned without an object to hold them.
+  - `benchKnown` matches on values that are built right where they are used. The `case` could be
+    decided when the program is compiled.
+
+Whether any of this is done depends on the compiler, its settings and its target.
+
+A workload takes a number of iterations and returns whether its check passed. The check compares its
+result with the same figure computed by a loop that builds none of these custom types.
 
 -}
 
@@ -24,19 +28,27 @@ Each is checked at every size against the same figure computed with `Int`s only.
 -- ctor-wrapper
 
 
+{-| A running total.
+-}
 type Total
     = Total Int
 
 
+{-| A piece of text that is only measured.
+-}
 type Label
     = Label String
 
 
+{-| Returns the total with `i` modulo 7 added.
+-}
 addTotal : Total -> Int -> Total
 addTotal (Total t) i =
     Total (t + modBy 7 i)
 
 
+{-| Returns a label saying whether `i` is even or odd.
+-}
 labelFor : Int -> Label
 labelFor i =
     if modBy 2 i == 0 then
@@ -46,11 +58,16 @@ labelFor i =
         Label "odd"
 
 
+{-| Returns the number of characters in a label.
+-}
 labelLength : Label -> Int
 labelLength (Label s) =
     String.length s
 
 
+{-| Returns the final total plus the summed label lengths, for the iterations from `i` up to but not
+including `n`. `total` and `lengths` are the figures so far.
+-}
 wrapperLoop : Int -> Int -> Total -> Int -> Int
 wrapperLoop n i total lengths =
     if i >= n then
@@ -64,6 +81,9 @@ wrapperLoop n i total lengths =
         wrapperLoop n (i + 1) (addTotal total i) (lengths + labelLength (labelFor i))
 
 
+{-| Returns the figure `wrapperLoop` should reach, computed without `Total` or `Label`. `acc` is the
+figure so far.
+-}
 wrapperExpected : Int -> Int -> Int -> Int
 wrapperExpected n i acc =
     if i >= n then
@@ -83,6 +103,9 @@ wrapperExpected n i acc =
             )
 
 
+{-| Runs `n` iterations that each build and match a `Total Int` and a `Label String`, and checks the
+sum of the two figures they give.
+-}
 benchWrapper : Int -> Bool
 benchWrapper n =
     wrapperLoop n 0 (Total 0) 0 == wrapperExpected n 0 0
@@ -92,20 +115,28 @@ benchWrapper n =
 -- ctor-maybe
 
 
+{-| The record that `benchMaybe` wraps in a `Maybe`.
+-}
 type alias Cell =
     { weight : Int, name : String }
 
 
+{-| The cell that `heavier` rejects.
+-}
 light : Cell
 light =
     { weight = 2, name = "light" }
 
 
+{-| The cell that `heavier` keeps.
+-}
 heavy : Cell
 heavy =
     { weight = 5, name = "heavy" }
 
 
+{-| Returns `Nothing`, the light cell or the heavy cell, in turn as `i` goes up.
+-}
 pick : Int -> Maybe Cell
 pick i =
     case modBy 3 i of
@@ -119,6 +150,8 @@ pick i =
             Just heavy
 
 
+{-| Returns the cell if its weight is above 2.
+-}
 heavier : Cell -> Maybe Cell
 heavier c =
     if c.weight > 2 then
@@ -128,6 +161,9 @@ heavier c =
         Nothing
 
 
+{-| Returns `acc` plus one figure for each iteration from `i` up to but not including `n`: the
+weight of the cell that `pick` and `heavier` leave, or 1 if they leave none.
+-}
 maybeLoop : Int -> Int -> Int -> Int
 maybeLoop n i acc =
     if i >= n then
@@ -142,6 +178,8 @@ maybeLoop n i acc =
                 maybeLoop n (i + 1) (acc + c.weight)
 
 
+{-| Returns the figure `maybeLoop` should reach, computed without a `Maybe`.
+-}
 maybeExpected : Int -> Int -> Int -> Int
 maybeExpected n i acc =
     if i >= n then
@@ -160,6 +198,9 @@ maybeExpected n i acc =
             )
 
 
+{-| Runs `n` iterations that each get a `Maybe Cell`, pass it through `Maybe.andThen` and match the
+result, and checks the sum of the figures they give.
+-}
 benchMaybe : Int -> Bool
 benchMaybe n =
     maybeLoop n 0 0 == maybeExpected n 0 0
@@ -169,11 +210,21 @@ benchMaybe n =
 -- ctor-step
 
 
+{-| What one step of a loop decides.
+
+`Continue` carries the state for the next step.
+
+`Finish` carries the result of the whole loop.
+
+-}
 type Step s a
     = Continue s
     | Finish a
 
 
+{-| Applies `f` to the state `s`, and again to each state it continues with, until it finishes.
+Returns the result. It does not return if `f` never finishes.
+-}
 iterate : (s -> Step s a) -> s -> a
 iterate f s =
     case f s of
@@ -184,10 +235,16 @@ iterate f s =
             a
 
 
+{-| The state of the loop in `benchStep`: the next iteration `i`, the number of iterations `n` and
+the sum so far.
+-}
 type alias StepState =
     { i : Int, n : Int, acc : Int }
 
 
+{-| Adds `i` modulo 11 to the sum and moves on to the next iteration, or finishes with the sum when
+all `n` are done.
+-}
 step : StepState -> Step StepState Int
 step st =
     if st.i >= st.n then
@@ -197,6 +254,9 @@ step st =
         Continue { st | i = st.i + 1, acc = st.acc + modBy 11 st.i }
 
 
+{-| Returns the sum that `iterate step` should reach, computed without a `Step`. `acc` is the sum so
+far.
+-}
 stepExpected : Int -> Int -> Int -> Int
 stepExpected n i acc =
     if i >= n then
@@ -206,6 +266,9 @@ stepExpected n i acc =
         stepExpected n (i + 1) (acc + modBy 11 i)
 
 
+{-| Runs a loop whose step function returns a `Continue` holding a new record `n` times and then a
+`Finish`, and checks the sum it finishes with.
+-}
 benchStep : Int -> Bool
 benchStep n =
     iterate step { i = 0, n = n, acc = 0 } == stepExpected n 0 0
@@ -215,6 +278,17 @@ benchStep n =
 -- ctor-tokens
 
 
+{-| A piece of a made-up text.
+
+`Word` carries the text of a word.
+
+`Sym` carries the text of a symbol.
+
+`Group` carries the tokens inside a group.
+
+`Gap` is an empty space.
+
+-}
 type Token
     = Word String
     | Sym String
@@ -222,6 +296,8 @@ type Token
     | Gap
 
 
+{-| Returns a token whose constructor depends on `i` modulo 4. A word is long or short in turn.
+-}
 tokenFor : Int -> Token
 tokenFor i =
     case modBy 4 i of
@@ -244,6 +320,9 @@ tokenFor i =
             Gap
 
 
+{-| Returns a figure for a token: the length of a word, 1 for a symbol, 0 for a gap, and 10 plus the
+number of tokens directly inside a group.
+-}
 score : Token -> Int
 score t =
     case t of
@@ -260,6 +339,9 @@ score t =
             0
 
 
+{-| Returns `acc` plus the scores of the tokens for `i` up to but not including `n`, computed
+without a `Token`.
+-}
 tokensExpected : Int -> Int -> Int -> Int
 tokensExpected n i acc =
     if i >= n then
@@ -289,6 +371,9 @@ tokensExpected n i acc =
             )
 
 
+{-| Maps the numbers below `n` to a list of tokens, adds up the scores of the tokens, and checks the
+sum.
+-}
 benchTokens : Int -> Bool
 benchTokens n =
     (List.range 0 (n - 1) |> List.map tokenFor |> List.foldl (\t acc -> acc + score t) 0)
@@ -299,10 +384,17 @@ benchTokens n =
 -- ctor-sret
 
 
+{-| The number of decimal digits of a number, and their sum, in that order.
+-}
 type Pair
     = Pair Int Int
 
 
+{-| Returns the count and the sum of the decimal digits of `x`, which must not be negative.
+
+The recursive call is not a tail call: the `Pair` it returns is taken apart and a new one is built.
+
+-}
 digitStats : Int -> Pair
 digitStats x =
     if x < 10 then
@@ -316,6 +408,9 @@ digitStats x =
         Pair (count + 1) (sum + modBy 10 x)
 
 
+{-| Returns `acc` plus one figure for each number from `i` up to but not including `n`: 100 times
+its digit count, plus its digit sum.
+-}
 sretLoop : Int -> Int -> Int -> Int
 sretLoop n i acc =
     if i >= n then
@@ -329,6 +424,8 @@ sretLoop n i acc =
         sretLoop n (i + 1) (acc + count * 100 + sum)
 
 
+{-| Returns `c` plus the number of decimal digits of `x`, which must not be negative.
+-}
 digitCount : Int -> Int -> Int
 digitCount x c =
     if x < 10 then
@@ -338,6 +435,8 @@ digitCount x c =
         digitCount (x // 10) (c + 1)
 
 
+{-| Returns `s` plus the sum of the decimal digits of `x`, which must not be negative.
+-}
 digitSum : Int -> Int -> Int
 digitSum x s =
     if x < 10 then
@@ -347,6 +446,8 @@ digitSum x s =
         digitSum (x // 10) (s + modBy 10 x)
 
 
+{-| Returns the figure `sretLoop` should reach, computed without a `Pair`.
+-}
 sretExpected : Int -> Int -> Int -> Int
 sretExpected n i acc =
     if i >= n then
@@ -356,6 +457,9 @@ sretExpected n i acc =
         sretExpected n (i + 1) (acc + digitCount i 0 * 100 + digitSum i 0)
 
 
+{-| Finds the digit count and digit sum of each number below `n` with a recursive function that
+returns both as a `Pair`, and checks the combined total.
+-}
 benchSret : Int -> Bool
 benchSret n =
     sretLoop n 0 0 == sretExpected n 0 0
@@ -365,11 +469,20 @@ benchSret n =
 -- ctor-known
 
 
+{-| A shape on a plane.
+
+`Rect` carries its width and its height.
+
+`Square` carries the length of its side.
+
+-}
 type Shape
     = Rect Int Int
     | Square Int
 
 
+{-| Returns the area of a shape.
+-}
 area : Shape -> Int
 area s =
     case s of
@@ -380,6 +493,9 @@ area s =
             side * side
 
 
+{-| Returns `acc` plus the areas of one `Rect` and one `Square` for each iteration from `i` up to
+but not including `n`. Both shapes are built in the call to `area`.
+-}
 knownLoop : Int -> Int -> Int -> Int
 knownLoop n i acc =
     if i >= n then
@@ -389,6 +505,8 @@ knownLoop n i acc =
         knownLoop n (i + 1) (acc + area (Rect (modBy 100 i) 3) + area (Square (modBy 13 i)))
 
 
+{-| Returns the figure `knownLoop` should reach, computed without a `Shape`.
+-}
 knownExpected : Int -> Int -> Int -> Int
 knownExpected n i acc =
     if i >= n then
@@ -398,6 +516,9 @@ knownExpected n i acc =
         knownExpected n (i + 1) (acc + modBy 100 i * 3 + modBy 13 i * modBy 13 i)
 
 
+{-| Runs `n` iterations that each build a `Rect` and a `Square` as arguments of `area`, and checks
+the sum of the areas.
+-}
 benchKnown : Int -> Bool
 benchKnown n =
     knownLoop n 0 0 == knownExpected n 0 0

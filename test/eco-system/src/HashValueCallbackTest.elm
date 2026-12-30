@@ -1,10 +1,10 @@
 module HashValueCallbackTest exposing (main)
 
-{-| `Hash.hashed` and `Hash.value` used as function values at Int, Float and Char, with the results
-read by compiled code (plans/eco-span-02, G2). Before the typed kernel values pass, `Hash.value` as
-a value returned its payload boxed where its Elm type says Int, and `Hash.hashed` took it boxed.
+{-| Checks `Hash.hashed` and `Hash.value` passed to `List.map` as function values at Int, Float and
+Char. These types are held raw in compiled code, so a kernel function that took or returned them
+boxed when called through a function value would give compiled code a pointer to read as a number.
 
-Recorded from Elm on node.
+The sums and the String are computed from the values after a round trip through both functions.
 
 -}
 
@@ -23,6 +23,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs what comes back from the round trips, and one comparison of two `Hashed` Ints.
+-}
 report : () -> ()
 report () =
     let

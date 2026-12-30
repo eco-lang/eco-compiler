@@ -110,6 +110,18 @@ A change to object layout lands its fixtures first, as pins that fail against th
 
 Some passes decide something at the MLIR level, record the decision as a plan, and check the plan again during lowering to LLVM before acting on it. Three passes work this way: hoisting allocation capacity checks, marking functions that can never reach a collection, and finding the reachable code in a closed-world build. Their fixtures hand the back end a plan written by hand, sometimes deliberately wrong, and assert that it is accepted or refused. A capacity plan computed under a different allocation budget, for example, must be refused rather than applied. Environment switches can make every compile re-validate these plans, so the forging fixtures unset them. Otherwise a test run with validation on everywhere would reject them for the very fault they plant.
 
+### Two forms of one type information
+
+Type information has two forms: the flat `eco.type_table` and per-type `eco.type_desc` descriptors (CGEN\_109, CGEN\_110). The descriptor fixtures pin that both forms mean the same thing, so each is written with its table twin or run both ways:
+
+- `type_desc_verify*.mlir` pins the verifier: a symbol that is not its key's name, a kind with a foreign attribute, a dangling reference, and a table beside descriptors.
+- `type_desc_to_table*.mlir` checks the compile-time rebuild against a hand-written table.
+- `type_desc_llvm.mlir` checks the lowered globals. It checks their self-references and the roots, and it checks that no function holds a type-id immediate, with the table fallback as contrast.
+- `type_desc_graph_dump.mlir` reads back the registered graph with `ECO_DUMP_TYPE_GRAPH`, and it must equal the table form's.
+- `type_desc_print.mlir`, `dbg_unboxed_types_desc.mlir` and `jit_flags_desc.mlir` run under the JIT both ways with equal output.
+
+The front end's side is covered by the Elm test `TypeDescsTest`. It recomputes the table from each catalogue program's descriptors, and that must equal the table the same program gets with `names.typeDescs` off.
+
 ### The span operations
 
 The span operations have corner cases in byte order, bounds checks and UTF-8 that are cheaper to pin one operation at a time than through Elm programs. Most span fixtures are JIT fixtures of the same shape: write values with the write operations, read them back with the read operations, and print them. Reading back what was written is the oracle, so no reference implementation is needed. The fixtures cover signed and unsigned integers and floats of each width in both byte orders, UTF-8 and byte copies, bounds checks on incomplete input (including a negative and a 2^32 + 4 length), loop-based decoders, cursors and builders across a forced collection, and a few message shapes such as a length-prefixed packet. The rest are negative: `span_verify_*` pin the operation verifiers, and two `span_cursor_gc_*_rejected` fixtures pin the lowering's refusal of a cursor it cannot rebuild.

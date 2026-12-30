@@ -34,35 +34,42 @@ char LoweringError::ID = 0;
 
 namespace {
 
-// The error text of the unit being lowered on this thread, while
-// `lowerUnitModule` runs; MLIR errors raised on this thread go there.
+// MLIR's diagnostics go to handlers on the context, which all compile threads
+// share. The two pointers below tell the handler of `installUnitDiagnosticRouting`
+// which call a diagnostic belongs to.
+
+/// Where this thread's MLIR errors go while `lowerUnitModule` translates a unit, and
+/// null at any other time. It points to a local variable of that call.
 thread_local std::string *tlUnitDiagnostics = nullptr;
-// The warnings and remarks of that unit (LoweredUnit::diagnostics).
+/// Where this thread's other MLIR diagnostics go at that time, and null otherwise. It
+/// points into a local variable of the call too.
 thread_local std::string *tlUnitWarnings = nullptr;
-// Whether this thread is in `lowerUnitModule`'s backend stage (see
-// `inUnitBackendStage`).
+/// The answer of `inUnitBackendStage` for this thread.
 thread_local bool tlInUnitBackend = false;
 
-/**
- * Marks the calling thread as inside the backend stage for its lifetime.
- */
+/// A mark on the calling thread that it is in the backend stage, from construction
+/// until destruction. It cannot be copied, and must be destroyed on the same thread.
+/// Marks do not nest: the end of one clears the state whatever it was before.
 struct UnitBackendStage {
+    /// Marks the calling thread.
     UnitBackendStage() { tlInUnitBackend = true; }
     ~UnitBackendStage() { tlInUnitBackend = false; }
     UnitBackendStage(const UnitBackendStage &) = delete;
     UnitBackendStage &operator=(const UnitBackendStage &) = delete;
 };
 
-/**
- * Collects the diagnostics an `LLVMContext` reports while a unit is lowered,
- * instead of LLVM's default handling (which exits on an error): errors fail
- * the unit, and warnings and remarks are kept, as the default handler would
- * print them, for the engine to print when the unit is published.
- */
+/// The diagnostics that an `LLVMContext` reported while a unit was lowered. They are
+/// collected because LLVM's default handling prints them and ends the process on an
+/// error.
 struct LlvmDiagnostics {
-    std::string errors;
+    std::string errors; ///< The texts of the errors, separated by "; ".
+    /// The warnings and remarks, each with its kind in front and a newline at the end.
+    /// `lowerUnitModule` has MLIR's added here too.
     std::string warnings;
 
+    /// Adds `info` to `self`, which must point to an `LlvmDiagnostics`. Notes are
+    /// dropped. This is the callback to give to
+    /// `LLVMContext::setDiagnosticHandlerCallBack`.
     static void handle(const llvm::DiagnosticInfo *info, void *self) {
         auto &d = *static_cast<LlvmDiagnostics *>(self);
         std::string text;
@@ -94,12 +101,8 @@ bool inUnitBackendStage() { return tlInUnitBackend; }
 EcoObjectCodegenOptions unitCodegenOptions() {
     EcoObjectCodegenOptions o;
 #if defined(__APPLE__)
-    // RuntimeDyld registers only __eh_frame, never compact unwind, and the
-    // collector's stack walk needs every JIT frame's unwind information.
     o.dwarfUnwindAlways = true;
 #else
-    // The engine runs `.init_array` itself (the call census's registration)
-    // and refuses `.ctors`.
     o.useInitArray = true;
 #endif
     return o;
@@ -118,7 +121,6 @@ UnitRequest unitRequestFor(const UnitPlan &plan, uint32_t u,
 
 UnitRequest hotUnitRequestFor(const UnitPlan &plan, uint32_t u,
                               const ObjectLoweringOptions &lowering) {
-    // The members come from the one unit plan, so they are tier 0's.
     UnitRequest r = unitRequestFor(plan, u, lowering);
     r.moduleName = "eco-hot-" + plan.index.functions[plan.units[u].members[0]].name;
     r.bodyPrefix = kHotBodyPrefix;
@@ -132,8 +134,8 @@ std::string memberAbiSignature(const llvm::Function &function) {
     function.getFunctionType()->print(os);
     os << " cc=" << function.getCallingConv()
        << " gc=" << (function.hasGC() ? function.getGC() : std::string());
-    // One slot (the return value or a parameter): its ABI attributes in kind
-    // order, whatever order the set holds them in.
+    // Writes the attributes of the return value or of one parameter, sorted by kind so
+    // that the text does not depend on the order in which the set holds them.
     auto slot = [&](llvm::AttributeSet set) {
         std::vector<std::pair<unsigned, std::string>> kept;
         bool inMemory = false;
@@ -148,8 +150,6 @@ std::string memberAbiSignature(const llvm::Function &function) {
             if (llvm::Attribute::isABIAttr(kind))
                 kept.emplace_back((unsigned)kind, a.getAsString());
         }
-        // `align` fixes the layout of an argument passed in memory; on any
-        // other slot it is a fact about the value.
         if (inMemory && set.hasAttribute(llvm::Attribute::Alignment))
             kept.emplace_back((unsigned)llvm::Attribute::Alignment,
                               set.getAttribute(llvm::Attribute::Alignment).getAsString());
@@ -171,7 +171,8 @@ std::string hotObjectRefusal(llvm::MemoryBufferRef object,
     auto obj = llvm::object::ObjectFile::createObjectFile(object);
     if (!obj)
         return "does not parse: " + llvm::toString(obj.takeError());
-    // Sections whose contents run, or are run through, at load or unload.
+    // The ELF sections that hold functions, or pointers to functions, to run when an
+    // object is loaded or unloaded.
     static const char *const kInitSections[] = {".init_array", ".fini_array", ".ctors",
                                                 ".dtors",      ".preinit_array"};
     for (const llvm::object::SectionRef &section : (*obj)->sections()) {
@@ -204,8 +205,8 @@ std::string hotObjectRefusal(llvm::MemoryBufferRef object,
         if (!allowed.contains(n))
             return ("defines " + n + ", not a body").str();
     }
-    // Writable bytes of its own, named or not, would be program state beside
-    // the data unit's (ELF only: the flag is read from the section header).
+    // The symbol check does not see data without a global name, so look at the sections
+    // too. The flag comes from the ELF section header.
     if ((*obj)->isELF())
         for (const llvm::object::SectionRef &section : (*obj)->sections())
             if (section.getSize() > 0 &&
@@ -322,22 +323,25 @@ buildDataUnitModuleFor(mlir::ModuleOp module, const SplitFacts &facts,
     }
     if (!m || maxGlobalsPerObject == 0)
         return m;
-    // Keep the definitions of this slice; the rest become hidden declarations.
-    uint64_t index = 0;
-    const uint64_t lo = (uint64_t)part * maxGlobalsPerObject, hi = lo + maxGlobalsPerObject;
+    uint64_t total = 0;
+    for (auto g : (*m)->getOps<mlir::LLVM::GlobalOp>())
+        total += g.getValue() || !g.getInitializerRegion().empty();
+    const unsigned slices = dataSliceCount(total, maxGlobalsPerObject);
     for (auto g : llvm::make_early_inc_range((*m)->getOps<mlir::LLVM::GlobalOp>())) {
         if (!g.getValue() && g.getInitializerRegion().empty())
             continue;   // already a declaration
-        const uint64_t i = index++;
-        if (i >= lo && i < hi)
+        if (dataSliceOf(g.getSymName(), slices) == part)
             continue;
         g.removeValueAttr();
         g.getInitializerRegion().getBlocks().clear();
         g.setLinkage(mlir::LLVM::Linkage::External);
         g.setVisibility_(mlir::LLVM::Visibility::Hidden);
         g.removeComdatAttr();
+        if (auto at = llvm::dyn_cast<mlir::LLVM::LLVMArrayType>(g.getGlobalType()))
+            g.setGlobalType(mlir::LLVM::LLVMArrayType::get(at.getElementType(), 0));
     }
-    // Drop the declarations nothing in the slice uses any more.
+    // Found once, before anything is erased, so a name in a declaration that is itself
+    // dropped still counts as a use. `cloneDataSliceModule` does the same.
     llvm::DenseSet<mlir::StringAttr> used;
     if (auto uses = mlir::SymbolTable::getSymbolUses(&(*m)->getBodyRegion()))
         for (const mlir::SymbolTable::SymbolUse &u : *uses)
@@ -359,7 +363,6 @@ void installUnitDiagnosticRouting(mlir::MLIRContext &context) {
         if (!tlUnitDiagnostics)
             return mlir::failure();   // not a unit's diagnostic: pass it on
         if (diag.getSeverity() != mlir::DiagnosticSeverity::Error) {
-            // Held until the unit is published (LoweredUnit::diagnostics).
             const char *kind = diag.getSeverity() == mlir::DiagnosticSeverity::Warning ? "warning: "
                                : diag.getSeverity() == mlir::DiagnosticSeverity::Remark ? "remark: "
                                                                                         : "note: ";
@@ -385,21 +388,17 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (request.lowering.flavour == ObjectFlavour::Linker && request.lowering.jitInlineTls)
         return llvm::make_error<LoweringError>(LoweringStage::Backend,
                                                "jitInlineTls applies to the Jit flavour only");
-    // The body prefixes are a closed set (CGEN_107), and only a unit with
-    // code has a tier-1 object.
     const bool hot = request.bodyPrefix == kHotBodyPrefix;
     if (!hot && request.bodyPrefix != kLazyBodyPrefix)
         return fail("unknown body prefix '" + request.bodyPrefix + "'");
     if (hot && request.owned.empty())
         return fail("the hot body prefix needs an owned function (the data unit has no tier 1)");
-    // Only a tier-0 code unit counts (CGEN_108).
     if (request.counting != UnitCounting::None) {
         if (hot)
             return fail("a tier-1 request carries no counting form (CGEN_108)");
         if (request.owned.empty())
             return fail("the data unit carries no counting form (CGEN_108)");
     }
-    // Sites are tier 0's, entries tier 1's, and the data unit has no loop (CGEN_109).
     if (request.loopSwap != LoopSwap::None) {
         if (request.owned.empty())
             return fail("the data unit carries no loop-swap form (CGEN_109)");
@@ -407,8 +406,6 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
             return fail("a tier-1 request carries no swap sites (CGEN_109)");
         if (!hot && request.loopSwap == LoopSwap::Entries)
             return fail("a tier-0 request carries no loop entries (CGEN_109)");
-        // The lazy forms (CGEN_110): lazy sites at tier 0, one entry at tier 1
-        // (uncounted, as every tier-1 request is), named by `loopEntry`.
         if (hot && request.loopSwap == LoopSwap::LazySites)
             return fail("a tier-1 request carries no lazy swap sites (CGEN_110)");
         if (!hot && request.loopSwap == LoopSwap::Entry)
@@ -418,8 +415,6 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     }
     if (request.loopSwap != LoopSwap::Entry && !request.loopEntry.empty())
         return fail("a loop entry is named without the entry form (CGEN_110)");
-    // Only a tier-0 code unit records a profile, and only tier 1 is told one
-    // (CGEN_112).
     if (request.profiling != UnitProfiling::None) {
         if (hot)
             return fail("a tier-1 request carries no profiling form (CGEN_112)");
@@ -437,6 +432,7 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     ctx.setDiagnosticHandlerCallBack(&LlvmDiagnostics::handle, &llvmDiags,
                                      /*RespectFilters=*/true);
 
+    // Whether to skip LLVM's verifier on the translated module.
 #ifdef ECO_LOWERING_VALIDATION
     constexpr bool kDisableLLVMVerify = false;
 #else
@@ -461,16 +457,14 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         return fail("translation failed" + (mlirErrors.empty() ? "" : ": " + mlirErrors));
     if (cancelled())
         return llvm::make_error<LoweringCancelled>();
-    // From here to the object the work touches only this job's LLVMContext,
-    // TargetMachine and module (LLVM's registries are read only).
+    // Nothing from here on uses the MLIR context, as `inUnitBackendStage` promises.
     UnitBackendStage backendStage;
-    // The C entry's name, as the AOT partition worker renames it.
+    // `request.owned` and the unit plan call this function `eco_main`. `EcoSplit` renames
+    // it in the same way for ahead-of-time partitions.
     if (llvm::Function *mf = lm->getFunction("main"))
         mf->setName("eco_main");
-    // The calling interface of each member as translated, before any pass of
-    // the backend ran (CGEN_107). Reads only: `getFunction` never creates a
-    // declaration. A member the module lacks gets no text and so compares
-    // unequal below (the renaming fails such a unit first).
+    // Taken before any pass of the backend, to compare with the emitted bodies below. A
+    // member that the module lacks keeps an empty text, which counts as changed.
     std::vector<std::string> translatedAbi(request.owned.size());
     for (size_t k = 0; k < request.owned.size(); ++k)
         if (const llvm::Function *f = lm->getFunction(request.owned[k]))
@@ -478,22 +472,18 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     if (hasReachabilityStamp(*lm))
         if (llvm::Error err = finishReachability(*lm, {}, /*partition=*/true))
             return fail(llvm::toString(std::move(err)));
-    // The profile's numbering (CGEN_112), here, where both tiers have the
-    // same IR: before the loop-swap transforms and every backend pass.
+    // The next three steps match tier-1 code to tier-0 code by the shape of the members'
+    // IR, so they come before every backend pass, while that shape is the same in both
+    // tiers. Numbering and feedback also come before the loop-swap transforms, which
+    // change it.
     ProfileLayout profile;
     ProfilePoints profilePoints;
     if (request.profiling != UnitProfiling::None)
         numberProfileSites(*lm, request.owned, kTierProfileUnitWordsMax, profile, &profilePoints);
-    // The tier-1 feedback (CGEN_113, Design 8): the arms as call-site
-    // attributes, here, before the loop-swap transforms (whose loop entries
-    // then clone them) and every backend pass. No instruction.
+    // This only sets call-site attributes, which the loop entries made below then copy.
     ProfileApplied profileApplied;
     if (request.feedback)
         profileApplied = applyUnitFeedback(*lm, request.owned, *request.feedback);
-    // Loop swapping (CGEN_109), on the translated IR, which is the same for
-    // both tiers: swap sites at tier 0, loop entries at tier 1.
-    // The lazy forms (CGEN_110): lazy sites at tier 0; one loop entry, the
-    // object's only definition, at tier 1.
     LoopSwapFacts swap;
     const bool sites = request.loopSwap == LoopSwap::Sites || request.loopSwap == LoopSwap::LazySites;
     const bool entry = request.loopSwap == LoopSwap::Entry;
@@ -509,8 +499,7 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
             return fail(llvm::toString(one.takeError()));
         swap = std::move(*one);
     }
-    // The functions this changed or made must be valid IR before the backend
-    // runs on them (the translation's own verification is off in release).
+    // The verifier of the translation, where it is on, ran before these changes.
     if (!swap.empty()) {
         std::string why;
         llvm::raw_string_ostream os(why);
@@ -536,11 +525,11 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         return fail("createEcoTargetMachine failed");
 
     PartitionWorkerInfo info;
-    // An entry object exports its entry alone: its members are import copies
-    // or declarations now, and it has no bodies (CGEN_110).
+    // With `Entry` the members are import copies or declarations by now, so there is no
+    // body to export or rename.
     if (!entry)
         info.exports = request.owned;
-    if (request.loopSwap == LoopSwap::Entries || entry)   // the entries are reached from outside too
+    if (request.loopSwap == LoopSwap::Entries || entry)   // reached from tier-0 code
         info.exports.insert(info.exports.end(), swap.entries.begin(), swap.entries.end());
     LazyUnitNames names;
     names.bodyPrefix = request.bodyPrefix;
@@ -551,7 +540,7 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         names.profiling = request.profiling;
         names.profilePoints = &profilePoints;
     }
-    // Tier 1 with feedback: the side table carries the arm calls (CGEN_113).
+    // The table has no sites here, but the backend builds arms only if it is given one.
     if (request.feedback && profileApplied.arms > 0)
         names.profilePoints = &profilePoints;
     llvm::SmallVector<char, 0> buffer;
@@ -569,7 +558,6 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     job.partition = &info;
     job.stats = stats;
     job.objectBuffer = &buffer;
-    // CGEN_103: calls in the Jit flavour; inline TLS only under CGEN_104.
     job.inlineTls = request.lowering.flavour == ObjectFlavour::Linker ||
                     request.lowering.jitInlineTls;
     job.lazyUnit = &names;
@@ -585,16 +573,15 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
     LoweredUnit out;
     out.object = std::make_unique<llvm::SmallVectorMemoryBuffer>(
         std::move(buffer), request.moduleName, /*RequiresNullTerminator=*/false);
-    // The calling-interface check (CGEN_107): the body as emitted against the
-    // member as translated. `lm` is the module the object was emitted from.
+    // `lm` is still the module the object was emitted from, so these are the final bodies.
     for (size_t k = 0; k < names.owned.size(); ++k) {
         const llvm::Function *body =
             k < names.bodies.size() ? lm->getFunction(names.bodies[k]) : nullptr;
         if (!body || translatedAbi[k].empty() || memberAbiSignature(*body) != translatedAbi[k])
             out.abiChanged.push_back(request.owned[k]);
     }
-    // A loop entry has its function's calling interface too: a swap site
-    // reaches it by a tail call of the function's own type.
+    // A swap site reaches a loop entry by a tail call of the function's own type, so the
+    // entry must keep the function's calling interface.
     if (request.loopSwap == LoopSwap::Entries || entry)
         for (const std::string &e : swap.entries) {
             const llvm::StringRef of = loopEntryFunction(e);
@@ -616,8 +603,7 @@ llvm::Expected<LoweredUnit> lowerUnitModule(mlir::ModuleOp unitModule,
         if (!refusal.empty())
             return fail("tier-1 object refused (CGEN_107): " + refusal);
     }
-    // The layout says what the object does (CGEN_112): lost sites marked, and
-    // no words when every site was lost and so no probe names the block.
+    // The object names the profile block only if at least one probe was placed.
     if (!profile.empty())
         settleProfileLayout(profile, profilePoints,
                             !request.owned.empty() &&
@@ -760,9 +746,7 @@ llvm::Error GcLeafLedger::checkRelower(const GcLeafPartitionReport &report) cons
                                            "the tier-1 body of '%s' lost the gc-leaf stamp its "
                                            "tier-0 body has (CGEN_072 X, CGEN_107)",
                                            n.c_str());
-        // A loop entry (CGEN_109) takes over a call of its function's tier-0
-        // body in the middle: where that body is stamped, its callers have
-        // no safepoint at the call, so the entry must not collect either.
+        // The ledger never holds a loop entry itself, so look up its function instead.
         if (const llvm::StringRef of = loopEntryFunction(n);
             !of.empty() && stamped_.contains(of) && !stampedHere.contains(n))
             return llvm::createStringError(std::errc::invalid_argument,

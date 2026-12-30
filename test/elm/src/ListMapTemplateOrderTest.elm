@@ -1,16 +1,13 @@
 module ListMapTemplateOrderTest exposing (main)
 
-{-| Checks that `List.map` with a callback that calls `Debug.log` logs the elements
-from last to first.
+{-| eco calls the callback of `List.map` on the first element first, whatever the callback does.
+A fold keeps elm/core's order, because its result depends on it. The order of a map shows in
+`Debug.log` output, and there eco differs from stock Elm, whose `List.map` is a `List.foldr` and, on
+a list this short, starts from the last element.
 
-elm/core defines `List.map` with `List.foldr`, which, on a list this short,
-applies the callback to the last element first. Mapping
-`\x -> Debug.log "m" x` over `["a", "b", "c", "d", "e"]` therefore logs `"e"`
-through `"a"` in that order, and the mapped list keeps all five elements.
-
-eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
-SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
-reverse of stock Elm's.
+Here the callback calls `Debug.log` directly. The `CHECK-NEXT` lines check that mapping it over
+`["a", "b", "c", "d", "e"]` logs "a" through "e" in that order, and the length that the mapped list
+keeps all five elements.
 
 -}
 

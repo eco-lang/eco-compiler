@@ -1,25 +1,24 @@
 module KnownCtorCaseFoldTest exposing (main)
 
-{-| A `case` on a value built by a constructor earlier in the same function picks its branch, and
-the branch reads the constructor's arguments, with the same results as building the value and
-matching on it.
+{-| A `case` on a value built by a constructor earlier in the same function can have its branch
+picked at compile time, with the branch reading the constructor's arguments directly. A wrong branch
+or argument would change these results:
 
   - `direct`: a two-field constructor bound by a `let` and matched at once.
-  - `helper`: the value is built by one small function and matched by another, both inlined.
+  - `helper`: the value is built by one small function and matched by another, so the two meet only
+    once both are inlined.
   - `literal`: the constructor's arguments are a literal and a top-level value.
-  - `loop`: a tail-recursive loop that builds and matches a step value on each of 1,000,000
-    iterations.
+  - `loop`: a tail-recursive loop builds and matches a step value on each iteration.
   - `enum`: a nullary constructor of a type whose other constructors have fields.
-  - `kept`: the value is matched and also used after the `case`, so it is still built.
+  - `kept`: the value is matched and also used after the `case`.
   - `boxed`: a constructor whose one field is a `String`.
 
 ## eco
 
-Exercises `Compiler.MonoOpt.KnownCtorCase` (plans/constructor-representation-levels.md K1,
-`repr.knownCtorCase`). The CHECK-MLIR-NOT lines assert that the folded sites build no value:
-each of `KcPair`, `KcRect`, `KcLit` and `KcStep` is built only where the pass folds it, so no
-`eco.construct.custom` names them. `KcKeep` is still built (`kept`), which a CHECK-MLIR line
-asserts, since the fold must not drop a binding that is used after the `case`.
+Exercises `Compiler.MonoOpt.KnownCtorCase` (the setting `repr.knownCtorCase`). The CHECK-MLIR-NOT
+lines check that the module builds no `KcPair`, `KcRect`, `KcLit` or `KcStep`: the program builds
+each of them only where the pass folds the `case`. `KcKeep` must still be built, because `kept` uses
+the value after the `case`.
 
 -}
 
@@ -39,48 +38,66 @@ asserts, since the fold must not drop a binding that is used after the `case`.
 import Html exposing (text)
 
 
+{-| The type `direct` matches on.
+-}
 type Pair
     = KcPair Int Int
     | KcSingle Int
     | KcNoPair
 
 
+{-| The type `mkShape` builds and `width` matches on.
+-}
 type Shape
     = KcRect Int Int
     | KcCircle Int
 
 
+{-| The type `literal` matches on.
+-}
 type Lit
     = KcLit Int Int
     | KcOther
 
 
+{-| The state `loop` builds on each iteration. `KcDone` is never built.
+-}
 type Step
     = KcStep Int Int
     | KcDone Int
 
 
+{-| A type with a nullary constructor beside constructors with fields, for `enum`.
+-}
 type Opt
     = KcNone
     | KcOne Int
     | KcTwo Int Int
 
 
+{-| The type of the value that `kept` uses twice.
+-}
 type Keep
     = KcKeep Int Int
     | KcLost
 
 
+{-| A type with a boxed field, for `boxed`.
+-}
 type Label
     = KcBox String
     | KcEmpty
 
 
+{-| The top-level value among the constructor arguments in `literal`.
+-}
 offset : Int
 offset =
     7
 
 
+{-| Builds a pair and matches on it at once, returning `a * 10 + b`.
+-}
 direct : Int -> Int -> Int
 direct a b =
     let
@@ -98,11 +115,15 @@ direct a b =
             0
 
 
+{-| Builds the value that `width` matches on.
+-}
 mkShape : Int -> Int -> Shape
 mkShape w h =
     KcRect w h
 
 
+{-| Returns the first field of either constructor.
+-}
 width : Shape -> Int
 width s =
     case s of
@@ -113,11 +134,15 @@ width s =
             r
 
 
+{-| Returns `w`, by building a shape in one function and matching on it in another.
+-}
 helper : Int -> Int -> Int
 helper w h =
     width (mkShape w h)
 
 
+{-| Returns the sum of the two constructor arguments, 3 and `offset`.
+-}
 literal : () -> Int
 literal () =
     let
@@ -132,6 +157,8 @@ literal () =
             0
 
 
+{-| Returns `acc` plus the sum of 1 to `n`, passing both through a `KcStep` on each iteration.
+-}
 loop : Int -> Int -> Int
 loop n acc =
     let
@@ -150,6 +177,8 @@ loop n acc =
             a
 
 
+{-| Matches on the nullary constructor, so the result is "none" for any `n`.
+-}
 enum : Int -> String
 enum n =
     let
@@ -167,6 +196,8 @@ enum n =
             String.fromInt (x + y + n)
 
 
+{-| Returns the product of the fields, for the second use of the value in `kept`.
+-}
 size : Keep -> Int
 size k =
     case k of
@@ -177,6 +208,8 @@ size k =
             0
 
 
+{-| Returns `a + a * b`, using the value in a `case` and again in the call of `size`.
+-}
 kept : Int -> Int -> Int
 kept a b =
     let
@@ -193,6 +226,8 @@ kept a b =
         + size k
 
 
+{-| Returns `s` with "!" after it, read back from a constructor's field.
+-}
 boxed : String -> String
 boxed s =
     let

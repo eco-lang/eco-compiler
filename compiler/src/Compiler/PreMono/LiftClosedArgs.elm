@@ -3,15 +3,14 @@ module Compiler.PreMono.LiftClosedArgs exposing
     , census
     )
 
-{-| Counts the lambdas that a not-yet-built transform, lifting closed lambda
-arguments to top-level globals, would rewrite, so that whether to build it can be
-decided on numbers. Nothing here changes the graph: `census` only reports.
+{-| Whether it is worth lifting closed lambda arguments to top-level globals
+depends on how many a program has. This module counts them. It changes nothing
+in the graph: `census` only reports.
 
 **The transform being measured.** A lambda literal passed as an argument to a
 global or a kernel would become a top-level `Define` under a fresh global name,
-and the argument would become a reference to that global. The point of doing
-so is that the lambda-set analysis in `Compiler.Monomorphize.Solver.Translate` records a
-global passed as an argument under the global's own name. Lifting is only
+and the argument would become a reference to that global. The lambda-set
+analysis could then know the function by the global's name. Lifting is only
 straightforward for a _closed_ lambda, one with no free local names: a
 capturing lambda would need its captures turned into parameters, which changes
 what the callee is passed, so capturing lambdas are counted but never
@@ -21,22 +20,20 @@ considered liftable.
 appearing directly as an argument of a call whose callee is a `VarGlobal` or a
 `VarKernel`. Candidates split into `capturing` and `closed`. A closed candidate
 is declined first by where it sits: inside a `TailDef` body, even one within a
-`Cycle` node; otherwise in a `Cycle` node; otherwise in a port. A closed
-candidate in none of these is declined when its body names a `VarCycle`, and
-then when the callee is _loopifiable_. Whatever is left is `liftable`.
-`Metrics` states the arithmetic.
+`Cycle` node, or otherwise in a `Cycle` node. A closed candidate in neither is
+declined when its body names a `VarCycle`, and then when the callee is
+_loopifiable_. Whatever is left is `liftable`. `Metrics` states the arithmetic.
 
-**Loopifiable callees.** After monomorphization, `MonoInlineSimplify` turns
-calls to some recursive higher-order functions into local loops, and a lifted
-global argument would stop that happening. Before monomorphization the same
-callees can only be approximated: a global counts as loopifiable when it is
-recursive and declares a function-typed parameter. Recursion is judged by
-membership of a cyclic strongly connected component of the dependency graph,
-membership of a `Cycle` node, a reference to itself in its body, or any
-`TailCall` in its body. The last test is needed because a self-tail-recursive
-definition has already become a `TailDef` loop whose body names neither itself
-nor anything in its component, so without it folds such as `List.foldl` would
-not count as recursive.
+**Loopifiable callees.** After monomorphization,
+`Compiler.MonoOpt.InlineSimplify` turns some calls that pass a lambda literal to
+a tail-recursive function into local loops. It looks for the literal itself, which
+lifting would remove. Before monomorphization such callees can only be
+approximated: a global counts as loopifiable when it is recursive and declares a
+function-typed parameter. Recursion is judged by membership of a cyclic strongly
+connected component of the dependency graph, membership of a `Cycle` node as a
+function, a reference to itself in its body, or any `TailCall` in its body. The
+last test also takes in a definition that is not itself recursive but contains a
+local tail-recursive function.
 
 **Free locals.** A lambda is closed when `Compiler.IR.Typed.FreeLocals.freeLocals`
 finds no local name it uses without binding.
@@ -72,9 +69,10 @@ declinedLoopifiable`.
 `byCallee` and `byCalleeLoopifiable` break `liftable` and
 `declinedLoopifiable` down by callee, keyed by the global's comparable name or,
 for a kernel, `home.name`. `lambdasSeen` and `callsSeen` count every lambda and
-every call walked, whatever its position. `recursiveGlobals` and
-`loopifiableGlobals` are the sizes of the two indexes the loopifiable test reads,
-so that a zero `declinedLoopifiable` can be told apart from an empty index.
+every `Call` walked, whatever its position; a `TailCall` is not a `Call`.
+`recursiveGlobals` and `loopifiableGlobals` are the sizes of the two indexes behind
+the loopifiable test, so that a zero `declinedLoopifiable` can be told apart
+from an empty index.
 
 -}
 type alias Metrics =
@@ -128,11 +126,13 @@ emptyMetrics =
 {-| The kind of code the walk is currently inside, which decides whether a closed
 lambda found there could be lifted at all.
 
-`InDefine` is the body of an ordinary `Define` or `TrackedDefine`, the only
-scope in which a closed lambda can be liftable. `InCycle` is a member of a
-`Cycle` node, and `InTailDef` the body of a `TailDef`, whether a `let`-bound
-tail loop or a `Cycle` member that is one; a nested `TailDef` body inside any
-scope is `InTailDef` too.
+`InDefine` is the body of a `Define` or `TrackedDefine`, the only scope in which
+a closed lambda can be liftable.
+
+`InCycle` is a member of a `Cycle` node, a value or a function that is no `TailDef`.
+
+`InTailDef` is the body of a `TailDef`, either a `Cycle` member or one bound by a
+`let` in any of the three scopes.
 
 -}
 type Scope
@@ -157,12 +157,11 @@ type alias Ctx =
 -- ============================================================================
 
 
-{-| Returns the counts for every lambda literal passed as an argument to a global
-or a kernel in `graph`, classified as the module docstring describes. The
-graph is only read.
+{-| Returns the counts for the candidates in `graph`, classified as the module
+docstring describes. The graph is only read.
 
-Only `Define`, `TrackedDefine`, port and `Cycle` nodes are walked; other nodes
-hold no expressions to classify.
+`Define`, `TrackedDefine` and `Cycle` nodes are walked. The other kinds, ports
+among them, hold no expression.
 
 -}
 census : TOpt.GlobalGraph TypeIds.MVarId -> Metrics
@@ -218,8 +217,8 @@ walkNode ctx node =
 -- ============================================================================
 
 
-{-| Returns `ctx` with every call and lambda in `expr` counted, and the lambda
-arguments of every call to a global or a kernel classified.
+{-| Returns `ctx` with the `Call`s and lambdas in `expr` counted, and the lambda
+arguments of those `Call`s classified whose callee has a `calleeName`.
 
 The whole expression is walked, callee and arguments included, so a call
 nested inside a lambda argument is classified too. A `let`-bound `TailDef`'s
@@ -244,7 +243,7 @@ walk ctx expr =
             in
             List.foldl (\e c -> walk c e) (walk ctx2 callee) args
 
-        TOpt.Let (TOpt.TailDef _ _ _ tailBody _ _) body _ ->
+        TOpt.Let _ (TOpt.TailDef _ _ _ tailBody _ _) body _ ->
             let
                 ctxT =
                     walk { ctx | scope = InTailDef } tailBody
@@ -279,8 +278,8 @@ classifyArg calleeKey ctx arg =
 
 {-| Returns `ctx` with the lambda `lam`, whose body is `body`, counted as a
 candidate and as exactly one of capturing, declined for one reason, or
-liftable. Where the lambda sits decides first, then `VarCycle`, then the
-callee, as the module docstring describes.
+liftable. For a closed lambda, where it sits decides first, then `VarCycle`, then
+the callee, as the module docstring describes.
 -}
 classifyLambda : String -> Ctx -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Ctx
 classifyLambda calleeKey ctx lam body =
@@ -373,8 +372,8 @@ bump k d =
 
 {-| Returns whether `expr` contains a `VarCycle` anywhere.
 
-A `VarCycle` refers to a value defined in a `Cycle` node; a reference to a
-recursive function in a cycle is a `VarGlobal` and does not count here.
+A `VarCycle` refers to a value defined in a `Cycle` node. A `VarGlobal` that names
+a recursive function does not count here.
 
 -}
 namesCycle : TOpt.Expr TypeIds.MVarId -> Bool
@@ -413,10 +412,10 @@ calleeName func =
 {-| Returns the keys of the globals in the graph that are loopifiable: those in
 `rec`, the recursive globals, that declare a function-typed parameter.
 
-This approximates, before monomorphization, the callees that
-`MonoInlineSimplify.buildLoopifiables` admits afterwards, because the
-specializations and tail-call shapes it reads do not exist yet. A `Cycle`
-contributes one entry per member.
+This approximates the callees that `Compiler.MonoOpt.InlineSimplify` can turn into
+local loops. It chooses them among specializations, which do not exist before
+monomorphization. A `Cycle` is entered under its function members, not under its
+own key.
 
 -}
 buildLoopifiable : CoreDict.Dict String () -> TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String ()
@@ -438,8 +437,8 @@ buildLoopifiable rec (TOpt.GlobalGraph nodes _ _ _) =
         nodes
 
 
-{-| Returns the key of every global `node` defines, stored under `g`, each paired
-with whether it declares a function-typed parameter.
+{-| Returns the keys of the definitions in `node`, stored under `g`, each paired with
+whether it declares a function-typed parameter.
 
 A `Cycle` gives one entry per function member, keyed by the member's own global,
 because that is what call sites name. A `TailDef` member is tested on its
@@ -540,8 +539,8 @@ isArrow tipe =
 A global is recursive when it is in a cyclic strongly connected component of
 the dependency graph, when it is a `Cycle` node or one of its function
 members, or when it is a `Define` or `TrackedDefine` whose body `loops`. The
-structural tests are needed because a definition's dependency set need not
-contain the definition itself.
+dependency graph is not enough, because the dependency sets of a decoded graph are
+empty.
 
 -}
 recursiveNames : TOpt.GlobalGraph TypeIds.MVarId -> CoreDict.Dict String ()
@@ -623,9 +622,8 @@ recursiveNames (TOpt.GlobalGraph nodes _ _ _) =
 
 {-| Returns whether `body` refers to the global `g` or contains a `TailCall`.
 
-A self-tail-recursive definition has already become a `TailDef` loop whose body
-names neither itself nor anything in its component, so the `TailCall` test is
-what makes folds such as `List.foldl` count as recursive.
+The `TailCall` can belong to a tail-recursive function bound by a `let` in `body`,
+so the result can be `True` when `g` never calls itself.
 
 -}
 loops : TOpt.Global -> TOpt.Expr TypeIds.MVarId -> Bool

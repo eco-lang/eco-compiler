@@ -1,0 +1,381 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm src/Compiler/GenerateMlir/Backend.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Backend.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Backend.elm	2026-12-27 17:07:36.455118751 +0000
+@@ -182,7 +182,7 @@
+ -}
+ psplitPromotedOf : SpecFacts.CtorTables -> Kv Int Ctx.SretInfo -> Array (Maybe SpecFacts.Facts) -> Dict.Dict Int Ctx.PsplitInfo
+ psplitPromotedOf ctors sretPromoted facts =
+-    ParamSplit.promoted ctors.ctorBySpec sretPromoted (Array.map (Maybe.map .paramSplit) facts)
++    ParamSplit.promoted (Array.map (Maybe.map .paramSplit) facts)
+ 
+ 
+ {-| Returns the constant thunks.
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm src/Compiler/GenerateMlir/Expr.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Expr.elm	2026-12-27 17:01:20.290848952 +0000
+@@ -3729,20 +3729,32 @@
+                 case Dict.get specId ctx.psplitPromoted of
+                     Just info ->
+                         if List.length args == List.length info.paramPlans then
+-                            List.foldr
+-                                (\( mPlan, arg ) acc ->
+-                                    case mPlan of
+-                                        Just plan ->
+-                                            Maybe.map2 (\parg rest -> PsplitPromoted plan parg :: rest)
+-                                                (psplitArg ctx plan arg)
+-                                                acc
++                            let
++                                -- One argument in pieces is enough: the others are read from their objects,
++                                -- as the callee would do.
++                                ( callArgs, inPieces ) =
++                                    List.foldr
++                                        (\( mPlan, arg ) ( rest, some ) ->
++                                            case mPlan of
++                                                Just plan ->
++                                                    case psplitArg ctx plan arg of
++                                                        Just parg ->
++                                                            ( PsplitPromoted plan parg :: rest, True )
++
++                                                        Nothing ->
++                                                            ( PsplitPromoted plan (PsplitBoxed arg) :: rest, some )
++
++                                                Nothing ->
++                                                    ( PsplitPlain arg :: rest, some )
++                                        )
++                                        ( [], False )
++                                        (List.map2 Tuple.pair info.paramPlans args)
++                            in
++                            if inPieces then
++                                Just (emitPsplitCall ctx specId callArgs)
+ 
+-                                        Nothing ->
+-                                            Maybe.map ((::) (PsplitPlain arg)) acc
+-                                )
+-                                (Just [])
+-                                (List.map2 Tuple.pair info.paramPlans args)
+-                                |> Maybe.map (emitPsplitCall ctx specId)
++                            else
++                                Nothing
+ 
+                         else
+                             Nothing
+@@ -3774,6 +3786,7 @@
+     | PsplitSretCall Int (List Mono.MonoExpr) Ctx.SretInfo
+     | PsplitSlots (List ( String, MlirType ))
+     | PsplitAggVar Name.Name
++    | PsplitBoxed Mono.MonoExpr
+ 
+ 
+ {-| Returns how `arg` can supply the slots of `plan` without a heap read, or
+@@ -3961,6 +3974,43 @@
+         PsplitSlots slots ->
+             ( [], slots, ctx )
+ 
++        PsplitBoxed arg ->
++            let
++                r =
++                    generateExpr ctx arg
++
++                ( co, boxedVar, ctxB ) =
++                    coerceResultToType r.ctx r.resultVar r.resultType Types.ecoValue
++
++                kinds =
++                    Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
++
++                ( opsRev, pairsRev, ctxOut ) =
++                    List.foldl
++                        (\( idx, slotTy ) ( oa, pa, ca ) ->
++                            let
++                                ( pv, ca1 ) =
++                                    Ctx.freshVar ca
++
++                                ( ca2, projOp ) =
++                                    case plan.spec of
++                                        Ctx.SplitTuple layout ->
++                                            if Mono.tupleArity layout.elements == 2 then
++                                                Ops.ecoProjectTuple2 ca1 pv idx kinds slotTy boxedVar
++
++                                            else
++                                                Ops.ecoProjectTuple3 ca1 pv idx kinds slotTy boxedVar
++
++                                        Ctx.SplitCtor _ ->
++                                            Ops.ecoProjectCustom ca1 pv idx kinds slotTy boxedVar
++                            in
++                            ( projOp :: oa, ( pv, slotTy ) :: pa, ca2 )
++                        )
++                        ( [], [], ctxB )
++                        (List.indexedMap Tuple.pair plan.slotTypes)
++            in
++            ( r.ops ++ co ++ List.reverse opsRev, List.reverse pairsRev, ctxOut )
++
+         PsplitAggVar v ->
+             let
+                 ( varName, varTy ) =
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Functions.elm src/Compiler/GenerateMlir/Functions.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Functions.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Functions.elm	2026-12-27 17:01:20.290848952 +0000
+@@ -931,9 +931,26 @@
+         ( Nothing, Nothing ) ->
+             ( [ funcOpWithLogical ], ctx2 )
+ 
+-        ( Just sretInfo, _ ) ->
++        ( Just sretInfo, Nothing ) ->
+             generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
+ 
++        ( Just sretInfo, Just psplitInfo ) ->
++            -- Both workers, each with the whole body, and one function in front of the `$sret` one.
++            let
++                ( sretOps, sretCtx ) =
++                    generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
++
++                ( psplitOps, psplitCtx ) =
++                    generatePsplitWorkerAndShim
++                        { sretCtx | varMappings = ctx.varMappings, sretTailLayout = Nothing, sretTailCtor = Nothing, splitAggParams = Dict.empty }
++                        funcName
++                        closureInfo
++                        body
++                        extractedReturnType
++                        psplitInfo
++            in
++            ( sretOps ++ List.take 1 psplitOps, psplitCtx )
++
+ 
+ {-| Returns the list template of `specId`, if it has one. The result is `Nothing`
+ for a function promoted to a `$sret` or `$psplit` form, whose callers expect the
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/ParamSplit.elm src/Compiler/GenerateMlir/ParamSplit.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/ParamSplit.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/ParamSplit.elm	2026-12-27 17:07:36.455118751 +0000
+@@ -432,15 +432,6 @@
+ -- ====== THE DECISION ======
+ 
+ 
+-{-| What `promoted` looks up besides the facts: the constructor of each constructor
+-spec, and the specs that return their result in pieces (`$sret` workers).
+--}
+-type alias Env =
+-    { ctorBySpec : Kv Int Mono.CtorShape
+-    , sretPromoted : Kv Int Ctx.SretInfo
+-    }
+-
+-
+ {-| Returns the promoted specs by SpecId, each with the plans of the parameters it
+ splits, from the facts of the nodes, by SpecId.
+ 
+@@ -459,8 +450,8 @@
+ The table is computed by `fixpoint`.
+ 
+ -}
+-promoted : Kv Int Mono.CtorShape -> Kv Int Ctx.SretInfo -> Array (Maybe Facts) -> Dict Int Ctx.PsplitInfo
+-promoted ctorBySpec sretPromoted facts =
++promoted : Array (Maybe Facts) -> Dict Int Ctx.PsplitInfo
++promoted facts =
+     let
+         listed : List ( Int, Facts )
+         listed =
+@@ -487,9 +478,8 @@
+         maxPasses =
+             List.foldl (\( _, f ) n -> n + List.length f.params) 1 listed
+     in
+-    fixpoint { ctorBySpec = ctorBySpec, sretPromoted = sretPromoted }
+-        (List.filter (\( specId, f ) -> not (List.isEmpty f.params) && not (Kv.member specId sretPromoted)) listed)
+-        (List.filter (\( _, f ) -> not (List.isEmpty f.sites)) listed)
++    fixpoint
++        (List.filter (\( _, f ) -> not (List.isEmpty f.params)) listed)
+         maxPasses
+         0
+         Dict.empty
+@@ -512,18 +502,16 @@
+ 
+ -}
+ fixpoint :
+-    Env
+-    -> List ( Int, Facts )
+-    -> List ( Int, Facts )
++    List ( Int, Facts )
+     -> Int
+     -> Int
+     -> Dict Int Ctx.PsplitInfo
+     -> Dict Int Ctx.PsplitInfo
+-fixpoint env candidates callers maxPasses iter prev =
++fixpoint candidates maxPasses iter prev =
+     let
+         next : Dict Int Ctx.PsplitInfo
+         next =
+-            onePass env candidates callers prev
++            onePass candidates prev
+     in
+     if next == prev then
+         next
+@@ -532,14 +520,14 @@
+         crash "psplit: the parameter-promotion table did not settle (non-monotone pass; plans/incremental-front-end-03-order-free-output.md B5)"
+ 
+     else
+-        fixpoint env candidates callers maxPasses (iter + 1) next
++        fixpoint candidates maxPasses (iter + 1) next
+ 
+ 
+ {-| Returns the members chosen by one pass, judged against `prev`, the table from the
+ pass before. `candidates` have a parameter that could be split, and `callers` have sites.
+ -}
+-onePass : Env -> List ( Int, Facts ) -> List ( Int, Facts ) -> Dict Int Ctx.PsplitInfo -> Dict Int Ctx.PsplitInfo
+-onePass env candidates callers prev =
++onePass : List ( Int, Facts ) -> Dict Int Ctx.PsplitInfo -> Dict Int Ctx.PsplitInfo
++onePass candidates prev =
+     let
+         planOf : Param -> Maybe Ctx.SlotPlan
+         planOf param =
+@@ -566,116 +554,5 @@
+                 )
+                 Dict.empty
+                 candidates
+-
+-        justified : Set Int
+-        justified =
+-            List.foldl
+-                (\( specId, f ) acc ->
+-                    let
+-                        own : List (Maybe Ctx.SlotPlan)
+-                        own =
+-                            Dict.get specId prev |> Maybe.map .paramPlans |> Maybe.withDefault []
+-                    in
+-                    List.foldl
+-                        (\site acc1 ->
+-                            case Dict.get site.callee admitted of
+-                                Just info ->
+-                                    if siteHits env own info site then
+-                                        Set.insert site.callee acc1
+-
+-                                    else
+-                                        acc1
+-
+-                                Nothing ->
+-                                    acc1
+-                        )
+-                        acc
+-                        f.sites
+-                )
+-                Set.empty
+-                callers
+-    in
+-    Dict.filter (\specId _ -> Set.member specId justified) admitted
+-
+-
+-{-| Tells whether a site passes, at a position that `info` splits, a value in pieces of
+-the shape the plan splits. `own` are the plans of the calling node's own parameters.
+--}
+-siteHits : Env -> List (Maybe Ctx.SlotPlan) -> Ctx.PsplitInfo -> Site -> Bool
+-siteHits env own info site =
+-    let
+-        planAt : Int -> List (Maybe Ctx.SlotPlan) -> Maybe Ctx.SlotPlan
+-        planAt i plans =
+-            List.head (List.drop i plans) |> Maybe.andThen identity
+-
+-        shapeOf : Pieces -> Maybe Shape
+-        shapeOf pieces =
+-            case pieces of
+-                Built shape ->
+-                    Just shape
+-
+-                Returned callee argCount ->
+-                    case ctorCallShape env.ctorBySpec callee argCount of
+-                        Just shape ->
+-                            Just shape
+-
+-                        Nothing ->
+-                            Kv.get callee env.sretPromoted
+-                                |> Maybe.map (\sret -> ( "t", Mono.tupleArity sret.layout.elements ))
+-
+-                OwnParam i ->
+-                    Maybe.map planShape (planAt i own)
+-
+-        firstShape : List Pieces -> Maybe Shape
+-        firstShape candidates =
+-            case candidates of
+-                [] ->
+-                    Nothing
+-
+-                pieces :: rest ->
+-                    case shapeOf pieces of
+-                        Just shape ->
+-                            Just shape
+-
+-                        Nothing ->
+-                            firstShape rest
+     in
+-    List.any
+-        (\( i, candidates ) ->
+-            case planAt i info.paramPlans of
+-                Just plan ->
+-                    firstShape candidates == Just (planShape plan)
+-
+-                Nothing ->
+-                    False
+-        )
+-        site.args
+-
+-
+-{-| Returns the shape a call of `callee` with `argCount` arguments builds, when it is a
+-constructor in `ctorBySpec` given all its fields.
+--}
+-ctorCallShape : Kv Int Mono.CtorShape -> Int -> Int -> Maybe Shape
+-ctorCallShape ctorBySpec callee argCount =
+-    case Kv.get callee ctorBySpec of
+-        Just shape ->
+-            if argCount == List.length shape.fieldTypes then
+-                Just ( "c:" ++ shape.name, argCount )
+-
+-            else
+-                Nothing
+-
+-        Nothing ->
+-            Nothing
+-
+-
+-{-| Returns the shape of the value a plan splits.
+--}
+-planShape : Ctx.SlotPlan -> Shape
+-planShape plan =
+-    case plan.spec of
+-        Ctx.SplitTuple layout ->
+-            ( "t", Mono.tupleArity layout.elements )
+-
+-        Ctx.SplitCtor layout ->
+-            ( "c:" ++ layout.name, List.length layout.fields )
++    admitted
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/StructReturn.elm src/Compiler/GenerateMlir/StructReturn.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/StructReturn.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/StructReturn.elm	2026-12-27 17:01:03.969795931 +0000
+@@ -331,31 +331,14 @@
+ promoted : Config.EcoConfig -> Kv Int Mono.CtorShape -> Array (Maybe Facts) -> Kv Int Ctx.SretInfo
+ promoted config ctorBySpec facts =
+     let
+-        letCalled : Set Int
+-        letCalled =
+-            Array.foldl
+-                (\maybeFacts acc ->
+-                    case maybeFacts of
+-                        Just f ->
+-                            List.foldl Set.insert acc f.letCalls
+-
+-                        Nothing ->
+-                            acc
+-                )
+-                Set.empty
+-                facts
+-
+         candidates : List ( Int, Candidate )
+         candidates =
+             Array.foldl
+                 (\maybeFacts ( specId, acc ) ->
+                     case Maybe.andThen .candidate maybeFacts of
+                         Just c ->
+-                            if Set.member specId letCalled then
+-                                ( specId + 1, ( specId, c ) :: acc )
+-
+-                            else
+-                                ( specId + 1, acc )
++                            -- Whoever calls it: the choice is the function's own.
++                            ( specId + 1, ( specId, c ) :: acc )
+ 
+                         Nothing ->
+                             ( specId + 1, acc )

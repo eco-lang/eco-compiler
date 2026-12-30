@@ -6,8 +6,10 @@ module Dynamic exposing
     , TypeDesc(..), Field, Ctor, describe, typeName
     )
 
-{-| Values of any type as one type, `Dynamic`, recovered with a type check: Haskell's `Data.Dynamic` for
-Elm.
+{-| An Elm program does not normally know the types of its values when it runs, so values of
+different types cannot share a list, or pass through code that does not name their types and be
+recovered afterwards. This module keeps a value's type beside it. The two together are a `Dynamic`,
+whatever the type of the value, and the value comes back out only at its own type:
 
     stored : List Dynamic
     stored =
@@ -18,15 +20,17 @@ Elm.
         List.filterMap (Dynamic.to >> Result.toMaybe) stored
     --> [ 42 ]
 
-`from` takes no copy; `to` checks the type by comparing two numbers. A `Dynamic` can also be taken apart
-one level at a time (`inspect`, `field`, `ctorName`, `elements`) and printed (`toString`, the text of
-`Debug.toString`).
+`from` does not copy the value, and the check in `to` takes the same short time whatever the type. A
+`Dynamic` can also be taken apart one level at a time, without knowing its type beforehand, and
+printed.
 
-**Native only.** Under the JavaScript backend everything compiles and runs, `isSupported` is `False`, `to`
-returns `Err NotSupported`, `inspect` gives `SOpaque`, and `==` compares values without their types.
+**Native and JVM builds only.** They have a table of the program's types, which a JavaScript build
+does not have. In a JavaScript build `isSupported` is `False`, `to` returns `Err NotSupported` and
+`inspect` gives `SOpaque`.
 
-`==` on two Dynamics is True when they hold values of the same type that are equal: `from 1 == from 1.0`
-is False, since `Int` and `Float` are different types.
+`==` on two Dynamics is `True` when they hold values of the same type that are equal, so
+`from 1 == from 1.0` is `False`: one holds an `Int` and the other a `Float`. A JavaScript build
+compares the values without their types.
 
 @docs Dynamic, Error, from, to, toAs, typeOf, isSupported
 @docs Shape, inspect, field, ctorName, elements
@@ -35,8 +39,9 @@ is False, since `Int` and `Float` are different types.
 
 ## Types as values
 
-A `Type` stands for one type of the running program, and `describe` takes it apart one level at a time. A
-`Witness a` stands for the type `a`; it comes from an annotation or inference:
+A `Type` stands for one type of the running program, and `describe` takes it apart one level at a
+time. To name a type without having a value of it, use a _witness_: a `Witness a` stands for the
+type `a`, which an annotation or type inference decides.
 
     shape : Witness Shape
     shape =
@@ -44,10 +49,10 @@ A `Type` stands for one type of the running program, and `describe` takes it apa
 
     describe (witnessType shape)
 
-Elm has no inline type annotations, so a witness gets its type from a top-level or `let` annotation, as
-`shape` above, or from a signature. Type aliases are expanded: a record type alias describes as its record. A
-`Type` is valid only in the program that made it: the ids are numbered per build. Under JavaScript every type
-describes as `TOpaque { name = "<unknown>", args = [] }`.
+Elm has no inline type annotations, so a witness gets its type from a top-level or `let` annotation,
+as `shape` above, or from a signature. Type aliases are expanded: a record type alias describes as
+its record. A `Type` is valid only in the build of the program that made it. In a JavaScript build
+every type describes as `TOpaque { name = "<unknown>", args = [] }`, and all `Type`s are equal.
 
 @docs Type, Witness, witness, witnessType
 @docs TypeDesc, Field, Ctor, describe, typeName
@@ -58,28 +63,35 @@ import Array exposing (Array)
 import Dynamic.Internal as Internal
 
 
-{-| A value together with its type.
+{-| A value of any type, together with its type. `from` makes one, and `to` gives the value back at
+its own type and at no other.
 -}
 type alias Dynamic =
     Internal.Dynamic
 
 
-{-| Why `to` failed: the value has another type, or Dynamic doesn't work in this build (JavaScript).
+{-| The reason `to` or `toAs` gave no value.
+
+`TypeMismatch` means that the value has another type. `expected` is the type that was asked for, and
+`actual` is the type of the value.
+
+`NotSupported` means that this is a JavaScript build, where `isSupported` is `False`.
+
 -}
 type Error
     = TypeMismatch { expected : Type, actual : Type }
     | NotSupported
 
 
-{-| A value as a `Dynamic`, with its type. Native only. Accepts any type, functions included (a function
-can then only be inspected, as `SOpaque`).
+{-| Returns `v` together with its type. `v` can be of any type, but a value whose type contains a
+function cannot be recovered with `to`.
 -}
 from : a -> Dynamic
 from v =
     Internal.from v
 
 
-{-| The value, if it has the type the result is used at:
+{-| Returns the value `d` holds, if its type is the one the result is used at:
 
     case Dynamic.to d of
         Ok n ->
@@ -88,8 +100,8 @@ from v =
         Err _ ->
             0
 
-The type must be concrete and contain no function (or `Cmd`, `Task`, `Decoder` and other types that hold
-functions); otherwise it is a compile error. Native only: under JavaScript always `Err NotSupported`.
+In a native or JVM build the type must be one that `witness` accepts, or the program does not
+compile. In a JavaScript build the result is `Err NotSupported`.
 
 -}
 to : Dynamic -> Result Error a
@@ -97,7 +109,8 @@ to d =
     toAs witness d
 
 
-{-| `to` at the type `w` stands for.
+{-| Returns the value `d` holds, if its type is the one `w` stands for. It is `to` with the type given
+as an argument.
 -}
 toAs : Witness a -> Dynamic -> Result Error a
 toAs w d =
@@ -111,24 +124,40 @@ toAs w d =
         Err (TypeMismatch { expected = witnessType w, actual = typeOf d })
 
 
-{-| The type of the value `d` holds.
+{-| Returns the type of the value `d` holds.
 -}
 typeOf : Dynamic -> Type
 typeOf d =
     Internal.Type (Internal.typeIdOf d)
 
 
-{-| Whether Dynamic works in this build: True natively, False under JavaScript.
+{-| Whether this build keeps the types of values: `True` in native and JVM builds, `False` in
+JavaScript ones.
 -}
 isSupported : Bool
 isSupported =
     Internal.isSupported
 
 
-{-| One level of a value, its children as Dynamics of their own types. Records list their fields by name;
-custom types (including `Maybe` and `Result`) give the constructor's name and arguments. `SOpaque` is a
-function, a kernel type (`Cmd`, `Decoder`, `Regex`, `Bytes`, ...), a `Json.Encode.Value`, a `Dynamic`, a
-`Witness` or a `Type`, or any value under JavaScript.
+{-| One level of a value: what kind of value it is, with the values directly inside it as Dynamics
+of their own types.
+
+`SInt`, `SFloat`, `SChar`, `SString` and `SBool` carry the value itself, and `SUnit` is `()`.
+
+`SList`, `SArray` and `SSet` carry the elements, and `STuple` the slots in order. `SDict` carries
+pairs of a key and its value.
+
+`SRecord` carries the fields with their names, in name order.
+
+`SCustom` is a value of a custom type, `Maybe` and `Result` among them. It carries the name of the
+constructor, without its module, and the constructor's arguments. For a `Hashed` of eco/system these
+are the name and the children of the value in it, and the name is `""` when that value is not of a
+custom type.
+
+`SOpaque` is a value that is not taken apart. Among these are functions, `Json.Encode.Value`,
+`Bytes`, `Dynamic`, `Witness`, `Type`, and types implemented outside Elm such as `Cmd`, `Decoder` and
+`Regex`. In a JavaScript build it stands for a value of any type.
+
 -}
 type Shape
     = SInt Int
@@ -147,7 +176,7 @@ type Shape
     | SOpaque
 
 
-{-| One level of the value `d` holds.
+{-| Returns one level of the value `d` holds. In a JavaScript build the result is `SOpaque`.
 -}
 inspect : Dynamic -> Shape
 inspect d =
@@ -204,6 +233,9 @@ inspect d =
         SOpaque
 
 
+{-| Groups `xs` into pairs, the first element with the second and so on. An element left over at the
+end is dropped.
+-}
 pairs : List a -> List ( a, a )
 pairs xs =
     case xs of
@@ -214,7 +246,9 @@ pairs xs =
             []
 
 
-{-| The record field `name` of the value `d` holds, if it is a record with that field.
+{-| Returns the field `name` of the record `d` holds, or `Nothing` when `d` does not hold a record
+with that field. A record in a `Hashed` of eco/system counts too. In a JavaScript build the result
+is `Nothing`.
 -}
 field : String -> Dynamic -> Maybe Dynamic
 field name d =
@@ -229,8 +263,9 @@ field name d =
         Just (Internal.childAt i d)
 
 
-{-| The constructor of the value `d` holds, if it is of a custom type (`Maybe`, `Result` and other custom
-types).
+{-| Returns the name of the constructor of the value `d` holds, without its module, or `Nothing` when
+the value is not one that `inspect` gives as `SCustom`. For a `Hashed` of eco/system the answer is
+that for the value in it. In a JavaScript build the result is `Nothing`.
 -}
 ctorName : Dynamic -> Maybe String
 ctorName d =
@@ -242,7 +277,8 @@ ctorName d =
             Just n
 
 
-{-| The elements of a List, Array or Set, or the slots of a tuple.
+{-| Returns the elements of the `List`, `Array` or `Set` that `d` holds, or the slots of the tuple.
+The result is `Nothing` for any other value, a `Dict` included, and in a JavaScript build.
 -}
 elements : Dynamic -> Maybe (List Dynamic)
 elements d =
@@ -257,15 +293,17 @@ elements d =
         Nothing
 
 
-{-| The value `d` holds as `Debug.toString` prints it. Unlike `Debug.toString` it may be used in
-production code.
+{-| Returns the value `d` holds as text, as `Debug.toString` prints it. Unlike `Debug.toString`, it is
+accepted in an optimized build, but an optimized JavaScript build prints `<internals>` for every
+value.
 -}
 toString : Dynamic -> String
 toString d =
     Internal.toString d
 
 
-{-| The same as `==`: the same type, and equal values.
+{-| Returns `a == b`: whether the two hold equal values of the same type. A JavaScript build compares
+the values without their types.
 -}
 equal : Dynamic -> Dynamic -> Bool
 equal a b =
@@ -276,24 +314,27 @@ equal a b =
 -- TYPES AS VALUES
 
 
-{-| A type of the running program. `==` on two `Type`s says whether they are the same type.
+{-| A type of the running program. `typeOf` gives the type of a value, `witnessType` that of a
+witness, and `describe` the types inside another. In native and JVM builds, `==` on two `Type`s says
+whether they are the same type.
 -}
 type alias Type =
     Internal.Type
 
 
-{-| Stands for the type `a`.
+{-| A value that stands for the type `a`. It says which type is meant where there is no value of that
+type to show it. `witness` makes one.
 -}
 type alias Witness a =
     Internal.Witness a
 
 
-{-| The witness of the type `a`, which comes from an annotation or inference. Native only: under JavaScript
-every witness stands for an unknown type.
+{-| The witness of the type `a`, which an annotation or type inference decides.
 
-`a` must be a concrete type without functions: a witness of a type with a function in it (or a `Cmd`,
-`Task`, `Decoder` or other type whose values hold functions), or of an unresolved type variable, is a
-compile error.
+In a native or JVM build, `a` must be a type with no function in it and no type variable that is
+left open. Anything else is a compile error. `Cmd`, `Task`, `Decoder` and some other types count as
+functions here, because their values hold functions. In a JavaScript build every witness stands for
+the same unknown type.
 
 -}
 witness : Witness a
@@ -301,17 +342,33 @@ witness =
     Internal.witnessFor ()
 
 
-{-| The type a witness stands for.
+{-| Returns the type `w` stands for.
 -}
 witnessType : Witness a -> Type
 witnessType w =
     Internal.Type (Internal.witnessId w)
 
 
-{-| One level of a type. Records list their fields by name; custom types include `Maybe` and `Result`.
-`TOpaque` is a kernel type whose values cannot be taken apart (`Cmd`, `Decoder`, `Regex`, `Bytes`, ...),
-and also `Json.Encode.Value`, `Dynamic`, `Witness` and `Type`. `TVar` is a type variable nothing fixed,
-such as the element type of `[]`.
+{-| One level of a type: what kind of type it is, with the types directly inside it.
+
+`TInt`, `TFloat`, `TChar`, `TString`, `TBool` and `TUnit` have nothing inside.
+
+`TList`, `TArray` and `TSet` carry the type of the elements, `TDict` those of the keys and the
+values, and `TTuple` those of the slots in order.
+
+`TRecord` carries the fields in name order.
+
+`TCustom` is a custom type, `Maybe` and `Result` among them. Its `name` is the text `typeName` gives,
+type arguments included, such as `"Maybe.Maybe Int"`. `args` holds the type arguments, and `ctors`
+the constructors.
+
+`TFunction` carries the types of the arguments, then the type of the result.
+
+`TOpaque` is a type whose values are not taken apart, such as `Bytes`, `Cmd` or `Json.Encode.Value`.
+Its `name` and `args` are as for `TCustom`. In a JavaScript build it stands for any type.
+
+`TVar` is a type variable that nothing fixed, such as the element type of `[]`.
+
 -}
 type TypeDesc
     = TInt
@@ -332,19 +389,21 @@ type TypeDesc
     | TVar
 
 
-{-| A record field.
+{-| A field of a record type: its name and its type.
 -}
 type alias Field =
     { name : String, type_ : Type }
 
 
-{-| A constructor of a custom type.
+{-| A constructor of a custom type. `name` is without the module, and `args` holds the types of the
+constructor's arguments, with the type's own arguments filled in.
 -}
 type alias Ctor =
     { name : String, args : List Type }
 
 
-{-| One level of the type `t`.
+{-| Returns one level of a type. In a JavaScript build the result is
+`TOpaque { name = "<unknown>", args = [] }`.
 -}
 describe : Type -> TypeDesc
 describe (Internal.Type id) =
@@ -422,8 +481,9 @@ describe (Internal.Type id) =
         TVar
 
 
-{-| The name of the type `t`, qualified, with its arguments: `"Dict.Dict String (List Main.Shape)"`.
-Aliases are expanded, so a record type alias shows its record.
+{-| Returns a type as text, with its arguments, such as `"Dict.Dict String (List Main.Shape)"`. The
+name of a custom type is qualified by its module. Aliases are expanded, so a record type alias shows
+its record. In a JavaScript build the text is `"<unknown>"`.
 -}
 typeName : Type -> String
 typeName (Internal.Type id) =

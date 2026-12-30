@@ -1,8 +1,13 @@
 module Overflow exposing (main)
 
-{-| The second test overflows the stack. Native and JS: the worker dies (the slot names id 1, running). JVM:
-elm-explorations/test's runThunk catches the StackOverflowError, the worker records the failure and retires
-(ruling M1).
+{-| A stack overflow in the second of three tests.
+
+A native worker dies on a signal, and the slot, the small file in which a worker notes what it is
+doing, must name id 1 and the phase `running`. On JavaScript and the JVM elm-explorations/test
+catches the overflow, so it is that test's failure and the third test still runs. The JVM worker
+also retires after it reports the failure: it asks to be replaced and exits, and a new worker runs
+the rest.
+
 -}
 
 import Eco.Test.Worker
@@ -10,6 +15,9 @@ import Expect
 import Test
 
 
+{-| Returns a number from 0 to 1000002, by recursion `n` levels deep that is not a tail call, so
+that a large enough `n` overflows the stack.
+-}
 deep : Int -> Int
 deep n =
     if n <= 0 then

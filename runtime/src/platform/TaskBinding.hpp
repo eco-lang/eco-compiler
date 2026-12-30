@@ -1,29 +1,27 @@
-//===- TaskBinding.hpp - Generic Task_Binding helper -----------------------===//
+//===- TaskBinding.hpp - Tasks that run a C++ function --------------------===//
 //
-// A kernel function that returns an Elm Task must not do its IO when it is
-// called, only when the Task is run, because a Task is a value that may be
-// built once and run many times, or never (invariant KERNEL_TASK_IO_001). This
-// header lets a kernel meet that rule by writing its IO as a body function and
-// wrapping it in a Binding Task (a Task whose step is a callback closure),
-// which the scheduler calls each time it steps the Task.
+// A Task is a value: it may be made once and run many times, or never. A kernel function that returns one must
+// therefore put off its IO until the Task runs, and do it again on each run. This header lets it do so. The kernel
+// writes the work as a *body*, a C++ function, and wraps it in a Binding Task, a Task that calls a closure each time
+// a process reaches it.
 //
-// A body comes in one of two shapes. A synchronous body (`BindingBody`) does
-// its work when called and returns the Task to continue with; `makeBinding`
-// wraps it. An async-park body (`AsyncBindingBody`) starts work that finishes
-// later, keeps the resume closure so the result can be delivered then, and
-// returns at once; `makeAsyncBinding` wraps it.
+// A process that reaches a Binding Task is parked, and goes on when a *resume closure*, made for that run, is called
+// with the Task to continue with. The two shapes of body differ in who calls it:
 //
-// A C++ exception that escapes a body ends the process through `reportFatal`
-// (Fatal.hpp) with the exception's message, instead of unwinding through the
-// scheduler, which catches nothing. A body that can fail recoverably returns a
-// failed Task instead, in its own error shape.
+// - A synchronous body does its work when called and returns the Task to continue with, and the code here resumes the
+//   process with it. `makeBinding` wraps one. No other Elm process is stepped meanwhile, unless the body itself
+//   drains the scheduler.
+// - An asynchronous body is given the resume closure. It starts work that finishes later, arranges for the closure to
+//   be called then, and returns at once. `makeAsyncBinding` wraps one.
 //
-// Every body receives one captured payload, an HPointer the kernel builds before
-// wrapping: a single value, a tuple or record of several (built with the
-// HeapHelpers `tuple2`, `tuple3` or `record`), or `unit()` when there is
-// nothing to capture. The body unpacks it with `Allocator::instance().resolve`.
-// A payload that is one Int, Float or Char is captured raw instead, with
-// `makeBindingRaw` and `makeAsyncBindingRaw` (end of this file), never boxed.
+// Either shape receives one captured payload, which the kernel builds before wrapping: a single value, a tuple or
+// record of several (`tuple2`, `tuple3` and `record` in HeapHelpers.hpp), or `unit()` when there is nothing to capture.
+// A payload that is just one Int, Float or Char, such as an id or a delay, is captured *raw*, as its bits, by
+// `makeBindingRaw` and `makeAsyncBindingRaw`, because making a boxed one normally aborts the program.
+//
+// Bodies run on the eco thread, the one that runs Elm code. A C++ exception that escapes a body does not fail the Task:
+// it ends the program through `reportFatalCurrentException` (Fatal.hpp), which reports it on stderr. A body whose work
+// can fail recoverably returns, or resumes with, a failed Task instead.
 //
 //   static HPointer myBody(HPointer captured) {
 //       ... do IO ...
@@ -51,42 +49,40 @@
 
 namespace Elm::Platform {
 
-// A synchronous body: does the work for `captured` and returns the Task to
-// continue with, normally one built by `Scheduler::taskSucceed` or `taskFail`.
-// It may allocate, but the trampoline roots only its own copy of `captured`:
-// the body's parameter is an unrooted copy that a moving GC will not update.
-// A body that allocates must root `captured` (and, for an async body,
-// `resume`) itself, or unpack them before its first allocation.
+/// A synchronous body: does the work for `captured` and returns the Task to continue with, normally one built by
+/// `Scheduler::taskSucceed` or `Scheduler::taskFail`.
+///
+/// It is called on the eco thread, once for each run of the binding, and may allocate. `captured` is a copy that
+/// nothing roots, so a body must root it, or finish reading what it refers to, before its first allocation. The
+/// returned Task need not be rooted.
 using BindingBody      = HPointer (*)(HPointer captured);
-// An async-park body: like `BindingBody`, but it is also given the resume
-// closure, and returns the binding's kill handle (see `makeAsyncBinding`).
+/// An asynchronous body: starts the work for `captured` and returns the kill handle of this run, having arranged for
+/// `resume` to be called. `makeAsyncBinding` states what it must do with `resume` and what a kill handle is.
+///
+/// It is called as a `BindingBody` is, and neither `captured` nor `resume` is rooted for it.
 using AsyncBindingBody = HPointer (*)(HPointer captured, HPointer resume);
 
 namespace detail {
 
-// Returns the 64 bits of `h` as an integer, unchanged.
+/// Returns the 64 bits of `h` as an integer, unchanged.
 inline uint64_t encodeBits(HPointer h) {
     union { HPointer hp; uint64_t val; } u;
     u.hp = h;
     return u.val;
 }
 
-// Returns the HPointer whose 64 bits are `v`; the inverse of `encodeBits`.
+/// Returns the `HPointer` whose 64 bits are `v`; the inverse of `encodeBits`.
 inline HPointer decodeBits(uint64_t v) {
     union { HPointer hp; uint64_t val; } u;
     u.val = v;
     return u.hp;
 }
 
-// The closure evaluator for a binding made by `makeBinding<Body>`. One is
-// instantiated per `Body`.
-//
-// `rawArgs[0]` is the captured payload and `rawArgs[1]` the resume closure the
-// scheduler supplies. Calls `Body(captured)`, passes the Task it returns to the
-// resume closure with `Scheduler::callClosure1`, and returns `unit()` as the
-// kill handle, encoded as a pointer. Cancelling in-flight work is not
-// modelled. An exception escaping the body is reported with
-// `reportFatalCurrentException`, which aborts.
+/// Runs `Body` for one run of a binding made by `makeBinding<Body>`, and resumes the process with the Task it returns.
+///
+/// This is the evaluator of the binding's closure. `rawArgs[0]` is the captured payload and `rawArgs[1]` the resume
+/// closure, both `HPointer` words. The result is the word of `unit()`: a synchronous binding has no kill handle. An
+/// exception that escapes `Body` ends the program.
 template <BindingBody Body>
 inline void* bindingTrampoline(void* rawArgs[]) {
     uint64_t capturedEnc = reinterpret_cast<uint64_t>(rawArgs[0]);
@@ -96,8 +92,7 @@ inline void* bindingTrampoline(void* rawArgs[]) {
 
     HPointer task = alloc::unit();
     {
-        // Rooted before `Body` runs, since it and the resume call may allocate
-        // and move all three.
+        // `Body` and the resume call may each collect, so all three are rooted before either.
         Elm::StackRootGuard guard(&captured, &resume, &task);
         try {
             task = Body(captured);
@@ -110,19 +105,16 @@ inline void* bindingTrampoline(void* rawArgs[]) {
     return reinterpret_cast<void*>(encodeBits(alloc::unit()));
 }
 
-// The closure evaluator for a binding made by `makeAsyncBinding<Body>`. One is
-// instantiated per `Body`.
-//
-// Calls `Body(captured, resume)` with the two arguments as in
-// `bindingTrampoline`, and returns what the body returns, encoded as a
-// pointer, as the kill handle. It never calls the resume closure itself. An
-// exception escaping the body is reported as in `bindingTrampoline`.
-//
-// When `Scheduler::holdCensusEnabled()`, it checks that the body either
-// enqueued something or acquired a hold (holds are defined in Liveness.hpp),
-// by comparing `enqueueSerial` and `acquireSerial` before and after. A body
-// that did neither is reported to `Scheduler::noteHoldlessPark` under this
-// function's name. In builds without the census, no check is made.
+/// Runs `Body` for one run of a binding made by `makeAsyncBinding<Body>`, and returns the word of the kill handle it
+/// returns.
+///
+/// This is the evaluator of the binding's closure, with `rawArgs` as in `bindingTrampoline`. It never calls the resume
+/// closure itself. An exception that escapes `Body` ends the program.
+///
+/// In builds that keep the hold census (`Scheduler::holdCensusEnabled`), it reports a body that neither enqueued a
+/// process nor acquired a hold to `Scheduler::noteHoldlessPark`, under this function's name. The check is only a hint.
+/// Any enqueue or acquisition while the body runs satisfies it, whether or not it concerns `resume`, and a body that
+/// parks without a hold on purpose can be reported too.
 template <AsyncBindingBody Body>
 inline void* asyncBindingTrampoline(void* rawArgs[]) {
     uint64_t capturedEnc = reinterpret_cast<uint64_t>(rawArgs[0]);
@@ -151,17 +143,15 @@ inline void* asyncBindingTrampoline(void* rawArgs[]) {
 
 } // namespace detail
 
-// Returns a new Binding Task that, each time the scheduler steps it, calls
-// `Body(captured)` and continues with the Task the body returns.
-//
-// `captured` is stored boxed in the binding's closure and stays reachable for
-// as long as the Task does. Making the Task does no IO. Allocates.
+/// Returns a new Binding Task that, on each run, calls `Body(captured)` and continues with the Task the body returns.
+///
+/// `Body` is not called here, so making the Task does none of its IO. The Task keeps `captured` reachable for as long
+/// as the Task itself is. A GC point: a caller that uses `captured` afterwards must root it.
 template <BindingBody Body>
 inline HPointer makeBinding(HPointer captured) {
     Elm::StackRootGuard capRoot(&captured);
 
-    // Two slots: the payload, captured here, and the resume closure, which the
-    // scheduler supplies when it steps the binding.
+    // Two arguments: the payload, captured here, and the resume closure, which the scheduler supplies on each run.
     HPointer cb = alloc::allocClosureK(
         reinterpret_cast<EvalFunction>(&detail::bindingTrampoline<Body>),
         /*max_values=*/2, PK_Boxed);
@@ -171,18 +161,28 @@ inline HPointer makeBinding(HPointer captured) {
     return Scheduler::instance().taskBinding(cb);
 }
 
-// Returns a new Binding Task that, each time the scheduler steps it, calls
-// `Body(captured, resume)` with the resume closure of that run.
-//
-// The body must, before returning, either resume synchronously (call
-// `resume`, which enqueues the process) or keep `resume` under a hold:
-// `Scheduler::parkResume`, or `Scheduler::registerPendingResume` plus a hold
-// the kernel owns. Otherwise nothing keeps the event loop running until the
-// result arrives, so the Task can be dropped silently; only census builds
-// report it (see `asyncBindingTrampoline`). The body's return value becomes
-// the kill handle; `unit()` when there is nothing to cancel.
-//
-// `captured` is stored as in `makeBinding`. Allocates.
+/// Returns a new Binding Task that, on each run, calls `Body(captured, resume)`, where `resume` is the resume closure
+/// of that run. The process goes on when `resume` is called with the Task to continue with. A message sent to the
+/// process while it is parked can start another run, with a `resume` of its own.
+///
+/// Before it returns, the body must either call `resume` itself, with `Scheduler::callClosure1`, or keep it, with
+/// `Scheduler::parkResume` or `Scheduler::registerPendingResume`. A `resume` that is neither called nor kept is lost,
+/// and this run then never resumes the process. Another thread that finishes the work is given the token these return,
+/// never `resume`, which is a heap reference.
+///
+/// Keeping `resume` does not by itself stop the program from ending before the result arrives. A live hold keeps the
+/// event loop from returning for want of work. `parkResume` acquires one; `registerPendingResume` does not, so a body
+/// that uses it relies on another hold if the wait is to keep the program running.
+///
+/// Builds with the hold census (`Scheduler::holdCensusEnabled`) report a body that neither enqueued a process nor
+/// acquired a hold to `Scheduler::noteHoldlessPark`. The report is only a hint: such a body can be correct, and a
+/// faulty one can go unreported.
+///
+/// The body returns the run's kill handle: a closure that is called with unit if the process is killed while it is
+/// parked on this run, to cancel the work, or `unit()` when there is nothing to cancel. The handle is dropped if the
+/// body has already resumed the process.
+///
+/// `Body` is not called here, and `captured` is kept as by `makeBinding`. A GC point.
 template <AsyncBindingBody Body>
 inline HPointer makeAsyncBinding(HPointer captured) {
     Elm::StackRootGuard capRoot(&captured);
@@ -197,24 +197,22 @@ inline HPointer makeAsyncBinding(HPointer captured) {
 }
 
 // ---------------------------------------------------------------------------
-// Raw bindings (plans/primitive-boxing-elimination.md step 6c)
+// Raw bindings
 // ---------------------------------------------------------------------------
 //
-// A kernel whose payload is one Int, Float or Char (an id, a code, a delay) captures it raw, in its own slot kind,
-// instead of boxing it into an `ElmInt` only to read it back in the body (REP_BOX_001, KERNEL_TASK_IO_002). The
-// body is given the payload's 64 bits: `static_cast<int64_t>(bits)` for an Int, the bits of a double for a Float,
-// a code point in the low 32 bits for a Char. The payload is not a pointer, so nothing roots it.
+// The payload of these is one Int, Float or Char, held as its bits in a slot of its own kind. The body is given the
+// same 64 bits that the kernel passed: `static_cast<int64_t>(bits)` is an Int, a Float is the bits of a double, and a
+// Char is a code point in the low 32 bits. The payload is not a pointer, so nothing roots it.
 
-// A synchronous raw body: as `BindingBody`, given the payload's bits.
+/// A synchronous body, as `BindingBody`, that is given the bits of a raw payload.
 using RawBindingBody = HPointer (*)(uint64_t bits);
-// An async-park raw body: as `AsyncBindingBody`, given the payload's bits.
+/// An asynchronous body, as `AsyncBindingBody`, that is given the bits of a raw payload. `resume` is not rooted for it.
 using RawAsyncBindingBody = HPointer (*)(uint64_t bits, HPointer resume);
 
 namespace detail {
 
-// The evaluator of a binding made by `makeBindingRaw<Body>`: `rawArgs[0]` is the raw payload (captured in a
-// primitive slot, so delivered as its bits) and `rawArgs[1]` the resume closure. Otherwise as
-// `bindingTrampoline`; only the resume closure and the Task are rooted.
+/// Runs `Body` for one run of a binding made by `makeBindingRaw<Body>`, as `bindingTrampoline` does, except that
+/// `rawArgs[0]` is the payload's bits.
 template <RawBindingBody Body>
 inline void* rawBindingTrampoline(void* rawArgs[]) {
     const uint64_t bits = reinterpret_cast<uint64_t>(rawArgs[0]);
@@ -232,7 +230,8 @@ inline void* rawBindingTrampoline(void* rawArgs[]) {
     return reinterpret_cast<void*>(encodeBits(alloc::unit()));
 }
 
-// The evaluator of a binding made by `makeAsyncBindingRaw<Body>`, as `asyncBindingTrampoline` for a raw payload.
+/// Runs `Body` for one run of a binding made by `makeAsyncBindingRaw<Body>`, as `asyncBindingTrampoline` does, the
+/// check for a missing hold included, except that `rawArgs[0]` is the payload's bits.
 template <RawAsyncBindingBody Body>
 inline void* rawAsyncBindingTrampoline(void* rawArgs[]) {
     const uint64_t bits = reinterpret_cast<uint64_t>(rawArgs[0]);
@@ -256,8 +255,11 @@ inline void* rawAsyncBindingTrampoline(void* rawArgs[]) {
     return reinterpret_cast<void*>(encodeBits(killHandle));
 }
 
-// Returns a binding closure for `trampoline` with the raw payload `bits` captured in slot kind `kind` (PK_Int,
-// PK_Float or PK_Char). Nothing allocates between the closure and the capture.
+/// Returns a new closure that calls `trampoline` with `bits`, captured in a slot of kind `kind`, and one further
+/// argument, the resume closure. A GC point.
+///
+/// `trampoline` must return an `HPointer` word. `kind` must be `PK_Int`, `PK_Float` or `PK_Char`, which is not checked.
+/// A reference must not be passed as `PK_Boxed`, because `bits` is not rooted while the closure is allocated.
 inline HPointer rawBindingClosure(EvalFunction trampoline, uint64_t bits, ParamKind kind) {
     HPointer cb = alloc::allocClosureK(trampoline, /*max_values=*/2, PK_Boxed);
     Unboxable u;
@@ -268,9 +270,10 @@ inline HPointer rawBindingClosure(EvalFunction trampoline, uint64_t bits, ParamK
 
 } // namespace detail
 
-// Returns a new Binding Task that, each time the scheduler steps it, calls `Body(bits)` and continues with the
-// Task the body returns, as `makeBinding` does for a boxed payload. `kind` is the payload's slot kind (PK_Int,
-// PK_Float or PK_Char). Making the Task does no IO. Allocates.
+/// Returns a new Binding Task that, on each run, calls `Body(bits)` and continues with the Task the body returns.
+///
+/// `kind` says what `bits` is, and must be `PK_Int`, `PK_Float` or `PK_Char`, which is not checked. `Body` is not
+/// called here, so making the Task does none of its IO. A GC point.
 template <RawBindingBody Body>
 inline HPointer makeBindingRaw(uint64_t bits, ParamKind kind) {
     HPointer cb = detail::rawBindingClosure(
@@ -278,7 +281,11 @@ inline HPointer makeBindingRaw(uint64_t bits, ParamKind kind) {
     return Scheduler::instance().taskBinding(cb);
 }
 
-// As `makeAsyncBinding`, for a raw payload: each run calls `Body(bits, resume)`, under the same contract.
+/// Returns a new Binding Task that, on each run, calls `Body(bits, resume)`, where `resume` is the resume closure of
+/// that run. The body has the duties that `makeAsyncBinding` gives its body, and returns a kill handle as described
+/// there.
+///
+/// `bits` and `kind` are as for `makeBindingRaw`. `Body` is not called here. A GC point.
 template <RawAsyncBindingBody Body>
 inline HPointer makeAsyncBindingRaw(uint64_t bits, ParamKind kind) {
     HPointer cb = detail::rawBindingClosure(

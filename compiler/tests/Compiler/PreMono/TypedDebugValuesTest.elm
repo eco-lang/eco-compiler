@@ -1,30 +1,42 @@
 module Compiler.PreMono.TypedDebugValuesTest exposing (suite)
 
-{-| Tests for `Compiler.PreMono.TypedDebugValues`
-(plans/constructor-representation-followups.md F3), on source compiled through
-the pipeline. The test environment has no `Debug` module, so the programs refer
-to the kernels directly (`Elm.Kernel.Debug.toString`, as
-`SourceIR.DebugKernelCases` does), which the pass matches as it matches the
-`VarDebug` references of user code; the E2E tests `DebugToStringAsValueTest`
-and `DebugValueContextTest` cover `VarDebug`.
+{-| Tests for `Compiler.PreMono.TypedDebugValues`, the pass that turns
+`Debug.toString` and `Debug.log`, used as function values, into lambdas around a
+full call. Without it such a value would reach the untyped kernel, which prints a
+value without its constructor and field names. And if the pass gave two of its
+lambdas one id, monomorphization could take one body for the other.
 
-  - `List.map Debug.toString [ 1, 2 ]`: one `Debug` value rewritten;
-  - `List.map (Debug.log "x") [ 1 ]`: the partial application rewritten;
-  - `(Debug.log "y") 2`: flattened into a saturated call, not wrapped;
-  - `List.map (Debug.log (Debug.toString 3)) [ 1 ]`: a label that is a call,
-    rewritten (and let-bound outside the lambda);
-  - a saturated `Debug.toString 4`: left alone;
-  - every node the pass builds has fresh ids (`Fresh.assertMinted`), with one
-    rewrite, with two `Debug.toString` values, and with a partial `Debug.log`
-    beside a `Debug.toString` value: every lambda the pass builds has its own
-    lambda id and arrow ids;
-  - `(Debug.log "f") (\n -> n) 2`, flattened into the one call
-    `Debug.log "f" (\n -> n) 2`, which Translate splits (MONO_037): the pass
-    builds no node, and every arrow id is still the source's own;
-  - compiled to MLIR, under the solver engine and the substitution engine, a
-    value use of `Debug.toString` reaches only the typed symbol
-    `Elm_Kernel_Debug_toString_typed`, never the untyped
-    `Elm_Kernel_Debug_toString` that prints without names.
+The programs are compiled from source through the pipeline. The test environment
+has no `Debug` module, so they refer to the kernels directly
+(`Elm.Kernel.Debug.toString`, as `SourceIR.DebugKernelCases` does), which the
+pass matches as it matches the `VarDebug` references of user code. The E2E
+programs `DebugToStringAsValueTest` and `DebugValueContextTest` cover `VarDebug`.
+
+What the pass does is read from its counts, `rewritten` and `flattened`:
+
+  - `List.map Debug.toString [ 1, 2 ]`: one value is rewritten.
+  - `List.map (Debug.log "x") [ 1 ]`: the partial application is rewritten.
+  - `(Debug.log "y") 2`: flattened into a full call, not wrapped in a lambda.
+  - `List.map (Debug.log (Debug.toString 3)) [ 1 ]`: a partial application whose
+    label is a call is rewritten. The pass binds such a label with a `let` outside
+    the lambda; the test does not look for the binding.
+  - `Debug.toString 4`: a full call is left alone.
+
+`Fresh.assertMinted` then checks that no lambda or arrow of the rewritten graph
+lacks an id or shares one:
+
+  - after one rewrite;
+  - after two rewrites of `Debug.toString`;
+  - after a partial `Debug.log` and a `Debug.toString` value are both rewritten;
+  - after `(Debug.log "f") (\n -> n) 2` is flattened into the one call
+    `Debug.log "f" (\n -> n) 2`. The pass builds no lambda here, so the ids are
+    the source's own. The call has one argument more than `Debug.log` takes, and
+    splitting it is left to monomorphization by the solver engine.
+
+Compiled to MLIR, under the solver engine and under the substitution engine,
+`List.map Debug.toString [ 1 ]` never names the untyped kernel
+`Elm_Kernel_Debug_toString`, only symbols that start with
+`Elm_Kernel_Debug_toString_typed`.
 
 -}
 
@@ -51,6 +63,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests the module docstring lists, one or more for each entry.
+-}
 suite : Test
 suite =
     describe "Compiler.PreMono.TypedDebugValues"
@@ -152,6 +166,8 @@ suite =
         ]
 
 
+{-| Checks that the pass, run on `programOf body`, reports the counts `expected`.
+-}
 expectMetrics : Src.Expr -> TypedDebugValues.Metrics -> Expect.Expectation
 expectMetrics body expected =
     case Pipeline.runToAssigned (programOf body) of
@@ -166,6 +182,9 @@ expectMetrics body expected =
             metrics |> Expect.equal expected
 
 
+{-| Checks that `Elm_Kernel_Debug_toString` occurs in the MLIR text at least once with
+`_typed` after it, and never without. A further suffix, such as `_Int`, is accepted.
+-}
 expectTypedOnly : Result String { a | mlirOutput : String } -> Expect.Expectation
 expectTypedOnly result =
     case result of
@@ -187,12 +206,14 @@ expectTypedOnly result =
                 ()
 
 
+{-| Builds `List.map f items`.
+-}
 listMapOf : Src.Expr -> List Src.Expr -> Src.Expr
 listMapOf f items =
     callExpr (qualVarExpr "List" "map") [ f, listExpr items ]
 
 
-{-| A module whose `testValue` is `Debug.toString body`: a saturated call, which
+{-| Builds a module whose `testValue` is `Debug.toString body`: a saturated call, which
 the pass leaves alone, so that `testValue` is a `String` whatever `body`'s type.
 -}
 programOf : Src.Expr -> Src.Module

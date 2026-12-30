@@ -1,14 +1,24 @@
 module Compiler.IR.Kernel.IntrinsicsEcoSystemJsArrayTest exposing (suite)
 
-{-| Tests that a call of the `JsArray` kernel on eco/system's own array type (`system-kernel/src/JsArray.elm`,
-which calls `Elm.Kernel.JsArray`, plans/retire-jsarray2.md) gets the same array operations as one on elm/core's
-`Elm.JsArray.JsArray`, with the element type read from eco/system's `JsArray` type: `unsafeGet`, `unsafeSet`,
-`length`, `push`, `singleton`, `slice` and `appendN`. `unsafeInsert` and `removeIndex`, eco's additions to the
-kernel, stay kernel calls.
+{-| elm/core and eco/system each have a type `JsArray`, and both use the kernel
+`Elm.Kernel.JsArray`. Most inline array operations have to know the element type, which decides
+whether a slot is unboxed, and it is read from the array's type. These tests check that
+`KernelIntrinsics.kernelIntrinsicOn` reads it from eco/system's type
+(`system-kernel/src/JsArray.elm`) too. If it did not, calls could be left to the kernel, or an
+element be stored in the wrong form.
 
-The ones that build an array take its element type from an array argument or the result, `push` falling back on
-its value, and decline for a type variable other than `number`, whose kind only the kernel can bind at run time
-(plans/eco-span-03 follow-up 2).
+What the tests establish:
+
+  - `unsafeGet`, `unsafeSet`, `length`, `push` and `slice` on an array of a custom type become array
+    operations with boxed elements, or, for `length`, without an element type.
+  - `unsafeGet` on an array of Int has `i64` elements, and `appendN` on arrays of Float `f64`.
+  - `push` takes the element type from the array: a boxed value pushed onto an array of Int gives
+    `i64`.
+  - `push`, `singleton` and `slice` at a type variable are declined, which leaves a kernel call,
+    because the element's kind is known only at run time.
+  - `singleton` at a `number` type variable has `i64` elements.
+  - `unsafeInsert` and `removeIndex` are declined.
+
 -}
 
 import Compiler.Core.Id as Id
@@ -23,31 +33,44 @@ import Mlir.Mlir exposing (MlirType(..))
 import Test exposing (Test, describe, test)
 
 
+{-| Returns eco/system's `JsArray` type with elements of type `elt`.
+-}
 jsArrayOf : Mono.MonoType -> Mono.MonoType
 jsArrayOf elt =
     Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "JsArray") "JsArray" [ elt ]
 
 
+{-| A custom type, whose values are boxed.
+-}
 slotType : Mono.MonoType
 slotType =
     Mono.mCustom (ModuleName.Canonical Pkg.ecoSystem "SeqDict") "Slot" [ Mono.MInt, Mono.MInt ]
 
 
+{-| A type variable that is not a `number`.
+-}
 typeVar : Mono.MonoType
 typeVar =
     Mono.MVar (Id.succ TypeIds.firstMVarId) Mono.CEcoValue
 
 
+{-| A `number` type variable.
+-}
 numberVar : Mono.MonoType
 numberVar =
     Mono.MVar (Id.succ TypeIds.firstMVarId) Mono.CNumber
 
 
+{-| Asks for the intrinsic of a call of the `JsArray` kernel function `name`, with `()` for each
+operand.
+-}
 callOf : String -> List Mono.MonoType -> Mono.MonoType -> Maybe (KernelIntrinsics.Intrinsic ())
 callOf name argTypes resultType =
     KernelIntrinsics.kernelIntrinsicOn "JsArray" name (List.map (Tuple.pair ()) argTypes) resultType
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Generate.MLIR.Intrinsics — JsArray on eco/system's array type"

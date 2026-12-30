@@ -11,7 +11,7 @@
 // CHECK: llvm.func internal @b() {{.*}}"gc-leaf-function"
 // CHECK-NOT: @bad() {{.*}}gc-leaf-function
 // CHECK-NOT: @up() {{.*}}gc-leaf-function
-// CHECK: "eco-gcfree-plan", "v1;veq=0;cov=1"
+// CHECK: "eco-gcfree-plan", "v1;veq=1;cov=1"
 
 module {
   llvm.func @leafdecl() attributes {passthrough = ["gc-leaf-function"]}

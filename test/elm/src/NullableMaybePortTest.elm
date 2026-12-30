@@ -21,12 +21,18 @@ The values are `Just { n = 3 }`, `Nothing` and `Just { n = -7 }`.
 import Platform
 
 
+{-| Sends a value to the host.
+-}
 port echoOut : Maybe { n : Int } -> Cmd msg
 
 
+{-| Receives the values that the host sends back.
+-}
 port echoIn : (Maybe { n : Int } -> msg) -> Sub msg
 
 
+{-| The values to send, in order.
+-}
 values : List (Maybe { n : Int })
 values =
     [ Just { n = 3 }
@@ -35,14 +41,20 @@ values =
     ]
 
 
+{-| The arrival of a value on `echoIn`.
+-}
 type Msg
     = Got (Maybe { n : Int })
 
 
+{-| The values still to send after the one under way, and whether the last one has come back.
+-}
 type alias Model =
     { remaining : List (Maybe { n : Int }), done : Bool }
 
 
+{-| Sends the first of `values`.
+-}
 init : () -> ( Model, Cmd Msg )
 init _ =
     case values of
@@ -53,6 +65,8 @@ init _ =
             ( { remaining = [], done = True }, Cmd.none )
 
 
+{-| Logs the value received, then sends the next one, or logs `"done"` when there is none.
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update (Got v) model =
     let
@@ -71,6 +85,8 @@ update (Got v) model =
             ( { model | done = True }, Cmd.none )
 
 
+{-| Listens on `echoIn` until the last value has come back.
+-}
 subscriptions : Model -> Sub Msg
 subscriptions model =
     if model.done then

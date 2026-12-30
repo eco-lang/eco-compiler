@@ -1,22 +1,17 @@
 module HttpStreamProxyTest exposing (main)
 
-{-| HTTPS-NEW-1 (plans/kernel-lib-bug-fixes.md): an `Http.Stream` request to an
-https URL through an HTTP proxy (`https_proxy`) reports the origin server's
-response, not the proxy's answer to CONNECT.
+{-| Checks that an `Http.Stream` request to an https URL through an HTTP proxy reports the origin
+server's response. The proxy answers CONNECT with a response head of its own,
+`200 Connection established`, and libcurl passes that head to the header callback unless told not
+to. Taken for the final response, it would give `GoodStatus 200 Connection established` with no
+headers.
 
-The test server's CONNECT proxy (`ECO_TEST_PROXY_URL`, test/TestHttpServer.hpp)
-tunnels to its HTTPS port. The program asks for `/status/404` on the HTTPS
-server through it and prints the response kind, status text and content
-type, and whether the proxy's tunnel count went up (`/proxy-connects`, on the
-plain port, which `https_proxy` does not affect).
+The test server has a proxy port (`ECO_TEST_PROXY_URL`) that tunnels to its HTTPS port. The program
+asks for `/status/404` on the HTTPS port through it, and prints the kind, status code and status
+text of the response, its content type, and whether the proxy's count of tunnels went up. The count
+comes from `/proxy-connects` on the plain port, which `https_proxy` does not affect.
 
-Before the fix libcurl passed the proxy's `HTTP/1.1 200 Connection
-established` head to the header callback (no CURLOPT_SUPPRESS_CONNECT_HEADERS
-in S/HttpStream/HttpTransfer.cpp `configure`), and the kernel posted it as the
-final response: `GoodStatus 200 Connection established` with no headers.
-
-On JS the runner's server (test/scripts/js-e2e-http-server.js) has the same
-HTTPS port and CONNECT proxy, and the JS twin (Eco/Kernel/HttpStream.js) takes
+The JavaScript runner's server has the same HTTPS port and proxy, and the JavaScript kernel takes
 the proxy from the environment as libcurl does.
 
 -}
@@ -40,6 +35,9 @@ import Task exposing (Task)
 import TestServerConfig
 
 
+{-| Asks for `url` with a time limit of 10 seconds. The result is the kind of the response with its
+metadata and body, or `Err` with the name of the failure.
+-}
 get : String -> Task x (Result String ( String, Http.Metadata, Stream.Readable Bytes ))
 get url =
     Http.Stream.task
@@ -72,7 +70,8 @@ get url =
         |> Task.onError (\e -> Task.succeed (Err e))
 
 
-{-| The proxy's tunnel count, or Nothing when the server has no such route.
+{-| Returns the number of tunnels the proxy has opened, or `Nothing` when the server does not give
+one.
 -}
 proxyConnects : TestServerConfig.Server -> Task x (Maybe Int)
 proxyConnects server =

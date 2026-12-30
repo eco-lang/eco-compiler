@@ -1,8 +1,10 @@
 module MsgCharCmdMapTest exposing (main)
 
-{-| A Char message mapped to a Float message (plans/primitive-boxing-zero.md §3): the inner command's
-messages are Chars, `Cmd.map` turns each into a Float, and both kinds cross the Task manager raw. The
-program's message type is `Float`. Nothing is boxed.
+{-| A Char message that `Cmd.map` turns into a Float message reaches `update` without being boxed.
+
+The inner command's messages are Chars and the program's message type is `Float`. The command
+performs a task that gives `'x'`, whose code is 120, and the CHECK lines expect 120 as the message
+and as the new model. The `BOXES` line allows no boxed Int, Float or Char in the run.
 
 -}
 

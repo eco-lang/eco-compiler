@@ -21,11 +21,12 @@ namespace Elm::EcoTest {
 
 namespace {
 
-// The most a single read takes from a pipe.
+/// The most bytes that a single read takes from a pipe.
 constexpr std::size_t kReadChunk = 64 * 1024;
 
-// Reads up to kReadChunk bytes from `fd` into `out`. Returns the byte count, 0 at end of file, -1 on an error
-// other than an interrupt.
+/// Reads once from `fd`, up to `kReadChunk` bytes, and replaces the contents of `out` with what was read. Blocks while
+/// the pipe is empty and can still be written to. Returns the number of bytes, 0 at end of file, or -1 on an error
+/// other than an interrupt. In the last two cases `out` is empty.
 long readSome(int fd, std::string& out) {
     out.resize(kReadChunk);
     for (;;) {
@@ -44,9 +45,9 @@ long readSome(int fd, std::string& out) {
 
 #if !defined(_WIN32)
 
-/**
- * The poll() backend: the supervisor's own thread reads every pipe.
- */
+/// The poll backend: `poll()` finds the descriptors that are ready, and the calling thread reads them.
+///
+/// It has no lock, because only the calling thread touches it.
 class PollWorkerIo final : public WorkerIo {
 public:
     void watch(int fd, int key) override { fds_[key] = fd; }
@@ -69,7 +70,7 @@ public:
         }
         const int ready = ::poll(set.data(), set.size(), timeoutMs);
         if (ready <= 0) {
-            return;  // Timeout, or EINTR: the caller looks at its flags.
+            return;  // The time ran out, a signal arrived, or `poll()` failed.
         }
         for (std::size_t i = 0; i < set.size(); ++i) {
             if (set[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
@@ -93,7 +94,8 @@ public:
     }
 
 private:
-    // Reads once from a descriptor that poll() said is readable, ending its watch at end of file.
+    /// Reads once from `fd`, which is watched under `key`, and appends the event to `events`. Ends the watch at end of
+    /// file or on an error. `poll()` must have reported `fd` as ready, or the read may block.
     void readOnce(int key, int fd, std::vector<Event>& events) {
         Event e;
         e.key = key;
@@ -105,18 +107,22 @@ private:
         events.push_back(std::move(e));
     }
 
-    std::map<int, int> fds_;  // Watched descriptors by key.
+    std::map<int, int> fds_;  ///< The watched descriptors by key.
 };
 
 #endif
 
-/**
- * The thread backend: one blocking reader thread per descriptor, and a queue the caller drains.
- */
+/// The thread backend: one reader thread per descriptor, which blocks in its read, and one queue of events that the
+/// caller empties.
+///
+/// A reader thread ends in one of two ways. After it has queued an `eof` event it ends by itself. If its key is
+/// unwatched before that, or the object is destroyed, it ends when it next checks for this, which it does after a read
+/// and when woken while it waits for room in the queue. It then drops what it read last.
 class ThreadWorkerIo final : public WorkerIo {
 public:
     ~ThreadWorkerIo() override {
-        // Every reader ends at its descriptor's end of file; the supervisor has killed and reaped its workers by now.
+        // The threads are joined after the mutex is released, because a thread that has not
+        // queued `eof` needs it once more before it ends.
         std::vector<std::thread> threads;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -151,7 +157,7 @@ public:
             }
             t = std::move(it->second.thread);
             readers_.erase(it);
-            // Queued data of the key is dropped with it.
+            // The queued events go too, so that none arrives for a key that is no longer watched.
             for (auto q = queue_.begin(); q != queue_.end();) {
                 q = q->key == key ? queue_.erase(q) : q + 1;
             }
@@ -179,19 +185,20 @@ public:
     }
 
 private:
-    /**
-     * One watched descriptor.
-     */
+    /// The state of one watched descriptor.
     struct Reader {
-        std::thread thread;          // Its reader.
-        std::size_t queuedBytes = 0; // Bytes of its events waiting in the queue.
+        std::thread thread;
+        std::size_t queuedBytes = 0; ///< The bytes of data in its events that are still in the queue.
     };
 
-    // The most a reader keeps queued before it waits for the supervisor, so a flood of stderr cannot grow the
-    // queue without bound.
+    /// The number of queued bytes from one descriptor at which its reader thread stops queueing until the caller takes
+    /// some, so that a flood of output from it cannot grow the queue without bound. Each descriptor has this limit to
+    /// itself. It is compared before a read's data is added, so a descriptor's share of the queue can pass it by less
+    /// than one read.
     static constexpr std::size_t kMaxQueuedBytes = 4 * 1024 * 1024;
 
-    // Moves queued events (of `key`, or every key when -1) into `events`. Caller holds the mutex.
+    /// Moves the queued events of `key`, or of every key if it is -1, to the end of `events`. Taking an `eof` event
+    /// ends the watch of its key. The caller must hold `mutex_`.
     void takeLocked(int key, std::vector<Event>& events) {
         bool took = false;
         for (auto q = queue_.begin(); q != queue_.end();) {
@@ -203,7 +210,7 @@ private:
             if (r != readers_.end()) {
                 r->second.queuedBytes -= q->data.size();
                 if (q->eof) {
-                    // The reader has ended: detach its record, the thread is joined here.
+                    // Joining under the mutex cannot deadlock: the thread last used it to queue `eof`.
                     if (r->second.thread.joinable()) {
                         r->second.thread.join();
                     }
@@ -219,7 +226,8 @@ private:
         }
     }
 
-    // The body of a reader thread.
+    /// Reads `fd` and queues what arrives as events of `key`, until end of file, a read error or the end of the watch.
+    /// This is the body of a reader thread.
     void readLoop(int fd, int key) {
         for (;;) {
             Event e;
@@ -235,7 +243,7 @@ private:
             });
             auto r = readers_.find(key);
             if (stopping_ || r == readers_.end()) {
-                return;  // Unwatched: drop the data.
+                return;  // The watch has ended, so nobody wants the data.
             }
             r->second.queuedBytes += e.data.size();
             const bool eof = e.eof;
@@ -247,12 +255,12 @@ private:
         }
     }
 
-    mutable std::mutex mutex_;          // Guards everything below.
-    std::condition_variable data_;      // Signalled when the queue gains an event.
-    std::condition_variable space_;     // Signalled when the queue loses bytes or a reader is dropped.
-    std::map<int, Reader> readers_;     // The watched keys.
-    std::deque<Event> queue_;           // Events not yet taken, in arrival order.
-    bool stopping_ = false;             // Set by the destructor.
+    mutable std::mutex mutex_;          ///< Guards `readers_`, `queue_` and `stopping_`. Mutable for `watching`.
+    std::condition_variable data_;      ///< Signalled when the queue gains an event.
+    std::condition_variable space_;     ///< Signalled when a thread waiting to queue data must look again.
+    std::map<int, Reader> readers_;     ///< The watched descriptors by key.
+    std::deque<Event> queue_;           ///< The events not yet taken, in the order they were queued.
+    bool stopping_ = false;             ///< Set by the destructor to end the reader threads.
 };
 
 } // namespace

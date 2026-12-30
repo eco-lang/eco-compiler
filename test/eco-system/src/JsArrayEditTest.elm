@@ -1,14 +1,16 @@
 module JsArrayEditTest exposing (main)
 
-{-| SeqDict's and Kv's trie nodes are elm/core `JsArray`s, and adding or removing a key inserts into
-or removes from one with `unsafeInsert` and `removeIndex`, eco's additions to elm/core's JsArray
-kernel (plans/retire-jsarray2.md): `Elm_Kernel_JsArray_unsafeInsert`/`removeIndex` natively, the
-kernel override `JsArrayEdit.js` in JavaScript.
+{-| Checks `unsafeInsert` and `removeIndex`, which eco adds to elm/core's JsArray kernel: natively
+as `Elm_Kernel_JsArray_unsafeInsert` and `Elm_Kernel_JsArray_removeIndex`, in JavaScript by the
+kernel override `JsArrayEdit.js`. The nodes of the tries behind SeqDict and Kv are `JsArray`s, and
+adding or removing a key can insert into a node or remove from one. An edit at the wrong position
+would lose or misplace keys.
 
-Each dictionary is grown key by key until its root node is full (32 slots, so inserts land at the
-front, in the middle and at the end of a node as the hash bits fall), then emptied in two different
-orders (so removals hit every position), then refilled. After every step the dictionary must hold
-exactly the keys it should; the checks compare with a plain `Dict` and print one Bool per phase.
+Each dictionary is grown key by key to 600 keys, enough to fill the 32 slots of its root node, so
+that inserts are meant to land at the front, in the middle and at the end of a node as the hash bits
+fall. The full dictionary is then emptied in ascending and in descending key order, so that removals
+are meant to hit every position, and the emptied one is refilled with the keys that 3 does not
+divide. After every step the dictionary must agree with a plain `Dict`. Each phase prints one Bool.
 
 -}
 
@@ -28,17 +30,21 @@ import System
 import Task
 
 
+{-| The number of keys.
+-}
 n : Int
 n =
     600
 
 
+{-| The keys of the full dictionary, which are also the keys `agrees` looks up.
+-}
 keys : List Int
 keys =
     List.range 1 n
 
 
-{-| A dictionary API, so that one walk checks both SeqDict and Kv.
+{-| The operations of a dictionary type `d`, so that one walk checks both SeqDict and Kv.
 -}
 type alias Api d =
     { empty : d
@@ -49,25 +55,29 @@ type alias Api d =
     }
 
 
+{-| SeqDict's operations.
+-}
 seqDictApi : Api (SeqDict Int Int)
 seqDictApi =
     { empty = SeqDict.empty, insert = SeqDict.insert, remove = SeqDict.remove, get = SeqDict.get, size = SeqDict.size }
 
 
+{-| Kv's operations.
+-}
 kvApi : Api (Kv Int Int)
 kvApi =
     { empty = Kv.empty, insert = Kv.insert, remove = Kv.remove, get = Kv.get, size = Kv.size }
 
 
-{-| Whether `d` holds exactly the entries of the model: the same size, and every key 1..n present
-with its value exactly when the model has it.
+{-| Returns whether `d` holds the entries of `model`: it has the same size, and `get` gives the same
+answer for every key in `keys`.
 -}
 agrees : Api d -> d -> Dict.Dict Int Int -> Bool
 agrees api d model =
     api.size d == Dict.size model && List.all (\k -> api.get k d == Dict.get k model) keys
 
 
-{-| Applies `step` to each key in turn, checking agreement after every step; returns the final
+{-| Applies `step` to each key in turn, checking agreement after every step. Returns the final
 dictionary and model, and whether every step agreed.
 -}
 walk : Api d -> (Int -> ( d, Dict.Dict Int Int ) -> ( d, Dict.Dict Int Int )) -> List Int -> ( d, Dict.Dict Int Int ) -> ( ( d, Dict.Dict Int Int ), Bool )
@@ -84,6 +94,8 @@ walk api step ks start =
         ks
 
 
+{-| Runs the four phases on one dictionary type, and logs each under `name`.
+-}
 run : String -> Api d -> ()
 run name api =
     let

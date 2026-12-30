@@ -1,8 +1,12 @@
 //===- StreamCodec.cpp - zlib and UTF-8 engines of Codec-kind streams -----===//
 //
-// A codec is allocated on its own, behind a `CodecPtr`, rather than held by
-// value, because zlib's internal state points back at the `z_stream` it was
-// initialised with and rejects the stream if that address changes.
+// A codec is allocated on its own, behind a `CodecPtr`, rather than held by value, because an initialised `z_stream`
+// must stay at one address.
+//
+// The text decoder is a state machine that takes one byte at a time. After the first byte of a multi-byte sequence it
+// knows how many continuation bytes must follow and which values the next one may have. Overlong forms, surrogates and
+// code points above U+10FFFF are ruled out by refusing some first bytes and by narrowing the range of the second byte
+// after others, so a finished sequence needs no further check.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,37 +22,39 @@ namespace Eco::System {
 
 namespace {
 
-// The size of the buffer zlib writes into, and so the largest output chunk.
+/// The size in bytes of the buffer zlib writes into, and so of the largest output chunk of a compressor or
+/// decompressor.
 constexpr size_t kOutChunk = 64 * 1024;
 
-// What a codec does, which decides the input it reads and the state it uses.
+/// What a codec does, which decides the input it reads and which members of `CodecState` it uses.
 enum class CodecKind : uint8_t { Deflate, Inflate, TextEncode, TextDecode };
 
 } // namespace
 
+// Must not be copied or moved, although the compiler allows it: zlib refuses to work on the copied `z_stream`.
 struct CodecState {
     CodecKind kind;
 
-    // Zlib.
+    // Deflate and Inflate.
     z_stream zs{};
-    bool zInit = false;      // zs has been initialised and must be ended
-    bool zEnded = false;     // inflate: Z_STREAM_END seen
-    bool zFailed = false;    // an error was returned; every later call fails
+    bool zInit = false;      ///< `zs` has been initialised and must be ended.
+    bool zEnded = false;     ///< Inflate: zlib has reported the end of the compressed stream.
+    bool zFailed = false;    ///< An error was returned, so every later call fails.
 
-    // TextEncode: a high surrogate carried from the previous chunk (0: none).
+    /// TextEncode: a high surrogate whose partner has not been read yet; 0 for none.
     char16_t pendingHigh = 0;
 
-    // TextDecode: the WHATWG UTF-8 decoder's state. `cp` is the code point
-    // built so far, `seen` and `needed` count its continuation bytes, and
-    // `lower`/`upper` bound the next continuation byte.
+    // TextDecode: the sequence being read. `cp` is the code point built so far. `needed` is the number of continuation
+    // bytes the sequence must have, 0 when no sequence is unfinished, and `seen` is how many of them have been read.
+    // `lower` and `upper` are the least and greatest values allowed for the next one.
     uint32_t cp = 0;
     int seen = 0;
     int needed = 0;
     unsigned char lower = 0x80;
     unsigned char upper = 0xBF;
-    bool bomChecked = false; // the first code point has been decoded
+    bool bomChecked = false; ///< The first code point has been decoded, so U+FEFF is no longer dropped.
 
-    // Creates a codec of kind `k` with no zlib stream yet.
+    /// Creates a codec of kind `k` whose zlib stream, if the kind needs one, is still to be initialised.
     explicit CodecState(CodecKind k) : kind(k) {}
     ~CodecState() {
         if (zInit) {
@@ -62,8 +68,8 @@ void CodecDeleter::operator()(CodecState* c) const { delete c; }
 
 namespace {
 
-// Returns zlib's `windowBits` for `algorithm`: a 15-bit window, with 16
-// added for gzip and negated for raw deflate.
+/// Returns zlib's `windowBits` for `algorithm`: 15, for a 32 KiB window, with 16 added for gzip, or negated for raw
+/// deflate.
 int windowBitsFor(int algorithm) {
     switch (algorithm) {
     case kCodecGzip: return 31;
@@ -74,7 +80,7 @@ int windowBitsFor(int algorithm) {
 
 // --- UTF-8 output helpers ---------------------------------------------------
 
-// Appends the UTF-8 encoding of `cp` to `out`. `cp` must be at most 0x10FFFF.
+/// Appends the UTF-8 encoding of `cp` to `out`. `cp` must be at most 0x10FFFF and not a surrogate; neither is checked.
 void appendUtf8(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
         out.push_back(static_cast<char>(cp));
@@ -93,22 +99,22 @@ void appendUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-// U+FFFD REPLACEMENT CHARACTER, which stands for input that cannot be encoded
-// or decoded.
+/// The code point U+FFFD, REPLACEMENT CHARACTER, which stands for input that cannot be encoded or decoded.
 constexpr uint32_t kReplacement = 0xFFFD;
 
 // --- zlib ---------------------------------------------------------------------
 
-// Returns zlib's own message for the last error on `zs`, or `fallback` if
-// zlib gave none.
+/// Returns the message zlib has left in `zs`, or `fallback` if there is none.
 std::string zlibMessage(const z_stream& zs, const char* fallback) {
     return zs.msg ? std::string(zs.msg) : std::string(fallback);
 }
 
-// Compresses `in` into `out`, finishing the stream when `finish` is set, and
-// returns "" or the reason for the failure. zlib is called until it has
-// consumed all of `in`, which it is given in slices (ZlibFeed.hpp), and has
-// nothing more to write.
+/// Compresses `in`, appending the output to `out`, and ends the compressed stream if `finish` is set. Returns "" or the
+/// reason for the failure.
+///
+/// zlib gets the input in slices (`zlibRefill`), and only the last one may be compressed with `Z_FINISH`. The loop goes
+/// on until zlib has consumed all of `in` and has no more output waiting, which shows as room left in the buffer or,
+/// when finishing, as `Z_STREAM_END`. The test for `Z_BUF_ERROR` only guards against a loop that makes no progress.
 std::string deflateRun(CodecState& c, const std::string& in, bool finish,
                        std::vector<std::string>& out) {
     z_stream& zs = c.zs;
@@ -119,7 +125,7 @@ std::string deflateRun(CodecState& c, const std::string& in, bool finish,
     std::string buf(kOutChunk, '\0');
     for (;;) {
         zlibRefill(zs, rest, left);
-        const bool finishing = finish && left == 0;   // the last slice
+        const bool finishing = finish && left == 0;
         zs.next_out = reinterpret_cast<Bytef*>(buf.data());
         zs.avail_out = static_cast<uInt>(kOutChunk);
         int rc = deflate(&zs, finishing ? Z_FINISH : Z_NO_FLUSH);
@@ -130,14 +136,14 @@ std::string deflateRun(CodecState& c, const std::string& in, bool finish,
             if (rc == Z_STREAM_END) break;
             if (rc == Z_BUF_ERROR && have == 0) break;   // no progress possible
         } else if (zs.avail_out != 0 && zs.avail_in == 0 && left == 0) {
-            break;   // all input consumed, nothing more pending
+            break;
         }
     }
     return {};
 }
 
-// Decompresses `in` into `out` and returns "" or the reason for the failure,
-// which includes any input left over once the stream has ended.
+/// Decompresses `in`, appending the output to `out`. Returns "" or the reason for the failure, which may be that input
+/// is left over once the compressed stream has ended. zlib gets the input in slices (`zlibRefill`).
 std::string inflateRun(CodecState& c, const std::string& in, std::vector<std::string>& out) {
     z_stream& zs = c.zs;
     const char* rest = in.data();
@@ -146,7 +152,7 @@ std::string inflateRun(CodecState& c, const std::string& in, std::vector<std::st
     zs.avail_in = 0;
     std::string buf(kOutChunk, '\0');
     for (;;) {
-        zlibRefill(zs, rest, left);   // the input goes to zlib in slices (ZlibFeed.hpp)
+        zlibRefill(zs, rest, left);
         if (c.zEnded) {
             if (zs.avail_in != 0) return "Junk found after end of compressed data.";
             break;
@@ -170,17 +176,17 @@ std::string inflateRun(CodecState& c, const std::string& in, std::vector<std::st
             return zlibMessage(zs, "invalid compressed data");
         }
         if (have) out.emplace_back(buf.data(), have);
-        if (c.zEnded) continue;                // check for trailing data
-        if (zs.avail_out != 0 && left == 0) break;   // input exhausted; output drained
-        // Output buffer full: inflate may hold more; go round again.
+        if (c.zEnded) continue;                // The next turn checks for input left over.
+        if (zs.avail_out != 0 && left == 0) break;
+        // Either input is left or the buffer is full, and then zlib may hold more output.
     }
     return {};
 }
 
 // --- TextEncode -----------------------------------------------------------------
 
-// Encodes `units` as UTF-8 onto `out`, carrying a final high surrogate in
-// `c.pendingHigh` and replacing unpaired surrogates with U+FFFD.
+/// Appends `units` to `out` as UTF-8, starting with any surrogate carried in `c.pendingHigh`. A high surrogate at the
+/// end is carried there in turn, and other unpaired surrogates become U+FFFD.
 void encodeUnits(CodecState& c, const std::u16string& units, std::string& out) {
     for (char16_t u : units) {
         if (c.pendingHigh) {
@@ -192,12 +198,12 @@ void encodeUnits(CodecState& c, const std::u16string& units, std::string& out) {
                 appendUtf8(out, cp);
                 continue;
             }
-            appendUtf8(out, kReplacement);   // lone high surrogate
+            appendUtf8(out, kReplacement);   // `hi` has no partner; `u` is still to be encoded.
         }
         if (u >= 0xD800 && u <= 0xDBFF) {
             c.pendingHigh = u;
         } else if (u >= 0xDC00 && u <= 0xDFFF) {
-            appendUtf8(out, kReplacement);   // lone low surrogate
+            appendUtf8(out, kReplacement);
         } else {
             appendUtf8(out, u);
         }
@@ -206,18 +212,18 @@ void encodeUnits(CodecState& c, const std::u16string& units, std::string& out) {
 
 // --- TextDecode -------------------------------------------------------------
 
-// Appends the decoded `cp` to `out`, unless it is a byte order mark and the
-// first code point the codec has decoded.
+/// Appends the decoded code point `cp` to `out`, unless it is a byte order mark (U+FEFF) and the first code point the
+/// codec has decoded.
 void emitDecoded(CodecState& c, uint32_t cp, std::string& out) {
     if (!c.bomChecked) {
         c.bomChecked = true;
-        if (cp == 0xFEFF) return;   // leading BOM stripped
+        if (cp == 0xFEFF) return;
     }
     appendUtf8(out, cp);
 }
 
-// Decodes `in` onto `out`, continuing any sequence left unfinished by the
-// previous chunk and leaving an unfinished one in `c`.
+/// Decodes `in` and appends the text to `out` as UTF-8, continuing any sequence left unfinished by the previous chunk
+/// and leaving an unfinished one in `c`.
 void decodeBytes(CodecState& c, const std::string& in, std::string& out) {
     size_t i = 0;
     const size_t n = in.size();
@@ -246,8 +252,7 @@ void decodeBytes(CodecState& c, const std::string& in, std::string& out) {
             continue;
         }
         if (b < c.lower || b > c.upper) {
-            // Invalid continuation: replace the maximal subpart and
-            // reprocess this byte (do not advance).
+            // The bytes read so far become one U+FFFD. `i` does not advance, because `b` may start a new sequence.
             c.cp = 0;
             c.needed = 0;
             c.seen = 0;

@@ -11,10 +11,11 @@ namespace Eco::System {
 
 namespace {
 
-/// The failure reason of requests cut off by the connection closing or being aborted.
+/// The reason given with ECANCELED to late requests, and to reads and writes cut off by an abort. `socketFailureReason`
+/// recognises this exact text.
 constexpr const char* kSocketClosed = "socket closed";
 
-/// Posts `res` as the answer to read request `token` of channel `channelId`.
+/// Posts `res` as the answer to the read request `token` of channel `channelId`.
 void postRead(uint64_t channelId, uint64_t token, ChannelResult res) {
     res.channelId = channelId;
     res.token = token;
@@ -22,7 +23,7 @@ void postRead(uint64_t channelId, uint64_t token, ChannelResult res) {
     postChannelResult(std::move(res));
 }
 
-/// Posts the answer to close request `token` of channel `channelId`, with `err` and `reason`.
+/// Posts the answer to the close request `token` of channel `channelId`: `err`, which is 0 for success, and `reason`.
 void postClose(uint64_t channelId, uint64_t token, int err, const std::string& reason) {
     ChannelResult res;
     res.channelId = channelId;
@@ -33,8 +34,8 @@ void postClose(uint64_t channelId, uint64_t token, int err, const std::string& r
     postChannelResult(std::move(res));
 }
 
-/// Fills `r` with the answer to a late read: `eof` after the end of input, else the read error, else ECANCELED
-/// with "socket closed".
+/// Writes to `r` the answer to a late read for which nothing is buffered: `eof` if the end of input was seen, else the
+/// read error, else ECANCELED with "socket closed".
 void lateRead(const Conn& c, ChannelResult& r) {
     if (c.eofSeen()) {
         r.eof = true;
@@ -47,8 +48,8 @@ void lateRead(const Conn& c, ChannelResult& r) {
     }
 }
 
-/// Fills `r` with the error of a late write or close: the recorded write error unless the connection was
-/// aborted, else ECANCELED with "socket closed".
+/// Writes to `r` the error of a late write or close: the write error that the `Conn` recorded, or ECANCELED with
+/// "socket closed" if there is none or the connection was aborted.
 void lateWrite(const Conn& c, ChannelResult& r) {
     if (c.writeError() != 0 && !c.aborted()) {
         r.err = c.writeError();
@@ -64,7 +65,7 @@ void lateWrite(const Conn& c, ChannelResult& r) {
 // --- Read face -------------------------------------------------------------------
 
 void FaceProtocol::reqRead(Conn& c, uint64_t channelId, uint64_t token, size_t maxBytes) {
-    if (!buffered_.empty()) {   // bytes already read: served first, in order
+    if (!buffered_.empty()) {
         readReqs_.push_back(ReadReq{channelId, token, maxBytes});
         serveBuffered();
         return;
@@ -76,7 +77,7 @@ void FaceProtocol::reqRead(Conn& c, uint64_t channelId, uint64_t token, size_t m
         return;
     }
     readReqs_.push_back(ReadReq{channelId, token, maxBytes});
-    // Attempted at once: a TLS transport may hold decrypted bytes that no fd event announces.
+    // Reads at once: a TLS transport may hold decrypted bytes that no readiness event announces.
     c.updateInterest();
 }
 
@@ -97,7 +98,7 @@ void FaceProtocol::onData(Conn&, std::string_view bytes) {
     if (bytes.empty()) return;
     if (buffered_.empty() && !readReqs_.empty()) {
         size_t cap = readReqs_.front().max == 0 ? 1 : readReqs_.front().max;
-        if (bytes.size() <= cap) {   // the usual case: one read, one result
+        if (bytes.size() <= cap) {   // the usual case, answered without going through `buffered_`
             ReadReq rq = readReqs_.front();
             readReqs_.pop_front();
             ChannelResult res;
@@ -123,7 +124,7 @@ void FaceProtocol::onEof(Conn& c) {
 }
 
 void FaceProtocol::onError(Conn& c, int err, const std::string& code) {
-    if (code.rfind("write ", 0) == 0) {   // the writes already failed through `done`
+    if (code.rfind("write ", 0) == 0) {   // the direction is known only from the prefix
         checkDone(c);
         return;
     }
@@ -145,8 +146,6 @@ void FaceProtocol::failReads(int err, const std::string& reason) {
 
 void FaceProtocol::reqCloseRead(Conn& c, uint64_t channelId, uint64_t token) {
     if (!readDone_) {
-        // Closed before EOF: reading is abandoned, and the final close
-        // discards the unread input.
         readDone_ = true;
         failReads(ECANCELED, std::string());
     }
@@ -158,7 +157,7 @@ void FaceProtocol::reqCloseRead(Conn& c, uint64_t channelId, uint64_t token) {
 
 void FaceProtocol::readFaceShutdown(Conn& c) {
     failReads(ECANCELED, c.aborted() ? std::string(kSocketClosed) : std::string());
-    readDone_ = true;   // abandoned, no SHUT_RD
+    readDone_ = true;
     buffered_.clear();
     checkDone(c);
     c.updateInterest();
@@ -182,7 +181,7 @@ void FaceProtocol::reqWrite(Conn& c, uint64_t channelId, uint64_t token, std::st
     }
     ++writesInFlight_;
     size_t n = bytes.size();
-    Conn* cp = &c;   // the Conn owns this protocol (and keeps it while writes are queued)
+    Conn* cp = &c;   // outlives the callback, which it owns
     c.write(std::move(bytes), [this, cp, channelId, token, n](int err) {
         writeDone(*cp, channelId, token, n, err);
     });
@@ -225,7 +224,7 @@ void FaceProtocol::closeDone(Conn& c, int err) {
     closePending_ = false;
     writeFaceDone_ = true;
     if (err == 0 || c.aborted()) {
-        postClose(closeChannel_, closeToken_, 0, std::string());   // completes on abort
+        postClose(closeChannel_, closeToken_, 0, std::string());
     } else if (cancelling_) {
         postClose(closeChannel_, closeToken_, ECANCELED, std::string());
     } else {
@@ -237,18 +236,17 @@ void FaceProtocol::closeDone(Conn& c, int err) {
 void FaceProtocol::writeFaceShutdown(Conn& c) {
     cancelling_ = true;
     cancelReason_ = c.aborted() ? kSocketClosed : "";
-    c.cancelWrites(ECANCELED);   // the queued writes, then a pending close
+    c.cancelWrites(ECANCELED);   // answers the queued writes, then a pending close
     cancelling_ = false;
-    // A pending close-write is always completed by now: synchronously by `shutdownWrite` (closeDone) when nothing was
-    // queued, or by `cancelWrites` through failOutbound -> finishShutdown. The branch below is kept as a defence for
-    // builds without asserts.
+    // While a close is pending, the `Conn` holds its callback, and `cancelWrites` has just called every such callback.
+    // The branch below is a defence for builds without asserts.
     assert(!closePending_ && "cancelWrites completes a pending close via finishShutdown");
-    if (closePending_) {   // unreachable today (see the assert)
+    if (closePending_) {
         closePending_ = false;
         postClose(closeChannel_, closeToken_, ECANCELED, std::string());
     }
     writeFaceDone_ = true;
-    if (c.phase() == Conn::Phase::Open) c.shutdownWrite();   // FIN, best effort
+    if (c.phase() == Conn::Phase::Open) c.shutdownWrite();   // if a cancelled close has sent the FIN, does nothing
     checkDone(c);
     c.updateInterest();
 }
@@ -261,9 +259,9 @@ void FaceProtocol::onCloseAll(Conn& c) {
     buffered_.clear();
     cancelling_ = true;
     cancelReason_ = kSocketClosed;
-    c.cancelWrites(ECANCELED);   // writes "socket closed"; a pending close completes (err 0)
+    c.cancelWrites(ECANCELED);   // a pending close succeeds, because the connection is marked aborted
     cancelling_ = false;
-    if (closePending_) {
+    if (closePending_) {   // a defence, as in `writeFaceShutdown`
         closePending_ = false;
         postClose(closeChannel_, closeToken_, 0, std::string());
     }

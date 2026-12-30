@@ -1,26 +1,28 @@
 module Compiler.Type.Constrain.Typed.Module exposing (constrainWithIds, constrainWithIdsDetailed, constrainErased, constrainErasedWithWideInts)
 
 {-| The type checker needs one constraint for a whole module, and this module
-builds it, optionally recording which solver variable stands for each
-expression and pattern.
+builds it, optionally recording which solver variables stand for the module's
+expressions and patterns.
 
 A _constraint_ is the tree of type facts that `Compiler.Type.Solve` makes true;
 its constructors are described in `Compiler.Type.Type`. The _node-id record_ is
 the side table, kept in the type checker's state, that maps expression and
 pattern ids to solver variables so that types can be read back after solving;
-`Compiler.Type.Constrain.Typed.NodeIds` describes it. Each of the three entry
-points runs the same generator, inside `IO.withNodeIds`, and they differ only in
-whether that record is kept and how much of it is returned.
+`Compiler.Type.Constrain.Typed.NodeIds` describes it. The entry points run the
+same generator inside `IO.withNodeIds`. They differ in the record they start
+from, which decides what is recorded, and in how much of it they return.
 
-The shape of the tree follows from one fact: a top-level declaration can use
-the declarations before it, and the solver reports as the module's annotations
-the names in scope at the `CSaveTheEnvironment` leaf. So the declarations are
-nested in source order, the first outermost, and the leaf sits inside all of
-them. Ports wrap the declarations from outside, each bound in a `CLet` with its
-annotation's type variables as rigid variables. In an effect module the checks
-on `init`, `onEffects`, `onSelfMsg`, `cmdMap` and `subMap` sit inside the
-declarations, around the leaf, so that they can refer to them, and `command`
-and `subscription` are bound outside the declarations.
+The shape of the tree follows from two facts. A declaration can use the ones
+before it in `Can.Decls`, whose order need not be that of the source. And the
+solver reports as the module's annotations the names in scope at the
+`CSaveTheEnvironment` leaf. So the declarations are nested in the order of
+`Can.Decls`, the first outermost, and the leaf sits inside all of them. Ports
+wrap the declarations from outside, each bound in a `CLet` with its annotation's
+type variables as rigid variables. An effect module has checks on `init`,
+`onEffects` and `onSelfMsg`, and on `cmdMap`, `subMap` or both, depending on
+which effects it manages. They sit inside the declarations, around the leaf, so
+that they can refer to them. The names `command` and `subscription`, whichever
+the module has, are bound outside the declarations, so that these can use them.
 
 
 # Constraint Generation with ID Tracking
@@ -58,17 +60,14 @@ constrainWithIds canonical =
         |> IO.map (\( con, state ) -> ( con, state.mapping, state.schemeBinderVars ))
 
 
--- test hook: exposed for tests/Compiler/Type/Constrain/Typed/DeepSpineStackSafetyTest.elm
-
-
 {-| Returns the constraint for a module together with the whole node-id record,
 recording and `trackSynthetic` on.
 
-Beyond what `constrainWithIds` returns, the record carries `syntheticExprIds`,
-which only this entry point fills: the expressions given a placeholder variable
-rather than one their constraint produced, which lets a caller tell a
-placeholder from a real polymorphic variable. `Compiler.Type.Constrain.Typed.Expression` says which expressions
-get one.
+Of the entry points only this one fills `syntheticExprIds`: the ids of the
+expressions given a placeholder variable rather than one their constraint
+produced. With it a caller can tell a placeholder from a real polymorphic
+variable. `Compiler.Type.Constrain.Typed.Expression` says which expressions get
+one.
 
 -}
 constrainWithIdsDetailed : Can.Module -> IO ( Constraint, NodeIds.NodeIdState )
@@ -83,8 +82,9 @@ constrainWithIdsDetailed =
 {-| Returns the constraint for a module with recording off, for checking types
 without reading them back.
 
-The tree is not identical to the one `constrainWithIds` builds: the placeholder
-variables of `syntheticExprIds` are not made, but checking is equivalent.
+The tree is not identical to the one `constrainWithIds` builds, which also has
+the placeholder variables that `Compiler.Type.Constrain.Typed.Expression`
+describes. Each of those is only equated with the type expected of its node.
 
 -}
 constrainErased : Can.Module -> IO Constraint
@@ -111,9 +111,8 @@ constrainWithIdsDetailedFrom initState canonical =
     IO.withNodeIds initState (constrainModule canonical)
 
 
-{-| Builds the constraint for a module: its declarations, wrapped by its ports
-or by its effect manager's checks and bindings, as the module docstring
-describes.
+{-| Builds the constraint for a module from its declarations and its ports or
+effect manager, nested as the module docstring describes.
 -}
 constrainModule : Can.Module -> IO Constraint
 constrainModule (Can.Module canData) =
@@ -147,16 +146,21 @@ constrainModule (Can.Module canData) =
 -- ====== Declaration Constraints with ID Tracking ======
 
 
-{-| One top-level declaration of the canonical declaration list: a single
-definition, or a group of mutually recursive definitions.
+{-| One top-level declaration of the canonical declaration list.
+
+`Single` is a definition that is not recursive.
+
+`Rec` is a recursive group, as its first definition and the others. A definition
+that refers only to itself is a group with no others.
+
 -}
 type DeclItem
     = Single Can.Def
     | Rec Can.Def (List Can.Def)
 
 
-{-| Returns the declarations of `decls` as a list in source order, after those
-already in `acc` in reverse.
+{-| Returns the declarations of `decls` as a list in the same order, after those
+already in `acc`, which holds them in reverse.
 -}
 flattenDecls : Can.Decls -> List DeclItem -> List DeclItem
 flattenDecls decls acc =
@@ -313,8 +317,9 @@ letSubWithVars home tipe constraint =
 
 `init`, `onEffects` and `onSelfMsg` (at regions `r0`, `r1` and `r2`) must have
 the shapes `Platform` requires of them, with one state type shared by all three
-and one self-message type shared by `onEffects` and `onSelfMsg`. Inside those
-checks, `checkMapWithIds` adds the checks on `cmdMap` and `subMap`.
+and one self-message type shared by `onEffects` and `onSelfMsg`. Between those
+checks and the leaf come the ones `checkMapWithIds` adds, on `cmdMap`, `subMap`
+or both.
 
 -}
 constrainEffectsWithIds : ModuleName.Canonical -> A.Region -> A.Region -> A.Region -> Can.Manager -> IO Constraint
@@ -440,8 +445,10 @@ checkMapWithIds manager home vars effectCons =
                 |> IO.map (CLet [] vars Dict.empty effectCons)
 
 
-{-| Wraps `constraint` in a check that the local value `name` has the type of a
-map over the effect type `tipe`, polymorphic in both of its type variables.
+{-| Wraps `constraint` in a check that the type of the value `name` unifies with
+that of a map over the effect type `tipe`, `(a -> b) -> tipe a -> tipe b` with
+fresh flexible variables for `a` and `b`. Both are in the first list of the
+`CLet`, whose variables `Compiler.Type.Solve` requires to be generalized.
 -}
 checkMapHelperWithIds : Name -> ModuleName.Canonical -> Name -> Constraint -> IO Constraint
 checkMapHelperWithIds name home tipe constraint =

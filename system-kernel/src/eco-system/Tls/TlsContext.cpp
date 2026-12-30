@@ -1,8 +1,10 @@
 //===- TlsContext.cpp - OpenSSL contexts for Socket.Tls -------------------===//
 //
-// Nothing here touches the Elm heap, so the build functions can run on any worker thread. The two shared client
-// contexts (system and no-verification) are guarded by one mutex, which stays held while a missing one is built,
-// including the certificate file reads of the system context.
+// The two shared client contexts (system and no-verification) are guarded by one mutex, which stays held while a
+// missing one is built, including the certificate file reads of the system context.
+//
+// OpenSSL reports errors in a queue that belongs to the calling thread. Functions here whose failures are expected
+// clear it, so that a later error on the same thread is not mistaken for theirs.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,7 +33,8 @@ namespace {
 
 // --- Init and exit -------------------------------------------------------------
 
-/// Asks the IoReactor to quiesce, waiting at most 100 ms; registered by `ensureTlsInit` to run at exit.
+/// Asks the IoReactor to quiesce and waits at most 100 ms. `ensureTlsInit` registers it to run at exit. Whether the
+/// reactor stopped in time is ignored, so a handler call that runs for longer can still be using OpenSSL afterwards.
 void tlsQuiesce() {
     (void)IoReactor::instance().quiesce(100);
 }
@@ -48,7 +51,7 @@ void commonOptions(SSL_CTX* ctx) {
     (void)SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     uint64_t opts = SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION;
 #ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
-    opts |= SSL_OP_IGNORE_UNEXPECTED_EOF;   // a FIN without close_notify is Closed (as Node)
+    opts |= SSL_OP_IGNORE_UNEXPECTED_EOF;   // a cut connection looks like a clean end
 #endif
     (void)SSL_CTX_set_options(ctx, opts);
     (void)SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -68,8 +71,9 @@ bool storeEmpty(SSL_CTX* ctx) {
     return !objs || sk_X509_OBJECT_num(objs) == 0;
 }
 
-/// Builds a context for mode 0, SystemCertificates, or returns null and sets `err` if OpenSSL cannot allocate one.
-/// Failing to load certificates is not a failure here; it leaves a context whose handshakes fail verification.
+/// Builds a context for mode 0, SystemCertificates, or returns null and sets `err` if OpenSSL cannot create one.
+/// Failing to load certificates is not a failure here. If none are found, no certificate passes the context's
+/// verification.
 std::shared_ptr<ssl_ctx_st> makeSystemContext(TlsError& err) {
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
@@ -84,9 +88,9 @@ std::shared_ptr<ssl_ctx_st> makeSystemContext(TlsError& err) {
     if (file && !*file) file = nullptr;
     if (dir && !*dir) dir = nullptr;
     if (file || dir) {
-        // The environment overrides the defaults, each variable on its own, as OpenSSL's default paths do: the unset
-        // one keeps OpenSSL's default. The file and the directory are loaded by separate calls, so a file that fails
-        // to load does not stop the directory being added; results are discarded and the error queue cleared.
+        // The unset one keeps OpenSSL's default, so setting only `SSL_CERT_FILE` leaves the default directory's
+        // authorities trusted. The file and the directory are given in separate calls, so a file that fails to load
+        // does not stop the directory being added.
         if (!file) file = X509_get_default_cert_file();
         if (!dir) dir = X509_get_default_cert_dir();
         if (file && *file) (void)SSL_CTX_load_verify_locations(ctx, file, nullptr);
@@ -95,11 +99,13 @@ std::shared_ptr<ssl_ctx_st> makeSystemContext(TlsError& err) {
         ERR_clear_error();
         return owned;
     }
+    // OpenSSL reads the two variables itself here. One that is set but empty makes it skip that default.
     (void)SSL_CTX_set_default_verify_paths(ctx);
     ERR_clear_error();
     if (storeEmpty(ctx)) {
         // OpenSSL's built-in default paths may hold no bundle, as with a statically linked or Homebrew OpenSSL. A
-        // hashed default directory is read lazily and counts as empty here, so the probe adds a file beside it.
+        // hashed default directory is read lazily and counts as empty here, so the probe adds a file beside it. Only
+        // the first file that exists is tried, even if it does not load.
         static const char* const kProbe[] = {
             "/etc/ssl/certs/ca-certificates.crt",
             "/etc/pki/tls/certs/ca-bundle.crt",
@@ -118,9 +124,9 @@ std::shared_ptr<ssl_ctx_st> makeSystemContext(TlsError& err) {
     return owned;
 }
 
-/// Builds a context for mode 1, TrustedCertificates, that trusts only the certificates in `pem`, or returns null and
-/// sets `err`. Text outside the certificate blocks is skipped, and reading stops at the first block that cannot be
-/// read, as with Node's `ca` option and the JS backend's `_Tls_pemCertificates`.
+/// Builds a context for mode 1, TrustedCertificates, whose store holds only certificates from `pem`, or returns null
+/// and sets `err`. A block that is not a certificate is skipped if OpenSSL can decode its PEM encoding. A damaged block
+/// can end the reading, and that is an error only if no certificate came before it.
 std::shared_ptr<ssl_ctx_st> makeTrustedContext(const std::string& pem, TlsError& err) {
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
@@ -159,11 +165,12 @@ std::shared_ptr<ssl_ctx_st> makeTrustedContext(const std::string& pem, TlsError&
         ERR_clear_error();
         return nullptr;
     }
-    ERR_clear_error();   // the loop ends on a "no start line" error
+    ERR_clear_error();   // "no start line" at the end of the text, or the error of a block that cannot be read
     return owned;
 }
 
-/// Builds a context for mode 2, NoVerification, or returns null and sets `err`.
+/// Builds a context for mode 2, NoVerification, or returns null and sets `err`. With `SSL_VERIFY_NONE` a client's
+/// handshake goes on when the server's certificate fails verification.
 std::shared_ptr<ssl_ctx_st> makeNoVerifyContext(TlsError& err) {
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
@@ -209,7 +216,8 @@ bool alpnWire(const std::vector<std::string>& alpn, std::string& out, TlsError& 
     return true;
 }
 
-/// Returns whether `name` parses as an IPv4 or IPv6 address.
+/// Returns whether OpenSSL parses `name` as an IPv4 or IPv6 address. An IPv6 address in brackets or with a zone, such
+/// as `fe80::1%eth0`, does not count. `name` must not contain a NUL character.
 bool isIpLiteral(const std::string& name) {
     if (name.empty()) return false;
     ASN1_OCTET_STRING* ip = a2i_IPADDRESS(name.c_str());
@@ -223,8 +231,8 @@ bool isIpLiteral(const std::string& name) {
 
 /// Selects, as OpenSSL's ALPN select callback, the first protocol of the server's list that the client's offer `in`
 /// contains, pointing `out` into `in`. With no match it returns `SSL_TLSEXT_ERR_NOACK` if the `TlsServerConfig`
-/// that `arg` points to has `alpnNoAck`, else `SSL_TLSEXT_ERR_ALERT_FATAL`. A malformed entry ends the scan of the
-/// offer.
+/// that `arg` points to has `alpnNoAck`, else `SSL_TLSEXT_ERR_ALERT_FATAL`. An entry that runs past the end of the
+/// offer is not matched. OpenSSL does not call this for a client that offers nothing.
 int alpnSelect(SSL* /*ssl*/, const unsigned char** out, unsigned char* outlen,
                const unsigned char* in, unsigned int inlen, void* arg) {
     auto* cfg = static_cast<TlsServerConfig*>(arg);
@@ -248,7 +256,7 @@ int alpnSelect(SSL* /*ssl*/, const unsigned char** out, unsigned char* outlen,
     return SSL_TLSEXT_ERR_ALERT_FATAL;   // no_application_protocol (as Node)
 }
 
-/// The TLS 1.2 cipher suites allowed for HTTP/2: ECDHE key exchange with AEAD ciphers.
+/// The TLS 1.2 cipher suites a server accepts with `TlsServerMode::h2Ciphers`: ECDHE key exchange with AEAD ciphers.
 /// `SSL_CTX_set_cipher_list` does not affect TLS 1.3 suites.
 const char* const kH2Tls12Ciphers =
     "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
@@ -363,13 +371,15 @@ std::shared_ptr<TlsServerConfig> buildTlsServerConfig(const std::string& certifi
         err = tlsTakeError("ciphers");
         return nullptr;
     }
-    (void)SSL_CTX_set_num_tickets(ctx, 0);   // no session tickets: there is no session resumption
+    (void)SSL_CTX_set_num_tickets(ctx, 0);   // TLS 1.3 only: TLS 1.2 tickets are still sent
 
     BIO* bio = BIO_new_mem_buf(certificateChain.data(), static_cast<int>(certificateChain.size()));
     if (!bio) {
         err = tlsTakeError("certificateChain");
         return nullptr;
     }
+    // The null callbacks below select OpenSSL's own, which asks for a pass phrase if a PEM block is encrypted. It uses
+    // the terminal, or standard input if there is none.
     X509* leaf = PEM_read_bio_X509_AUX(bio, nullptr, nullptr, nullptr);
     if (!leaf) {
         BIO_free(bio);
@@ -394,7 +404,7 @@ std::shared_ptr<TlsServerConfig> buildTlsServerConfig(const std::string& certifi
         }
     }
     BIO_free(bio);
-    ERR_clear_error();   // the loop ends on a "no start line" error
+    ERR_clear_error();   // "no start line" at the end of the text, or the error of a block that cannot be read
 
     BIO* kbio = BIO_new_mem_buf(privateKey.data(), static_cast<int>(privateKey.size()));
     if (!kbio) {

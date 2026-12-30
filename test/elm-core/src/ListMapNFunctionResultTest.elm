@@ -1,18 +1,12 @@
 module ListMapNFunctionResultTest exposing (main)
 
-{-| `List.map2` and `List.map3` with a function whose result is itself a
-function (`\a b -> \c -> a + b + c`), each result then applied, and
-`Array.initialize` with such a function.
+{-| `List.map2`, `List.map3` and `Array.initialize` with a function whose result is itself a
+function (`\a b -> \c -> a + b + c`), each result then applied.
 
-## eco
-
-The compiler merges `\a b -> \c -> ...` into one closure of three parameters,
-so the kernel's call with two (or one) arguments is a partial application: its
-result is a function value, which is boxed whatever kind the closure returns
-once saturated. Before the fix the kernels asked for the closure's saturated
-result kind (Int) and `eco_apply_closure_eval` aborted on the under-saturated
-apply (plans/constructor-representation-followups.md §9, found by
-ArrayGetPrimitiveTest).
+The compiler merges `\a b -> \c -> ...` into one closure of three parameters, so a kernel's call
+with two (or one) arguments is a partial application: its result is a function value, which is boxed
+whatever kind the closure returns once saturated. A kernel that asked such a call for the closure's
+saturated result kind (Int) would abort the program.
 
 -}
 

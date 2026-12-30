@@ -8,16 +8,18 @@ A function's arguments and result are values, and each value has some number of
 _heap positions_: the string, list, tuple, record, custom-type value, closure or
 `CEcoValue` type variable inside its type, counted in pre-order (the container
 before its contents). Scalars (`Int`, `Float`, `Bool`, `Char`, unit and number
-type variables) have none. A borrow signature gives each heap position of each
-parameter and of the result an access mode, as `Compiler.MonoOpt.Borrow.Mode`
-describes, and says which parameters each result position may alias.
+type variables) have none. A custom type has positions for itself and its type
+arguments but none for its constructors' fields, and a function type has one,
+for the closure. A borrow signature gives each heap position of each parameter
+and of the result an access mode, as `Compiler.MonoOpt.Borrow.Mode` describes,
+and says which parameters a result position may alias.
 
-A signature holds only types and modes, not the resource variables of the
-analysis that produced it. Modes are matched to positions by index alone. That
-works because the types paired at a call are ground and equal, so building
-fresh resources from the stored `shape` at a call site, with
-`Compiler.MonoOpt.Borrow.Rty`, numbers the positions in the same order as when
-the signature was read back.
+A signature does not mention the resource variables that
+`Compiler.MonoOpt.Borrow.Rty` numbers positions with during an analysis. Modes
+are matched to positions by index alone: `Compiler.MonoOpt.Borrow.Constrain`
+pairs the mode at index `i` with the `i`-th resource of the argument or result
+at a call. That is right only when the two types have the same positions, and
+nothing checks that they do.
 
 Reading a signature back from a solved analysis is done in
 `Compiler.MonoOpt.Borrow`, not here: `Constrain` imports this module and
@@ -48,8 +50,8 @@ type alias ResPos =
 {-| The access modes of one value in a signature: its type, and one mode per
 heap position of that type.
 
-`shape` is a ground type. `modes` is indexed by `ResPos`, and its length is
-expected to equal the type's number of heap positions; nothing checks this.
+`shape` is the type. `modes` is indexed by `ResPos`, and its length is expected
+to equal the type's number of heap positions; nothing checks this.
 
 -}
 type alias SigTy =
@@ -62,8 +64,8 @@ type alias SigTy =
 the modes of the result, and which parameters the result may alias.
 
 Each entry of `resultLts` pairs a position of the result with the indices of the
-parameters that position may alias. A result position with no entry aliases no
-parameter.
+parameters that position may alias. A position with no entry is taken to alias
+no parameter. A position may have more than one entry.
 
 -}
 type alias BorrowSig =
@@ -169,9 +171,8 @@ allOwnedSig paramTys resultTy =
 
 Modes are compared position by position, and the number of parameters must
 match. Shapes are not compared. `resultLts` is compared as a mapping from
-result position to parameter set, in any order; a list that repeats a position
-can make two lists that agree as mappings compare unequal, because their
-lengths differ.
+result position to parameter set, in any order. The answer can be wrong, either
+way, when a list has more than one entry for a position.
 
 -}
 sigEq : BorrowSig -> BorrowSig -> Bool

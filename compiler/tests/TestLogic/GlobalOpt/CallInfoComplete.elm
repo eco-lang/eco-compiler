@@ -9,8 +9,8 @@ optimizer has run, without generating any code.
 A _staged_ call (one whose `callModel` is `StageCurried`) applies a function
 value that takes its arguments in stages, each stage a group of parameters.
 Its `CallInfo`, as `Compiler.IR.Mono` defines it, records the
-callee's _stage arities_ (`stageArities`, the parameter count of each stage),
-the arity the global optimizer records for the callee value at this call
+_stage arities_ of the callee's type (`stageArities`, the parameter count of each
+stage), the arity the global optimizer records for the callee value at this call
 (`initialRemaining`), which is 0 when it has found no producer for the callee,
 and whether the call supplies exactly that many arguments
 (`isSingleStageSaturated`).

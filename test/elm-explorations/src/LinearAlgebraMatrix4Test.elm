@@ -1,11 +1,16 @@
 module LinearAlgebraMatrix4Test exposing (main)
 
-{-| Every function of elm-explorations/linear-algebra's `Math.Matrix4` except the three that call
-sin, cos or tan (LinearAlgebraTrigTest): identity, mul, mulAffine, transpose, inverse (`Just`, and
-`Nothing` for a singular matrix and for one whose determinant is -0), inverseOrthonormal, the
-make/scale/translate families, makeLookAt, makeBasis, transform, and the toRecord/fromRecord round
-trip. A Mat4 prints as its 16 numbers in column-major order (`{ 0 = m11, 1 = m21, ... }`). The
-expected output is stock Elm's.
+{-| The functions of elm-explorations/linear-algebra's `Math.Matrix4` give the same numbers as in
+stock Elm, to the last digit. The three that call sin, cos or tan are left to
+`LinearAlgebraTrigTest`.
+
+It calls `identity`, `mul`, `mulAffine`, `transpose`, `inverse` (`Just`, and `Nothing` for a
+singular matrix and for one whose determinant is -0), `inverseOrthonormal`, the make, scale and
+translate families, `makeLookAt`, `makeBasis`, `transform`, and the `toRecord`/`fromRecord` round
+trip. The last two checks log `1 / x`, which shows whether an element is -0.
+
+A Mat4 prints as its 16 numbers in column-major order (`{ 0 = m11, 1 = m21, ... }`). The expected
+output is stock Elm's.
 
 -}
 
@@ -47,6 +52,9 @@ import Math.Matrix4 as M4 exposing (Mat4)
 import Math.Vector3 as V3 exposing (vec3)
 
 
+{-| An invertible matrix with no zero element. It is neither orthonormal nor affine, as its bottom
+row is not 0 0 0 1, so `mulAffine` and `inverseOrthonormal` are checked by their formulas on it.
+-}
 m : Mat4
 m =
     M4.fromRecord
@@ -57,6 +65,8 @@ m =
         }
 
 
+{-| An affine matrix, the right operand where `m` is multiplied by another matrix.
+-}
 n : Mat4
 n =
     M4.fromRecord
@@ -67,6 +77,8 @@ n =
         }
 
 
+{-| A matrix whose second column is twice its first, so it has no inverse.
+-}
 singular : Mat4
 singular =
     M4.fromRecord
@@ -77,8 +89,8 @@ singular =
         }
 
 
-{-| A matrix whose determinant is -0 (`-1 * 0 + -1 * 0 + ...`): `inverse` gives `Nothing`, since
-`-0 === 0`.
+{-| A matrix whose determinant comes out as -0 (`-1 * 0 + -1 * 0 + ...`): `inverse` gives
+`Nothing`, since `-0 === 0`.
 -}
 negZeroDet : Mat4
 negZeroDet =
@@ -90,24 +102,31 @@ negZeroDet =
         }
 
 
+{-| A vector for the functions that take one, with elements that are exact in binary.
+-}
 a : V3.Vec3
 a =
     vec3 1.5 -2.25 3.125
 
 
+{-| A second vector, not parallel to `a`.
+-}
 b : V3.Vec3
 b =
     vec3 0.1 0.7 -0.3
 
 
+{-| A third vector: the up direction for `makeLookAt` and the third axis for `makeBasis`.
+-}
 c : V3.Vec3
 c =
     vec3 0.2 1 0.1
 
 
-{-| The 16 fields of a Mat4 record in row-major order (m11, m12, ..., m44). `Debug.toString` of the
-record itself prints the fields in JavaScript's insertion order under Elm and in field-name order
-natively (test/eco-divergence/src/LinearAlgebraRecordOrderTest.elm).
+{-| Returns the 16 fields of a Mat4's record in row-major order (m11, m12, ..., m44). The record
+itself is not printed, because `Debug.toString` shows its fields in JavaScript's insertion order
+under Elm and in field-name order natively, which
+`test/eco-divergence/src/LinearAlgebraRecordOrderTest.elm` covers.
 -}
 rowMajor : Mat4 -> List Float
 rowMajor mat =
@@ -127,6 +146,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

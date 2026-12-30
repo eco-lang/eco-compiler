@@ -1,15 +1,18 @@
 module IndexedTest exposing (suite)
 
-{-| `Test.Indexed` (plans/eco-0.3.0-elm-explorations-10-eco-test-package-and-worker.md §2, step 1): labels, sizes,
-the empty suite, and that running index `i` alone (`Test.concat [ testAt i ]`, as eco-test's worker does) gives
-the same labels and the same fuzz seed as running it inside `toTest` after other tests (as elm-test-rs does).
+{-| Tests of `Test.Indexed`: labels, sizes, the empty suite, and that running index `i` alone gives
+the same labels and the same fuzz seed as running it inside `toTest` after other tests. eco-test's
+worker does the first (`Test.concat [ testAt i ]`), and a runner that does not know indexed suites,
+such as elm-test-rs, does the second. If they differed, eco-test's JavaScript workers would fuzz a
+test with other inputs than elm-test-rs does under the same seed.
 
-Seeds are compared through a fuzz test that fails on a sparse, seed-dependent set of inputs: the input it
-reports (`given`, after shrinking to a local minimum) depends on where the fuzzer started, so equal `given`
-texts mean equal seeds. A run under another seed is checked to report a different input, so the comparison can
-tell seeds apart.
+Seeds are compared through a fuzz test that fails on a sparse set of inputs. The input it reports
+(`given`, after shrinking to a local minimum) depends on where the fuzzer started, so equal `given`
+texts are taken to mean equal seeds. A run under another seed is checked to report other inputs, so
+the comparison can tell seeds apart.
 
 Runs under stock Elm: `elm-test-rs --project eco-test/package`.
+
 -}
 
 import Expect exposing (Expectation)
@@ -20,6 +23,8 @@ import Test.Indexed as Indexed exposing (IndexedSuite)
 import Test.Runner
 
 
+{-| A suite of five passing tests, for the tests of labels and sizes.
+-}
 squares : IndexedSuite
 squares =
     Indexed.indexed "squares" 5
@@ -44,6 +49,8 @@ sparse =
         )
 
 
+{-| Returns whether `m` is `Nothing`.
+-}
 isNothing : Maybe a -> Bool
 isNothing m =
     case m of
@@ -54,7 +61,8 @@ isNothing m =
             False
 
 
-{-| The labels and the `given` texts of every runner of `test` under `seed`, innermost label first.
+{-| Returns the labels of every runner of `t` under `seed`, innermost first, each with the `given`
+texts of its failures. An invalid test has no runners here.
 -}
 outcomes : Int -> Test -> List ( List String, List (Maybe String) )
 outcomes seed t =
@@ -84,6 +92,9 @@ outcomes seed t =
         runners
 
 
+{-| Returns the outcomes of index `i` run by itself, as eco-test's worker runs it, or `[]` when `i`
+is outside the suite.
+-}
 alone : Int -> IndexedSuite -> Int -> List ( List String, List (Maybe String) )
 alone seed s i =
     case Indexed.testAt i s of
@@ -94,7 +105,8 @@ alone seed s i =
             []
 
 
-{-| The runners of index `i` when the whole suite runs after a plain test, found by their labels.
+{-| Returns the outcomes of index `i` when the whole suite runs after a plain test, found by their
+labels.
 -}
 inRoot : Int -> IndexedSuite -> Int -> List ( List String, List (Maybe String) )
 inRoot seed s i =
@@ -102,6 +114,8 @@ inRoot seed s i =
         |> List.filter (\( labels, _ ) -> List.reverse labels |> List.head |> (==) (Just (Indexed.label i s)))
 
 
+{-| The tests of labels, sizes, `testAt` and `toTest`, then those of the seeds.
+-}
 suite : Test
 suite =
     describe "Test.Indexed"

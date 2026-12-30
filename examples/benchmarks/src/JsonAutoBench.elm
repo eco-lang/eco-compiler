@@ -1,13 +1,24 @@
 module JsonAutoBench exposing (decodeHandwritten, decodeText, encodeHandwritten, encodeText, roundTrip)
 
-{-| eco/system's `Json.Auto` against handwritten JSON code, on dc-json-list-map5's 20,000 rows
-(plans/json-value-native-representation.md, steps 5-6 exit): `roundTrip` encodes the rows with
-`Json.Auto.encode` and decodes them back with `Json.Auto.decoder` (a view of its own type comes back at
-once, so the cost doesn't grow with the rows); `encodeText` writes the rows' view as text, `encodeHandwritten`
-the same rows with a handwritten encoder; `decodeText` decodes the rows' text with `Json.Auto.decoder`, which
-jr-rows-decode does with a handwritten decoder; `decodeHandwritten` decodes the rows' view with that handwritten
-decoder, which reads the view in place (step 7.3; jr-rows-decode-value does it on a parsed Value). Each workload
-checks its own result. Native only.
+{-| Times `Json.Auto` against handwritten JSON code on the same 20,000 rows. `Json.Auto`, from
+eco/experimental, turns a value of almost any type into a `Json.Encode.Value` and back without an
+encoder or a decoder written for that type. It does not work in a JavaScript build, and neither do
+the workloads here that use it.
+
+The rows hold the same data as the JSON text `DirectCallKernels.rowsJson`.
+
+  - `roundTrip` (ja-roundtrip): `Json.Auto.encode`, then `Json.Auto.decoder` on the `Value` it gave,
+    without going through text.
+  - `encodeText` (ja-encode-text) and `encodeHandwritten` (ja-encode-handwritten): the rows written
+    as JSON text, from the `Value` of `Json.Auto.encode` and from that of a handwritten encoder.
+  - `decodeText` (ja-decode-text): the JSON text decoded with `Json.Auto.decoder`.
+    `JsonPhases.rowsDecode` decodes it with a handwritten decoder.
+  - `decodeHandwritten` (ja-decode-handwritten): the `Value` of `Json.Auto.encode` decoded with a
+    handwritten decoder. `JsonPhases.rowsDecodeValue` does the same with a `Value` parsed from text.
+
+A workload takes a number of rounds and returns whether its checks passed. It stops at the first
+round that fails.
+
 -}
 
 import DirectCallKernels exposing (rowCount, rowDecoder, rowsJson, triangle)
@@ -16,10 +27,15 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 
 
+{-| One row, with the fields that `DirectCallKernels.rowDecoder` decodes.
+-}
 type alias Row =
     { id : Int, name : String, score : Float, active : Bool, tag : String }
 
 
+{-| The `rowCount` rows that the workloads encode. The `id` of a row is its position, with 0
+for the first.
+-}
 rows : List Row
 rows =
     List.map
@@ -34,23 +50,34 @@ rows =
         (List.range 0 (rowCount - 1))
 
 
+{-| Returns the sum of the ids. For `rows` it is `triangle rowCount`.
+-}
 idSum : List Row -> Int
 idSum =
     List.foldl (\r acc -> acc + r.id) 0
 
 
+{-| Decodes a `Value` to rows with `Json.Auto.decoder`.
+-}
 decodeRows : Encode.Value -> Result Decode.Error (List Row)
 decodeRows v =
     Decode.decodeValue Json.Auto.decoder v
 
 
+{-| Decodes JSON text to rows with `Json.Auto.decoder`.
+-}
 decodeRowsText : String -> Result Decode.Error (List Row)
 decodeRowsText s =
     Decode.decodeString Json.Auto.decoder s
 
 
-{-| Checks the first row only: summing the 20,000 ids would cost more than the round trip it checks. The
-whole list is checked once.
+{-| Encodes `rows` with `Json.Auto.encode` and decodes the result with `Json.Auto.decoder`, once and
+then `size` times more.
+
+The first round trip is checked by the sum of the ids. The others are checked by their first row
+only: a `Value` decoded at the type it was encoded from comes back without being converted, so
+adding up the ids would cost more than the round trip.
+
 -}
 roundTrip : Int -> Bool
 roundTrip size =
@@ -59,11 +86,17 @@ roundTrip size =
             (List.range 1 size)
 
 
+{-| Writes `rows` as JSON text `size` times, through `Json.Auto.encode`. It checks only that the
+text has more than 40 characters per row.
+-}
 encodeText : Int -> Bool
 encodeText size =
     List.all (\_ -> String.length (Encode.encode 0 (Json.Auto.encode rows)) > rowCount * 40) (List.range 1 size)
 
 
+{-| Encodes one row by hand, with the fields in alphabetical order, which is the order `Json.Auto`
+puts them in.
+-}
 encodeRow : Row -> Encode.Value
 encodeRow r =
     Encode.object
@@ -75,16 +108,25 @@ encodeRow r =
         ]
 
 
+{-| Writes `rows` as JSON text `size` times, through `encodeRow`. It checks only that the text has
+more than 40 characters per row.
+-}
 encodeHandwritten : Int -> Bool
 encodeHandwritten size =
     List.all (\_ -> String.length (Encode.encode 0 (Encode.list encodeRow rows)) > rowCount * 40) (List.range 1 size)
 
 
+{-| Decodes `rowsJson` with `Json.Auto.decoder` `size` times, and checks the sum of the ids each
+time.
+-}
 decodeText : Int -> Bool
 decodeText size =
     List.all (\_ -> Result.map idSum (decodeRowsText rowsJson) == Ok (triangle rowCount)) (List.range 1 size)
 
 
+{-| Encodes `rows` once with `Json.Auto.encode`, decodes the result with `rowDecoder` `size` times,
+and checks the sum of the ids each time.
+-}
 decodeHandwritten : Int -> Bool
 decodeHandwritten size =
     let

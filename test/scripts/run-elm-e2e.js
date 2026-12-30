@@ -16,7 +16,7 @@
 //
 // Projects (default: all, in this order; projectSpecs below) — the E2E projects that use only
 // stock elm/* packages (not elm-http, which needs eco/kernel, nor eco-system / eco-kernel):
-//   elm, elm-core, elm-bytes, elm-json, elm-parser, elm-regex, elm-time, elm-url, elm-html,
+//   elm, elm-core, elm-bytes, elm-json, elm-parser, elm-regex, elm-time, elm-url, elm-random, elm-html,
 //   elm-compile-errors, eco's own valid-Elm suites (eco-mlir, eco-elm, eco-elm-*), and
 //   elm-explorations (the elm-explorations/* packages; their expected output is recorded here)
 //   elm-conformance  as in run-js-e2e.js: compiled programs get the mode guard (patchModeGuard),
@@ -423,7 +423,7 @@ function extractFlags(content) {
 // differs from --optimize throws (patchModeGuard); `allowSkip: false` makes a skip a failure.
 function projectSpecs(repo) {
     const plain = ['elm', 'elm-core', 'elm-bytes', 'elm-json', 'elm-parser', 'elm-regex', 'elm-time',
-        'elm-url', 'elm-html', 'elm-compile-errors',
+        'elm-url', 'elm-random', 'elm-html', 'elm-compile-errors',
         // eco's own tests: valid Elm, so stock Elm must run them too (CHECK-MLIR lines are skipped).
         'eco-mlir', 'eco-elm', 'eco-elm-bytes', 'eco-elm-core', 'eco-elm-json', 'eco-elm-regex', 'eco-elm-conformance',
         // The elm-explorations packages (registry packages, downloaded into this runner's ELM_HOME).

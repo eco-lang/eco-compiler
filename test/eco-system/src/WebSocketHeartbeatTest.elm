@@ -1,13 +1,25 @@
 module WebSocketHeartbeatTest exposing (main)
 
-{-| Heartbeat and ping (plans/eco-system-websockets.md §4 WS4, W5, Appendix D.6), with a heartbeat
-of 100 ms / 200 ms: a raw server that stops answering gets a ping, then a Close 1001, and the
-client reports `Abnormal` (its readable fails "heartbeat ETIMEDOUT"); `ping` measures a round
-trip, and fails `ECANCELED` once the connection is closed; a frame that trickles in for longer
-than interval + timeout keeps the connection alive (liveness is counted in bytes); and a client
-that does not read for 3.5 s while over 1 024 messages wait (reading paused) does not time out.
-That case has its own 1 s / 2 s heartbeat: with 100 ms / 200 ms, draining the 1 100 messages on a
-loaded host could outlast the 300 ms window; the pause still outlasts interval + timeout.
+{-| A WebSocket's heartbeat must fail a connection whose peer has gone silent, and must not fail one
+that is merely slow or that the program is not reading. `WebSocket.Heartbeat` states the rules.
+
+The four cases run one after the other over one listener. All but `pingCase` have a peer written by
+hand over a raw TCP connection.
+
+  - `silentPeer`: a peer that never answers gets a ping, then a Close 1001. The client's reads fail
+    with "heartbeat ETIMEDOUT" and its close is reported as `Abnormal`.
+  - `pingCase`: `WebSocket.ping` gives a round trip time, and is `Cancelled` once the connection is
+    closed.
+  - `trickle`: a frame that arrives in pieces for longer than interval + timeout keeps the
+    connection alive, because any byte received counts, not only a whole frame.
+  - `backpressure`: a client that reads nothing for 3.5 s while more than 1,024 messages wait, which
+    makes the connection stop reading, does not time out.
+
+The heartbeat, as interval / timeout, is 100 ms / 200 ms (`fast`) in `silentPeer` and `trickle`, and
+1 s / 2 s (`slow`) in `backpressure`; `pingCase` keeps the default one. With the short one, draining
+the 1,100 messages of `backpressure` on a loaded host could outlast the 300 ms window. The 3.5 s
+pause still outlasts interval + timeout.
+
 -}
 
 -- CHECK: silent peer: Failed: heartbeat ETIMEDOUT | Abnormal "" clean False | raw ping 8 | close 1001 ""
@@ -32,16 +44,23 @@ main =
     H.program run
 
 
+{-| Sets a heartbeat short enough to time out quickly.
+-}
 fast : WebSocket.ConnectOptions -> WebSocket.ConnectOptions
 fast o =
     { o | heartbeat = Just { interval = 100, timeout = 200 } }
 
 
+{-| Sets the longer heartbeat of `backpressure`, for the reason the module documentation gives.
+-}
 slow : WebSocket.ConnectOptions -> WebSocket.ConnectOptions
 slow o =
     { o | heartbeat = Just { interval = 1000, timeout = 2000 } }
 
 
+{-| Connects to a raw server that accepts the upgrade and then only reads. Reports how the client's
+reads ended, its close information, and the frames the server received.
+-}
 silentPeer : Socket.Listener -> Task String String
 silentPeer listener =
     H.async
@@ -70,6 +89,9 @@ silentPeer listener =
             )
 
 
+{-| Pings an echo server, closes the connection and pings again. Reports whether the first round
+trip took less than 5 seconds, and how the second ping failed.
+-}
 pingCase : Socket.Listener -> Task String String
 pingCase listener =
     H.async (W.acceptOne listener |> Task.andThen W.echo)
@@ -93,6 +115,9 @@ pingCase listener =
             )
 
 
+{-| Connects to a raw server that sends one 12,000 byte message in pieces of 1,000 bytes, 50 ms
+apart, then a Close. Reports the messages the client read and its close information.
+-}
 trickle : Socket.Listener -> Task String String
 trickle listener =
     let
@@ -133,6 +158,8 @@ trickle listener =
             )
 
 
+{-| Splits `list` into lists of `n` elements, the last of which may be shorter.
+-}
 chunk : Int -> List a -> List (List a)
 chunk n list =
     if List.isEmpty list then
@@ -142,6 +169,9 @@ chunk n list =
         List.take n list :: chunk n (List.drop n list)
 
 
+{-| Connects to a raw server that sends 1,100 messages at once, and reads them only after 3.5 s.
+Reports how many were read, whether the server received a Close 1001, and the close information.
+-}
 backpressure : Socket.Listener -> Task String String
 backpressure listener =
     let
@@ -182,6 +212,8 @@ backpressure listener =
             )
 
 
+{-| Runs the four cases in order over one listener and returns their lines.
+-}
 run : a -> Task String (List String)
 run _ =
     H.socketErr H.listenLocal
@@ -193,6 +225,9 @@ run _ =
             )
 
 
+{-| Runs the tasks one after the other and returns their results in order, stopping at the first
+failure.
+-}
 sequence : List (Task String String) -> Task String (List String)
 sequence tasks =
     case tasks of

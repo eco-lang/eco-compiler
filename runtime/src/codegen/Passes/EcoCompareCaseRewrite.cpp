@@ -1,56 +1,46 @@
 //===- EcoCompareCaseRewrite.cpp - compare -> branch peephole -------------===//
 //
-// A pass that removes the `Order` value at sites where a comparison's result is
-// only branched on, so the value is never built.
+// `case compare a b of LT -> ...; EQ -> ...; GT -> ...` needs to know how `a` and `b` are ordered, but not the `Order`
+// value that `compare` returns. This pass rewrites such code to branch on the comparison directly, so that the value is
+// never built.
 //
-// Elm's `case compare a b of LT -> ...; EQ -> ...; GT -> ...` reaches this pass
-// as a three-way compare that produces an `Order` (`eco.int.cmp_order`,
-// `eco.float.cmp_order`, `eco.char.cmp_order`, `eco.string.cmp_order`, or a
-// call to `Elm_Kernel_Utils_compare` for boxed values), followed by an
-// `eco.case` of kind "ctor" on that value:
+// The code reaches the pass as two ops. The first, the producer, is a three-way compare that gives an `Order`:
+// `eco.int.cmp_order`, `eco.float.cmp_order`, `eco.char.cmp_order`, `eco.string.cmp_order`, or a call to
+// `Elm_Kernel_Utils_compare`, which compares values of any comparable type. The compiler also compares many tuples and
+// lists inline, and turns the sign it finds into an `Order` with an `eco.int.cmp_order` against 0. The second is an
+// `eco.case` of kind "ctor", which branches on the constructor tag:
 //
 //     %o   = eco.int.cmp_order %a, %b
 //     %r:N = eco.case %o : !eco.value [0, 1, 2] {case_kind = "ctor"}
 //              { LT }, { EQ }, { GT }
 //
-// Building the `Order` costs a runtime call (`eco_order_from_sign`, from
-// `emitOrderSelect` in EcoToLLVMArith, for Int, Float and Char;
-// `eco_string_cmp_order` for strings; the boxed compare is itself a kernel
-// call), and the case then reads its tag back.
-// This pass replaces the pair with two tests feeding nested Bool cases:
+// Lowered as it stands, the pair makes at least one runtime call to get the `Order`, and then reads the tag back from
+// it. The pass replaces it with two tests and nested Bool cases:
 //
 //     %isLt = <lt test>
+//     %isGt = <gt test>
 //     %r:N  = eco.case %isLt : i1 [1, 0] {case_kind = "bool"}
 //               { LT }
-//               { %isGt = <gt test>
-//                 %q:N  = eco.case %isGt : i1 [1, 0] {case_kind = "bool"}
-//                           { GT }
-//                           { EQ }
+//               { %q:N = eco.case %isGt : i1 [1, 0] {case_kind = "bool"}
+//                          { GT }
+//                          { EQ }
 //                 eco.yield %q }
 //
-// The tag numbers are LT = 0, EQ = 1, GT = 2. Nothing in this file checks them;
-// they must agree with the constructor ids the compiler gives `Basics.Order`
-// and with the `Order` constants in elm-kernel's Utils.cpp.
+// EQ is what remains when both tests fail, so the two tests alone must agree with the order the producer gives:
 //
-// EQ is the final else, not a third test. For Float the tests are Float's total
-// order (CGEN_086), as `eco.float.cmp_order`'s lowering computes it: LT is `a < b`
-// or (`b` NaN and `a` not), GT is `a > b` or (`a` NaN and `b` not), so two NaNs,
-// like two equal numbers, take the EQ branch. The two must change together.
+//   - Int and Char use their own less-than and greater-than ops.
+//   - Float uses the total order of `compare`, in which NaN equals NaN and is above every number, and -0 equals +0. The
+//     Float less-than and greater-than ops are false for NaN, so each test has a second part for it. The lowering of
+//     `eco.float.cmp_order` in EcoToLLVMArith.cpp makes the same tests, and the two must change together.
+//   - Strings, and values compared by the kernel call, use a three-way compare that returns an i64 instead of an
+//     `Order`: `eco.string.cmp3`, or a call to `Elm_Kernel_Utils_cmp3`. Only the sign of that number means anything,
+//     so it is tested against 0 and never against -1 or 1.
 //
-// Strings and boxed values are tested by sign: `eco.string.cmp3` or a call to
-// `Elm_Kernel_Utils_cmp3` returns an i64 whose sign is the order, and the tests
-// are `< 0` and `> 0`, never a comparison with -1 or 1. The pass declares
-// `Elm_Kernel_Utils_cmp3` itself when it first needs it, so it must run before
-// the pass from `createUndefinedFunctionPass`, which rejects calls to
-// undeclared functions.
+// A pair is rewritten only if the case is the one use of the `Order`, has exactly one alternative for each of the three
+// tags, and has no aggregate result. Any other producer is left alone.
 //
-// A site is rewritten only when the producer's result has a single use, that
-// use is operand 0 of a "ctor" case with three alternatives whose tags are a
-// permutation of 0, 1 and 2, and every result type of the case is
-// `!eco.value`, an integer, an index or a float. Every other producer is left
-// alone. `ECO_CMPCASE` set to exactly `0` disables the pass; any other
-// non-empty value prints one census line to stderr with the counts of
-// rewritten and skipped producers.
+// `ECO_CMPCASE` set to a non-empty value other than `0` makes the pass print a line to stderr with the number of
+// producers it rewrote and the number it left.
 //
 //===----------------------------------------------------------------------===//
 
@@ -74,14 +64,13 @@ using namespace ::eco;
 
 namespace {
 
-/**
- * The constructor tags of `Basics.Order`. They must match the compiler's
- * constructor ids and Utils.cpp's `Order` constants; nothing here checks that.
- */
+/// The constructor tags of `Basics.Order`, which follow the order in which the type declares its constructors. They
+/// must equal the tags the compiler gives them and the `ORDER_` constants in elm-kernel's Utils.cpp. Nothing in this
+/// file checks that.
 enum : int64_t { kOrderLT = 0, kOrderEQ = 1, kOrderGT = 2 };
 
-// Returns whether the pass runs: true unless `ECO_CMPCASE` is exactly `0`.
-// The variable is read once per process.
+/// Returns whether the pass is to run: true unless `ECO_CMPCASE` is exactly `0`. The variable is read at the first
+/// call, and the answer is kept for the rest of the process.
 bool cmpCaseEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_CMPCASE");
@@ -90,24 +79,21 @@ bool cmpCaseEnabled() {
     return on;
 }
 
-// Returns whether `ECO_CMPCASE` is set to a non-empty value, which asks for
-// the census line. The variable is read on every call.
+/// Returns whether `ECO_CMPCASE` is set to a non-empty value, `0` included, which asks for the line of counts. Unlike
+/// `cmpCaseEnabled`, it reads the variable at each call.
 bool cmpCaseNamed() {
     const char *e = ::getenv("ECO_CMPCASE");
     return e && *e;
 }
 
-/**
- * The kind of comparison that produced an `Order` value, which decides the
- * tests that replace it.
- */
+/// The kind of comparison that produced an `Order`, which decides the tests that replace it. `BoxedKernel` is a call to
+/// `Elm_Kernel_Utils_compare`.
 enum class ProducerKind { Int, Float, Char, String, BoxedKernel };
 
-/**
- * An `Order`-producing op matched by `matchProducer`, with its two operands.
- *
- * `op` points into the module and is valid until the op is erased.
- */
+/// An op that produces an `Order`, with the two values it compares. `matchProducer` fills it in; until then `op` and
+/// `kind` are uninitialized.
+///
+/// `op` refers to an op of the module being rewritten, and must not be used once that op is erased.
 struct Producer {
     Operation *op;
     Value lhs;
@@ -115,10 +101,11 @@ struct Producer {
     ProducerKind kind;
 };
 
-// Returns whether `op` produces an `Order` this pass can replace, and if so
-// writes it to `out`; `out` is unchanged otherwise. The producers are the four
-// `cmp_order` ops and an `eco.call` to `Elm_Kernel_Utils_compare` with two
-// operands and one result.
+/// Returns whether `op` is an `Order` producer that this pass knows, and if so describes it in `out`. Otherwise `out`
+/// is unchanged. `op` must not be null.
+///
+/// The producers are the four `cmp_order` ops, and an `eco.call` that names `Elm_Kernel_Utils_compare` and has two
+/// operands and one result. How the `Order` is used is not looked at.
 bool matchProducer(Operation *op, Producer &out) {
     if (auto c = dyn_cast<IntCmpOrderOp>(op)) {
         out = {op, c.getLhs(), c.getRhs(), ProducerKind::Int};
@@ -149,17 +136,13 @@ bool matchProducer(Operation *op, Producer &out) {
     return false;
 }
 
-// Adds a private `func.func` declaration of `Elm_Kernel_Utils_cmp3`, taking
-// two `!eco.value` and returning i64, at the end of `m`, unless a `func.func`
-// of that name is already in the module body. The declaration is marked
-// `is_kernel`, and its function type is the kernel ABI, which later passes
-// take as given (KERN_006). It also carries `eco.logical_param_types` and
-// `eco.logical_result_types`.
+/// Declares `Elm_Kernel_Utils_cmp3` at the end of `m`, unless the body of `m` already has a `func.func` of that name.
+///
+/// The declaration is private and marked `is_kernel`. It takes two `!eco.value` and returns an i64. That type must
+/// match the C++ function, because the lowering of a kernel declaration takes its signature from it.
 void ensureUtilsCmp3Decl(ModuleOp m) {
-    // Scanned from the end: this runs once per rewritten boxed site, and the
-    // declaration it creates is appended at the end, so after the first call
-    // the search stops almost at once. Symbol names are unique, so the
-    // direction does not change the answer.
+    // Scanned from the end, because this runs for each boxed site and the declaration it adds is the last op. Later
+    // searches then stop almost at once.
     for (Operation &op : llvm::reverse(*m.getBody()))
         if (auto f = dyn_cast<func::FuncOp>(op))
             if (f.getSymName() == "Elm_Kernel_Utils_cmp3")
@@ -176,12 +159,11 @@ void ensureUtilsCmp3Decl(ModuleOp m) {
     f->setAttr("eco.logical_result_types", b.getStrArrayAttr({"int"}));
 }
 
-// Emits, at `b`'s insertion point, the i1 values "lhs < rhs" and "lhs > rhs"
-// for the comparison `p` made, and returns them in that order. For a string or
-// boxed producer it also emits the three-way compare whose sign they test, so
-// that compare now runs where the tests are placed rather than where `p.op`
-// was; for a boxed producer it may add the `Elm_Kernel_Utils_cmp3` declaration
-// to `module`.
+/// Emits the tests "lhs < rhs" and "lhs > rhs" for the operands of `p` at `b`'s insertion point, and returns the two i1
+/// values in that order. If both are false, the operands are equal in the order that `p.op` uses.
+///
+/// For a String or boxed producer this also emits the three-way compare whose sign is tested. A boxed producer needs
+/// `Elm_Kernel_Utils_cmp3`, which is declared in `module` if it is not there yet.
 std::pair<Value, Value> emitTests(OpBuilder &b, Location loc,
                                   const Producer &p, ModuleOp module) {
     Type i1Ty = b.getI1Type();
@@ -190,7 +172,7 @@ std::pair<Value, Value> emitTests(OpBuilder &b, Location loc,
         return {IntLtOp::create(b, loc, i1Ty, p.lhs, p.rhs),
                 IntGtOp::create(b, loc, i1Ty, p.lhs, p.rhs)};
     case ProducerKind::Float: {
-        // Float's total order: NaN equals NaN and is above every number.
+        // The second part of each test applies when exactly one operand is NaN, which is then the greater.
         Value t = arith::ConstantOp::create(b, loc, b.getBoolAttr(true));
         Value aNaN = FloatIsNaNOp::create(b, loc, i1Ty, p.lhs);
         Value bNaN = FloatIsNaNOp::create(b, loc, i1Ty, p.rhs);
@@ -219,7 +201,6 @@ std::pair<Value, Value> emitTests(OpBuilder &b, Location loc,
                 /*musttail=*/nullptr, /*remaining_arity=*/nullptr);
             sign = call.getResult(0);
         }
-        // The sign is not clamped to -1/0/1, so test against 0.
         Value zero = arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(0));
         return {IntLtOp::create(b, loc, i1Ty, sign, zero),
                 IntGtOp::create(b, loc, i1Ty, sign, zero)};
@@ -228,10 +209,12 @@ std::pair<Value, Value> emitTests(OpBuilder &b, Location loc,
     llvm_unreachable("unhandled ProducerKind");
 }
 
-// Replaces `prodOp` and the case on its result with the nested Bool cases
-// described in the file comment, and returns whether it did. On false the IR
-// is unchanged. On true both `prodOp` and the original case are erased, and
-// the original case's regions have been moved into the new cases.
+/// Replaces `prodOp` and the case on its result with tests and nested Bool cases, as the file comment shows, and
+/// returns whether it did. If not, the module is unchanged. `prodOp` must not be null.
+///
+/// After a rewrite, `prodOp` and the case are erased, and the alternatives of the case have been moved into the new
+/// cases. The comparison is then made just before the case, not where `prodOp` was. `module` must be the module that
+/// holds `prodOp`, and may gain a declaration of `Elm_Kernel_Utils_cmp3`.
 bool tryRewrite(Operation *prodOp, ModuleOp module) {
     Producer p;
     if (!matchProducer(prodOp, p))
@@ -241,8 +224,8 @@ bool tryRewrite(Operation *prodOp, ModuleOp module) {
     if (!ord.hasOneUse())
         return false;
 
-    // A use inside a region would be a second use, so the moved regions
-    // cannot refer to the producer that is erased below.
+    // A use inside one of the case's regions would be a second use, so the regions moved below cannot refer to the
+    // producer that is erased.
     OpOperand &use = *ord.getUses().begin();
     auto caseOp = dyn_cast<CaseOp>(use.getOwner());
     if (!caseOp || use.getOperandNumber() != 0)
@@ -254,20 +237,20 @@ bool tryRewrite(Operation *prodOp, ModuleOp module) {
     if (tags.size() != 3 || caseOp.getAlternatives().size() != 3)
         return false;
 
-    // Region i handles tags[i]; region order need not be tag order.
+    // Region i handles tags[i], and the regions need not be in tag order.
     int ltIdx = -1, eqIdx = -1, gtIdx = -1;
     for (unsigned i = 0; i < 3; ++i) {
         switch (tags[i]) {
         case kOrderLT: ltIdx = i; break;
         case kOrderEQ: eqIdx = i; break;
         case kOrderGT: gtIdx = i; break;
-        default: return false;  // not a permutation of [0,1,2]
+        default: return false;  // Not a tag of `Order`.
         }
     }
     if (ltIdx < 0 || eqIdx < 0 || gtIdx < 0)
         return false;
 
-    // Cases with aggregate results (CGEN_064) are left alone.
+    // A case may also have aggregate results, held in SSA form instead of as a heap word. Those cases are left alone.
     for (Type t : caseOp.getResultTypes())
         if (!isa<ValueType>(t) && !t.isIntOrIndexOrFloat())
             return false;
@@ -276,9 +259,8 @@ bool tryRewrite(Operation *prodOp, ModuleOp module) {
     Location loc = caseOp.getLoc();
     TypeRange resultTypes = caseOp.getResultTypes();
 
-    // The new ops go immediately before the case, which need not be in the
-    // producer's block. The producer's operands dominate the producer, which
-    // dominates the case, so they may be used here.
+    // The case need not be in the producer's block. The producer's operands may still be used here, because they
+    // dominate the producer, which dominates the case.
     auto [isLt, isGt] = emitTests(b, loc, p, module);
 
     auto outer = CaseOp::create(b, loc, resultTypes, isLt,
@@ -287,11 +269,11 @@ bool tryRewrite(Operation *prodOp, ModuleOp module) {
                                   /*string_patterns=*/nullptr,
                                   /*alternativesCount=*/2);
 
-    // Region 0 is tag 1 (True). The moved LT region's eco.yield now yields
-    // `outer`'s results, which have the same types.
+    // Region 0 is True. The `eco.yield` of a moved region needs no change, because the new cases have the result types
+    // of the old one.
     outer.getAlternatives()[0].takeBody(caseOp.getAlternatives()[ltIdx]);
 
-    // Region 1 is tag 0 (False): a new block holding the inner case.
+    // Region 1 is False, and gets a new block that holds the inner case.
     Block *elseBlk = &outer.getAlternatives()[1].emplaceBlock();
     {
         OpBuilder eb(b.getContext());
@@ -312,32 +294,30 @@ bool tryRewrite(Operation *prodOp, ModuleOp module) {
     return true;
 }
 
-/**
- * The module pass that applies `tryRewrite` to every `Order` producer.
- */
+/// The pass that `createEcoCompareCaseRewritePass` creates. It tries `tryRewrite` on each `Order` producer in the
+/// module.
 struct EcoCompareCaseRewritePass
     : public PassWrapper<EcoCompareCaseRewritePass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoCompareCaseRewritePass)
 
-    // Returns the pass's command-line name.
     StringRef getArgument() const override { return "eco-compare-case-rewrite"; }
 
-    // Returns the pass's one-line help text.
     StringRef getDescription() const override {
         return "Rewrite compare + case-on-Order into direct comparisons "
                "(deletes the Order round-trip)";
     }
 
-    // Rewrites every eligible site in the module, unless `ECO_CMPCASE` is
-    // `0`, and prints the census when `ECO_CMPCASE` is set.
+    /// Rewrites the eligible sites, and prints the counts if they were asked for. Does nothing if `cmpCaseEnabled` is
+    /// false.
     void runOnOperation() override {
         if (!cmpCaseEnabled())
             return;
 
         ModuleOp module = getOperation();
 
-        // Producers are collected before any rewrite because a rewrite
-        // erases ops, which the walk must not see.
+        // Collected before any rewrite, because a rewrite erases a case that the walk may not have reached yet. The
+        // pointers stay valid: a rewrite erases no producer but its own, and moves the case's regions instead of
+        // erasing them.
         SmallVector<Operation *> seeds;
         module.walk([&](Operation *op) {
             Producer p;

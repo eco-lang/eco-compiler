@@ -1,11 +1,12 @@
 port module PortLeafRawIntTest exposing (main)
 
-{-| An Int port payload travels raw from `Platform.leaf` to the harness's echo and
-back (plans/primitive-boxing-elimination.md steps 4 and 5): the call selects
-`Elm_Kernel_Platform_leaf_Int`, the leaf holds the Int raw, the port manager
-delivers it raw, and the incoming tagger is given it raw. A `Cmd.batch` of two
-Int commands (delivered last first, PORT_005) and a `Cmd.map` over an Int port
-command take the same path. Nothing is boxed; the model is a record.
+{-| An Int payload goes out through a port and comes back without being boxed. The `CHECK-MLIR` line
+checks that the compiler calls the variant of `Platform.leaf` made for an Int, and the `BOXES` line
+allows no boxed number.
+
+The test harness sends what goes out on `echoOut` back in on `echoIn`. The program sends 7, then 1
+and 2 in one `Cmd.batch`, then 9 through `Cmd.map`. The `CHECK` lines have 2 before 1 because a port
+delivers the commands of a batch last first.
 
 -}
 
@@ -20,16 +21,24 @@ command take the same path. Nothing is boxed; the model is a record.
 import Platform
 
 
+{-| Sends an Int to the harness, which returns it on `echoIn`.
+-}
 port echoOut : Int -> Cmd msg
 
 
+{-| Receives the Ints sent on `echoOut`.
+-}
 port echoIn : (Int -> msg) -> Sub msg
 
 
+{-| An Int that came back.
+-}
 type Msg
     = Got Int
 
 
+{-| The number of Ints that have come back.
+-}
 type alias Model =
     { seen : Int }
 
@@ -43,6 +52,8 @@ main =
         }
 
 
+{-| Logs the Int and sends the next ones: a batch after the first, a mapped command after the third.
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update (Got n) model =
     let

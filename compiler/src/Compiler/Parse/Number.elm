@@ -15,21 +15,24 @@ must start with a digit, so `-1` is not a number here, and `.5` is not either.
 
 Most of the file is a set of scanners, one for each part of a literal: the
 integer part, a leading zero, the fraction, the exponent and hexadecimal digits.
-Each moves forward one character at a time and returns an `Outcome`. A scanner
-is a plain function on the source text and a position, not a parser, which is
-why `number` alone deals with rows, columns and the parser state.
+A scanner is a plain function on the source text and a position, not a parser.
+Rows, columns and the parser state are handled by the parsers built on the
+scanners.
 
-Two rules decide most of the errors. A literal must not run straight into a
-character that could continue a name: `12abc` or `1_000` is a `NumberEnd` error,
-not the number `12` followed by a name. What counts as such a character is
-whatever `Compiler.Lexer.Identifier.getInnerWidthHelp` accepts inside a name. And
-a literal starting with `0` may only be `0` itself, a fraction such as `0.5`, or
-a hexadecimal literal, so `007` is a `NumberNoLeadingZero` error and `0e5` a
-`NumberEnd` error. The errors are the `Number` type of
-`Compiler.Parse.Error`.
+Two rules decide most of the errors. The first is that a literal must not run
+straight into a character that could continue a name: `12abc` or `1_000` is a
+`NumberEnd` error, not the number `12` followed by a name, and `0x1G` is a
+`NumberHexDigit` error. What counts as such a character is whatever
+`Compiler.Lexer.Identifier.getInnerWidthHelp` accepts inside a name. The digits
+of an exponent are an exception: nothing is checked after them, so `1e5x` is the
+number `1e5` followed by `x`.
 
-`precedence`, which reads the single digit of an `infix` declaration, is here
-because it is the one other parser that reads a digit.
+The second is that a decimal literal starting with `0` may only be `0` itself or
+a fraction such as `0.5`, so `007` is a `NumberNoLeadingZero` error and `0e5` a
+`NumberEnd` error. The errors are the `Number` type of `Compiler.Parse.Error`.
+
+The module also has `precedence`, which reads the single digit of an `infix`
+declaration, and exposes `chompHex`, which reads a run of hexadecimal digits.
 
 
 # Number Types
@@ -113,12 +116,13 @@ When the next character is not a digit, or the input is at its end, the parser
 fails without consuming anything, with the error `toExpectation` builds at the
 starting position. A literal that starts with a digit but is malformed fails as
 having consumed input, with `toError` given the `Number` error and the position
-where scanning stopped: the character that broke the rule, such as the letter
-after `12`, the `.` of `1.` or the second digit of `07`.
+where scanning stopped, such as the letter after `12`, the `.` of `1.` or the
+second digit of `07`. A `NumberInexactOnHost` error, which is about the whole
+literal, is given at its start instead.
 
-One case differs. A float whose text `String.toFloat` rejects fails without
-consuming anything, with `toExpectation`, but at the column after the literal
-rather than at its start.
+A float whose text `String.toFloat` rejects fails without consuming anything,
+with `toExpectation`, but at the column after the literal rather than at its
+start.
 
 -}
 number : (Row -> Col -> x) -> (E.Number -> Row -> Col -> x) -> P.Parser x Number
@@ -134,10 +138,10 @@ significant bits) is accepted rather than reported as `NumberInexactOnHost`. Its
 and its text is exact.
 
 An expression's literal may be used at type `Float`, where its exact value is
-wanted and is read from the text, so the parser cannot reject it; a use at type
-`Int` of such a literal is reported where the type is known, at
-monomorphization (`Compiler.IR.Canonical.WideInt`). A pattern's literal is
-always an `Int`, so patterns keep `number`.
+wanted and is read from the text, so the parser cannot reject it. Monomorphization,
+where the type is known, refuses a use of such a literal at type `Int`
+(`Compiler.IR.Canonical.WideInt`). A float is not allowed in a pattern, so
+patterns keep `number`.
 
 -}
 expressionNumber : (Row -> Col -> x) -> (E.Number -> Row -> Col -> x) -> P.Parser x Number
@@ -197,7 +201,7 @@ numberWith acceptInexact toExpectation toError =
                                 newState =
                                     P.State { st | pos = newPos, col = newCol }
                             in
-                            -- Fast path: an accumulator in [0, 2^53) is exact on both hosts. Not 2^53
+                            -- Fast path: an accumulator in [0, 2^53) is exact on every host. Not 2^53
                             -- itself: under JavaScript the accumulator of 2^53 + 1 rounds to 2^53.
                             if n >= 0 && n < 0x0020000000000000 then
                                 P.Cok (Int n text) newState
@@ -257,11 +261,11 @@ rule: for a bad fraction it is the `.`, and for a hexadecimal literal cut short
 by the end of the input it is the end.
 
 `OkInt` is an integer literal, and its second `Int` is the value as
-accumulated, with no overflow check; `number` rereads the text when it is not in
-[0, 2^53).
+accumulated, with no overflow check; `numberWith` rereads the text when it is
+not in [0, 2^53).
 
-`OkFloat` is a float literal. It carries no value; `number` reads that from the
-text.
+`OkFloat` is a float literal. It carries no value; `numberWith` reads that from
+the text.
 
 -}
 type Outcome
@@ -372,9 +376,9 @@ chompFractionHelp src pos end =
 -- ====== CHOMP EXPONENT ======
 
 
-{-| Scans an exponent, from the position just after its `e` or `E`. It must be a
-digit, or a `+` or `-` followed by a digit; anything else, including the end of
-the input, is a `NumberEnd` error at `pos`.
+{-| Scans an exponent, from the position just after its `e` or `E`. It must start
+with a digit, or with a `+` or `-` followed by a digit; anything else, including
+the end of the input, is a `NumberEnd` error at `pos`.
 -}
 chompExponent : String -> Int -> Int -> Outcome
 chompExponent src pos end =
@@ -482,8 +486,8 @@ chompHexInt src pos end =
         ( newPos, answer ) =
             chompHex src pos end
     in
-    -- Decided by position, not by `answer < 0`: natively a long literal wraps
-    -- to a negative value.
+    -- Decided by position, not by `answer < 0`: where `Int` has 64 bits, a long
+    -- literal can wrap to a negative value.
     if newPos == pos || (newPos < end && isDirtyEnd src newPos end (charAtPos newPos src)) then
         Err_ newPos E.NumberHexDigit
 
@@ -504,10 +508,11 @@ name. It is `-2` when scanning stops at a character that may continue a name
 but is not a hexadecimal digit, such as `g` or `_`, whether or not digits came
 before it; the position is then that character.
 
-There is no overflow check on the value: a run of more than 13 digits can
-wrap (natively) or lose precision (under JavaScript), and a wrapped value can be
-negative, so a caller reading a long run must not take a negative value as one
-of the two cases above. `chompHexInt` decides by position instead.
+There is no overflow check on the value. A long run can wrap where the compiler's
+own `Int` has 64 bits, and lose precision where it is a double. A wrapped value
+can be negative, so a caller reading a long run must not take a negative value as
+one of the two cases above. The returned position, and the character there, tell
+the cases apart.
 
 -}
 chompHex : String -> Int -> Int -> ( Int, Int )
@@ -534,8 +539,8 @@ chompHexHelp src pos end answer accumulator =
             digit =
                 hexDigitValue word
         in
-        -- Classify by the character, not by the sign of the value: natively a
-        -- long literal wraps to a negative Int.
+        -- Classify by the character, not by the sign of the value: where `Int` has
+        -- 64 bits, a long literal can wrap to a negative one.
         if digit < 0 then
             ( pos
             , if isDirtyEnd src pos end word then

@@ -10,18 +10,18 @@ file_ at the path, and a client connects by naming that path. The
 as for TCP, and are used through [`Socket`](Socket); what is particular to this module is
 making them and reading a connection's peer credentials.
 
-A path is handed to the operating system as [`Path.toPosixString`](Path#toPosixString) prints
-it. That text must be at most 107 bytes of UTF-8 on Linux and 103 on macOS. On the native backend
-under Windows, connecting and listening fail with [`Socket.NotSupported`](Socket#ErrorKind).
+The address is the text that [`Path.toPosixString`](Path#toPosixString) prints for the path. On
+Linux it must be at most 107 bytes of UTF-8. On native Windows, connecting and listening fail with
+[`Socket.NotSupported`](Socket#ErrorKind).
 
-Since the address is a path, connecting and listening fail the way a file operation on that path
-would: with [`Socket.AddressPathFailed`](Socket#ErrorKind) and the
+Since the address is a path, most problems with the path are reported as a file operation would
+report them: with [`Socket.AddressPathFailed`](Socket#ErrorKind) and the
 [`FileSystem.ErrorKind`](FileSystem#ErrorKind) the path would have there, such as
 `NoSuchFileOrDirectory`, `NotADirectory`, `LinkLoop`, `ReadOnlyFileSystem`, `PathTooLong` (a
 path over the length limit) or `PermissionDenied`. The failures that describe the socket rather
-than the path keep their own kinds: [`Socket.AddressInUse`](Socket#ErrorKind) when something
-already exists at the path, and [`Socket.ConnectionRefused`](Socket#ErrorKind) when nobody
-listens on it.
+than the path keep their own kinds, for example [`Socket.AddressInUse`](Socket#ErrorKind) when
+something already exists at the path to listen on, and
+[`Socket.ConnectionRefused`](Socket#ErrorKind) when nobody listens at the path to connect to.
 
 The socket file's path is the only name a connection has. On the side that connected it is the
 remote endpoint, and on the side that accepted it is the local endpoint, in both cases as the path
@@ -29,8 +29,8 @@ remote endpoint, and on the side that accepted it is the local endpoint, in both
 path, [`Path.empty`](Path#empty).
 
 A Unix domain connection can also tell who is at the other end: its _peer credentials_ are the
-process id, user id and group id of the program on the other side, which
-[`peerCredentials`](#peerCredentials) reads.
+process id, user id and group id of the program on the other side.
+[`peerCredentials`](#peerCredentials) reads them on the backends that can.
 
 
 ## Connecting
@@ -62,10 +62,11 @@ Fails with:
 
   - [`Socket.AddressPathFailed`](Socket#ErrorKind) `FileSystem.NoSuchFileOrDirectory` when
     nothing exists at the path, and `AddressPathFailed` with another
-    [`FileSystem.ErrorKind`](FileSystem#ErrorKind) when the path cannot be used, for example
+    [`FileSystem.ErrorKind`](FileSystem#ErrorKind) for most other problems with the path, such as
     `PermissionDenied` without write permission on the socket file, `NotADirectory` when a part
     of the path is not a directory, or `PathTooLong`;
-  - [`Socket.ConnectionRefused`](Socket#ErrorKind) when nobody listens on it;
+  - [`Socket.ConnectionRefused`](Socket#ErrorKind) when a file exists at the path but nobody
+    listens on it;
   - on Linux, [`Socket.ListenQueueFull`](Socket#ErrorKind) when the operating system's queue of
     connections waiting on that listener is full.
 
@@ -87,11 +88,13 @@ already there may be replaced, and the mode to give it.
 program still listens on it. Any other kind of file there, a symbolic link included, still makes
 `listen` fail with [`Socket.AddressInUse`](Socket#ErrorKind).
 
-`permissions` is the socket file's mode as a number (`0o600` is `384`), of which only the
-low twelve bits, `0o7777`, are used. On the native backend it is set before the socket starts
-listening, so no client connects before it applies; on the JavaScript backend it is set once
-listening has started, before the task succeeds. `Nothing`, or a negative number, leaves the mode
-the process's umask gives. If the mode cannot be set, `listen` fails.
+`permissions` is the socket file's mode as a number (octal `600` is `384`). Only the low twelve
+bits (octal `7777`) are used, and on the JVM backend only the low nine, the read, write and execute
+permissions. On the native backend the mode is set before the socket starts listening, so no
+client connects before it applies. On the JavaScript and JVM backends it is set just after
+listening has started, before the task succeeds, so a client may connect before it applies.
+`Nothing`, or a negative number, leaves the mode the process's umask gives. If the mode cannot be
+set, `listen` fails.
 
 -}
 type alias ListenOptions =
@@ -118,7 +121,7 @@ Fails with:
 
   - [`Socket.AddressInUse`](Socket#ErrorKind) when something already exists at the path and
     `removeExisting` does not allow it to be removed;
-  - [`Socket.AddressPathFailed`](Socket#ErrorKind) when the path cannot be used, with the
+  - [`Socket.AddressPathFailed`](Socket#ErrorKind) for most problems with the path, with the
     [`FileSystem.ErrorKind`](FileSystem#ErrorKind) it would have there: for example
     `NoSuchFileOrDirectory` when a parent directory does not exist, `NotADirectory` when a part
     of the path is not a directory, `PermissionDenied` without write permission on the
@@ -151,14 +154,17 @@ listen options =
         |> Task.mapError (Internal.toError >> Internal.onUnixPath)
 
 
-{-| Asks for the peer credentials of a Unix domain connection: the process id, user id and group
-id of the program at the other end, as the operating system reported them when the connection was
-made.
+{-| Returns the peer credentials of a Unix domain connection: the process id, user id and group
+id of the program at the other end, read when the connection was made.
+
+On the JVM backend `pid` is 0 unless the backend can tell that the other end is this same program,
+since Java does not report the peer's process id. On native macOS it is 0 when the system does not
+give it.
 
 Fails with [`Socket.InvalidInput`](Socket#ErrorKind) for a connection that is not a Unix domain
-connection, and on the JavaScript backend for one that has closed. Otherwise it fails with
-[`Socket.NotSupported`](Socket#ErrorKind) where the credentials cannot be read: on the JavaScript backend for every Unix domain connection, and on the native backend on
-systems other than Linux and macOS.
+connection. One that has closed may fail in the same way. Otherwise it fails with
+[`Socket.NotSupported`](Socket#ErrorKind) where the credentials cannot be read, as on the
+JavaScript backend, which cannot read them for any connection.
 
 -}
 peerCredentials : Socket.Connection -> Task Socket.Error { pid : Int, uid : Int, gid : Int }

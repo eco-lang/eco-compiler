@@ -152,7 +152,7 @@ Code:
 - `compiler/src/Compiler/GenerateMlir/BytesFusion/LoopIR.elm`: the program, operation and width types (`EncoderProgram`, `Op`, `DecoderProgram`, `DecoderOp`, `FixedRead`, `WidthExpr`).
 - `compiler/src/Compiler/GenerateMlir/BytesFusion/Emit.elm`: emission to the span operations and `scf` (`emitDecoderOpsNested`, `addNodeWidth`).
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: `generateSaturatedCallFusionGate`, `tryBytesEncodeFusion`, `tryEncoderFusionWithBindings`, `tryInlinedDecodeFusion`, `bfExprCompiler`, and the kernel fallbacks in `generateSaturatedCallNoFusion`.
-- `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`: `defaultWhitelist`, `buildBodyLookup`.
+- `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`: `defaultWhitelist`, `copyableBodies`.
 - `compiler/src/Compiler/Config.elm`: `BytesFusionConfig` (`bytesFusion.enabled`, hash token `bf=`).
 - `runtime/src/codegen/dialect/EcoSpanOps.td`, `EcoStringOps.td`, `EcoBytesOps.td`: the span operations and `!eco.span.cursor`, with their verifiers in `EcoOps.cpp`; `runtime/src/codegen/Passes/SpanToLLVM.cpp`: `SpanToLLVM`, including the rebuilding of cursors across points that may collect (`SpanGCSafety`).
 - `runtime/src/allocator/ElmBytesRuntime.h`, `runtime/src/allocator/ElmBytesRuntime.cpp`: the helper interface (`elm_alloc_bytebuffer`, `elm_utf8_decode`, the buffer and UTF-8 helpers).

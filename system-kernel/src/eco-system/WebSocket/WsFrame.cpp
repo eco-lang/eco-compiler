@@ -1,4 +1,4 @@
-//===- WsFrame.cpp - RFC 6455 frame codec (pure) --------------------------===//
+//===- WsFrame.cpp - WebSocket frame codec (pure) -------------------------===//
 //
 //===----------------------------------------------------------------------===//
 
@@ -68,11 +68,11 @@ std::string truncateUtf8(const std::string& s, size_t limit) {
 }
 
 size_t utf8CompletePrefix(const char* s, size_t n) {
-    // Look back at most 3 bytes for the lead byte of an unfinished character.
+    // A character has at most 4 bytes, so the lead byte of the last one is among the last 4.
     size_t i = n;
     for (size_t back = 0; back < 4 && i > 0; ++back) {
         unsigned char c = static_cast<unsigned char>(s[i - 1]);
-        if ((c & 0xC0) == 0x80) {   // a continuation byte: keep looking
+        if ((c & 0xC0) == 0x80) {
             --i;
             continue;
         }
@@ -229,7 +229,8 @@ bool WsDecoder::startFrame() {
         utf8_.reset();
     }
     if (!frameIsControl_) {
-        // A compressed message's limit applies to its inflated size, which is not known here.
+        // In raw data mode a compressed message is not checked: `len` is a compressed size, and limiting the
+        // inflated size is left to the caller.
         bool checkSize = !discard_ && !(raw_ && msgCompressed_);
         if (checkSize && len > maxMessage_ - std::min(msgSize_, maxMessage_)) {
             return fail(kCloseMessageTooBig, "the message is larger than maxMessageSize");

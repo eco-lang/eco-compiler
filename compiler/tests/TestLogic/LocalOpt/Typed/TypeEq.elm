@@ -1,9 +1,10 @@
-module TestLogic.LocalOpt.Typed.TypeEq exposing (alphaEqStrict)
+module TestLogic.LocalOpt.Typed.TypeEq exposing (alphaEqStrict, isInstanceOf)
 
 {-| Two canonical types that differ only in the names of their type variables
 describe the same thing, so `==` is too strict a test of whether two types
 agree, while a comparison that lets a type variable match anything is too
-loose. This module provides the comparison in between, `alphaEqStrict`.
+loose. This module provides the comparison in between, `alphaEqStrict`. For a use of
+a definition that several types fit there is `isInstanceOf`.
 
 Two types are _alpha-equivalent_ when one becomes the other by renaming its
 type variables, so `a -> b` and `x -> y` are, but `a -> a` and `x -> y` are not.
@@ -94,6 +95,125 @@ alphaEqStrict t1 t2 =
 -- ============================================================================
 -- CORE COMPARISON
 -- ============================================================================
+
+
+{-| Returns whether `specific` is what `general` becomes when each of its type variables
+is replaced by a type, the same one everywhere. A record extension variable can be
+replaced by further fields, by another extension variable, or by both.
+
+As in `alphaEqStrict`, aliases are compared by their expansion, and arrow slots and
+record field indices are ignored.
+
+-}
+isInstanceOf : Can.Type Name -> Can.Type Name -> Bool
+isInstanceOf general specific =
+    instanceHelp general specific (Just Dict.empty) /= Nothing
+
+
+{-| Extends `bound`, the types found so far for the variables of the general type, or
+returns `Nothing` if the two types do not fit or `bound` is `Nothing`.
+-}
+instanceHelp : Can.Type Name -> Can.Type Name -> Maybe (Dict Name (Can.Type Name)) -> Maybe (Dict Name (Can.Type Name))
+instanceHelp general specific bound =
+    let
+        all : List (Can.Type Name) -> List (Can.Type Name) -> Maybe (Dict Name (Can.Type Name))
+        all gs ss =
+            if List.length gs == List.length ss then
+                List.map2 Tuple.pair gs ss |> List.foldl (\( g, s ) acc -> instanceHelp g s acc) bound
+
+            else
+                Nothing
+    in
+    case ( general, specific ) of
+        ( Can.TAlias _ _ args body, _ ) ->
+            instanceHelp (unwrapAliasWithSubst args body) specific bound
+
+        ( Can.TVar name, _ ) ->
+            bindVar name specific bound
+
+        ( _, Can.TAlias _ _ args body ) ->
+            instanceHelp general (unwrapAliasWithSubst args body) bound
+
+        ( Can.TType h1 n1 args1, Can.TType h2 n2 args2 ) ->
+            if canonicalTypesEqual h1 n1 h2 n2 then
+                all args1 args2
+
+            else
+                Nothing
+
+        ( Can.TLambda _ a1 b1, Can.TLambda _ a2 b2 ) ->
+            all [ a1, b1 ] [ a2, b2 ]
+
+        ( Can.TUnit, Can.TUnit ) ->
+            bound
+
+        ( Can.TTuple a1 b1 cs1, Can.TTuple a2 b2 cs2 ) ->
+            all (a1 :: b1 :: Maybe.toList cs1) (a2 :: b2 :: Maybe.toList cs2)
+
+        ( Can.TRecord fields1 ext1, Can.TRecord fields2 ext2 ) ->
+            let
+                further : Dict Name (Can.FieldType Name)
+                further =
+                    Dict.diff fields2 fields1
+
+                typeOfField : Can.FieldType Name -> Can.Type Name
+                typeOfField (Can.FieldType _ tipe) =
+                    tipe
+
+                fieldsFit : Maybe (Dict Name (Can.Type Name))
+                fieldsFit =
+                    if Dict.isEmpty (Dict.diff fields1 fields2) then
+                        all (Dict.values fields1 |> List.map typeOfField)
+                            (Dict.intersect fields2 fields1 |> Dict.values |> List.map typeOfField)
+
+                    else
+                        Nothing
+            in
+            case ext1 of
+                Just name ->
+                    bindVar name (Can.TRecord further ext2) fieldsFit
+
+                Nothing ->
+                    if Dict.isEmpty further && ext2 == Nothing then
+                        fieldsFit
+
+                    else
+                        Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Adds `tipe` as the type of the variable `name`, or returns `Nothing` if the variable
+has another type already.
+-}
+bindVar : Name -> Can.Type Name -> Maybe (Dict Name (Can.Type Name)) -> Maybe (Dict Name (Can.Type Name))
+bindVar name tipe =
+    Maybe.andThen
+        (\types ->
+            case Dict.get name types of
+                Just before ->
+                    if sameType before tipe then
+                        Just types
+
+                    else
+                        Nothing
+
+                Nothing ->
+                    Just (Dict.insert name tipe types)
+        )
+
+
+{-| Returns whether two types are the same, with the same names of the variables.
+-}
+sameType : Can.Type Name -> Can.Type Name -> Bool
+sameType a b =
+    case alphaEqStrictHelp emptyState a b of
+        Just renaming ->
+            Dict.foldl (\from to same -> same && from == to) True renaming.tvarsL2R
+
+        Nothing ->
+            False
 
 
 {-| Returns the renaming `state` extended by what makes `t1` and `t2`

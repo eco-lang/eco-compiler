@@ -1,6 +1,6 @@
 module Compiler.IR.Typed.Optimized exposing
     ( Expr(..), Global(..), Annotations, AnnotationsByGlobal, SchemeRootsByGlobal, Meta
-    , Def(..), Destructor(..), Path(..)
+    , Def(..), Grouping(..), Destructor(..), Path(..)
     , ContainerHint(..)
     , Decider(..), Choice(..)
     , GlobalGraph(..), LocalGraph(..), LocalGraphData, Node(..), Main(..)
@@ -8,26 +8,29 @@ module Compiler.IR.Typed.Optimized exposing
     , compareGlobal, toComparableGlobal, toKernelGlobal
     , typeOf, metaOf, tvarOf
     , globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
+    , globalGraphDecoderWith, localGraphDecoderWith
+    , typedGraphFormatVersion, formatVersionDecoder
     )
 
-{-| The native back end specializes each polymorphic definition at the concrete
-types it is used at, and for that it needs the type of every expression after
-local optimization. This module is that program representation: the optimized
-program of `Compiler.IR.Optimized` with a type on every node, together with
-the binary format in which it is kept between builds.
+{-| Monomorphization, which native and JVM output need, specializes each
+polymorphic definition at the types it is used at, and for that it needs the
+type of every expression after local optimization. This module is that program
+representation: a counterpart of `Compiler.IR.Optimized` with a type on every
+expression, together with the binary format in which it is kept between builds.
 
 Every expression carries a _meta_ as the last argument of its constructor: its
 canonical type and, where one was recorded, the solver variable the type
 checker gave it. The parameter `id` of `Expr id` and the other types is how
 type variables are named inside `Can.Type id`. The optimizer produces them
-named by `Name`; `Compiler.PreMono.AssignMVarIds` renumbers them. Only
-the `Name` form can be encoded.
+named by `Name`; a graph decoded for id assignment has them as
+`Compiler.IR.Typed.SharedType.Var`, and `Compiler.PreMono.AssignMVarIds` renumbers
+them. Only the `Name` form can be encoded.
 
 The definitions of one module form a `LocalGraph`, and the graphs of many
 modules merged together form a `GlobalGraph`. Both map a `Global`, a module and
-a name, to a `Node`. Alongside the nodes they keep each definition's type
-scheme, its _scheme roots_, which give each quantified type variable of the
-scheme the solver root it had and the super constraint recorded there.
+a name, to a `Node`. Alongside the nodes they keep type schemes and _scheme
+roots_. The scheme roots of a definition map type variables of its scheme to the
+solver root each had and the super constraint recorded there.
 
 Most of the file is the binary format. An encoding of either graph is a
 format-version byte, a string table, a type table and then the body, in which
@@ -37,14 +40,16 @@ version byte other than the current one fails the whole decode. Both tables
 precede the body, so the body is prepared first, as a `Deferred` part: preparing
 it interns every type it writes and keeps the id (see `exprEncoderD`). The
 `collectStringsFrom*` walkers must give the string table every string the body
-writes; a missed string is written as the index of another string, without
-error.
+writes, because `StringTable.string` crashes on a string that is not in the
+table.
 
 Decoding does not give back everything that was encoded from. A decoded graph
-has no `main`, empty field counts, empty dependency sets on its nodes, no
-solver variable in any meta and no lambda id on any `Function` or
-`TrackedFunction`. A `VarDebug` decodes with home `Debug` of `elm/core` and no
-unhandled-value name. The solver variable of a `TailDef` is kept.
+has no `main`, empty field counts, empty `typeIds`, empty dependency sets on its
+nodes, no solver variable in any meta and no lambda id on any `Function` or
+`TrackedFunction`. In its types, an arrow slot that is not a solver root is read
+back as `NoArrow` (`Can.arrowSlotToInt`). A `VarDebug` decodes with home `Debug`
+of `elm/core` and no optional name. The scheme roots and the solver variable of a
+`TailDef` are kept.
 
 
 # Core Types
@@ -54,7 +59,7 @@ unhandled-value name. The solver variable of a `TailDef` is kept.
 
 # Definitions and Destructuring
 
-@docs Def, Destructor, Path
+@docs Def, Grouping, Destructor, Path
 
 
 # Container Hints
@@ -87,13 +92,11 @@ unhandled-value name. The solver variable of a `TailDef` is kept.
 @docs typeOf, metaOf, tvarOf
 
 
-# Super Constraints
-
-
-
 # Serialization
 
 @docs globalGraphEncoder, globalGraphDecoder, localGraphEncoder, localGraphDecoder
+@docs globalGraphDecoderWith, localGraphDecoderWith
+@docs typedGraphFormatVersion, formatVersionDecoder
 
 -}
 
@@ -127,15 +130,15 @@ import Utils.Bytes.Encode as BE
 -- ====== TYPE ALIASES ======
 
 
-{-| The type schemes of one module's top-level definitions, keyed by the
-definition's bare name.
+{-| The type schemes of one module's top-level names, constructors included,
+keyed by bare name.
 -}
 type alias Annotations id =
     Dict Name (Can.Annotation id)
 
 
-{-| The type schemes of the definitions of many modules, keyed by `Global` so
-that equal names in different modules stay apart.
+{-| The type schemes of names of many modules, constructors included, keyed by
+`Global` so that equal names in different modules stay apart.
 -}
 type alias AnnotationsByGlobal id =
     Data.Map.Dict String Global (Can.Annotation id)
@@ -143,9 +146,9 @@ type alias AnnotationsByGlobal id =
 
 {-| The scheme roots of the definitions of many modules, keyed by `Global`.
 
-For each definition, the inner map takes a type-variable name of its scheme to
-the solver root and super constraint recorded for it. A root is a point of its
-home module's solver store and means nothing outside it.
+For each definition, the inner map takes type-variable names of its scheme to
+the solver root and super constraint recorded for each. A name can be missing. A
+root is a point of its home module's solver store and means nothing outside it.
 
 -}
 type alias SchemeRootsByGlobal =
@@ -182,17 +185,23 @@ keeping source regions the plain one drops: `VarLocal` and `TrackedVarLocal`,
 `Function` and `TrackedFunction` (whose parameter names are located), and
 `Record` and `TrackedRecord` (whose field names are located).
 
-`Chr` holds its character as a `String`; `Chr` and `Str` keep the escaped
-source text of the literal. `Int` holds an integer literal's value at type
-`Int` and its `Can.WideInt`, if any, which gives its value at type `Float`
-(`Can.intLiteralAsFloat`). A constructor of a type whose constructors all take
-no arguments is `VarEnum`, carrying its index, and the constructor of a type
-with one constructor of one argument is `VarBox`.
+`Bool`, `Chr`, `Str`, `Int` and `Float` are literals. `Chr` and `Str` hold the
+literal's text in escaped form. `Int` holds an integer literal's `Int` and, where
+that does not say everything about the literal, a `Can.WideInt`.
 
-`VarCycle` refers to a zero-argument definition of the recursive group it is
-used in. `VarDebug` is a use of a `Debug` function: its name, the module it is
-used in, and an optional name. `VarKernel` names a kernel value by its prefix,
+`VarLocal` refers to a local variable. `VarGlobal` refers to a global, such as a
+top-level definition. A constructor of a type whose constructors all take no
+arguments is a `VarEnum`, carrying its index, except that `True` and `False` of
+`Basics` are `Bool` literals. The constructor of a type with one constructor of
+one argument is a `VarBox`, and any other constructor is a `VarGlobal`.
+
+`VarCycle` refers to a zero-argument definition of the top-level recursive group
+it is used in. `VarDebug` is a use of a `Debug` function: its name, the module it
+is used in, and an optional name. `VarKernel` names a kernel value by its prefix,
 its kernel module and its name.
+
+`List` holds the elements of a list literal. `Call` applies a function to one or
+more arguments.
 
 `Function` carries an optional lambda id, the parameters with their types, and
 the body; the lambda id is not encoded, so it is `Nothing` after decoding.
@@ -201,13 +210,20 @@ the body; the lambda id is not encoded, so it is `Nothing` after decoding.
 parameter name with its new argument. `If` is a list of condition and branch
 pairs followed by the final `else` branch.
 
+`Let` binds one definition in its body, and its `Grouping` says whether that
+definition belongs with the next one. `Destruct` binds one name to a part of a
+value.
+
 `Case` is a compiled `case`: a label name, the name of the variable inspected,
 the decision tree, and the jump list, the branch bodies the tree reaches through
 `Jump`, each with the index a `Jump` names. A branch body can also sit in the
 tree itself, as `Inline`.
 
-`Update` keys its fields by located name. `Shader` carries the GLSL source and
-the names of its attributes and uniforms.
+`Accessor` is a field accessor used as a function, as in `.name`, and `Access`
+reads a field of a record. `Record` builds a record, and `Update` copies one with
+the given fields replaced. `Unit` is the value `()`. `Tuple` has a third element
+only for a triple. `Shader` carries the GLSL source and the names of its
+attributes and uniforms.
 
 -}
 type Expr id
@@ -230,7 +246,7 @@ type Expr id
     | Call A.Region (Expr id) (List (Expr id)) (Meta id)
     | TailCall Name (List ( Name, Expr id )) (Meta id)
     | If (List ( Expr id, Expr id )) (Expr id) (Meta id)
-    | Let (Def id) (Expr id) (Meta id)
+    | Let Grouping (Def id) (Expr id) (Meta id)
     | Destruct (Destructor id) (Expr id) (Meta id)
     | Case Name Name (Decider (Choice id)) (List ( Int, Expr id )) (Meta id)
     | Accessor A.Region Name (Meta id)
@@ -312,7 +328,7 @@ metaOf expr =
         If _ _ meta ->
             meta
 
-        Let _ _ meta ->
+        Let _ _ _ meta ->
             meta
 
         Destruct _ _ meta ->
@@ -353,7 +369,9 @@ tvarOf expr =
     (metaOf expr).tvar
 
 
-{-| The name of a top-level definition: its home module and its name.
+{-| A home module and a name, by which a graph refers to a definition, a
+constructor or another of its entries. The name need not occur in the source:
+`toKernelGlobal` uses `$`.
 -}
 type Global
     = Global ModuleName.Canonical Name
@@ -380,8 +398,8 @@ compareGlobal (Global home1 name1) (Global home2 name2) =
 
 
 {-| Returns a global as one string, the home module as
-`ModuleName.toComparableCanonical` writes it, a dot, and the name. The decoders
-key their dictionaries by it.
+`ModuleName.toComparableCanonical` writes it, a dot, and the name. The node
+tables of both graphs are keyed by it.
 -}
 toComparableGlobal : Global -> String
 toComparableGlobal (Global home name) =
@@ -407,12 +425,26 @@ toKernelGlobal shortName =
 `TailDef` is a function that calls itself from tail position. It carries its
 region, name, its parameters with their types, its body, the type of the whole
 definition (not its result type), and the solver variable recorded for it,
-which, unlike every other solver variable here, is encoded.
+which, unlike the one in a `Meta`, is encoded.
 
 -}
 type Def id
     = Def A.Region Name (Expr id) (Can.Type id)
     | TailDef A.Region Name (List ( A.Located Name, Can.Type id )) (Expr id) (Can.Type id) (Maybe Vars.Variable)
+
+
+{-| Says whether the definition of a `Let` belongs with that of the next `Let`.
+
+Local functions that call one another are bound by `Let`s inside one another, so an
+outer one names inner ones that are not in scope there. Each `Let` of such a group
+is `WithNext`, except the innermost: its body is the `Let` of another function of
+the group. Every other `Let` is `Alone`, also that of a function that only calls
+itself.
+
+-}
+type Grouping
+    = Alone
+    | WithNext
 
 
 {-| One binding made by a destructuring pattern: the name bound, the path to the
@@ -438,8 +470,8 @@ type ContainerHint
 A path is read inside out: `Root` names the variable holding the whole value,
 and each other step takes a part of the value its inner path reaches. `Index`
 takes the element at an index of a container of the kind its hint names,
-`Field` a record field, and `Unbox` the
-argument of a constructor of a type with one constructor of one argument.
+`Field` a record field, and `Unbox` the argument of a constructor of a type with
+one constructor of one argument.
 
 -}
 type Path
@@ -497,9 +529,11 @@ type GlobalGraph id
 {-| The contents of one module's graph.
 
 `main` is `Nothing` for a module with no `main` and in every decoded graph.
-`fields` is always empty, as `GlobalGraph` says of its field counts. `schemeRoots` is keyed by definition name.
-`typeIds` holds the module's types as the arrow-root stamping interned them, which the encoder's type
-table starts from; it is empty in a decoded graph and is not encoded.
+`fields` is always empty, as `GlobalGraph` says of its field counts.
+`schemeRoots` is keyed by definition name. `typeIds` holds the types
+`Compiler.Type.SolverRoots.stampAndInternNodes` interned, and the encoder's type
+table is built on it. It is empty until `Compiler.Compile` sets it, and in a
+decoded graph; it is not encoded itself.
 
 -}
 type alias LocalGraphData id =
@@ -518,9 +552,13 @@ type LocalGraph id
     = LocalGraph (LocalGraphData id)
 
 
-{-| The kind of `main` a module defines. `Static` is a `main` whose type is a
-`VirtualDom` node; `Dynamic` is a program, carrying its message type and its
-flags type. Native flags are host values of that type, so there is no decoder.
+{-| The kind of `main` a module defines.
+
+`Static` is a `main` whose type, with aliases expanded, is a `VirtualDom` node.
+
+`Dynamic` is a program, carrying its message type and then its flags type. No
+decoder for the flags is kept here.
+
 -}
 type Main id
     = Static
@@ -529,23 +567,26 @@ type Main id
 
 {-| What a graph holds under one global.
 
-`Define` and `TrackedDefine` are a top-level definition: its body, the globals
-it depends on, and its meta. `TrackedDefine` also keeps the definition's
-region.
+`Define` and `TrackedDefine` hold an expression, the set of globals recorded as
+its dependencies, and its meta. A top-level definition outside a recursive group
+is a `TrackedDefine`, which also keeps the definition's region. The constructor
+function of a record alias is a `Define`.
 
-`Ctor` is a constructor, carrying its index in its type's declaration, its
-number of arguments and its type. `Enum` is a constructor of a type whose
-constructors all take no arguments, and `Box` the constructor of a type with
-one constructor of one argument.
+`Enum` is a constructor of a type whose constructors all take no arguments, and
+`Box` the constructor of a type with one constructor of one argument. `Ctor` is
+any other constructor of a custom type, carrying its index in the type's
+declaration, its number of arguments and its type.
 
-`Cycle` is a recursive group of top-level definitions, held under a name
-combined from its members' names. It carries those names, the zero-argument
+`Cycle` is a recursive group of top-level definitions, held under a name made
+from the name of one member. It carries the members' names, the zero-argument
 definitions as name and body, the functions as `Def`s, and the group's
-dependencies. Each member's own name holds a `Link` to it. `Link` also points
-an effect module's `command` and `subscription` at its `Manager` node.
+dependencies. Each member's own name holds a `Link` to it.
 
-`PortIncoming` and `PortOutgoing` carry only the port's meta: a native port
-carries Elm values, so it has no decoder or encoder.
+`Manager` stands for an effect module's manager, and carries nothing. `Link` also
+points such a module's `command` or `subscription`, or both, at this node.
+
+`PortIncoming` and `PortOutgoing` carry only the port's meta, with no decoder or
+encoder for its payload.
 
 Dependency sets are not encoded, so they are empty in a decoded graph.
 
@@ -610,18 +651,27 @@ globalGraphEncoder ((GlobalGraph nodes _ annotations allSchemeRoots) as graph) =
 
 
 {-| A decoder for a global graph as `globalGraphEncoder` writes it. It fails on
-any format-version byte but the current one, and gives a graph with no field
-counts and with the other parts the module docstring lists as not encoded.
+any format-version byte but the current one. The module docstring says what the
+decoded graph lacks.
 -}
 globalGraphDecoder : Bytes.Decode.Decoder (GlobalGraph Name)
 globalGraphDecoder =
+    globalGraphDecoderWith TypeTable.decoder
+
+
+{-| `globalGraphDecoder` with the type table read by `tableDecoder`, which decides what
+the variables of the decoded graph are: `TypeTable.sharedDecoder` gives the graph
+that id assignment takes.
+-}
+globalGraphDecoderWith : (StringTable -> Bytes.Decode.Decoder (TypeTable.Decoded id)) -> Bytes.Decode.Decoder (GlobalGraph id)
+globalGraphDecoderWith tableDecoder =
     formatVersionDecoder
         |> Bytes.Decode.andThen
             (\() ->
                 StringTable.tableDecoder
                     |> Bytes.Decode.andThen
                         (\st ->
-                            TypeTable.decoder st
+                            tableDecoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
                                         Bytes.Decode.map3
@@ -668,19 +718,27 @@ localGraphEncoder ((LocalGraph data) as graph) =
 
 
 {-| A decoder for a local graph as `localGraphEncoder` writes it. It fails on
-any format-version byte but the current one, and gives a graph with no `main`,
-no field counts, and with the other parts the module docstring lists as not
-encoded.
+any format-version byte but the current one. The module docstring says what the
+decoded graph lacks, `main` among it.
 -}
 localGraphDecoder : Bytes.Decode.Decoder (LocalGraph Name)
 localGraphDecoder =
+    localGraphDecoderWith TypeTable.decoder
+
+
+{-| `localGraphDecoder` with the type table read by `tableDecoder`, which decides what
+the variables of the decoded graph are: `TypeTable.sharedDecoder` gives the graph
+that id assignment takes.
+-}
+localGraphDecoderWith : (StringTable -> Bytes.Decode.Decoder (TypeTable.Decoded id)) -> Bytes.Decode.Decoder (LocalGraph id)
+localGraphDecoderWith tableDecoder =
     formatVersionDecoder
         |> Bytes.Decode.andThen
             (\() ->
                 StringTable.tableDecoder
                     |> Bytes.Decode.andThen
                         (\st ->
-                            TypeTable.decoder st
+                            tableDecoder st
                                 |> Bytes.Decode.andThen
                                     (\tdt ->
                                         Bytes.Decode.map3
@@ -723,7 +781,7 @@ globalDecoderS st =
 
 {-| Produces a decoder for a type scheme as `annotationEncoderD` writes it.
 -}
-annotationDecoderT : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Can.Annotation Name)
+annotationDecoderT : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Can.Annotation id)
 annotationDecoderT st tdt =
     Bytes.Decode.map2 Can.Forall
         (Can.freeVarsDecoderS st)
@@ -733,7 +791,7 @@ annotationDecoderT st tdt =
 {-| Produces a decoder for a meta, which reads its type and sets no solver
 variable.
 -}
-metaDecoderS : TypeTable.Decoded -> Bytes.Decode.Decoder (Meta Name)
+metaDecoderS : TypeTable.Decoded id -> Bytes.Decode.Decoder (Meta id)
 metaDecoderS tdt =
     Bytes.Decode.map (\t -> { tipe = t, tvar = Nothing }) (TypeTable.refDecoder tdt)
 
@@ -741,7 +799,7 @@ metaDecoderS tdt =
 {-| Produces a decoder for a node as `nodeEncoderD` writes it, filling what was
 not written with empty dependency sets. An unknown tag fails.
 -}
-nodeDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Node Name)
+nodeDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Node id)
 nodeDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -798,7 +856,7 @@ nodeDecoderS st tdt =
 {-| Produces a decoder for a located name with its type, as
 `typedLocatedNameEncoderD` writes it.
 -}
-typedLocatedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( A.Located Name, Can.Type Name )
+typedLocatedNameDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder ( A.Located Name, Can.Type id )
 typedLocatedNameDecoderS st tdt =
     Bytes.Decode.map2 Tuple.pair
         (A.locatedDecoder (StringTable.stringDec st))
@@ -807,7 +865,7 @@ typedLocatedNameDecoderS st tdt =
 
 {-| Produces a decoder for a name with its type, as `typedNameEncoderD` writes it.
 -}
-typedNameDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder ( Name, Can.Type Name )
+typedNameDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder ( Name, Can.Type id )
 typedNameDecoderS st tdt =
     Bytes.Decode.map2 Tuple.pair
         (StringTable.stringDec st)
@@ -815,10 +873,10 @@ typedNameDecoderS st tdt =
 
 
 {-| Produces a decoder for an expression as `exprEncoderD` writes it. A
-`VarDebug` gets home `Debug` of `elm/core` and no unhandled-value name, and a
+`VarDebug` gets home `Debug` of `elm/core` and no optional name, and a
 `Function` or `TrackedFunction` no lambda id. An unknown tag fails.
 -}
-exprDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Expr Name)
+exprDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Expr id)
 exprDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -947,7 +1005,8 @@ exprDecoderS st tdt =
                             (metaDecoderS tdt)
 
                     19 ->
-                        Bytes.Decode.map3 Let
+                        Bytes.Decode.map4 Let
+                            groupingDecoder
                             (defDecoderS st tdt)
                             (exprDecoderS st tdt)
                             (metaDecoderS tdt)
@@ -1020,10 +1079,25 @@ exprDecoderS st tdt =
             )
 
 
+{-| Decodes the `Grouping` of a `Let`, written as whether it is `WithNext`.
+-}
+groupingDecoder : Bytes.Decode.Decoder Grouping
+groupingDecoder =
+    Bytes.Decode.map
+        (\withNext ->
+            if withNext then
+                WithNext
+
+            else
+                Alone
+        )
+        BD.bool
+
+
 {-| Produces a decoder for a definition as `defEncoderD` writes it. Any non-zero
 byte before a `TailDef`'s solver variable is read as present.
 -}
-defDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Def Name)
+defDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Def id)
 defDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -1066,7 +1140,7 @@ defDecoderS st tdt =
 {-| Produces a decoder for a destructor as `exprEncoderD` writes one in a
 `Destruct`: its name, its path and its type.
 -}
-destructorDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Destructor Name)
+destructorDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Destructor id)
 destructorDecoderS st tdt =
     Bytes.Decode.map3 Destructor
         (StringTable.stringDec st)
@@ -1105,7 +1179,7 @@ deciderDecoderS st decoder =
 
 {-| Produces a decoder for a choice as `choiceEncoderD` writes it.
 -}
-choiceDecoderS : StringTable -> TypeTable.Decoded -> Bytes.Decode.Decoder (Choice Name)
+choiceDecoderS : StringTable -> TypeTable.Decoded id -> Bytes.Decode.Decoder (Choice id)
 choiceDecoderS st tdt =
     Bytes.Decode.unsignedInt8
         |> Bytes.Decode.andThen
@@ -1238,7 +1312,7 @@ pathDecoderS st =
 the type table are written ahead of the body, but neither is complete until
 every type of the body has been interned, so each body encoder interns its
 types first and returns one of these, which writes the bytes once both tables
-exist. Each type is written as the id `TypeTable.intern` gave it.
+exist. A type is written as its id in the type table.
 -}
 type alias Deferred =
     StringTable -> TypeTable -> Bytes.Encode.Encoder
@@ -1303,8 +1377,8 @@ annotationEncoderD (Can.Forall freeVars tipe) tb =
     )
 
 
-{-| Prepares a node's encoding: a tag byte, then its fields. Dependency sets are
-not written, so a `Manager` node is its tag alone. Tag 2 is not used.
+{-| Prepares a node's encoding: a tag byte, then its fields without the
+dependency set and the solver variable of its meta. Tag 2 is not used.
 -}
 nodeEncoderD : Node Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
 nodeEncoderD node tb =
@@ -1462,8 +1536,8 @@ namedExprEncoderD ( name, expr ) tb =
 
 
 {-| Prepares the encoding of a located name with its type. The region is
-written in the fixed-width form of `A.locatedEncoder`, not the varint form used
-for the other regions of the body.
+written in the fixed-width form of `A.locatedEncoder`, not the varint form of
+`A.regionEncoderV`.
 -}
 typedLocatedNameEncoderD : ( A.Located Name, Can.Type Name ) -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
 typedLocatedNameEncoderD ( locName, tipe ) tb =
@@ -1514,17 +1588,15 @@ leafExprD tag fields meta tb =
 
 
 {-| Prepares an expression's encoding: a tag byte, its fields, and its type
-last. A solver variable and a lambda id are not written. An `Int` is written as
-an exact 64-bit integer, not as a float, followed by its `Can.WideInt`, if any
-(`Can.wideIntEncoder`, since format version 9). A `VarDebug`'s home and
-unhandled-value name are not written.
+last. The solver variable of its meta and a lambda id are not written. An `Int`
+is written as an exact 64-bit integer, not as a float, followed by its
+`Can.WideInt`, if any. A `VarDebug`'s home and optional name are not written.
 
 Types are interned in a fixed order, mostly children first and the
-expression's own type last, but a `List` and a
-`TailCall` intern their own type before their elements, and a `Call`, an `If`
-and a `Tuple` intern it after their first parts (the function; the final
-branch; the first two elements). A field list written in descending key order
-is interned in ascending order.
+expression's own type last, but a `List` and a `TailCall` intern their own type
+before their elements, and a `Call`, an `If` and a `Tuple` intern it after their
+first parts (the function; the final branch; the first two elements). A field
+list written in descending key order is interned in ascending order.
 
 -}
 exprEncoderD : Expr Name -> TypeTable.Builder -> ( Deferred, TypeTable.Builder )
@@ -1699,7 +1771,7 @@ exprEncoderD expr tb =
             , tb3
             )
 
-        Let def body meta ->
+        Let grouping def body meta ->
             let
                 ( dDef, tb1 ) =
                     defEncoderD def tb
@@ -1713,6 +1785,7 @@ exprEncoderD expr tb =
             ( \st tt ->
                 Bytes.Encode.sequence
                     [ Bytes.Encode.unsignedInt8 19
+                    , BE.bool (grouping == WithNext)
                     , dDef st tt
                     , dBody st tt
                     , TypeTable.reference tt id
@@ -2092,11 +2165,13 @@ choiceEncoderD choice tb =
 
 {-| The version of the binary format of both graphs, written as their first
 byte. It must change with any change to the layout, so that an artifact in an
-older layout fails to decode rather than decoding into the wrong values.
+older layout fails to decode rather than decoding into the wrong values. The type
+environment that a file holds after a graph (`Compiler.IR.Typed.TypeEnv`) has no
+version of its own, so a change to its layout counts too.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    9
+    11
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2511,7 +2586,7 @@ collectStringsFromExpr expr acc =
                 (acc |> collectStringsFromExpr final)
                 branches
 
-        Let def body _ ->
+        Let _ def body _ ->
             acc
                 |> collectStringsFromDef def
                 |> collectStringsFromExpr body

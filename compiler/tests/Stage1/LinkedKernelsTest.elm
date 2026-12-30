@@ -1,13 +1,22 @@
 module Stage1.LinkedKernelsTest exposing (suite)
 
-{-| The test bundle is built by stock `elm make`, like Stage 1, and must be post-processed like it
-(plans/stage1-direct-kernel-linking.md): eco/system's JS kernels linked in, then the kernel overrides
-applied. This is a guard of that build, not of a compiler module.
+{-| Checks how the test bundle itself is built, not a compiler module. Stock
+`elm make` builds it, as it builds the compiler's Stage 1, and the result must
+be post-processed in the same way
+(`compiler/scripts/post-process-stock-elm.js`): eco's JavaScript kernels are
+linked in, and then the kernel overrides are applied, which change or add to the
+kernel code.
 
-  - Without the post-processing the bundle crashes when it loads: the kernel stubs these modules reach
-    are `Debug.todo`.
-  - Without the overrides, or with them applied before the kernels are linked, the SeqDict equality and
-    Hashed printing cases fail.
+  - Without the post-processing the bundle crashes when it loads, since the
+    kernel references in eco's own modules are stubs whose body is `Debug.todo`.
+  - If the overrides were applied before the kernels were linked, the `==` test
+    and the `Debug.toString` test would fail: their overrides are kept only in a
+    bundle that already holds the FNV kernel. With no overrides at all, the
+    kernel functions `unsafeInsert` and `removeIndex` would be missing too, since
+    elm/core does not define them.
+
+The first two tests check that `HashedDict` works on the linked kernels: a
+lookup after two inserts, and 300 keys of which every second one is removed.
 
 -}
 
@@ -17,6 +26,8 @@ import HashedDict
 import Test exposing (Test)
 
 
+{-| The tests of the linked kernels and of the overrides.
+-}
 suite : Test
 suite =
     Test.describe "eco kernels linked into the stock-Elm test bundle"

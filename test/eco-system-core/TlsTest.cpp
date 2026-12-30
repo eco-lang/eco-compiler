@@ -1,26 +1,35 @@
-// TLS unit tests of eco-system-core-test (system-kernel/src/eco-system/Tls/).
+// The TLS code has to cope with situations that a test of an ordinary successful connection may not reach: a
+// certificate file that does not load beside a directory that does, a trust list with no certificate in it, a send that
+// fails just before a receive does, and a connect whose Task is killed halfway. A mistake in one of them would show up
+// as a rejected server, a misleading error code or a program that never ends. These tests cover those four cases, in
+// the TLS area of eco-system-core-test.
 //
-// TLS-04: with SSL_CERT_FILE naming a file that does not load and SSL_CERT_DIR naming a good hashed
-//   directory, the mode-0 (SystemCertificates) context still trusts the directory's CA.
-//   `makeSystemContext` (S/Tls/TlsContext.cpp) used to pass both to one `SSL_CTX_load_verify_locations`,
-//   which returns before adding the directory when the file fails; it now loads each on its own. Each
-//   variant runs in a child scenario, because the mode-0 context is built once per process; a
-//   control (directory only) checks the fixture.
-// TLS-05: mode 1 (TrustedCertificates) with PEM text holding no certificate fails with
-//   ERR_SSL_NO_CERTIFICATES (as the JS backend does and the docs say); native used to report the PEM
-//   parser's ERR_SSL_NO_START_LINE, because `makeTrustedContext` kept the queued error.
-// TLS-08: a failed send's errno is what a later write reports. TlsTransport kept one error slot, so
-//   the best-effort `sendOut` at the start of `read` recorded EPIPE and the `recv` that followed
-//   overwrote it with ECONNRESET; the send's error is now kept apart. Linux only (AF_UNIX error
-//   ordering): the send fails with EPIPE because our end is shut for writing, the recv with
-//   ECONNRESET because the peer closed with our ClientHello bytes unread.
-// TLS-10: a TLS connect used to run as two Tasks, the second (a binding built from a table entry)
-//   started by the first's completion, so a kill between them left the entry until the heap
-//   generation changed. The configuration job now hands off to the socket connect under the same
-//   resume token. The child scenario drives `tlsConnectBody` to a refused port: completing normally,
-//   killed after the hand-off (the old window: the connect is already registered, no table entry
-//   is left) and killed while the configuration job is in flight; each leaves no table entry, no
-//   pending connect and no hold, and a killed Task is never resumed.
+// Two certificates in PEM text are the fixture: a test certificate authority (CA), and a leaf for `localhost` that it
+// signed. Two of the tests run a *child scenario*, a function run in a fresh process of this binary (see
+// `ChildScenario.hpp`). The certificate lookup needs one because the system-certificates context is built once per
+// process, from the environment. The connect test runs in one too, which is killed if it has not ended after 60 s.
+//
+// What the tests establish:
+//
+//   * With `SSL_CERT_FILE` naming a missing file, and again with it naming a file that is not PEM, the
+//     system-certificates context still finds the CA in the hashed directory that `SSL_CERT_DIR` names. A control run
+//     with an empty `SSL_CERT_FILE` comes first, to show that the fixture and the lookup work.
+//   * Building a trusted-certificates configuration fails with `ERR_SSL_NO_CERTIFICATES`, and a message that begins
+//     "trusted certificates", for three texts: an empty one, one that is not PEM, and a certificate block whose
+//     contents are not a certificate.
+//   * After a send has failed with EPIPE inside a transport's `read`, and that `read` has failed too, the next `write`
+//     reports EPIPE, not the error of the receive.
+//   * A connect to a refused port fails its Task once. A connect killed just after its configuration job hands off to
+//     the socket connect, and one killed before the finished job is drained, never resume their Task while the test
+//     runs. After each connect, no configuration job, pending connect or hold (a claim that keeps the event loop from
+//     ending for lack of work) is left.
+//
+// Nothing here runs on Windows. The send test runs only on Linux, because it depends on which errors an AF_UNIX socket
+// gives there. The connect test needs a build with `ECO_TEST_HOOKS`.
+//
+// Among what is not tested: a completed handshake, so the lookup test shows that the CA is found, not that a server is
+// accepted; server configurations; the error code of the refused connect; that a kill cancels the connect, rather than
+// leaving it to be refused; and killing a connect that would succeed.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -62,7 +71,8 @@ namespace {
 
 using namespace Eco::System;
 
-// The test CA and the localhost leaf it signed: test/eco-system/src/TlsFixtures.elm (caPem, serverCertPem).
+/// The self-signed certificate of the test CA, in PEM. It is a copy of `caPem` in
+/// test/eco-system/src/TlsFixtures.elm.
 const char* const kCaPem = R"(-----BEGIN CERTIFICATE-----
 MIIBoTCCAUegAwIBAgIUTfp76fEYVXUrhc588JfbF+nX9wgwCgYIKoZIzj0EAwIw
 HTEbMBkGA1UEAwwSZWNvLXN5c3RlbSB0ZXN0IENBMCAXDTI2MTAwNzIzNTU1N1oY
@@ -76,6 +86,8 @@ CgYIKoZIzj0EAwIDSAAwRQIhAM+vEoS9d/nwa7XauPgy8maHFmdjyTNxukhtMRNt
 -----END CERTIFICATE-----
 )";
 
+/// The certificate for `localhost` and 127.0.0.1 that the test CA signed, in PEM. It is a copy of `serverCertPem` in
+/// the same Elm module.
 const char* const kLeafPem = R"(-----BEGIN CERTIFICATE-----
 MIIByDCCAW6gAwIBAgIUBzpMJoPw+wvGAu8RiGTHuVT3pSYwCgYIKoZIzj0EAwIw
 HTEbMBkGA1UEAwwSZWNvLXN5c3RlbSB0ZXN0IENBMCAXDTI2MTAwNzIzNTU1N1oY
@@ -90,6 +102,8 @@ eGp1s+BJr+jAywDQE+iiry+8B3RN41W82gY1xQ==
 -----END CERTIFICATE-----
 )";
 
+/// Returns the first certificate in the PEM text `pem`, or null if there is none or the reading fails. The caller must
+/// free it with `X509_free`. `pem` must not be null.
 X509* parsePem(const char* pem) {
     BIO* bio = BIO_new_mem_buf(pem, -1);
     X509* x = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
@@ -97,6 +111,7 @@ X509* parsePem(const char* pem) {
     return x;
 }
 
+/// Replaces the contents of the file `path` with `text`, creating it if needed, and returns whether that succeeded.
 bool writeFile(const std::string& path, const std::string& text) {
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return false;
@@ -104,17 +119,20 @@ bool writeFile(const std::string& path, const std::string& text) {
     return std::fclose(f) == 0 && ok;
 }
 
-// ---- TLS-04 ---------------------------------------------------------------------------------
+// ---- A certificate file that does not load, beside a directory that does ---------------------
 
-// The scratch directory of this test run (the parent's pid), shared with its child scenarios.
+/// Returns the scratch directory of the certificate lookup test: the value of `ECO_TLS04_ROOT` if that is set,
+/// otherwise a name under /tmp made from this process's id. It does not create the directory.
 std::string tls04Root() {
     const char* r = std::getenv("ECO_TLS04_ROOT");
     return r ? r : "/tmp/eco-tls04-" + std::to_string(::getpid());
 }
 
-// Child: builds the mode-0 context from the environment the parent set, and exits 0 when the
-// fixture leaf's issuer (the test CA) is found in its store, 3 when it is not, other values on
-// setup failures.
+/// Builds the system-certificates context (mode 0) from this process's `SSL_CERT_FILE` and `SSL_CERT_DIR`, and looks up
+/// the issuer of the fixture leaf in its store. It is a child scenario.
+///
+/// Returns 0 if the issuer is found and 3 if the lookup finds none or fails. It returns 4 if the context cannot be
+/// built, 5 if the leaf cannot be parsed and 6 if the lookup cannot be set up.
 int scenarioTls04IssuerFound() {
     initCoreRuntime();
     ensureTlsInit();
@@ -139,7 +157,10 @@ int scenarioTls04IssuerFound() {
     return rc == 1 ? 0 : 3;
 }
 
-// Writes the hashed CA directory and a garbage PEM file under the scratch root.
+/// Creates the files of the certificate lookup test in the scratch directory, and returns whether they were written.
+///
+/// It sets `dir` to a directory holding the CA under the name OpenSSL looks for, the hash of its subject followed by
+/// `.0`, and `garbage` to a file that is not PEM. Both are set even on failure. Nothing removes the files afterwards.
 bool tls04Fixture(std::string& dir, std::string& garbage) {
     const std::string root = tls04Root();
     dir = root + "/dir";
@@ -154,13 +175,15 @@ bool tls04Fixture(std::string& dir, std::string& garbage) {
     return writeFile(dir + "/" + name, kCaPem) && writeFile(garbage, "not a certificate\n");
 }
 
+/// Checks that the test CA in `SSL_CERT_DIR` is found when `SSL_CERT_FILE` names a missing file, and when it names one
+/// that is not PEM. If the control run, with an empty `SSL_CERT_FILE`, fails, the other two are not run.
 void testTls04BadFileDisablesDir() {
     std::printf("tls/bad-ssl-cert-file-does-not-stop-a-good-ssl-cert-dir\n");
     std::string dir, garbage;
     CHECK(tls04Fixture(dir, garbage));
     const std::string root = tls04Root();
 
-    // Control: the directory alone, so the fixture and the lookup are sound.
+    // An empty `SSL_CERT_FILE` counts as unset.
     auto control = ChildScenario::runChildScenario(
         "tls/issuer-found", {{"ECO_TLS04_ROOT", root}, {"SSL_CERT_FILE", ""}, {"SSL_CERT_DIR", dir}}, 30000);
     CHECK_MSG(control.ok(), "control (SSL_CERT_DIR only): " + control.describe() + "; stderr: " + control.err);
@@ -172,7 +195,8 @@ void testTls04BadFileDisablesDir() {
     auto bad = ChildScenario::runChildScenario(
         "tls/issuer-found", {{"ECO_TLS04_ROOT", root}, {"SSL_CERT_FILE", garbage}, {"SSL_CERT_DIR", dir}},
         30000);
-    // Exit 3 is "issuer not found"; anything else but 0 is a setup failure, not the defect.
+    // The first two checks fail only for a run that ended with neither 0 nor 3, such as one whose setup failed. The
+    // third is the one that requires the CA to be found.
     CHECK_MSG(missing.ok() || (missing.exited && missing.exitCode == 3), "missing file: " + missing.describe());
     CHECK_MSG(bad.ok() || (bad.exited && bad.exitCode == 3), "garbage file: " + bad.describe());
     CHECK_MSG(missing.ok() && bad.ok(), "TLS-04: missing SSL_CERT_FILE: " + missing.describe() +
@@ -180,8 +204,10 @@ void testTls04BadFileDisablesDir() {
                                             " (exit 3 = CA in SSL_CERT_DIR not found)");
 }
 
-// ---- TLS-05 ---------------------------------------------------------------------------------
+// ---- Trusted certificates with no certificate -------------------------------------------------
 
+/// Checks that a trusted-certificates configuration (mode 1) is refused with `ERR_SSL_NO_CERTIFICATES`, and not with
+/// the PEM parser's own error, for each of three texts without a usable certificate.
 void testTls05NoCertificatesCode() {
     std::printf("tls/trusted-certificates-with-no-certificate-gives-err-ssl-no-certificates\n");
     ensureTlsInit();
@@ -194,17 +220,21 @@ void testTls05NoCertificatesCode() {
     }
 }
 
-// ---- TLS-08 ---------------------------------------------------------------------------------
+// ---- A failed send followed by a failed receive ------------------------------------------------
 
 #ifdef __linux__
+/// Checks that a transport's `write` reports the EPIPE of an earlier failed send, although a `read` has failed since.
+///
+/// The transport runs over one end of an AF_UNIX socket pair whose send queue has been filled, so that its ClientHello
+/// stays pending. That end is then shut down for writing, which makes the send at the start of `read` fail with EPIPE.
+/// The other end is closed with the filler unread, which makes the receive that follows fail with ECONNRESET. The test
+/// checks that `read` fails, but not with which error, which it only prints if the last check fails.
 void testTls08SendErrorOverwritten() {
     std::printf("tls/failed-send-errno-is-what-the-next-write-reports\n");
     ensureTlsInit();
     int sv[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
     for (int fd : sv) ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
-    // Fill our end until the peer's queue is full, so the ClientHello stays pending in the transport
-    // and the peer closes with unread data (which gives our end ECONNRESET).
     char junk[4096] = {};
     size_t queued = 0;
     for (;;) {
@@ -225,14 +255,14 @@ void testTls08SendErrorOverwritten() {
     const bool pendingBefore = hs == 1 && t->wantWrite && t->hasPendingWrite();
     CHECK_MSG(pendingBefore, "handshake rc " + std::to_string(hs) + ", the ClientHello did not stay pending");
 
-    ::shutdown(sv[0], SHUT_WR);   // the next send fails with EPIPE
-    ::close(sv[1]);               // the next recv fails with ECONNRESET (unread data in the peer)
+    ::shutdown(sv[0], SHUT_WR);   // makes the next send fail with EPIPE
+    ::close(sv[1]);               // makes the next recv fail with ECONNRESET, as the filler is unread
 
     char buf[256];
     ssize_t r = t->read(buf, sizeof buf);
     const std::string afterRead = t->errCode;
-    // Precondition: the read's best-effort send failed (the transport is broken, nothing pending)
-    // and its recv failed too.
+    // A transport reports nothing pending once a send has failed. The ClientHello was pending before, and with the
+    // write side shut down it cannot have been sent.
     const bool sendFailed = !t->hasPendingWrite();
     CHECK_MSG(sendFailed, "the send at the start of read did not fail");
     CHECK_MSG(r == -2, "read returned " + std::to_string(r));
@@ -242,18 +272,21 @@ void testTls08SendErrorOverwritten() {
     t.reset();
     ::close(sv[0]);
 
-    if (!pendingBefore || !sendFailed || r != -2 || w != -2) return;   // could not reach the defect
+    if (!pendingBefore || !sendFailed || r != -2 || w != -2) return;   // already reported above
     CHECK_MSG(code == "EPIPE",
               "TLS-08: write after a failed send reports " + code + " (read left " + afterRead + "); expected EPIPE");
 }
 #endif
 
-// ---- TLS-10 ---------------------------------------------------------------------------------
+// ---- Connects that fail or are killed ---------------------------------------------------------
 
 #if ECO_TEST_HOOKS
+/// How each resumed connect Task ended, "ok" or "fail", in order. The connect scenario clears it
+/// before part (a) and before part (b).
 std::vector<std::string> g_tls10Resumed;
 
-// The connect Task's resume closure: records whether it succeeded or failed.
+/// Records in `g_tls10Resumed` whether the Task in `args[0]` is a success or a failure, and returns `()`. It is the
+/// function of the resume closure that the connect scenario passes to `tlsConnectBody`.
 void* tls10ResumeEval(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -261,7 +294,8 @@ void* tls10ResumeEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// Returns a loopback TCP port nothing listens on (bound once, then closed), or 0.
+/// Returns a loopback TCP port that was free a moment ago, or 0 if one could not be obtained. The port was bound and
+/// then released without listening, so a connect to it should be refused, but nothing reserves it.
 int64_t tls10RefusedPort() {
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return 0;
@@ -278,7 +312,10 @@ int64_t tls10RefusedPort() {
     return port;
 }
 
-// Builds tlsConnectBody's payload for 127.0.0.1:`port`, mode 2 (NoVerification), no timeout, no ALPN.
+/// Builds the argument of `tlsConnectBody` for a connect to 127.0.0.1 on `port` with server name `localhost`, no
+/// certificate verification (mode 2), no timeout and no ALPN offer.
+///
+/// It allocates, so it may collect, and the caller must root the result before the next GC point.
 HPointer tls10Payload(int64_t port) {
     HPointer addr = alloc::listNil(), name = alloc::listNil(), pem = alloc::listNil();
     HPointer target = alloc::listNil(), settings = alloc::listNil(), verification = alloc::listNil();
@@ -294,7 +331,8 @@ HPointer tls10Payload(int64_t port) {
     return alloc::tuple3(alloc::boxed(target), alloc::boxed(settings), alloc::boxed(tls), 0);
 }
 
-// Drains the pool and the socket events until `done` holds or `ms` pass; returns whether it held.
+/// Drains the worker pool and the socket events, about once a millisecond, until `done` returns true, and returns true.
+/// Returns false if `ms` milliseconds have passed first. Draining runs Elm closures, so it is a GC point.
 template <typename P>
 bool tls10DrainUntil(P done, int ms) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -307,7 +345,8 @@ bool tls10DrainUntil(P done, int ms) {
     }
 }
 
-// Drains only the pool (no socket events, so no connect completes on this thread) until `done` holds or `ms` pass.
+/// Does what `tls10DrainUntil` does but drains only the worker pool. A connect that the reactor finishes meanwhile
+/// keeps its entry in `pendingConnects`, because its event stays queued.
 template <typename P>
 bool tls10DrainOnlyPool(P done, int ms) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -319,7 +358,12 @@ bool tls10DrainOnlyPool(P done, int ms) {
     }
 }
 
-// Child: three connects to a refused port, as the file comment describes. Exits 0 when all checks pass.
+/// Connects to a refused port in three ways, and returns 0 if every check passed, otherwise 1. It is a child scenario.
+///
+/// A connect has two steps under one resume token: a pool job that builds the TLS configuration, and the socket connect
+/// that the job's hand-off starts. The scenario lets one connect run to its end, kills 20 just after the hand-off, and
+/// kills 20 more before the job is drained. After each it waits until no configuration job and no pending connect is
+/// left and the hold counts are back at their starting values.
 int scenarioTls10NoStage2() {
     initCoreRuntime();
     ensureTlsInit();
@@ -344,7 +388,7 @@ int scenarioTls10NoStage2() {
     HPointer kill = alloc::listNil();
     Elm::StackRootGuard g({&resume, &payload, &kill});
 
-    // (a) Not killed: the Task fails once (connection refused), and nothing is left behind.
+    // (a) Not killed: the Task must fail, once.
     g_tls10Resumed.clear();
     kill = tlsConnectBody(payload, resume);
     CHECK_MSG(tls10DrainUntil([&] { return !g_tls10Resumed.empty() && settled(); }, 10000),
@@ -352,8 +396,8 @@ int scenarioTls10NoStage2() {
     CHECK_MSG(g_tls10Resumed.size() == 1 && g_tls10Resumed[0] == "fail",
               "TLS-10 (a): resumed " + std::to_string(g_tls10Resumed.size()) + " times, want one failure");
 
-    // (b) Killed after the configuration job was drained: the old window between the two stages. The socket connect
-    // is already registered under the Task's token; the kill cancels it, and no table entry remains.
+    // (b) Killed between the hand-off and the socket connect's result. Only the pool is drained first, so the result
+    // cannot reach the Task before the kill.
     const int n = 20;
     g_tls10Resumed.clear();
     for (int i = 0; i < n; ++i) {
@@ -367,7 +411,7 @@ int scenarioTls10NoStage2() {
     }
     CHECK_MSG(g_tls10Resumed.empty(), "TLS-10 (b): a killed connect Task was resumed");
 
-    // (c) Killed at once, while the configuration job is queued or running.
+    // (c) Killed at once. The job may be queued, running or finished, but its result has not been drained.
     for (int i = 0; i < n; ++i) {
         kill = tlsConnectBody(payload, resume);
         (void)Scheduler::callClosure1(kill, alloc::unit());
@@ -378,6 +422,7 @@ int scenarioTls10NoStage2() {
     return CoreTest::g_failures == 0 ? 0 : 1;
 }
 
+/// Checks that the connect scenario passes in a child process.
 void testTls10NoStage2Entries() {
     std::printf("tls/killed-connect-leaves-no-pending-entry-connect-or-hold\n");
     auto r = ChildScenario::runChildScenario("tls/connect-no-stage-2", {}, 60000);

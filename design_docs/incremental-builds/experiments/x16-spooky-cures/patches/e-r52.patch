@@ -1,0 +1,424 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm src/Compiler/MonoOpt/AbiCloning.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/AbiCloning.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/AbiCloning.elm	2026-12-27 17:02:32.719521988 +0000
+@@ -89,9 +89,10 @@
+ -}
+ 
+ import Array
+-import Compiler.Core.Annotation exposing (Region)
++import Compiler.Core.Annotation as A exposing (Region)
+ import Compiler.Core.Id as Id
+ import Compiler.Core.Name exposing (Name)
++import Compiler.Core.StableHash as StableHash
+ import Compiler.Elm.Package as Pkg
+ import Compiler.Elm.ModuleName as ModuleName
+ import Compiler.IR.DecisionTree.Test as DT
+@@ -864,7 +865,9 @@
+     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
+     , census : Bool
+     , report : Bool -- fill the six report tallies of `AbiCloningStats`
+-    , forwarders : Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )) -- see kernelForwarders
++    , forwarders : Dict String Mono.SpecId -- the forwarders made so far, by `forwarderKey`; see ensureForwarder
++    , made : List MadeForwarder -- the same, the most recent first
++    , nextLambda : Int
+     , charOk : Bool -- a partial application may hold a Char: True for template callbacks
+     }
+ 
+@@ -990,7 +993,9 @@
+                       , functions = Array.map (Maybe.andThen signatureOf) record.nodes
+                       , specGlobals = record.registry.reverseMapping
+                       , memberKinds = record.lssMemberKinds
+-                      , forwarders = kernelForwarders reverseWalk record.registry record.nodes
++                      , forwarders = Dict.empty
++                      , made = []
++                      , nextLambda = record.nextLambdaIndex
+                       , charOk = False
+                       , srcIndex =
+                             if census then
+@@ -1003,13 +1008,35 @@
+                     record.nodes
+         in
+         let
+-            ( listStamps, listOutcomes ) =
++            ( ( listStamps, listOutcomes ), endCtx ) =
+                 listCallbackStamps index finalCtx graph
+ 
+             finalStats =
+                 finalCtx.stats
++
++            registry =
++                record.registry
++
++            made =
++                List.reverse endCtx.made
+         in
+-        ( Mono.MonoGraph { record | nodes = nodes1, listCallbacks = listStamps }
++        ( Mono.MonoGraph
++            { record
++                | nodes = List.foldl (\m acc -> Array.push (Just m.node) acc) nodes1 made
++                , listCallbacks = listStamps
++                , nextLambdaIndex = endCtx.nextLambda
++                , registry =
++                    { registry
++                        | nextId = registry.nextId + List.length made
++                        , reverseMapping = List.foldl (\m acc -> Array.push (Just ( m.global, m.tipe )) acc) registry.reverseMapping made
++                        , symbols =
++                            if Array.isEmpty registry.symbols then
++                                registry.symbols
++
++                            else
++                                List.foldl (\m acc -> StableNames.setSymbol m.specId m.symbol acc) registry.symbols made
++                    }
++            }
+         , { finalStats | templateCallbacks = Dict.foldl (\k n acc -> Dict.update k (\v -> Just (Maybe.withDefault 0 v + n)) acc) finalStats.templateCallbacks listOutcomes }
+         )
+ 
+@@ -1028,8 +1055,8 @@
+ (`callbackOutcome`).
+ 
+ -}
+-listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( Dict Int Mono.CallbackStamp, Dict String Int )
+-listCallbackStamps index ctx (Mono.MonoGraph record) =
++listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( ( Dict Int Mono.CallbackStamp, Dict String Int ), StampCtx )
++listCallbackStamps index ctx0 (Mono.MonoGraph record) =
+     let
+         label comb =
+             "List."
+@@ -1095,8 +1122,8 @@
+                     Nothing
+     in
+     Dict.foldl
+-        (\specId comb ( acc, counts ) ->
+-            case ( appArity comb, specFunctionRow specId ctx ) of
++        (\specId comb ( ( acc, counts ), ctxIn ) ->
++            case ( appArity comb, specFunctionRow specId ctxIn ) of
+                 ( Just arity, Just ( params, _ ) ) ->
+                     case params of
+                         fType :: _ ->
+@@ -1104,23 +1131,26 @@
+                                 callback =
+                                     Mono.MonoVarLocal "callback" fType
+ 
++                                ctx =
++                                    ensureForwarder index callback arity ctxIn
++
+                                 outcome =
+                                     callbackOutcome index ctx callback arity
+                             in
+                             case callbackStampFor index ctx callback arity of
+                                 Just stamp ->
+-                                    ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts )
++                                    ( ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
+ 
+                                 Nothing ->
+-                                    ( acc, tally (label comb ++ "|" ++ outcome) counts )
++                                    ( ( acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
+ 
+                         [] ->
+-                            ( acc, counts )
++                            ( ( acc, counts ), ctxIn )
+ 
+                 _ ->
+-                    ( acc, counts )
++                    ( ( acc, counts ), ctxIn )
+         )
+-        ( Dict.empty, Dict.empty )
++        ( ( Dict.empty, Dict.empty ), ctx0 )
+         (ListCombinators.recognize record.registry)
+ 
+ 
+@@ -1151,49 +1181,121 @@
+             Nothing
+ 
+ 
+-{-| Returns the specializations whose node is a forwarder (`forwarderOf`), each with
+-its parameter and return types, by the kernel they call.
++{-| A forwarder made for a kernel function used as the callback of a template: a new
++specialization that only calls the kernel. Its symbol is made from the kernel's name and
++the layout alone, so no other specialization has a say in which function a template calls.
++-}
++type alias MadeForwarder =
++    { specId : Mono.SpecId
++    , global : Mono.Global
++    , tipe : Mono.MonoType
++    , node : Mono.MonoNode
++    , symbol : String
++    }
++
++
++{-| Returns the key of the forwarder of a kernel function at a layout.
++-}
++forwarderKey : ( Name, Name, Name ) -> List Mono.MonoType -> Mono.MonoType -> String
++forwarderKey ( prefix, home, name ) params ret =
++    String.join " " (prefix :: home :: name :: List.map layoutString (ret :: params))
+ 
+-Each list is in ascending order of spec symbol (`ownerSymbol`), and then of
+-layout. `reverseWalk` walks the nodes backwards, as in `collectInstances`.
+ 
++{-| Makes the forwarder that `callbackStampFor` needs for `callback`, applied to `appArity`
++arguments, if that is a kernel function and there is none at its layout yet.
+ -}
+-kernelForwarders : Bool -> Mono.SpecializationRegistry -> Array.Array (Maybe Mono.MonoNode) -> Dict ( Name, Name, Name ) (List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType ))
+-kernelForwarders reverseWalk registry nodes =
++ensureForwarder : Dict Int MemberInfo -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
++ensureForwarder index callback appArity ctx =
+     let
+-        found =
+-            Tuple.second
+-                ((if reverseWalk then
+-                    Array.foldr
+-
+-                  else
+-                    Array.foldl
+-                 )
+-                    (\( specId, maybeNode ) ( _, acc ) ->
+-                        ( specId + 1
+-                        , case Maybe.andThen forwarderOf maybeNode of
+-                            Just forwarder ->
+-                                Dict.update forwarder.kernel
+-                                    (\v -> Just (( specId, forwarder.params, forwarder.return ) :: Maybe.withDefault [] v))
+-                                    acc
++        need : ( Name, Name, Name ) -> Int -> Mono.MonoType -> StampCtx
++        need (( prefix, home, name ) as key) arity t =
++            case peelKernel arity t of
++                Just ( params, ret ) ->
++                    let
++                        text =
++                            forwarderKey key params ret
++                    in
++                    if Dict.member text ctx.forwarders then
++                        ctx
+ 
+-                            Nothing ->
+-                                acc
+-                        )
+-                    )
+-                    ( 0, Dict.empty )
+-                    (Array.indexedMap Tuple.pair nodes)
+-                )
++                    else
++                        let
++                            specId =
++                                Array.length ctx.functions
++
++                            global =
++                                Mono.Global (ModuleName.Canonical Pkg.kernel (prefix ++ ".Kernel." ++ home)) name
++
++                            tipe =
++                                Mono.mFunction Mono.topWiden params ret
++
++                            named =
++                                List.indexedMap (\i p -> ( "a" ++ String.fromInt i, p )) params
++
++                            body =
++                                Mono.MonoCall A.zero
++                                    (Mono.MonoVarKernel A.zero prefix home name tipe)
++                                    (List.map (\( n, p ) -> Mono.MonoVarLocal n p) named)
++                                    ret
++                                    Mono.defaultCallInfo
++
++                            info =
++                                { lambdaId = Mono.AnonymousLambda (ModuleName.Canonical Pkg.kernel home) ctx.nextLambda
++                                , srcLambda = Nothing
++                                , lssMember = Nothing
++                                , captures = []
++                                , params = named
++                                , closureKind = Nothing
++                                , captureAbi = Nothing
++                                }
++                        in
++                        { ctx
++                            | forwarders = Dict.insert text specId ctx.forwarders
++                            , functions = Array.push (Just ( params, ret )) ctx.functions
++                            , nextLambda = ctx.nextLambda + 1
++                            , made =
++                                { specId = specId
++                                , global = global
++                                , tipe = tipe
++                                , node = Mono.MonoDefine (Mono.MonoClosure info body tipe) tipe
++                                , symbol = StableNames.specSymbol global (StableHash.finish (StableHash.string text StableHash.init))
++                                }
++                                    :: ctx.made
++                        }
++
++                Nothing ->
++                    ctx
+     in
+-    Dict.map
+-        (\_ fs ->
+-            List.sortBy
+-                (\( specId, params, ret ) ->
+-                    ( ownerSymbol registry specId, List.map layoutString (ret :: params) )
+-                )
+-                fs
+-        )
+-        found
++    case callback of
++        Mono.MonoVarKernel _ prefix home name t ->
++            need ( prefix, home, name ) appArity t
++
++        Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name t) bound _ _ ->
++            need ( prefix, home, name ) (List.length bound + appArity) t
++
++        Mono.MonoVarLocal _ ((Mono.MFunction (Mono.LSet [ m ]) _ _) as t) ->
++            case ( Dict.member m index, Dict.get m ctx.origins ) of
++                ( False, Just (Mono.OriginKernel prefix home name) ) ->
++                    need ( prefix, home, name ) appArity t
++
++                _ ->
++                    ctx
++
++        _ ->
++            ctx
++
++
++{-| Flattens a kernel function's type to `arity` parameters (`peelStages`), if what is left
++is not a function: a kernel called with fewer arguments than it takes is no forwarder.
++-}
++peelKernel : Int -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
++peelKernel arity t =
++    case peelStages arity t of
++        Just ( _, Mono.MFunction _ _ _ ) ->
++            Nothing
++
++        peeled ->
++            peeled
+ 
+ 
+ {-| Returns the comparable key of the global that SpecId `specId` specializes, or
+@@ -1881,18 +1983,21 @@
+ Any other expression is returned as it was.
+ -}
+ stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+-stampCallbackArg index ctx expr =
++stampCallbackArg index ctxIn expr =
+     case expr of
+         Mono.MonoCall region func args resultType callInfo ->
+-            case templateKernel ctx func of
++            case templateKernel ctxIn func of
+                 Just k ->
+                     if List.length args /= k.kernelArity then
+-                        ( expr, ctx )
++                        ( expr, ctxIn )
+ 
+                     else
+                         case List.drop k.callbackIndex args |> List.head of
+                             Just callback ->
+                                 let
++                                    ctx =
++                                        ensureForwarder index callback k.appArity ctxIn
++
+                                     stamp =
+                                         callbackStampFor index ctx callback k.appArity
+ 
+@@ -1921,13 +2026,13 @@
+                                 )
+ 
+                             Nothing ->
+-                                ( expr, ctx )
++                                ( expr, ctxIn )
+ 
+                 Nothing ->
+-                    ( expr, ctx )
++                    ( expr, ctxIn )
+ 
+         _ ->
+-            ( expr, ctx )
++            ( expr, ctxIn )
+ 
+ 
+ {-| Returns the stamp for `callback`, a function that is applied to `appArity`
+@@ -1995,16 +2100,8 @@
+ -}
+ forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
+ forwarderAt ctx key arity t =
+-    case peelStages arity t of
+-        Just ( fargs, fret ) ->
+-            Dict.get key ctx.forwarders
+-                |> Maybe.withDefault []
+-                |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+-                |> List.head
+-                |> Maybe.map (\( specId, _, _ ) -> specId)
+-
+-        Nothing ->
+-            Nothing
++    peelKernel arity t
++        |> Maybe.andThen (\( params, ret ) -> Dict.get (forwarderKey key params ret) ctx.forwarders)
+ 
+ 
+ {-| Returns the stamp of a callback from the lambda set of its type, or `Nothing`
+@@ -2049,6 +2146,9 @@
+                             else
+                                 Nothing
+ 
++                        PsKernel key _ _ ->
++                            Maybe.map Mono.CallbackSpec (forwarderAt ctx key appArity calleeType)
++
+                         PsStampPap target ->
+                             papStamp ctx target.specId target.captureTypes appArity
+ 
+@@ -2150,6 +2250,9 @@
+                             else
+                                 "spec:arity"
+ 
++                        PsKernel _ _ _ ->
++                            "spec"
++
+                         PsStampPap target ->
+                             if papStamp ctx target.specId target.captureTypes appArity == Nothing then
+                                 "pap:arity"
+@@ -2417,6 +2520,23 @@
+                     , { ctx | stats = stats2 }
+                     )
+ 
++                PsKernel ( prefix, home, name ) params ret ->
++                    -- The kernel function itself, as in the body of a function that only forwards to it.
++                    let
++                        stats1 =
++                            ctx.stats
++
++                        dp1 =
++                            stats1.devirtPost
++                    in
++                    ( Mono.MonoCall region
++                        (Mono.MonoVarKernel region prefix home name (Mono.mFunction Mono.topWiden params ret))
++                        args
++                        resultType
++                        callInfo
++                    , { ctx | stats = { stats1 | devirtPost = { dp1 | fn = dp1.fn + 1 } } }
++                    )
++
+                 PsNoSpec ->
+                     let
+                         statsN =
+@@ -3384,6 +3504,7 @@
+ -}
+ type PostSettleOutcome
+     = PsStamp Mono.SpecId Bool
++    | PsKernel ( Name, Name, Name ) (List Mono.MonoType) Mono.MonoType
+     | PsNoSpec
+     | PsAmbiguous Int
+     | PsNotCandidate String
+@@ -3467,20 +3588,9 @@
+ postSettleKernel key func argCount ctx =
+     case func of
+         Mono.MonoVarLocal _ calleeType ->
+-            case peelStages argCount calleeType of
++            case peelKernel argCount calleeType of
+                 Just ( fargs, fret ) ->
+-                    case
+-                        Dict.get key ctx.forwarders
+-                            |> Maybe.withDefault []
+-                            |> List.filter (\( _, params, ret ) -> eqLayoutLists params fargs && Mono.eqLayout ret fret)
+-                            |> List.head
+-                            |> Maybe.map (\( specId, _, _ ) -> specId)
+-                    of
+-                        Just specId ->
+-                            PsStamp specId False
+-
+-                        Nothing ->
+-                            PsNotCandidate "g1kernelNoFwd"
++                    PsKernel key fargs fret
+ 
+                 Nothing ->
+                     PsNotCandidate "g1kernelUnpeelable"

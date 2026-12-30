@@ -1,15 +1,15 @@
 module DebugValueTypedTest exposing (main)
 
-{-| `Debug.toString` passed to `List.map` over a list of a custom type, and a
-partial `Debug.log` mapped over it.
+{-| `Debug.toString` mapped over a list of a custom type, and `Debug.log "logged"` mapped over
+another, print the constructors by name.
 
 ## eco
 
-Each `Debug` value is rewritten before monomorphization into a lambda around a
-saturated call (plans/constructor-representation-followups.md F3), which is
-lowered to the typed printer `Elm_Kernel_Debug_toString_typed` (or `eco.dbg`
-with a type id): never a closure over the untyped `Elm_Kernel_Debug_toString`,
-which prints `Ctor0` for a constructor.
+Printing a constructor's name needs the type of the value, which a closure over the kernel function
+`Elm_Kernel_Debug_toString` does not have: it would print `Ctor0` for `Leaf`. The compiler therefore
+turns a `Debug` function used as a value into a lambda around a full call, which is given the type.
+The CHECK-MLIR lines assert that the program uses `Elm_Kernel_Debug_toString_typed` and not the
+kernel function without a type.
 
 -}
 
@@ -22,6 +22,8 @@ which prints `Ctor0` for a constructor.
 import Html exposing (text)
 
 
+{-| A type with one constructor that has a field and one that has none.
+-}
 type Tree
     = Leaf Int
     | Node

@@ -14,10 +14,15 @@ namespace eco::jvm {
 
 namespace {
 
+/// What the name of a CAF's slot starts with if the CAF returns an object. The rest is the function's symbol.
 constexpr llvm::StringLiteral CafPrefix = "__eco_caf$";
-constexpr llvm::StringLiteral ScalarCafPrefix = "__eco_cafs$"; // A thunk returning i64, f64 or i32.
+/// The same for a CAF whose value is a long, a double or an int. Neither prefix is a prefix of the other.
+constexpr llvm::StringLiteral ScalarCafPrefix = "__eco_cafs$";
 
-// Fills params/results/desc/wide from the MLIR signature. Returns an error message or "".
+/// Sets `params`, `results`, `desc` and `wide` of `s` from its `type`, and returns an empty string.
+///
+/// If the JVM back end does not support the signature, returns a message that names the function by `s.name`. `desc`
+/// and `wide` are then unchanged, and `params` and `results` may be incomplete.
 std::string signatureOf(FuncSym &s) {
     auto ft = s.type;
     s.params.clear();
@@ -45,7 +50,7 @@ std::string signatureOf(FuncSym &s) {
         s.results.push_back(*k);
     }
     std::string res = s.results.empty() ? "V" : descOf(s.results[0]);
-    // JVMS 4.3.3: at most 255 parameter slots for a static method.
+    // The JVM allows a static method at most 255 parameter slots.
     s.wide = slots > 255;
     if (s.wide) {
         s.desc = std::string("(") + rt::ObjArrDesc + ")" + res;
@@ -61,52 +66,38 @@ std::string signatureOf(FuncSym &s) {
 
 } // namespace
 
-// The kernel binding table (E1, plans/jvm-phase2-00-master.md). Every prefix the compiler emits
-// for an is_kernel declaration has a row (Eco_Kernel_ one per package, with its modules); a symbol
-// no row matches is an error. Checked by test/scripts/jvm-check-kernel-abi.sh, which carries the
-// same table, and against the jar by test/scripts/jvm-check-kernel-table.sh.
+// The module lists are copied in test/scripts/jvm-check-kernel-abi.sh and test/scripts/jvm-e2e/report.js.
+// test/scripts/jvm-check-kernel-table.py reads the `Elm_Kernel_` and `Eco_Kernel_` rows below as text, and compares
+// their module lists with those copies, with the libraries' sources and with the classes in the runtime jar.
 const std::vector<KernelBindingRule> &kernelBindingRules() {
     static const std::vector<KernelBindingRule> rules = {
-        // elm-explorations kernels (elm-explorations-kernel): Elm_Kernel_<Module>_<name> of a module
-        // listed here binds to eco.kernel.explorations.<jpkg>.<Module>, one row per package
-        // (linearalgebra, webgl, test, markdown, benchmark), each with a non-empty module list and
-        // all BEFORE the Elm_Kernel_ catch-all below: bindKernel takes the first row that matches, and
-        // a row with an empty list would capture every Elm kernel. Each kernel sub-plan adds its row
-        // (elm-explorations-kernel/README.md, the kernel-wiring checklist), mirrored in
-        // test/scripts/jvm-check-kernel-abi.sh and test/scripts/jvm-e2e/report.js and checked by
-        // test/scripts/jvm-check-kernel-table.py.
+        // The elm-explorations kernels, one row for each package. They must come before the row for all other
+        // Elm_Kernel_ modules, which would match theirs too, and each must list its modules, or it would match all.
         {"Elm_Kernel_", "eco/kernel/explorations/linearalgebra/", "", "", {"MJS"}},
         {"Elm_Kernel_", "eco/kernel/explorations/webgl/", "", "", {"WebGL", "Texture"}},
         {"Elm_Kernel_", "eco/kernel/explorations/test/", "", "", {"Test", "HtmlAsJson"}},
         {"Elm_Kernel_", "eco/kernel/explorations/markdown/", "", "", {"Markdown"}},
         {"Elm_Kernel_", "eco/kernel/explorations/benchmark/", "", "", {"Benchmark"}},
-        //
-        // elm/* kernels (elm-kernel): Elm_Kernel_<Module>_<name>, every module no row above lists.
+        // The elm/* kernels: every Elm_Kernel_ module that no row above lists.
         {"Elm_Kernel_", "eco/kernel/elm/", "", "", {}},
-        // eco/kernel, eco/system and eco/experimental kernels (eco-kernel, system-kernel,
-        // experimental-kernel): Eco_Kernel_<Module>_<name>, in the package of the library that
-        // owns <Module> (plans/jvm-source-layout-and-build.md D3). Every module is listed: one in no
-        // row is an error, so a new kernel module cannot bind into the wrong package. The table is
-        // checked against the jar by test/scripts/jvm-check-kernel-table.sh.
+        // The kernels of eco's own libraries, one row for each library. They share a prefix, so each row lists its
+        // modules and there is no row for the rest: a module that no row lists is an error, and is not
+        // bound to another library's package.
         {"Eco_Kernel_", "eco/kernel/eco/", "", "", {"Crash", "GC", "Hash", "MVar", "NativeDriver"}},
         {"Eco_Kernel_", "eco/kernel/system/", "", "",
          {"Bitmap", "ChildProcess", "Dom", "FileSystem", "FNV", "HttpServer", "HttpStream", "SeqDictTrie",
           "Socket", "Stream", "System", "Terminal", "Tls", "WebSocket"}},
         {"Eco_Kernel_", "eco/kernel/experimental/", "", "", {"Dynamic", "JsonAuto", "Tensor"}},
-        // eco/test's worker kernel (eco-test/package/jvm/src/eco/kernel/test/TestRunner.java, plans/eco-0.3.0-
-        // elm-explorations-10-eco-test-package-and-worker.md).
+        // The kernel of eco/test's worker, in eco-test/package.
         {"Eco_Kernel_", "eco/kernel/test/", "", "", {"TestRunner"}},
-        // The eco/system effect-manager hooks, Eco_System_registerManager_<Home with . as _>
-        // (Compiler.GenerateMlir.Functions.ecoSystemRegisterManagerSymbol), called from
-        // @__eco_register_ports: one class, a method per home.
+        // The functions that register the effect managers of eco/system. The rest of the symbol is the manager's Elm
+        // module, with `_` for each `.`.
         {"Eco_System_registerManager_", "", "eco/kernel/system/Managers", "registerManager_", {}},
     };
     return rules;
 }
 
 bool isJavaReservedWord(llvm::StringRef n) {
-    // JLS 3.9 reserved keywords, `_`, and the literals true, false and null: no Java source can
-    // declare a method with one of these names. Contextual keywords (var, yield, record, ...) can.
     static const char *reserved[] = {
         "abstract", "assert",     "boolean",   "break",     "byte",     "case",       "catch",
         "char",     "class",      "const",     "continue",  "default",  "do",         "double",
@@ -125,15 +116,15 @@ bool isJavaReservedWord(llvm::StringRef n) {
     return false;
 }
 
-// A kernel function named by a Java reserved word gets `_` appended (Eco_Kernel_MVar_new ->
-// MVar.new_), so that the Java kernel can define it.
+/// Returns the Java method name for a kernel function called `fname`: the escaped name, with `_` appended if Java
+/// reserves it.
 static std::string kernelMethodName(llvm::StringRef fname) {
     std::string m = sanitizeMethodName(fname);
     return isJavaReservedWord(m) ? m + "_" : m;
 }
 
 std::string bindKernel(llvm::StringRef symbol, std::string &owner, std::string &method) {
-    std::string unlistedModule; // set when the prefix has rows but none lists the module
+    std::string unlistedModule; // The module, if the prefix has rows but none lists it.
     for (const KernelBindingRule &r : kernelBindingRules()) {
         if (!symbol.starts_with(r.prefix)) {
             continue;
@@ -212,7 +203,7 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
     map = SymbolMap();
     map.globals_class = opts.package + "G";
 
-    // CAF slots: `caf_slots` names every thunk with a slot, `scalar_caf_slots` those of scalar thunks.
+    // The functions that a slot marks as CAFs. `scalar_caf_slots` is the subset whose slot has the scalar prefix.
     llvm::StringSet<> caf_slots;
     llvm::StringSet<> scalar_caf_slots;
     for (mlir::Operation &op : module.getBody()->getOperations()) {
@@ -226,8 +217,7 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         }
         bool scalarSlot = name.getValue().starts_with(ScalarCafPrefix);
         if (!scalarSlot && !name.getValue().starts_with(CafPrefix)) {
-            // A plain global: its initializer, if any, is never run natively (EcoToLLVMGlobals.cpp
-            // lowers every global to 0 and __eco_init_globals only registers roots).
+            // An initializer is ignored, as the native lowering does, which starts every global at 0.
             if (!map.globals.count(name.getValue().str())) {
                 map.globals.emplace(name.getValue().str(), sanitizeMethodName(name.getValue()));
                 map.global_order.push_back(name.getValue().str());
@@ -246,7 +236,6 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         }
     }
 
-    // Functions.
     for (auto fn : module.getOps<mlir::func::FuncOp>()) {
         FuncSym s;
         s.name = fn.getSymName().str();
@@ -308,7 +297,6 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         }
     }
 
-    // Closure targets must be functions of the map.
     auto checkTarget = [&](mlir::Operation *op, mlir::Attribute a) {
         auto ref = llvm::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(a);
         if (!ref) {
@@ -333,8 +321,8 @@ void buildSymbolMap(mlir::ModuleOp module, const PartitionOptions &opts, SymbolM
         }
     });
 
-    // Partition the defined functions in module order. Each class gets an estimated budget of
-    // constant-pool slots (a generous per-op upper bound) and methods.
+    // Fill the classes in module order. The cost of a function in constant-pool slots is only an estimate from its
+    // number of operations, and the default budget is well below the JVM's limit to leave room for error.
     size_t cls = 0, pool = 0, methods = 0;
     auto className = [&](size_t i) { return opts.package + "P" + std::to_string(i); };
     bool any = false;

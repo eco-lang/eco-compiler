@@ -1,12 +1,15 @@
 module WebGLSceneTest exposing (main)
 
-{-| A whole WebGL scene builds and its view prints natively and on the JVM
-(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, test 1): a triangle mesh of `Vec3` attributes, a
-vertex and a fragment shader written as `[glsl| |]` literals, uniforms with a `Mat4` perspective and
-rotation, and an entity with several settings (`DepthTest.default`, `Blend.add`, `cullFace back`). Nothing
-renders (decision D2): `toHtmlWith` is an empty `canvas` element with the caller's attributes, the options
-and entities unread, so `Html.Dom.htmlToString` writes the canvas alone. The view is built twice, once
-with `toHtml`, and inside other Html.
+{-| A program that builds a WebGL scene links and prints its view natively and on the JVM, where
+nothing is rendered.
+
+The scene is one triangle with `Vec3` attributes, a vertex and a fragment shader written as GLSL
+literals, uniforms with a perspective and a rotation `Mat4`, and an entity with three settings. On
+these hosts `WebGL.toHtml` and `WebGL.toHtmlWith` give an empty `canvas` element with the caller's
+attributes and do not read the options or the entities, so what `Html.Dom.htmlToString` writes shows
+only the canvas. The checks cover a canvas made with options, one made with `toHtml`, one nested in
+other Html, and one with no attributes.
+
 -}
 
 -- SKIP-JS: the JS target renders WebGL.toHtml as a virtual-dom widget, which Html.Dom prints as a div (WebGLJsWidgetTest)
@@ -30,14 +33,21 @@ import WebGL.Settings.Blend as Blend
 import WebGL.Settings.DepthTest as DepthTest
 
 
+{-| The attributes of one vertex.
+-}
 type alias Vertex =
     { position : Vec3, color : Vec3 }
 
 
+{-| The uniforms of both shaders together. The vertex shader reads the matrices and the fragment
+shader reads `shade`.
+-}
 type alias Uniforms =
     { perspective : Mat4, rotation : Mat4, shade : Float }
 
 
+{-| A mesh of one triangle whose corners are red, green and blue.
+-}
 mesh : Mesh Vertex
 mesh =
     WebGL.triangles
@@ -48,6 +58,9 @@ mesh =
         ]
 
 
+{-| A shader that applies the rotation and then the perspective to a vertex, and passes its colour
+on.
+-}
 vertexShader : Shader Vertex Uniforms { vcolor : Vec3 }
 vertexShader =
     [glsl|
@@ -63,6 +76,8 @@ vertexShader =
     |]
 
 
+{-| A shader that multiplies the interpolated colour by `shade`.
+-}
 fragmentShader : Shader {} Uniforms { vcolor : Vec3 }
 fragmentShader =
     [glsl|
@@ -75,6 +90,9 @@ fragmentShader =
     |]
 
 
+{-| A 45 degree perspective at 4:3, a rotation of half a radian about the y axis, and a shade of
+0.8.
+-}
 uniforms : Uniforms
 uniforms =
     { perspective = Mat4.makePerspective 45 (400 / 300) 0.01 100
@@ -83,6 +101,8 @@ uniforms =
     }
 
 
+{-| The triangle with a depth test, alpha blending and back-face culling.
+-}
 scene : WebGL.Entity
 scene =
     WebGL.entityWith

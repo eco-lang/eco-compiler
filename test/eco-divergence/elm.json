@@ -13,6 +13,7 @@
             "elm/html": "1.0.0",
             "elm/json": "1.1.3",
             "elm/parser": "1.1.0",
+            "elm/random": "1.0.0",
             "elm/regex": "1.0.0",
             "elm/time": "1.0.0",
             "elm/url": "1.0.0",
@@ -26,7 +27,6 @@
             "BrianHicks/elm-trend": "2.1.3",
             "elm/file": "1.0.5",
             "elm/http": "2.0.0",
-            "elm/random": "1.0.0",
             "elm/virtual-dom": "1.0.3",
             "mdgriffith/style-elements": "5.0.2",
             "robinheghan/murmur3": "1.0.0"

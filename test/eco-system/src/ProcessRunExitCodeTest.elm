@@ -1,9 +1,15 @@
 module ProcessRunExitCodeTest exposing (main)
 
-{-| A non-zero exit is a `ProgramError` with the exit code and the output so
-far (plans/eco-system-library.md Phase 5 step 5.4, E.4). A program killed by
-a signal reports -1, as node does: that case is ProcessRunSignalledTest, which
-the JVM skips.
+{-| Checks that `ChildProcess.run` reports a non-zero exit as a `ProgramError` with the exit code
+and the output so far, so that a failed program is not taken for a successful one.
+
+  - `exit3`: a command of the default shell that exits with 3.
+  - `noshell`: a program run without a shell that writes to both streams and exits with 3.
+  - `notfound-in-shell`: a program the shell cannot find, for which the shell exits with 127.
+
+A program killed by a signal, which is reported as -1 as Node does, is checked in
+ProcessRunSignalledTest, which the JVM skips.
+
 -}
 
 -- CHECK: exit3: ProgramError 3 stdout= stderr=

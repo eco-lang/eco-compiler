@@ -1,11 +1,18 @@
 module TestHtmlEventTest exposing (main)
 
-{-| `Test.Html.Event` through the kernels `Elm.Kernel.HtmlAsJson.toJson`,
-`eventHandler` and `taggerFunction` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5, Design 4): `onClick`, `onInput`, a custom `on`, the three other handler
-kinds, `Html.map` (the decoder folds those taggers) and `Html.Attributes.map`
-(the kernel composes those into the handler). The messages are custom types and
-Strings; Int and Float messages are in `TestHtmlEventPrimitiveMsgTest`.
+{-| `Test.Html.Event` finds the handler of a simulated event by reading an `Html` value through the
+kernels `toJson`, `eventHandler` and `taggerFunction` of `Elm.Kernel.HtmlAsJson`. A fault there
+could lose a handler, or give a test the wrong message, in programs that test their events.
+
+The tests simulate events on a button or an input and check the message, and for some handlers
+whether propagation and the default action are stopped. They cover `onClick`, `onInput`, a custom
+`on`, the three other handler kinds, and messages mapped by `Html.map` (whose taggers the decoder
+in `Test.Html` applies) and by `Html.Attributes.map` (whose taggers are already in the handler that
+the kernel hands over). The last three tests fail on purpose, and their messages are checked:
+an element without a handler, a wrong message, and an event that the element does not listen for.
+
+The messages are of a custom type. Int and Float messages are in `TestHtmlEventPrimitiveMsgTest`.
+
 -}
 
 -- CHECK: event / click: ["pass"]
@@ -40,6 +47,9 @@ import Test.Html.Selector as Selector
 import TestRunnerHelp
 
 
+{-| The messages of the handlers. `Wrap` and `Outer` are the taggers given to the two `map`
+functions.
+-}
 type Msg
     = Click
     | Change String
@@ -48,11 +58,15 @@ type Msg
     | Outer Msg
 
 
+{-| Returns a query for the one button in `html`, which is put inside a `div` first.
+-}
 single : Html msg -> Query.Single msg
 single html =
     Query.fromHtml (div [] [ html ]) |> Query.find [ Selector.tag "button" ]
 
 
+{-| Returns the outcome of `Event.toResult` as text, with an error cut to its first 60 characters.
+-}
 resultText : Result String msg -> String
 resultText r =
     case r of
@@ -63,6 +77,8 @@ resultText r =
             "Err " ++ String.left 60 e
 
 
+{-| The event tests. Those up to `toResult` pass and the three after it fail on purpose.
+-}
 suite : Test
 suite =
     describe "event"

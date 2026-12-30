@@ -59,14 +59,13 @@ decodeError path ( code, message ) =
 parameter.
 
 `deviceID` identifies the device the entity is stored on, not the device a `Device` entity
-stands for. `byteSize` and `blockSize` are in bytes; `blockSize` is the block size the operating
-system prefers for IO. `blocks` is the operating system's allocated block count (`st_blocks`),
-which Linux and macOS count in 512-byte units, not in units of `blockSize`.
+stands for. `byteSize` and `blockSize` are in bytes; `blockSize` is the block size preferred for
+IO. `blocks` is the space allocated to the entity, counted in 512-byte units, not in units of
+`blockSize`. A kernel that cannot get these last two from the operating system fills in an estimate.
 
-`created` is the birth time when the kernel obtains one; otherwise both kernels report the
-status change time, so `created` equals `lastChanged`. `lastChanged` is the status change time
-(`ctime`), not a creation time; it moves when the entity's metadata changes as well as when its
-contents do.
+`created` is the time the entity was created where the kernel can obtain it; otherwise another of
+the entity's times can stand in its place. `lastChanged` is the status change time (`ctime`), not a
+creation time; it moves when the entity's metadata changes as well as when its contents do.
 
 `FileSystem.Metadata` spells out these same fields with `FileSystem.EntityType` instead of
 being defined as `MetadataOf EntityType`. Record aliases are structural, so the two are

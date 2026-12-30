@@ -1,15 +1,17 @@
 module FileSpecialFilesTest exposing (main)
 
-{-| Reads and writes the eco compiler relies on, which eco/kernel's `Eco.File` tests pinned
-before the compiler's IO moved to eco/system (plans/compiler-io-on-eco-system.md §7.4):
+{-| Checks reads and writes of eco/system's `FileSystem` on files that do not behave as an ordinary
+small file does, and the steps by which the eco compiler replaces a file. If one of them went
+wrong, the compiler could lose data or abort:
 
-  - a procfs file, which reports size 0, is read to its end (FILE-08, D22);
-  - reading a directory fails with `DirectoryFound` (FILE-NEW-1);
-  - writing to /dev/full fails with `NoSpace` (FILE-07);
-  - a sparse 1 TiB + 1 byte file, larger than the heap, fails to read with an error instead of
-    aborting the program (FILE-03);
-  - the compiler's atomic write, a new temporary file written with `createNew` and `sync` and
-    then moved over the target, replaces the target and leaves no temporary file behind.
+  - `proc`: `/proc/self/status`, whose size is reported as 0, is still read;
+  - `directory`: reading a directory fails with `DirectoryFound`;
+  - `dev-full`: writing to `/dev/full` fails with `NoSpace`;
+  - `huge`: reading a sparse file of 1 TiB and one byte, meant to be larger than the heap, fails
+    with an error that the program can handle instead of aborting it;
+  - `atomic`: a temporary file written with `createNew` and `sync`, then moved over the target,
+    gives the target the new contents, and `atomic-left` shows that the temporary name is gone;
+  - `atomic-again`: `createNew` fails with `FileExists` when the temporary name is taken.
 
 -}
 

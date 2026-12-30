@@ -1,3 +1,8 @@
+// The locking here rests on one rule: a heap is taken out of `thread_heaps_` under `thread_mutex_` but torn down
+// after the mutex is released. Teardown takes the locks of the GC gangs, and a `fork` in progress may hold those
+// while it waits for `thread_mutex_`, so tearing a heap down under the mutex could deadlock. The dying heap takes
+// the mutex again itself, to give back its nursery slot.
+
 #include "Allocator.hpp"
 #include "GCFork.hpp"
 #include "GCHelperPool.hpp"
@@ -5,10 +10,11 @@
 #include "PageWork.hpp"
 #include "OldGenSpace.hpp"
 #include "PermanentSpace.hpp"
+#include "ObjectStack.hpp"
 #include "PlatformVirtualMemory.hpp"
 #include "SnapshotSpace.hpp"
 #include "ThreadLocalHeap.hpp"
-#include "TlaTrace.hpp"   // compiled-out hooks (trace builds only: the M6 fork harness)
+#include "TlaTrace.hpp"   // hooks compiled in only in trace builds, for the fork harness
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -18,18 +24,21 @@
 #include <ctime>
 #include <new>
 #include <stdexcept>
-// Where the C library has no <execinfo.h> (musl, Windows), the backtrace functions are no-ops returning
-// nothing, so that code calling them compiles everywhere.
+// Where the C library has no <execinfo.h> (musl, Windows), the backtrace functions are no-ops returning nothing.
+// Nothing in this file calls them.
 #if defined(__has_include) && __has_include(<execinfo.h>)
 #  include <execinfo.h>
 #else
+/// Returns 0: no frames are captured.
 [[maybe_unused]] static inline int backtrace(void**, int) { return 0; }
+/// Returns null: there are no names.
 [[maybe_unused]] static inline char** backtrace_symbols(void* const*, int) { return nullptr; }
+/// Writes nothing.
 [[maybe_unused]] static inline void backtrace_symbols_fd(void* const*, int, int) {}
 #endif
 
-// On Windows there is no `madvise`, so it is a no-op here and its advice constants are placeholders. No
-// caller reads its result. Releasing an extent in `gc_thread_mode` 0 therefore discards nothing on Windows.
+// On Windows there is no `madvise`, so it is a no-op here and its advice constants are placeholders. No caller
+// reads its result. Releasing an extent in `gc_thread_mode` 0 therefore discards nothing on Windows.
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #if defined(__GLIBC__)
@@ -37,29 +46,35 @@
 #endif
 #else
 namespace {
+/// A placeholder for the advice that a range will be used soon.
 [[maybe_unused]] constexpr int MADV_WILLNEED = 0;
+/// A placeholder for the advice that a range's pages may be dropped.
 [[maybe_unused]] constexpr int MADV_DONTNEED = 0;
+/// Does nothing and reports success.
 [[maybe_unused]] inline int madvise(void*, std::size_t, int) { return 0; }
 }
 #endif
 
-// The exported UTF-8 flag compiled code loads (RuntimeExports.cpp, P6.2), written at every config adoption.
+/// The flag compiled code loads to learn whether UTF-8 Strings are enabled, defined in RuntimeExports.cpp.
+/// Written each time a configuration is adopted.
 extern "C" uint8_t eco_g_utf8_strings_enabled;
+/// Builds the shared one-character ASCII Strings in `PermanentSpace` on the first call in the process, and does
+/// nothing on later ones. Defined in RuntimeExports.cpp.
 extern "C" void eco_build_ascii_unit_strings();
 
 namespace Elm {
-ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // GCHelperPool.cpp: M6 probes fire while set
+ECO_TLA_TRACE_ONLY(namespace gc { extern bool tla_m6; })   // GCHelperPool.cpp: the fork harness's probes fire while set
 
-// The start of the heap reservation: null until the first `Allocator::initialize` sets it, and never changed
-// after. `OldGenSpace` passes it to the forward-word codec in `Heap.hpp`, which does not use it.
+/// The start of the heap reservation: null until the first `Allocator::initialize` sets it, and never changed
+/// after that. `OldGenSpace` passes it to the forward-word functions in `Heap.hpp`, which do not use it.
 char* g_heap_base = nullptr;
 
 namespace {
 
-// The step in the old-generation bump, in bytes, at which a heap trace reports growth: a fresh block is
-// traced only when the bump crosses a multiple of it, since one line per block would be too many.
+/// The step in the old-generation bump, in bytes, at which a heap trace reports growth: a fresh block is traced
+/// only when the bump crosses a multiple of it, since one line per block would be too many.
 constexpr size_t HEAP_TRACE_OLDGEN_INTERVAL   = 32 * 1024 * 1024;  // 32 MB.
-// The matching step for nursery growth, in bytes. Nothing uses it.
+/// The matching step for nursery growth, in bytes. Nothing uses it.
 constexpr size_t HEAP_TRACE_NURSERY_INTERVAL  = 16 * 1024 * 1024;  // 16 MB.
 
 }  // namespace
@@ -69,14 +84,11 @@ bool Allocator::heapTraceEnabled() {
     static const bool enabled = []{
         const char* e = std::getenv("ECO_HEAP_TRACE");
         if (e == nullptr || e[0] == '\0') return false;
-        // Treat "0" (single-char) as disabled, everything else as enabled.
         return !(e[0] == '0' && e[1] == '\0');
     }();
     return enabled;
 #else
-    // Compile-time off: every `if (heapTraceEnabled())` guard becomes dead
-    // code and the trace block is eliminated by the optimiser. Build with
-    // `-DECO_HEAP_TRACE=ON` to re-enable.
+    // A constant, so the compiler can drop the code behind each `if (heapTraceEnabled())`.
     return false;
 #endif
 }
@@ -84,7 +96,6 @@ bool Allocator::heapTraceEnabled() {
 void Allocator::dumpHeapState([[maybe_unused]] const char* label,
                               [[maybe_unused]] size_t pending_size) const {
 #if ECO_HEAP_TRACE
-    // Aggregate size of released-but-not-yet-reused old-gen blocks.
     size_t free_blocks_bytes = 0;
     for (const auto& fb : old_gen_free_blocks_) free_blocks_bytes += fb.second;
 
@@ -106,9 +117,7 @@ void Allocator::dumpHeapState([[maybe_unused]] const char* label,
                      pending_size, pending_size / 1024.0);
     }
 
-    // Thread-local detail for the calling thread (other thread heaps exist
-    // but walking them requires the mutex; the caller may already hold it,
-    // so we stick to the cheap current-thread view).
+    // Only the calling thread's heap: walking the others would need the lock, which this function does not take.
     if (tl_heap_) {
         const OldGenSpace& og = tl_heap_->getOldGen();
         const auto& meta = OldGenSpaceTestAccess::getBufferMeta(og);
@@ -139,14 +148,14 @@ void Allocator::dumpHeapState([[maybe_unused]] const char* label,
 
 constinit thread_local ThreadLocalHeap* Allocator::tl_heap_ = nullptr;
 
-// The address of the calling thread's nursery bump state, the same address `Allocator::bumpState` returns,
-// or null when the thread has no heap.
-//
-// Compiled code reads it with one thread-local load where it would otherwise call for the address, and
-// refers to it by this unmangled name. The address stays the same while the heap lives, because the bump
-// state is held by value inside the heap; only its contents change. `Allocator::setThreadHeap` is the only
-// writer, and a value that disagrees with the thread's heap makes compiled code allocate from the wrong
-// nursery.
+/// The address of the calling thread's nursery bump state, the address `Allocator::bumpState` returns. Null until
+/// the thread is first given a heap, and again after it gives the heap up. An `Allocator::reset` on another
+/// thread destroys the heap but leaves this address behind.
+///
+/// Compiled code reads it with one thread-local load where it would otherwise call for the address, and refers to
+/// it by this unmangled name. The address stays the same while the heap lives, because the bump state is held by
+/// value inside the heap; only its contents change. `Allocator::setThreadHeap` is the only writer, and a value
+/// that disagrees with the thread's heap makes compiled code allocate from the wrong nursery.
 extern "C" constinit thread_local void* eco_tl_bump_state
     __attribute__((tls_model("initial-exec"))) = nullptr;
 
@@ -156,7 +165,7 @@ void Allocator::setThreadHeap(ThreadLocalHeap* h) {
                           : nullptr;
 
     // The root-stack words follow the heap, as the bump state does. Resetting the cursors to the start loses
-    // nothing, because no frame holds a pushed range when a thread gains or loses its heap.
+    // nothing, because no frame has a root pushed when a thread gains or loses its heap.
     if (h) {
         RootSet& rs = h->getRootSet();
         StackRootRangeRec* storage = rs.rangeStorage();
@@ -187,17 +196,16 @@ Allocator::Allocator() :
 
 // TLA-REGION(AL.destructor) begin
 Allocator::~Allocator() {
-    // Clean up all thread heaps.
     std::unordered_map<std::thread::id, std::unique_ptr<ThreadLocalHeap>> doomed;
     {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
-        // No helper job may outlive the PageWork it points at.
+        // No helper job may outlive the `PageWork` that holds it.
         if (page_work_) page_work_->drainAll(/*discard_pending=*/false);
-        dropForkDeadHeapsLocked();   // CR-031 / HEAP_007: never tear down a dead heap
+        dropForkDeadHeapsLocked();   // a dead heap is never torn down
         doomed.swap(thread_heaps_);
     }
-    // HEAP_075: the teardown (tenureTeardown -> stopAndJoin, ~GCBackgroundGang's
-    // registry) runs OUTSIDE thread_mutex_; a heap's destruction re-takes it per call.
+    // Teardown joins the heap's collector threads, so it runs without `thread_mutex_`; the heap takes the mutex
+    // again to give back its nursery slot.
     doomed.clear();
 
     if (heap_base) {
@@ -210,14 +218,14 @@ HeapConfig Allocator::environmentConfig(const HeapConfig& base, uint32_t& helper
     HeapConfig c = base;
     applyHeapConfigFromEnv(c);
     applyGcThreadEnv(c, helper_jitter_us);
-    c.resolveNurseryRegions();   // auto becomes 1; an incompatible setting throws
+    c.resolveNurseryRegions();   // before `validate`, which does not check the automatic setting
     c.validate();
     return c;
 }
 
 void Allocator::initialize(const HeapConfig& config) {
-    // HEAP_075: GCFork's allocator layer. Registered on every call, with no runtime lock held; registering
-    // the same layer again changes nothing.
+    // Registered on every call, before any runtime lock is taken; registering the same layer again changes
+    // nothing.
     static const gc::ForkHooks kAllocatorHooks{&Allocator::forkPrepare, &Allocator::forkParent,
                                                &Allocator::forkChild};
     gc::registerForkLayer(gc::kForkAllocator, kAllocatorHooks);
@@ -228,12 +236,12 @@ void Allocator::initialize(const HeapConfig& config) {
 
     config_ = environmentConfig(config, helper_jitter_us_);
     eco_g_utf8_strings_enabled = config_.utf8_strings_enabled ? 1 : 0;
-    // The shared one-unit Strings, once per process (P8.2), before any code can read them.
+    // The shared one-character Strings must exist before any code can read them.
     eco_build_ascii_unit_strings();
 
     heap_reserved = config_.max_heap_size;
 
-    // An HPointer holds a heap address in its low 43 bits, so the whole reservation must lie below 2^43.
+    // An `HPointer` holds a heap address in its low 43 bits, so the whole reservation must lie below 2^43.
     if (heap_reserved > HPOINTER_ADDRESS_LIMIT) {
         throw std::invalid_argument(
             "max_heap_size exceeds the 8 TB HPointer address limit");
@@ -247,19 +255,16 @@ void Allocator::initialize(const HeapConfig& config) {
         throw std::bad_alloc();
     }
 
-    // Post-condition: the whole reservation fits below the HPointer address
-    // limit, so every heap address round-trips through an HPointer word.
     assert(reinterpret_cast<uintptr_t>(heap_base) + heap_reserved
                <= HPOINTER_ADDRESS_LIMIT &&
            "heap reservation must fit below 2^43 for HPointer encoding");
 
     g_heap_base = heap_base;
 
-    // The nursery region is the top of the reservation and the old generation the rest (HEAP_043). Only
-    // this first initialize sets it; reset() rebuilds the slots within it.
+    // The nursery region is the top of the reservation and the old generation the rest. Only this first
+    // `initialize` sets the split; `reset` rebuilds the slots within it.
     nursery_offset = heap_reserved - config_.nurseryRegionBytes();
 
-    // Slice geometry follows the config against that region (HEAP_042).
     rebuildNurserySliceTable();
 
     runtime_start_ns_ = static_cast<uint64_t>(
@@ -271,7 +276,7 @@ void Allocator::initialize(const HeapConfig& config) {
     initialized = true;
 }
 
-// CR-031: a dead heap's tables (RootSet, the tenure job, gang state) may have been part way through an update
+// A dead heap's tables (its root set, its tenure job, its gangs' state) may have been part way through an update
 // at the fork, so even its destructor must not run.
 void Allocator::dropForkDeadHeapsLocked() {
     if (!fork_child_) return;
@@ -285,15 +290,15 @@ void Allocator::dropForkDeadHeapsLocked() {
     }
 }
 
-// HEAP_075 / CR-015: this layer runs after the gangs layer (a gang member may block on thread_mutex_
-// under promo_mu_ while its run holds run_m_) and before the census and the pool (every post and wait
-// holds thread_mutex_, so with it held no post can land between the pool's drain and its lock).
+// This layer runs after the gangs' layer, because a gang member may wait for `thread_mutex_` while its run holds
+// the gang's run lock. It runs before the census and the pool: page work is posted and waited for under
+// `thread_mutex_`, so while the mutex is held no page job can land between the pool's drain and its lock.
 void Allocator::forkPrepare() { instance().thread_mutex_.lock(); }
 void Allocator::forkParent() { instance().thread_mutex_.unlock(); }
 void Allocator::forkChild() {
     Allocator& a = instance();
-    // Re-create in place: unlocking the recursive mutex here would fail (glibc checks
-    // the owner TID, which differs in the child).
+    // Re-created in place: unlocking it here would fail, because glibc checks the owner's thread id, which
+    // differs in the child.
     new (&a.thread_mutex_) std::recursive_mutex();
     a.fork_child_ = true;
     a.fork_owner_ = std::this_thread::get_id();
@@ -307,7 +312,7 @@ void Allocator::commitNursery(char *nursery_base, size_t size) {
     }
 }
 
-// The constructor only stores constants, so the order of static initialization across files does not matter.
+// Declared in the header, with the limits on using it during static initialization and destruction.
 Allocator g_allocator_storage;
 
 void Allocator::initThread() {
@@ -320,18 +325,16 @@ void Allocator::initThread() {
     }
 
     std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
-    // HEAP_007: in a forked child the dead heaps are dropped first, so they do not count as live mutators
-    // in the check below.
+    // In a forked child the dead heaps are dropped first, so they do not count as live mutators below.
     dropForkDeadHeapsLocked();
 
-    // Reached with tl_heap_ null but a heap registered for this thread, as after adoptThreadHeap(nullptr).
+    // Reached with `tl_heap_` null but a heap registered for this thread, as after `adoptThreadHeap(nullptr)`.
     auto thread_id = std::this_thread::get_id();
     if (thread_heaps_.find(thread_id) != thread_heaps_.end()) {
         setThreadHeap(thread_heaps_[thread_id].get());
         return;
     }
 
-    // HEAP_007 / CR-012: one live mutator per process.
     if (!thread_heaps_.empty() && !multi_mutator_opt_in_) {
         std::fprintf(stderr, "[eco] FATAL: a second mutator thread called initThread while "
             "another ThreadLocalHeap is live (HEAP_007: one mutator per process; CR-012). "
@@ -340,16 +343,17 @@ void Allocator::initThread() {
         std::abort();
     }
 
-    // The heap's spaces take their memory from this allocator when they need it, not here.
+    // The constructor claims the nursery slot and commits the initial spaces through this allocator, locking
+    // `thread_mutex_` again. It ignores the bases and sizes passed here.
     auto heap = std::make_unique<ThreadLocalHeap>(
         this,
-        nullptr, 0,    // Nursery base/size - allocated on demand
-        nullptr, 0, 0, // Old gen base/initial/max - allocated on demand
+        nullptr, 0,    // nursery base and size
+        nullptr, 0, 0, // old-generation base, initial size and maximum
         &config_
     );
 
 #if ECO_HEAP_VALIDATE
-    heap->owner_ = thread_id;   // HEAP_007 / CR-031: minorGC / majorGC check it
+    heap->owner_ = thread_id;   // checked at each collection
 #endif
     setThreadHeap(heap.get());
     thread_heaps_[thread_id] = std::move(heap);
@@ -361,10 +365,8 @@ void Allocator::cleanupThread() {
         return;
     }
 
-    // HEAP_075: no teardown holds
-    // thread_mutex_ while it takes a gang lock (tenureTeardown -> stopAndJoin,
-    // ~GCBackgroundGang's registry): a fork's prepare holds the gangs and then asks
-    // for thread_mutex_ (M7 LockOrder, mutant teardown_under_tm).
+    // Taken out of the table under the lock and torn down outside it: a fork's prepare takes the gangs' locks and
+    // then asks for `thread_mutex_`, so holding that mutex while asking for a gang lock could deadlock.
     std::unique_ptr<ThreadLocalHeap> doomed;
     {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
@@ -375,7 +377,7 @@ void Allocator::cleanupThread() {
         }
     }
     if (doomed) {
-        // The last tenure job is finished and given a stats-only merge before the heap's stats are folded.
+        // The tenure job is finished and merged before the heap's statistics are added.
         doomed->getNursery().tenureTeardown(doomed->getOldGen());
 #if ENABLE_GC_STATS
         {
@@ -395,7 +397,7 @@ void Allocator::cleanupThread() {
 // TLA-REGION(AL.finishTenureForExit) begin
 void Allocator::finishTenureForExit() {
     if (tl_heap_ == nullptr) return;
-    // HEAP_075: no thread_mutex_ around the teardown (it joins the tenure collector).
+    // No `thread_mutex_` around this: it joins the tenure collector.
     tl_heap_->getNursery().tenureTeardown(tl_heap_->getOldGen());
 }
 // TLA-REGION(AL.finishTenureForExit) end
@@ -516,30 +518,27 @@ size_t Allocator::getOldGenAllocatedBytes() const {
     return 0;
 }
 
-// ============================================================================
-// Nursery slice allocation (HEAP_042)
-// ============================================================================
-//
-// A heap's two semi-spaces are each one contiguous extent, so its bump range can span a whole semi-space.
+// Nursery slots. In the semi-space layout each semi-space is one contiguous extent, so the bump range can span a
+// whole one.
 
 void Allocator::rebuildNurserySliceTable() {
     const size_t nursery_space = heap_reserved - nursery_offset;
     const size_t per_side      = nursery_space / 2;
 
     size_t want = (config_.nursery_max_block_count / 2) * config_.alloc_buffer_size;
-    if (want > per_side) want = per_side;         // clamp to the region
+    if (want > per_side) want = per_side;
     if (config_.alloc_buffer_size != 0) {
-        want -= want % config_.alloc_buffer_size;  // keep growth quantized
+        want -= want % config_.alloc_buffer_size;  // growth is in whole allocation buffers
     }
     nursery_slice_bytes_ = want;
 
     const size_t slots = (want == 0) ? 0 : (per_side / want);
-    // assign() also drops every retained-commit record, which is required:
-    // slot bases move whenever alloc_buffer_size or the block caps change.
+    // `assign` also drops every retained commit, as it must: slot bases move whenever `alloc_buffer_size` or the
+    // block caps change.
     nursery_slots_.assign(slots, NurserySliceSlot{});
 
-    // HEAP_069: the two tables describe the same addresses; only one is used per configuration, and both
-    // drop their retained records here.
+    // The two tables describe the same addresses, and a heap uses one of them, as the configuration says. Both
+    // drop their retained commits here.
     region_slots_.clear();
     region_stride_log2_ = 0;
     region_extents_ = 0;
@@ -555,7 +554,8 @@ void Allocator::rebuildNurserySliceTable() {
         region_growth_bytes_ = g;
         const size_t per_slot = static_cast<size_t>(region_extents_) << lg;
         region_slots_.assign(per_slot == 0 ? 0 : nursery_space / per_slot, NurseryRegionSlot{});
-        // In region mode the slice size reported is the per-extent ceiling, NurserySpace's growth ceiling.
+        // In the region layout the slice size reported is the most one extent may grow to, `NurserySpace`'s
+        // growth ceiling.
         nursery_slice_bytes_ = region_growth_bytes_;
     }
 }
@@ -592,7 +592,7 @@ NurserySliceSet Allocator::acquireNurserySliceSet(size_t initial) {
             const size_t add = initial - s.retained[k];
             if (Elm::platform::commitAt(set.extent(k) + s.retained[k], add) == nullptr) {
                 if (heapTraceEnabled()) dumpHeapState("nursery region commit failed", add);
-                return set;                      // capacity 0 == failure
+                return set;                      // capacity 0 reports the failure
             }
             s.retained[k] = initial;
             nursery_low_committed_ += add;
@@ -615,7 +615,7 @@ bool Allocator::growNurserySliceSet(NurserySliceSet& set, size_t delta) {
         if (new_cap > s.retained[k]) {
             const size_t add = new_cap - s.retained[k];
             if (Elm::platform::commitAt(set.extent(k) + s.retained[k], add) == nullptr) {
-                return false;   // earlier extents keep dormant retained commit; capacity untouched
+                return false;   // earlier extents keep what they gained as retained commit
             }
             s.retained[k] = new_cap;
             nursery_low_committed_ += add;
@@ -641,8 +641,7 @@ NurserySlicePair Allocator::acquireNurserySlicePair(size_t initial) {
         if (!nursery_slots_[i].in_use) { slot = i; break; }
     }
     if (slot == SIZE_MAX) {
-        // Loud, not silent: a heap without a nursery cannot run, and the
-        // two knobs that size the geometry are the actionable information.
+        // Fatal, because a heap without a nursery cannot run. The message names the settings that size the slots.
         std::fprintf(stderr,
             "[eco] FATAL: nursery slice slots exhausted (%zu slot(s) of "
             "%zu MiB per side, region %zu MiB per side). Raise max_heap_size "
@@ -665,14 +664,13 @@ NurserySlicePair Allocator::acquireNurserySlicePair(size_t initial) {
     pair.slot      = slot;
     pair.capacity  = 0;
 
-    // Commit only what this slot has never had committed. Re-commitAt of a
-    // retained range would MAP_FIXED-remap it and DISCARD the pages, which
-    // is exactly what retention exists to avoid.
+    // Only what this slot has never had committed. On POSIX, committing a range again discards its pages, which
+    // are what the retained commit exists to keep.
     if (initial > s.retained_low) {
         const size_t add = initial - s.retained_low;
         if (Elm::platform::commitAt(pair.low_base + s.retained_low, add) == nullptr) {
             if (heapTraceEnabled()) dumpHeapState("nursery slice low commit failed", add);
-            return pair;                     // capacity 0 == failure
+            return pair;                     // capacity 0 reports the failure
         }
         s.retained_low = initial;
         nursery_low_committed_ += add;
@@ -681,7 +679,7 @@ NurserySlicePair Allocator::acquireNurserySlicePair(size_t initial) {
         const size_t add = initial - s.retained_high;
         if (Elm::platform::commitAt(pair.high_base + s.retained_high, add) == nullptr) {
             if (heapTraceEnabled()) dumpHeapState("nursery slice high commit failed", add);
-            return pair;                     // capacity 0 == failure
+            return pair;                     // capacity 0 reports the failure
         }
         s.retained_high = initial;
         nursery_high_committed_ += add;
@@ -709,7 +707,7 @@ bool Allocator::growNurserySlicePair(NurserySlicePair& pair, size_t delta) {
     if (new_cap > s.retained_low) {
         const size_t add = new_cap - s.retained_low;
         if (Elm::platform::commitAt(pair.low_base + s.retained_low, add) == nullptr) {
-            return false;                    // capacity untouched
+            return false;
         }
         s.retained_low = new_cap;
         nursery_low_committed_ += add;
@@ -717,9 +715,8 @@ bool Allocator::growNurserySlicePair(NurserySlicePair& pair, size_t delta) {
     if (new_cap > s.retained_high) {
         const size_t add = new_cap - s.retained_high;
         if (Elm::platform::commitAt(pair.high_base + s.retained_high, add) == nullptr) {
-            // The low side may already have grown its retained commit; that
-            // is dormant, accounted memory, not a leak, and capacity stays
-            // where it was so both extents remain equal.
+            // The low side may have grown already. That stays as retained commit, and the capacity stays where it
+            // was, so both extents remain equal.
             return false;
         }
         s.retained_high = new_cap;
@@ -737,7 +734,7 @@ bool Allocator::growNurserySlicePair(NurserySlicePair& pair, size_t delta) {
 void Allocator::releaseNurserySlicePair(const NurserySlicePair& pair) {
     std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
     if (pair.slot < nursery_slots_.size()) {
-        nursery_slots_[pair.slot].in_use = false;   // retained commit kept
+        nursery_slots_[pair.slot].in_use = false;   // the retained commit stays
     }
 }
 
@@ -747,13 +744,10 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
 
     size = (size + 7) & ~7;
 
-    // BBoP page-sized requests must always land on a page-aligned, page-sized
-    // extent and must never base at heap_base (the heap-base block is pinned
-    // by OldGenSpace's release path). Large-block
-    // requests already arrive page-aligned (allocateLargeBlock rounds up to
-    // OS_PAGE_SIZE before calling here) — that contract is what keeps the
-    // bump pointer aligned across calls, which Darwin arm64 requires for
-    // mmap(MAP_FIXED) to succeed at all.
+    // A page request is for one of `OldGenSpace`'s blocks, which must be page-aligned and page-sized. It is never
+    // given the extent at `heap_base`, because `OldGenSpace` never gives back an unassigned page that starts
+    // there. Larger requests arrive page-aligned (`OldGenSpace::allocateLargeBlock` rounds them up), which keeps
+    // the bump page-aligned; committing at a fixed address needs that.
     constexpr size_t kPageSize = OS_PAGE_SIZE;
     const bool page_request = (size == config_.alloc_buffer_size);
     if (page_request) {
@@ -762,28 +756,26 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
     }
     auto fits = [&](const std::pair<char*, size_t>& e) {
         if (page_request) {
-            if (e.first == heap_base) return false;       // pinned heap-base
-            if (e.second % kPageSize != 0) return false;  // alignment guard
+            if (e.first == heap_base) return false;
+            if (e.second % kPageSize != 0) return false;
         }
         return e.second >= size;
     };
 
-    // Takes the free-list extent at `it` (swap-remove), runs onReuse BEFORE
-    // the pages are touched, and accounts for it.
+    // Takes the free-list extent at `it` by swapping the last one into its place, clears it with the page work
+    // before its pages are touched, accounts for it, and releases any part beyond `size`.
     auto takeFreeAt = [&](std::vector<std::pair<char*, size_t>>::iterator it) -> char* {
             char* block = it->first;
             size_t block_size = it->second;
-            // swap-remove
             *it = old_gen_free_blocks_.back();
             old_gen_free_blocks_.pop_back();
 
-            // HEAP_059: in modes 1/2 a pending discard is
-            // cancelled, a posted one is waited for — BEFORE the pages are
-            // touched. Which extent was chosen does not depend on it.
+            // A pending discard is cancelled and a posted one is waited for, before the pages are touched. Which
+            // extent was chosen does not depend on this.
             if (page_work_) {
                 const auto r = page_work_->onReuse(block, block_size, callerInPause());
 #if ECO_HEAP_VALIDATE
-                // V1: the extent handed out is neither pending nor posted.
+                // The extent handed out must be neither pending nor posted.
                 if (page_work_->isPendingOrPosted(block)) {
                     std::fprintf(stderr, "[heap-validate] V1: reused extent %p still tracked\n",
                                  static_cast<void*>(block));
@@ -795,8 +787,8 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
                 } else {
                     page_supply_.reuse_resident_bytes += block_size;
 #if ECO_HEAP_VALIDATE
-                    // V4: nothing may rely on a reacquired extent reading as
-                    // zero; poison resident old contents (0xD8, not 0xDD).
+                    // Nothing may rely on a reused extent reading as zero, so its old contents are overwritten,
+                    // with a byte that differs from the nursery's poison byte, 0xDD.
                     std::memset(block, 0xD8, block_size);
 #endif
                 }
@@ -806,16 +798,11 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
                 page_supply_.reuse_resident_bytes += block_size;
             }
 
-            // The virtual mapping was never released, just (optionally)
-            // decommitted. Hint to the kernel that it'll be touched soon;
-            // a no-op if the pages were never decommitted.
+            // The range stayed mapped, and at most its pages were dropped. This hints that it will be touched
+            // soon.
             madvise(block, block_size, MADV_WILLNEED);
 
-            // Do NOT increment `old_gen_committed` (the bump pointer):
-            // this block is already inside the
-            // [heap_base, heap_base + old_gen_committed) bump range.
-            // Track it as in-use so getOldGenCommittedBytes() reflects
-            // the round-trip correctly.
+            // `old_gen_committed` does not change: the block already lies below the bump.
             addOldGenInUse(block_size);
             noteOldGenInUsePeak();
 
@@ -823,18 +810,16 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
                 dumpHeapState("oldgen reused released block", block_size);
             }
 
-            // The caller records only `size` as its extent and releases only that, so a larger
-            // extent's tail would be lost from old_gen_free_blocks_ and stay
-            // counted as in use. Hand the tail straight back as its own free
-            // extent: an ordinary release (thread_mutex_ is recursive), so
-            // PageWork sees reuse-then-release, two actions it already models.
+            // The caller records only `size` bytes and will release only those, so the tail of a larger extent
+            // would be lost from the free list and stay counted as in use. It is handed back as an ordinary
+            // release (`thread_mutex_` is recursive), which the page work sees as a reuse followed by a release.
             if (block_size > size) {
                 assert(size % kPageSize == 0 && block_size % kPageSize == 0 &&
                        "acquireOldGenBlock: extents and requests are OS-page multiples");
 #if ECO_HEAP_VALIDATE
-                // The tail lies below the bump and was awaited at its own release;
-                // populates are posted only above the bump (topUpWindow), so this
-                // release never waits (CR-007's no-wait rule under promo_mu_ holds).
+                // The tail lies below the bump, any populate over it was waited for when the extent was released,
+                // and populates are posted only above the bump, so this release never waits. A caller that asked
+                // not to wait relies on that.
                 const uint64_t waits0 = page_work_ ? page_work_->counters().release_waits : 0;
 #endif
                 releaseOldGenBlock(block + size, block_size - size);
@@ -848,12 +833,11 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
             return block;
     };
 
-    // CR-007 (HEAP_058/HEAP_059): a promo_mu_ holder of a parallel promotion
-    // with n > 1 workers never waits on a helper job unless the cap forces it.
-    // (1) the first fitting Pending extent (its discard is cancelled: no
-    // wait); (2) else a fresh bump; (3) else -- the old-gen cap leaves no bump
-    // room -- the ordinary first fit, which may wait. The skip test is membership in
-    // pending_, which is job-blind (GC_DET_001): never a job's state.
+    // A caller holding the promotion lock with other workers running must not wait on a helper job unless the cap
+    // forces it. (1) Take the first fitting extent whose discard is pending, since cancelling it needs no wait.
+    // (2) Else use the bump. (3) Else the bump has no room, and the ordinary first fit below may wait. The test
+    // is whether the discard is pending, never the state of a job, so the choice does not depend on helper
+    // timing.
     bool skip_reuse = false;
     if (w == AcquireWait::AvoidUnderPromo && page_work_ && page_work_->decommitOn()) {
         char* first_fit = nullptr;
@@ -868,7 +852,7 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
 #if ECO_HEAP_VALIDATE
             const uint64_t waits0 = page_work_->counters().reuse_waits;
 #endif
-            char* const b = takeFreeAt(it);   // onReuse -> Cancelled, never waits
+            char* const b = takeFreeAt(it);   // cancels the discard, so never waits
 #if ECO_HEAP_VALIDATE
             if (page_work_->counters().reuse_waits != waits0) {
                 std::fprintf(stderr, "[heap-validate] CR-007: a no-wait reuse of a Pending extent waited\n");
@@ -879,16 +863,14 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
         }
         if (old_gen_committed + size <= nursery_offset) {
             page_work_->noteNoWait(gc::PageWork::NoWaitPick::Fresh, heap_base + old_gen_committed, size);
-            skip_reuse = true;                    // (2) the fresh bump below
+            skip_reuse = true;                    // (2)
         } else if (first_fit != nullptr) {
-            // (3) the cap fallback: a discard-issued extent; the wait (if any) is
-            // a pause stall (CR-025) like any other reuse wait.
+            // (3) If the discard of this extent has not finished, the reuse waits for it.
             page_work_->noteNoWait(gc::PageWork::NoWaitPick::Fallback, first_fit, size);
         }
     }
 
-    // First-fit reuse from previously-released old-gen blocks. A larger
-    // extent is split: takeFreeAt releases the tail as its own free extent.
+    // First fit among the released extents.
     if (!skip_reuse) {
         for (auto it = old_gen_free_blocks_.begin();
              it != old_gen_free_blocks_.end(); ++it) {
@@ -897,16 +879,15 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
     }
 
     if (old_gen_committed + size > nursery_offset) {
-        // Always log the exhaustion: this is the failure path that triggers
-        // the OldGenSpace::bumpAllocate assertion further up the stack.
+        // Printed in every heap-trace build, whether or not tracing was asked for.
         dumpHeapState("acquireOldGenBlock OUT OF SPACE (returning nullptr)", size);
-        return nullptr;  // Out of old gen address space.
+        return nullptr;
     }
 
     char* block_base = heap_base + old_gen_committed;
 
-    // HEAP_060: in modes 1/2 the part inside the commit-ahead window is already mapped
-    // (and populated) and must NOT be re-mapped.
+    // The part inside the commit-ahead window is already mapped, and may be populated or being populated, so it
+    // must not be mapped again.
     char* commit_from = block_base;
     size_t commit_bytes = size;
     if (page_work_) commit_bytes = page_work_->onFreshBump(block_base, size, &commit_from);
@@ -934,8 +915,6 @@ char* Allocator::acquireOldGenBlock(size_t size, AcquireWait w) {
                "acquireOldGenBlock: committed misaligned after page bump");
     }
 
-    // Milestone-based growth log so we can see the committed counter
-    // climbing through the available old-gen region.
     if (heapTraceEnabled() &&
         before / HEAP_TRACE_OLDGEN_INTERVAL !=
             old_gen_committed / HEAP_TRACE_OLDGEN_INTERVAL) {
@@ -955,8 +934,7 @@ void Allocator::releaseOldGenBlock(char* block, size_t size) {
     page_supply_.released_bytes += size;
     page_supply_.released_extents += 1;
     if (page_work_) {
-        // HEAP_059: the discard is deferred (Pending) and
-        // later posted to the helper pool; see PageWork.
+        // The page work puts the discard off and posts it to the helper pool later.
         page_work_->onRelease(block, size, callerInPause());
     } else if (config_.decommit_on_oldgen_release) {
 #if ENABLE_GC_STATS
@@ -972,17 +950,10 @@ void Allocator::releaseOldGenBlock(char* block, size_t size) {
         page_supply_.discarded_extents += 1;
     }
 
-    // Do NOT decrement `old_gen_committed`. The field is the bump pointer
-    // (high-water mark) for fresh mmap calls — `acquireOldGenBlock`'s
-    // bump path computes the next mapping address as
-    //   `heap_base + old_gen_committed`
-    // and any size+address check uses the same value. Decrementing here
-    // for non-LIFO releases (e.g. major-GC reclaimAllDeadBlocksFromMeta
-    // releasing low-address blocks) would move the bump pointer back over
-    // still-mapped, still-live high-address regions; the next bump+mmap
-    // would then `MAP_FIXED`-overlay live data with a fresh allocation.
-    // Released bytes are recovered by `acquireOldGenBlock`'s first-fit
-    // scan over `old_gen_free_blocks_`, not by reusing the bump.
+    // `old_gen_committed` is not lowered. It is where the next fresh block is committed, and blocks are released
+    // in any order, so lowering it could put the bump back over a block that is still in use, and the next commit
+    // there would replace that block's pages. The released bytes come back through the first fit in
+    // `acquireOldGenBlock`.
     old_gen_free_blocks_.emplace_back(block, size);
 
     assert(old_gen_in_use_bytes_.load(std::memory_order_relaxed) >= size &&
@@ -1000,7 +971,7 @@ void Allocator::ensureOldGenCapacityFor(OldGenSpace& space,
     std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
 
     auto currentCapacity = [&]() -> size_t {
-        char* const base = space.regionBase();   // CR-021: through atomic_ref
+        char* const base = space.regionBase();
         char* const end = space.regionEnd();
         if (base == nullptr || end == nullptr) {
             return 0;
@@ -1010,7 +981,7 @@ void Allocator::ensureOldGenCapacityFor(OldGenSpace& space,
 
     if (new_capacity_bytes <= currentCapacity()) return;
 
-    // acquireOldGenBlock enforces the nursery_offset limit, so the loop stops when it refuses.
+    // `acquireOldGenBlock` enforces the limit at `nursery_offset`, so the loop stops when it refuses.
     const size_t block_size = config_.alloc_buffer_size;
 
     while (currentCapacity() < new_capacity_bytes) {
@@ -1019,8 +990,7 @@ void Allocator::ensureOldGenCapacityFor(OldGenSpace& space,
             break;
         }
 
-        // Add to the bag of unassigned pages; the BBoP allocator will pull it
-        // out and materialize a BlockInfo on first use.
+        // The page waits in the bag of unassigned pages; `OldGenSpace` makes a block of it on first use.
         space.unassigned_blocks_.emplace_back(block_base, block_base + block_size);
 
         if (char* const rb = space.regionBase(); rb == nullptr || block_base < rb) {
@@ -1031,9 +1001,7 @@ void Allocator::ensureOldGenCapacityFor(OldGenSpace& space,
         }
     }
 
-    // Resize the page-index for the (possibly grown) committed region. New
-    // slots default to NO_BLOCK; populateFromBlock / allocateFromBagPage
-    // assigns them as bag pages get materialized.
+    // The page index must cover the grown range. The new pages get their entries when they are made into blocks.
     space.resizePageIndexForRegion();
 }
 
@@ -1054,11 +1022,9 @@ char* Allocator::acquireOldGenRegion(size_t initial_size, size_t /*max_size*/) {
 
     char* region_base = heap_base + old_gen_committed;
 
-    // HEAP_060 / CR-012(d): like acquireOldGenBlock's bump, the part of the
-    // region inside the commit-ahead window is already mapped (and maybe
-    // populated, or being populated) and must NOT be re-mapped MAP_FIXED.
-    // Needed with sequential mutators too (a later heap's region starts at
-    // the bump the previous heap's pause end opened a window over).
+    // As in `acquireOldGenBlock`, the part inside the commit-ahead window is already mapped, and may be populated
+    // or being populated, so it must not be mapped again. This matters with mutators in sequence too: a later
+    // heap's region starts at the bump, over which an earlier heap's pause end may have opened a window.
     char* commit_from = region_base;
     size_t commit_bytes = initial_size;
     if (page_work_) commit_bytes = page_work_->onFreshBump(region_base, initial_size, &commit_from);
@@ -1087,8 +1053,7 @@ void Allocator::reset(const HeapConfig* new_config) {
 
     ++heap_generation_;
 
-    // Every helper job finishes and every pending extent is discarded BEFORE the heaps and the free list
-    // go away.
+    // Every helper job finishes and every pending extent is discarded before the heaps and the free list go away.
     if (page_work_) {
         page_work_->drainAll(/*discard_pending=*/true);
 #if ECO_HEAP_VALIDATE
@@ -1102,7 +1067,7 @@ void Allocator::reset(const HeapConfig* new_config) {
 
     if (new_config) {
         HeapConfig c = *new_config;
-        c.resolveNurseryRegions();   // auto becomes 1; an incompatible setting throws
+        c.resolveNurseryRegions();   // before `validate`, which does not check the automatic setting
         c.validate();
         config_ = c;
         eco_g_utf8_strings_enabled = config_.utf8_strings_enabled ? 1 : 0;
@@ -1116,11 +1081,8 @@ void Allocator::reset(const HeapConfig* new_config) {
     }
 #endif
 
-    // HEAP_075: the heaps are swapped out under the lock and
-    // destroyed after unlocking -- a heap's teardown joins its gangs (tenureTeardown ->
-    // stopAndJoin, ~GCBackgroundGang's registry), which must not run under
-    // thread_mutex_. Each heap's destruction re-takes thread_mutex_ per call
-    // (releaseOldGenBlock, releaseNurserySlicePair) against the still-valid tables.
+    // The heaps are swapped out under the lock and destroyed after unlocking, because a heap's teardown joins its
+    // gangs. Each heap takes the mutex again to give back its nursery slot, against the tables as they still are.
     {
         std::unordered_map<std::thread::id, std::unique_ptr<ThreadLocalHeap>> doomed;
         doomed.swap(thread_heaps_);
@@ -1132,7 +1094,7 @@ void Allocator::reset(const HeapConfig* new_config) {
 
     old_gen_committed = 0;
     old_gen_in_use_bytes_.store(0, std::memory_order_relaxed);
-    multi_mutator_opt_in_ = false;   // CR-012: the opt-in is per reset
+    multi_mutator_opt_in_ = false;
     old_gen_in_use_peak_ = 0;
     nursery_low_committed_ = 0;
     nursery_high_committed_ = 0;
@@ -1143,9 +1105,9 @@ void Allocator::reset(const HeapConfig* new_config) {
     major_epoch_ = 0;
     rebuildPageWork();
 
-    // A retained-commit record from the old geometry would make the next acquire skip committing pages that
-    // were never mapped at the new slot base, so all are dropped. This runs after the heaps are destroyed
-    // above, because ~NurserySpace releases its slot against the old table.
+    // A retained commit from the old geometry would make the next acquire skip committing pages that were never
+    // committed at the new slot base, so all are dropped. This runs after the heaps are destroyed above, because
+    // a nursery releases its slot against the old table.
     rebuildNurserySliceTable();
 }
 
@@ -1153,28 +1115,24 @@ void Allocator::reset(const HeapConfig* new_config) {
 // Safe Public Pointer API
 // ============================================================================
 
-// The checks on `ptr` are only in ECO_HEAP_VALIDATE builds because this runs on every dereference, and
-// the standard build keeps assertions on. The tag assertion after the loop stays in every build that has
-// assertions. The result is never null; an embedded constant is the caller's error (`fromPointerRaw`
-// asserts on it), and `alloc::resolveOrNull` is the call for a value that may be one.
+// Most checks on `ptr` are only in `ECO_HEAP_VALIDATE` builds, because this runs on many dereferences and the
+// standard build keeps assertions on. `fromPointerRaw`'s assertion and the tag assertion after the loop stay in
+// every build that has assertions.
 void* Allocator::resolve(HPointer ptr) {
     void* obj = fromPointerRaw(ptr);
 
 #if ECO_HEAP_VALIDATE
     assert(ptr.ptr_ind == 0 && "Cannot resolve an embedded constant HPointer");
     assert(obj && "Null pointer from valid HPointer");
-    // Stale-pointer tripwire: a nursery address must point into an allocated part of the nursery.
+    // A nursery address must point into an allocated part of the nursery; otherwise the word is stale.
     {
         ThreadLocalHeap* heap = getThreadHeap();
         if (heap != nullptr && heap->isInNursery(obj)) {
             heap->debugAssertValidNurseryPointer(obj);
         }
     }
-    // Validate pointer is within the reserved heap address space OR the
-    // permanent space (HEAP_036: immortal CAF values live outside the heap
-    // range and resolve like any other object — headers are well-formed,
-    // never forwarded).
-    // Snapshot space (HEAP_095) likewise: snapshot objects are read by the same code, never forwarded.
+    // Objects in permanent and snapshot space lie outside the heap range and resolve like any other; they are
+    // never forwarded.
     assert(((static_cast<char*>(obj) >= heap_base &&
              static_cast<char*>(obj) < heap_base + heap_reserved) ||
             PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
@@ -1195,10 +1153,10 @@ void* Allocator::resolve(HPointer ptr) {
 void Allocator::wrapCheck(void* obj) {
     assert(obj && "Cannot wrap null pointer - Elm never produces null pointers");
     assert((reinterpret_cast<uintptr_t>(obj) & 7) == 0 && "Pointer must be 8-byte aligned");
-    // Permanent-space objects (HEAP_036) wrap like any heap object — the
-    // HPointer word is the raw address in both cases.
-    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
-           "Pointer must be within heap, permanent space or snapshot space");
+    // The word is the raw address in all of these.
+    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj) ||
+            ObjectStack::contains(obj)) &&
+           "Pointer must be within heap, permanent space, snapshot space or the object stack");
     (void)obj;
 }
 
@@ -1211,25 +1169,25 @@ void (*Allocator::commit_observer_for_testing)(char* p, size_t n) = nullptr;
 
 namespace {
 
-// Discards the `n` bytes of pages at `p` for the page work, returning whether that succeeded.
+/// Discards the `n` bytes of pages at `p` for the page work, returning whether that succeeded.
 bool pageOpDiscard(void*, char* p, size_t n) {
     return Elm::platform::discardPages(p, n);
 }
-// Populates the `n` bytes of committed pages at `p` for writing, for the page work, returning whether that
-// succeeded.
+/// Faults in the `n` bytes of committed pages at `p` as writable, for the page work, returning whether that
+/// succeeded.
 bool pageOpPopulate(void*, char* p, size_t n) {
     return Elm::platform::populatePagesWrite(p, n);
 }
-// Commits the `n` bytes at `p` for the page work, after showing them to `commit_observer_for_testing`,
-// returning whether the commit succeeded.
+/// Commits the `n` bytes at `p` for the page work, after showing them to `commit_observer_for_testing`, returning
+/// whether the commit succeeded.
 bool pageOpCommit(void*, char* p, size_t n) {
     if (Allocator::commit_observer_for_testing) Allocator::commit_observer_for_testing(p, n);
     return Elm::platform::commitAt(p, n) != nullptr;
 }
 
-// Records a wait on a helper job of `dur_ns` nanoseconds starting at `start_ns` on the steady clock: in
-// the GC event log, when it is on, and, in phase-timer builds, in the calling thread's stall list when the
-// wait was outside a pause. Does nothing without GC statistics.
+/// Records a wait on a helper job of `dur_ns` nanoseconds starting at `start_ns` on the steady clock: in the GC event
+/// log, when it is on, and, in phase-timer builds, in the calling thread's stall list when `in_pause` is false. Does
+/// nothing without GC statistics.
 void pageHookStall(void*, uint64_t start_ns, uint64_t dur_ns, gc::HelperClient client,
                    bool in_pause) {
 #if ENABLE_GC_STATS
@@ -1248,7 +1206,7 @@ void pageHookStall(void*, uint64_t start_ns, uint64_t dur_ns, gc::HelperClient c
 #endif
 }
 
-// Records a finished helper job in the GC event log, when GC statistics are built and the log is on.
+/// Records a finished helper job in the GC event log, when GC statistics are built and the log is on.
 void pageHookJobReaped(void*, const gc::HelperJob& job) {
 #if ENABLE_GC_STATS
     if (!gcEventLogEnabled()) return;
@@ -1269,10 +1227,8 @@ size_t Allocator::nurseryCapacityBytes() const {
 
 // TLA-REGION(AL.callerInPause) begin
 bool Allocator::callerInPause() const {
-    // CR-025: a GCMarkGang member (a parallel-minor or pause-tenure worker
-    // waiting on a helper job under promo_mu_) has no ThreadLocalHeap, but
-    // every gang run is inside its owner's pause (HEAP_058), so its stall is
-    // a pause stall, not a stall_outside_pause / MMU stall.
+    // A gang member, such as a parallel promotion worker waiting on a helper job, has no `ThreadLocalHeap` of its
+    // own, but every gang run is inside its owner's pause.
     return (tl_heap_ != nullptr && tl_heap_->inPause()) || gc::GCMarkGang::onMemberRun();
 }
 // TLA-REGION(AL.callerInPause) end
@@ -1280,19 +1236,18 @@ bool Allocator::callerInPause() const {
 // TLA-REGION(AL.rebuildPageWork) begin
 void Allocator::rebuildPageWork() {
     page_work_.reset();
-    if (config_.gc_thread_mode == 0) return;   // mode 0: no page work
+    if (config_.gc_thread_mode == 0) return;
     auto& pool = gc::GCHelperPool::instance();
     const auto mode = static_cast<gc::HelperMode>(config_.gc_thread_mode);
     if (pool.configured() &&
         (pool.mode() != mode || pool.threads() != config_.gc_helper_threads ||
          pool.pinCpu() != config_.gc_helper_cpu)) {
-        // Only test harnesses get here (a reset() that configured the pool
-        // before initialize(), or a reset to new settings); every earlier
-        // PageWork was drained and destroyed, so the idle pool may restart.
+        // The pool was configured earlier for other settings. The page work before this one, if any, has been
+        // drained and destroyed, so its jobs are done.
         pool.shutdownForTesting();
     }
-    // Jitter is a process-level probe (ECO_GC_HELPER_JITTER_US); a pool a
-    // test configured with its own jitter keeps it.
+    // The jitter belongs to the process, not to the configuration: a pool a test configured with its own jitter
+    // keeps it.
     const unsigned jitter = pool.configured() ? pool.jitterUs() : helper_jitter_us_;
     pool.configure(mode, config_.gc_helper_threads, config_.gc_helper_cpu, jitter);
     gc::PageOps ops;
@@ -1316,16 +1271,15 @@ void Allocator::rebuildPageWork() {
 void Allocator::onGCPauseEnd(ThreadLocalHeap& heap, bool had_major) {
     (void)heap;
 #if ECO_HEAP_VALIDATE
-    // V6: mode 0 is inert (no page work exists).
+    // In mode 0 no page work exists.
     if (config_.gc_thread_mode == 0 && page_work_) {
         std::fprintf(stderr, "[heap-validate] V6: page work alive in gc_thread_mode 0\n");
         std::abort();
     }
 #endif
-    if (!page_work_) return;   // mode 0: one predictable branch per pause
+    if (!page_work_) return;   // mode 0: one branch per pause, and no lock
     std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
-    // A pause point holding thread_mutex_ only (CR-015). A fork's prepare waits for
-    // thread_mutex_, so this hold must be bounded.
+    // A fork's prepare may be waiting for `thread_mutex_`, so this hold must be bounded.
     ECO_TLA_TRACE_ONLY(if (::Elm::gc::tla_m6) ::Elm::tlatrace::probe("m6.tm.held");)
     if (!page_work_) return;
     ++sync_epoch_;
@@ -1345,16 +1299,16 @@ void Allocator::drainHelperWork() {
 }
 // TLA-REGION(AL.drainHelperWork) end
 
-// ========== Explicit collections (HEAP_076) ==========
+// ========== Explicit collections ==========
 
 namespace {
-// Returns the steady clock's reading in nanoseconds.
+/// Returns the steady clock's reading in nanoseconds.
 uint64_t explicitNowNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// Prints `what` as a fatal explicit-collection error and aborts.
+/// Prints `what` as a fatal explicit-collection error and aborts.
 [[noreturn]] void explicitFatal(const char* what) {
     std::fprintf(stderr, "[gc] FATAL: %s (HEAP_076)\n", what);
     std::fflush(stderr);
@@ -1371,7 +1325,7 @@ GCReport Allocator::collectMajorAndRelease() {
     const uint64_t t0 = explicitNowNs();
     r.rss_before = platform::processResidentBytes();
     uint64_t rel0 = 0, dis0 = 0;
-    {   // snapshot only
+    {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
         rel0 = page_supply_.released_bytes;
         dis0 = page_work_ ? page_work_->counters().discard_posted_bytes
@@ -1380,14 +1334,14 @@ GCReport Allocator::collectMajorAndRelease() {
     }
     r.old_in_use_before = getOldGenCommittedBytes();
     const uint64_t ep0 = h->getOldGen().majorEpoch();
-    // NO lock held across the collection and the shrink (HEAP_075).
+    // No lock is held across the collection and the shrink.
     const ThreadLocalHeap::ReleaseTimings t = h->majorGCAndShrink();
     const uint64_t td = explicitNowNs();
     // TLA-REGION(AL.releaseDiscard) begin
     {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
-        // Waits for every slot, then discards every Pending extent (with
-        // decommit off nothing is Pending: the config is respected).
+        // Waits for every helper job of the page work, then discards every pending extent. With decommit off
+        // nothing is pending.
         if (page_work_) page_work_->drainAll(/*discard_pending=*/page_work_->decommitOn());
 #if ECO_HEAP_VALIDATE
         validatePageWork("collectMajorAndRelease");
@@ -1432,7 +1386,7 @@ GCReport Allocator::collectMinor() {
     const uint64_t t0 = explicitNowNs();
     r.rss_before = platform::processResidentBytes();
     uint64_t rel0 = 0, dis0 = 0;
-    {   // snapshot only
+    {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
         rel0 = page_supply_.released_bytes;
         dis0 = page_work_ ? page_work_->counters().discard_posted_bytes
@@ -1441,9 +1395,9 @@ GCReport Allocator::collectMinor() {
     }
     r.old_in_use_before = getOldGenCommittedBytes();
     const uint64_t ep0 = h->getOldGen().majorEpoch();
-    h->minorGC();                                // may chain into a major (majors_run)
+    h->minorGC();                                // may run a major too, which `majors_run` counts
     r.gc_ns = explicitNowNs() - t0;
-    {   // snapshot only
+    {
         std::lock_guard<std::recursive_mutex> lock(thread_mutex_);
         r.released_bytes = page_supply_.released_bytes - rel0;
         r.discarded_bytes = (page_work_ ? page_work_->counters().discard_posted_bytes
@@ -1471,10 +1425,10 @@ void Allocator::validatePageWork(const char* where) const {
         std::fflush(stderr);
         std::abort();
     };
-    // Sorted in-use ranges of every heap: materialized blocks + unassigned.
+    // The ranges every live heap holds, sorted: its blocks and its unassigned pages.
     std::vector<std::pair<char*, char*>> used;
     for (const auto& [tid, h] : thread_heaps_) {
-        if (fork_child_ && tid != fork_owner_) continue;   // HEAP_007: a dead heap is never read
+        if (fork_child_ && tid != fork_owner_) continue;   // a dead heap is never read
         const OldGenSpace& og = h->getOldGen();
         for (size_t pos = 0; pos < og.blocks_.size(); ++pos) {
             const BlockInfo& bi = og.blocks_.info(og.blocks_.idAt(pos));
@@ -1484,7 +1438,7 @@ void Allocator::validatePageWork(const char* where) const {
     }
     std::sort(used.begin(), used.end());
     page_work_->forEachTracked([&](char* p, size_t n, int) {
-        // V2a: exactly once in the free list.
+        // Each tracked extent is in the free list exactly once, with the same size.
         size_t hits = 0;
         for (const auto& fb : old_gen_free_blocks_) {
             if (fb.first == p) {
@@ -1493,14 +1447,14 @@ void Allocator::validatePageWork(const char* where) const {
             }
         }
         if (hits != 1) fail("tracked extent not exactly once in old_gen_free_blocks_", p);
-        // V2b: overlaps no heap-owned range.
+        // It overlaps no range a heap holds.
         auto it = std::upper_bound(used.begin(), used.end(), std::make_pair(p + n, p + n));
         if (it != used.begin()) {
             --it;
             if (it->second > p && it->first < p + n) fail("tracked extent overlaps a heap block", p);
         }
     });
-    // V3: populate jobs stay inside old-gen address space.
+    // Populate jobs stay inside the old-generation range.
     char* lo_bound = heap_base;
     char* hi_bound = heap_base + nursery_offset;
     page_work_->forEachPopulateInFlight([&](char* lo, char* hi) {
@@ -1516,12 +1470,12 @@ GCStats Allocator::getCombinedStats() const {
     GCStats combined = accumulated_stats_;
 
     for (const auto& [thread_id, heap] : thread_heaps_) {
-        if (fork_child_ && thread_id != fork_owner_) continue;   // HEAP_007: never read a dead heap
+        if (fork_child_ && thread_id != fork_owner_) continue;   // a dead heap is never read
         combined.combine(heap->getNursery().getStats());
-        // The bitmap cursors' pending counts are folded in first.
+        // The allocation cursors' pending counts are added to their blocks first.
         heap->getOldGen().syncCursorLiveBytes();
         combined.combine(heap->getOldGen().getStats());
-        {   // the heap's large-object-space counters
+        {
             const LargeObjectSpace& los = heap->getOldGen().largeObjectSpace();
             const LargeObjectSpace::Stats& ls = los.stats();
             combined.los.allocs += ls.allocs;
@@ -1544,11 +1498,11 @@ GCStats Allocator::getCombinedStats() const {
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         combined.wall_time_ns = now_ns - runtime_start_ns_;
     }
-    // Both old-gen figures belong to the allocator, not to a heap, so they are read here, not merged.
+    // Both old-generation figures belong to the allocator, not to a heap, so they are read here, not merged.
     combined.oldgen_inuse_peak_bytes = old_gen_in_use_peak_;
     combined.oldgen_hiwater_bytes    = old_gen_committed;
 
-    // Page supply and the helper pool also belong to the allocator.
+    // The page supply and the helper pool also belong to the allocator.
     combined.page_supply = page_supply_;
     if (page_work_) {
         const gc::PageWorkCounters& c = page_work_->counters();

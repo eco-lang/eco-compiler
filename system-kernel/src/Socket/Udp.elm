@@ -16,9 +16,9 @@ telling either end. So datagrams here are values, not streams: [`send`](#send) t
 
 A [`Socket`](#Socket) is bound to one local address and port with [`bind`](#bind). The family
 of that address, IPv4 or IPv6, is the socket's family. One socket can send to any number of
-endpoints and receives the datagrams sent to its own endpoint. An open socket keeps the
-program running only while a [`receive`](#receive) is waiting or an [`onMessage`](#onMessage)
-subscription exists.
+endpoints and receives the datagrams sent to its own endpoint. An open socket does not by itself
+keep the program running; a waiting [`receive`](#receive) or an [`onMessage`](#onMessage)
+subscription does.
 
     import Socket
     import Socket.Address as Address exposing (Family(..))
@@ -32,12 +32,14 @@ subscription exists.
 Arriving datagrams are handed out by one rule, the same one [`Socket`](Socket) describes for the
 connections of a listener. A new datagram goes to the oldest waiting `receive`; if there is none,
 to every `onMessage` subscription to that socket, all of which receive the same `Datagram`; and
-if there is neither, it is _held_ until the next `receive` or subscription, which takes the held
-datagrams oldest first. The kernel holds at most 64 datagrams per socket, and drops the oldest
-beyond that. Where a datagram that nobody takes waits depends on the backend. On the JavaScript
-backend every datagram is read as soon as it arrives, so it is held. On the native backend the
-socket reads only while a `receive` is waiting or a subscription exists, so a datagram that
-arrives while there is neither stays in the operating system's receive buffer.
+if there is neither, it is _held_. The next `receive` takes the oldest held datagram, and a new
+subscription takes all of them, oldest first. The backend holds at most 64 datagrams per socket,
+and drops the oldest beyond that.
+
+Where a datagram that nobody takes waits depends on the backend. On the JavaScript backend every
+datagram is read as soon as it arrives, so it is held. On the native and JVM backends the socket
+reads only while a `receive` is waiting or a subscription exists, so a datagram that arrives while
+there is neither stays in the operating system's receive buffer.
 
 A _multicast group_ is an IP address that stands for the sockets that have joined it, so that a
 datagram sent to the group's address and a port can reach each of them that is bound to that
@@ -46,8 +48,7 @@ socket's membership.
 
 Failures are [`Socket.Error`](Socket#Error) values, whose
 [`Socket.ErrorKind`](Socket#ErrorKind) says what went wrong. On native Windows, UDP is not
-supported: `bind` fails with [`Socket.NotSupported`](Socket#ErrorKind), and an `onMessage`
-subscription is a fatal error.
+supported: `bind` fails, and an `onMessage` subscription is a fatal error.
 
 
 ## Sockets
@@ -83,8 +84,9 @@ import Task exposing (Task)
 
 {-| A UDP socket bound to a local address and port, made by [`bind`](#bind).
 
-The socket stays open until it is closed with [`close`](#close). On a closed socket, `send`, `receive`, `joinMulticast` and `leaveMulticast`
-fail with [`Socket.Cancelled`](Socket#ErrorKind), and `close` does nothing.
+The socket stays open until it is closed with [`close`](#close). On a closed socket, `send`,
+`receive`, `joinMulticast` and `leaveMulticast` fail with [`Socket.Cancelled`](Socket#ErrorKind),
+and `close` does nothing.
 
 -}
 type alias Socket =
@@ -93,9 +95,11 @@ type alias Socket =
 
 {-| A received datagram: its bytes, and the endpoint of the socket that sent it.
 
-On a socket bound to an IPv6 address with `ipv6Only = False`, a datagram from an IPv4 sender
-reports the sender as an IPv4-mapped address; [`Socket.Address.unmapIPv4`](Socket-Address#unmapIPv4)
-gives the IPv4 address. The sender's address is read from text the kernel prints, and text that
+On an IPv6 socket that also takes IPv4 datagrams (see [`BindOptions`](#BindOptions)), an IPv4
+sender is reported as an IPv4-mapped address, and
+[`Socket.Address.unmapIPv4`](Socket-Address#unmapIPv4) gives the IPv4 address.
+
+The sender's address is read from text the backend prints, and text that
 [`Socket.Address.fromString`](Socket-Address#fromString) cannot read becomes the unspecified
 address. That can happen for an IPv6 sender whose scope names an interface with a character
 other than an ASCII letter or digit, `_`, `.` or `-` in its name.
@@ -121,7 +125,9 @@ system refuses such a send, with [`Socket.PermissionDenied`](Socket#ErrorKind) o
 
 `ipv6Only` matters only for an IPv6 address. When it is `False`, a socket bound to the
 unspecified IPv6 address also exchanges datagrams with IPv4 endpoints, which it sees as
-IPv4-mapped addresses. When it is `True`, the socket uses IPv6 only.
+IPv4-mapped addresses. When it is `True`, the socket uses IPv6 only. The JVM backend cannot set
+this and ignores the field: a socket bound to the unspecified IPv6 address exchanges datagrams with
+IPv4 endpoints there even when it is `True`.
 
 -}
 type alias BindOptions =
@@ -175,8 +181,8 @@ localEndpoint (Internal.UdpSocket s) =
 {-| Closes the socket.
 
 Waiting [`receive`](#receive) tasks, and sends still waiting to go out, fail with
-[`Socket.Cancelled`](Socket#ErrorKind),
-and held datagrams are dropped. Closing a socket that is already closed does nothing.
+[`Socket.Cancelled`](Socket#ErrorKind), and held datagrams are dropped. Closing a socket that is
+already closed does nothing.
 
 -}
 close : Socket -> Task x ()
@@ -196,10 +202,12 @@ it arrived.
 
 An IPv6 destination on an IPv4 socket fails with
 [`Socket.AddressNotAvailable`](Socket#ErrorKind). An IPv4 destination on an IPv6 socket is sent
-to its IPv4-mapped address, which works only when the socket was bound with `ipv6Only = False`;
-otherwise the send fails with the operating system's error. A datagram too large for the
-operating system to send fails, usually with [`Socket.MessageTooLarge`](Socket#ErrorKind); over
-IPv4 no datagram can carry more than 65 507 bytes.
+to its IPv4-mapped address. When the socket uses IPv6 only, as `ipv6Only = True` asks (see
+[`BindOptions`](#BindOptions)), that send fails with the operating system's error.
+
+A datagram too large for the operating system to send fails, usually with
+[`Socket.MessageTooLarge`](Socket#ErrorKind); over IPv4 no datagram can carry more than 65 507
+bytes.
 
 -}
 send : InetEndpoint -> Bytes -> Socket -> Task Socket.Error ()
@@ -252,16 +260,16 @@ toDatagram ( data, from ) =
 -- MULTICAST
 
 
-{-| Joins a multicast group on one network interface, or with `Nothing` on one the operating
-system chooses, so that the socket can receive the datagrams sent to the group at the port it is
-bound to.
+{-| Joins a multicast group on one network interface, or with `Nothing` on one chosen by the
+operating system or, on the JVM, by the backend, so that the socket can receive the datagrams sent
+to the group at the port it is bound to.
 
 The interface is given as an address of the group's family; one of the other family fails with
-[`Socket.InvalidInput`](Socket#ErrorKind). For IPv4 it is an address of the interface. For IPv6 it is the address's scope that
-names the interface, by name or by index, and the address bits are ignored, so `"::%lo"` names
-the interface `lo`. With `Nothing`, an IPv6 group's own scope, if it has one, names the
-interface instead. An IPv6 interface address with no scope leaves the choice to the operating
-system, and the group's own scope is then not used.
+[`Socket.InvalidInput`](Socket#ErrorKind). For IPv4 it is an address of the interface. For IPv6 it
+is the address's scope that names the interface, and the address bits are ignored, so `"::%lo"`
+names the interface `lo`. With `Nothing`, an IPv6 group's own scope, if it has one, names the
+interface instead. An IPv6 interface address with no scope leaves the choice open, and the group's
+own scope is then not used.
 
 -}
 joinMulticast : Address -> Maybe Address -> Socket -> Task Socket.Error ()
@@ -292,10 +300,11 @@ membership join group interface (Internal.UdpSocket s) =
 
 -- EFFECT MANAGER
 --
--- The Elm manager below runs only on the JavaScript backend. The native backend ignores it
--- and runs the C++ manager registered as "Socket.Udp" (src/eco-system/Socket/UdpManager.cpp),
--- which reads `MySub` values by constructor layout: UdpManager.hpp mirrors `OnMessage` and its
--- two fields, so the two must be kept in sync.
+-- The Elm manager below runs only on the JavaScript backend. The native and JVM backends ignore
+-- it and run managers of their own, registered as "Socket.Udp": UdpManager.cpp in
+-- src/eco-system/Socket/ and SocketManager.java in jvm/src/eco/kernel/system/io/net/. Both read
+-- `MySub` values by constructor layout, and UdpManager.hpp mirrors `OnMessage` and its two
+-- fields, so all of them must be kept in sync.
 
 
 {-| A subscription to the datagrams of the socket with the given id, with the tagger that turns
@@ -461,14 +470,14 @@ kUdpMembership =
 
 
 
--- JavaScript-only kernels, used by the effect-manager bodies above. The native backend does not
--- run those bodies, so these have no C++ counterpart.
+-- JavaScript-only kernels, used by the effect-manager bodies above. The native and JVM backends
+-- do not run those bodies, so these have no C++ or Java counterpart.
 
 
 {-| Returns a task that never completes and, while it runs, passes every datagram of the socket
 with the given id that no waiting `receive` takes, starting with those already held, to the
-given function. Killing its process stops this, and later datagrams are held again. On an
-unknown or closed socket it delivers nothing.
+given function. Killing its process stops this, and later datagrams go to a waiting `receive` or
+are held. On an unknown or closed socket it delivers nothing.
 -}
 kAttachMessageListener : Int -> (DatagramArg -> Task Never ()) -> Task Never ()
 kAttachMessageListener =

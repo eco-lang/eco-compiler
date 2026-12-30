@@ -1,70 +1,65 @@
 module Compiler.PreMono.TypedKernelValues exposing
     ( Metrics, emptyMetrics
-    , run
+    , run, runWith
     )
 
-{-| Rewrites a polymorphic kernel used as a function value into a lambda around
-a saturated call, before monomorphization, so that the closure it makes has the
-kinds of its Elm type (plans/eco-span-02-canonical-kinds.md, G2; REP_CLOSURE_003).
+{-| A kernel function that works on any type usually takes and returns the values
+of its type variables boxed. A call that supplies all its arguments adapts to
+that: the caller boxes and unboxes as needed. A function value made from the
+kernel alone would not. It would take and return boxed values even where its Elm
+type says `Int`, `Float` or `Char`. This pass runs before monomorphization and
+turns such function values into lambdas around a full call, which have the
+representation of their Elm type.
 
-A kernel whose type has a type variable, and that does not select a
-type-specific variant by name (`KernelAbi.suffixSelectingKernels`), has one
-implementation that takes and returns each type variable boxed (REP_ABI_001).
-A saturated call adapts to it: the caller boxes the arguments and unboxes the
-result. A reference to such a kernel used as a value does not: the closure it
-makes has the kernel's boxed parameter and result kinds even where its Elm type
-says `Int`, `Float` or `Char`. `List.map Json.Decode.succeed ints` passed a
-closure taking a boxed `a`; `Hash.value` as a value returned its `Int` boxed.
-The runtime used to convert at each call; it now aborts on such a closure.
-This pass gives every such value the shape `\x -> succeed x` already has: a
-lambda typed with the reference's type at the use, and whose body
-is the saturated call that does the boxing.
+A reference is a candidate in one of three forms:
 
-A reference is rewritten when it is not the function of a saturated call, and
-it is one of:
+  - a `TOpt.VarGlobal` that `AliasForward.aliasMap` resolves to a kernel, such as
+    `Hash.value`, defined as `Eco.Kernel.FNV.value`;
+  - a direct reference to a kernel, a `TOpt.VarKernel`;
+  - `Debug.todo`, as a `TOpt.VarDebug`.
 
-  - a `VarGlobal` to a kernel alias (`AliasForward.aliasMap` gives `ToKernel`)
-    whose ABI is not fixed (`abiFixed` false) and whose home is not `Debug`,
-    such as `Json.Decode.succeed = Elm.Kernel.Json.succeed`; the lambda's body
-    calls the alias, so the call is handled exactly as a direct saturated call
-    of the alias is;
-  - a direct `VarKernel` with such a kernel, outside an alias node;
-  - `Debug.todo` (`VarDebug`), which `TypedDebugValues` leaves alone.
+For the first two, the kernel's home must not be `Debug`, whose `toString` and
+`log` are the business of `Compiler.PreMono.TypedDebugValues`. The kernel's ABI
+must not be fixed: its type has a type variable, and it is not in
+`KernelAbi.suffixSelectingKernels`. And a parameter, or the result, must be a
+bare type variable. `Json.Decode.map : (a -> value) -> Decoder a -> Decoder value`
+has none, so it is left alone.
 
-and its type, along its outer arrow spine, has a bare type variable as a
-parameter or as the result. A kernel with no such position (`List.length`,
-`Json.Decode.map`) makes a canonical closure already and is left alone, and so
-are `Debug.toString` and `Debug.log`, which `TypedDebugValues` rewrites.
+The type looked at is the one in the kernel alias's definition, since the type at
+the use may have no variable left. That type and the type at the use must have as
+many arrows along the spine as the kernel has arguments, not counting arrows
+inside a type alias. An alias more than eight references away from the definition
+that names the kernel is not a candidate. A direct reference has only the type at
+its use, and the arrows along that type's spine are taken as the kernel's
+arguments. `Debug.todo` takes one argument, and is a candidate where its type at
+the use has an arrow outside any type alias.
 
-The rules, applied bottom-up in every expression of every node:
+The rules are applied bottom-up:
 
-  - a matching reference not in call position becomes
-    `\_kvN … -> K _kvN …`, one parameter per spine argument;
-  - a matching reference applied to fewer arguments than its spine has
-    (`Platform.sendToApp router`) becomes `\_kvN … -> K a1 … _kvN …`, each
-    supplied argument that is not a literal or a variable first bound outside
-    the lambda (`let _kvM = a1 in …`), so it is evaluated once, when it is today.
+  - A candidate that is not the function of a call becomes
+    `\_kvN … -> K _kvN …`, with one parameter for each argument of the kernel.
+  - A candidate called with too few arguments, such as
+    `Platform.sendToApp router`, becomes `\_kvN … -> K a1 … _kvN …`. A supplied
+    argument that is a call, for example, is bound first, as in
+    `let _kvM = a1 in …`, so that it is evaluated once, outside the lambda. A
+    string literal or a local variable is used in the lambda as it stands.
 
-Saturated calls are left alone, and so is an alias node itself (a node whose
-whole body is a kernel reference): later passes treat such a node as the kernel.
-So is a coercion kernel applied to its closure alone
-(`KernelAbi.coercionKernels`, `Elm.Kernel.HtmlAsJson.taggerFunction tagger`,
-MONO\_037's exception): that call is the closure itself, which code generation
-lowers to the argument, and a lambda around the saturated call would give the
-closure the parameter kind of the call's static type, which the kernel makes
-up, instead of the tagger's own (plans/eco-0.3.0-elm-exp-issue-fixes.md F5).
+A call with all its arguments, counted as above, keeps its form. So does a direct
+call of a coercion kernel with one argument (`KernelAbi.coercionKernels`), since
+that call stands for the argument itself. A `Define` or `TrackedDefine` whose
+whole body is a `TOpt.VarKernel` or a `TOpt.VarGlobal` is not rewritten.
 
-The lambda's parameters and result take the reference's type at the use with
-new arrow slots but the same variables (`Fresh.freshenArrows`), as in
-`TypedDebugValues`: a copy with fresh variables would lose its tie to the
-enclosing definition's variables. For `Debug.todo` the check above
-reads `Debug.todo`'s declared shape (`String -> a`), since the reference's type
-is the use's; its result is a bare variable, so it always matches. Every node
-this pass builds goes through `Fresh.mintNewNode`, and a type it places at a new
-position has its arrow slots cleared first.
+An option, `etaKernels`, adds kernels of the homes `Basics`, `Bitwise`, `Char`,
+`String` and `Utils`, whatever their ABI and type variables. With it, their calls
+with too few arguments can become lambdas, and so can the direct references used
+as function values to those that no alias in the graph names.
+
+A lambda is typed from the reference's type at the use. `Fresh.freshenArrows`
+gives that type new arrow ids and leaves its type variables those of the
+enclosing definition, and `Fresh.mintNewNode` gives the lambda its own ids.
 
 @docs Metrics, emptyMetrics
-@docs run
+@docs run, runWith
 
 -}
 
@@ -88,8 +83,11 @@ import Kv exposing (Kv)
 -- ====== METRICS ======
 
 
-{-| What one run did: `values` counts the kernel values turned into lambdas,
-`partials` the under-applied kernel calls turned into lambdas.
+{-| What one run did.
+
+`values` counts the references turned into lambdas, and `partials` the calls with
+too few arguments turned into lambdas.
+
 -}
 type alias Metrics =
     { values : Int
@@ -104,13 +102,19 @@ emptyMetrics =
     { values = 0, partials = 0 }
 
 
+{-| The state threaded through the walk, and the facts about the graph it reads.
+
+`fresh` is the number for the next `_kv` name. `declared` holds the types that
+`declaredKernelTypes` finds.
+
+-}
 type alias Ctx =
     { state : AssignMVarIds.GlobalMVarState
     , fresh : Int
     , metrics : Metrics
     , aliases : Kv TOpt.Global AliasForward.Target
     , declared : Kv TOpt.Global (Can.Type TypeIds.MVarId)
-    , etaKernels : Bool -- inline.etaKernels (plans/eco-span-06 D7)
+    , etaKernels : Bool
     , aliasTargets : EverySet.EverySet ( Name, Name ) ( Name, Name ) -- the kernels an alias names, by home and name
     }
 
@@ -119,15 +123,33 @@ type alias Ctx =
 -- ====== THE PASS ======
 
 
-{-| Rewrites every node of `graph`, and returns the graph, the advanced id
-state, and the metrics.
+{-| Does what `runWith False` does: the numbers in the `_kv` names count up
+through the whole graph. The first argument is `etaKernels`, as for `runWith`.
 -}
 run :
     Bool
     -> AssignMVarIds.GlobalMVarState
     -> TOpt.GlobalGraph TypeIds.MVarId
     -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
-run etaKernels state graph =
+run =
+    runWith False
+
+
+{-| Rewrites the kernel references of `graph` as the module docstring describes,
+and returns the graph, the advanced id state and the counts.
+
+With `perDefinition`, the number in the `_kv` names starts at 0 again in each
+node, so that a node's names do not depend on the nodes before it.
+`etaKernels` switches on the option of that name.
+
+-}
+runWith :
+    Bool
+    -> Bool
+    -> AssignMVarIds.GlobalMVarState
+    -> TOpt.GlobalGraph TypeIds.MVarId
+    -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
+runWith perDefinition etaKernels state graph =
     let
         (TOpt.GlobalGraph nodes fields annotations schemeRoots) =
             graph
@@ -149,7 +171,17 @@ run etaKernels state graph =
                 aliases
 
         ( newNodes, ctx1 ) =
-            Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
+            Dict.mapAccumL
+                (\_ _ node c ->
+                    rewriteNode
+                        (if perDefinition then
+                            { c | fresh = 0 }
+
+                         else
+                            c
+                        )
+                        node
+                )
                 { state = state
                 , fresh = 0
                 , metrics = emptyMetrics
@@ -163,11 +195,12 @@ run etaKernels state graph =
     ( TOpt.GlobalGraph newNodes fields annotations schemeRoots, ctx1.state, ctx1.metrics )
 
 
-{-| The kernel's own type, as the body of each alias definition records it,
-keyed by alias global, alias chains (`f = g`, `g = Elm.Kernel.M.k`) followed.
-A reference's type is its use's instantiation, which may have no type variable
-left (`Int -> Decoder Int`); whether the kernel takes or returns a type
-variable is read from this type instead.
+{-| Returns, for each alias of a kernel, the kernel's type as the definition that
+names the kernel records it.
+
+An alias of an alias is followed through at most eight references to a global. One
+further away has no entry.
+
 -}
 declaredKernelTypes : Dict.Dict c TOpt.Global (TOpt.Node TypeIds.MVarId) -> Kv TOpt.Global (Can.Type TypeIds.MVarId)
 declaredKernelTypes nodes =
@@ -224,6 +257,10 @@ declaredKernelTypes nodes =
         links
 
 
+{-| Rewrites the expressions of a `Define`, a `TrackedDefine` or a `Cycle`. A
+`Define` or `TrackedDefine` whose whole body is a reference to a kernel or a
+global is returned as it is, and so is a node of any other kind.
+-}
 rewriteNode : Ctx -> TOpt.Node TypeIds.MVarId -> ( TOpt.Node TypeIds.MVarId, Ctx )
 rewriteNode ctx node =
     case node of
@@ -259,6 +296,8 @@ rewriteNode ctx node =
             ( node, ctx )
 
 
+{-| Rewrites the body of a definition.
+-}
 rewriteDef : Ctx -> TOpt.Def TypeIds.MVarId -> ( TOpt.Def TypeIds.MVarId, Ctx )
 rewriteDef ctx def =
     case def of
@@ -269,9 +308,8 @@ rewriteDef ctx def =
             Tuple.mapFirst (\b -> TOpt.TailDef region name args b tipe tvar) (rewriteExpr ctx body)
 
 
-{-| Rewrites `expr`, its children first. A matching kernel reference that is
-not the function of a call becomes a lambda (`valueLambda`); calls are handled
-by `rewriteCall`.
+{-| Rewrites `expr`, its children first. A reference that is not the function of a
+call is given to `valueOrSelf`, and a call is built by `rewriteCall`.
 -}
 rewriteExpr : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteExpr ctx expr =
@@ -290,8 +328,8 @@ rewriteExpr ctx expr =
                 ( args1, ctx1 ) =
                     mapList ctx args rewriteExpr
 
-                -- A kernel reference at the head is `rewriteCall`'s, never rewritten as a value: a
-                -- saturated kernel call stays a call.
+                -- A matching reference is left to `rewriteCall`: it is being called, so it must not
+                -- become a lambda by itself.
                 ( func1, ctx2 ) =
                     case ( kernelRef ctx func, kernelRefEta ctx func ) of
                         ( Nothing, Nothing ) ->
@@ -336,7 +374,7 @@ rewriteExpr ctx expr =
             in
             ( TOpt.If newBranches newFinal meta, ctx2 )
 
-        TOpt.Let def body meta ->
+        TOpt.Let grouping def body meta ->
             let
                 ( newDef, ctx1 ) =
                     rewriteDef ctx def
@@ -344,7 +382,7 @@ rewriteExpr ctx expr =
                 ( newBody, ctx2 ) =
                     rewriteExpr ctx1 body
             in
-            ( TOpt.Let newDef newBody meta, ctx2 )
+            ( TOpt.Let grouping newDef newBody meta, ctx2 )
 
         TOpt.Destruct destructor body meta ->
             Tuple.mapFirst (\b -> TOpt.Destruct destructor b meta) (rewriteExpr ctx body)
@@ -435,8 +473,9 @@ rewriteExpr ctx expr =
             ( expr, ctx )
 
 
-{-| Builds the call of `func` to `args`: an under-applied matching kernel
-reference becomes a lambda over the missing arguments (`partialLambda`).
+{-| Builds the call of `func` to `args`, which have been rewritten already. A call
+of a coercion kernel with one argument stays a call, and any other is built by
+`rewriteKernelCall`.
 -}
 rewriteCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteCall ctx region func args meta =
@@ -447,10 +486,8 @@ rewriteCall ctx region func args meta =
         rewriteKernelCall ctx region func args meta
 
 
-{-| Whether `func` applied to `args` is a coercion kernel applied to its closure
-alone (`KernelAbi.coercionKernels`, MONO\_037's exception): the call is the
-closure, and code generation lowers it to its argument, so it is not made a
-lambda around a saturated call.
+{-| Returns whether `func` applied to `args` is a direct call of a coercion kernel
+with one argument, which `KernelAbi.coercionKernels` says to leave as it is.
 -}
 isCoercionCall : TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Bool
 isCoercionCall func args =
@@ -462,6 +499,10 @@ isCoercionCall func args =
             False
 
 
+{-| Builds the call of `func` to `args`. When `kernelRef` or `kernelRefEta`
+matches `func` and there are fewer arguments than the kernel takes, the result is
+the lambda that `partialLambda` makes.
+-}
 rewriteKernelCall : Ctx -> A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 rewriteKernelCall ctx region func args meta =
     case kernelRef ctx func of
@@ -485,15 +526,14 @@ rewriteKernelCall ctx region func args meta =
                     ( TOpt.Call region func args meta, ctx )
 
 
-{-| With `inline.etaKernels` (plans/eco-span-06 D7), a reference to a kernel of a
-pure value module (`etaHomes`), directly or through an alias, whatever its ABI or
-type variables: `rewriteCall` makes its partial application a lambda around the
-saturated call, so the partial application becomes an ordinary lambda-set member
-a template or a call site can call directly. Whole values go through
-`kernelValueEta` instead. Kernels of other modules (Bytes, Json, the scheduler,
-eco/system's) are left alone: other passes recognise their partial applications
-by shape (`Decoder (Elm.Kernel.Bytes.read_u16 le)` in Bytes fusion), and effect
-code hands them to kernels as they are.
+{-| Returns `expr` as a `KernelRef` when the `etaKernels` option is on and `expr`
+refers to a kernel of one of the `etaHomes`, directly or through an alias. The
+kernel's ABI and type variables do not matter here.
+
+The kernel must take an argument, and an alias's type at the use must have as
+many arguments along its spine as the kernel takes. A direct reference must have
+the prefix `Elm`.
+
 -}
 kernelRefEta : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe KernelRef
 kernelRefEta ctx expr =
@@ -529,19 +569,16 @@ kernelRefEta ctx expr =
                 Nothing
 
 
-{-| The kernel modules whose kernels `kernelRefEta` rewrites: elm/core's pure value
-functions, where the partial applications given to templates are
-(`String.startsWith p`, `modBy n`, `(/=) x`).
+{-| The homes of the kernels that `kernelRefEta` matches. They hold the functions
+behind partial applications such as `modBy n` and `(/=) x`.
 -}
 etaHomes : List Name
 etaHomes =
     [ "Basics", "Bitwise", "Char", "String", "Utils" ]
 
 
-{-| With `inline.etaKernels`, a direct kernel reference used as a value whose
-kernel no alias names (only kernel-package Elm code writes one): no forwarding
-specialization can exist for it (AbiCloning's `kernelForwarders`), so it becomes
-`\_kv… -> K _kv…`. A kernel an alias names is left to the forwarder.
+{-| Returns `expr` as `kernelRefEta` does when it is a direct reference to a
+kernel that no alias in the graph names, and `Nothing` otherwise.
 -}
 kernelValueEta : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe KernelRef
 kernelValueEta ctx expr =
@@ -557,8 +594,12 @@ kernelValueEta ctx expr =
             Nothing
 
 
-{-| A reference this pass rewrites, with the number of arguments on its kernel's
-outer arrow spine, its meta, and a way to rebuild it with another meta.
+{-| A reference that this pass may turn into a lambda.
+
+`arity` is the number of arguments the kernel is taken to have. For a
+`TOpt.VarKernel` that is the number of arrows along the spine of its type at the
+use. `rebuild` makes the same reference with another meta.
+
 -}
 type alias KernelRef =
     { arity : Int
@@ -567,8 +608,8 @@ type alias KernelRef =
     }
 
 
-{-| The reference `expr` as a `KernelRef` when this pass rewrites it (see the
-module comment), else `Nothing`.
+{-| Returns `expr` as a `KernelRef` when it is a candidate by the rules in the
+module docstring, the `etaKernels` option aside, and `Nothing` otherwise.
 -}
 kernelRef : Ctx -> TOpt.Expr TypeIds.MVarId -> Maybe KernelRef
 kernelRef ctx expr =
@@ -594,9 +635,9 @@ kernelRef ctx expr =
                 candidate (List.length (Tuple.first (spine meta.tipe))) meta.tipe meta (TOpt.VarKernel region prefix home name)
 
         TOpt.VarDebug region "todo" home unused meta ->
-            -- `Debug.todo : String -> a`: its result is a bare variable, which may be a function at the
-            -- use (`h : String -> Int -> Int; h = Debug.todo`); the kernel still takes one argument
-            -- (MONO_037), and the rest of the type is the lambda's result.
+            -- The result of `Debug.todo : String -> a` may be a function at the use, as in
+            -- `h : String -> Int -> Int; h = Debug.todo`. The kernel still takes one argument, and the
+            -- rest of the type is the lambda's result.
             if List.length (Tuple.first (spine meta.tipe)) >= 1 then
                 Just { arity = 1, meta = meta, rebuild = TOpt.VarDebug region "todo" home unused }
 
@@ -607,9 +648,9 @@ kernelRef ctx expr =
             Nothing
 
 
-{-| A `KernelRef` of arity `arity` when the kernel's declared type `declared`
-has that many arguments along its spine and a bare type variable as one of them
-or as the result, and the reference's own type has as many arguments.
+{-| Returns a `KernelRef` with `arity`, `meta` and `rebuild` when `arity` is above
+0, both `declared` and the type in `meta` have that many arguments along their
+spines, and a parameter or the result of `declared` is a bare type variable.
 -}
 candidate : Int -> Can.Type TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> (TOpt.Meta TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId) -> Maybe KernelRef
 candidate arity declared meta rebuild =
@@ -629,6 +670,8 @@ candidate arity declared meta rebuild =
         Nothing
 
 
+{-| Returns whether a type is a type variable by itself.
+-}
 isBareVar : Can.Type TypeIds.MVarId -> Bool
 isBareVar tipe =
     case tipe of
@@ -639,9 +682,8 @@ isBareVar tipe =
             False
 
 
-{-| Whether a call of kernel `home.name` with type `tipe` already has a fixed
-ABI, as `AliasForward` decides for an alias: no free type variable, or a kernel
-in `KernelAbi.suffixSelectingKernels`.
+{-| Returns the `abiFixed` flag that `AliasForward.Target` would have for the
+kernel `home.name` if the alias's definition gave it the type `tipe`.
 -}
 abiFixedKernel : Name -> Name -> Can.Type TypeIds.MVarId -> Bool
 abiFixedKernel home name tipe =
@@ -651,8 +693,8 @@ abiFixedKernel home name tipe =
            )
 
 
-{-| `expr` rewritten by `valueLambda` when it is a matching kernel reference,
-else `expr` itself.
+{-| Returns the lambda that `valueLambda` makes when `kernelRef` or
+`kernelValueEta` matches `expr`, and `expr` itself otherwise.
 -}
 valueOrSelf : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueOrSelf ctx expr =
@@ -669,8 +711,9 @@ valueOrSelf ctx expr =
                     ( expr, ctx )
 
 
-{-| `\_kvN … -> K _kvN …`, one parameter per spine argument. A reference whose
-type is not the expected arrow spine is left as it is (`original`).
+{-| Builds `\_kvN … -> K _kvN …` for the reference `ref`, with one parameter for
+each argument the kernel takes. Returns `original` when the reference's type has
+fewer arguments than that along its spine.
 -}
 valueLambda : Ctx -> KernelRef -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 valueLambda ctx ref original =
@@ -701,8 +744,10 @@ valueLambda ctx ref original =
         mint (bump (\m -> { m | values = m.values + 1 }) ctx1) lambda
 
 
-{-| `\_kvN … -> K a1 … _kvN …` for the under-applied call `K a1 …`, with each
-non-trivial supplied argument let-bound outside the lambda.
+{-| Builds `\_kvN … -> K a1 … _kvN …` for the call of `ref` to `args`, which are
+too few, with each argument that is not `trivial` bound by a `let` outside the
+lambda. The call is rebuilt as it was when the reference's type has fewer
+arguments along its spine than the kernel takes.
 -}
 partialLambda : Ctx -> A.Region -> KernelRef -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 partialLambda ctx region ref args callMeta =
@@ -742,7 +787,7 @@ partialLambda ctx region ref args callMeta =
                                     clearArrows (TOpt.typeOf arg)
                             in
                             ( TOpt.VarLocal argName (plainMeta argType) :: refs
-                            , (\e -> TOpt.Let (TOpt.Def region argName arg argType) e (TOpt.metaOf e)) :: ws
+                            , (\e -> TOpt.Let TOpt.Alone (TOpt.Def region argName arg argType) e (TOpt.metaOf e)) :: ws
                             , { c | fresh = c.fresh + 1 }
                             )
                     )
@@ -768,8 +813,9 @@ partialLambda ctx region ref args callMeta =
         mint (bump (\m -> { m | partials = m.partials + 1 }) ctx2) wrapped
 
 
-{-| Whether evaluating `expr` again inside a lambda costs nothing and has no
-effect: a literal, or a reference to a variable or a global.
+{-| Returns whether `partialLambda` copies the argument `expr` into the lambda
+instead of binding it: a string, character, integer or float literal, a local
+variable, or a `TOpt.VarGlobal`.
 -}
 trivial : TOpt.Expr TypeIds.MVarId -> Bool
 trivial expr =
@@ -803,6 +849,9 @@ trivial expr =
 -- ====== HELPERS ======
 
 
+{-| Gives the new nodes of `expr` their lambda and arrow ids
+(`Fresh.mintNewNode`), advancing the id state in the context.
+-}
 mint : Ctx -> TOpt.Expr TypeIds.MVarId -> ( TOpt.Expr TypeIds.MVarId, Ctx )
 mint ctx expr =
     let
@@ -812,17 +861,22 @@ mint ctx expr =
     ( minted, { ctx | state = state1 } )
 
 
+{-| Returns the context with `f` applied to its metrics.
+-}
 bump : (Metrics -> Metrics) -> Ctx -> Ctx
 bump f ctx =
     { ctx | metrics = f ctx.metrics }
 
 
+{-| Returns a meta with the type `tipe` and no solver variable.
+-}
 plainMeta : Can.Type TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId
 plainMeta tipe =
     { tipe = tipe, tvar = Nothing }
 
 
-{-| The parameter types and the final result of an arrow spine.
+{-| Returns the parameter types and the final result of a function type. A type
+alias is not looked into, so it ends the spine.
 -}
 spine : Can.Type TypeIds.MVarId -> ( List (Can.Type TypeIds.MVarId), Can.Type TypeIds.MVarId )
 spine tipe =
@@ -838,9 +892,9 @@ spine tipe =
             ( [], tipe )
 
 
-{-| Does what `spine` does, but stops after `n` arguments: the type left is the
-result. A kernel's arity is the one it declares (MONO_037), which is less than
-the reference's spine when the use makes its result variable a function.
+{-| Does what `spine` does, but stops after `n` arguments and takes the type that
+is left as the result. `Debug.todo` needs this, because its type at a use can have
+more arguments than the one it takes.
 -}
 spineTo : Int -> Can.Type TypeIds.MVarId -> ( List (Can.Type TypeIds.MVarId), Can.Type TypeIds.MVarId )
 spineTo n tipe =
@@ -860,6 +914,9 @@ spineTo n tipe =
                 ( [], tipe )
 
 
+{-| Makes one parameter with a new `_kv` name for each of `types`, in order. The
+types have their arrow slots cleared (`clearArrows`).
+-}
 freshBinders : Ctx -> List (Can.Type TypeIds.MVarId) -> ( List ( Name, Can.Type TypeIds.MVarId ), Ctx )
 freshBinders ctx types =
     List.foldl
@@ -869,11 +926,16 @@ freshBinders ctx types =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Returns a reference to a parameter that `freshBinders` made.
+-}
 binderRef : ( Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId
 binderRef ( name, tipe ) =
     TOpt.VarLocal name (plainMeta tipe)
 
 
+{-| Applies `f` to each item from first to last, passing the context along, and
+returns the results in the same order.
+-}
 mapList : Ctx -> List a -> (Ctx -> a -> ( b, Ctx )) -> ( List b, Ctx )
 mapList ctx items f =
     List.foldl
@@ -889,6 +951,8 @@ mapList ctx items f =
         |> Tuple.mapFirst List.reverse
 
 
+{-| Does what `mapList` does, for a list that is not empty.
+-}
 mapNonempty : Ctx -> NE.Nonempty a -> (Ctx -> a -> ( b, Ctx )) -> ( NE.Nonempty b, Ctx )
 mapNonempty ctx (NE.Nonempty x xs) f =
     let
@@ -901,6 +965,9 @@ mapNonempty ctx (NE.Nonempty x xs) f =
     ( NE.Nonempty y ys, ctx2 )
 
 
+{-| Rewrites the branch bodies held in a decision tree. The bodies its jumps lead
+to are in the `Case` node's jump list and are not reached from here.
+-}
 rewriteDecider : Ctx -> TOpt.Decider (TOpt.Choice TypeIds.MVarId) -> ( TOpt.Decider (TOpt.Choice TypeIds.MVarId), Ctx )
 rewriteDecider ctx decider =
     case decider of
@@ -931,8 +998,8 @@ rewriteDecider ctx decider =
             ( TOpt.FanOut path newBranches newFallback, ctx2 )
 
 
-{-| `tipe` with every arrow slot cleared, so that `Fresh.mintNewNode` gives each
-a fresh id at its new position. Type-variable ids are kept.
+{-| Returns `tipe` with each arrow slot in it cleared, so that `Fresh.mintNewNode`
+gives the arrows new ids at the type's new position. Type variables are kept.
 -}
 clearArrows : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId
 clearArrows tipe =

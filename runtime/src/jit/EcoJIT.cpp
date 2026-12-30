@@ -42,10 +42,13 @@
 using namespace llvm;
 using namespace llvm::orc;
 
-// The unwinder's entry points for adding and removing one FDE, declared at
-// file scope so that they name the C functions and not members of a namespace.
+// Two functions of the unwinder, declared at file scope so that they name the C functions and not members of a
+// namespace.
+
+/// Registers the FDE at the given address.
 #if !defined(_WIN32)
 extern "C" void __register_frame(void *);
+/// Removes the FDE that was registered at the given address.
 extern "C" void __deregister_frame(void *);
 #endif
 
@@ -53,25 +56,25 @@ namespace {
 
 #if !defined(_WIN32)
 #if defined(__APPLE__)
-// RuntimeDyldMachO::registerEHFrames moves every FDE's pc_begin by -DeltaForText (processFDE: the
-// change in distance between __text and __eh_frame from object file to memory). That is right for
-// objects whose __eh_frame pc_begin carries no relocation (x86-64 MachO), but on arm64 MachO the
-// pc_begin is relocated to the final address first, so the move shifts every FDE's range off its
-// function: libunwind then finds no unwind info for JIT code, the GC's stack walk stops at the
-// first JIT frame, and no JIT stack root is ever updated. recordEhFrameDelta (NotifyLoaded, after
-// placement and before registerEHFrames) recomputes the delta per __eh_frame load address, and
-// registerEHFrames adds it back.
+// An FDE's `pc_begin` field says where its function starts. RuntimeDyld adjusts the field in Mach-O objects, just
+// before it hands the section to `EcoSectionMemoryManager::registerEHFrames`, by the change in distance between
+// `__text` and `__eh_frame` from the object file to memory. That is right only if the field has no relocation. In an
+// arm64 object it has one, which has already given it the final address, so the adjustment moves the FDE off its
+// function. An unwinder then finds nothing for the code, and a collector that uses it stops at the first JIT frame
+// and misses the heap pointers in the frames beyond.
+//
+// The functions here undo the adjustment, on every Apple host. `recordEhFrameDelta` computes it once the object has
+// its addresses, and `registerEHFrames` takes it and adds it back.
 
-// Guards `g_ehFrameDelta`, which load notifications and EH-frame registration
-// both touch.
+/// Guards `g_ehFrameDelta`, which every engine of the process shares.
 std::mutex g_ehFrameDeltaMu;
-// The delta to add back to each FDE's pc_begin, keyed by the load address of
-// the `__eh_frame` section it applies to. An entry is removed when used.
+/// The amount to add to each FDE's `pc_begin`, by the load address of the `__eh_frame` section. An entry is removed
+/// when it is used. That of a link that fails before then stays.
 std::unordered_map<uint64_t, int64_t> g_ehFrameDelta;
 
-// Records, for the `__eh_frame` section of `Obj`, how far the distance from
-// `__text` to `__eh_frame` changed between the object file and memory. Does
-// nothing unless both sections exist and `__eh_frame` has a load address.
+/// Records how much RuntimeDyld will take from the `pc_begin` of each FDE of `Obj`, which is loaded at the addresses
+/// in `Info`. Does nothing unless the object has a `__text` and an `__eh_frame` section and the latter has a load
+/// address.
 void recordEhFrameDelta(const llvm::object::ObjectFile &Obj,
                         const llvm::RuntimeDyld::LoadedObjectInfo &Info) {
     bool haveText = false, haveEH = false;
@@ -98,8 +101,7 @@ void recordEhFrameDelta(const llvm::object::ObjectFile &Obj,
     g_ehFrameDelta[static_cast<uint64_t>(ehLoad)] = (textObj - ehObj) - (textLoad - ehLoad);
 }
 
-// Returns and forgets the delta recorded for the `__eh_frame` loaded at
-// `ehLoad`, or 0 if none was recorded.
+/// Returns and forgets the amount recorded for the `__eh_frame` section loaded at `ehLoad`, or 0 if there is none.
 int64_t takeEhFrameDelta(uint64_t ehLoad) {
     std::lock_guard<std::mutex> Lock(g_ehFrameDeltaMu);
     auto It = g_ehFrameDelta.find(ehLoad);
@@ -110,9 +112,8 @@ int64_t takeEhFrameDelta(uint64_t ehLoad) {
     return Delta;
 }
 
-// Adds `Delta` to the 8-byte pc_begin field of every FDE in the `Size` bytes
-// of `.eh_frame` at `Addr`. Stops at a zero length or an extended (64-bit)
-// length.
+/// Adds `Delta` to the `pc_begin` of every FDE in the `Size` bytes of unwind data at `Addr`. The field must be 8
+/// bytes long. Stops at a record of length 0 or one that uses the 64-bit length form.
 void undoProcessFdeShift(uint8_t *Addr, size_t Size, int64_t Delta) {
     for (uint8_t *P = Addr; P + 8 <= Addr + Size;) {
         uint32_t Length;
@@ -134,11 +135,13 @@ void undoProcessFdeShift(uint8_t *Addr, size_t Size, int64_t Delta) {
 
 #endif
 
-// Registers each FDE of the `.eh_frame` section at [Addr, Addr + Size) with
-// the unwinder (LLVM libunwind's `__register_frame` takes one FDE, so the
-// section is walked, skipping CIEs), or deregisters them with `remove`.
-// Nothing on Windows, where no `.eh_frame` registration is done (the known
-// defect, U2).
+/// Registers each FDE of the `.eh_frame` section of `Size` bytes at `Addr` with the unwinder, or removes them if
+/// `remove` is true. Does nothing on Windows.
+///
+/// The FDEs are passed one by one, and the CIEs, the records that FDEs share, are left out, because LLVM libunwind's
+/// `__register_frame` takes one FDE and not a section. The walk ends at a record of length 0. The lengths are not
+/// checked against `Size`, and a record in the 64-bit length form is not read correctly: its second word is part of
+/// the length, but is taken for the field that tells an FDE from a CIE.
 void forEachFde(uint8_t *Addr, size_t Size, bool remove) {
 #if defined(_WIN32)
     (void)Addr;
@@ -161,8 +164,8 @@ void forEachFde(uint8_t *Addr, size_t Size, bool remove) {
         uint32_t ciePointer;
         memcpy(&ciePointer, P + 4, 4);
         if (ciePointer != 0) {
-            // The public libunwind keeps every JIT FDE, registered per unit, for C++ exceptions, check mode and
-            // crash reports; the GC walk's private copy never sees them (HEAP_101).
+            // This is the public libunwind. On Linux x86-64 the collector normally steps with a private copy, which
+            // does not learn of these FDEs.
             if (remove)
                 __deregister_frame(P);
             else
@@ -173,25 +176,21 @@ void forEachFde(uint8_t *Addr, size_t Size, bool remove) {
 #endif
 }
 
-/**
- * The memory manager of one JIT object: its sections come from the code
- * slab, packed (code from the bottom, data from the top, CodeSlab.h), so the
- * code of many small units shares pages as in an executable. The code
- * section pages are writable from allocation until `finalizeMemory` seals
- * them read-execute. Each FDE of the object's `.eh_frame` is registered with
- * the unwinder (on Apple after undoing RuntimeDyld's FDE shift), and
- * `record` is told that unwind registration and finalisation ran (Design 9,
- * "The engine's own order").
- */
+/// The memory manager that RuntimeDyld uses for one object. It takes the object's memory from the code slab and
+/// registers its unwind data.
+///
+/// Code stays writable from its allocation until `finalizeMemory` makes it executable. Data stays writable, read-only
+/// sections included. If the manager is destroyed with code that was never made executable, because the link failed,
+/// it overwrites that code with bytes 0xcc, a breakpoint instruction on x86-64, and makes its pages executable again,
+/// since code of earlier links may share them. The destructor also removes the unwind data. No memory goes back to
+/// the slab.
 class EcoSectionMemoryManager : public llvm::RTDyldMemoryManager {
 public:
+    /// Creates a manager that takes memory from `slab`, which must outlive it, and notes in `record` that the unwind
+    /// data was handed over and that the memory was finalised. `record` may be null, and then nothing is noted. It is
+    /// used only while the object is linked, so it need not live longer.
     EcoSectionMemoryManager(eco::jit::CodeSlab &slab, eco::jit::ObjectRecord *record)
         : slab_(slab), record_(record) {}
-    // A link that failed before `finalizeMemory` sealed its code (review
-    // finding F1): its code pages may share a page with code published
-    // before it, which `allocateCode` made writable, so every unsealed range
-    // is filled with traps and made executable again. The bytes are never
-    // handed out again.
     ~EcoSectionMemoryManager() override {
         deregisterEHFrames();
         for (auto [p, n] : code_) {
@@ -207,14 +206,15 @@ public:
             code_.push_back({p, Size});
         return p;
     }
+    /// Places read-only and writable data alike, because they share pages.
     uint8_t *allocateDataSection(uintptr_t Size, unsigned Alignment, unsigned, StringRef,
                                  bool) override {
         return slab_.allocateData(Size, Alignment);
     }
 
     bool finalizeMemory(std::string *ErrMsg) override {
-        // Every range is sealed even after one fails, so no page of earlier
-        // code stays writable (F1); the failed ones stay for the destructor.
+        // The loop goes on after a failure, so that no page with earlier code stays writable without need. The
+        // destructor tries the failed ranges again.
         std::vector<std::pair<uint8_t *, uintptr_t>> unsealed;
         for (auto [p, n] : code_)
             if (!slab_.sealCode(p, n))
@@ -230,6 +230,7 @@ public:
         return false;
     }
 
+    /// Notes in the record that the unwind data was handed over, even where `forEachFde` then registers nothing.
     void registerEHFrames(uint8_t *Addr, uint64_t LoadAddr, size_t Size) override {
         if (record_)
             record_->unwindRegistered = true;
@@ -252,32 +253,33 @@ public:
     }
 
 private:
+    /// The slab, which must outlive the manager.
     eco::jit::CodeSlab &slab_;
+    /// Where to note the progress of the link. Null if nothing is to be noted, and not used after the link.
     eco::jit::ObjectRecord *record_ = nullptr;
-    std::vector<std::pair<uint8_t *, uintptr_t>> code_;     // not yet sealed
-    std::vector<std::pair<uint8_t *, size_t>> frames_;      // registered .eh_frame sections
+    std::vector<std::pair<uint8_t *, uintptr_t>> code_;     ///< Code ranges that are not executable yet.
+    std::vector<std::pair<uint8_t *, size_t>> frames_;      ///< The `.eh_frame` sections that are registered.
 };
 
 } // anonymous namespace
 
 namespace eco {
 
-// Returns an error carrying `message`, with no error code.
+/// Returns an error with the text `message`.
 static Error makeStringError(const Twine &message) {
     return make_error<StringError>(message.str(), inconvertibleErrorCode());
 }
 
 EcoJIT::~EcoJIT() {
-    // The sections borrow the objects' memory: take them out of the stack map
-    // first, in one change (HEAP_100).
+    // The stack map reads the sections in the slab, so they come out first, all in one call because each call may
+    // have to wait for lookups.
     {
         std::lock_guard<std::mutex> lock(sectionsMutex_);
         if (stackMap_ && !stackMapSections_.empty())
             stackMap_->removeSections(stackMapSections_.data(), stackMapSections_.size());
         stackMapSections_.clear();
     }
-    // The interned names refer into the session's string pool, which must
-    // hold no reference when it is destroyed with the JIT.
+    // These names refer to the string pool that is destroyed with `jit_`.
     tableNames_.clear();
     jit_.reset();
     slab_.reset();
@@ -323,7 +325,7 @@ Error EcoJIT::registerSymbols(
             eagerNames_.insert(eco::kTlsRootSpName);
         }
     }
-    if (hostTls_) {   // CGEN_104: the two words as absolute symbols holding their TP offsets
+    if (hostTls_) {   // Each symbol's value is an offset from the thread pointer, not an address.
         const std::pair<const char *, int64_t> words[] = {
             {eco::kTlsBumpStateName, hostTls_->bumpState},
             {eco::kTlsRootSpName, hostTls_->rootSp}};
@@ -361,37 +363,35 @@ void EcoJIT::echoSessionErrors(std::string prefix, raw_ostream &os) {
     sessionErrorEcho_ = &os;
 }
 
-// externalDeclarationNames: EcoProgramItems.cpp (tiering 12: the tool and the program cache
-// use it without the engine).
+// `externalDeclarationNames` is defined in EcoProgramItems.cpp, so that a program can use it without the engine.
 
 //===----------------------------------------------------------------------===//
-// Linking (plans/eco-run-jit-05-lazy-engine.md, Design 9 and 11)
+// Linking
 //===----------------------------------------------------------------------===//
 
 namespace {
 
-// Whether `name` is a stack map section's name (ELF, or Mach-O under
-// RuntimeDyld). JITLink names Mach-O sections `<segment>,<section>`
-// (`__LLVM_STACKMAPS,__llvm_stackmaps`, EcoJITLink.cpp): 11's step 6 (macOS on
-// JITLink) must share one predicate with EcoJITLink.cpp (11 review L5).
+/// Returns whether `name` is the name of a stack map section, in ELF or in Mach-O under RuntimeDyld. JITLink's name
+/// for the Mach-O section, `__LLVM_STACKMAPS,__llvm_stackmaps`, is not matched. `jit::selectJITLinker` allows JITLink
+/// only on Linux.
 bool isStackMapSection(StringRef name) {
     return name == ".llvm_stackmaps" || name == "__llvm_stackmaps";
 }
 
-// Whether RuntimeDyld loads `section`: an allocated section of an ELF object,
-// every section of another format.
+/// Returns whether `slabBound` counts the size of `section`: in ELF if its flags say that it takes memory at run
+/// time, and in other formats unless it is empty and has no contents in the file.
 bool isLoadedSection(const object::SectionRef &section) {
     if (auto *elf = dyn_cast<object::ELFObjectFileBase>(section.getObject()))
         return (object::ELFSectionRef(section).getFlags() & ELF::SHF_ALLOC) != 0;
     return !section.isVirtual() || section.getSize() > 0;
 }
 
-// Returns an upper bound of the slab bytes linking `obj` takes (the packed
-// sections of EcoSectionMemoryManager take at most this): per group (code,
-// read-only, read-write) the loaded sections, each rounded up to its
-// alignment plus that alignment, plus room for a stub (code) and a GOT entry
-// (read-write) per relocation, plus common symbols, each group rounded up to
-// whole pages plus one page.
+/// Returns an estimate, made to be at least what is needed, of the bytes of slab that linking `obj` takes.
+///
+/// Code, read-only data and writable data are counted apart. Each section that `isLoadedSection` accepts counts with
+/// its padding, and each common symbol as writable data. For each relocation there is room for a stub in the code,
+/// which is a jump to a target out of reach, and for an entry in the writable data for a table of addresses. Each of
+/// the three sums that is not 0 is rounded up to whole pages, with a page added.
 uint64_t slabBound(const object::ObjectFile &obj) {
     const uint64_t page = sys::Process::getPageSizeEstimate();
     uint64_t code = 0, ro = 0, rw = 0, relocs = 0;
@@ -430,11 +430,11 @@ uint64_t slabBound(const object::ObjectFile &obj) {
     return group(code) + group(ro) + group(rw);
 }
 
-// Returns the name of a section of `obj` that holds initialisers the engine
-// does not run (`.ctors`, `.preinit_array`, `__mod_init_func`, and the
-// prioritised `.init_array.<n>`: the engine runs only `.init_array`), or
-// empty. Under Mach-O the JITLink section names carry the segment
-// (`__DATA,__mod_init_func`); 11's step 6 must match those (review L5).
+/// Returns the name of the first section of `obj` that holds initialisers which would be lost, or an empty string.
+///
+/// `EcoJIT` calls no initialisers. It tells its caller where a section named exactly `.init_array` is, and nothing
+/// about others. The names tested are `.ctors` and `.preinit_array`, with or without a priority suffix, `.init_array`
+/// with one, and `__mod_init_func`. Other kinds, such as the `.CRT$XCU` of COFF, are not detected.
 std::string refusedInitSection(const object::ObjectFile &obj) {
     for (const object::SectionRef &sec : obj.sections()) {
         Expected<StringRef> name = sec.getName();
@@ -450,7 +450,8 @@ std::string refusedInitSection(const object::ObjectFile &obj) {
     return "";
 }
 
-// Returns every global symbol `obj` defines, by name.
+/// Returns the name of every global symbol that `obj` defines, as the object spells it. In Mach-O that includes the
+/// leading underscore.
 std::vector<std::string> definedGlobalNames(const object::ObjectFile &obj) {
     std::vector<std::string> names;
     for (const object::SymbolRef &sym : obj.symbols()) {
@@ -498,8 +499,7 @@ Expected<std::unique_ptr<EcoJIT>> EcoJIT::create(const EcoJITOptions &options) {
                                "uses RuntimeDyld");
     engine->hostTls_ = options.hostTls;
     if (options.hostTls) {
-        // CGEN_104: the TLS rewrite runs after the caller's transform, first
-        // in linkObject and linkDataObjects.
+        // The TLS rewrite comes after the caller's transform, so that it sees the object as it will be linked.
         engine->objectTransform_ =
             [user = options.objectTransform](std::unique_ptr<MemoryBuffer> object)
             -> Expected<std::unique_ptr<MemoryBuffer>> {
@@ -514,10 +514,8 @@ Expected<std::unique_ptr<EcoJIT>> EcoJIT::create(const EcoJITOptions &options) {
             return jit::rewriteInlineTlsRelocations(std::move(object));
         };
     } else {
-        // No host TLS offsets (RuntimeDyld, macOS, Windows, ECO_JIT_TLS=0, any
-        // direct caller): an object with a thread-local reference is refused
-        // before the linker sees it, never linked silently wrong (the 12
-        // review's T2; RuntimeDyld accepts GOTTPOFF and binds it wrongly).
+        // RuntimeDyld accepts the relocation of a thread-local reference and resolves it wrongly, so such an object
+        // must be refused before the linker sees it.
         engine->objectTransform_ =
             [user = options.objectTransform](std::unique_ptr<MemoryBuffer> object)
             -> Expected<std::unique_ptr<MemoryBuffer>> {
@@ -537,7 +535,6 @@ Expected<std::unique_ptr<EcoJIT>> EcoJIT::create(const EcoJITOptions &options) {
                                "uses RuntimeDyld");
     if (Error err = engine->buildObjectEngine())
         return std::move(err);
-    // Plugin factories run once, before any link (they may look symbols up).
     for (const jit::LinkPluginFactory &factory : options.linkPlugins) {
         auto plugin = factory(*engine->jit_, *engine->objectLayer_);
         if (!plugin)
@@ -556,10 +553,9 @@ Error EcoJIT::buildObjectEngine() {
         return dataLayout.takeError();
 
     EcoJIT *self = this;
-    // JITLink: an ObjectLinkingLayer over the packed slab (EcoJITLink.h), eco's
-    // record and unwind plugins, and the inactive platform (no stock EH-frame
-    // plugin, which would register nothing with LLVM libunwind and twice with
-    // ours, and no initialisers: the lazy engine runs `.init_array` itself).
+    // The layer gets eco's two plugins here, and none of LLVM's. LLVM's own plugin for unwind data would not work with
+    // LLVM libunwind (EcoJITLink.h). The inactive platform turns off LLVM's support for initialisers, which this
+    // engine leaves to its caller.
     if (linker_ == jit::JITLinkerKind::JITLink) {
         linkRecord_ = std::make_unique<jit::LinkRecord>();
         auto jitLinkLayerCreator = [self](ExecutionSession &session, jitlink::JITLinkMemoryManager &)
@@ -577,7 +573,7 @@ Error EcoJIT::buildObjectEngine() {
                        .setDataLayout(*dataLayout)
                        .setObjectLinkingLayerCreator(jitLinkLayerCreator)
                        .setPlatformSetUp(setUpInactivePlatform)
-                       // No process search (plans/eco-run-jit-03-symbol-table.md).
+                       // An empty library in place of the one that would search the process.
                        .setProcessSymbolsJITDylibSetup([](LLJIT &J) -> Expected<JITDylibSP> {
                            return &J.getExecutionSession().createBareJITDylib(
                                "<eco: no process symbols>");
@@ -590,7 +586,7 @@ Error EcoJIT::buildObjectEngine() {
         return Error::success();
     }
 
-    // RuntimeDyld: one EcoSectionMemoryManager per object over the packed slab.
+    // RuntimeDyld makes one memory manager for each object.
     auto objectLinkingLayerCreator = [self](ExecutionSession &session,
                                             jitlink::JITLinkMemoryManager &) {
         auto layer = std::make_unique<RTDyldObjectLinkingLayer>(
@@ -598,8 +594,7 @@ Error EcoJIT::buildObjectEngine() {
                 return std::make_unique<EcoSectionMemoryManager>(*self->slab_,
                                                                  self->currentRecord_);
             });
-        // Right after the object is loaded and before it is finalised: the
-        // record's sections and the symbols' final addresses.
+        // This runs when the object has its final addresses.
         layer->setNotifyLoaded([self](MaterializationResponsibility &,
                                       const object::ObjectFile &obj,
                                       const RuntimeDyld::LoadedObjectInfo &info) {
@@ -610,7 +605,7 @@ Error EcoJIT::buildObjectEngine() {
             std::vector<jit::JitSymbol> *symbols = self->currentSymbols_;
             if (!record)
                 return;
-            DenseMap<uint64_t, uint64_t> loadOf;   // section index -> load address
+            DenseMap<uint64_t, uint64_t> loadOf;   // From section index to load address.
             for (const object::SectionRef &sec : obj.sections()) {
                 uint64_t load = info.getSectionLoadAddress(sec);
                 if (!load)
@@ -663,7 +658,7 @@ Error EcoJIT::buildObjectEngine() {
                    .setJITTargetMachineBuilder(std::move(*tmBuilder))
                    .setDataLayout(*dataLayout)
                    .setObjectLinkingLayerCreator(objectLinkingLayerCreator)
-                   // No process search (plans/eco-run-jit-03-symbol-table.md).
+                   // An empty library in place of the one that would search the process.
                    .setProcessSymbolsJITDylibSetup([](LLJIT &J) -> Expected<JITDylibSP> {
                        return &J.getExecutionSession().createBareJITDylib(
                            "<eco: no process symbols>");
@@ -709,12 +704,15 @@ Error EcoJIT::defineAbsolute(ArrayRef<std::pair<std::string, uint64_t>> symbols,
 
 namespace {
 
-// EcoJIT::addAbsoluteGenerator's generator (tiering 12, B2).
+/// The generator that `EcoJIT::addAbsoluteGenerator` adds. LLVM calls it with the names that a lookup did not find.
 class AbsoluteGenerator final : public DefinitionGenerator {
 public:
+    /// Creates a generator that asks `source`. `prefix` is the target's global prefix, or 0 if there is none.
     AbsoluteGenerator(EcoJIT::AbsoluteSymbolSource source, char prefix)
         : source_(std::move(source)), prefix_(prefix) {}
 
+    /// Defines in `jd` the names of `lookupSet` that the source knows. A name without the target's prefix is passed
+    /// over.
     Error tryToGenerate(LookupState &, LookupKind, JITDylib &jd, JITDylibLookupFlags,
                         const SymbolLookupSet &lookupSet) override {
         SymbolMap map;
@@ -728,8 +726,8 @@ public:
             bool callable = false;
             if (!source_(n, address, callable))
                 continue;
-            // Defined by an earlier call: a lookup that filtered its candidates before that call
-            // defined them (Core.cpp, OL_applyQueryPhase1) finds it defined once this returns.
+            // A lookup can have chosen its names before another call defined them, and then a name comes here a
+            // second time. Defining it again would be an error, and the lookup will find the first definition.
             if (!generated_.insert(n).second)
                 continue;
             JITSymbolFlags flags = JITSymbolFlags::Exported;
@@ -744,9 +742,9 @@ public:
 
 private:
     EcoJIT::AbsoluteSymbolSource source_;
-    char prefix_;
-    std::mutex mutex_;
-    StringSet<> generated_;   // unmangled; plain strings, so no pool reference outlives the session
+    char prefix_;             ///< The target's global prefix, or 0 if there is none.
+    std::mutex mutex_;        ///< Guards `generated_`, and keeps calls of `source_` apart.
+    StringSet<> generated_;   ///< The names defined so far, without prefix. Plain strings hold no pool reference.
 };
 
 } // namespace
@@ -788,7 +786,6 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
                                             jit::LinkPlacement placement) {
     if (!slab_)
         return makeStringError("linkObject needs an object-mode engine");
-    // The object transform, before anything else sees the object.
     Expected<std::unique_ptr<MemoryBuffer>> transformed = transformObject(std::move(object));
     if (!transformed)
         return transformed.takeError();
@@ -798,15 +795,13 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
     if (!parsed)
         return makeStringError(objectName + ": not an object file: " +
                                toString(parsed.takeError()));
-    // Initialisers the engine does not run: refused before the slab's link
-    // window opens (11 review L1: a return between prepareLink and endLink
-    // would leave published code on the shared page non-executable).
+    // This must come before `prepareLink`. A return between that and `endLink` would leave earlier code on a shared
+    // page not executable.
     if (std::string refused = refusedInitSection(**parsed); !refused.empty())
         return makeStringError(objectName + ": the JIT does not run initialisers in " + refused);
     const bool fresh = placement == jit::LinkPlacement::FreshPages;
-    // A link made while JIT code runs carries no initialiser at all: nothing
-    // could run it in order (HEAP_105; CGEN_107 keeps them out of tier-1
-    // objects, and this is the second line).
+    // The code that is running could need the object's initialisers to have run, and the caller could not see to
+    // that.
     if (fresh)
         for (const object::SectionRef &sec : (*parsed)->sections()) {
             Expected<StringRef> name = sec.getName();
@@ -819,22 +814,18 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
                                        ": a link on fresh pages runs no initialisers, and the "
                                        "object has a " + name->str() + " section (HEAP_105)");
         }
-    // 1. The slab: RuntimeDyld aborts on a full one, so it never sees one.
-    // Under FreshPages the code end may first skip the rest of its page.
+    // Under `FreshPages` the code end may first skip the rest of its page.
     const uint64_t need = slabBound(**parsed);
     const uint64_t skip = fresh ? (uint64_t)sys::Process::getPageSizeEstimate() : 0;
     if (need + skip > slab_->freeBytes())
         return makeStringError(slab_->exhaustedMessage(need + skip));
-    // Commit the pages the object can take now (review finding F3): making
-    // pages writable can fail (strict overcommit, the map count), and
-    // RuntimeDyld would turn a failed allocation into a fatal error.
+    // The pages are made writable now, because that can fail, and RuntimeDyld would turn a failed allocation into the
+    // end of the process.
     if (std::string error = slab_->prepareLink(need, placement); !error.empty()) {
         (void)slab_->endLink();
         return makeStringError(objectName + ": " + error);
     }
-    // From here on every return closes the window (`endLink`): pages holding
-    // code are executable again when linkObject returns, also after a failed
-    // object's memory manager filled and sealed its own code (F1).
+    // From here on, every return must first call `endLink`, so that pages that hold code are executable again.
     std::vector<std::string> lookupNames(anchors.begin(), anchors.end());
     if (lookupNames.empty())
         lookupNames = definedGlobalNames(**parsed);
@@ -843,11 +834,11 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
     if (lookupNames.empty()) {
         if (!slab_->endLink())
             return makeStringError(objectName + ": cannot make JIT code executable");
-        return result;   // defines nothing: nothing to link
+        return result;
     }
     parsed->reset();
 
-    // 2. Link under its own tracker, so a failure leaves no definition.
+    // A resource tracker of its own lets a failed object be removed.
     const size_t mark = sessionErrorCount();
     auto &mainJD = jit_->getMainJITDylib();
     ResourceTrackerSP tracker = mainJD.createResourceTracker();
@@ -860,9 +851,8 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
         currentRecord_ = &record;
         currentSymbols_ = &symbols;
     }
-    // Process-wide counters: a registration by another engine during this
-    // link would count as this object's (11 review L6; to be recorded per
-    // link before a second engine links concurrently, 11's step 6).
+    // The counts are of the whole process, so a registration by another engine during this link would be taken for
+    // this object's.
     const jit::EHFrameCounts ehBefore = jit::ehFrameRegistrationCounts();
     auto failed = [&](std::string text) -> Error {
         currentRecord_ = nullptr;
@@ -888,7 +878,7 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
     currentRecord_ = nullptr;
     currentSymbols_ = nullptr;
     if (jitLink) {
-        // One object per link: exactly one graph, finalised (CGEN_105).
+        // One object must have become exactly one graph.
         if (Error err = linkRecord_->checkComplete(1))
             return failed(objectName + ": " + toString(std::move(err)));
         jit::LinkRecord::Graph &g = linkRecord_->graphs()[0];
@@ -904,7 +894,7 @@ Expected<jit::JitObject> EcoJIT::linkObject(std::unique_ptr<MemoryBuffer> object
         return failed(objectName + ": cannot make JIT code executable");
     bool hasUnwind = false;
     for (const jit::ObjectRecord::Section &sec : record.sections)
-        // Mach-O under JITLink: `__TEXT,__eh_frame` (11 review L5, step 6).
+        // JITLink's name for the Mach-O section, `__TEXT,__eh_frame`, is not matched.
         hasUnwind |= sec.name == ".eh_frame" || sec.name == "__eh_frame";
     if (hasUnwind && !record.unwindRegistered)
         return failed(objectName + ": the linker did not register the object's unwind data");
@@ -931,7 +921,7 @@ Expected<jit::JitObject> EcoJIT::publishLinked(const std::string &objectName,
                                                function_ref<Error(std::string)> failed) {
     jit::JitObject result;
     result.name = objectName;
-    // 3. The stack map section, borrowed from the object's loaded bytes.
+    // The stack map borrows the section's bytes, which stay in the slab until the destructor has removed the section.
     for (const jit::ObjectRecord::Section &sec : record.sections) {
         if (!isStackMapSection(sec.name) || sec.size == 0)
             continue;
@@ -945,14 +935,13 @@ Expected<jit::JitObject> EcoJIT::publishLinked(const std::string &objectName,
         stackMapSections_.push_back(id);
     }
 
-    // 4. The listeners.
     for (const jit::ObjectRecord::Section &sec : record.sections) {
         auto range = std::make_pair(sec.address, sec.address + sec.size);
         if (sec.code)
             result.code.push_back(range);
         else
             result.data.push_back(range);
-        // ELF only; Mach-O's `__DATA,__mod_init_func` is step 6's (11 review L5).
+        // Mach-O's `__mod_init_func` does not get here: `refusedInitSection` refuses it.
         if (sec.name == ".init_array")
             result.initArray = range;
     }
@@ -981,15 +970,14 @@ EcoJIT::linkDataObjects(std::vector<std::unique_ptr<MemoryBuffer>> objects) {
         auto parsed = object::ObjectFile::createObjectFile(object->getMemBufferRef());
         if (!parsed)
             return makeStringError(name + ": not an object file: " + toString(parsed.takeError()));
-        // Graphs in flight together must not share pages of packed code.
+        // Several graphs are linked together here, and only one of them could have code (EcoJITLink.h).
         for (const object::SectionRef &sec : (*parsed)->sections())
             if (sec.isText() && sec.getSize() > 0)
                 return makeStringError(name + ": a data object holds code");
         if (std::string refused = refusedInitSection(**parsed); !refused.empty())
             return makeStringError(name + ": the JIT does not run initialisers in " + refused);
         std::vector<std::string> defined = definedGlobalNames(**parsed);
-        // An object that defines no global is not linked at all, as in
-        // linkObject: no lookup would materialise it (11 review L9).
+        // No lookup would make the linker load such an object, as in `linkObject`.
         if (defined.empty())
             continue;
         need += slabBound(**parsed);
@@ -1030,8 +1018,7 @@ EcoJIT::linkDataObjects(std::vector<std::unique_ptr<MemoryBuffer>> objects) {
         std::move(lookupSet), LookupKind::Static, SymbolState::Ready);
     if (!found)
         return failed("the data objects: " + toString(found.takeError()));
-    // Every object's graph, in input order (11 review L7: ORC materialises
-    // them in its own order, and callers pair the results with the inputs).
+    // The graphs are in the order LLVM linked them, and the results must be in the order of the inputs.
     std::vector<jit::LinkRecord::Graph *> graphs;
     for (const std::string &name : names) {
         jit::LinkRecord::Graph *match = nullptr;
@@ -1046,8 +1033,8 @@ EcoJIT::linkDataObjects(std::vector<std::unique_ptr<MemoryBuffer>> objects) {
     if (graphs.size() != names.size())
         return failed("the data objects: " + std::to_string(names.size() - graphs.size()) +
                       " of them were not linked");
-    // Data objects carry no stack map section: publishing one and failing a
-    // later one would leave its section and events behind (11 review L8).
+    // Checked for all of them before any is published, because a later failure would leave the stack map sections and
+    // listener calls of earlier ones behind.
     for (const jit::LinkRecord::Graph *g : graphs)
         for (const jit::ObjectRecord::Section &sec : g->record.sections)
             if (isStackMapSection(sec.name) && sec.size > 0)

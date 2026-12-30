@@ -9,22 +9,30 @@ module Tensor exposing
     , toBytes, fromBytes
     )
 
-{-| An immutable n-dimensional array of numbers: a shape (a list of dimensions,
-row-major), an element type, and the elements. At most 8 dimensions and
-2,147,483,639 elements. Shapes and element types are run-time values.
+{-| Numerical work needs large arrays of numbers that are computed with as a whole, and this
+module provides them. A [`Tensor`](#Tensor) is an immutable n-dimensional array whose elements
+all have one numeric type.
 
-Functions whose result depends on a shape you pass return a `Maybe`.
-Element-wise arithmetic on shapes that do not broadcast, on different element
-types or on Boolean tensors, and `matmul`, `dot` and `outer` on mismatched
-shapes, end the program with a message naming both shapes (or types), as numpy
-raises.
+A tensor has a _shape_, which is the list of its dimensions, outermost first, and an element
+type, its [`DType`](#DType). `[ 2, 3 ]` is the shape of a matrix of 2 rows and 3 columns. The
+number of dimensions is the tensor's _rank_, and a tensor of rank 0 has one element. Elements
+are listed in _row-major_ order: the last index changes fastest. A tensor has at most 8
+dimensions and 2,147,483,639 elements. The shape and the element type are run-time values, so
+the compiler does not check that they fit together.
 
-`==` compares element type, shape and elements: NaN is never equal to NaN, and
--0 equals 0. `Debug.toString` prints `<tensor F64 [2,2] [1,2,3,4]>`.
+Many functions therefore return a `Maybe`, for example for an invalid shape or an index out of
+range. Arithmetic does not: a misuse ends the program with an error message. That is the case for
 
-On the JavaScript target an I64 element is exact, but it reaches Elm as a JS
-number, so an Int read from it (`toIntList`) is exact only up to 2^53, as every
-Int is there.
+  - `add`, `sub`, `mul`, `div`, `matmul`, `dot` and `outer` on shapes that do not fit, on
+    different element types, or on `Boolean` tensors;
+  - `sum` and `mean` on a `Boolean` tensor;
+  - an operation of the first group whose result would have more elements than the limit.
+
+`==` compares element type, shape and elements, with -0 equal to 0. Two tensors built separately
+are unequal if either holds a NaN.
+
+An `I64` element is a whole 64-bit integer. On JavaScript an Elm `Int` is exact only up to 2^53
+in magnitude, so there the values that pass through `fromIntList` and `toIntList` are too.
 
 @docs Tensor, DType
 
@@ -51,9 +59,9 @@ Int is there.
 
 # Reductions
 
-Reductions read every element as a `Float` and work in row-major order, left
-to right, from the first element; that order is part of the contract, so every
-backend gives the same bits.
+These read the elements as `Float`s. A floating-point sum depends on the order of its additions
+because each one can round, so the order is part of the contract: `sum` and `mean` add in row-major
+order, starting from the first element.
 
 @docs sum, mean, max, argmax
 
@@ -73,30 +81,37 @@ import Bytes exposing (Bytes)
 import Eco.Kernel.Tensor
 
 
-{-| A tensor. Only the kernel builds one (HEAP\_099); Elm code never matches on
-it.
+{-| An immutable n-dimensional array of numbers of one element type.
+
+Its shape has at most 8 dimensions, none of them negative, and it has as many elements as the
+product of its dimensions, at most 2,147,483,639. The functions under "Construction" and
+`fromBytes` make a tensor, and those that are given a shape refuse one that breaks these rules.
+
 -}
 type Tensor
     = Tensor
 
 
-{-| Element types. Every element reads as a `Float` (or an `Int` through
-`toIntList`). A `Float` written into an element converts as follows:
+{-| The type of a tensor's elements, which decides the values an element can hold and how a number
+is converted when it is written into one.
 
-  - `F64`: unchanged;
-  - `F32`: rounded to the nearest single-precision value;
-  - `I64`: NaN gives 0; truncated toward zero; below -2^63, or at or above
-    2^63, clamped to the bounds;
-  - `I32`: as JavaScript's ToInt32: NaN and ±Infinity give 0, otherwise
-    truncated and wrapped modulo 2^32;
-  - `U8`: as JavaScript's ToUint8: NaN and ±Infinity give 0, otherwise
-    truncated and wrapped modulo 256;
-  - `Boolean`: 0 for 0, -0 and NaN; 1 otherwise.
+`F64` is a double-precision number, the same as an Elm `Float`. A `Float` is stored unchanged,
+and an `Int` too large to be exact is rounded.
 
-An `Int` written (`fromIntList`, or `cast` from `I64`) is exact into `I64`,
-wraps into `I32` and `U8`, rounds to the nearest into `F64` and `F32`, and is 1
-unless 0 into `Boolean`. Reading: `F32` widens exactly, integers round to the
-nearest `Float`, `Boolean` reads 0 or 1.
+`F32` is a single-precision number. A number written is rounded to single precision, and reading
+it back as a `Float` is exact.
+
+`I64` is a signed 64-bit integer. A `Float` written is truncated toward zero and clamped to the
+range of the type, and NaN gives 0. Reading an element as a `Float` rounds it when it has more
+digits than a `Float` holds.
+
+`I32` is a signed 32-bit integer. A `Float` written is truncated toward zero and wrapped modulo
+2^32, and NaN and the infinities give 0. An `Int` is wrapped in the same way.
+
+`U8` is an integer from 0 to 255. Numbers are converted as for `I32`, but modulo 256.
+
+`Boolean` is 0 or 1. A `Float` written gives 0 for 0, -0 and NaN, and 1 otherwise, and an `Int`
+gives 0 for 0 and 1 otherwise. There is no arithmetic on `Boolean` tensors.
 
 -}
 type DType
@@ -112,17 +127,23 @@ type DType
 -- LIMITS AND CODES
 
 
+{-| The largest number of dimensions a tensor may have.
+-}
 maxRank : Int
 maxRank =
     8
 
 
+{-| The largest number of elements a tensor may have. It is the longest array the JVM kernel makes,
+and the other kernels use the same limit.
+-}
 maxElements : Int
 maxElements =
     2147483639
 
 
-{-| The kernel's code of a dtype (02's `TensorDType`).
+{-| Returns the number the kernels use for an element type. The C++, Java and JavaScript kernels have
+the same numbers written into them.
 -}
 dtypeCode : DType -> Int
 dtypeCode t =
@@ -146,6 +167,8 @@ dtypeCode t =
             5
 
 
+{-| Returns the element type for a kernel's number, the inverse of `dtypeCode`.
+-}
 dtypeOf : Int -> DType
 dtypeOf code =
     case code of
@@ -168,6 +191,8 @@ dtypeOf code =
             Boolean
 
 
+{-| Returns the number of bytes one element takes in the output of `toBytes`.
+-}
 elementWidth : DType -> Int
 elementWidth t =
     case t of
@@ -187,9 +212,9 @@ elementWidth t =
             1
 
 
-{-| The element count of a shape, or Nothing when it has more than 8
-dimensions, a negative one, or more than `maxElements` elements. A zero
-dimension gives 0 whatever the others are.
+{-| Returns the number of elements of a shape, or `Nothing` when the shape has more than `maxRank`
+dimensions, a negative dimension, or more than `maxElements` elements. A shape with a dimension
+of 0 has no elements, however large the others are.
 -}
 shapeCount : List Int -> Maybe Int
 shapeCount dims =
@@ -204,7 +229,7 @@ shapeCount dims =
             (\d acc ->
                 case acc of
                     Just n ->
-                        -- n <= maxElements and d <= maxElements, so n * d stays exact.
+                        -- Both factors are at most maxElements, so n * d cannot wrap around.
                         if d > maxElements || n * d > maxElements then
                             Nothing
 
@@ -222,12 +247,13 @@ shapeCount dims =
 -- CONSTRUCTION
 
 
-{-| A tensor of the given element type and shape, from its elements in
-row-major order, each converted to the element type. `Nothing` when a dimension
-is negative, there are more than 8, the element count exceeds the limit, or the
-list length differs from the product of the shape.
+{-| Creates a tensor of the given element type and shape from its elements in row-major order, each
+converted to the element type (see [`DType`](#DType)).
 
     fromList F64 [ 2, 2 ] [ 1, 2, 3, 4 ]
+
+Returns `Nothing` when the shape has a negative dimension, more than 8 dimensions or too many
+elements, or when the length of the list is not the product of the dimensions.
 
 -}
 fromList : DType -> List Int -> List Float -> Maybe Tensor
@@ -244,8 +270,8 @@ fromList t dims xs =
             Nothing
 
 
-{-| As `fromList`, from Ints: exact for `I64`, where a `Float` could not carry
-integers above 2^53.
+{-| Creates a tensor as `fromList` does, but from `Int`s. An `I64` tensor can so be given integers
+above 2^53, which a `Float` cannot all represent.
 -}
 fromIntList : DType -> List Int -> List Int -> Maybe Tensor
 fromIntList t dims xs =
@@ -261,22 +287,23 @@ fromIntList t dims xs =
             Nothing
 
 
-{-| A rank-1 `F64` tensor of the given elements.
+{-| Creates a rank-1 `F64` tensor of the given elements.
 -}
 fromFloatList : List Float -> Tensor
 fromFloatList xs =
     kernelFromList 0 [ List.length xs ] xs
 
 
-{-| `fill t dims 0`.
+{-| Creates a tensor whose elements are all 0, or returns `Nothing` for an invalid shape, as
+`fromList` does.
 -}
 zeros : DType -> List Int -> Maybe Tensor
 zeros t dims =
     fill t dims 0
 
 
-{-| A tensor whose every element is the given value, converted to the element
-type. `Nothing` for an invalid shape, as `fromList`.
+{-| Creates a tensor whose elements are all the given number, converted to the element type. Returns
+`Nothing` for an invalid shape, as `fromList` does.
 -}
 fill : DType -> List Int -> Float -> Maybe Tensor
 fill t dims x =
@@ -288,12 +315,13 @@ fill t dims x =
             Nothing
 
 
-{-| `range start stop step`: the rank-1 `F64` tensor of `start + toFloat i * step`
-for `i` from 0 while `i` is below `ceiling ((stop - start) / step)` (no
-elements when that is NaN or not positive). `Nothing` when `step` is 0 or NaN,
-or the count exceeds the element limit.
+{-| Creates a rank-1 `F64` tensor of evenly spaced numbers. In `range start stop step`, element `i`
+is `start + toFloat i * step`, and the number of elements is `ceiling ((stop - start) / step)`,
+or 0 when that quotient is NaN or not positive.
 
     range 0 1 0.25 -- [ 0, 0.25, 0.5, 0.75 ]
+
+Returns `Nothing` when `step` is 0 or NaN, or when there would be too many elements.
 
 -}
 range : Float -> Float -> Float -> Maybe Tensor
@@ -323,29 +351,29 @@ range start stop step =
 -- INSPECTION
 
 
-{-| The dimensions, outermost first; `[]` for a rank-0 tensor (one element).
+{-| Returns the dimensions, outermost first. A rank-0 tensor gives `[]`.
 -}
 shape : Tensor -> List Int
 shape t =
     Eco.Kernel.Tensor.shape t
 
 
-{-| The element type.
+{-| Returns the element type.
 -}
 dtype : Tensor -> DType
 dtype t =
     dtypeOf (kernelDtype t)
 
 
-{-| The number of elements: the product of the dimensions.
+{-| Returns the number of elements, which is the product of the dimensions.
 -}
 size : Tensor -> Int
 size t =
     Eco.Kernel.Tensor.size t
 
 
-{-| The element at an index, read as a `Float`. `Nothing` unless the index has
-one entry per dimension, each in range.
+{-| Returns the element at an index, read as a `Float`. The index has one entry per dimension,
+counting from 0; the result is `Nothing` when it has more or fewer, or one out of range.
 -}
 get : List Int -> Tensor -> Maybe Float
 get index t =
@@ -360,14 +388,15 @@ get index t =
         Nothing
 
 
-{-| The elements in row-major order, each read as a `Float`.
+{-| Returns the elements in row-major order, each read as a `Float`.
 -}
 toList : Tensor -> List Float
 toList t =
     Eco.Kernel.Tensor.toList t
 
 
-{-| The elements in row-major order, each as by `cast I64`, then exactly.
+{-| Returns the elements in row-major order as `Int`s. Elements of a type other than `I64` are
+converted as `cast I64` converts them.
 -}
 toIntList : Tensor -> List Int
 toIntList t =
@@ -378,13 +407,18 @@ toIntList t =
 -- ELEMENT-WISE
 
 
-{-| Element-wise sum, with numpy broadcasting: the shapes are aligned at their
-last dimension, each pair of dimensions must be equal or one of them 1, and
-the result takes the other one. Ends the program when the shapes do not
-broadcast, the element types differ, or the tensors are `Boolean`.
+{-| Adds two tensors element by element.
 
-Arithmetic per element type: `F64` IEEE double; `F32` computed in double and
-rounded to single; `I64`, `I32` and `U8` wrap around.
+The shapes need not be equal, because they are _broadcast_ as in numpy. They are aligned at their
+last dimension, and a missing dimension counts as 1. Two aligned dimensions must be equal, or one
+of them must be 1; the result then has the other one, and the elements are repeated to fit it.
+So `[ 2, 3 ]` and `[ 3 ]` give `[ 2, 3 ]`.
+
+`F64` elements are added in double precision, and `F32` elements in double precision with the
+result rounded to single. The integer types wrap around.
+
+Ends the program when the shapes do not broadcast, the element types differ, the tensors are
+`Boolean`, or the result would have too many elements.
 
 -}
 add : Tensor -> Tensor -> Tensor
@@ -392,39 +426,45 @@ add a b =
     Eco.Kernel.Tensor.add a b
 
 
-{-| Element-wise difference, as `add`.
+{-| Subtracts the second tensor from the first element by element, with the broadcasting, arithmetic
+and failures of `add`.
 -}
 sub : Tensor -> Tensor -> Tensor
 sub a b =
     Eco.Kernel.Tensor.sub a b
 
 
-{-| Element-wise product, as `add`.
+{-| Multiplies two tensors element by element, with the broadcasting, arithmetic and failures of
+`add`. For the matrix product, see `matmul`.
 -}
 mul : Tensor -> Tensor -> Tensor
 mul a b =
     Eco.Kernel.Tensor.mul a b
 
 
-{-| Element-wise quotient, as `add`. Integer division truncates toward zero,
-`x` divided by 0 is 0, and the most negative value divided by -1 wraps to
-itself.
+{-| Divides the first tensor by the second element by element, with the broadcasting,
+arithmetic and failures of `add`.
+
+In the integer types the quotient is truncated toward zero and a division by 0 gives 0. In `I64`
+and `I32` the most negative value divided by -1 gives itself.
+
 -}
 div : Tensor -> Tensor -> Tensor
 div a b =
     Eco.Kernel.Tensor.div a b
 
 
-{-| Applies a function to every element, read as a `Float`; each result is
-written back converted to the element type. Same shape and element type. The
-order of the calls is not specified.
+{-| Applies a function to every element, read as a `Float`, and converts each result to the tensor's
+element type. The shape and the element type stay the same. The order of the calls is not
+specified.
 -}
 map : (Float -> Float) -> Tensor -> Tensor
 map f t =
     Eco.Kernel.Tensor.map f t
 
 
-{-| The same elements converted to another element type (see `DType`).
+{-| Converts the elements to another element type (see [`DType`](#DType)), keeping the shape. The
+elements of an `I64` tensor are converted as `Int`s, and those of the other types as `Float`s.
 -}
 cast : DType -> Tensor -> Tensor
 cast to t =
@@ -435,8 +475,8 @@ cast to t =
 -- SHAPES
 
 
-{-| The same elements under a new shape of the same element count; `Nothing`
-otherwise.
+{-| Returns the same elements, in the same row-major order, under a new shape. Returns `Nothing` when
+the new shape is invalid or has a different number of elements.
 -}
 reshape : List Int -> Tensor -> Maybe Tensor
 reshape dims t =
@@ -447,19 +487,21 @@ reshape dims t =
         Nothing
 
 
-{-| Reverses the dimensions (the matrix transpose for rank 2; rank 0 and 1 are
-unchanged).
+{-| Reverses the order of the dimensions. For a tensor of rank 2 this is the matrix transpose, and a
+tensor of rank 0 or 1 is unchanged.
 -}
 transpose : Tensor -> Tensor
 transpose t =
     Eco.Kernel.Tensor.transpose t
 
 
-{-| The part of a tensor given by a `( start, end )` pair per leading dimension,
-with `0 <= start <= end <= dimension`; dimensions not listed are kept whole.
-`Nothing` otherwise, or when more pairs than dimensions are given.
+{-| Returns the part of a tensor between a `( start, end )` pair for each of its leading dimensions.
+The start is included and the end is not. Dimensions without a pair are kept whole.
 
-    slice [ ( 0, 1 ) ] t -- the first row of a matrix
+    slice [ ( 0, 1 ) ] t -- the first row of a matrix, still of rank 2
+
+Returns `Nothing` when there are more pairs than dimensions, or when a pair breaks
+`0 <= start <= end <= dimension`.
 
 -}
 slice : List ( Int, Int ) -> Tensor -> Maybe Tensor
@@ -480,9 +522,9 @@ slice bounds t =
         Nothing
 
 
-{-| Joins tensors along an axis (0 is the outermost). `Nothing` for an empty
-list, an axis out of range, different element types or ranks, other
-dimensions that differ, or a result past the element limit.
+{-| Joins tensors along an axis, where axis 0 is the outermost dimension. Returns `Nothing` for an
+empty list or an axis out of range, when the tensors differ in element type, in rank or in a
+dimension other than the axis, or when the result would have too many elements.
 -}
 concat : Int -> List Tensor -> Maybe Tensor
 concat axis ts =
@@ -524,23 +566,23 @@ concat axis ts =
 -- REDUCTIONS
 
 
-{-| The sum of the elements, from the first; 0 for an empty tensor. Integers
-are summed as `Float`s. Ends the program on a `Boolean` tensor.
+{-| Adds up the elements. An empty tensor gives 0. Integers are added as `Float`s, so a large sum is
+rounded. Ends the program on a `Boolean` tensor.
 -}
 sum : Tensor -> Float
 sum t =
     Eco.Kernel.Tensor.sum t
 
 
-{-| `sum t / toFloat (size t)`; NaN for an empty tensor. Ends the program on a
-`Boolean` tensor.
+{-| Returns the average, `sum t / toFloat (size t)`, which is NaN for an empty tensor. Ends the
+program on a `Boolean` tensor.
 -}
 mean : Tensor -> Float
 mean t =
     Eco.Kernel.Tensor.mean t
 
 
-{-| The largest element; NaN if any element is NaN; `Nothing` when empty.
+{-| Returns the largest element, or NaN if any element is NaN. Returns `Nothing` for an empty tensor.
 -}
 max : Tensor -> Maybe Float
 max t =
@@ -551,8 +593,8 @@ max t =
         Just (kernelMax t)
 
 
-{-| The row-major index of the first largest element (of the first NaN, if
-any); `Nothing` when empty.
+{-| Returns the position in row-major order, counting from 0, of the first largest element, or of the
+first NaN if there is one. Returns `Nothing` for an empty tensor.
 -}
 argmax : Tensor -> Maybe Int
 argmax t =
@@ -567,40 +609,48 @@ argmax t =
 -- LINEAR ALGEBRA
 
 
-{-| Matrix product: `[m,k]` times `[k,n]` is `[m,n]`. Each entry is the `p = 0`
-product `a[i][0] * b[0][j]`, then each further product added for `p`
-ascending, in the element type's arithmetic (0 when `k` is 0). Ends the
-program when either is not rank 2 or the inner dimensions differ, when the
-element types differ, or on `Boolean`.
+{-| Multiplies two matrices: shapes `[ m, k ]` and `[ k, n ]` give `[ m, n ]`.
+
+Entry `( i, j )` starts as `a[i][0] * b[0][j]`, and the products for the second, third and later
+columns of `a` are then added one at a time, in that order. Each step is done in the arithmetic
+of the element type, as `add` and `mul` do it. When `k` is 0 the entries are 0.
+
+Ends the program when either tensor is not of rank 2, the inner dimensions differ, the element
+types differ, the tensors are `Boolean`, or the result would have too many elements.
+
 -}
 matmul : Tensor -> Tensor -> Tensor
 matmul a b =
     Eco.Kernel.Tensor.matmul a b
 
 
-{-| The dot product of two rank-1 tensors of equal length, by `matmul`'s rule,
-read as a `Float`. Ends the program on other shapes, different element types,
-or `Boolean`.
+{-| Returns the dot product of two rank-1 tensors of equal length, computed as an entry of `matmul`
+is and read as a `Float`. Ends the program on other shapes, on different element types, or on
+`Boolean` tensors.
 -}
 dot : Tensor -> Tensor -> Float
 dot a b =
     Eco.Kernel.Tensor.dot a b
 
 
-{-| The outer product: rank-1 `[m]` and `[n]` give `[m,n]`. Ends the program
-on other ranks, different element types, or `Boolean`.
+{-| Returns the outer product of two rank-1 tensors: lengths `m` and `n` give the shape `[ m, n ]`,
+and entry `( i, j )` is `a[i] * b[j]`. Ends the program on other ranks, on different element
+types, on `Boolean` tensors, or when the result would have too many elements.
 -}
 outer : Tensor -> Tensor -> Tensor
 outer a b =
     Eco.Kernel.Tensor.outer a b
 
 
-{-| The inverse of a square rank-2 `F64` or `F32` tensor, by Gauss-Jordan
-elimination with partial pivoting (the largest absolute value in the column,
-the first on ties), computed in double and written in the tensor's element
-type. `Nothing` when a pivot is exactly 0, the tensor is not square rank 2, or
-its element type is not `F64` or `F32`. (Not bit-equal to
-`Math.Matrix4.inverse`, which uses cofactors.)
+{-| Returns the inverse of a square `F64` or `F32` matrix, in the same element type.
+
+It is computed in double precision by Gauss-Jordan elimination with partial pivoting: the
+elimination of each column divides by a _pivot_, the entry of largest absolute value on or below
+the diagonal. The result is `Nothing` when a pivot is exactly 0. A matrix that is singular only up
+to rounding, or that holds a NaN, can therefore give a `Just` of meaningless numbers.
+
+Returns `Nothing` too for a tensor of another shape or element type.
+
 -}
 inverse : Tensor -> Maybe Tensor
 inverse t =
@@ -620,18 +670,18 @@ inverse t =
 -- BYTES
 
 
-{-| The elements, row-major, little-endian, with no header; a `Boolean` element
-is one byte, 0 or 1.
+{-| Returns the elements in row-major order as little-endian bytes, with no header. `F64` and `I64`
+elements take 8 bytes each, `F32` and `I32` 4, and `U8` and `Boolean` 1. A `Boolean` element is
+0 or 1. Ends the program when the result would be larger than the host's largest `Bytes`.
 -}
 toBytes : Tensor -> Bytes
 toBytes t =
     Eco.Kernel.Tensor.toBytes t
 
 
-{-| A tensor of the given element type and shape read from bytes laid out as
-`toBytes` writes them. `Nothing` for an invalid shape or a width that is not
-the element count times the element width. A `Boolean` byte other than 0
-becomes 1.
+{-| Reads a tensor of the given element type and shape from bytes laid out as `toBytes` writes them.
+A `Boolean` byte other than 0 is read as 1. Returns `Nothing` for an invalid shape, or when the
+number of bytes is not exactly what the shape and the element type need.
 -}
 fromBytes : DType -> List Int -> Bytes -> Maybe Tensor
 fromBytes t dims bytes =
@@ -651,71 +701,111 @@ fromBytes t dims bytes =
 -- KERNEL WRAPPERS (one annotated function per kernel taking a code or validated input)
 
 
+{-| Creates a tensor from an element type's code, a shape and the elements. The shape must be valid
+and have as many elements as the list.
+
+The kernels make every tensor. The constructor in the declaration of `Tensor` is a placeholder
+that no Elm code builds or matches.
+
+-}
 kernelFromList : Int -> List Int -> List Float -> Tensor
 kernelFromList code dims xs =
     Eco.Kernel.Tensor.fromList code dims xs
 
 
+{-| Creates a tensor from `Int`s, with the requirements of `kernelFromList`.
+-}
 kernelFromIntList : Int -> List Int -> List Int -> Tensor
 kernelFromIntList code dims xs =
     Eco.Kernel.Tensor.fromIntList code dims xs
 
 
+{-| Creates a tensor of one repeated number from an element type's code and a shape, which must be
+valid.
+-}
 kernelFill : Int -> List Int -> Float -> Tensor
 kernelFill code dims x =
     Eco.Kernel.Tensor.fill code dims x
 
 
+{-| Creates the rank-1 `F64` tensor of `count` numbers from `start` in steps of `step`. `count` must
+be from 0 to `maxElements`.
+-}
 kernelRange : Float -> Float -> Int -> Tensor
 kernelRange start step count =
     Eco.Kernel.Tensor.range start step count
 
 
+{-| Returns the code of a tensor's element type, which `dtypeOf` decodes.
+-}
 kernelDtype : Tensor -> Int
 kernelDtype t =
     Eco.Kernel.Tensor.dtype t
 
 
+{-| Returns element `i` in row-major order, read as a `Float`. `i` must be in range.
+-}
 getFlat : Int -> Tensor -> Float
 getFlat i t =
     Eco.Kernel.Tensor.getFlat i t
 
 
+{-| Converts a tensor to the element type with the given code.
+-}
 kernelCast : Int -> Tensor -> Tensor
 kernelCast code t =
     Eco.Kernel.Tensor.cast code t
 
 
+{-| Returns the elements under a new shape, which must be valid and have the same number of elements.
+-}
 kernelReshape : List Int -> Tensor -> Tensor
 kernelReshape dims t =
     Eco.Kernel.Tensor.reshape dims t
 
 
+{-| Returns the part of a tensor from `starts` to `ends`, one entry of each per leading dimension. The
+two lists must have the same length, and their bounds must be valid as for `slice`.
+-}
 kernelSlice : List Int -> List Int -> Tensor -> Tensor
 kernelSlice starts ends t =
     Eco.Kernel.Tensor.slice starts ends t
 
 
+{-| Joins tensors along an axis. The list must not be empty, and the tensors must fit together as
+`concat` checks.
+-}
 kernelConcat : Int -> List Tensor -> Tensor
 kernelConcat axis ts =
     Eco.Kernel.Tensor.concat axis ts
 
 
+{-| Returns the largest element, or NaN if there is one. The tensor must not be empty.
+-}
 kernelMax : Tensor -> Float
 kernelMax t =
     Eco.Kernel.Tensor.max t
 
 
+{-| Returns the row-major position of the first NaN, or else of the first largest element. The tensor
+must not be empty.
+-}
 kernelArgmax : Tensor -> Int
 kernelArgmax t =
     Eco.Kernel.Tensor.argmax t
 
 
+{-| Returns the inverse of a square `F64` or `F32` matrix, or `Nothing` when a pivot is exactly 0. The
+caller must have checked the shape and the element type.
+-}
 kernelInverse : Tensor -> Maybe Tensor
 kernelInverse t =
     Eco.Kernel.Tensor.inverse t
 
 
+{-| Creates a tensor from an element type's code, a valid shape and exactly as many bytes as they
+need.
+-}
 kernelFromBytes : Int -> List Int -> Bytes -> Tensor
 kernelFromBytes code dims bytes =
     Eco.Kernel.Tensor.fromBytes code dims bytes

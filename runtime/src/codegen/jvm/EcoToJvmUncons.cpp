@@ -1,34 +1,42 @@
-//===- EcoToJvmUncons.cpp - uncons fusion (H9), tuple forwarding (P6-06) ----------===//
+//===- EcoToJvmUncons.cpp - Removing short-lived objects before the JVM conversion ===//
 //
-// JVM phase 5 H9 (plans/jvm-phase5-04-uncons-fusion.md): `String.uncons` read only through its tag
-// and its Just's tuple loses its Maybe and tuple, as natively (Passes/EcoUnconsFusion.cpp, whose
-// match conditions this repeats exactly; the native pass is not shared, since its rewrite builds
-// native span ops). Run on the eco module before convert-eco-to-jvm.
+// Some Elm code builds an object only to take it apart again. The two rewrites in this file remove two such cases from
+// the eco module, so that the code converted from it does not allocate them. Most of the file serves the first one,
+// `fuseUncons`. The second, `forwardTupleProjections`, is explained where it is defined.
 //
-// A site is an `eco.call @Elm_Kernel_String_uncons(%s)` every use of whose result is either an
-// `eco.get_tag` used only by `arith.cmpi eq|ne` against an i32 constant 0 (Just) or 0xFFFD (the tag of
-// Empty, which is Nothing under the JVM profile: no nullable Maybe; native matches 0 only), or an
-// `eco.project.custom` of field 0 used only by `eco.project.tuple2` of field 0 (an i32, the Char) or
-// field 1 (an !eco.value, the rest). It becomes
+// Elm's `String.uncons` returns `Just ( firstChar, rest )`, or `Nothing` for the empty String. A *site* is a call of it
+// whose result is only tested and taken apart, in this form:
 //
-//     %c = eco.call @Elm_Kernel_String_unconsChar(%s) : i32      (-1 for the empty String)
-//     tag == 0, tag != 0xFFFD  ->  %c >= 0        tag != 0, tag == 0xFFFD  ->  %c < 0
-//     Char      ->  %c
-//     rest      ->  eco.call @Elm_Kernel_String_unconsRest(%s)    (at each payload projection)
+//     %m    = eco.call @Elm_Kernel_String_uncons(%s)
+//     %tag  = eco.get_tag %m
+//     %isJ  = arith.cmpi eq, %tag, 0          (or `ne`; or a comparison with 0xFFFD)
+//     %t    = eco.project.custom %m[0]
+//     %c    = eco.project.tuple2 %t[0] : i32
+//     %rest = eco.project.tuple2 %t[1] : !eco.value
 //
-// When `%s` is the only use of a call of elm/core's `String.dropLeft` (recognised by its body: `if n <
-// 1 then s else slice n (length s) s`, directly or through one wrapper function that only forwards
-// its two arguments to such a function), the drop is fused too: `Elm_Kernel_String_charFrom(%n, %str)`
-// and `Elm_Kernel_String_restFrom(%n, %str)`, and the dropLeft call goes away, so the lexer's
-// `uncons (dropLeft i src)` makes no String for the dropped prefix.
+// 0 is the tag of `Just`. 0xFFFD is the tag that `eco.get_tag` gives for the Empty constant, which is what the JVM
+// kernel's `uncons` returns as `Nothing`. The rewrite rests on one number that stands for both the tag and the
+// character: the first code point, or -1 for the empty String.
 //
-// The kernels (eco.kernel.elm.String: unconsChar (Object)I, unconsRest (Object)Object, charFrom
-// (J Object)I, restFrom (J Object)Object) are declared here (`is_kernel`) when the module does not
-// declare them. `ECO_UNCONS_FUSION` set to exactly `0` disables the pass; any other non-empty value
-// prints one census line to stderr, as natively.
+//     %c = eco.call @Elm_Kernel_String_unconsChar(%s) : i32
+//     tag == 0, tag != 0xFFFD    ->  %c >= 0
+//     tag != 0, tag == 0xFFFD    ->  %c < 0
+//     the character              ->  %c
+//     the rest                   ->  eco.call @Elm_Kernel_String_unconsRest(%s)
 //
-// The file also holds the tuple scrutinee forwarding of P6-06 (forwardTupleProjections, JVM_CGEN_015), the
-// other eco-level rewrite run before the conversion; see its comment below.
+// The rest is computed where the tuple was projected out of the `Just`, once for each such projection from whose
+// tuple the rest is read.
+//
+// Elm code can read the character at an offset with `uncons (dropLeft i src)`. If `%s` is the result of a call of
+// `String.dropLeft` that has no other use, that call goes too, and with it any String it would have made. The kernel
+// functions called are then `Elm_Kernel_String_charFrom(i, src)` and `Elm_Kernel_String_restFrom(i, src)`, which take
+// the offset themselves. `dropLeft` is an ordinary Elm function, so it is recognised by how its body computes the
+// returned value, and not by its name. Another function that computes its value in the same way is taken for it, and
+// anything else that function does, such as a `Debug.log`, is lost with the call.
+//
+// The native back end does the same for `uncons`, without the `dropLeft` part, in Passes/EcoUnconsFusion.cpp. The
+// conditions on a site are the same there, except that it accepts comparisons with 0 only. The code is not shared,
+// because the native rewrite builds span ops, which read the String's units inline. Both read `ECO_UNCONS_FUSION`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -56,18 +64,27 @@ using ::eco::CustomProjectOp;
 using ::eco::GetTagOp;
 using ::eco::Tuple2ProjectOp;
 
+/// The kernel function behind `String.uncons`, whose calls `fuseUncons` looks for.
 constexpr const char *kUncons = "Elm_Kernel_String_uncons";
+/// The kernel function that returns a String's first code point, or -1 for the empty String.
 constexpr const char *kChar = "Elm_Kernel_String_unconsChar";
+/// The kernel function that returns what follows a String's first code point: the empty String if nothing does.
 constexpr const char *kRest = "Elm_Kernel_String_unconsRest";
+/// The kernel function that, given `n` and `s`, returns what `kChar` returns for `String.dropLeft n s`.
 constexpr const char *kCharFrom = "Elm_Kernel_String_charFrom";
+/// The kernel function that, given `n` and `s`, returns what `kRest` returns for `String.dropLeft n s`.
 constexpr const char *kRestFrom = "Elm_Kernel_String_restFrom";
+/// The kernel function behind `String.slice`, which the body of `String.dropLeft` calls.
 constexpr const char *kSlice = "Elm_Kernel_String_slice";
+/// The kernel function behind `String.length`, one of the two forms in which that body may take the length.
 constexpr const char *kLength = "Elm_Kernel_String_length";
 
-// The tag an uncons result is tested against: 0 (Just), or Structural.CONSTANT_TAG 0xFFFD, which
-// eco.get_tag gives for the Empty constant, Nothing under the JVM profile (no nullable Maybe); else -1.
+/// The tag that `eco.get_tag` gives for the Empty constant, and so for the `Nothing` of an `uncons`. It must equal
+/// `CONSTANT_TAG` in the Java runtime's `Structural`.
 constexpr int64_t kNothingTag = 0xFFFD;
 
+/// Returns the tag that `v` stands for if it is an i32 `arith.constant` of 0, the tag of `Just`, or of `kNothingTag`.
+/// Returns -1 for anything else.
 int64_t testedTag(Value v) {
     auto c = v.getDefiningOp<arith::ConstantOp>();
     if (!c) {
@@ -81,6 +98,7 @@ int64_t testedTag(Value v) {
     return t == 0 || t == kNothingTag ? t : -1;
 }
 
+/// Returns whether `v` is the result of an `arith.constant` that is the i64 `want`.
 bool isConstI64(Value v, int64_t want) {
     auto c = v.getDefiningOp<arith::ConstantOp>();
     if (!c) {
@@ -90,21 +108,36 @@ bool isConstI64(Value v, int64_t want) {
     return ia && ia.getType().isInteger(64) && ia.getValue().getSExtValue() == want;
 }
 
+/// Returns the name in the `callee` attribute of `op`, or an empty string if `op` has no such attribute. An
+/// `eco.call` of a closure has none. The text belongs to the MLIR context and is valid as long as that is.
 llvm::StringRef calleeOf(Operation *op) {
     auto c = op->getAttrOfType<FlatSymbolRefAttr>("callee");
     return c ? c.getValue() : llvm::StringRef();
 }
 
-// The ops of one site (EcoUnconsFusion.cpp Site).
+/// One call of `String.uncons` that can be rewritten, with the tag reads, the tests of those tags and the projections
+/// of the tuple that `matchSite` found.
+///
+/// The members refer to operations of the module and do not own them. `fuseUncons` erases every one of them when it
+/// rewrites the site, after which the `Site` must not be used.
 struct Site {
-    Operation *call;
+    Operation *call; ///< Not set until `matchSite` sets it.
     llvm::SmallVector<GetTagOp> tags;
-    llvm::SmallVector<arith::CmpIOp> tests;
-    llvm::SmallVector<bool> testsJust; // per test: true when it holds for a Just
-    llvm::SmallVector<CustomProjectOp> payloads;
+    llvm::SmallVector<arith::CmpIOp> tests; ///< The comparisons of `tags` with a constant.
+    llvm::SmallVector<bool> testsJust; ///< For each of `tests`, whether it is true of a `Just`.
+    llvm::SmallVector<CustomProjectOp> payloads; ///< The projections of the tuple out of the `Just`.
 };
 
-// EcoUnconsFusion.cpp matchSite, the same conditions, plus a Nothing test against 0xFFFD.
+/// Returns whether `call`, a call of `kUncons`, can be rewritten, and if so fills `out`, which must be empty. If not,
+/// `out` may be partly filled.
+///
+/// It can when the call has one operand and one result, and each use of the result is one of these:
+///
+///   - an `eco.get_tag` whose every use is an `arith.cmpi` `eq` or `ne` with a constant that `testedTag` accepts;
+///   - an `eco.project.custom` of field 0 whose every use is an `eco.project.tuple2` of field 0 as an i32, or of field
+///     1 as an `!eco.value`.
+///
+/// None of these uses is required, so a call whose result is unused qualifies too.
 bool matchSite(Operation *call, Site &out) {
     if (call->getNumOperands() != 1 || call->getNumResults() != 1) {
         return false;
@@ -123,7 +156,7 @@ bool matchSite(Operation *call, Site &out) {
                     return false;
                 }
                 out.tests.push_back(cmp);
-                // tag == 0 and tag != Nothing hold for a Just; tag != 0 and tag == Nothing for Nothing.
+                // `tag == 0` and `tag != kNothingTag` are true of a `Just`, the other two of `Nothing`.
                 out.testsJust.push_back((cmp.getPredicate() == arith::CmpIPredicate::eq) == (t == 0));
             }
             out.tags.push_back(tag);
@@ -152,7 +185,9 @@ bool matchSite(Operation *call, Site &out) {
     return true;
 }
 
-// The single block of a defined (i64, !eco.value) -> !eco.value function, or null.
+/// Returns the body of `f` if it is a single block and `f` has the type of `String.dropLeft`, which is
+/// `(i64, !eco.value) -> !eco.value`. Returns null otherwise, also if `f` is null or only declared. The block belongs
+/// to `f` and is valid as long as `f` keeps its body.
 Block *bodyOfDropLeftSignature(func::FuncOp f) {
     if (!f || f.isExternal() || !f.getBody().hasOneBlock()) {
         return nullptr;
@@ -165,7 +200,8 @@ Block *bodyOfDropLeftSignature(func::FuncOp f) {
     return &f.getBody().front();
 }
 
-// The value a function returns: the operand of its block's eco.return / func.return.
+/// Returns the operand of the `eco.return` or `func.return` that ends `b`, or a null value if `b` ends in another way
+/// or does not return exactly one value.
 Value returned(Block &b) {
     Operation *t = b.getTerminator();
     if (!t || t->getNumOperands() != 1) {
@@ -175,7 +211,8 @@ Value returned(Block &b) {
     return n == "eco.return" || n == "func.return" ? t->getOperand(0) : Value();
 }
 
-// The one value a region yields, or null.
+/// Returns the operand of the `eco.yield` that ends `r`, or a null value if `r` is not a single block, ends in another
+/// way or does not yield exactly one value.
 Value yielded(Region &r) {
     if (!r.hasOneBlock()) {
         return {};
@@ -184,7 +221,15 @@ Value yielded(Region &r) {
     return t && t->getName().getStringRef() == "eco.yield" && t->getNumOperands() == 1 ? t->getOperand(0) : Value();
 }
 
-// Whether `f` is elm/core's String.dropLeft by its body: `if n < 1 then s else slice n (length s) s`.
+/// Returns whether the value that `f` returns is computed as elm/core's `String.dropLeft n s` computes it, in the
+/// form `if n < 1 then s else slice n (length s) s`. `f` may be null, which gives false.
+///
+/// The `if` must be an `eco.case` of kind `bool` with two regions. A region with tag 1 is taken as the one for true,
+/// and a region with any other tag as the one for false. Whether exactly one of the tags is 1 is not checked.
+///
+/// The ops are followed back from the returned value. Any others in `f`, such as an `eco.dbg` (a `Debug.log`) or a call
+/// that does not return, are not looked at and do not make the answer false. Removing a call of `f` because of this
+/// answer removes their effects as well.
 bool isDropLeftBody(func::FuncOp f) {
     Block *b = bodyOfDropLeftSignature(f);
     if (!b) {
@@ -201,7 +246,6 @@ bool isDropLeftBody(func::FuncOp f) {
     if (!tags || tags.size() != 2 || !kind || kind.getValue() != "bool") {
         return false;
     }
-    // The scrutinee: n < 1.
     Operation *lt = cs->getOperand(0).getDefiningOp();
     if (!lt || lt->getNumOperands() != 2 || lt->getOperand(0) != n || !isConstI64(lt->getOperand(1), 1)) {
         return false;
@@ -217,12 +261,11 @@ bool isDropLeftBody(func::FuncOp f) {
             return false;
         }
         if (tags[i] == 1) {
-            if (y != s) { // n < 1: the String itself
+            if (y != s) {
                 return false;
             }
             continue;
         }
-        // n >= 1: slice n (length s) s.
         Operation *sl = y.getDefiningOp();
         if (!sl || sl->getName().getStringRef() != "eco.call" || calleeOf(sl) != kSlice || sl->getNumOperands() != 3 ||
             sl->getOperand(0) != n || sl->getOperand(2) != s) {
@@ -241,8 +284,9 @@ bool isDropLeftBody(func::FuncOp f) {
     return true;
 }
 
-// Whether the call `d` drops a prefix: a call of a dropLeft-shaped function, or of a function whose
-// whole body forwards its two arguments to one.
+/// Returns whether `d` is a call of a function that `isDropLeftBody` accepts, or of a wrapper, a function that does
+/// nothing but pass its two arguments on, in order, to such a function. Only one wrapper is looked through. `d` may be
+/// null, which gives false. `symbols` must be the symbol table of the module that holds `d`.
 bool isDropLeftCall(Operation *d, SymbolTable &symbols) {
     if (!d || d->getName().getStringRef() != "eco.call" || d->getNumOperands() != 2 || d->getNumResults() != 1) {
         return false;
@@ -265,6 +309,9 @@ bool isDropLeftCall(Operation *d, SymbolTable &symbols) {
     return isDropLeftBody(symbols.lookup<func::FuncOp>(calleeOf(inner)));
 }
 
+/// Adds a private declaration of the kernel function `name`, of type `ft`, at the end of `m` and to `symbols`, the
+/// symbol table of `m`. It is marked `is_kernel`, which tells the conversion that the function's code is written in
+/// Java. Does nothing if `m` already has a symbol of that name, whatever its type.
 void ensureDecl(ModuleOp m, SymbolTable &symbols, llvm::StringRef name, FunctionType ft) {
     if (symbols.lookup(name)) {
         return;
@@ -277,6 +324,8 @@ void ensureDecl(ModuleOp m, SymbolTable &symbols, llvm::StringRef name, Function
     symbols.insert(f);
 }
 
+/// Creates an `eco.call` of the function `callee` with `args` where `b` stands, and returns its one result, of type
+/// `result`. `callee` must be declared in the module, which is not checked here.
 Value kernelCall(OpBuilder &b, Location loc, llvm::StringRef callee, Type result, ValueRange args) {
     return ::eco::CallOp::create(b, loc, TypeRange{result}, args, FlatSymbolRefAttr::get(b.getContext(), callee),
                                  /*musttail=*/nullptr, /*remaining_arity=*/nullptr)
@@ -373,17 +422,9 @@ unsigned fuseUncons(mlir::ModuleOp module) {
     return rewritten;
 }
 
-// ----- Tuple scrutinee forwarding (P6-06, JVM_CGEN_015) -----------------------------------------------------
-//
-// `case (xs, ys) of (x :: xs2, y :: ys2) -> ...` arrives as an eco.construct.tuple2 of the two lists whose only
-// uses are eco.project.tuple2 of it. Every such projection is the construct's operand, so the tuple is never
-// needed: each projection is replaced by its operand and the construct is erased (one allocation less per
-// match). Then a walk over such a pair of lists is no longer hidden behind the tuple from the scf.while cursor
-// analysis (JVM_CGEN_012), which accepts a loop list used only by get_tag, list_head and list_tail: a walk over
-// chunk views then makes no view per element. Applied only to a tuple2/tuple3 construct inside an scf.while (a
-// tail-recursive walk) whose operands are all !eco.value and whose every use is a projection of it with the
-// projected operand's type; other tuples are left as written. ECO_JVM_TUPLE_FORWARD=0 turns it off.
-
+/// Returns whether `forwardTupleProjections` does anything: true unless the environment variable
+/// `ECO_JVM_TUPLE_FORWARD` is exactly `0`. The variable is read at the first call, and later calls return the
+/// same answer.
 bool tupleForwardEnabled() {
     static const bool on = [] {
         const char *e = std::getenv("ECO_JVM_TUPLE_FORWARD");
@@ -392,6 +433,15 @@ bool tupleForwardEnabled() {
     return on;
 }
 
+// Elm's `case ( xs, ys ) of ( x :: xs2, y :: ys2 ) -> ...` can arrive as an `eco.construct.tuple2` of the two lists
+// that is used only by `eco.project.tuple2`. Each projection is then the operand it selects, so it can be replaced by
+// that operand and the tuple erased. Triples are treated in the same way. Only tuples built inside an `scf.while`,
+// from operands that are all `!eco.value`, are rewritten.
+//
+// This saves more than the tuple. The conversion can lower an `scf.while` that walks a list so that a chunk view, a
+// list node that stands for a run of elements in an array, is not allocated for each element
+// (EcoToJvmListCursor.cpp). It does so only if it knows every use the loop makes of the list, such as reading the
+// tag, the head or the tail, and putting the list in a tuple is not a use it knows.
 unsigned forwardTupleProjections(mlir::ModuleOp module) {
     if (!tupleForwardEnabled()) {
         return 0;

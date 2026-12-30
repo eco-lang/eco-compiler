@@ -199,10 +199,11 @@ not handed out yet.
   - `ipv6Only` matters only for an IPv6 address. When `False`, a listener on `any IPv6` also
     accepts IPv4 connections, whose addresses are then IPv4-mapped (see
     [`Socket.Address.unmapIPv4`](Socket-Address#unmapIPv4)). When `True`, it accepts IPv6
-    connections only.
+    connections only. The JVM backend cannot set this and ignores the field: a listener on
+    `any IPv6` accepts IPv4 connections there even when it is `True`.
 
-On the native backend the listening socket is made with `SO_REUSEADDR`, so the port can be
-listened on again as soon as an earlier listener on it has closed.
+On the native and JVM backends the listening socket is made with `SO_REUSEADDR`, so that the port
+can be listened on again as soon as an earlier listener on it has closed.
 
 -}
 type alias ListenOptions =
@@ -277,10 +278,11 @@ setKeepAlive keepAlive (Internal.Connection c) =
 -- shapes.
 
 
-{-| The kernel's TCP connect. It takes `( address text, port, timeout in milliseconds )` and
-`( noDelay, keep-alive idle time in whole seconds )`, where a timeout or keep-alive of 0 means
-none, and succeeds with `( id, ( readableId, writableId ), ( local, remote ) )`, each endpoint
-being `( kind, text, port )`. A failure is `( code, message )`.
+{-| Asks the kernel to open a TCP connection. It takes `( address text, port,
+timeout in milliseconds )` and `( noDelay, keep-alive idle time in whole seconds )`, where a
+timeout or keep-alive of 0 means none, and succeeds with
+`( id, ( readableId, writableId ), ( local, remote ) )`, each endpoint being
+`( kind, text, port )`. A failure is `( code, message )`.
 -}
 kTcpConnect :
     ( String, Int, Int )
@@ -290,24 +292,24 @@ kTcpConnect =
     Eco.Kernel.Socket.tcpConnect
 
 
-{-| The kernel's TCP listen. It takes `( address text, port )` and `( backlog, ipv6Only )`, and
-succeeds with `( id, endpoint )`, the endpoint being `( kind, text, port )`. A failure is
-`( code, message )`.
+{-| Asks the kernel to listen for TCP connections. It takes `( address text, port )` and
+`( backlog, ipv6Only )`, and succeeds with `( id, endpoint )`, the endpoint being
+`( kind, text, port )`. A failure is `( code, message )`.
 -}
 kTcpListen : ( String, Int ) -> ( Int, Bool ) -> Task ( String, String ) ( Int, ( Int, String, Int ) )
 kTcpListen =
     Eco.Kernel.Socket.tcpListen
 
 
-{-| The kernel's `TCP_NODELAY` setter, taking the flag and a connection id.
+{-| Asks the kernel to set `TCP_NODELAY` to the given flag on the connection with the given id.
 -}
 kSetNoDelay : Bool -> Int -> Task ( String, String ) ()
 kSetNoDelay =
     Eco.Kernel.Socket.setNoDelay
 
 
-{-| The kernel's keep-alive setter, taking the idle time in whole seconds, where 0 turns
-keep-alive off, and a connection id.
+{-| Asks the kernel to set the keep-alive idle time, in whole seconds, where 0 turns keep-alive
+off, on the connection with the given id.
 -}
 kSetKeepAlive : Int -> Int -> Task ( String, String ) ()
 kSetKeepAlive =

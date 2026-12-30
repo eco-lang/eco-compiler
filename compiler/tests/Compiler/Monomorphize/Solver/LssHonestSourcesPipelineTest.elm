@@ -10,10 +10,10 @@ at such a caller's result.
 
 With lambda-set specialization (LSS) on, every arrow in a `MonoType` carries a
 lambda-set annotation naming the function values, its _members_, that can flow
-through it. `LSet` claims exactly the listed members, `LPartial` at least those,
-and `LVar` and `LTop` (⊤) name none. A one-member `LSet` whose member is a
-global can be _devirtualized_: a call through it becomes a direct call to that
-global.
+through it. `LSet` claims that no function outside its list can, `LPartial` is
+a list that may be incomplete, and `LVar` and `LTop` (⊤) name none. A
+one-member `LSet` whose member is a global can be _devirtualized_: a call
+through it becomes a direct call to that global.
 
 The rule these tests concern is the honest-sources rule of
 `Compiler.Monomorphize.Solver.Store`. A lambda-set slot may draw on other slots, its
@@ -32,7 +32,8 @@ The tests read annotations off _stored demand types_: the `MonoType` recorded in
 the registry's `reverseMapping` for each specialization.
 
 The fixtures are three modules, each run with `Config.defaultLimits` and
-`Config.defaultLss`, with the report switched on for test 3:
+`Config.defaultLss` without its limit on the size of a set, with the report switched on
+for test 3:
 
   - `mixedSigModule` defines `incr x = x + 1`,
     `pickG c f = if c then f else incr`, `d f = pickG True f`, and a
@@ -41,13 +42,17 @@ The fixtures are three modules, each run with `Config.defaultLimits` and
     run time it returns the function it is given.
   - `mixedLambdaModule` is the same with `pickL` and `dl`, and with the lambda
     `\x -> x + 1` in place of `incr`.
-  - `mk2Module` defines `mk2 s = if s then (\x -> x + 1) else (\y -> y + 2)`,
-    whose result can be either of two lambdas and which takes no function
-    argument for a source to come from.
+  - `mk2Module` defines `mk2 g s = if s then (\x -> x + 1) else (\y -> y + 2)`,
+    whose result can be either of two lambdas and does not depend on the function
+    argument, so that there is no unwritten source. It has that argument because the
+    result of a function that takes none is ⊤ in its stored type anyway.
 
-Test 3 expects no mixed crossing in either mixed fixture, so these fixtures do
-not exercise the widening itself. Tests 1 and 2 check the property the rule
-protects, whichever way the solver reaches it. The rule is tested directly, on a
+In the mixed fixtures nothing has to be widened: the solver finds both functions
+that the result can be, the argument of `testValue`'s call and the known member.
+For that the use of the parameter `f` in the body of `d` has to be tied to the
+parameter, which it is by its type (TOPT_004). When it was not, one source was
+unwritten and the result was ⊤. Tests 1 and 2 check the property the rule protects,
+whichever way the solver reaches it. The rule is tested directly, on a
 hand-built store, in `Compiler.Monomorphize.Solver.LssHonestSourcesTest`.
 
 What the tests establish:
@@ -61,7 +66,7 @@ What the tests establish:
     `honestSources:` ends with the word `topMixedFlex=0/0`.
   - 4: some annotation in some stored demand type of `mk2` is an `LSet` of
     exactly two members, so a rule that widened every set to ⊤ would fail here.
-  - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues` (LSS\_001)
+  - 5: `TestLogic.Monomorphize.LambdaSetWellFormed.lambdaSetIssues`
     finds nothing in the graph of any of the three fixtures: no annotation in a
     stored demand type, a node type or an expression type is `LSet []`, and
     every member list is strictly ascending. A fixture whose pipeline fails
@@ -70,10 +75,9 @@ What the tests establish:
     `TestLogic.Monomorphize.LambdaSetWellFormedTest`; it is kept here because
     these fixtures run without the pre-monomorphization passes.
 
-Among what is not tested: a pipeline run in which a mixed crossing occurs and is
-widened; annotations of `d` and `dl` other than the one on the innermost
-result arrow, beyond test 5's check that none is an empty set; and the
-generated code.
+Among what is not tested: a pipeline run with a mixed crossing on either side;
+annotations of `d` and `dl` other than the one on the innermost result arrow,
+beyond test 5's check that none is an empty set; and the generated code.
 
 -}
 
@@ -205,9 +209,8 @@ spec limits, returning the monomorphized graph or the pipeline's error message.
 -}
 run : Src.Module -> Result String Mono.MonoGraph
 run srcModule =
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes, so that alias forwarding and eta expansion cannot
+    -- rewrite the hand-written shape before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits lssConfig srcModule
 
 
@@ -217,9 +220,8 @@ report is rendered.
 -}
 runReport : Src.Module -> Result String ( Mono.MonoGraph, String )
 runReport srcModule =
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes, so that alias forwarding and eta expansion cannot
+    -- rewrite the hand-written shape before the solver sees it.
     Pipeline.runSolverMonoWithReportNoPreMono Config.defaultLimits lssConfig srcModule
         |> Result.andThen
             (\( graph, maybeReport ) ->
@@ -233,7 +235,7 @@ runReport srcModule =
 
 
 {-| The LSS settings these tests run with: `Config.defaultLss` with `enabled`
-set, which it already is.
+set, which it already is, and no limit on the size of a set.
 -}
 lssConfig : Config.LssConfig
 lssConfig =
@@ -241,7 +243,7 @@ lssConfig =
         defaults =
             Config.defaultLss
     in
-    { defaults | enabled = True }
+    { defaults | enabled = True, maxSetSize = 0 }
 
 
 {-| Returns the first line of `report` that starts with `prefix`, or the text
@@ -490,14 +492,14 @@ mixedLambdaModule =
 
 
 {-| A module whose `mk2` returns one of two lambdas, chosen by its `Bool`
-argument, and which takes no function argument for a source to come from.
+argument, and does not use its function argument.
 -}
 mk2Module : Src.Module
 mk2Module =
     makeModuleWithTypedDefs "Test"
         [ { name = "mk2"
-          , args = [ pVar "s" ]
-          , tipe = tLambda (tType "Bool" []) hInt
+          , args = [ pVar "g", pVar "s" ]
+          , tipe = tLambda hInt (tLambda (tType "Bool" []) hInt)
           , body =
                 ifExpr (varExpr "s")
                     (lambdaExpr [ pVar "x" ] (binopsExpr [ ( varExpr "x", "+" ) ] (intExpr 1)))
@@ -506,6 +508,6 @@ mk2Module =
         , { name = "testValue"
           , args = []
           , tipe = tType "Int" []
-          , body = callExpr (callExpr (varExpr "mk2") [ boolExpr True ]) [ intExpr 4 ]
+          , body = callExpr (callExpr (varExpr "mk2") [ lambdaExpr [ pVar "z" ] (varExpr "z"), boolExpr True ]) [ intExpr 4 ]
           }
         ]

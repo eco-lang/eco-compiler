@@ -3,29 +3,31 @@ module Terminal.Init exposing
     , Flags(..)
     )
 
-{-| The `eco init` command, which turns an empty directory into a project that
-builds straight away.
+{-| The `eco init` command, which starts a new project in the current
+directory.
 
 A project is described by its `elm.json`, the _outline_, which lists the
 project's dependencies at versions that work together. A new outline cannot
 simply name a few packages: their versions, and for an application every
 indirect dependency too, must come from the dependency solver. So most of this
 module is a chain of tasks that sets up the solver, solves the default
-dependencies, and only then writes files.
+dependencies, and only then creates the project's files.
 
-The chain refuses to run where an `elm.json` already exists, and otherwise
-explains what it will do and asks for confirmation unless `--yes` was given.
-It then makes the bundled packages, `eco/kernel` and `eco/system`, visible to
-the solver. These ship with eco next to the executable rather than through the
-package registry, and are found as `Builder.Stuff.resolveBundledPackages`
-describes. It solves the application defaults and then the test defaults, which
-are empty, creates `src/`, writes a starter `src/Main.elm` unless one exists,
-and writes the outline.
+The chain refuses to run where an `elm.json` already exists. Otherwise it prints
+an introduction and asks for confirmation, unless `--yes` was given. It then
+makes the bundled packages, such as `eco/system`, visible to the solver where
+they are installed with eco, as `Builder.Stuff.resolveBundledPackages`
+describes. It solves the default dependencies of the project kind and then the
+default test dependencies, creates `src/`, writes a starter `src/Main.elm`
+unless one exists, and writes the outline.
 
 An application outline names the defaults as direct dependencies at their solved
-versions and every other solved package as indirect. A package outline names
-only `elm/core`, with a constraint from its solved version up to the next major
-version, under the placeholder name `author/project` at version 1.0.0.
+versions and the other packages of the solution as indirect. It lists the test
+dependencies likewise, but leaves out the indirect ones that are already among
+the main dependencies. A package outline names only `elm/core`, with a
+constraint from its solved version up to the next major version, under the
+placeholder name `author/project` at version 1.0.0. It has no test dependencies,
+though the application's are solved for a package too.
 
 
 # Command Entry
@@ -218,8 +220,8 @@ initWithEnv package eitherEnv =
                 |> Task.andThen (verifyTestDefaults env package)
 
 
-{-| Turns a failed solution of the defaults into an `Exit.Init` error naming
-them, and on success solves the test defaults.
+{-| Turns a failed solution of the defaults into an `Exit.Init` error, and on
+success solves `testDefaults`, for a package too.
 -}
 verifyTestDefaults : InitEnv -> Bool -> Solver.SolverResult (Dict Pkg.Name Solver.Details) -> Task Never (Result Exit.Init ())
 verifyTestDefaults env package result =
@@ -238,8 +240,8 @@ verifyTestDefaults env package result =
                 |> Task.andThen (createProjectFiles package details)
 
 
-{-| Turns a failed solution of the test defaults into an `Exit.Init` error
-naming them, and on success creates `src/`, the starter module and the outline,
+{-| Turns a failed solution of the test defaults into an `Exit.Init` error,
+and on success creates `src/`, the starter module and the outline,
 given `details`, the solution of the defaults.
 -}
 createProjectFiles : Bool -> Dict Pkg.Name Solver.Details -> Solver.SolverResult (Dict Pkg.Name Solver.Details) -> Task Never (Result Exit.Init ())
@@ -302,7 +304,7 @@ writeOutline package initDetails =
 
 {-| Builds a package outline whose dependencies are `packageDefaults` and
 `packageTestDefaults`, each constrained from its solved version up to the next
-major version. It crashes if a package default is missing from its solution.
+major version. It crashes if one of these packages is missing from its solution.
 -}
 buildPackageOutline : InitDetails -> Outline.Outline
 buildPackageOutline initDetails =
@@ -401,8 +403,8 @@ verify cache connection registry constraints =
     Solver.verify cache connection registry constraints
 
 
-{-| The direct dependencies a new project's solution starts from: `packageDefaults`
-for a package, `defaults` for an application.
+{-| Returns the direct dependencies of a new project: `packageDefaults` for a
+package, `defaults` for an application.
 -}
 defaultsFor : Bool -> Dict Pkg.Name Con.Constraint
 defaultsFor package =
@@ -413,8 +415,8 @@ defaultsFor package =
         defaults
 
 
-{-| The direct dependencies of a new application, any version of each:
-`eco/system`, which the starter application module imports, and `elm/core`.
+{-| The direct dependencies of a new application, each constrained by
+`Con.anything`: `eco/system`, which the starter application module imports, and `elm/core`.
 `eco/kernel` is not among them.
 -}
 defaults : Dict Pkg.Name Con.Constraint
@@ -425,17 +427,15 @@ defaults =
         ]
 
 
-{-| The test dependencies of a new application: `elm-explorations/test`
-2.0.0 <= v < 3.0.0, the range elm-test-rs accepts. Its kernels
-(`Elm.Kernel.Test`, `Elm.Kernel.HtmlAsJson`) are implemented natively and on
-the JVM (elm-explorations-kernel).
+{-| The direct test dependencies of a new application: `elm-explorations/test`
+2.0.0 <= v < 3.0.0.
 -}
 testDefaults : Dict Pkg.Name Con.Constraint
 testDefaults =
     Dict.singleton Pkg.test (Con.untilNextMajor (V.Version 2 0 0))
 
 
-{-| The direct dependencies of a new package: `elm/core`, any version.
+{-| The direct dependencies of a new package: `elm/core`, constrained by `Con.anything`.
 -}
 packageDefaults : Dict Pkg.Name Con.Constraint
 packageDefaults =

@@ -1,13 +1,22 @@
 module Terminal.MakeTest exposing (suite)
 
-{-| Regression test for Terminal.Make.parseOutput: `hasExt` requires a
-non-empty base name, so an `--output` of just `.js`, `.html` or `.mlir` once
-failed every extension check and fell through to a native ELF target. Such a
-name is now rejected.
+{-| Checks which kind of output `Terminal.Make.parseOutput` chooses for an
+`--output` name.
 
-Also: a `.jar` name is a runnable jar (plans/jvm-phase2-08-driver.md), no
-longer a native executable named `x.jar`; a bare `.jar` is rejected like the
-other extensions; a name with no known extension is still native.
+A name that is only an extension, such as `.js`, does not count as having that
+extension. If it were not rejected by itself, it would pass for a name with no
+known extension, and the build would write a native executable called `.js`. A
+`.jar` name not recognised would likewise give a native executable called
+`x.jar`.
+
+  - `.js`, `.html`, `.mlir` and `.jar` are rejected, and so is `out/.jar`, a
+    folder and a bare extension.
+  - `x.jar` and `build/app.jar` are runnable jars.
+  - `x`, with no extension, is a native executable, and `x.mlir` is MLIR.
+
+Among what is not tested: a `.js` or `.html` file name, the names of the null
+device, and the empty string.
+
 -}
 
 import Expect
@@ -15,6 +24,8 @@ import Terminal.Make as Make
 import Test exposing (Test, describe, test)
 
 
+{-| The `parseOutput` tests.
+-}
 suite : Test
 suite =
     describe "Terminal.Make.parseOutput"

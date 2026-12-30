@@ -3,10 +3,15 @@ module Compiler.GenerateMlir.SpanEmit exposing
     , constI64, constI32, arith, cmpI, select, truncI32, fromEnd
     )
 
-{-| A small builder for sequences of MLIR ops, shared by the span emitters
-(`ArraySpan`, `StringSpan`; plans/eco-span-03 follow-up 2, plans/eco-span-04).
-An `Emit` threads the context and the ops emitted so far; each helper adds ops
-and returns the variables it defined.
+{-| Some operations compile to a long sequence of MLIR ops, with branches and loops
+in it. Writing one out means passing two things from each op to the next: the
+code generation context, which gives out fresh variable names, and the ops
+emitted so far. This module is a small builder that does the passing.
+
+An `Emit` holds the two. `begin` makes one from a context, a helper that
+emits an op adds it, and `done` gives back the context and the ops in order.
+Operands are given as the names of SSA variables, and a helper that binds its result
+to a new variable returns that name together with the new `Emit`.
 
 @docs Emit, begin, done, fresh, op, op1, region, ifThenElse, ifThenElseTo, whileLoop
 @docs constI64, constI32, arith, cmpI, select, truncI32, fromEnd
@@ -23,6 +28,8 @@ import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..))
 -- ====== ARITHMETIC ======
 
 
+{-| Emits an `i64` constant.
+-}
 constI64 : Int -> Emit -> ( String, Emit )
 constI64 value e0 =
     let
@@ -35,6 +42,8 @@ constI64 value e0 =
     ( v, { ctx = c, ops = o :: e1.ops } )
 
 
+{-| Emits an `i32` constant.
+-}
 constI32 : Int -> Emit -> ( String, Emit )
 constI32 value e0 =
     let
@@ -47,17 +56,24 @@ constI32 value e0 =
     ( v, { ctx = c, ops = o :: e1.ops } )
 
 
+{-| Emits the op `name`, such as `arith.addi`, on `a` and `b`, with operands and
+result all of type `ty`.
+-}
 arith : String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 arith name a b ty =
     op1 name [ ( a, ty ), ( b, ty ) ] ty []
 
 
+{-| Emits the truncation of the `i64` `a` to an `i32`.
+-}
 truncI32 : String -> Emit -> ( String, Emit )
 truncI32 a =
     op1 "arith.trunci" [ ( a, I64 ) ] I32 []
 
 
-{-| `x + len` when `x` is negative, else `x` (a JavaScript index from the end).
+{-| Emits `x + len` when the `i64` `x` is negative, and `x` otherwise: an index that
+counts from the end when it is negative, as in JavaScript. `zero` is a variable
+holding 0. The result is not clamped, so it can still be negative or past `len`.
 -}
 fromEnd : String -> String -> String -> Emit -> ( String, Emit )
 fromEnd x len zero e0 =
@@ -82,7 +98,7 @@ fromEnd x len zero e0 =
 -- ====== EMISSION ======
 
 
-{-| The context and the ops emitted so far, latest first.
+{-| The code generation context and the ops emitted so far, latest first.
 -}
 type alias Emit =
     { ctx : Ctx.Context
@@ -90,16 +106,22 @@ type alias Emit =
     }
 
 
+{-| Returns an `Emit` with no ops.
+-}
 begin : Ctx.Context -> Emit
 begin ctx =
     { ctx = ctx, ops = [] }
 
 
+{-| Returns the context and the ops in the order they were emitted.
+-}
 done : Emit -> ( Ctx.Context, List MlirOp )
 done e =
     ( e.ctx, List.reverse e.ops )
 
 
+{-| Returns a fresh variable name. It emits nothing.
+-}
 fresh : Emit -> ( String, Emit )
 fresh e =
     let
@@ -109,8 +131,8 @@ fresh e =
     ( v, { e | ctx = c } )
 
 
-{-| Emits the op `name` with `operands`, `results` and `attrs`, and the
-`_operand_types` attribute the printer needs.
+{-| Emits the op `name` with `operands`, `results` and `attrs`. The operands' types
+are also written as the `_operand_types` attribute.
 -}
 op : String -> List ( String, MlirType ) -> List ( String, MlirType ) -> List ( String, MlirAttr ) -> Emit -> Emit
 op name operands results attrs e =
@@ -128,7 +150,8 @@ op name operands results attrs e =
     { ctx = c, ops = o :: e.ops }
 
 
-{-| `op` with one result, a fresh variable of type `ty`, which it returns.
+{-| Emits the op `name` with one result of type `ty`, and returns the fresh variable
+that holds it.
 -}
 op1 : String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Emit -> ( String, Emit )
 op1 name operands ty attrs e0 =
@@ -142,9 +165,9 @@ op1 name operands ty attrs e0 =
 -- ====== REGIONS ======
 
 
-{-| Builds a region with no arguments from `body`, which emits into a fresh op
-list (sharing the context for variable numbering) and returns the values its
-`scf.yield` yields.
+{-| Builds a region with no arguments, ended by an `scf.yield` of the values `body`
+returns. `body` is given an empty op list, so its ops go into the region and not
+into the `Emit` that `region` returns.
 -}
 region : (Emit -> ( List ( String, MlirType ), Emit )) -> Emit -> ( MlirRegion, Emit )
 region body e0 =
@@ -158,8 +181,8 @@ region body e0 =
     ( Ops.mkRegion [] (List.reverse e1.ops) yieldOp, { e0 | ctx = c } )
 
 
-{-| Emits `scf.if cond` whose branches yield one value each, of type `ty`, and
-returns the `scf.if`'s result.
+{-| Emits an `scf.if` on `cond`, an `i1`. Each branch gives one value of type `ty`,
+and the result is that of the branch taken.
 -}
 ifThenElse : String -> MlirType -> (Emit -> ( String, Emit )) -> (Emit -> ( String, Emit )) -> Emit -> ( String, Emit )
 ifThenElse cond ty thenBody elseBody e0 =
@@ -170,7 +193,7 @@ ifThenElse cond ty thenBody elseBody e0 =
     ( r, ifThenElseTo r cond ty thenBody elseBody e1 )
 
 
-{-| `ifThenElse` whose result is the given variable `r`.
+{-| Emits what `ifThenElse` does, with the result bound to the given variable `r`.
 -}
 ifThenElseTo : String -> String -> MlirType -> (Emit -> ( String, Emit )) -> (Emit -> ( String, Emit )) -> Emit -> Emit
 ifThenElseTo r cond ty thenBody elseBody e0 =
@@ -199,25 +222,27 @@ ifThenElseTo r cond ty thenBody elseBody e0 =
     { ctx = c, ops = ifOp :: e3.ops }
 
 
-{-| `arith.cmpi` of two i64s by the predicate number `pred` (`arith.cmpi`'s:
-0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge).
+{-| Emits an `arith.cmpi` of two `i64`s. `pred` is the number `arith.cmpi` gives the
+predicate: 0 eq, 1 ne, 2 slt, 3 sle, 4 sgt, 5 sge.
 -}
 cmpI : Int -> String -> String -> Emit -> ( String, Emit )
 cmpI pred a b =
     op1 "arith.cmpi" [ ( a, I64 ), ( b, I64 ) ] I1 [ ( "predicate", IntAttr (Just I64) pred ) ]
 
 
-{-| `arith.select %c, %a, %b` of two values of type `ty`.
+{-| Emits an `arith.select`: `a` when `c` is true and `b` otherwise, both of type
+`ty`.
 -}
 select : String -> String -> String -> MlirType -> Emit -> ( String, Emit )
 select c a b ty =
     op1 "arith.select" [ ( c, I1 ), ( a, ty ), ( b, ty ) ] ty []
 
 
-{-| Emits an `scf.while` over the loop values `inits` (each a value and its
-type). `cond` gets the "before" region's arguments and returns the condition;
-`body` gets the "after" region's arguments and returns the next values. Returns
-the loop's results.
+{-| Emits an `scf.while` whose loop values start as `inits`, each a value and its
+type. Before each iteration `cond` is given the current values and returns an
+`i1`, whether to go on. `body` is given the same values and returns the next
+ones, in the order of `inits`. The result is the loop values for which the
+condition was false.
 -}
 whileLoop : List ( String, MlirType ) -> (List String -> Emit -> ( String, Emit )) -> (List String -> Emit -> ( List String, Emit )) -> Emit -> ( List String, Emit )
 whileLoop inits cond body e0 =

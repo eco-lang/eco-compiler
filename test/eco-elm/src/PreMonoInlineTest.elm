@@ -1,29 +1,28 @@
 module PreMonoInlineTest exposing (main)
 
-{-| Small polymorphic functions each used at two different types in one program give the right result at every type.
+{-| Small polymorphic functions each used at two different types in one program give the right
+result at both types.
 
-Each helper is called at two types: `apply` at `Int -> Int` and at `String -> String`,
-`swap` at `( Int, String )` and at `( String, Int )`, `firstOr` at `Int` and at `Bool`,
-and `twice` at `Int` and at `List Int`. A compiler that resolved both uses of one helper to
-a single type would print wrong numbers or fail.
+`apply` is called at `Int -> Int` and at `String -> String`, `swap` at `( Int, String )` and at
+`( String, Int )`, `firstOr` at `Int` and at `Bool`, and `twice` at `Int` and at `List Int`. A
+compiler that resolved both uses of one helper to a single type would print wrong numbers or fail.
 
-`run` computes every case for one input, reducing each result to an `Int` (a `String` to its
+`run` computes the cases for one input, reducing each result to an `Int` (a `String` to its
 length, a `Bool` to 1 or 0, a list to its sum), and `main` maps it over the inputs 4, 5 and 6
 and logs one list per case.
 
+
 ## eco
 
-Runtime differential for the pre-monomorphization inliner
-(plans/pre-mono-inline-simplify.md,
-compiler/src/Compiler/PreMono/InlineSimplify.elm). It must print the same
-numbers with the defaults (post-mono inlining) and with
-`inline.preMono = 1 inline.postMono = 0`. The pre-mono inliner copies a
-callee's body while it still has polymorphic types and solver variables; if two
-call sites at different types shared one copy's type nodes they would collapse
-onto one instantiation and silently compute wrong answers. Hence every helper
-is used at two types. `List.map run inputs` is load-bearing, as in
-test/eco-elm/src/PapFastStampTest.elm: a single monomorphic use lets a later
-pass fold the question away.
+The program is meant for the inliner that works before monomorphization
+(`Compiler.PreMono.InlineSimplify`). It copies the body of a function that still has type variables,
+and two copies that shared them could be given one type between them. That inliner is off by
+default, so the program tests it only when compiled with `inline.preMono` on. The numbers must be
+the same with it on and `inline.postMono` off as with the defaults. Of the four helpers it declines
+`apply` and `twice`, because they take a function.
+
+Keep `run` mapped over a list: if it were used once, on a known number, a later pass could compute
+the cases away.
 
 -}
 
@@ -41,16 +40,22 @@ import Html exposing (text)
 -- CHECK: twiceList: [16,20,24]
 
 
+{-| Applies `f` to `x`.
+-}
 apply : (a -> b) -> a -> b
 apply f x =
     f x
 
 
+{-| Exchanges the parts of a pair.
+-}
 swap : ( a, b ) -> ( b, a )
 swap ( a, b ) =
     ( b, a )
 
 
+{-| Returns the first element of `xs`, or `fallback` if there is none.
+-}
 firstOr : a -> List a -> a
 firstOr fallback xs =
     case xs of
@@ -61,31 +66,43 @@ firstOr fallback xs =
             fallback
 
 
+{-| Applies `f` twice.
+-}
 twice : (a -> a) -> a -> a
 twice f x =
     f (f x)
 
 
+{-| Doubles an Int.
+-}
 double : Int -> Int
 double n =
     n * 2
 
 
+{-| Adds 1.
+-}
 addOne : Int -> Int
 addOne n =
     n + 1
 
 
+{-| Adds an exclamation mark to the end.
+-}
 shout : String -> String
 shout s =
     s ++ "!"
 
 
+{-| Appends a list to itself.
+-}
 appendSelf : List Int -> List Int
 appendSelf xs =
     xs ++ xs
 
 
+{-| Computes the eight cases for `n`, one field each.
+-}
 run : Int -> { applyInt : Int, applyStr : Int, swapA : Int, swapB : Int, firstOrInt : Int, firstOrBool : Int, twiceInt : Int, twiceList : Int }
 run n =
     let
@@ -112,6 +129,8 @@ run n =
     }
 
 
+{-| The values `run` is applied to.
+-}
 inputs : List Int
 inputs =
     [ 4, 5, 6 ]

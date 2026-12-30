@@ -42,7 +42,8 @@ application `f 10`. So `f` stays a parameter that receives the lambda. The
 lambda takes two parameters and refers to `step`, which is bound outside it.
 `g` is a partial application of `f` to one argument, and is called twice.
 
-The three steps are rules of `Compiler.MonoSolver`:
+The three steps are rules of the solver engine, in the modules `LssInfer` and
+`Translate` of `Compiler.Monomorphize.Solver`:
 
 1.  _Spine injection_ puts a lambda literal's member on as many arrows of its
     type as it has parameters, not only on the head: here on both arrows of
@@ -132,7 +133,7 @@ suite =
 {-| Runs the fixture through `Pipeline.runToGlobalOpt` and passes when
 `predicate` holds of the optimized graph. It fails with `failureMsg` when the
 predicate does not hold. When `Pipeline.runToGlobalOpt` returns an error,
-it fails with that error's text, prefixed by `solver+LSS pipeline failed:` and a space.
+it fails with that error's text after a prefix.
 -}
 expectOnGraph : (Mono.MonoGraph -> Bool) -> String -> Expect.Expectation
 expectOnGraph predicate failureMsg =
@@ -298,8 +299,7 @@ variable `g`, the fixture's partial application, with a type that is a
 function with a singleton head set.
 
 Matching on the name keeps out `f 10`, whose callee `f` gets its singleton head
-from spine injection alone (and may have been flattened by staging), so the
-match is a use of `g`, the step-3 evidence.
+from spine injection alone, so the match is a use of `g`, the step-3 evidence.
 
 -}
 hasSingletonCalleeUse : Mono.MonoGraph -> Bool

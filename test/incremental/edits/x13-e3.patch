@@ -1,0 +1,31 @@
+--- a/Compiler/Core/Name.elm
++++ b/Compiler/Core/Name.elm
+@@ -2,7 +2,7 @@
+     ( Name
+     , toChars, toElmString
+     , fromPtr, fromVarIndex, fromTypeVariable, fromTypeVariableScheme, fromManyNames, fromWords
+-    , hasDot, splitDots, sepBy
++    , hasDot, isQualified, splitDots, sepBy
+     , isKernel, toKernel
+     , isNumberType, isComparableType, isAppendableType, isCompappendType
+     , int, float, bool, char, string, maybe, result, list, array, dict, bytes, tuple, jsArray, json, task, router, cmd, sub
+@@ -677,3 +677,8 @@
+ identity_ : Name
+ identity_ =
+     "identity"
++
++
++isQualified : Name -> Bool
++isQualified name =
++    hasDot name
+--- a/Compiler/Parse/Kernel.elm
++++ b/Compiler/Parse/Kernel.elm
+@@ -421,7 +421,7 @@
+             Ok alias
+ 
+         Nothing ->
+-            if Name.hasDot home then
++            if Name.isQualified home then
+                 Err (Syntax.KernelDottedWithoutAlias region home)
+ 
+             else

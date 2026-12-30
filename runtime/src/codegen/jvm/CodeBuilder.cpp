@@ -1,8 +1,24 @@
 //===- CodeBuilder.cpp - JVM method body builder ----------------------------===//
 //
-// Instruction emission with operand-stack checking, and the layout pass
-// (prologue, branch relaxation, switch padding, StackMapTable). See
-// CodeBuilder.h.
+// While instructions are emitted, the body is kept as a list of items: runs of
+// finished bytes, branches, switches, and the positions of labels and frames.
+// Only the bytes of branches and switches depend on where they end up. `finish`
+// turns the list into code in three steps.
+//
+//   1. It builds the prologue, now that every local is known. The body follows
+//      it.
+//   2. It finds the offsets. A branch starts in its short form, whose offset has
+//      16 bits. If the target is too far away, the branch is relaxed: a goto
+//      becomes a goto_w, and a conditional branch becomes the opposite condition
+//      jumping over a goto_w. That moves everything behind it and changes the
+//      padding of switches, so the offsets are computed again until no branch
+//      has to change. If a frame would then be at offset 0, a nop is put before
+//      the body and the offsets are computed again.
+//   3. It writes the code and the StackMapTable from the final offsets.
+//
+// Three kinds of place get a frame: a label that something branches to, the start
+// of code that nothing reaches, and the instruction after a relaxed conditional
+// branch, because the opposite condition jumps there.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,69 +33,78 @@ namespace eco::jvm {
 
 namespace {
 
-// Opcodes used by name below (JVMS chapter 6).
-constexpr u8 Op_nop = 0x00;
-constexpr u8 Op_aconst_null = 0x01;
+// The opcodes that this file names, after their mnemonics. Those of the other instructions in `Op` are in `OpTable`.
+constexpr u8 Op_nop = 0x00; ///< Opcode that does nothing.
+constexpr u8 Op_aconst_null = 0x01; ///< Opcode that pushes null.
+/// Opcode that pushes the int 0. The opcodes for -1 and for 1 to 5 are on either side.
 constexpr u8 Op_iconst_0 = 0x03;
-constexpr u8 Op_lconst_0 = 0x09;
-constexpr u8 Op_fconst_0 = 0x0b;
-constexpr u8 Op_dconst_0 = 0x0e;
-constexpr u8 Op_bipush = 0x10;
-constexpr u8 Op_sipush = 0x11;
-constexpr u8 Op_ldc = 0x12;
-constexpr u8 Op_ldc_w = 0x13;
-constexpr u8 Op_ldc2_w = 0x14;
+constexpr u8 Op_lconst_0 = 0x09; ///< Opcode that pushes the long 0. The opcode for 1 follows.
+constexpr u8 Op_fconst_0 = 0x0b; ///< Opcode that pushes the float 0. The opcodes for 1 and 2 follow.
+constexpr u8 Op_dconst_0 = 0x0e; ///< Opcode that pushes the double 0. The opcode for 1 follows.
+constexpr u8 Op_bipush = 0x10; ///< Opcode that pushes a signed byte as an int.
+constexpr u8 Op_sipush = 0x11; ///< Opcode that pushes a signed 16-bit number as an int.
+constexpr u8 Op_ldc = 0x12; ///< Opcode that pushes a category-1 pool constant whose index fits in one byte.
+constexpr u8 Op_ldc_w = 0x13; ///< Opcode that pushes a category-1 pool constant.
+constexpr u8 Op_ldc2_w = 0x14; ///< Opcode that pushes a long or double pool constant.
+/// Opcode that pushes an int local. Those for the other types follow, in the order of `typeIndex`.
 constexpr u8 Op_iload = 0x15;
+/// Opcode that pushes the int local in slot 0. Each type has four, for slots 0 to 3, in the order of `typeIndex`.
 constexpr u8 Op_iload_0 = 0x1a;
+/// Opcode that pops into an int local. Those for the other types follow, in the order of `typeIndex`.
 constexpr u8 Op_istore = 0x36;
+/// Opcode that pops into the int local in slot 0. The others follow as for `Op_iload_0`.
 constexpr u8 Op_istore_0 = 0x3b;
-constexpr u8 Op_pop = 0x57;
-constexpr u8 Op_pop2 = 0x58;
-constexpr u8 Op_dup = 0x59;
-constexpr u8 Op_dup_x1 = 0x5a;
-constexpr u8 Op_dup2 = 0x5c;
-constexpr u8 Op_swap = 0x5f;
-constexpr u8 Op_iinc = 0x84;
+constexpr u8 Op_pop = 0x57; ///< Opcode that discards one category-1 value.
+constexpr u8 Op_pop2 = 0x58; ///< Opcode that discards a category-2 value or two category-1 values.
+constexpr u8 Op_dup = 0x59; ///< Opcode that copies the top category-1 value.
+constexpr u8 Op_dup_x1 = 0x5a; ///< Opcode that copies the top value to below the second one.
+constexpr u8 Op_dup2 = 0x5c; ///< Opcode that copies a category-2 value or two category-1 values.
+constexpr u8 Op_swap = 0x5f; ///< Opcode that exchanges two category-1 values.
+constexpr u8 Op_iinc = 0x84; ///< Opcode that adds a constant to an int local.
+/// Opcode that jumps if an int equals 0. The other comparisons follow, in the order of `Cond`.
 constexpr u8 Op_ifeq = 0x99;
+/// Opcode that jumps if two ints are equal. The other comparisons follow, in the order of `Cond`.
 constexpr u8 Op_if_icmpeq = 0x9f;
-constexpr u8 Op_if_acmpeq = 0xa5;
-constexpr u8 Op_if_acmpne = 0xa6;
-constexpr u8 Op_goto = 0xa7;
-constexpr u8 Op_tableswitch = 0xaa;
-constexpr u8 Op_lookupswitch = 0xab;
+constexpr u8 Op_if_acmpeq = 0xa5; ///< Opcode that jumps if two references are the same.
+constexpr u8 Op_if_acmpne = 0xa6; ///< Opcode that jumps if two references differ.
+constexpr u8 Op_goto = 0xa7; ///< Opcode that jumps by a 16-bit offset.
+constexpr u8 Op_tableswitch = 0xaa; ///< Opcode that jumps through a table indexed by an int.
+constexpr u8 Op_lookupswitch = 0xab; ///< Opcode that jumps to the target paired with an int.
+/// Opcode that returns an int. Those for the other types follow, in the order of `typeIndex`.
 constexpr u8 Op_ireturn = 0xac;
-constexpr u8 Op_return = 0xb1;
-constexpr u8 Op_getstatic = 0xb2;
-constexpr u8 Op_putstatic = 0xb3;
-constexpr u8 Op_getfield = 0xb4;
-constexpr u8 Op_putfield = 0xb5;
-constexpr u8 Op_invokevirtual = 0xb6;
-constexpr u8 Op_invokespecial = 0xb7;
-constexpr u8 Op_invokestatic = 0xb8;
-constexpr u8 Op_invokeinterface = 0xb9;
-constexpr u8 Op_new = 0xbb;
-constexpr u8 Op_newarray = 0xbc;
-constexpr u8 Op_anewarray = 0xbd;
-constexpr u8 Op_athrow = 0xbf;
-constexpr u8 Op_checkcast = 0xc0;
-constexpr u8 Op_instanceof = 0xc1;
-constexpr u8 Op_wide = 0xc4;
-constexpr u8 Op_ifnull = 0xc6;
-constexpr u8 Op_ifnonnull = 0xc7;
-constexpr u8 Op_goto_w = 0xc8;
+constexpr u8 Op_return = 0xb1; ///< Opcode that returns from a method without a result.
+constexpr u8 Op_getstatic = 0xb2; ///< Opcode that reads a static field.
+constexpr u8 Op_putstatic = 0xb3; ///< Opcode that writes a static field.
+constexpr u8 Op_getfield = 0xb4; ///< Opcode that reads a field of an object.
+constexpr u8 Op_putfield = 0xb5; ///< Opcode that writes a field of an object.
+constexpr u8 Op_invokevirtual = 0xb6; ///< Opcode that calls a method of a class with virtual dispatch.
+constexpr u8 Op_invokespecial = 0xb7; ///< Opcode that calls a constructor, or a method without virtual dispatch.
+constexpr u8 Op_invokestatic = 0xb8; ///< Opcode that calls a static method.
+constexpr u8 Op_invokeinterface = 0xb9; ///< Opcode that calls a method of an interface.
+constexpr u8 Op_new = 0xbb; ///< Opcode that makes an uninitialised object.
+constexpr u8 Op_newarray = 0xbc; ///< Opcode that makes an array of a primitive type.
+constexpr u8 Op_anewarray = 0xbd; ///< Opcode that makes an array of references.
+constexpr u8 Op_athrow = 0xbf; ///< Opcode that throws an exception.
+constexpr u8 Op_checkcast = 0xc0; ///< Opcode that checks the type of a reference, throwing if it is wrong.
+constexpr u8 Op_instanceof = 0xc1; ///< Opcode that tests the type of a reference.
+constexpr u8 Op_wide = 0xc4; ///< Prefix that gives the next instruction a 16-bit slot, and iinc a 16-bit constant too.
+constexpr u8 Op_ifnull = 0xc6; ///< Opcode that jumps if a reference is null.
+constexpr u8 Op_ifnonnull = 0xc7; ///< Opcode that jumps if a reference is not null.
+constexpr u8 Op_goto_w = 0xc8; ///< Opcode that jumps by a 32-bit offset.
 
-// The longest method body the class-file format allows (code_length < 65536).
+/// The largest number of bytes of code the class-file format allows in one method.
 constexpr u32 MaxCodeLength = 65535;
 
-// Operand signature of an Op: types popped (bottom to top) and pushed, as JType letters.
+/// How one `Op` is encoded and what it does to the operand stack. The strings are literals and never null.
 struct OpInfo {
     u8 opcode;
-    const char *name;
-    const char *pops;
-    const char *pushes;
+    const char *name;   ///< The mnemonic.
+    const char *pops;   ///< The operands, the top of the stack last, as the letters of `typeLetter`.
+    const char *pushes; ///< The result as such a letter, or an empty string if there is none.
 };
 
-// Indexed by Op, in declaration order.
+/// The `OpInfo` of every `Op`, indexed by its value. The assertion below checks the number of entries but not their
+/// order.
 constexpr OpInfo OpTable[] = {
     {0x00, "nop", "", ""},
     {0x60, "iadd", "II", "I"}, {0x61, "ladd", "JJ", "J"}, {0x62, "fadd", "FF", "F"}, {0x63, "dadd", "DD", "D"},
@@ -110,7 +135,8 @@ constexpr OpInfo OpTable[] = {
 static_assert(sizeof(OpTable) / sizeof(OpTable[0]) == static_cast<size_t>(Op::ArrayLength) + 1,
               "OpTable must list every Op in declaration order");
 
-// Index of a computational type in the load/store/return opcode families (i, l, f, d, a).
+/// Returns the position of a type in the groups of load, store and return opcodes, whose order is int, long, float,
+/// double, reference. Any type but the first four gives the last position.
 u8 typeIndex(JType t) {
     switch (t) {
     case JType::Int:
@@ -126,7 +152,9 @@ u8 typeIndex(JType t) {
     }
 }
 
-// The opposite conditional branch (for relaxation).
+/// Returns the opcode of the branch that jumps exactly when `op` does not. `op` must be a conditional branch.
+///
+/// From ifeq to if_acmpne the opcodes come in pairs of opposites. ifnull and ifnonnull are outside that range.
 u8 invertBranch(u8 op) {
     if (op == Op_ifnull) {
         return Op_ifnonnull;
@@ -137,17 +165,22 @@ u8 invertBranch(u8 op) {
     return static_cast<u8>(((op - Op_ifeq) ^ 1) + Op_ifeq);
 }
 
+/// Returns the words for a value of `CodeBuilder::StackEntry::Kind` in error messages, or "?" for any other number. The
+/// parameter is a number because the enumeration is private. The pointer refers to a string literal, so it stays valid.
 const char *kindName(u8 kind) {
     static const char *names[] = {"int", "long", "float", "double", "reference", "uninitializedThis",
                                   "uninitialized object"};
     return kind < 7 ? names[kind] : "?";
 }
 
+/// Appends the low byte of `v` to `b`.
 void put1(std::vector<u8> &b, u32 v) { b.push_back(static_cast<u8>(v & 0xFF)); }
+/// Appends the low 16 bits of `v` to `b`, high byte first.
 void put2(std::vector<u8> &b, u32 v) {
     put1(b, v >> 8);
     put1(b, v);
 }
+/// Appends `v` to `b`, high byte first.
 void put4(std::vector<u8> &b, u32 v) {
     put2(b, v >> 16);
     put2(b, v);
@@ -202,8 +235,6 @@ void CodeBuilder::fail(std::string message) {
     error_ = Error{where + ": " + message};
 }
 
-// Starts an instruction: returns false if nothing should be emitted. Code in an unreachable
-// position gets a frame point, so it verifies against the uniform frame.
 bool CodeBuilder::begin(const char *insn) {
     if (error_ || finished) {
         return false;
@@ -378,6 +409,8 @@ void CodeBuilder::localInsn(u8 short_base, u8 normal, u16 slot) {
 }
 
 namespace {
+/// Returns whether the handle `l` is valid, has an index below `count`, and agrees with the slot and type recorded for
+/// that index.
 bool sameLocal(const Local &l, u32 count, u16 slot, JType type) {
     return l.valid() && l.index < count && l.slot == slot && l.type == type;
 }
@@ -491,7 +524,7 @@ void CodeBuilder::lconst(i64 value) {
         emit1(static_cast<u32>(Op_lconst_0 + value));
         push(StackEntry::Long);
     } else if (value >= -32768 && value <= 32767) {
-        // Two to four bytes and no constant-pool entry.
+        // Two to four bytes. An ldc2_w takes three, and two pool indices as well.
         iconst(static_cast<i32>(value));
         op(Op::I2L);
     } else {
@@ -704,8 +737,9 @@ void CodeBuilder::bind(Label label) {
     }
     labels[label.id].bound = true;
     items.push_back(Item{ItemKind::Bind, 0, false, label.id, this_init ? 1u : 0u});
-    // A label only makes the following code reachable if something branches to it; a backward
-    // branch added later lands on the frame point that the next instruction then gets.
+    // If control does not fall into the label, the code here counts as reachable only if a branch already emitted names
+    // the label. If only a later, backward branch does, the next instruction adds a frame point at this offset, which
+    // does no harm: `finish` writes one frame per offset.
     is_reachable = is_reachable || labels[label.id].references > 0;
 }
 
@@ -836,11 +870,11 @@ void CodeBuilder::intSwitch(std::vector<std::pair<i32, Label>> cases, Label defa
     std::sort(cases.begin(), cases.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
     for (size_t i = 1; i < cases.size(); i++) {
         if (cases[i].first == cases[i - 1].first) {
-            lookupSwitch(std::move(cases), default_target); // Reports the duplicate.
+            lookupSwitch(std::move(cases), default_target); // Reports the repeated key.
             return;
         }
     }
-    // javac's cost model (com.sun.tools.javac.jvm.Gen.handleSwitch).
+    // javac's estimate: the size in 32-bit words plus three times the number of steps.
     i64 lo = cases.front().first;
     i64 hi = cases.back().first;
     i64 n = static_cast<i64>(cases.size());
@@ -909,7 +943,7 @@ void CodeBuilder::fieldInsn(u8 opcode, std::string_view owner, std::string_view 
         }
         pushType(type);
         break;
-    default: // putfield: a constructor may set its own fields before the super call.
+    default: // putfield. A constructor may set fields of its own class before it calls another constructor.
         if (!popType(type)) {
             return;
         }
@@ -1162,7 +1196,6 @@ Result<MethodInfo> CodeBuilder::finish() {
         return *error_;
     }
 
-    // The prologue: default-initialise every declared (non-parameter) local.
     std::vector<u8> prologue;
     u32 prologue_stack = 0;
     for (const LocalInfo &l : locals) {
@@ -1187,13 +1220,12 @@ Result<MethodInfo> CodeBuilder::finish() {
         prologue_stack = std::max(prologue_stack, slotWidth(l.type));
     }
 
-    // Layout to a fixed point: a branch relaxed to the long form never shrinks back, so the
-    // set of long branches only grows and the loop terminates.
     std::vector<u32> offset(items.size() + 1, 0);
     std::vector<u32> label_offset(labels.size(), 0);
-    std::map<u32, bool> frames; // Offset -> receiver initialised.
+    std::map<u32, bool> frames; // From offset to whether the receiver is initialised.
     u32 lead_nop = 0;
     u32 code_length = 0;
+    // The loop ends because a branch that has the long form keeps it, even if it would fit the short one again.
     while (true) {
         u32 pos = static_cast<u32>(prologue.size()) + lead_nop;
         for (size_t i = 0; i < items.size(); i++) {
@@ -1220,7 +1252,7 @@ Result<MethodInfo> CodeBuilder::finish() {
                 break;
             }
             if (pos > 4 * MaxCodeLength) {
-                break; // Hopelessly over the limit; reported below.
+                break; // Far over the limit, which is reported below. Stopping here keeps `pos` from overflowing.
             }
         }
         code_length = pos;
@@ -1253,7 +1285,8 @@ Result<MethodInfo> CodeBuilder::finish() {
                 frames.emplace(offset[i] + 8, it.b != 0);
             }
         }
-        // A frame at offset 0 would replace the implicit initial frame; keep it after a nop.
+        // The JVM derives the frame at offset 0 from the descriptor. A nop at the start keeps any written frame away
+        // from that offset.
         if (!frames.empty() && frames.begin()->first == 0 && lead_nop == 0) {
             lead_nop = 1;
             continue;
@@ -1270,7 +1303,6 @@ Result<MethodInfo> CodeBuilder::finish() {
         return Error{"method " + methodLabel() + ": a branch targets the end of the code (no instruction there)"};
     }
 
-    // Emit.
     std::vector<u8> code;
     code.reserve(code_length);
     code.insert(code.end(), prologue.begin(), prologue.end());
@@ -1293,7 +1325,7 @@ Result<MethodInfo> CodeBuilder::finish() {
                 put1(code, Op_goto_w);
                 put4(code, static_cast<u32>(static_cast<i32>(delta)));
             } else {
-                // if<!cond> +8 skips the goto_w; goto_w is 3 bytes in.
+                // The branch (3 bytes) skips the goto_w (5 bytes), whose own offset counts from its start.
                 put1(code, invertBranch(it.opcode));
                 put2(code, 8);
                 put1(code, Op_goto_w);
@@ -1334,7 +1366,7 @@ Result<MethodInfo> CodeBuilder::finish() {
                      " bytes, emitted " + std::to_string(code.size())};
     }
 
-    // StackMapTable: every frame has all locals and an empty stack.
+    // A frame gives its distance from the frame before it, less one, except that the first gives its offset.
     std::vector<u8> smt;
     u32 frame_count = 0;
     i64 previous = -1;

@@ -7,28 +7,30 @@ module Compiler.Compile exposing
 {-| Turns one parsed module into the per-module results the rest of the
 compiler builds on, or into the error that stops it.
 
-There are two front ends, one per back end. Both canonicalize the module
-(resolve every name to the module that defines it), type check it, check that
-its pattern matches are exhaustive and have no redundant patterns
-(_nitpicking_), and optimize it into a local graph of definitions.
+There are two ways through, which differ in whether the optimized code has types.
+Both canonicalize the module (resolve the names in it), type check it, check its
+pattern matches for missing and redundant patterns (_nitpicking_), and optimize
+it into a local graph, which holds the module's definitions.
 
-`compile` is the _erased path_, used for JavaScript: the type checker yields
-only each definition's annotation, and the erased optimizer
-(`Compiler.LocalOpt.Erased.Module`) produces an `Opt.LocalGraph`. Port
-payloads are checked for `Effects.JsPorts`.
+`compile` is the _erased path_, for JavaScript output. Its optimizer,
+`Compiler.LocalOpt.Erased.Module`, makes an `Opt.LocalGraph`, whose expressions
+carry no types. Port payloads are checked for `Effects.JsPorts`.
 
-`compileTyped` is the _typed path_, used for native code, whose port payloads
-are checked for `Effects.NativePorts`. It is dominated by
-one fact: the solver's union-find store, in which variables the type checker
-proved equal share one _root_, exists only while this module is type checking.
-So everything the typed back end needs from it is copied out here: node and
-annotation variables are replaced by their roots, the _scheme roots_ of each
-definition that has any are recorded, and `Compiler.Type.PostSolve` fills in the remaining
-expression types and the types of kernel functions. Then, in the node types
-and annotations that have a solver variable, the function arrows the stamping
-walk reaches are _stamped_ with the index of their root, as
-`Compiler.Type.SolverRoots` describes. The typed optimizer (`Compiler.LocalOpt.Typed.Module`) produces a
-`TOpt.LocalGraph`. The erased optimizer does not run on this path.
+`compileTyped` is the _typed path_, for output that is made through MLIR. Its
+optimizer, `Compiler.LocalOpt.Typed.Module`, makes a `TOpt.LocalGraph`, whose
+expressions carry their types. Port payloads are checked for
+`Effects.NativePorts`. The erased optimizer does not run on this path.
+
+Among the further steps of the typed path, once a module type checks:
+
+  - `Compiler.Type.PostSolve` corrects the solver's types for some literals and for
+    references to kernel functions.
+  - `Compiler.Type.SolverRoots` keeps what later stages need of the solver's store,
+    which is dropped when type checking ends. Variables the solver proved equal
+    usually share one _root_ there. The module replaces solver variables by their
+    roots, finds the _scheme roots_, which are the roots of the type variables in a
+    definition's annotation, and _stamps_ function arrows in types with the roots
+    they were matched with.
 
 Errors are wrapped by phase: canonicalization errors in `E.BadNames`, type
 errors in `E.BadTypes`, pattern errors in `E.BadPatterns`, and optimizer errors
@@ -62,10 +64,10 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Canonical.Interface as I
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
-import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.Canonical as TCan
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.LocalOpt.Erased.Module as Optimize
 import Compiler.LocalOpt.Erased.Names as ErasedNames
@@ -94,7 +96,7 @@ import Utils.Main as Utils
 
 
 {-| What the erased path produces for one module: the canonical module, the
-annotation of each top-level definition by name, and the erased local graph.
+annotations the type checker returned, by name, and the erased local graph.
 -}
 type Artifacts
     = Artifacts Can.Module (Dict.Dict Name (Can.Annotation Name)) Opt.LocalGraph
@@ -102,11 +104,13 @@ type Artifacts
 
 {-| What the typed path produces for one module.
 
-`annotations` have their arrows stamped with solver roots where they have a
-solver variable. `objects` is not an erased graph: it is `Opt.typedPathStub`, which is empty except that it records
-whether the module has a `main`. `typedObjects` is the typed local graph, and
-`typeEnv` is the module's type environment, built from the canonical module
-by `TypeEnv.fromCanonical`.
+`annotations` are the solver's, with no arrow stamped, because the module's
+interface is built from them: a stamp is an index into this module's solver
+state, which an edit that no importer can see may shift. The stamped annotations
+are in `typedObjects`.
+`objects` is not an erased graph of the module. It is `Opt.typedPathStub`, which
+records only whether the module has a `main`. `typedObjects` is the typed local
+graph. `typeEnv` holds the custom types and type aliases the module declares.
 
 -}
 type alias TypedArtifactsData =
@@ -132,9 +136,8 @@ type TypedArtifacts
 {-| Compiles `modul` of package `pkg` along the erased path, given the
 interfaces of the modules it imports.
 
-Type checking and nitpicking both run before either result is looked at, and
-when both fail the type error is the one returned. The optimizer runs only
-when both succeed.
+Pattern matches are checked even when type checking has failed. When both fail,
+the type error is the one returned. The optimizer runs only when both succeed.
 
 -}
 compile : Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never (Result E.Error Artifacts)
@@ -172,10 +175,9 @@ compile pkg ifaces modul =
             )
 
 
-{-| A task that does nothing and succeeds, placed between the phases of
-`compile` and `compileTyped`. Each phase runs in a `Task.map` or
-`Task.andThen` after one of these, rather than all of them being computed
-before the first task starts.
+{-| A task that does nothing and succeeds. `compile` and `compileTyped` run their
+phases in a `Task.map` or `Task.andThen` after one of these, so that a phase is
+computed when the task gets there and not when the task is built.
 -}
 phase : Task Never ()
 phase =
@@ -185,10 +187,13 @@ phase =
 {-| Compiles `modul` of package `pkg` along the typed path, given the
 interfaces of the modules it imports.
 
-Unlike `compile`, nitpicking runs only once type checking has succeeded. When
-the `ECO_STAMP_GUARD_CENSUS` environment variable is `1`, `true` or `yes`, one
-line per module is written to stderr counting the node types and annotations
-that the arrow-root stamping did and did not enter (see `typeCheckTyped`).
+Unlike in `compile`, pattern matches are checked only once type checking has
+succeeded.
+
+When the environment variable `ECO_STAMP_GUARD_CENSUS` is `1`, `true` or `yes`,
+a module that type checks also writes one line to standard error. It counts the
+node types that had a solver variable to be stamped from, those that had none,
+and the annotations.
 
 -}
 compileTyped : Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never (Result E.Error TypedArtifacts)
@@ -207,14 +212,14 @@ compileTyped pkg ifaces modul =
                         let
                             moduleTypeEnv : TypeEnv.ModuleTypeEnv
                             moduleTypeEnv =
-                                TypeEnv.fromCanonical canonical
+                                TypeEnv.fromCanonical (importedModules ifaces modul) canonical
                         in
                         phase
                             |> Task.andThen (\_ -> stampGuardEnabled)
                             |> Task.andThen
                                 (\census ->
                                     case typeCheckTyped modul canonical census of
-                                        Ok { annotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked, typeIds } ->
+                                        Ok { annotations, interfaceAnnotations, typedCanonical, nodeTypes, kernelEnv, nodeVars, annotationVars, allSchemeRoots, stampWalked, stampSkipped, annWalked, typeIds } ->
                                             emitStampGuard census modName stampWalked stampSkipped annWalked
                                                 |> Task.andThen
                                                     (\_ -> phase)
@@ -237,7 +242,7 @@ compileTyped pkg ifaces modul =
                                                                                         in
                                                                                         TypedArtifacts
                                                                                             { canonical = canonical
-                                                                                            , annotations = annotations
+                                                                                            , annotations = interfaceAnnotations
                                                                                             , objects =
                                                                                                 case typedObjects of
                                                                                                     TOpt.LocalGraph d ->
@@ -265,8 +270,27 @@ compileTyped pkg ifaces modul =
 -- ====== Internal Compilation Phases ======
 
 
+{-| Returns the modules that `modul` imports, by their names in the whole program.
+`ifaces` has the interface of each, by the name the import uses. Kernel modules have
+none and are left out.
+-}
+importedModules : Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> List ModuleName.Canonical
+importedModules ifaces (Src.Module modul) =
+    List.filterMap
+        (\import_ ->
+            let
+                name : Name
+                name =
+                    Src.getImportName import_
+            in
+            Dict.get name ifaces
+                |> Maybe.map (\(I.Interface iface) -> ModuleName.Canonical iface.home name)
+        )
+        modul.imports
+
+
 {-| Canonicalizes `modul` with its ports checked for `target`, wrapping any
-naming errors in `E.BadNames`.
+errors in `E.BadNames`.
 -}
 canonicalize : Effects.PortTarget -> Pkg.Name -> Dict.Dict ModuleName.Raw I.Interface -> Src.Module -> Result E.Error Can.Module
 canonicalize target pkg ifaces modul =
@@ -278,14 +302,13 @@ canonicalize target pkg ifaces modul =
             Err (E.BadNames errors)
 
 
-{-| Type checks `canonical` along the erased path, returning the annotation of
-each top-level definition, or the type errors in `E.BadTypes`. Exposed for
-tests (`compiler/tests/Compiler/LocalOpt/Erased/LargeIntLiteralTest.elm`).
+{-| Type checks `canonical` along the erased path. Returns the annotations by
+name and the environment for the erased optimizer, or the type errors in
+`E.BadTypes`.
 
-With the annotations it returns the optimizer's environment: the node ids of
-the integer literals with a `Can.WideInt` whose solved type is `Int`, whose
-JavaScript value is then their `Int` rather than their exact value
-(`Compiler.LocalOpt.Erased.Names.Env`).
+The environment lists the integer literals with a `Can.WideInt` whose solved
+type is `Int`, by node id. `modul` is the source of `canonical`, and is used only
+to choose how types are named in the errors.
 
 -}
 typeCheck : Src.Module -> Can.Module -> Result E.Error ( Dict.Dict Name (Can.Annotation Name), ErasedNames.Env )
@@ -316,8 +339,8 @@ typeCheck modul canonical =
             Err (E.BadTypes (Localizer.fromModule modul) errors)
 
 
-{-| The node ids of those of `wideInts`, integer literals with their solver
-variables, whose solved type is `Int`.
+{-| Returns the node ids of those `wideInts` whose solved type is `Int`. Each
+entry pairs an integer literal's node id with its solver variable.
 -}
 wideIntsAtInt : List ( Int, Vars.Variable ) -> TypeCheck.IO (EverySet.EverySet Int Int)
 wideIntsAtInt wideInts =
@@ -337,24 +360,34 @@ wideIntsAtInt wideInts =
         wideInts
 
 
-{-| Type checks `canonical` along the typed path and copies out of the solver
-everything the typed back end needs, before the solver's state is dropped.
+{-| Type checks `canonical` along the typed path, and copies out of the solver's
+state what the typed optimizer needs, or returns the type errors in
+`E.BadTypes`.
 
-On success it returns the annotations and node types with every arrow the
-stamping walk reaches stamped with its solver root, the node and annotation
-variables replaced by their roots, the scheme roots of each definition that
-has any, the
-kernel type environment from `PostSolve`, and the `TypedCanonical` module built
-from the stamped node types. Scheme roots of a definition with a written
-annotation come from the type checker's binder variables; those of any other
-definition are found by walking its inferred annotation, and a definition for
-which that walk finds none gets no entry.
+The parts of a successful result are:
 
-A node type without a solver variable is not stamped; every annotation has
-one, since the solver returns each with the variable it came from. When
-`census` is true, the three counts report how many node types (of those
-present) had a variable and so entered the walk, how many were skipped, and how
-many annotations were stamped; when it is false they are all zero.
+  - `annotations` and `nodeTypes`, the types of names and of nodes. The node
+    types are those `PostSolve.postSolve` returns. Each type that has a solver
+    variable is stamped against it, as `SolverRoots.stampArrowRoots` describes. An
+    arrow that is not matched with a function type of the solver keeps the slot it
+    had.
+  - `interfaceAnnotations`, the same annotations before stamping, for the
+    module's interface.
+  - `typedCanonical`, the module with those node types put on its definitions'
+    bodies.
+  - `nodeVars` and `annotationVars`, the solver variables of the nodes and of
+    the annotations, each replaced by its root.
+  - `kernelEnv`, the types `PostSolve` found for kernel functions.
+  - `allSchemeRoots`, the scheme roots by definition name. Those of a definition
+    with a written annotation come from the variables recorded while its
+    constraint was built, and local definitions are among them. For any other name
+    in `annotations` they are found by walking its annotation, and a name for
+    which the walk finds none has no entry.
+  - `typeIds`, the ids of the stamped node types, for writing the type table of
+    the typed graph.
+  - `stampWalked`, `stampSkipped` and `annWalked`, which are 0 unless `census` is
+    true. They count the node types that have a solver variable, the node types
+    that have none, and the annotations.
 
 -}
 typeCheckTyped :
@@ -365,6 +398,7 @@ typeCheckTyped :
         Result
             E.Error
             { annotations : Dict.Dict Name (Can.Annotation Name)
+            , interfaceAnnotations : Dict.Dict Name (Can.Annotation Name)
             , typedCanonical : TCan.Module
             , nodeTypes : TCan.ExprTypes
             , nodeVars : TCan.ExprVars
@@ -372,7 +406,7 @@ typeCheckTyped :
             , annotationVars : Dict.Dict Name Vars.Variable
             , allSchemeRoots : SolverRoots.AllSchemeRoots
 
-            -- Stamping counts, all zero unless `census` is true
+            -- Three counts, all zero unless `census` is true
             , stampWalked : Int
             , stampSkipped : Int
             , annWalked : Int
@@ -446,9 +480,7 @@ typeCheckTyped modul canonical census =
                 kernelEnv =
                     postSolveResult.kernelEnv
 
-                -- Stamped here because this is the last point where `solverState`
-                -- is live. Unconditional: the stamps are part of the cached artifact.
-                -- Each stamped type is interned too, for the typed-graph encoder.
+                -- Stamped here because `solverState` is not returned.
                 ( stampedNodeTypes, typeIds ) =
                     SolverRoots.stampAndInternNodes solverState fixedNodeTypes rootedNodeVars
 
@@ -497,6 +529,7 @@ typeCheckTyped modul canonical census =
             in
             Ok
                 { annotations = stampedAnnotations
+                , interfaceAnnotations = solvedAnnotations
                 , typedCanonical = TCanBuild.fromCanonical canonical stampedNodeTypes rootedNodeVars
                 , nodeTypes = stampedNodeTypes
                 , kernelEnv = kernelEnv
@@ -510,13 +543,12 @@ typeCheckTyped modul canonical census =
                 }
 
 
-{-| Writes one `[stampguard]` line to stderr when `census` is true, giving the
-three stamping counts from `typeCheckTyped` and the module name; does nothing
+{-| Writes one `[stampguard]` line to standard error when `census` is true, with
+the three counts from `typeCheckTyped` and the module name, and does nothing
 otherwise.
 
-`skipped` counts the node types the walk never entered for want of a solver
-variable; `walked` counts those it entered, whether or not every arrow was
-stamped.
+A node type in `walked` had a solver variable to be stamped from. That does not
+mean that all its arrows were stamped.
 
 -}
 emitStampGuard : Bool -> Name -> Int -> Int -> Int -> Task Never ()
@@ -537,8 +569,8 @@ emitStampGuard census modName walked skipped annW =
         Task.succeed ()
 
 
-{-| A task reading whether the `ECO_STAMP_GUARD_CENSUS` environment variable is
-`1`, `true` or `yes`. When it is not, the stamping counts are not computed.
+{-| A task that tells whether the environment variable `ECO_STAMP_GUARD_CENSUS`
+is `1`, `true` or `yes`.
 -}
 stampGuardEnabled : Task Never Bool
 stampGuardEnabled =

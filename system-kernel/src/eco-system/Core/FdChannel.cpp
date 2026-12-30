@@ -1,12 +1,16 @@
 //===- FdChannel.cpp - ByteChannel over a file descriptor -----------------===//
 //
-// The handle and the detached channel thread each hold a shared_ptr to one
-// `State`. Requests are pushed and flags set under `State::m` by the eco
-// thread, which then writes a byte to the wake pipe; the thread snapshots what
-// it wants under the lock, polls without it, and pops a request only after
-// its IO call, so a request's data stays put while the call runs. On Windows
-// the same requests are served by blocking calls on a reader thread and a
-// writer thread instead, which wait on a condition variable, not a pipe.
+// The file holds two implementations, one for Windows and one for POSIX, with
+// the same locking scheme. The `FdChannel` object and its detached threads each
+// hold a `shared_ptr` to one `State`. The object pushes requests and sets flags
+// under `State::m`, then wakes the threads: through the wake pipe on POSIX,
+// through a condition variable on Windows.
+//
+// A thread looks at the oldest request under the lock, makes its system call
+// without it, and removes the request afterwards. Only the channel's own
+// threads ever remove one, so the bytes of a write stay put while the call uses
+// them. Results are always posted with `State::m` released, because posting one
+// wakes the scheduler.
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,7 +51,7 @@ namespace Eco::System {
 
 namespace {
 
-// Posts a result for `token` that carries only `op` and `err`.
+/// Posts a result for `token` from channel `chanId` that carries only `op` and `err`.
 void postSimple(uint64_t chanId, uint64_t token, ChannelResult::Op op, int err) {
     ChannelResult r;
     r.channelId = chanId;
@@ -64,13 +68,10 @@ void postSimple(uint64_t chanId, uint64_t token, ChannelResult::Op op, int err) 
 // ---------------------------------------------------------------------------
 // Windows: blocking calls on a reader thread and a writer thread.
 //
-// The handle and both threads share one `State`. The writer thread serves the
-// writes and, as on POSIX, finishes the channel after `shutdown`, or after
-// `close` once the queued writes are done. The reader thread serves the reads
-// until the channel has finished. Each takes the oldest request under the lock,
-// makes its blocking call without it, and pops the request after the call,
-// unless the channel finished meanwhile: the finish then answered it with
-// ECANCELED and the call's result is dropped.
+// The writer thread serves the writes and finishes the channel. The reader
+// thread serves the reads until the channel has finished. The channel can
+// finish while the reader is inside a call: the finish then answers that read
+// with ECANCELED, and the reader drops the call's result.
 // ---------------------------------------------------------------------------
 
 int errnoFromWin32Error(unsigned long code) {
@@ -128,40 +129,45 @@ int errnoFromWin32Error(unsigned long code) {
 }
 
 struct FdChannel::State {
+    /// A queued read.
     struct ReadReq {
         uint64_t token;
-        size_t maxBytes;
+        size_t maxBytes;   ///< As requested, before the 1 MiB cap and the read limit are applied.
     };
+    /// A queued write.
     struct WriteReq {
         uint64_t token;
         std::string bytes;
     };
 
-    // Set by the constructor before the threads start; unguarded after.
-    int fd = -1;                        // the CRT fd; 0 to 2 are stdio
-    HANDLE h = INVALID_HANDLE_VALUE;    // its OS handle, not owned: closing `fd` closes it
-    bool console = false;               // `h` is a console: ReadConsoleW / WriteConsoleW
+    // Set by the constructor before the threads start, and not changed after.
+    int fd = -1;                        ///< The C runtime's fd. 0 to 2 are stdio.
+    HANDLE h = INVALID_HANDLE_VALUE;    ///< The OS handle of `fd`. Not owned: closing `fd` closes it.
+    bool console = false;               ///< Whether `h` is a console, read and written as UTF-16.
     uint64_t chanId = 0;
-    bool truncateOnClose = false;       // FdChannelOptions::truncateOnClose
-    bool syncOnClose = false;           // FdChannelOptions::syncOnClose
+    bool truncateOnClose = false;       ///< `FdChannelOptions::truncateOnClose`.
+    bool syncOnClose = false;           ///< `FdChannelOptions::syncOnClose`.
 
-    int64_t readRemaining = -1;         // reader thread only: bytes left under FdChannelOptions::readLimit
-    std::string readCarry;              // reader thread only: console text converted but not yet returned
-    wchar_t pendingHigh = 0;            // reader thread only: a high surrogate whose low half is still to come
-    std::string writeCarry;             // writer thread only: an incomplete UTF-8 sequence ending a console write
+    // Used by one thread only, once the constructor has set `readRemaining`.
+    int64_t readRemaining = -1;         ///< Reader: bytes left under `FdChannelOptions::readLimit`; negative: no limit.
+    std::string readCarry;              ///< Reader: console text converted but not yet returned.
+    wchar_t pendingHigh = 0;            ///< Reader: a high surrogate whose low half is still to come, or 0.
+    std::string writeCarry;             ///< Writer: an incomplete UTF-8 sequence that ended a console write.
 
-    std::mutex m;                       // guards everything below
-    std::condition_variable cv;         // signalled on every change below
+    std::mutex m;                       ///< Guards the members below, except `cv`.
+    std::condition_variable cv;         ///< Signalled for a request, close, shutdown, the finish and the reader's exit.
     std::deque<ReadReq> reads;
     std::deque<WriteReq> writes;
     bool closeRequested = false;
-    uint64_t closeToken = 0;
-    bool stop = false;                  // shutdown() requested
-    bool finished = false;              // the channel is finished (or never started)
-    int deadErr = ECANCELED;            // error for requests made once finished
-    bool readerInCall = false;          // the reader thread is in a blocking read call
-    bool readerExited = true;           // the reader thread is not running (set false when it starts)
-    HANDLE readerThread = nullptr;      // a real handle to the reader thread, for CancelSynchronousIo
+    uint64_t closeToken = 0;            ///< The token of the accepted `close`, once `closeRequested`.
+    bool stop = false;                  ///< Whether `shutdown` was called.
+    bool finished = false;              ///< Whether the channel has finished, or never started.
+    int deadErr = ECANCELED;            ///< The errno for requests made once `finished`.
+    bool readerInCall = false;          ///< Whether the reader thread is serving a read, outside the lock.
+    bool readerExited = true;           ///< Whether the reader thread no longer uses `h`, or never started.
+    /// A handle to the reader thread, for `CancelSynchronousIo`. Owned. Null until that thread has stored it, and
+    /// after if it could not be made.
+    HANDLE readerThread = nullptr;
 
     ~State() {
         if (readerThread) ::CloseHandle(readerThread);
@@ -175,21 +181,22 @@ int makeCloexecPipe(int fds[2], bool) {
 
 namespace {
 
+/// The shared state, named here so that the functions below can use it.
 using State = FdChannel::State;
 
-// The largest number of bytes one Read result carries.
+/// The largest number of bytes one Read result carries.
 constexpr size_t kMaxReadChunk = 1u << 20;
-// The most UTF-16 units one console call reads or writes.
+/// The most UTF-16 units one console call is asked to read or write.
 constexpr DWORD kConsoleChunk = 8192;
 
-// Returns the errno for Win32 error `code`, or EIO when none fits.
+/// Returns the errno for Win32 error `code`, or EIO when none fits.
 int errnoOr(DWORD code) {
     int e = errnoFromWin32Error(code);
     return e ? e : EIO;
 }
 
-// Returns the OS handle of `fd`: the process's standard handle for 0 to 2, and otherwise the CRT's. Returns
-// INVALID_HANDLE_VALUE when there is none.
+/// Returns the OS handle of `fd`: the process's standard handle for 0 to 2, and otherwise the one the C runtime
+/// keeps for it. Returns `INVALID_HANDLE_VALUE` when there is none. The caller must not close the handle.
 HANDLE osHandleOf(int fd) {
     HANDLE h = INVALID_HANDLE_VALUE;
     if (fd == 0) h = ::GetStdHandle(STD_INPUT_HANDLE);
@@ -199,7 +206,8 @@ HANDLE osHandleOf(int fd) {
     return h == nullptr ? INVALID_HANDLE_VALUE : h;   // GetStdHandle gives NULL when there is no such handle
 }
 
-// Appends UTF-16 `w[0..n)` to `out` as UTF-8; unpaired surrogates become U+FFFD.
+/// Appends the `n` UTF-16 units at `w` to `out` as UTF-8, with U+FFFD for an unpaired surrogate. Appends nothing
+/// if the conversion fails.
 void appendUtf8(std::string& out, const wchar_t* w, int n) {
     if (n <= 0) return;
     int len = ::WideCharToMultiByte(CP_UTF8, 0, w, n, nullptr, 0, nullptr, nullptr);
@@ -209,9 +217,13 @@ void appendUtf8(std::string& out, const wchar_t* w, int n) {
     ::WideCharToMultiByte(CP_UTF8, 0, w, n, &out[at], len, nullptr, nullptr);
 }
 
-// Makes one read call on a console for up to `maxBytes` bytes of UTF-8, into `out`. Text converted beyond
-// `maxBytes` waits in `readCarry` for the next read. Sets `eof` when the input begins with Ctrl+Z, as at an
-// end of input typed on Windows. Returns 0 or an errno. Reader thread, without the lock.
+/// Reads up to `maxBytes` bytes of console input into `out` as UTF-8, blocking until there is some. Returns 0 or
+/// an errno.
+///
+/// Text converted beyond `maxBytes` waits in `readCarry`, and the next call returns it without reading. The cut can
+/// fall inside a UTF-8 sequence. Sets `eof`, and leaves `out` alone, when what a call reads begins with Ctrl+Z and no
+/// high surrogate was waiting in `pendingHigh`. Ctrl+Z is the way end of input is typed on a Windows console; the rest
+/// of that input is dropped. Reader thread, without the lock.
 int consoleRead(State& st, size_t maxBytes, std::string& out, bool& eof) {
     while (st.readCarry.empty()) {
         wchar_t wbuf[kConsoleChunk + 1];
@@ -224,7 +236,7 @@ int consoleRead(State& st, size_t maxBytes, std::string& out, bool& eof) {
         DWORD got = 0;
         if (!::ReadConsoleW(st.h, wbuf + start, kConsoleChunk, &got, nullptr)) return errnoOr(::GetLastError());
         if (got == 0) {
-            // Nothing read, as after Ctrl+C; read again unless the channel finished meanwhile.
+            // A success with nothing read, as after Ctrl+C, is not the end of the input.
             std::lock_guard<std::mutex> lk(st.m);
             if (st.finished) return ECANCELED;
             continue;
@@ -243,8 +255,9 @@ int consoleRead(State& st, size_t maxBytes, std::string& out, bool& eof) {
     return 0;
 }
 
-// Makes one read call for up to `maxBytes` bytes into `out`, setting `eof` at the end of the input. Returns 0
-// or an errno. Reader thread, without the lock.
+/// Reads up to `maxBytes` bytes into `out`, blocking until there are some, or sets `eof` at the end of the input.
+/// Returns 0 or an errno. `maxBytes` must be from 1 to `kMaxReadChunk`. `buf` is scratch space, grown as needed and
+/// kept between calls to save allocating. Reader thread, without the lock.
 int readOnce(State& st, size_t maxBytes, std::vector<char>& buf, std::string& out, bool& eof) {
     if (st.h == INVALID_HANDLE_VALUE) return EBADF;
     if (st.console) return consoleRead(st, maxBytes, out, eof);
@@ -252,7 +265,7 @@ int readOnce(State& st, size_t maxBytes, std::vector<char>& buf, std::string& ou
     DWORD got = 0;
     if (!::ReadFile(st.h, buf.data(), static_cast<DWORD>(maxBytes), &got, nullptr)) {
         DWORD code = ::GetLastError();
-        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {   // the writing end closed: EOF
+        if (code == ERROR_BROKEN_PIPE || code == ERROR_HANDLE_EOF) {   // the writing end closed, or the end of a file
             eof = true;
             return 0;
         }
@@ -263,7 +276,7 @@ int readOnce(State& st, size_t maxBytes, std::vector<char>& buf, std::string& ou
     return 0;
 }
 
-// Returns how many bytes at the end of `s` form an incomplete UTF-8 sequence, 0 to 3.
+/// Returns how many bytes at the end of `s` form the start of an incomplete UTF-8 sequence, 0 to 3.
 size_t incompleteUtf8Tail(const std::string& s) {
     size_t n = s.size();
     for (size_t back = 1; back <= 3 && back <= n; ++back) {
@@ -275,8 +288,11 @@ size_t incompleteUtf8Tail(const std::string& s) {
     return 0;
 }
 
-// Writes all `len` bytes at `data` to a console as UTF-16, keeping an incomplete trailing UTF-8 sequence in
-// `writeCarry` for the next write. Returns 0 or an errno. Writer thread, without the lock.
+/// Writes the `len` bytes of UTF-8 at `data` to a console as UTF-16. Returns 0 or an errno; after an error, part of
+/// the text may have been written.
+///
+/// An incomplete UTF-8 sequence at the end waits in `writeCarry` and goes in front of the next write, so it is
+/// never written if there is none. Writer thread, without the lock.
 int consoleWrite(State& st, const char* data, size_t len) {
     std::string text = std::move(st.writeCarry);
     st.writeCarry.clear();
@@ -302,7 +318,7 @@ int consoleWrite(State& st, const char* data, size_t len) {
     }
     for (size_t off = 0; off < w.size();) {
         DWORD chunk = static_cast<DWORD>(w.size() - off < kConsoleChunk ? w.size() - off : kConsoleChunk);
-        // Never split a surrogate pair between two calls.
+        // A surrogate pair must not be split between two calls.
         if (chunk > 1 && off + chunk < w.size() && w[off + chunk - 1] >= 0xD800 && w[off + chunk - 1] <= 0xDBFF)
             --chunk;
         DWORD put = 0;
@@ -313,8 +329,9 @@ int consoleWrite(State& st, const char* data, size_t len) {
     return 0;
 }
 
-// Writes all `len` bytes at `data`, setting `written` to how many went out. Returns 0 or an errno. Writer
-// thread, without the lock.
+/// Writes the `len` bytes at `data`, blocking until they are taken; on a console, `consoleWrite` may hold back the last
+/// few. Returns 0 or an errno. Sets `written` to how many bytes went out, except on a console, where it is `len` after
+/// a success and 0 after an error. Writer thread, without the lock.
 int writeAllWin(State& st, const char* data, size_t len, size_t& written) {
     written = 0;
     if (st.h == INVALID_HANDLE_VALUE) return EBADF;
@@ -334,7 +351,7 @@ int writeAllWin(State& st, const char* data, size_t len, size_t& written) {
     return 0;
 }
 
-// The reader thread's body: serves reads in order until the channel finishes.
+/// Serves reads in order until the channel has finished. The body of the reader thread.
 void readerThreadMain(std::shared_ptr<State> sp) {
     State& st = *sp;
     HANDLE self = nullptr;
@@ -394,8 +411,8 @@ void readerThreadMain(std::shared_ptr<State> sp) {
     st.cv.notify_all();
 }
 
-// The writer thread's body. Serves writes until `stop`, or until a close is requested and no write is queued,
-// then finishes the channel as FdChannel::close and FdChannel::shutdown describe.
+/// Serves writes in order until `stop`, or until a close is requested and no write is queued, then finishes the
+/// channel. The body of the writer thread.
 void writerThreadMain(std::shared_ptr<State> sp) {
     State& st = *sp;
     for (;;) {
@@ -407,7 +424,8 @@ void writerThreadMain(std::shared_ptr<State> sp) {
             st.cv.wait(lk, [&] { return st.stop || st.closeRequested || !st.writes.empty(); });
             if (st.stop) break;
             if (st.closeRequested && st.writes.empty()) break;
-            // Only this thread pops, so the front element and its bytes stay put during the call.
+            // Only this thread pops writes, and a push_back on a deque moves no element, so `data` stays valid
+            // during the call.
             auto& w = st.writes.front();
             token = w.token;
             data = w.bytes.data();
@@ -425,7 +443,7 @@ void writerThreadMain(std::shared_ptr<State> sp) {
         postChannelResult(std::move(res));
     }
 
-    // Finish: cancel what is left, close the fd (never 0-2), report the close.
+    // Finish the channel.
     std::deque<State::ReadReq> reads;
     std::deque<State::WriteReq> writes;
     bool closeRequested;
@@ -438,14 +456,14 @@ void writerThreadMain(std::shared_ptr<State> sp) {
         closeRequested = st.closeRequested;
         closeToken = st.closeToken;
     }
-    st.cv.notify_all();   // the reader thread exits once out of its call
+    st.cv.notify_all();   // the reader thread leaves once out of its call
     for (auto& r : reads) postSimple(st.chanId, r.token, ChannelResult::Op::Read, ECANCELED);
     for (auto& w : writes) postSimple(st.chanId, w.token, ChannelResult::Op::Write, ECANCELED);
 
     int closeErr = 0;
     if (st.fd > 2) {
-        // The fd is closed only once the reader thread can no longer use its handle: a blocking read is
-        // cancelled, again every 20 ms in case the cancel came just before the call began.
+        // The fd may be closed only once the reader thread can no longer use its handle. The cancel is repeated
+        // every 20 ms because one that comes just before the read call begins has no effect.
         std::unique_lock<std::mutex> lk(st.m);
         while (!st.readerExited) {
             if (st.readerInCall && st.readerThread) ::CancelSynchronousIo(st.readerThread);
@@ -506,7 +524,7 @@ FdChannel::~FdChannel() {
         std::lock_guard<std::mutex> lk(st_->m);
         closing = st_->closeRequested || st_->finished || st_->stop;
     }
-    if (!closing) shutdown();   // otherwise the writer thread finishes on its own
+    if (!closing) shutdown();   // otherwise the channel finishes on its own
 }
 
 void FdChannel::requestRead(uint64_t token, size_t maxBytes) {
@@ -562,60 +580,63 @@ int FdChannel::fd() const { return st_->fd; }
 #else // POSIX
 
 // ---------------------------------------------------------------------------
-// State shared by the handle (eco thread) and the channel thread.
+// POSIX: one channel thread that polls the fd and the wake pipe.
 // ---------------------------------------------------------------------------
 
 struct FdChannel::State {
+    /// A queued read.
     struct ReadReq {
         uint64_t token;
-        size_t maxBytes;
+        size_t maxBytes;   ///< As requested, before the 1 MiB cap and the read limit are applied.
     };
+    /// A queued write.
     struct WriteReq {
         uint64_t token;
         std::string bytes;
-        size_t off = 0;
+        size_t off = 0;    ///< How many of `bytes` have been written.
     };
 
-    // Set by the constructor before the thread starts; unguarded after, except `fd`, which the channel thread sets
-    // to -1 once the fd turns out to have been closed behind its back, and `FdChannel::fd` reads.
+    // Set by the constructor before the thread starts. Only the channel thread changes any of them after.
+    /// The channel's fd, or -1 once it was found closed behind the channel's back. Atomic because `FdChannel::fd`
+    /// reads it without the lock.
     std::atomic<int> fd{-1};
     uint64_t chanId = 0;
-    int wakeR = -1;
-    int wakeW = -1;
-    bool regular = false;   // regular file: write without chunking
-    bool socket = false;    // a socket: written with a non-blocking send()
-    int64_t readRemaining = -1;     // bytes left under FdChannelOptions::readLimit (channel thread only)
-    bool truncateOnClose = false;   // FdChannelOptions::truncateOnClose
-    bool syncOnClose = false;       // FdChannelOptions::syncOnClose
-    bool useSelect = false;  // poll() rejects this fd (channel thread only)
+    int wakeR = -1;                 ///< The read end of the wake pipe, or -1 when there is none. Owned.
+    int wakeW = -1;                 ///< The write end of the wake pipe, or -1 when there is none. Owned.
+    bool regular = false;           ///< Whether the fd is a regular file, which is written without chunking.
+    bool socket = false;            ///< Whether the fd is a socket, which is written with a non-blocking `send`.
+    int64_t readRemaining = -1;     ///< Bytes left under `FdChannelOptions::readLimit`; negative: no limit.
+    bool truncateOnClose = false;   ///< `FdChannelOptions::truncateOnClose`.
+    bool syncOnClose = false;       ///< `FdChannelOptions::syncOnClose`.
+    bool useSelect = false;         ///< Whether to wait with `select`, because `poll` rejected the open fd.
 
-    std::mutex m;            // guards everything below
+    std::mutex m;                   ///< Guards the members below.
     std::deque<ReadReq> reads;
     std::deque<WriteReq> writes;
     bool closeRequested = false;
-    uint64_t closeToken = 0;
-    bool stop = false;       // shutdown() requested
-    bool finished = false;   // the thread is done (or never started)
-    int deadErr = ECANCELED; // error for requests made once finished
+    uint64_t closeToken = 0;        ///< The token of the accepted `close`, once `closeRequested`.
+    bool stop = false;              ///< Whether `shutdown` was called.
+    bool finished = false;          ///< Whether the thread has stopped serving, or never started.
+    int deadErr = ECANCELED;        ///< The errno for requests made once `finished`.
 
-    // Closes the wake pipe. Runs when the last of the handle and the thread
-    // lets go, so no wake() can follow.
+    // The wake pipe is closed here, when neither the object nor the thread is left, so that no wake() can write
+    // to a reused fd number.
     ~State() {
         if (wakeR >= 0) ::close(wakeR);
         if (wakeW >= 0) ::close(wakeW);
     }
 
-    // Writes one byte to the wake pipe to interrupt the thread's poll. Does
-    // nothing when there is no wake pipe.
+    /// Ends the channel thread's wait if it is in one, and otherwise makes sure that its next wait does not miss what
+    /// the caller has just queued or set under `m`. Does nothing when there is no wake pipe.
     void wake() {
         if (wakeW < 0) return;
         char b = 1;
         ssize_t r;
         do { r = ::write(wakeW, &b, 1); } while (r < 0 && errno == EINTR);
-        // EAGAIN: the pipe already holds a wake byte; fine.
+        // EAGAIN needs no handling: a full pipe already holds a wake byte.
     }
 
-    // Reads the wake pipe until it is empty. Channel thread.
+    /// Empties the wake pipe, so that the next wait can block. Channel thread.
     void drainWake() {
         char buf[64];
         ssize_t r;
@@ -651,15 +672,17 @@ fail:
 
 namespace {
 
+/// The shared state, named here so that the functions below can use it.
 using State = FdChannel::State;
 
-// The largest number of bytes one Read result carries.
+/// The largest number of bytes one Read result carries.
 constexpr size_t kMaxReadChunk = 1u << 20;
 
-// Makes one read call for the oldest read request and posts its result,
-// unless the call would block, in which case the request stays queued. With
-// the read limit used up it posts EOF without reading. `buf` is a scratch
-// buffer kept across calls. Channel thread.
+/// Makes one read call for the oldest read request and posts its result, unless the call reports that it would block,
+/// in which case the request stays queued. With the read limit used up it posts EOF without reading.
+///
+/// A read must be queued. `buf` is scratch space, grown as needed and kept between calls to save allocating. Channel
+/// thread, without the lock.
 void doRead(State& st, std::vector<char>& buf) {
     uint64_t token;
     size_t maxBytes;
@@ -676,7 +699,7 @@ void doRead(State& st, std::vector<char>& buf) {
 
     ssize_t r = 0;
     int e = 0;
-    if (maxBytes > 0) {   // 0 only when the read limit is used up: EOF
+    if (maxBytes > 0) {   // 0 only when the read limit is used up; `r` stays 0, which is EOF
         do { r = ::read(st.fd, buf.data(), maxBytes); } while (r < 0 && errno == EINTR);
         e = errno;
         if (r < 0 && (e == EAGAIN || e == EWOULDBLOCK)) return;   // spurious: poll again
@@ -697,17 +720,19 @@ void doRead(State& st, std::vector<char>& buf) {
     postChannelResult(std::move(res));
 }
 
-// Makes one write call for the oldest write request. Posts its result once
-// all its bytes are written or the call fails; otherwise records the progress
-// and leaves it queued. Channel thread.
+/// Makes one write call for the oldest write request, and none if it is empty. Posts its result once all its bytes
+/// are written or a call fails; otherwise records the progress and leaves it queued. A call that reports that it
+/// would block counts as no progress, not as a failure.
+///
+/// A write must be queued. Channel thread, without the lock.
 void doWrite(State& st) {
     uint64_t token;
     const char* data;
     size_t len, off;
     {
         std::lock_guard<std::mutex> lk(st.m);
-        // Element references survive push_back on a deque; only this thread
-        // pops, so `data` stays valid until we pop below.
+        // Only this thread pops writes, and a push_back on a deque moves no element, so `data` stays valid until
+        // the pop below.
         auto& w = st.writes.front();
         token = w.token;
         data = w.bytes.data();
@@ -717,11 +742,13 @@ void doWrite(State& st) {
     int err = 0;
     if (off < len) {
         size_t chunk = len - off;
-        // At most PIPE_BUF per POLLOUT: keeps a pipe write from blocking.
+        // A pipe that polls writable has room for PIPE_BUF bytes, so a write no larger does not block, unless
+        // another writer fills the pipe first.
         if (!st.regular && chunk > PIPE_BUF) chunk = PIPE_BUF;
         ssize_t r;
         if (st.socket) {
-            // Per call, so nothing shared with another holder of the socket changes (FD-03).
+            // Non-blocking for this call only: O_NONBLOCK would change the socket for every other holder of its
+            // open file description.
             int flags = MSG_DONTWAIT;
 #ifdef MSG_NOSIGNAL
             flags |= MSG_NOSIGNAL;
@@ -756,7 +783,8 @@ void doWrite(State& st) {
     postChannelResult(std::move(res));
 }
 
-// Answers every queued read and write with `err`.
+/// Answers every queued read and write with `err`, and `written` 0 even for a write already partly done. The channel
+/// goes on accepting requests. Channel thread, without the lock.
 void failPending(State& st, int err) {
     std::deque<State::ReadReq> reads;
     std::deque<State::WriteReq> writes;
@@ -769,10 +797,12 @@ void failPending(State& st, int err) {
     for (auto& w : writes) postSimple(st.chanId, w.token, ChannelResult::Op::Write, err);
 }
 
-// Does what poll(pfd, n, -1) does, for POLLIN and POLLOUT only, by way of
-// select(). Every fd in `pfd` must be below FD_SETSIZE. The channel thread
-// switches to this when poll() answers POLLNVAL for an fd that is open, as
-// macOS poll() does for some character devices.
+/// Waits, without a time limit, until one of the `n` entries of `pfd` is ready, and sets their `revents`, as `poll`
+/// does but by way of `select`. Returns a positive number when something is ready, or -1 with `errno` set.
+///
+/// It exists for fds that are open but that `poll` answers with `POLLNVAL`, as macOS does for some character devices.
+/// Only `POLLIN` and `POLLOUT` are reported: a closed fd makes the call fail with `EBADF`. An entry with a negative fd
+/// is ignored. Every other fd must be below `FD_SETSIZE`.
 int selectAsPoll(struct pollfd* pfd, int n) {
     fd_set rd, wr;
     FD_ZERO(&rd);
@@ -795,16 +825,15 @@ int selectAsPoll(struct pollfd* pfd, int n) {
     return r;
 }
 
-// Returns whether `fd` is not an open descriptor (fcntl fails with EBADF).
+/// Returns whether `fd` is not an open descriptor. A number that was closed and then reused counts as open.
 bool fdClosed(int fd) { return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF; }
 
-// Drops the channel's fd after it was found closed behind the channel's back, so the thread never touches the
-// number again. Channel thread.
+/// Drops the channel's fd after it was found closed behind the channel's back, so that the number, which may already
+/// name another file, is never used again: not polled, read, written, truncated, synced or closed. Channel thread.
 void forgetFd(State& st) { st.fd.store(-1, std::memory_order_relaxed); }
 
-// The channel thread's body. Serves requests until `stop`, or until a close
-// is requested and no write is queued, then finishes the channel as
-// FdChannel::close and FdChannel::shutdown describe.
+/// Serves requests until `stop`, or until a close is requested and no write is queued, then finishes the channel. The
+/// body of the channel thread.
 void channelThread(std::shared_ptr<State> sp) {
     State& st = *sp;
     std::vector<char> buf;
@@ -818,11 +847,11 @@ void channelThread(std::shared_ptr<State> sp) {
             wantWrite = !st.writes.empty();
         }
         const int fd = st.fd.load(std::memory_order_relaxed);
-        if (fd < 0 && (wantRead || wantWrite)) {   // closed behind our back: nothing can be served
+        if (fd < 0 && (wantRead || wantWrite)) {   // found closed earlier, or never valid
             failPending(st, EBADF);
             continue;
         }
-        if (wantRead && st.readRemaining == 0) {   // read limit used up: EOF now
+        if (wantRead && st.readRemaining == 0) {   // read limit used up: EOF needs no readiness
             doRead(st, buf);
             continue;
         }
@@ -847,24 +876,22 @@ void channelThread(std::shared_ptr<State> sp) {
         short rev = pfd[0].revents;
         if (rev & POLLNVAL) {
             if (fdClosed(fd)) {
-                // Closed behind our back. The number is no longer ours and may already name another file, so it
-                // is never used again: not polled, read, written, truncated, synced or closed (FD-01).
                 forgetFd(st);
                 failPending(st, EBADF);
                 continue;
             }
             if (!st.useSelect && fd < FD_SETSIZE && st.wakeR < FD_SETSIZE) {
-                st.useSelect = true;   // open, but not pollable (macOS devices)
+                st.useSelect = true;   // open, but `poll` rejects it
                 continue;
             }
-            failPending(st, ENOTSUP);   // open, but neither poll nor select can wait on it (FD-05)
+            failPending(st, ENOTSUP);   // open, but neither poll nor select can wait on it
             continue;
         }
         if (wantRead && (rev & (POLLIN | POLLHUP | POLLERR))) doRead(st, buf);
         if (wantWrite && (rev & (POLLOUT | POLLHUP | POLLERR))) doWrite(st);
     }
 
-    // Finish: cancel what is left, close the fd (never 0–2), report the close.
+    // Finish the channel.
     std::deque<State::ReadReq> reads;
     std::deque<State::WriteReq> writes;
     bool closeRequested;
@@ -880,7 +907,7 @@ void channelThread(std::shared_ptr<State> sp) {
     for (auto& r : reads) postSimple(st.chanId, r.token, ChannelResult::Op::Read, ECANCELED);
     for (auto& w : writes) postSimple(st.chanId, w.token, ChannelResult::Op::Write, ECANCELED);
     int closeErr = 0;
-    const int fd = st.fd.load(std::memory_order_relaxed);   // -1 if it was closed behind our back
+    const int fd = st.fd.load(std::memory_order_relaxed);   // -1 if it was found closed
     if (closeRequested && st.truncateOnClose && fd > 2) {
         off_t pos = ::lseek(fd, 0, SEEK_CUR);
         int rc;
@@ -894,7 +921,8 @@ void channelThread(std::shared_ptr<State> sp) {
         if (rc != 0 && closeErr == 0) closeErr = errno;
     }
     if (fd > 2) {
-        // No retry on EINTR: the fd is released either way on Linux/macOS.
+        // EINTR is neither retried nor reported: Linux and macOS release the fd all the same, and a second close
+        // could hit a reused number.
         if (::close(fd) != 0 && errno != EINTR && closeErr == 0) closeErr = errno;
     }
     if (closeRequested) postSimple(st.chanId, closeToken, ChannelResult::Op::Close, closeErr);
@@ -913,9 +941,8 @@ FdChannel::FdChannel(int fd, FdChannelOptions opts) : st_(std::make_shared<State
         st_->regular = S_ISREG(sb.st_mode);
         st_->socket = S_ISSOCK(sb.st_mode);
     }
-    // A pipe or terminal whose open file description is the channel's alone is made non-blocking, so a write
-    // never blocks the thread past its wake pipe (FD-03); an inherited one is left as it is, since the flag would
-    // reach every other holder of the description.
+    // Needed although writes wait for readiness: a terminal can poll writable with less room than a PIPE_BUF write
+    // needs, and a write that blocked would keep the thread from seeing its wake pipe.
     if (opts.nonBlocking && fd > 2 && !st_->regular && !st_->socket) {
         int fl = ::fcntl(fd, F_GETFL);
         if (fl >= 0 && !(fl & O_NONBLOCK)) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -933,7 +960,7 @@ FdChannel::FdChannel(int fd, FdChannelOptions opts) : st_(std::make_shared<State
             e = se.code().value() ? se.code().value() : EAGAIN;
         }
     }
-    // No thread will ever run, so the fd is closed here.
+    // No thread will ever run, so the fd is closed here, and `State` needs no lock.
     st_->finished = true;
     st_->deadErr = e;
     if (fd > 2) ::close(fd);
@@ -945,7 +972,7 @@ FdChannel::~FdChannel() {
         std::lock_guard<std::mutex> lk(st_->m);
         closing = st_->closeRequested || st_->finished || st_->stop;
     }
-    if (!closing) shutdown();   // otherwise the thread finishes on its own
+    if (!closing) shutdown();   // otherwise the channel finishes on its own
 }
 
 void FdChannel::requestRead(uint64_t token, size_t maxBytes) {

@@ -15,23 +15,22 @@ by its _capture signature_ when that is not empty. The _widened key_ is the
 `toComparableMonoType` string of the spec's type with every arrow annotation
 replaced by top (`LTop`), the widened annotation that does not restrict which
 function values flow, as `Mono.widenSets` does, recorded when the spec is
-created. The capture signature (plans/lss-capture-qualified-members.md) names
-the lambda sets of the function values the lambda's body uses without binding
-them. Two specs whose types differ only in annotations the lambda does not
-capture therefore key it alike, while specs whose types differ in layout, or in
-the set of a function the lambda captures, key it differently. The exception
-is a spec whose demand already carries a different id for that lambda: that id
-is reused and recorded as tied, which blocks it. A spec with no recorded
-widened key has its `SpecId` in that position instead, which the solver counts
-as a _fallback_. A non-zero _instance tag_, which distinguishes the instances
-of a let-bound function translated more than once, adds `|#<tag>` to the end
-of the family key.
+created. The capture signature names the lambda sets of the function values
+the lambda's body uses without binding them. Two specs whose types differ only
+in annotations the lambda does not capture therefore key it alike, while specs
+whose types differ in layout, or in the set of a function the lambda captures,
+key it differently. The exception is a spec whose demand already carries a
+different id for that lambda: that id is reused and recorded as tied, which
+blocks it. A spec with no recorded widened key has its `SpecId` in that
+position instead, which the solver counts as a _fallback_. A non-zero
+_instance tag_, which distinguishes the instances of a let-bound function
+translated more than once, adds `|#<tag>` to the end of the family key.
 
 Three pipeline fixtures run the solver engine with its lambda-set report on,
 through `TestLogic.TestPipeline.runSolverMonoWithReport`, and read counters
-from the report's `layoutQual` line: `fallback`, mints keyed by a `SpecId`, and
-`capQual`, mints whose key carries a capture signature. They also read the
-closure member ids in each spec's body directly.
+from the report's `layoutQual` line: `fallback`, mints keyed by a `SpecId`,
+and `capQual`, first mints in a spec whose key carries a capture signature.
+They also read the closure member ids in each spec's body directly.
 
 The _spiral_ fixture is `loop n f`, which calls itself, outside tail
 position, with a new lambda wrapping `f`, and `testValue`, which calls
@@ -66,9 +65,9 @@ The tests establish:
     which has none.
   - With instance tag 513 the key ends in `|#513`, and tags 0, 1, 2 and 513
     give four different keys.
-  - `Engine.mixTag 0 1` differs from `mixTag (mixTag 0 1) 1`: ordinal 1
-    under the tags the engine gives enclosing instances 0 and 1 (ordinal 0
-    keeps the enclosing tag, 0 at top level) gives two tags. `mixTag 0 0`
+  - `Engine.mixTag 0 1` differs from `mixTag (mixTag 0 1) 1`: the engine
+    tags instances 0 and 1 of an outermost let-bound function 0 and
+    `mixTag 0 1`, and ordinal 1 inside each gets its own tag. `mixTag 0 0`
     is not 0, the tag that means no instance.
   - Interning one key twice with `Engine.internMemberKey` gives the same id
     and leaves the next free id unchanged.
@@ -81,8 +80,9 @@ The tests establish:
   - The split fixture with a budget of one spec per global
     (`maxSpecsPerGlobal = 1`), past which a global's new specs are keyed by
     their widened type, still gives the inner lambda two ids and `applyHof`
-    two specs: a spec past the budget stores the demand's type, sets
-    included, and the two `applyHof` specs' stored types never converge.
+    two specs: a spec created past the budget still stores the demand's type
+    with its sets, so the stored types of the two `applyHof` specs stay
+    different and the specs are not merged.
   - The non-capturing split fixture gives two specs of `mid2` and one of
     `applyHof`, both `mid2` specs carrying the same two closure member ids.
   - The spiral fixture's report counts 3 source lambdas on its `members:`
@@ -263,8 +263,8 @@ purePins =
                 )
     , Test.test "mixTag: composition, not overwrite — the same ordinal under different outer tags differs" <|
         \() ->
-            -- Ordinal 0 keeps the enclosing tag, so the engine's outer tags
-            -- for instances 0 and 1 are 0 and `mixTag 0 1`.
+            -- With no enclosing instance, the engine's tags for instances 0
+            -- and 1 are 0 and `mixTag 0 1`.
             Expect.notEqual (Engine.mixTag 0 1) (Engine.mixTag (Engine.mixTag 0 1) 1)
     , Test.test "mixTag: a leading ordinal 0 is not absorbed into the no-instance sentinel" <|
         \() ->
@@ -301,9 +301,9 @@ purePins =
     ]
 
 
-{-| Returns, for each spec of the global named `name` that has a node, the
-member ids carried by the closures in its body, nested closures included, in
-no particular order. A closure with no member id is left out.
+{-| Returns, for each spec of the global named `name` whose node is a
+`MonoDefine` or a `MonoTailFunc`, the member ids carried by the closures in its
+body, nested closures included, in no particular order. A closure with no member id is left out.
 -}
 closureMembersPerSpec : String -> { r | registry : Mono.SpecializationRegistry, nodes : Array.Array (Maybe Mono.MonoNode) } -> List (List Int)
 closureMembersPerSpec name g =
@@ -353,8 +353,8 @@ closureMembersIn expr =
 
 
 {-| Passes when there are `count` lists in `perSpec`, each holding two
-distinct member ids, and all of them are equal as sets. Each spec of the
-fixtures here holds two closures with member ids, the definition's own root
+distinct member ids, and all of them are equal as sets. Each spec of `loop`
+and of `mid2` holds two closures with member ids, the definition's own root
 lambda and the inner lambda, so this says that every spec minted both under
 the same ids.
 -}
@@ -379,7 +379,7 @@ expectSameMembers count perSpec =
 
 {-| Passes when there are `count` lists in `perSpec`, each holding two distinct
 member ids, exactly one id is carried by every spec, and the other ids are all
-different. Each spec of the split fixtures holds two closures with member ids,
+different. Each spec of `mid` holds two closures with member ids,
 the definition's own root lambda, whose `g|` id is the same in every spec, and
 the inner lambda, so this says that every spec minted the inner lambda under
 its own id.
@@ -431,8 +431,9 @@ expectSplitInner count perSpec =
 
 
 {-| What the spiral test reads from one run of the spiral fixture: how many
-members the solver recorded as blocked, how many specs `loop` has, and the
-text of the lambda-set report, empty when the solver returned none.
+members the solver recorded as blocked, how many specs `loop` has, the closure
+member ids of each, and the text of the lambda-set report, empty when the solver
+returned none.
 -}
 type alias Facts =
     { blockedCount : Int
@@ -443,9 +444,9 @@ type alias Facts =
 
 
 {-| The facts of the spiral fixture monomorphized by the solver engine with
-the default lambda-set settings and the report on, or the pipeline's error.
-The default limits apply, and the default allows any number of specs per
-global.
+the default lambda-set settings, but no limit on the size of a set, and the report
+on, or the pipeline's error. The default limits apply, and the default allows any
+number of specs per global.
 -}
 runSpiral : Result String Facts
 runSpiral =
@@ -455,7 +456,7 @@ runSpiral =
     in
     Pipeline.runSolverMonoWithReport
         Config.defaultLimits
-        { defaults | enabled = True }
+        { defaults | enabled = True, maxSetSize = 0 }
         spiralModule
         |> Result.map
             (\( graph, maybeReport ) ->
@@ -537,11 +538,8 @@ leadingDigits s =
 -}
 spiralPins : List Test
 spiralPins =
-    [ -- plans/lss-capture-qualified-members.md §3.6: the second generation's inner lambda
-      -- captures `f` with the first generation's member in its set, so its key differs and
-      -- the mint ties to that member, which blocks it. Before capture signatures the two
-      -- generations shared one key and the equal-id bypass closed the spiral with nothing
-      -- blocked; the call through `f` was declined by the fingerprint fence instead.
+    [ -- The second spec's inner lambda captures `f` with the first spec's member in its set,
+      -- so its key differs, and the mint ties to that member, which blocks it.
       Test.test "the spiral closes by a μ-tie: one member blocked, at most three specs" <|
         \() ->
             case runSpiral of
@@ -559,8 +557,8 @@ spiralPins =
                                 Expect.fail ("spiral did not close: loopSpecs=" ++ String.fromInt x.loopSpecs)
                         , \x -> Expect.equal 0 (counterOf "fallback=" x.report)
 
-                        -- The tie gives the second generation's closure the
-                        -- first generation's id, so every spec of `loop`
+                        -- The tie gives the second spec's closure the
+                        -- first spec's id, so every spec of `loop`
                         -- carries the same two closure members.
                         , \x -> expectSameMembers x.loopSpecs x.loopInner
 
@@ -581,9 +579,10 @@ spiralPins =
 -- ====== 3. SPLIT-COLLAPSE PINS ======
 
 
-{-| What the split tests read from one run of the split fixture: the spec
+{-| What the split tests read from one run of a split fixture: the spec
 counts of `mid` and `applyHof`, the closure member ids of each `mid` spec,
-and the report text, empty when the solver returned none.
+and the report text, empty when the solver returned none. For the non-capturing
+fixture, `mid2` stands in place of `mid`.
 -}
 type alias SplitFacts =
     { midSpecs : Int
@@ -593,8 +592,7 @@ type alias SplitFacts =
     }
 
 
-{-| The spec counts of `mid` and `applyHof` and the report text for the
-split fixture under the default spec budget, which is unlimited, or the
+{-| The facts of the split fixture under the default spec budget, which is unlimited, or the
 pipeline's error.
 -}
 runSplit : Result String SplitFacts
@@ -603,13 +601,14 @@ runSplit =
 
 
 {-| Monomorphizes the split fixture with the solver engine and the report on,
-allowing `budget` specs per global, and returns the spec counts of `mid` and
-`applyHof` with the report text, or the pipeline's error.
+allowing `budget` specs per global, and returns the facts of the run, or the
+pipeline's error.
 
 A `budget` of 0 or less is unlimited. Past the budget, a new spec of a global
 is keyed by its widened type, but it records the same widened key as a spec
 created under the budget, so with a budget of 1 the two specs of `mid` still
-mint the inner lambda under one key.
+give the inner lambda one family key. Its capture signatures differ all the
+same.
 
 -}
 runSplitWithBudget : Int -> Result String SplitFacts
@@ -632,9 +631,8 @@ runSplitWithBudget budget =
             )
 
 
-{-| The spec counts of `mid2` and `applyHof` and the report text for the
-non-capturing split fixture under the default spec budget, or the pipeline's
-error.
+{-| The facts of the non-capturing split fixture under the default spec budget,
+or the pipeline's error.
 -}
 runSplitNoCapture : Result String SplitFacts
 runSplitNoCapture =
@@ -661,10 +659,9 @@ budget of one spec per global, and of the non-capturing split fixture.
 -}
 splitPins : List Test
 splitPins =
-    [ -- plans/lss-capture-qualified-members.md: this pin was "the PROPAGATED applyHof split
-      -- collapses to 1". The inner lambda captures `f`, whose set is {inc} in one spec of
-      -- `mid` and {dec} in the other, so its two copies are now two members, `applyHof` is
-      -- demanded once for each, and each copy of `applyHof` sees a one-member set.
+    [ -- The inner lambda captures `f`, whose set is {inc} in one spec of `mid` and {dec} in
+      -- the other, so its two copies are two members and `applyHof` is demanded once for each.
+      -- Each spec of `applyHof` is demanded with a one-member set on `g`.
       Test.test "mid's root split persists, and the inner lambda's capture splits applyHof" <|
         \() ->
             case runSplit of
@@ -685,11 +682,11 @@ splitPins =
                         , \x -> expectSplitInner 2 x.midInner
                         ]
                         f
-    , -- plans/lss-capture-qualified-members.md: this pin was "budget twins share ... ONE id".
-      -- `mid`'s second spec is past the budget, but its stored type still carries `f:{dec}`
+    , -- `mid`'s second spec is past the budget, but its stored type still carries `f:{dec}`
       -- (the registry stores the demand), so the inner lambda's ids differ. `applyHof`'s
-      -- second demand, past its budget, is keyed by its widened type and creates a second
-      -- spec, and the two stored types ({L1} and {L2}) never converge, so nothing merges them.
+      -- second demand, past its budget, is keyed by its widened type. The first spec is keyed
+      -- by its exact type, so the demand creates a second spec. The two stored types hold
+      -- different one-member sets and never converge, so nothing merges the specs.
       Test.test "budget twins: a capture that differs still splits past the budget" <|
         \() ->
             case runSplitWithBudget 1 of
@@ -703,10 +700,8 @@ splitPins =
                         , \x -> Expect.equal 2 x.hofSpecs
                         ]
                         f
-    , -- plans/lss-capture-qualified-members.md §5 step 1, T2: the sharing guard. The two
-      -- specs of `mid2` differ only in the set on `f`, which the inner lambda does not
-      -- capture, so the lambda keeps one id and `applyHof` keeps one spec, as before
-      -- capture signatures.
+    , -- The two specs of `mid2` differ only in the set on `f`, which the inner lambda does
+      -- not capture, so the lambda has one id and `applyHof` one spec.
       Test.test "a split the inner lambda does not capture still collapses applyHof to 1" <|
         \() ->
             case runSplitNoCapture of
@@ -788,9 +783,8 @@ spiralValueDef =
 The two calls of `mid` give its `f` arrow different member sets at the same
 layout, so `mid` has two specs, and each mints its own copy of the inner
 lambda. The two specs have equal widened keys, but the copies capture `f` with
-different sets, so their capture signatures differ and they get two ids
-(plans/lss-capture-qualified-members.md). `applyHof` is then demanded once for
-each id.
+different sets, so their capture signatures differ and they get two ids.
+`applyHof` is then demanded once for each id.
 
 -}
 splitModule : Src.Module
@@ -844,8 +838,8 @@ splitModule =
 
 The two calls of `mid2` give its `f` arrow different member sets, so `mid2` has
 two specs, but the inner lambda uses only `x`, an `Int`, so its capture
-signature is empty in both and it keeps one id: `applyHof` is demanded at one
-key (plans/lss-capture-qualified-members.md §5 step 1, T2).
+signature is empty in both and it has one id: `applyHof` is demanded at one
+key.
 
 -}
 splitNoCaptureModule : Src.Module

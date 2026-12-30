@@ -1,11 +1,10 @@
 module DynamicRawPrimitiveTest exposing (main)
 
-{-| A Dynamic holds an Int, Float or Char raw (HEAP_092, plans/primitive-boxing-elimination.md
-step 6e): `Dynamic.from` of a primitive calls `Eco_Kernel_Dynamic_from_typed_Int`
-(`_Float`, `_Char`) with the value raw, `Dynamic.to` reads it back raw through
-`unsafeValue_Int` and its kin, and equality and `toString` read the payload by
-its kind. Nothing is boxed.
-
+{-| A `Dynamic` holds an Int, Float or Char raw, and boxing one on the way in or out would cost an
+allocation without changing any result. The program round-trips a value of each kind, compares two
+Dynamics of Ints and prints one, since equality and `toString` must read a raw payload by its kind.
+The checks are the values, that the compiler calls the raw variant of the `from` kernel for each
+kind, and that nothing is boxed.
 -}
 
 -- SKIP-JS: checks native raw payloads; under JavaScript Dynamic.to returns Err NotSupported
@@ -25,6 +24,8 @@ import System
 import Task
 
 
+{-| Logs the six results that the output checks expect, and returns 0.
+-}
 report : () -> Int
 report () =
     let

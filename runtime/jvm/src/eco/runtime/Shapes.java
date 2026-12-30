@@ -23,6 +23,7 @@ import eco.runtime.shape.RecordJ2O2;
 import eco.runtime.shape.RecordJO;
 import eco.runtime.shape.RecordJO3;
 import eco.runtime.shape.Tuple2CO;
+import eco.runtime.shape.Tuple2DO;
 import eco.runtime.shape.Tuple2JD;
 import eco.runtime.shape.Tuple2JJ;
 import eco.runtime.shape.Tuple2JO;
@@ -735,6 +736,14 @@ public final class Shapes {
     /** The pair {@code (a, b)} of a boxed value and a Float. */
     public static Tuple2 tuple2OD(Object a, double b) {
         return new Tuple2OD(a, b);
+    }
+
+    /** The pair {@code (a, b)} of a Float and a boxed value. */
+    public static Tuple2 tuple2DO(double a, Object b) {
+        if (StrCheck.MODE != 0) {
+            StrCheck.v(b);
+        }
+        return new Tuple2DO(a, b);
     }
 
     /** The pair {@code (a, b)} of a Char (code point) and a boxed value. */

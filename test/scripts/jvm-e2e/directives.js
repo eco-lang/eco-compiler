@@ -13,7 +13,7 @@
 //     regex, the rest literal; a malformed regex falls back to a substring search of the raw pattern;
 //   - the legacy `Expected output: "..."` block when a test has no CHECK line (extractExpectedOutput);
 //   - the process directives (EXIT, STDIN, STDIN-DELAY-MS, ENV, UNSETENV, RLIMIT-FSIZE, BOXES,
-//     XFAIL-BOXES, XFAIL-NATIVE, COMPILE-ERROR, TEXT-MLIR, JS-ONLY, LINUX-ONLY) at the start of a
+//     XFAIL-BOXES, XFAIL-NATIVE, COMPILE-ERROR, TEXT-MLIR, CONFIG, JS-ONLY, LINUX-ONLY) at the start of a
 //     line, with the C++ reader's validation (a malformed value is an error).
 // JVM-specific:
 //   - `-- SKIP-JVM: <reason>` skips the test on the JVM; the reason is mandatory.
@@ -405,6 +405,7 @@ const KNOWN = {
     'BOXES': 'applied (box census agent; report-only unless --enforce-boxes)',
     'XFAIL-BOXES': 'applied (with BOXES)',
     'XFAIL-NATIVE': 'ignored (native only)', 'TEXT-MLIR': 'ignored (JIT only)',
+    'CONFIG': 'ignored (JIT only; the JVM runs have their own profile)',
     'CHECK-MODE': 'ignored (JIT dev-mode harness)',
     'SKIP-JS': 'ignored (JS runner)', 'SKIP-AOT': 'ignored (AOT runner)',
     'LEVEL-DEPENDENT': 'ignored (eco-run engine of the AOT runner)',

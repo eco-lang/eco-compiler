@@ -283,8 +283,9 @@ first result type differs from the return type of the PAP's target.
 
 The extend saturates when the remaining arity recorded for the PAP in
 `papInfoMap`, not the extend's own `remaining_arity`, is no more than the
-arguments it supplies: its operands after the first. An extend of an untracked PAP, one that leaves arguments remaining,
-and one whose target is not in `funcReturnTypeMap` give nothing.
+arguments it supplies: its operands after the first. An extend of an untracked
+PAP, one that leaves arguments remaining, and one whose target is not in
+`funcReturnTypeMap` give nothing.
 
 -}
 checkTypedPapExtend : Dict String MlirType -> Dict String PapInfo -> MlirOp -> Maybe Violation

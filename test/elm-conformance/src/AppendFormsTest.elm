@@ -1,10 +1,20 @@
 module AppendFormsTest exposing (main)
 
-{-| `++` on two Strings (plans/native-vs-js-gaps-2.md M3: two UTF-8 forms of at most 31 bytes together are
-joined into a leaf allocated inline): totals of 1 to 33 bytes around the cut, a short slice and a long one (a
-view) as operands, UTF-16 and empty operands, Strings decoded from Bytes, the results compared, measured and
-appended again, and 200,000 appends in a loop so that collections fall between them. Recorded from Elm on
-node.
+{-| `++` on two Strings, over the forms a String can take in memory.
+
+Two ASCII Strings held one byte to a character, of 1 to 31 bytes together, are joined inline by
+compiled native code, and any other pair goes to the runtime. A wrong cut between the two, or a form
+read as another, would give a String with wrong or missing characters. The rows are:
+
+  - `lengths` and `joined`: totals of 1 to 33 bytes, on both sides of that cut, and one long String
+    with an empty one;
+  - `forms`: operands that are short slices, one of them cut from a longer slice, Strings decoded
+    from Bytes, and empty Strings, some of the results appended to again;
+  - `codes`: operands that are not ASCII, printed as code points;
+  - `equal`: results compared with the same text made another way, and one unequal pair;
+  - `loop`: 200,000 rounds of appends, so that collections fall between them.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -19,29 +29,38 @@ import Bytes.Decode
 import Bytes.Encode
 
 
+{-| The 36 ASCII characters that `splitJoin` cuts its operands from.
+-}
 alphabet : String
 alphabet =
     "abcdefghijklmnopqrstuvwxyz0123456789"
 
 
+{-| Returns `s` after encoding it to Bytes and decoding it again, or `"?"` if that fails.
+-}
 decoded : String -> String
 decoded s =
     Bytes.Decode.decode (Bytes.Decode.string (Bytes.Encode.getStringWidth s)) (Bytes.Encode.encode (Bytes.Encode.string s))
         |> Maybe.withDefault "?"
 
 
-{-| `alphabet`'s first `n` units split after `k`, joined again.
+{-| Returns the first `n` characters of `alphabet`, cut after `k` and joined again with `++`.
 -}
 splitJoin : Int -> Int -> String
 splitJoin n k =
     String.left k alphabet ++ String.slice k n alphabet
 
 
+{-| A String of 320 ASCII characters, too long for the inline join.
+-}
 long : String
 long =
     String.repeat 40 "abcdefgh"
 
 
+{-| Returns the number of rounds from `i` up to 200,000, added to `count`, and a checksum of the
+lengths of the Strings each round appends, added to `sum`.
+-}
 loop : Int -> Int -> Int -> ( Int, Int )
 loop i count sum =
     if i >= 200000 then

@@ -1,94 +1,90 @@
 module Compiler.GenerateMlir.KernelAbiTest exposing (suite)
 
-{-| Tests that pin the C symbol and the MLIR argument and result types that
-`Compiler.GenerateMlir.KernelAbi.deriveKernelInstanceAbi` chooses for one use
-of a kernel function. Where the code generator routes a kernel call through
-`Compiler.GenerateMlir.Context.registerKernelInstance`, it declares and calls
-the kernel with that choice, so a change to it changes which C function
-generated code calls, or the MLIR type a value is passed to it in. These tests
-make such a change visible for the cases below.
+{-| Generated code usually calls a kernel, a function implemented outside Elm, by a
+symbol and with argument and result types that `Compiler.GenerateMlir.KernelAbi` chooses.
+A wrong choice calls the wrong function, or passes a value in a form the function
+does not expect. These tests pin the choice for the cases below.
 
-A use of a kernel is described by a key: a prefix (`"Elm"` for elm/core
-kernels, `"Eco"` for `Eco.Kernel.*` ones), the kernel's home module and name,
-and the monomorphic types of its arguments and result. The symbol is
-`<prefix>_Kernel_<home>_<name>`, with an `_Int`, `_Float` or `_Char` suffix for
-the combinations of kernel and argument types that
-`Compiler.GenerateMlir.KernelAbi` lists. The unsuffixed form is called here
-the boxed root symbol. The ABI type of each argument and of the result is its
-MLIR type at the kernel boundary: `i64` for `Int`, `f64` for `Float`, `i32`
-for `Char`, and `!eco.value` for every other type these tests use, as
-`Compiler.GenerateMlir.Types.monoTypeToAbi` gives it. An argument or result
-passed as `!eco.value` is called boxed here, and one passed as `i64`, `f64` or
-`i32` unboxed.
+A use of a kernel is described by a key: a prefix (`"Elm"` for `Elm.Kernel.*`,
+`"Eco"` for `Eco.Kernel.*`), the kernel's home module and name, and the
+monomorphic types of its arguments and result. `deriveKernelInstanceAbi` turns the
+key into a symbol and the MLIR types used at the call, the _ABI types_. The symbol is
+`<prefix>_Kernel_<home>_<name>`, called the root symbol here, with a suffix such as
+`_Int` added when a variant of the kernel is chosen. An ABI type is `i64` for `Int`,
+`f64` for `Float`, `i32` for `Char`, and `!eco.value` for the other types whose ABI
+type these tests check. A value passed as `!eco.value` is called boxed here, and one
+passed as `i64`, `f64` or `i32` unboxed.
 
-The fixture is hand-built keys; nothing is compiled. Where a kernel takes or
-returns an array or another value whose type does not matter to the test,
-`Mono.MUnit` stands in for it, and the tests rely only on its ABI type being
-`!eco.value`. Expected results compare the whole returned record, except in
-the one test that checks only the symbol.
+`callInstanceResultType` and `callInstanceArgTypes` decide which types go into the
+key of a call, given the types in the kernel's own type and those at the call.
 
-What the tests establish:
+The fixture is hand-built keys; nothing is compiled. `Mono.MUnit` often stands in for
+an array, a function or another value whose exact type does not matter to the test,
+since its ABI type is `!eco.value` too. In the first list below a test compares the
+whole result, symbol and ABI types, unless the entry says that it checks the symbol
+only.
+
+What the tests of `deriveKernelInstanceAbi` establish:
 
   - `Utils.compare` at two `Int`s, two `Float`s or two `Char`s gets the `_Int`,
     `_Float` or `_Char` symbol with both arguments unboxed, and at two
-    `String`s or two `List Int`s gets the boxed root symbol with both
-    arguments boxed. Its `Order` result is boxed in every case.
+    `String`s or two `List Int`s gets the root symbol with both arguments
+    boxed. Its `Order` result is boxed in all five cases.
   - `Utils.equal` at two `Int`s gets `_Int` with `i64` arguments and a boxed
-    `Bool` result; at two `String`s it gets the boxed root symbol and every
-    type boxed.
+    `Bool` result; at two `String`s it gets the root symbol, all boxed.
   - `JsArray.appendN` with an `Int` first argument gets `_Int`, with that
     argument `i64` and the other two boxed.
-  - `Utils.append` at two `String`s gets the boxed root symbol, every type
-    boxed.
+  - `Utils.append` at two `String`s gets the root symbol, all boxed.
   - `List.cons` with an `Int` head gets `_Int`, with the head `i64` and the
-    `List Int` tail boxed; with a `String` head it gets the boxed root symbol.
+    `List Int` tail boxed; with a `String` head it gets the root symbol, all
+    boxed.
   - `String.fromNumber` and `Json.wrap` at an `Int` get `_Int` with an `i64`
     argument and a boxed result.
   - `JsArray.unsafeSet` with a `Float` element gets `_Float`, with the `Int`
     index `i64` and the element `f64`; with a `String` element it gets the
-    boxed root symbol but the index is still `i64`.
+    root symbol but the index is still `i64`.
   - `Basics.add`, `sub`, `mul` and `pow` at two `Int`s or two `Float`s get the
-    `_Int` or `_Float` symbol, and, since their result type is `Int` or
-    `Float`, the result is `i64` or `f64` too.
-  - `Basics.modBy` at two `Int`s keeps the unsuffixed symbol while its
-    arguments and result are all `i64`.
-  - With prefix `"Eco"`, `MVar.put` at an `Int` and a `()` gets the symbol
-    `Eco_Kernel_MVar_put`; only the symbol is checked.
-  - `JsArray.map`, `initialize`, `indexedMap` and `initializeFromList` take
-    the element suffix from their result: an array of `Int`, `Float` or
-    `Char` (for `initializeFromList`, the pair's array) gives `map_Int`,
-    `initialize_Int_Float`, `indexedMap_Int_Char` or
-    `initializeFromList_Int_Int`, and a boxed element keeps `map` or
-    `initialize_Int`. `callInstanceResultType` keys those four by the call's
-    own result type, and every other kernel by its ABI result type.
-  - `List.map2` to `map5` take the element suffix from the list they return:
-    a `List Int` gives `map2_Int`, a `List Char` `map5_Char`, and a `List
-    String` keeps `map3`; `callInstanceResultType` keys them by the call's own
-    result type too.
+    `_Int` or `_Float` symbol, with arguments and result `i64` or `f64`.
+  - `Basics.modBy` at two `Int`s keeps the root symbol while its arguments and
+    result are all `i64`.
   - `MVar.put` with prefix `"Eco"`, an `Int` first argument and an `Int`,
     `Float` or `Char` value gets the `_Int`, `_Float` or `_Char` symbol, with
-    the first argument `i64` and the value unboxed; with a `String` value it
-    gets `Eco_Kernel_MVar_put`, the first argument still `i64`.
-  - `Crash.crash` (prefix `"Eco"`) at an `Int`, `Float` or `Char` result gets
-    `_Int`, `_Float` or `_Char` with that result unboxed and the message
-    boxed; at a `String` result it keeps the root symbol.
-    `callInstanceResultType` keys `crash` by the call's result when the ABI
-    result is a boxed type variable and the call's is a primitive, and keeps
-    the ABI result otherwise (plans/primitive-boxing-elimination.md step 2).
-  - `callInstanceArgTypes` refines `Scheduler.succeed`'s boxed type-variable
-    parameter to the call's `Int`, so the call selects `succeed_Int`; it
-    leaves a `String` argument, `List.map2` (whose variants share the root's
-    ABI) and `Basics.add` (a `number` variable, not a boxed one) unchanged
-    (step 3).
+    the first argument `i64` and the value unboxed. With a `String` value it
+    gets the root symbol, the first argument still `i64`. With a `()` value
+    only the symbol is checked, `Eco_Kernel_MVar_put`.
+  - The `JsArray` functions that build an array take a suffix from its element
+    type: `map` gets `map_Int` for an array of `Int`, and `initialize` gets
+    `initialize_Int_Float` for one of `Float`. By symbol only, `indexedMap` gets
+    `indexedMap_Int_Char` for one of `Char`, `initializeFromList` gets
+    `initializeFromList_Int_Int` for a pair whose array is of `Int`, `map` keeps
+    the root symbol for an array of `String`, and `initialize` gets
+    `initialize_Int` when its result type is not an array of a primitive.
+  - `List.map2` gets `map2_Int` when it returns a `List Int`, all boxed. By symbol
+    only, `map5` gets `map5_Char` for a `List Char` and `map3` keeps the root
+    symbol for a `List String`.
+  - `Scheduler.succeed` at an `Int`, `Scheduler.fail` at a `Char` and
+    `Json.succeed` at a `Float` get the variant for that type, with the argument
+    unboxed and the result boxed. By symbol only, `Json.decodeNull` at an `Int`
+    gets `_Int` and `Json.succeed` at a `String` the root symbol.
+  - `Crash.crash`, with prefix `"Eco"`, at an `Int`, `Float` or `Char` result
+    gets `_Int`, `_Float` or `_Char` with that result unboxed and the message
+    boxed; at a `String` result it keeps the root symbol, all boxed.
 
-Among what is not tested: `Utils.notEqual`, `lt`, `le`, `gt` and `ge`;
-`Utils.equal` at `Float` or `Char`; `String.fromNumber`, `Json.wrap` and
-`List.cons` at `Float` or `Char`; `JsArray.singleton`, `push`, `unsafeGet`
-and `slice`; a `number` type
-variable, which `monoTypeToAbi` makes `i64`; a key whose prefix is not the
-kernel's own, such as `MVar.put` with prefix `"Elm"`; and the compile-time
-crash for an argument or result whose ABI type does not match its primitive
-type.
+What the tests of the two functions for the types of a call establish:
+
+  - `callInstanceResultType` returns the call's result type for `JsArray.map`
+    and `List.map4`, and for `Crash.crash` when the kernel's result is a boxed
+    type variable and the call's is an `Int`. It returns the kernel's result
+    type for `Crash.crash` at a `String`, and for `Debug.log`.
+  - `callInstanceArgTypes` replaces the boxed type variable that
+    `Scheduler.succeed` takes by the call's `Int`, and the key with that type gets
+    `succeed_Int` with an `i64` argument. It returns the key's own argument types
+    for `Scheduler.succeed` given a `String`, for `List.map2`, whose variants take
+    boxed arguments, and for `Basics.add` at a `number` variable.
+
+Among what is not tested: `Utils.notEqual`, `lt`, `le`, `gt` and `ge`; `JsArray.push`,
+`unsafeGet` and `slice`; `Debug.todo`; the `Platform`, `FNV`, `Stream` and `Dynamic`
+kernels that have variants; and whether the runtime defines the symbols.
 
 -}
 
@@ -103,8 +99,8 @@ import Test exposing (Test, describe, test)
 
 
 {-| The kernel ABI tests, in groups by the kernels they cover. The outer label
-names `Compiler.Monomorphize.KernelAbi`, but every test calls
-`Compiler.GenerateMlir.KernelAbi.deriveKernelInstanceAbi`.
+names `Compiler.Monomorphize.KernelAbi`, but the module under test is
+`Compiler.GenerateMlir.KernelAbi`.
 -}
 suite : Test
 suite =
@@ -730,8 +726,8 @@ utilsCompareKey args =
     }
 
 
-{-| Builds the key for the one-argument kernel `home.name` (a Task or decoder
-constructor), at the payload type `payload`, with a boxed result.
+{-| Builds the key for the one-argument kernel `home.name`, which makes a Task or a
+decoder, at the payload type `payload`, with a boxed result.
 -}
 payloadKey : String -> String -> Mono.MonoType -> KernelAbi.KernelInstanceKey
 payloadKey home name payload =
@@ -756,7 +752,8 @@ crashKey result =
     }
 
 
-{-| A boxed type variable (`CEcoValue`), as a kernel's ABI keeps one.
+{-| A boxed type variable (`CEcoValue`), as a kernel's own type can have where a
+call has a concrete type.
 -}
 boxedVar : Mono.MonoType
 boxedVar =
@@ -872,7 +869,7 @@ ecoFloat =
     Mlir.F64
 
 
-{-| The ABI type of a `Char`, a 16-bit integer.
+{-| The ABI type of a `Char`, a 32-bit integer.
 -}
 ecoChar : Mlir.MlirType
 ecoChar =

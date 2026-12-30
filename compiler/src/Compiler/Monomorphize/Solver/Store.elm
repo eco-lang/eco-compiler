@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.Store exposing
     ( loadType, unifyStep, zonkToMono
     , rezonkSettled
-    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
     )
 
 {-| The solver engine specializes a definition by unifying types in a union-find
@@ -10,31 +10,33 @@ languages: canonical types (`Can.Type MVarId`) and monomorphic types
 (`Mono.MonoType`).
 
 A _Point_ is one union-find variable in the store. Its content is a type
-structure, a type variable (flexible or rigid, and possibly constrained to a
-super class such as `number`), or the content of a lambda set. The engine gives
-each work item a store of its own (`Engine.resetItem`), so every Point, and
-every memo that names Points, belongs to the current item only.
+structure, a type variable (possibly constrained to a super class such as
+`number`), or the content of a lambda set. Each work item starts with an empty
+store (`Engine.resetItem`), and some steps within an item run in a scratch store
+(`Engine.withScratchStore`). A Point, or a memo that names Points, means nothing
+outside the store it was made in.
 
-The module does five things with the store.
+These are the module's main operations.
 
-_Load_ turns a canonical type into Points. Every occurrence of a type variable
-maps through the item's memo to one Point, within one load and across the item's
-shared loads, so unifying any occurrence with a concrete type concretizes all of
-them. Loading `number -> number -> number` and unifying one argument with `Int`
-makes the whole type `Int -> Int -> Int`; this is how a demanded type propagates
+_Load_ turns a canonical type into Points. The occurrences of a type variable
+map through the item's memo to one Point, within one load and across the item's
+shared loads, so unifying one occurrence with a concrete type concretizes them
+all. (An alias's own parameters are bound anew at each use of the alias.)
+Loading `number -> number -> number` and unifying one argument with `Int` makes
+the whole type `Int -> Int -> Int`; this is how a demanded type propagates
 through a definition. An _isolated_ load starts from an empty memo instead and
 so gives a fresh instantiation, as for one call site of a polymorphic function.
 
-_Encode_ turns a demanded `MonoType` into fresh Points, which can then be
-unified with a loaded type.
+_Encode_ turns a `MonoType` into fresh Points, which can then be unified with a
+loaded type.
 
-_Unify_ merges two Points, using the type checker's own `Compiler.Type.Unify`.
-The store is an immutable value, so a caller that wants to undo a failed attempt
-keeps the store it had before and puts it back.
+_Unify_ makes two Points stand for one type, using the type checker's own
+`Compiler.Type.Unify`. The store is an immutable value, so a caller that wants
+to undo a failed attempt keeps the store it had before and puts it back.
 
-_Zonk_ reads a Point back as a `MonoType`. A type variable that is still
-unresolved is a _residual_ and reads back as `MVar id CNumber` or `MVar id
-CEcoValue`; zonk never chooses a default type for it.
+_Zonk_ reads a Point back as a `MonoType`. The Point of a type variable that is
+still unresolved is a _residual_. It reads back as an `MVar`, with the
+constraint `CNumber` or `CEcoValue`; zonk never chooses a default type for it.
 
 _Classify_ (`classifyDirect`) turns a canonical type straight into a `MonoType`,
 reading the store only for the type variables the item has bound.
@@ -46,22 +48,24 @@ member ids of the function values that can reach the arrow. A slot is unwritten
 (a bare flexible variable), ⊤ (anything may reach the arrow; a ⊤ carries a
 provenance code, its _kind_), an ascending member list, or members plus
 _deferred edges_ from other slots, which are followed when the slot is read.
-Writing ⊤ into every slot reachable from a type is _poisoning_. On readback a
-slot becomes `LSet` only when its member list is known to be complete: an
-unwritten slot, or one whose edges reach no members, becomes a set variable
-`LVar n`, and a set that may be incomplete becomes `LTop`. The order in which
-a load passes arrows, each contributing its slot whether minted or reused from
-the arrow memo, defines the _arrow ordinals_ that signature facts are indexed
-by.
+Writing ⊤ into the set slots of the arrows in a type is _poisoning_. `LSet` in a
+`MonoType` claims that the set is complete, so a slot does not always read back
+as the members it holds. An unwritten slot becomes a set variable `LVar n`, and
+so does one with edges that resolves to neither a member nor ⊤. Members found
+beside an edge from an unwritten slot may not be all of them, and read back as
+`LTop`. The order in which a load passes arrows, each contributing its slot
+whether minted or reused from the arrow memo, defines the _arrow ordinals_ that
+signature facts are indexed by.
 
 Much of the rest of the file is census code gated on `lss.report` or
-`lss.qCensus`: counters added to `lssStats` that describe how lambda sets were
+`lss.qCensus`: statistics added to `lssStats` that describe how lambda sets were
 written and read, and two replays (`rezonkSettled`, and `qShadowCensus` with
-`qInferenceCensus`) that discard the store they produce and keep only counters.
+`qInferenceCensus`) that discard the store they produce and keep only
+statistics.
 
 @docs loadType, unifyStep, zonkToMono
 @docs rezonkSettled
-@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
 
 -}
 
@@ -79,7 +83,6 @@ import Compiler.Type.State.IO as IO
 import Compiler.Type.Type as Type
 import Compiler.Type.Unify as Unify
 import Compiler.Type.UnionFind as UF
-import Data.BitSet as BitSet exposing (BitSet)
 import Dict
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
@@ -91,15 +94,14 @@ import Maybe.Extra as Maybe
 
 
 {-| The state a load threads in place of the whole engine state `S`: the store,
-the item's variable memo and reverse memo, and the per-item tables a load reads
-and extends. The load entries build one from `S` and write it back once.
+the variable memo and reverse memo, and the other tables a load uses. The load
+entries build one from `S` and write it back once.
 
 `memo` maps a type variable's `MVarId` key to its Point. `revMemo` is indexed by
-Point key and holds the first `MVarId` that minted each Point, which zonk uses
-to name a residual. An arrow is identified, in `arrowMemo` and `arrowOfSlot`, by
-the key of its `Arrow` id plus one. `isolatedVarPoints` is `Just` the item's
-`ItemAux.isolatedVarPoints` in an isolated load, which adds the key of every
-Point it mints for a type variable, and `Nothing` in a shared load.
+Point key and holds the `MVarId` that a Point was minted for, which zonk uses to
+name a residual, or `Nothing` for a Point that was not minted for a variable. An
+arrow is identified, in `arrowMemo` and `arrowOfSlot`, by the key of its `Arrow`
+id plus one.
 
 -}
 type alias LoadCtx =
@@ -114,7 +116,7 @@ type alias LoadCtx =
     , arrowOfSlot : Dict.Dict Int Int -- set slot Point key -> arrow key, for the census
     , groundLoads : Kv Engine.AliasKey Vars.FlatType -- ground alias instantiation -> root content of its first load in this store
     , aliasMemo : Kv Engine.AliasKey Engine.AliasVerdict -- the run's alias verdicts; read only here
-    , isolatedVarPoints : Maybe BitSet
+    , extVars : Dict.Dict Int TypeIds.MVarId -- the variables loaded as a record's extension
     }
 
 
@@ -135,19 +137,19 @@ sharedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
-    , isolatedVarPoints = Nothing
+    , extVars = s.itemAux.extVars
     }
 
 
 {-| Builds the context for an isolated load, a fresh instantiation: the variable
-memo and the arrow memo start empty.
+memo and the arrow memo start empty, and so do the extension variables, which are
+another definition's.
 
-The arrow memo must start empty because every call site of an annotated function
-loads the same annotation, with the same arrow ids; sharing the item's arrow
-memo would give all those call sites one lambda set. The census map and the
-ground-alias memo are the item's, since neither can join two call sites'
-variables or set slots. The Points minted for type variables are added to the
-item's `isolatedVarPoints`.
+The arrow memo must start empty because two call sites of an annotated function
+load the same annotation, with the same arrow ids; sharing the item's arrow memo
+would give an arrow one lambda set for all those call sites. The census map and
+the ground-alias memo are the item's, since neither can join two call sites'
+variables or set slots.
 
 -}
 isolatedLoadCtx : Engine.S -> LoadCtx
@@ -163,13 +165,13 @@ isolatedLoadCtx s =
     , arrowOfSlot = s.itemAux.arrowOfSlot
     , groundLoads = s.itemAux.groundLoads
     , aliasMemo = s.monoMemo.aliasMemo
-    , isolatedVarPoints = Just s.itemAux.isolatedVarPoints
+    , extVars = Dict.empty
     }
 
 
 {-| Writes a shared load's context back into `S`: the store, both memos, the
-arrow memo, the ground-alias memo and the census map, and adds the slots it
-minted to `lssStats.slotsMinted`.
+arrow memo, the ground-alias memo, the census map and the extension variables, and
+adds the slots it minted to `lssStats.slotsMinted`.
 -}
 writeBackShared : LoadCtx -> Engine.S -> Engine.S
 writeBackShared c s =
@@ -189,40 +191,27 @@ writeBackShared c s =
         aux =
             s1.itemAux
     in
-    { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot } }
+    { s1 | itemAux = { aux | arrowMemo = c.arrowMemo, groundLoads = c.groundLoads, arrowOfSlot = c.arrowOfSlot, extVars = c.extVars } }
 
 
-{-| Writes an isolated load's context back into `S`: the store, the reverse memo,
-the ground-alias memo and the Points minted for type variables
-(`ItemAux.isolatedVarPoints`), and adds the slots it minted to
+{-| Writes an isolated load's context back into `S`: the store, the reverse memo
+and the ground-alias memo, and adds the slots it minted to
 `lssStats.slotsMinted`. Neither the variable memo nor the arrow memo is written
 back. The census map is written back when the census is on.
 -}
 writeBackIsolated : LoadCtx -> Engine.S -> Engine.S
 writeBackIsolated c s =
     let
-        s0 =
-            case c.isolatedVarPoints of
-                Just points ->
-                    let
-                        aux0 =
-                            s.itemAux
-                    in
-                    { s | itemAux = { aux0 | isolatedVarPoints = points } }
-
-                Nothing ->
-                    s
-
         s1 =
             if c.slotsMinted == 0 then
-                { s0 | store = c.store, revMemo = c.revMemo }
+                { s | store = c.store, revMemo = c.revMemo }
 
             else
                 let
                     stats =
-                        s0.lssStats
+                        s.lssStats
                 in
-                { s0 | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
+                { s | store = c.store, revMemo = c.revMemo, lssStats = { stats | slotsMinted = stats.slotsMinted + c.slotsMinted } }
     in
     if c.censusOn then
         let
@@ -247,7 +236,7 @@ loadTypeS : Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
 loadTypeS canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (sharedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (sharedLoadCtx s)
     in
     ( v, writeBackShared c s )
 
@@ -260,8 +249,8 @@ loadType canType s =
 
 
 {-| Loads a canonical type as `loadTypeS` does, also returning the set slot of
-every arrow the load passed, in the order it passed them. The array is empty with LSS
-off.
+every arrow the load passed, in the order it passed them. The array is empty
+with LSS off.
 
 A slot's position in the array is its arrow ordinal, which signature facts in
 `Compiler.Monomorphize.Solver.LssInfer` are indexed by. The order is post-order: an
@@ -274,7 +263,7 @@ loadTypeWithArrows : Can.Type TypeIds.MVarId -> Engine.S -> ( ( Vars.Variable, A
 loadTypeWithArrows canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (sharedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (sharedLoadCtx s)
     in
     ( ( v, Array.fromList (List.reverse c.arrowSlots) ), writeBackShared c s )
 
@@ -287,7 +276,7 @@ loadTypeIsolatedWithArrows : Can.Type TypeIds.MVarId -> Engine.S -> ( ( Vars.Var
 loadTypeIsolatedWithArrows canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (isolatedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (isolatedLoadCtx s)
     in
     ( ( v, Array.fromList (List.reverse c.arrowSlots) ), writeBackIsolated c s )
 
@@ -302,9 +291,35 @@ loadTypeIsolated : Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engin
 loadTypeIsolated canType s =
     let
         ( v, c ) =
-            loadTypeC s.env.superStatic canType (isolatedLoadCtx s)
+            loadTypeC (Engine.classesFor canType s.env) canType (isolatedLoadCtx s)
     in
     ( v, writeBackIsolated c s )
+
+
+{-| Loads the type of a use of a let-bound function as `loadTypeIsolated` does, except that the
+type variables `shared` are the item's. Those are the ones of the function's own type that are not
+its own to choose, because they belong to an enclosing definition.
+-}
+loadTypeOfUse : List TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
+loadTypeOfUse shared canType s0 =
+    let
+        ( memo, s ) =
+            List.foldl
+                (\id ( acc, sx ) ->
+                    case loadTypeS (Can.TVar id) sx of
+                        ( v, sx1 ) ->
+                            ( Dict.insert (Engine.mvarIdKey id) v acc, sx1 )
+                )
+                ( Dict.empty, s0 )
+                shared
+
+        isolated =
+            isolatedLoadCtx s
+
+        ( var, c ) =
+            loadTypeC (Engine.classesFor canType s.env) canType { isolated | memo = memo }
+    in
+    ( var, writeBackIsolated c s )
 
 
 {-| Loads a canonical type into `c0`'s store, returning its root Point and the
@@ -316,18 +331,18 @@ Every structural node gets a fresh Point, except inside a reused ground alias
 instantiation (below). With `lssOn` an arrow becomes a `FunL` with a set slot,
 and otherwise a `Fun1` with none. The slot, never the arrow node, is remembered
 in `arrowMemo` under the arrow's id, and a later arrow with the same id reuses
-it. The node is not shared because its argument and result
-may load to different Points on different loads, and sharing it would unify
-unrelated types. A reused slot is still pushed onto `arrowSlots`, so ordinals
-keep counting arrows, but is not counted in `slotsMinted`. An arrow with no
-`Arrow` id (`NoArrow` or `SolverRoot`) always gets a fresh slot and is never
-remembered, or every such arrow would share one slot.
+it. The node is not shared because its argument and result may load to different
+Points on different loads, and sharing it would unify unrelated types. A reused
+slot is still pushed onto `arrowSlots`, so ordinals keep counting arrows, but is
+not counted in `slotsMinted`. An arrow with no `Arrow` id (`NoArrow` or
+`SolverRoot`) always gets a fresh slot and is never remembered, or every such
+arrow would share one slot.
 
 An alias instantiation that is ground and arrow-free, as `aliasKeyOf` and
 `aliasBodyEligible` decide, is fully loaded only once per store: later loads
 reuse the root content of the first, and so its child Points, but always under a
 fresh root Point. A shared root would make two type variables equivalent merely
-because both were unified with the same alias occurrence.
+because both were unified with the same alias instantiation.
 
 -}
 loadTypeC : Dict.Dict Int Vars.SuperType -> Can.Type TypeIds.MVarId -> LoadCtx -> ( Vars.Variable, LoadCtx )
@@ -561,8 +576,7 @@ structC flat c =
 {-| Returns the Point for the type variable `mvarId`: the memo's Point when it
 has one, and otherwise a new Point, recorded in the memo and the reverse memo. A
 new Point is `FlexSuper` when `superStatic` gives the variable a super class,
-and `FlexVar` otherwise. Only that static table is read here; the run's super
-table is consulted at zonk.
+and `FlexVar` otherwise.
 -}
 loadVarC : Dict.Dict Int Vars.SuperType -> TypeIds.MVarId -> LoadCtx -> ( Vars.Variable, LoadCtx )
 loadVarC superStatic mvarId c =
@@ -591,8 +605,7 @@ loadVarC superStatic mvarId c =
 
 
 {-| Records `pt` as the memo's Point for `key`, and `mvarId` as the reverse
-memo's entry for `pt`, and in an isolated load adds `pt` to
-`isolatedVarPoints`. `pt` has just been minted by `freshVarC`, so it has no
+memo's entry for `pt`. `pt` has just been minted by `freshVarC`, so it has no
 entry yet.
 -}
 recordVarC : Int -> TypeIds.MVarId -> Vars.Variable -> LoadCtx -> LoadCtx
@@ -601,7 +614,6 @@ recordVarC key mvarId pt c =
         | memo = Dict.insert key pt c.memo
         , revMemo =
             revMemoAppend (Engine.pointKey pt) mvarId c.revMemo
-        , isolatedVarPoints = Maybe.map (BitSet.insertGrowing (Engine.pointKey pt)) c.isolatedVarPoints
     }
 
 
@@ -634,13 +646,13 @@ loadListC superStatic types c0 =
 
 
 {-| Loads a record's extension: the extension variable's Point, or a fresh empty
-record for a closed record.
+record for a closed record. The variable is noted in `extVars`.
 -}
 loadRecordExtC : Dict.Dict Int Vars.SuperType -> Maybe TypeIds.MVarId -> LoadCtx -> ( Vars.Variable, LoadCtx )
 loadRecordExtC superStatic maybeExtension c =
     case maybeExtension of
         Just extMvarId ->
-            loadVarC superStatic extMvarId c
+            loadVarC superStatic extMvarId { c | extVars = Dict.insert (Engine.mvarIdKey extMvarId) extMvarId c.extVars }
 
         Nothing ->
             structC Vars.EmptyRecord1 c
@@ -666,11 +678,10 @@ loadRecordFieldsC superStatic fields c0 =
 for `Int`, `Float` and `Bool`, and the `Char`, `String` and `List` modules for
 those three. Every other type keeps its home.
 
-The store compares the homes of type constructors, and a canonical type can name
-an elm/core primitive under more than one elm/core module. Giving each one home
-stops unification rejecting two spellings of one type. `Char`, `String` and
-`List` take the homes that `Compiler.Type.ErrorType`'s `isChar`, `isString` and
-`isList` test for.
+Unification compares the homes of type constructors, so it would reject two
+types that name one primitive under different elm/core modules. `Char`, `String`
+and `List` take the homes that `Compiler.Type.ErrorType`'s `isChar`, `isString`
+and `isList` test for.
 
 -}
 normalizePrimHome : ModuleName.Canonical -> String -> ModuleName.Canonical
@@ -707,19 +718,19 @@ normalizePrimHome canonical name =
 -- ====== ENCODE: MonoType -> store Point ======
 
 
-{-| Encodes a demanded `MonoType` as fresh Points in the item's store,
-returning the root Point. Neither memo is touched, so the result shares no Point
-with a loaded type until the two are unified.
+{-| Encodes a `MonoType` as fresh Points in the item's store, returning the root
+Point. No memo is read or written, so the result shares no Point with a loaded
+type until the two are unified.
 
-An `MVar` becomes a fresh variable, a `FlexSuper Number` one for `CNumber`. A
-tuple with fewer than two elements also becomes a fresh variable. An `MFunction`
-becomes a chain of one-argument arrows. With LSS on, each arrow's set slot is
-filled from the function's annotation: `LTop k` writes ⊤ of kind `k`, `LSet`
-writes its members, `LVar n` uses the one slot shared by every arrow in this
-type labelled `n` (minted when the first such arrow is encoded), so arrows
-whose slots were unified when the type was zonked share a slot again, and
-`LPartial` leaves the slot unwritten, because its members are only a lower
-bound and writing them would claim the set is complete.
+Each `MVar` becomes a fresh variable, a `FlexSuper Number` one for `CNumber`, so
+two occurrences of one `MVar` are not linked. An `MFunction` becomes a chain of
+one-argument arrows. With LSS on, each arrow's set slot is filled from the
+function's annotation: `LTop k` writes ⊤ of kind `k`, `LSet` writes its members,
+`LVar n` uses the one slot shared by every arrow in this type labelled `n`
+(minted when the first such arrow is encoded), so arrows whose slots were
+unified when the type was zonked share a slot again, and `LPartial` leaves the
+slot unwritten, because its members are only a lower bound and writing them
+would claim the set is complete.
 
 -}
 monoTypeToVarS : Mono.MonoType -> Engine.S -> ( Vars.Variable, Engine.S )
@@ -999,9 +1010,9 @@ errDeep t =
 {-| Unifies two store Points, reporting only whether it worked.
 
 A failing unify leaves the store as the attempt left it, so a caller that means
-to recover puts back the store it had before the call; the store is an
-immutable value, so that older store is still intact.
-`unifyStrict` below is the entry for callers that propagate the failure instead.
+to recover puts back the store it had before the call; the store is an immutable
+value, so that older store is still intact. `unifyStrict` aborts on a failure
+instead.
 
 -}
 unifyStep : Vars.Variable -> Vars.Variable -> Engine.S -> ( Bool, Engine.S )
@@ -1358,23 +1369,23 @@ setRootC slot desc content c =
     { c | store = store1 }
 
 
-{-| Compares two answers for each lambda-set class of the current item and adds
-the result to the `qShadow` census in `lssStats`. Does nothing unless `qOnFor`
-is true and the item recorded constraints.
+{-| Compares two answers for each lambda-set class that the current item's
+constraint log mentions, and adds the result to the `qShadow` census in
+`lssStats`. Does nothing unless `qOnFor` is true and the log has entries.
 
 A class is a set of slots the store has unified, named by its union-find
-representative at the time of the census. The first answer is the least
-solution of the item's constraint log: what each slot held before its first
-constraint, plus every member and ⊤ written to it, plus whatever flows in over
-recorded edges, repeated until nothing changes. The second is what the store holds, with
-deferred edges followed but without zonk's set-size cap or honest-sources rule.
-Each class is counted as agreeing, or as diverging in one of several ways, and
-as reaching or not reaching the type at the item's recorded signature root
-(`itemAux.qSigRoot`). A class whose slot is still unwritten is counted as
-unresolved and not compared. A limited number of sample divergences are kept as
-text.
+representative at the time of the census. The first answer is the least solution
+of the item's constraint log: what each slot held before its first constraint,
+plus the members and ⊤ recorded for it, plus whatever flows in over recorded
+edges, repeated until nothing changes. The second is what the store holds, with
+deferred edges followed but without what zonk adds: grounding, the set-size cap
+and the honest-sources rule (`resolveSlotMembers`). Each class is counted as
+agreeing, or as diverging in one of several ways, and as reaching or not
+reaching the type at the item's recorded signature root (`itemAux.qSigRoot`). A
+class whose slot is still unwritten is counted as unresolved and not compared. A
+limited number of sample divergences are kept as text.
 
-The store the comparison produces is discarded, so only counters change.
+The store the comparison produces is discarded, so only the census changes.
 
 -}
 qShadowCensus : Engine.S -> Engine.S
@@ -1420,7 +1431,7 @@ qCensusInto toInfer roots s =
                     -- The replay below only READS the store, but reading a
                     -- union-find can compress paths, which changes the store.
                     -- The store the replay ends with is discarded and
-                    -- `s.store` is kept, so the census leaves no trace.
+                    -- `s.store` is kept.
                     acc =
                         -- `entries` is in reverse record order, so folding from
                         -- the head visits newest first and the OLDEST write of
@@ -1647,7 +1658,7 @@ type alias QAcc =
     }
 
 
-{-| An empty accumulator over `store`.
+{-| Returns an empty accumulator over `store`.
 -}
 qAcc0 : IO.State -> QAcc
 qAcc0 store =
@@ -1920,8 +1931,8 @@ qScore allMembers isInternal shadow eager c0 =
                 note True { c | agree = c.agree + 1 }
 
             Vars.SortedSub ->
-                -- Fewer members than the store: some write reached the store
-                -- without being logged.
+                -- The store holds members that the log does not account for in
+                -- this class.
                 let
                     missing =
                         List.filter (\m -> not (List.member m shadow.members)) eager.members
@@ -2013,10 +2024,10 @@ when `dst` is read belongs to `dst`'s set too. The edge is followed at zonk, not
 now, so members that `src` gains later still reach `dst`.
 
 Nothing is written when the two slots are already unified, when `dst` is ⊤, or
-when `dst` already has an edge from `src`. Unexpected content in `dst` becomes
-⊤. Under `lss.report` each write, including the ⊤ fallback, is counted.
-When `qOnFor` is true the edge is recorded in the constraint log whenever the
-slots are not already unified.
+when the Point `src` is already among `dst`'s sources. Unexpected content in
+`dst` becomes ⊤. Under `lss.report` each write, including the ⊤ fallback, is
+counted. When `qOnFor` is true the edge is recorded in the constraint log
+whenever the slots are not already unified.
 
 -}
 addSlotSource : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
@@ -2248,19 +2259,21 @@ bumpCauseC f c =
 
 {-| Reads a store Point back as a `MonoType`.
 
-A type variable that is still unresolved reads back as `MVar id CNumber` when it
-is constrained to `number` or the run's super table marks its id as one, and as
-`MVar id CEcoValue` otherwise; no default type is chosen. The id is the `MVarId`
-the reverse memo names for its Point, or a fresh one.
+The Point of a type variable that is still unresolved reads back as
+`MVar id CNumber` when it is constrained to `number` or the table `superStatic`
+of `Engine.Env` marks its id as one, and as `MVar id CEcoValue` otherwise; no
+default type is chosen. The id is the `MVarId` the reverse memo names for the
+Point, or a fresh one. A record whose extension is unresolved reads back without
+that variable, as a closed record.
 
-With LSS on, each arrow's set slot reads back as `LSet` only when its members
-are known. A slot nothing has written, or one whose deferred edges reach no
-members, reads back as a set variable `LVar n`, numbered within this type so
-that arrows whose slots are unified share `n`. A stored or reachable ⊤, a set of
-more than `lss.maxSetSize` members when that is positive, and members that
-arrived alongside an edge from an unwritten slot read back as `LTop`. Members
-are grounded with `Engine.groundSetMembers` before the size cap applies. Nothing
-resolved is written back into the store.
+With LSS on, an arrow's set slot reads back as `LSet` only when its members are
+known. A slot nothing has written, or one with deferred edges that resolves to
+neither a member nor ⊤, reads back as a set variable `LVar n`, numbered within
+this type so that arrows whose slots are unified share `n`. A stored or
+reachable ⊤, a set of more than `lss.maxSetSize` members when that is positive,
+and members that arrived alongside an edge from an unwritten slot read back as
+`LTop`. Members are grounded with `Engine.groundSetMembers` before the size cap
+applies. Nothing resolved is written back into the store.
 
 Composite results are interned. A variable the reverse memo names that reads
 back as a `CEcoValue` residual is added to the item's `ecoResidualReads`. Under
@@ -2280,7 +2293,7 @@ zonkToMono var s =
             else
                 Nothing
     in
-    case zonkToMonoC s.superTable s.revMemo var { store = s.store, next = s.nextMVarId, maxSetSize = s.env.lss.maxSetSize, lss = lssAcc, ecoReads = [], intern = s.intern, memberTable = s.lssMemberTable, nextMemberId = s.nextMemberId, arrowOf = s.itemAux.arrowOfSlot, varOf = Dict.empty, nextVar = 0 } of
+    case zonkToMonoC s.env.superStatic s.revMemo var { store = s.store, next = s.nextMVarId, maxSetSize = s.env.lss.maxSetSize, lss = lssAcc, ecoReads = [], intern = s.intern, memberTable = s.lssMemberTable, nextMemberId = s.nextMemberId, arrowOf = s.itemAux.arrowOfSlot, varOf = Dict.empty, nextVar = 0 } of
         ( mt, c ) ->
             let
                 s1 =
@@ -2335,16 +2348,14 @@ rezonkSettled s =
                     acc0 =
                         { zonked = 0, widenedBySize = 0, hist = Dict.empty, widenedHist = Dict.empty, grounded = 0, groundingDeferred = 0, mixedFlex = 0, mixedFlexGc = 0, causeSet = 0, causePoison = 0, causeFlex = 0, causeEdgeSet = 0, causeEdgeEmpty = 0, causeEdgeTop = 0, causeUnknown = 0, multiSets = Dict.empty, varArrows = Dict.empty, setArrows = Dict.empty }
 
-                    -- Same reason as `qCensusInto`: the replay compresses
-                    -- paths, so its final store is discarded and `s.store`
-                    -- is kept.
+                    -- Only the counters of the final context are used.
                     ctxN =
                         List.foldl
                             (\v c ->
                                 -- The set-variable numbering is per readback,
                                 -- as in `zonkToMono`, and `ecoReads` is
                                 -- discarded with the context.
-                                case zonkToMonoC s.superTable s.revMemo v { c | varOf = Dict.empty, nextVar = 0, ecoReads = [] } of
+                                case zonkToMonoC s.env.superStatic s.revMemo v { c | varOf = Dict.empty, nextVar = 0, ecoReads = [] } of
                                     ( _, c1 ) ->
                                         c1
                             )
@@ -2525,8 +2536,8 @@ bumpCensusKey key n census =
 
 
 {-| Reads `var` back as a `MonoType`, as `zonkToMono` describes, threading a
-`ZonkCtx`. `superTable` is the run's super table and `revMemo` the item's
-reverse memo.
+`ZonkCtx`. `superTable` gives the super class of each constrained type variable,
+by `MVarId` key, and `revMemo` is the item's reverse memo.
 -}
 zonkToMonoC : Dict.Dict Int Vars.SuperType -> Array (Maybe TypeIds.MVarId) -> Vars.Variable -> ZonkCtx -> ( Mono.MonoType, ZonkCtx )
 zonkToMonoC superTable revMemo var c0 =
@@ -2684,8 +2695,8 @@ allocating the next number the first time its class is met.
 
 Numbers are keyed by the slot's union-find representative, so arrows whose slots
 were unified read back the same `n`, and encoding the type again gives them one
-slot. Numbers follow the walk's order, which the type's structure decides, so
-two types with the same structure and the same sharing get the same numbers.
+slot. Numbers follow the order of the walk, so they do not depend on the keys
+the Points happen to have.
 
 -}
 varNumberFor : Vars.Variable -> ZonkCtx -> ( Int, ZonkCtx )
@@ -2711,9 +2722,9 @@ varNumberFor setVar c =
 when there are at least two members and the census is on.
 
 The arrow is looked up by the slot's union-find representative first and then by
-the slot itself. The slot read back is often not the one minted with the arrow:
-a demand encoding mints slots with no arrow id, and unification can leave its
-slot as the one the arrow carries.
+the slot itself. The slot read back need not be the one minted with the arrow: a
+demand encoding mints slots with no arrow id, and unification can leave its slot
+as the one the arrow carries.
 
 -}
 noteMultiSet : Vars.Variable -> List Int -> ZonkCtx -> ZonkCtx
@@ -2827,9 +2838,7 @@ A stored ⊤ reads back as `LTop` of its kind. A member list is grounded
 `widen` kind when `maxSetSize` is positive and the grounded list is longer. A
 slot with deferred edges is resolved as `resolveSlotMembers` describes: `LTop`
 of the `edge` kind when that gives `Nothing`, a set variable when it gives no
-members, and otherwise its members grounded and capped as above. (Set content
-exists only with LSS on: only then are arrows minted with set slots.) An
-unwritten
+members, and otherwise its members grounded and capped as above. An unwritten
 slot, or any other content, reads back as a set variable `LVar n` (see
 `varNumberFor`), never as an empty set, which would claim that no function
 reaches the arrow.
@@ -2920,15 +2929,17 @@ zonkSetSlot paramT resultT setVar c0 =
             )
 
 
-{-| Resolves a slot's deferred edges: returns `Nothing` when a ⊤ is reachable,
-and otherwise `Just` the union of `members0` and the members of every slot
-reachable through `srcs`.
+{-| Resolves a slot's deferred edges: returns `Just` the union of `members0` and
+the members of the slots reachable through `srcs`, or `Nothing`, to be read as
+⊤, in two cases.
 
-The honest-sources rule also gives `Nothing` when the union has members and
-the walk crossed an unwritten slot: that slot may yet receive
-members, so the union may be incomplete, and an `LSet` claims completeness.
-Content that is neither set content nor an unwritten variable counts as ⊤. Each
-slot is visited once, by raw Point key, so cycles end, and the union over
+The first is that a ⊤ is reachable. Content that is neither set content nor an
+unwritten variable counts as ⊤. The second is the _honest-sources rule_: the
+union has members and the walk crossed an unwritten slot. That slot may yet
+receive members, so the union may be incomplete, and an `LSet` claims
+completeness.
+
+Each slot is visited once, by raw Point key, so cycles end, and the union over
 everything reachable is the least solution. A resolution with members that
 crossed an unwritten slot is counted in the census, when there is one.
 
@@ -3227,11 +3238,13 @@ for its structure.
 
 Every arrow it builds is annotated ⊤ of kind `topKind`. A type variable that the
 item's memo has bound is zonked from the store, so lambda sets on arrows inside
-it survive. An unbound one becomes `MVar id CNumber` when the run's super table
-marks it a `number`, and `MVar id CEcoValue` otherwise, in which case its key is
-added to the item's `ecoResidualKeyReads`. A ground, arrow-free alias
-instantiation is classified once per run and its result cached in the run's
-alias memo, and an alias found ineligible is cached as such.
+it survive. An unbound one becomes `MVar id CNumber` when `Engine.classOf` gives
+it the class `number`, and `MVar id CEcoValue` otherwise, in which case its key
+is added to the item's `ecoResidualKeyReads`. A record whose extension is such
+an `MVar` becomes a closed record, without it. The result for a ground,
+arrow-free alias instantiation is kept in the run's alias memo and reused from
+there. One whose arguments are ground and arrow-free but whose body does not
+qualify is recorded there as ineligible.
 
 -}
 classifyDirect : Int -> Can.Type TypeIds.MVarId -> Engine.S -> ( Mono.MonoType, Engine.S )
@@ -3453,7 +3466,7 @@ noArrowBody t =
 
 
 {-| Returns the alias-memo key of an alias instantiation, or `Nothing` when an
-argument has a type variable, an arrow or an open record.
+argument is not ground and arrow-free (`isGroundNoArrow`).
 
 Only the arguments are examined; whether the body qualifies is
 `aliasBodyEligible`'s question.
@@ -3599,12 +3612,12 @@ classifyRecordFields topKind s aliasSubst fields base =
 
 
 {-| Returns the residual for a type variable the item's memo has not bound, with
-the variable's own id: `MVar id CNumber` when the run's super table marks it a
-`number`, and `MVar id CEcoValue` otherwise.
+the variable's own id: `MVar id CNumber` when `Engine.classOf` gives it the
+class `number`, and `MVar id CEcoValue` otherwise.
 -}
 residualForVar : TypeIds.MVarId -> Engine.S -> Mono.MonoType
 residualForVar mvarId s =
-    case Dict.get (Engine.mvarIdKey mvarId) s.superTable of
+    case Engine.classOf mvarId s.env of
         Just Vars.Number ->
             Mono.MVar mvarId Mono.CNumber
 

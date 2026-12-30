@@ -1,0 +1,38 @@
+diff -ruN a/src/Main.elm b/src/Main.elm
+--- a/src/Main.elm	2026-12-22 07:46:07.547809065 +0000
++++ b/src/Main.elm	2026-12-22 07:46:07.951835468 +0000
+@@ -3,6 +3,7 @@
+ import Lib
+ import UsersB
+ import UsersC
++import UsersA
+ import System
+ import Task
+ 
+@@ -15,7 +16,7 @@
+ report : () -> ()
+ report () =
+     let
+-        xs = UsersB.run 3 ++ UsersC.run 3
++        xs = UsersB.run 3 ++ UsersC.run 3 ++ UsersA.run 3
+         _ = Debug.log "e1" (xs, Lib.other1 4, Lib.other2 xs)
+     in
+     ()
+diff -ruN a/src/UsersA.elm b/src/UsersA.elm
+--- a/src/UsersA.elm	1970-01-01 00:00:00.000000000 +0000
++++ b/src/UsersA.elm	2026-12-22 07:46:07.951835468 +0000
+@@ -0,0 +1,14 @@
++module UsersA exposing (run)
++
++import Lib
++
++
++useA0 : Int -> List Int
++useA0 n =
++    Lib.runAll (n + 0) [ 1, 2, n ] ++ [ Lib.sumAll (n + 0) [ 3, n ] ]
++
++
++run : Int -> List Int
++run n =
++    useA0 n
++

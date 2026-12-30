@@ -1,18 +1,23 @@
-// FdChannel unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/FdChannel.cpp), next
-// to the ones in EcoSystemCoreTest.cpp.
+// `FdChannel` reads and writes a file descriptor from a thread of its own, the *channel thread*. These regression tests
+// guard against two faults. In the first, something else closes the fd, and the channel later closes the same number
+// again, when it may name an unrelated file. In the second, the channel thread blocks inside `write`, so that
+// `shutdown` cannot cancel the write. The tests form the `fd-channel` area of eco-system-core-test. The basic tests of
+// `FdChannel` are in `EcoSystemCoreTest.cpp`.
 //
-// FD-01: when poll answered POLLNVAL for the channel's fd and fcntl said the fd was closed (someone
-//   closed it behind the channel's back), FdChannel failed the pending requests with EBADF but
-//   kept `st.fd`; its finish block later ::close()d that number, which by then may name an
-//   unrelated file. The test reuses the number deterministically with dup2 and checks that the
-//   channel's close leaves it open. Fixed: the channel forgets the fd.
-// FD-03: doWrite caps a non-regular write at PIPE_BUF so a write "cannot block", but a blocking
-//   pty slave reports POLLOUT whenever any room is left (Linux has no chars_in_buffer for ptys),
-//   so a PIPE_BUF write blocked inside write() once the buffer was nearly full. The channel thread
-//   then never saw its wake pipe, and shutdown() cancelled nothing. Linux only. Fixed (D26): a
-//   channel that owns its fd's description (`FdChannelOptions::nonBlocking`, as FileSystem streams
-//   and child pipes do) makes a pipe or terminal non-blocking; the test's fd is such an fd.
-// FD-05 (macOS only) has no test here: Linux poll never answers POLLNVAL for an open fd.
+// The fixtures are a new pipe that is never written to, and a new pseudo-terminal whose master end is not read while
+// the channel is under test. The second test needs a terminal because one can poll writable with less room than the
+// channel's next write needs, so waiting until the fd is ready does not keep `write` from blocking. The tests pop
+// results straight from the channel-results queue, without the scheduler's event loop.
+//
+// What the tests establish:
+// - After the fd is closed behind the channel's back, both pending reads fail with `EBADF`. The channel's own close is
+//   then answered, and a file opened since under the same number is still open.
+// - Linux only: a 1 MiB write to a pseudo-terminal that nobody reads is answered within 2 seconds of `shutdown`, when
+//   the channel was told that the open file description is its own (`FdChannelOptions::nonBlocking`).
+//
+// Among what is not tested: a terminal whose description the channel does not own, where `write` can still block; and
+// an fd that is open but that `poll` rejects, as macOS does for some character devices, which the channel tries to wait
+// on with `select`.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -37,10 +42,11 @@ using namespace Eco::System;
 
 namespace {
 
+/// The clock of the tests' deadlines and measured times.
 using Clock = std::chrono::steady_clock;
 
-// Pops up to `n` results of channel `chanId` within `timeoutMs` (results of other channels are
-// dropped: nothing else runs while an area check runs).
+/// Pops results from the channel-results queue until it has `n` of channel `chanId` or about `timeoutMs` milliseconds
+/// have passed, and returns those it has, oldest first. Results of other channels that it meets are discarded.
 std::vector<ChannelResult> popFor(uint64_t chanId, size_t n, int timeoutMs) {
     std::vector<ChannelResult> out;
     auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -55,7 +61,10 @@ std::vector<ChannelResult> popFor(uint64_t chanId, size_t n, int timeoutMs) {
     return out;
 }
 
-// FD-01: after POLLNVAL on a closed fd, the channel must not close the fd number again.
+/// Checks that a channel whose fd was closed by someone else fails both its reads with `EBADF`, and that closing the
+/// channel then leaves open an unrelated file that has taken the fd's number.
+///
+/// The Close result must arrive, but its error is not checked.
 void testFdChannelReusedFdNotClosed() {
     std::printf("fd-channel/does-not-close-a-reused-fd-number-after-pollnval\n");
     int p[2];
@@ -63,19 +72,18 @@ void testFdChannelReusedFdNotClosed() {
     const int oldFd = p[0];
     auto* r = new FdChannel(oldFd);
     const uint64_t cid = r->id();
-    r->requestRead(70, 10);   // no data: the channel thread blocks in poll on oldFd
+    r->requestRead(70, 10);   // the pipe stays empty, so this read stays pending
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     ::close(oldFd);           // behind the channel's back
-    r->requestRead(71, 10);   // wakes the thread: re-poll gives POLLNVAL, fcntl gives EBADF
+    r->requestRead(71, 10);   // if the channel thread is still waiting, this wakes it to find the fd closed
     auto failed = popFor(cid, 2, 2000);
     CHECK_MSG(failed.size() == 2, "FD-01 precondition: both reads fail after the close, got " +
                                       std::to_string(failed.size()));
     for (auto& x : failed) CHECK_MSG(x.err == EBADF, "FD-01 read err " + std::to_string(x.err));
 
-    // Reuse the number for an unrelated file.
-    // The lowest free number is usually oldFd itself, so the open may already reuse it; dup2 only otherwise
-    // (dup2 onto itself and closing `dn` would close the reused number again).
+    // Make `oldFd` name an unrelated file. `open` takes the lowest free number, which may be `oldFd` already; closing
+    // `dn` would then close the very file the test is about.
     int dn = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     CHECK(dn >= 0);
     if (dn != oldFd) {
@@ -99,7 +107,12 @@ void testFdChannelReusedFdNotClosed() {
 }
 
 #if defined(__linux__)
-// FD-03: a PIPE_BUF write to a blocking pty slave blocks in write(), so shutdown() is not seen.
+/// Checks that `shutdown` ends a 1 MiB write to a pseudo-terminal that nobody reads: the write's result must arrive
+/// within 2 seconds. What the result says is not checked.
+///
+/// The channel has an open file description of its own and is told so, which lets it make the description non-blocking.
+/// If the result does not come in time, the test fails and drains the terminal to free the channel thread. If no result
+/// comes then either, it leaks the channel and the terminal's fds.
 void testFdChannelTtyWriteDoesNotStall() {
     std::printf("fd-channel/write-to-a-full-blocking-pty-shutdown-still-cancels\n");
     int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -118,8 +131,8 @@ void testFdChannelTtyWriteDoesNotStall() {
         ::tcsetattr(slave, TCSANOW, &tio);
     }
 
-    // A description of the channel's own (reopened from the slave's name), as a FileSystem stream has; the
-    // test's own `slave` fd keeps its blocking description.
+    // Opened again by name, not duplicated from `slave`: a duplicate would share the description of `slave`, and the
+    // channel would make that non-blocking too.
     FdChannelOptions own;
     own.nonBlocking = true;
     auto* w = new FdChannel(::open(name, O_RDWR | O_NOCTTY | O_CLOEXEC), own);
@@ -147,7 +160,7 @@ void testFdChannelTtyWriteDoesNotStall() {
                               : "write result (err " + std::to_string(res[0].err) + ", written " +
                                     std::to_string(res[0].written) + ") after " + std::to_string(ms) + " ms");
 
-    // Unblock the channel thread in either outcome: drain the master until its result arrives.
+    // The channel thread is probably blocked in `write`, and reading the master makes room for it to return.
     if (defect) {
         std::atomic<bool> stopDrain{false};
         std::thread drain([&] {
@@ -176,6 +189,7 @@ void testFdChannelTtyWriteDoesNotStall() {
 
 }  // namespace
 
+// Must be called on the eco thread, because the tests construct channels.
 void runFdChannelTests() {
     testFdChannelReusedFdNotClosed();
 #if defined(__linux__)
@@ -183,4 +197,5 @@ void runFdChannelTests() {
 #endif
 }
 
+// This area has no child scenarios.
 void registerFdChannelScenarios() {}

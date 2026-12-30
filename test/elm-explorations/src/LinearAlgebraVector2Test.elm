@@ -1,8 +1,12 @@
 module LinearAlgebraVector2Test exposing (main)
 
-{-| Every function of elm-explorations/linear-algebra's `Math.Vector2`, on fixed inputs, including
-`normalize` and `direction` of a zero vector (NaN), sums that are -0 (printed through `1 / x`, so -0
-shows as `-Infinity`), and huge and tiny magnitudes. The expected output is stock Elm's.
+{-| The functions of elm-explorations/linear-algebra's `Math.Vector2` give the same numbers as in
+stock Elm, to the last digit.
+
+Each is called on fixed inputs. Beyond ordinary values these include `normalize` of a zero vector
+and `direction` between equal vectors (NaN), results that are 0 or -0 (told apart by logging
+`1 / x`, so -0 shows as `-Infinity`), and huge and tiny magnitudes. The expected output is stock
+Elm's.
 
 -}
 
@@ -46,26 +50,36 @@ shows as `-Infinity`), and huge and tiny magnitudes. The expected output is stoc
 import Math.Vector2 as V2 exposing (Vec2, vec2)
 
 
+{-| The main operand, with elements that are exact in binary.
+-}
 a : Vec2
 a =
     vec2 1.5 -2.25
 
 
+{-| The second operand, with elements that are not exact in binary, so results show rounding.
+-}
 b : Vec2
 b =
     vec2 0.1 0.7
 
 
+{-| The zero vector.
+-}
 zero : Vec2
 zero =
     vec2 0 0
 
 
+{-| A vector whose elements are all -0.
+-}
 negZero : Vec2
 negZero =
     vec2 -0 -0
 
 
+{-| Returns `1 / x`, which is `-Infinity` for -0 and `Infinity` for 0.
+-}
 inv : Float -> Float
 inv x =
     1 / x
@@ -80,6 +94,8 @@ main =
         }
 
 
+{-| Logs the values that the expected output lists.
+-}
 report : ()
 report =
     let

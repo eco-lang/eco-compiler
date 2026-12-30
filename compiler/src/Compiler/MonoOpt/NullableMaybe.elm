@@ -2,22 +2,31 @@ module Compiler.MonoOpt.NullableMaybe exposing
     ( admissiblePayload, censusClass
     , isMaybeType
     , NullStats, run, renderStats
-    , Info, Choice, choose, rewriteStep, touchesNode, recordNullable
+    , Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
     )
 
-{-| The nullable representation of `Maybe` and of Maybe-shaped user types
-(plans/constructor-representation-levels.md §7, plans/constructor-representation-followups.md
-F2): the field constructor's value is its field itself, and the nullary
-constructor's is a constant word, the type's null word, that no value of the
-field type can be. `Maybe`'s is the Empty constant and a user type's its
-nullary constructor's null-cons word, unless the field type can be that word;
-then it is a spare word, `0x6 | (level << 43)`, one level above the field
-type's own (`assignNullWords`).
+{-| `Just x` needs no heap object of its own where `x` can never be mistaken for
+`Nothing`. This module chooses types for which that holds and prepares the graph
+for them.
+
+A type is _Maybe-shaped_ when it has two constructors, one without fields and
+one with a single field, its _payload_. In the nullable representation the
+constructor with the field is the payload itself, and the one without is a
+constant word, the type's _null word_, that no value of the payload's type can
+be. `Mono.NullWord` describes the kinds of null word.
+
+The work has two parts. `choose` picks the nullable types and their null words,
+and `recordNullable` puts them in the graph, where code generation finds how to
+build and read the values. `rewriteStep` changes the decision trees of `case`
+expressions: a bare payload has no constructor tag to test, so a test for the
+constructor with the field becomes a test for the null word with its two
+outcomes exchanged. `run` does all of this in a pass of its own, while the
+separate functions let another pass do the rewriting in its own traversal.
 
 @docs admissiblePayload, censusClass
 @docs isMaybeType
 @docs NullStats, run, renderStats
-@docs Info, Choice, choose, rewriteStep, touchesNode, recordNullable
+@docs Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
 
 -}
 
@@ -30,13 +39,12 @@ import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.KernelVisible as KernelVisible
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Data.NonEmptyList as NE
 import Dict
 import Set
 
 
-{-| Returns whether `t` is `Maybe a` for some `a`.
+{-| Returns whether `t` is elm/core's `Maybe a` for some `a`.
 -}
 isMaybeType : Mono.MonoType -> Bool
 isMaybeType t =
@@ -51,72 +59,9 @@ isMaybeType t =
 -- ====== NULL WORDS (plans/constructor-representation-followups.md F2) ======
 
 
-{-| What words a value of a type can be, as far as choosing a null word needs:
-whether it can be the Empty constant, whether it can be a null-cons word (of
-any index), and the highest spare-word level it can be (0 for none).
--}
-type alias Words =
-    { empty : Bool
-    , nullCons : Bool
-    , maxSpare : Int
-    }
-
-
-noWords : Words
-noWords =
-    { empty = False, nullCons = False, maxSpare = 0 }
-
-
-unionWords : Words -> Words -> Words
-unionWords a b =
-    { empty = a.empty || b.empty, nullCons = a.nullCons || b.nullCons, maxSpare = max a.maxSpare b.maxSpare }
-
-
-{-| The words of `t` that are not heap pointers, outside the nullable
-representation: a nullable type answers through `nullableWords`.
--}
-plainWords : (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Mono.MonoType -> Words
-plainWords shapesOf t =
-    case t of
-        Mono.MString ->
-            { noWords | empty = True }
-
-        Mono.MUnit ->
-            { noWords | empty = True }
-
-        Mono.MList _ ->
-            { noWords | empty = True }
-
-        Mono.MRecord fields ->
-            if Dict.isEmpty fields then
-                { noWords | empty = True }
-
-            else
-                noWords
-
-        Mono.MCustom home name _ ->
-            if isMaybeType t then
-                { noWords | empty = True }
-
-            else if Visibility.isKernelOwned (ModuleName.toComparableCanonical home) name then
-                -- The kernel chooses its words (`Bytes`'s empty value is Empty).
-                { noWords | empty = True, nullCons = True }
-
-            else
-                case shapesOf t of
-                    Just shapes ->
-                        { noWords | nullCons = List.any (\s -> List.isEmpty s.fieldTypes) shapes }
-
-                    Nothing ->
-                        { noWords | empty = True, nullCons = True }
-
-        _ ->
-            noWords
-
-
-{-| Returns whether `t` can be a nullable type's payload at all: its values
-must be boxed words of a known shape, so not Int, Float, Char, a type variable
-or a kernel-owned type.
+{-| Returns whether `t` may be the payload of a nullable type. An Int, a Float, a
+Char, a type variable and a kernel-owned type
+(`Compiler.IR.Kernel.Visibility.isKernelOwned`) may not.
 -}
 admissiblePayload : Mono.MonoType -> Bool
 admissiblePayload t =
@@ -140,69 +85,81 @@ admissiblePayload t =
             True
 
 
-{-| The null words of the nullable types `cands` (each with its payload and
-whether it is a `Maybe`), and the candidates dropped: those whose payload,
-followed through nullable payloads, comes back to themselves (`type L = N | C L`,
-where `C N` would be `N`'s word under any encoding), and those that would need a
-level above `Mono.nullWordMaxIndex`. Each null word differs from every word the
-payload can be: `Maybe` takes Empty unless the payload can be Empty, a user type
-its nullary constructor's null-cons word unless the payload can be a null-cons
-word, and otherwise a spare word one level above the payload's highest.
-Dropping a candidate changes the words of the others, so it repeats until none
-is dropped.
+{-| Returns a null word for each of the types `cands` that can have one, and the
+types dropped because they cannot. Each candidate comes with its payload.
+
+The _depth_ of a candidate is 0 when its payload is not a candidate, and otherwise
+one more than that of its payload. Its null word is the spare word of level
+`Mono.nullWordMaxIndex` less the depth. No value of the payload can be that word:
+
+  - a nullable payload uses only the levels above it;
+  - a word of a tagged union has the index of one of its constructors in the place
+    of the level, and `Compiler.MonoOpt.TaggedUnions` tags no type with more than
+    `Mono.nullWordMaxIndex - Mono.nullMaxDepth` of them;
+  - any other value is a pointer, the Empty constant, a Bool or a null-cons word.
+
+So the word depends on how deep the type is nested and on nothing else in the
+program, not even on the payload's constructors.
+
+A type is dropped for one of two reasons. Its payload, followed through nullable
+payloads, may come back to the type itself: in `type L = N | C L`, `C N` would be
+the same word as `N` whatever that word is. Or its depth would be above
+`Mono.nullMaxDepth`.
+
+A dropped type is represented in the ordinary way, which changes the depth of the
+types that hold it, so the whole assignment starts again without it. A candidate has one
+payload, so it is on at most one cycle, and the cycle does not depend on where the walk
+enters it. The member dropped is the one of the cycle with the least layout key
+(`Mono.toComparableLayoutType`). So whether a type is nullable depends only on the types its
+payload leads to, whatever else is in `cands`.
+
 -}
-assignNullWords :
-    (Mono.MonoType -> Maybe (List Mono.CtorShape))
-    -> List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } )
-    -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
-assignNullWords shapesOf cands =
+assignNullWords : List ( Mono.MonoType, Mono.MonoType ) -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
+assignNullWords cands =
     let
+        attempt : List ( Mono.MonoType, Mono.MonoType ) -> List Mono.MonoType -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
         attempt live dropped =
             let
-                candMap =
-                    List.foldl (\( k, c ) acc -> Mono.layoutMapInsert k c acc) Mono.layoutMapEmpty live
+                payloads : Mono.LayoutMap Mono.MonoType
+                payloads =
+                    List.foldl (\( k, payload ) acc -> Mono.layoutMapInsert k payload acc) Mono.layoutMapEmpty live
 
-                -- The words of `t`, with the null words found so far; `Err t` names a candidate on a cycle
-                -- or over the level limit.
-                wordsOf visiting memo t =
-                    case Mono.layoutMapGet t candMap of
-                        Nothing ->
-                            Ok ( plainWords shapesOf t, memo )
+                -- `memo` holds the depths found so far, and `Err` names a candidate to drop. A type that is
+                -- no candidate has depth -1.
+                depthOf : Mono.LayoutSet -> Mono.LayoutMap Int -> Mono.MonoType -> Result Mono.MonoType ( Int, Mono.LayoutMap Int )
+                depthOf visiting memo t =
+                    case ( Mono.layoutMapGet t payloads, Mono.layoutMapGet t memo ) of
+                        ( Nothing, _ ) ->
+                            Ok ( -1, memo )
 
-                        Just c ->
-                            case Mono.layoutMapGet t memo of
-                                Just nw ->
-                                    wordsOf visiting memo c.payload
-                                        |> Result.map (\( w, m ) -> ( unionWords (wordOfNull nw) w, m ))
+                        ( _, Just depth ) ->
+                            Ok ( depth, memo )
 
-                                Nothing ->
-                                    if Mono.layoutSetMember t visiting then
-                                        Err t
+                        ( Just payload, Nothing ) ->
+                            if Mono.layoutSetMember t visiting then
+                                Err (leastOfCycle payloads t)
 
-                                    else
-                                        wordsOf (Mono.layoutSetInsert t visiting) memo c.payload
-                                            |> Result.andThen
-                                                (\( w, m ) ->
-                                                    let
-                                                        nw =
-                                                            chooseNull c w
-                                                    in
-                                                    if nw.index > Mono.nullWordMaxIndex then
-                                                        Err t
+                            else
+                                depthOf (Mono.layoutSetInsert t visiting) memo payload
+                                    |> Result.andThen
+                                        (\( depth, m ) ->
+                                            if depth >= Mono.nullMaxDepth then
+                                                Err t
 
-                                                    else
-                                                        Ok ( unionWords (wordOfNull nw) w, Mono.layoutMapInsert t nw m )
-                                                )
+                                            else
+                                                Ok ( depth + 1, Mono.layoutMapInsert t (depth + 1) m )
+                                        )
 
+                result : Result Mono.MonoType (Mono.LayoutMap Int)
                 result =
                     List.foldl
-                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (wordsOf Mono.layoutSetEmpty memo k)) acc)
+                        (\( k, _ ) acc -> Result.andThen (\memo -> Result.map Tuple.second (depthOf Mono.layoutSetEmpty memo k)) acc)
                         (Ok Mono.layoutMapEmpty)
                         live
             in
             case result of
-                Ok memo ->
-                    ( memo, dropped )
+                Ok depths ->
+                    ( Mono.layoutMapMap (\_ depth -> { nullCons = False, index = Mono.nullWordMaxIndex - depth }) depths, dropped )
 
                 Err bad ->
                     attempt (List.filter (\( k, _ ) -> not (Mono.eqKeyLayout k bad)) live) (bad :: dropped)
@@ -210,70 +167,72 @@ assignNullWords shapesOf cands =
     attempt cands []
 
 
-chooseNull : { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } -> Words -> Mono.NullWord
-chooseNull c w =
-    if c.isMaybe && not w.empty then
-        Mono.emptyNullWord
-
-    else if not c.isMaybe && not w.nullCons then
-        { nullCons = True, index = c.nullIndex }
-
-    else
-        { nullCons = False, index = w.maxSpare + 1 }
-
-
-wordOfNull : Mono.NullWord -> Words
-wordOfNull nw =
-    if nw.nullCons then
-        { noWords | nullCons = True }
-
-    else if nw.index == 0 then
-        { noWords | empty = True }
-
-    else
-        { noWords | maxSpare = nw.index }
-
-
-{-| The census class of a nullable candidate's payload `t` (`CtorCensus`):
-"inadm" when it cannot be a payload (`admissiblePayload`), "spare" when, outside
-the nullable representation, a value of `t` can be the word the type would
-otherwise take (Empty for `Maybe`, a null-cons word for a user type), and "adm"
-otherwise.
+{-| Returns the member with the least layout key of the cycle that `start` is on, which its
+payloads lead round through the candidates. `payloads` gives the payload of each candidate.
 -}
-censusClass : (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Bool -> Mono.MonoType -> String
-censusClass shapesOf isMaybe t =
-    if not (admissiblePayload t) then
-        "inadm"
+leastOfCycle : Mono.LayoutMap Mono.MonoType -> Mono.MonoType -> Mono.MonoType
+leastOfCycle payloads start =
+    let
+        go : Mono.MonoType -> Mono.MonoType -> String -> Mono.MonoType
+        go t least leastKey =
+            case Mono.layoutMapGet t payloads of
+                Just payload ->
+                    if Mono.eqKeyLayout payload start then
+                        least
+
+                    else
+                        let
+                            key : String
+                            key =
+                                Mono.toComparableLayoutType payload
+                        in
+                        if key < leastKey then
+                            go payload payload key
+
+                        else
+                            go payload least leastKey
+
+                Nothing ->
+                    least
+    in
+    go start start (Mono.toComparableLayoutType start)
+
+
+{-| Returns a label for the payload type `t` of a Maybe-shaped type: "adm" when
+`admissiblePayload` accepts it and "inadm" when not. `choose` can still leave out a
+type with an admissible payload.
+-}
+censusClass : Mono.MonoType -> String
+censusClass t =
+    if admissiblePayload t then
+        "adm"
 
     else
-        let
-            w =
-                plainWords shapesOf t
-        in
-        if (isMaybe && w.empty) || (not isMaybe && w.nullCons) then
-            "spare"
-
-        else
-            "adm"
+        "inadm"
 
 
 -- ====== THE PASS ======
 
 
-{-| What one run of the pass did.
+{-| The counts of one choice of nullable types and of the rewrite that followed.
+
+`candidates` counts the candidates of `choose`, before any of them is left out.
+One that is left out is counted under the first reason that applies: `excludedKv`
+if kernel code can see it, and `excludedRecursive` if it is left without a null word, because of a cycle or
+because it is nested too deeply. `testsRewritten` also counts tests that were for the
+constructor without fields already.
+
 -}
 type alias NullStats =
     { candidates : Int
     , nullable : Int
     , excludedKv : Int
-    , excludedMeets : Int
     , excludedRecursive : Int
-    , spare : Int
     , testsRewritten : Int
     }
 
 
-{-| The statistics as one line for the inline report.
+{-| Returns the counts as one line of a report.
 -}
 renderStats : NullStats -> String
 renderStats s =
@@ -283,19 +242,16 @@ renderStats s =
         ++ String.fromInt s.candidates
         ++ " admissible types made nullable; excluded kernel-visible "
         ++ String.fromInt s.excludedKv
-        ++ ", meeting another view "
-        ++ String.fromInt s.excludedMeets
         ++ ", recursive "
         ++ String.fromInt s.excludedRecursive
-        ++ "; spare null words "
-        ++ String.fromInt s.spare
         ++ "; rewrote "
         ++ String.fromInt s.testsRewritten
         ++ " decision-tree tests"
 
 
-{-| A chosen nullable type's constructors (`info`) and the nullary one's
-declaration index, which the rewritten tests carry.
+{-| What the rewrite needs to know of one nullable type: how it is represented,
+and `nullIndex`, the index of the constructor without fields, which the rewritten
+tests carry.
 -}
 type alias Info =
     { info : Mono.NullableInfo
@@ -303,8 +259,8 @@ type alias Info =
     }
 
 
-{-| The two constructors of a Maybe-shaped type, the nullary one first, with
-the nullary one's declaration index.
+{-| Returns the two constructors of a Maybe-shaped type, the one without fields
+first, whatever their order in `shapes`. Any other type gives `Nothing`.
 -}
 maybeShape : List Mono.CtorShape -> Maybe ( Mono.CtorShape, Mono.CtorShape )
 maybeShape shapes =
@@ -324,33 +280,26 @@ maybeShape shapes =
             Nothing
 
 
+{-| Returns the zero-based index with the value `n`. A negative `n` gives the first index.
+-}
 indexOf : Int -> Index.ZeroBased
 indexOf n =
     List.foldl (\_ i -> Index.next i) Index.first (List.range 1 n)
 
 
-{-| Chooses the nullable types of `graph` and rewrites its decision trees
-(plans/constructor-representation-levels.md §7, N1a and, with `userTypes`, N1b).
+{-| Chooses the nullable types of a graph, as `choose` does, records them in it,
+and rewrites its decision trees, as `rewriteStep` does.
 
-A candidate is a `Maybe t`, or with `userTypes` a Maybe-shaped user type that
-is not kernel-owned, whose field type `t` is `admissiblePayload`, that is not
-kernel-visible at that instantiation. Each chosen type's null word is chosen by
-`assignNullWords`, which drops a recursive candidate. A candidate that meets any other view in `meets` (taken on the
-graph this pass runs on) is excluded: an erased `Maybe a` reading a bare value
-would take it for a `Custom`.
-
-The chosen types are recorded in the graph's `repr.nullable`; the code
-generator builds and reads their values in the nullable representation. This
-pass only rewrites each decision-tree test of the field constructor on a
-nullable value into the negated test of the nullary constructor, since a bare
-field has no constructor tag to test.
+The expressions that build a value or read its payload are left as they are. They
+take the nullable form in code generation, from the graph's `repr.nullable`. The
+types in `kv` must be written as this graph has them.
 
 -}
-run : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullStats )
-run opts kv meets (Mono.MonoGraph g) =
+run : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullStats )
+run opts kv (Mono.MonoGraph g) =
     let
         choice =
-            choose opts kv meets g.ctorShapes
+            choose opts kv g.ctorShapes
 
         ( nodes1, rewritten ) =
             if Mono.layoutMapIsEmpty choice.nullable then
@@ -381,8 +330,8 @@ run opts kv meets (Mono.MonoGraph g) =
     )
 
 
-{-| The nullable types chosen for a graph, with what the choice found. The
-decision-tree tests are rewritten afterwards, by `rewriteStep`.
+{-| The nullable types chosen for a graph, with the counts of the choice, in which
+`testsRewritten` is still 0.
 -}
 type alias Choice =
     { nullable : Mono.LayoutMap Info
@@ -390,8 +339,8 @@ type alias Choice =
     }
 
 
-{-| Records the chosen nullable types in the graph's `repr.nullable`, which the
-code generator reads.
+{-| Records the chosen nullable types in the graph's `repr.nullable`, which code
+generation reads, in place of what was there.
 -}
 recordNullable : Choice -> Mono.MonoGraph -> Mono.MonoGraph
 recordNullable choice (Mono.MonoGraph g) =
@@ -399,20 +348,32 @@ recordNullable choice (Mono.MonoGraph g) =
         repr =
             g.repr
     in
-    Mono.MonoGraph { g | repr = { repr | nullable = Mono.layoutMapMap (\_ i -> i.info) choice.nullable } }
+    Mono.MonoGraph { g | repr = { repr | nullable = chosenInfos choice } }
 
 
-{-| Chooses the nullable types of a graph whose constructors are `ctorShapes`,
-as `run` does, without rewriting anything.
+{-| Returns the chosen nullable types, as `repr.nullable` holds them.
 -}
-choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
-choose opts kv meets ctorShapes =
-    let
-        shapesOf t =
-            Mono.layoutMapGet t ctorShapes
+chosenInfos : Choice -> Mono.LayoutMap Mono.NullableInfo
+chosenInfos choice =
+    Mono.layoutMapMap (\_ i -> i.info) choice.nullable
 
-        -- Admissible candidates, before the kernel-visibility and meet exclusions.
-        admissibleCands : List ( Mono.MonoType, ( Info, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } ) )
+
+{-| Chooses the nullable types among the types of `ctorShapes`.
+
+A candidate is a `Maybe`, or with `userTypes` another Maybe-shaped type that is
+not kernel-owned, whose payload is an `admissiblePayload`. It is left out if:
+
+  - `kv` holds it, so that kernel code may build or read it;
+  - no null word can be found for it, because its payload leads back to it through
+    nullable types or because it is nested too deeply.
+
+`assignNullWords` gives the null words.
+
+-}
+choose : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
+choose opts kv ctorShapes =
+    let
+        admissibleCands : List ( Mono.MonoType, ( Info, Mono.MonoType ) )
         admissibleCands =
             Mono.layoutMapFoldl
                 (\key shapes acc ->
@@ -436,10 +397,11 @@ choose opts kv meets ctorShapes =
                                         { nullCtor = nullShape.name
                                         , valueCtor = valueShape.name
                                         , nullWord = Mono.emptyNullWord
+                                        , nullFirst = nullShape.tag < valueShape.tag
                                         }
                                     , nullIndex = indexOf nullShape.tag
                                     }
-                                  , { payload = payload, isMaybe = isMaybeType key, nullIndex = nullShape.tag }
+                                  , payload
                                   )
                                 )
                                     :: acc
@@ -456,73 +418,43 @@ choose opts kv meets ctorShapes =
         notKv =
             List.filter (\( key, _ ) -> not (KernelVisible.isVisibleInstance kv key)) admissibleCands
 
-        candKeys =
-            List.map Tuple.first notKv |> Mono.layoutSetFromList
-
-        isCand t =
-            case t of
-                Mono.MCustom _ _ _ ->
-                    Mono.layoutSetMember t candKeys
-
-                _ ->
-                    False
-
-        excluded =
-            List.foldl
-                (\m acc ->
-                    if (isCand m.a || isCand m.b) && not (Mono.eqKeyLayout m.a m.b) then
-                        acc
-                            |> (if isCand m.a then
-                                    Mono.layoutSetInsert m.a
-
-                                else
-                                    identity
-                               )
-                            |> (if isCand m.b then
-                                    Mono.layoutSetInsert m.b
-
-                                else
-                                    identity
-                               )
-
-                    else
-                        acc
-                )
-                Mono.layoutSetEmpty
-                meets
-
-        unexcluded =
-            List.filter (\( key, _ ) -> not (Mono.layoutSetMember key excluded)) notKv
-
         ( nullWords, recursive ) =
-            assignNullWords shapesOf (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
+            assignNullWords (List.map (\( key, ( _, payload ) ) -> ( key, payload )) notKv)
 
         chosen =
             List.filterMap
                 (\( key, ( info, _ ) ) ->
                     Mono.layoutMapGet key nullWords
-                        |> Maybe.map (\nw -> ( key, { info | info = { nullCtor = info.info.nullCtor, valueCtor = info.info.valueCtor, nullWord = nw } } ))
+                        |> Maybe.map
+                            (\nullWord ->
+                                let
+                                    unplaced =
+                                        info.info
+                                in
+                                ( key, { info | info = { unplaced | nullWord = nullWord } } )
+                            )
                 )
-                unexcluded
+                notKv
 
         nullable : Mono.LayoutMap Info
         nullable =
             List.foldl (\( key, info ) acc -> Mono.layoutMapInsert key info acc) Mono.layoutMapEmpty chosen
-
     in
     { nullable = nullable
     , stats =
         { candidates = List.length admissibleCands
         , nullable = List.length chosen
         , excludedKv = List.length admissibleCands - List.length notKv
-        , excludedMeets = List.length notKv - List.length unexcluded
         , excludedRecursive = List.length recursive
-        , spare = List.length (List.filter (\( _, i ) -> not i.info.nullWord.nullCons && i.info.nullWord.index > 0) chosen)
         , testsRewritten = 0
         }
     }
 
 
+{-| Rewrites the decision trees in the body of a definition, a tail function or a
+port, and returns `n` increased by the number of tests rewritten. Any other node
+is returned as it is.
+-}
 rewriteNode : Mono.LayoutMap Info -> Mono.MonoNode -> Int -> ( Mono.MonoNode, Int )
 rewriteNode nullable node n =
     let
@@ -546,12 +478,20 @@ rewriteNode nullable node n =
             ( node, n )
 
 
-{-| The rewrite of one expression in a bottom-up traversal (`Traverse.traverseExpr`):
-a `case` whose decision tree tests a nullable value has those tests rewritten,
-and `cnt` counts the rewritten tests. `norm` is applied to a tested value's type
-before it is looked up in `nullable`, so that the step can run on a node whose
-types a pass in the same traversal has not rewritten yet (`EraseWrappers`
-passes `eraseType`).
+{-| Rewrites the decision tree of one `case` for the nullable types, as a step for
+`Traverse.traverseExpr`. Returns `Nothing` when `expr` is not a `case` that tests
+a nullable value, and `cnt` increased by the number of tests rewritten.
+
+After the step each test on a nullable value is for the constructor without
+fields, in a chain of its own. A `FanOut` on such a value becomes a `Chain`, and
+a chain of several tests with such a value among them becomes nested chains of
+one test each. The failure branch is then in the tree more than once, so a branch
+body in it that holds a closure is moved into the jumps of the `case`.
+
+`norm` is applied to a tested value's type before the type is looked up in
+`nullable`. It lets the step run on a node whose types another rewrite in the
+same traversal has yet to change.
+
 -}
 rewriteStep : (Mono.MonoType -> Mono.MonoType) -> Mono.LayoutMap Info -> Int -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, Int )
 rewriteStep norm nullable cnt expr =
@@ -563,11 +503,8 @@ rewriteStep norm nullable cnt expr =
 
 
 {-| Returns whether `node` has a `case` whose decision tree tests a value of a
-nullable type: whether `rewriteStep` can rewrite anything in it. The types are
-looked up as they stand, so a type that a pass in the same traversal erases to a
-nullable one is that pass's to report (`EraseWrappers.rewriteNodes` asks only
-about a node that mentions no erased type). It reads the decision trees only,
-not the types of the node's other expressions.
+nullable type, so that `rewriteStep` can have something to do in it. The types are
+looked up as they stand, as `rewriteStep identity` looks them up.
 -}
 touchesNode : Mono.LayoutMap Info -> Mono.MonoNode -> Bool
 touchesNode nullable node =
@@ -626,6 +563,10 @@ touchesNode nullable node =
                 False
 
 
+{-| Rewrites `expr` as `rewriteStep` describes, with `nullableAtPath` saying which
+of the tested values are nullable. New jumps are numbered from one above the
+highest number in the `case`.
+-}
 rewriteCase : (Mono.MonoDtPath -> Maybe Info) -> Int -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, Int )
 rewriteCase nullableAtPath cnt expr =
     case expr of
@@ -648,13 +589,15 @@ rewriteCase nullableAtPath cnt expr =
 
 
 {-| Gets a decision tree ready for `rewriteDecider`, which splits a chain of
-several tests, one of which is on a nullable value, into nested one-test chains,
-each with the chain's failure branch: the failure branch is then in the tree
-once per test. An `Inline` leaf of it that holds a closure would put that
-lambda in the graph more than once under one lambda id, and later passes can
-transform the copies apart (MONO_019). So each such leaf becomes a `Jump` to a
-new jump of the `case`, numbered from the first free index, and the copies
-share it. Leaves without a closure stay inline.
+several tests, at least one of them on a nullable value, into nested chains and
+so puts the chain's failure branch in the tree once per test. An `Inline` leaf
+that holds a closure would then be in the graph more than once, with one lambda id
+for several closures. In the failure branch of such a chain each such leaf becomes
+a `Jump` instead, which the copies share.
+
+The state `st` is the number for the next new jump and the jumps made so far, the
+latest first.
+
 -}
 prepareChains : (Mono.MonoDtPath -> Maybe Info) -> Mono.Decider Mono.MonoChoice -> ( Int, List ( Int, Mono.MonoExpr ) ) -> ( Mono.Decider Mono.MonoChoice, ( Int, List ( Int, Mono.MonoExpr ) ) )
 prepareChains nullableAtPath decider st =
@@ -708,6 +651,10 @@ prepareChains nullableAtPath decider st =
                     ( decider, st )
 
 
+{-| Replaces each `Inline` leaf that holds a closure by a `Jump` with a new number,
+and adds its expression to the jumps in the state, which `prepareChains`
+describes.
+-}
 hoistClosures : Mono.Decider Mono.MonoChoice -> ( Int, List ( Int, Mono.MonoExpr ) ) -> ( Mono.Decider Mono.MonoChoice, ( Int, List ( Int, Mono.MonoExpr ) ) )
 hoistClosures decider (( next, hoisted ) as st) =
     case decider of
@@ -756,6 +703,8 @@ hoistClosures decider (( next, hoisted ) as st) =
                     ( decider, st )
 
 
+{-| Returns whether there is a `MonoClosure` anywhere in `e`.
+-}
 holdsClosure : Mono.MonoExpr -> Bool
 holdsClosure e =
     Traverse.foldExpr
@@ -771,11 +720,16 @@ holdsClosure e =
         e
 
 
+{-| Returns what is known of the nullable type of the value at `path`, if it has one.
+-}
 nullableAt : Mono.LayoutMap Info -> Mono.MonoDtPath -> Maybe Info
 nullableAt nullable path =
     Mono.layoutMapGet (Mono.dtPathType path) nullable
 
 
+{-| Returns the constructor test `test` changed to test for the constructor without
+fields. A test of another kind is returned as it is.
+-}
 nullTestFor : Info -> Test.Test -> Test.Test
 nullTestFor info test =
     case test of
@@ -786,6 +740,10 @@ nullTestFor info test =
             test
 
 
+{-| Returns a test for the constructor without fields. The type's module and options
+are taken from `test`, an edge of the `FanOut` that is being replaced, if it is a
+constructor test.
+-}
 nullTestForFan : Info -> Test.FanTest -> Test.Test
 nullTestForFan info test =
     case test of
@@ -796,6 +754,10 @@ nullTestForFan info test =
             Test.IsCtor ModuleName.maybe info.info.nullCtor info.nullIndex 2 Can.Normal
 
 
+{-| Rewrites the tests on nullable values in a decision tree into tests for the
+constructor without fields, and returns `cnt` increased by their number. The value
+of a leaf is not looked at.
+-}
 rewriteDecider : (Mono.MonoDtPath -> Maybe Info) -> Mono.Decider a -> Int -> ( Mono.Decider a, Int )
 rewriteDecider nullableAtPath decider cnt =
     case decider of
@@ -880,8 +842,10 @@ rewriteDecider nullableAtPath decider cnt =
                             ( decider, cnt )
 
 
-{-| A chain of `tests`, all of which must pass to reach `success`, as nested
-chains in which every test on a nullable value tests the nullary constructor.
+{-| Builds nested chains of one test each that reach `success` when all of `tests`
+pass and `failure` when one does not. A test on a nullable value for the
+constructor with the field becomes a test for the other one, with its two branches
+exchanged.
 -}
 buildChain : (Mono.MonoDtPath -> Maybe Info) -> List ( Mono.MonoDtPath, Test.Test ) -> Mono.Decider a -> Mono.Decider a -> Int -> ( Mono.Decider a, Int )
 buildChain nullableAtPath tests success failure cnt =

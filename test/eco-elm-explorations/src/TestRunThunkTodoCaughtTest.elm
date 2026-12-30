@@ -1,12 +1,16 @@
 module TestRunThunkTodoCaughtTest exposing (main)
 
-{-| A test that reaches `Debug.todo` or a runtime crash (here a kernel's,
-`Tensor.sub` of Boolean tensors), run through `Test.Runner`, fails with "This
-test failed because it threw an exception" and the run goes on
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md, step 5, ruling M1). For
-`Debug.todo` only whether the reason starts with that text is printed: the
-exception's own text names the module and region in JavaScript and not in eco.
-A crash's text is the same on both (`Error: <message>`), so it is printed whole.
+{-| A test that crashes should fail by itself and not take the rest of the run with it. On
+JavaScript and the JVM the kernel function that `Test.Runner` calls a test through, `runThunk`,
+catches the crash. Native code cannot, so there the test is expected to fail, and
+`TestRunThunkTodoNativeTest` checks what happens instead.
+
+The assertions check that a test reaching `Debug.todo` and one reaching a crash in a kernel
+function both fail because of an exception, and that the test after them still runs and passes.
+For `Debug.todo` they check only how the failure text starts, because the rest differs: JavaScript
+names the module and the place in it, and the JVM does not. The text of the kernel crash is the
+same on both, so it is checked whole.
+
 -}
 
 -- XFAIL-NATIVE: native ends the process by design (D8); the JVM (M1) and JS catch
@@ -21,6 +25,9 @@ import Test.Runner
 import Tensor exposing (DType(..))
 
 
+{-| A test that reaches `Debug.todo`, one that subtracts `Boolean` tensors, which is a crash, and
+one that passes.
+-}
 suite : Test
 suite =
     describe "caught"
@@ -30,16 +37,23 @@ suite =
         ]
 
 
+{-| Returns the `Boolean` vector of the given numbers.
+-}
 bools : List Float -> Tensor.Tensor
 bools xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList Boolean [ List.length xs ] xs)
 
 
+{-| Tells whether a failure text is the one `Test.Runner` gives to a test that threw an exception.
+-}
 threw : String -> Bool
 threw =
     String.startsWith "This test failed because it threw an exception"
 
 
+{-| Runs a test and logs its label with the failure text, or `pass`, of each of its expectations.
+For the test `todo` it logs whether a text satisfies `threw`.
+-}
 outcome : Test.Runner.Runner -> ()
 outcome runner =
     let
@@ -56,6 +70,8 @@ outcome runner =
         Debug.log name reasons |> always ()
 
 
+{-| Runs the tests of `suite` in order and logs the outcome of each.
+-}
 run : () -> ()
 run _ =
     case Test.Runner.fromTest 100 (Random.initialSeed 42) suite of

@@ -12,18 +12,16 @@ module Compiler.LocalOpt.Typed.Names exposing
 and the operations that read and change it.
 
 Optimizing an expression produces more than the new expression. It also has to
-record which other definitions the result refers to, its _dependencies_, so
-that later phases know what to include, and it has to invent names for
-temporaries it introduces. On the typed path it also needs the type of every
-local variable it meets, because each optimized node carries a type and a local
-reference is typed by its binding.
+collect _dependencies_, the globals and kernel modules registered as used, and to
+invent names for the temporaries it introduces. On the typed path it also needs
+the types of the local variables in scope, because an optimized expression
+carries its type and a local reference is typed by its binding.
 
 `Tracker` is a state monad holding all three. `run` starts it with a counter of
 0 and everything empty, and returns the dependencies and the result.
 
-Unlike `Compiler.LocalOpt.Erased.Names`, it keeps no record field use counts:
-only the JavaScript backend reads those, from the erased graph, so the
-`registerField*` functions here only return their value.
+Unlike `Compiler.LocalOpt.Erased.Names`, it keeps no record field use counts, so
+the `registerField*` functions here only return their value.
 
 The _local type environment_ is a map from local variable names to their types.
 It is scoped: `withVarTypes` adds bindings for one sub-computation and puts the
@@ -146,7 +144,8 @@ run (Tracker k) =
 -- ====== NAME GENERATION ======
 
 
-{-| Returns a fresh name, `_v` followed by the counter, and advances the counter.
+{-| A computation that produces a fresh name, `_v` followed by the counter, and
+advances the counter.
 
 The names are distinct within one `run`, and a later run starts again from
 `_v0`. They cannot collide with a name from source code, which cannot begin
@@ -273,30 +272,30 @@ registerCtor region home (A.At _ name) index opts itype tvar =
                     tResult uid (EverySet.insert TOpt.toComparableGlobal identity newDeps) locals (TOpt.VarBox region global { tipe = itype, tvar = tvar })
 
 
-{-| The global for `Basics.identity`, which `registerCtor` adds as a dependency
-of every `Unbox` constructor.
+{-| The global for `Basics.identity`, which `registerCtor` registers along with
+an `Unbox` constructor.
 -}
 identity : TOpt.Global
 identity =
     TOpt.Global ModuleName.basics Name.identity_
 
 
-{-| Returns `value`. A field use is not counted on the typed path (see the
-module docstring); the erased path's `registerField` counts it.
+{-| Returns `value`. Field uses are not counted on the typed path; the function
+of the same name in `Compiler.LocalOpt.Erased.Names` counts them.
 -}
 registerField : Name -> a -> Tracker a
 registerField _ value =
     pure value
 
 
-{-| Returns `value`, as `registerField` does for each key of the dictionary.
+{-| Returns `value`. Like `registerField`, it counts nothing.
 -}
 registerFieldDict : Dict Name v -> a -> Tracker a
 registerFieldDict _ value =
     pure value
 
 
-{-| Returns `value`, as `registerField` does for each name in the list.
+{-| Returns `value`. Like `registerField`, it counts nothing.
 -}
 registerFieldList : List Name -> a -> Tracker a
 registerFieldList _ value =

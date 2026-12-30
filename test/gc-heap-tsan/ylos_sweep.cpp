@@ -1,51 +1,49 @@
-// Register CR-019 (plans/threaded-gc-concurrency-register.md), legacy nursery:
-// a young large object (YLOS) header written under ylos_mu_ and read by a
-// sweep slice under promo_mu_, in one parallel minor.
+// Two arms of `gc-heap-tsan` for one data race on the header of a young large object. The race is between two workers
+// of a parallel minor collection. One ages or promotes the object, writing its header under the lock for young large
+// objects (`ylos_mu_`). The other, in need of a cell, runs a slice of the lazy sweep under the promotion lock
+// (`promo_mu_`), and the sweep reads an object's header to step over it. Neither lock covers both accesses.
 //
-// A pointer-bearing object whose size lies in (the largest size class,
-// alloc_buffer_size) and that the placement sends to the YLOS lives in a MIXED
-// block (allocateFromBagPage). A STW major marks it (it is reachable) and
-// leaves a lazy sweep pending over every mixed block (prepareMetaForLazySweep).
-// In the parallel minors that follow, a promotion worker whose ladder runs
-// sweep-on-demand (ladderFrom2W -> sweepOnDemandAllocate -> lazySweep, under
-// promo_mu_) steps over the live YLOS with getObjectSize (a read of its header
-// word), and the validate-only V11 walk re-reads it at the block's end, while
-// another worker that reaches the YLOS through a young parent ages it in place
-// (reachYoungLargeP: h->age++) or promotes it (promoteYoungLarge: age = 0),
-// under ylos_mu_. Two locks, one plain write.
+// A young large object (YLOS, below) is one that is placed in old-generation address space while it is still young,
+// because it is large. It ages like a nursery object but never moves.
+//
+// Neither arm reaches that race in the present runtime. Every young large object made here gets a cell in a
+// large-object-space (LOS) block, and the lazy sweep walks no such block. Both header accesses are also relaxed atomic
+// ones, which ThreadSanitizer (TSan) does not report as a race with each other. So a clean run is not evidence about
+// the race. What the arms still do is run the collector on this shape of heap, under TSan and with heap validation on.
 //
 //   gc-heap-tsan ylos-sweep [seed [rounds [workers [jitter_us [age [sweep_bytes]]]]]]
+//   gc-heap-tsan det-cr019 {t1first|t2first}
 //
-// (TSan build.) Defaults: seed 1, 12 rounds, 4 workers, no jitter, promotion
-// age 2 (a family is aged in two minors after the major and promoted in place
-// in the third: three racing minors), sweep slice 1024 bytes. A small old
-// population (256 leaves of four kinds, at least three sizes) is promoted once. Per round:
-//   (1) the previous round's sweep is finished on the mutator and its families
-//       and trees are dropped (at this round's major their blocks are all dead:
-//       released under the low 64 KiB floor, so they are not swept); then
-//       `age` minors age fresh cohorts of young trees (Tuple2 nodes over leaves
-//       of every class), so the minors after the major promote from the first;
-//   (2) 24 young large object families are built: an Array in the YLOS band
-//       (2 KiB, 4 KiB) -- a mixed bag page each -- whose elements point at
-//       eight young `Just n` Customs and at old population leaves (never a
-//       boxed Int: HEAP_046 rules them out of an Array), under eight young Tuple2
-//       parents joined by a Tuple2 tree under one root;
-//   (3) a STW major: the Arrays are marked; a lazy sweep is pending over the
-//       YLOS pages (and the population's blocks, if demoted);
-//   (4) six parallel minors promote the tree cohorts while the sweep is
-//       pending: the uniform blocks' free cells run out, so the workers sweep
-//       on demand (no pre-drain slice, no virgin block first).
-// Before each minor the driver counts the families whose Array is still young
-// and still ahead of the sweep cursor ("exposed"); after it, those the sweep
-// passed in that minor ("walked": the minor both aged and swept that YLOS --
-// the race's precondition). Every family and tree is checked after each minor.
+// `ylos-sweep` is random, and is also the last scenario of the default run, with its default arguments. `det-cr019`
+// orders two threads by hand, and is described above `ylosDetMain`. Both use the heap that `ylosConfig` describes.
 //
-// Not part of the default `gc-heap-tsan` run: it is expected to fail under TSan
-// until CR-019 is fixed (every run with 1024- or 4096-byte slices reports the
-// pair above). The same parallel sweep-on-demand could also reach the promo
-// races (CR-002, CR-028, CR-001), though none showed in this arm's runs; a
-// report naming reachYoungLargeP or promoteYoungLarge against lazySweep is
-// CR-019.
+// The values `ylos-sweep` works on:
+//   - The population: 256 small old leaves, kept for the whole run.
+//   - Trees: Tuple2 nodes over random leaves, three or four levels deep. Only a tree's root is rooted, so the workers
+//     find the rest of it through the root and can share the work.
+//   - Families: an Array of 2,096 to 4,008 bytes, always a YLOS, whose elements are population leaves and eight young
+//     `Just n` values. Eight Tuple2 parents refer to it, joined by a Tuple2 tree under one root.
+//
+// Each round:
+//   (1) finishes the last round's sweep, drops its families and trees, and runs `age` minors with a new batch of trees
+//       before each, so that the first minor after the major already promotes trees;
+//   (2) builds 24 families;
+//   (3) runs a stop-the-world major, which marks the Arrays and leaves a lazy sweep pending unless its own first slice
+//       finishes the sweep;
+//   (4) runs six minors, with a new batch of trees before each. A worker that finds no free cell for a promotion
+//       sweeps, if a sweep is pending. The first `age` of these minors age the Arrays and the next one promotes them.
+//
+// What `ylos-sweep` checks, after each minor of step (4):
+//   - every tree still has its depth and its Tuple2 nodes, and each leaf passes `leafOk`;
+//   - a family's parents all refer to one Array, which has its tag and length, and each parent keeps its number;
+//   - an Array's young elements are the exact values they were built with, and its old ones pass `leafOk`;
+//   - every population leaf passes `leafOk`.
+// A failed check prints a message and exits with 1. A TSan report makes the exit code 66.
+//
+// Among what is not tested: which leaf a slot holds, since `leafOk` accepts any well-formed one, and the contents of
+// String leaves. The summary line counts the young Arrays that lay ahead of the sweep at a minor's start, and those the
+// sweep passed during that minor, which is what the race needs. Nothing checks these counts, and both are 0 while the
+// Arrays are in LOS blocks.
 #include "Allocator.hpp"
 #include "HeapHelpers.hpp"
 #include "OldGenSpace.hpp"
@@ -63,11 +61,16 @@ using namespace Elm;
 
 namespace {
 
+/// Prints `w` and the number `v` to stderr as a failure of the `ylos-sweep` arm, and exits with 1.
 [[noreturn]] void failY(const char* w, long long v = -1) {
     std::fprintf(stderr, "ylos_sweep FAIL: %s %lld\n", w, v);
     std::exit(1);
 }
 
+/// A registered root holding one heap word, `h`, from construction until destruction.
+///
+/// The collector updates `h` when the value moves. The allocator must outlive the root. A `YRoot` must not be copied,
+/// which nothing prevents: it is the address of its own `h` that is registered, and a copy's would not be.
 struct YRoot {
     Allocator& a;
     HPointer h;
@@ -75,12 +78,16 @@ struct YRoot {
     ~YRoot() { a.getRootSet().removeRoot(&h); }
 };
 
+/// An offset added to the Int in each `Just` built here and to the first Int of each tuple leaf, so that a check can
+/// tell them from stray small ones.
 constexpr int64_t kTag = 0x7110000;
 
-// `Just v`: a Custom with one unboxed Int field, the arm's small leaf. Not a boxed Int: the Arrays hold
-// these in kind-0 slots, which may not hold a boxed primitive (HEAP_046, G1).
+/// Returns `Just v`, with `v` held raw in its field. A GC point.
+///
+/// The Arrays refer to these values from boxed slots, where an Int in a heap object of its own is not allowed.
 HPointer justInt(i64 v) { return alloc::custom1(0, alloc::unboxedInt(v), 1); }
-// Whether `o` is `Just v` with an unboxed Int field, and then its `v`.
+/// Returns whether `o`, which must not be null, is a `Just` holding a raw Int, and sets `v` to that Int if it is.
+/// Otherwise `v` is unchanged.
 bool justIntValue(const void* o, i64& v) {
     const Custom* c = static_cast<const Custom*>(o);
     if (c->header.tag != Tag_Custom || c->header.size != 1 || c->ctor != 0 || (c->unboxed & 0x3) != 1) return false;
@@ -88,6 +95,8 @@ bool justIntValue(const void* o, i64& v) {
     return true;
 }
 
+/// Returns a new small leaf made from `id`: for `kind` 0 a `Just`, for 1 a Tuple2 and for 2 a Tuple3, all of raw Ints,
+/// and for any other a String of 1 to 13 equal letters. `id` must not be negative. A GC point.
 HPointer leaf(int kind, int64_t id) {
     switch (kind) {
         case 0: return justInt(kTag + id);
@@ -102,6 +111,10 @@ HPointer leaf(int kind, int64_t id) {
     }
 }
 
+/// Returns whether `o`, which must not be null, is a value that `leaf` could have made, as far as it is checked.
+///
+/// The fields of a tuple must agree with each other, and the number in a `Just` must be at least `kTag`. Any String
+/// passes. It does not tell which leaf `o` is.
 bool leafOk(void* o) {
     const Header* h = getHeader(o);
     switch (h->tag) {
@@ -119,8 +132,8 @@ bool leafOk(void* o) {
     }
 }
 
-// A young tree of Tuple2 nodes over leaves of every kind (only its root is
-// rooted: the gang's workers steal subtrees and promote them in parallel).
+/// Returns a new full binary tree of Tuple2 nodes, `depth` levels of them, over leaves of random kinds. Each leaf takes
+/// the next id from `next`. The result is not rooted. A GC point.
 HPointer tree(int depth, int64_t& next, std::mt19937_64& rng) {
     if (depth == 0) return leaf(static_cast<int>(rng() % 4), next++);
     HPointer l = tree(depth - 1, next, rng);
@@ -129,6 +142,7 @@ HPointer tree(int depth, int64_t& next, std::mt19937_64& rng) {
     return alloc::tuple2(alloc::boxed(keep_l.h), alloc::boxed(r), 0);
 }
 
+/// Fails the run unless `p` is a tree as `tree` builds with this `depth`, each of whose leaves passes `leafOk`.
 void checkTree(Allocator& a, HPointer p, int depth) {
     void* o = a.resolve(p);
     if (!o) failY("a tree node vanished", depth);
@@ -141,22 +155,30 @@ void checkTree(Allocator& a, HPointer p, int depth) {
     }
 }
 
-constexpr int kDepth = 3;   // eight parents per family
+/// The levels of Tuple2 nodes above a family's parents, its root included.
+constexpr int kDepth = 3;
+/// The number of parents that refer to a family's Array.
 constexpr int kParents = 1 << kDepth;
 
+/// One family: a rooted tree of Tuple2 parents that all refer to the same Array.
 struct Fam {
     std::unique_ptr<YRoot> root;
-    int64_t serial = 0;
-    size_t len = 0;
-    int age = 0;   // minors since the family was built
+    int64_t serial = 0;   ///< The family's number, from which the values in it are made.
+    size_t len = 0;       ///< The length of its Array, in elements.
+    int age = 0;          ///< Not used.
 };
 
+/// Returns the number in the young value at index `i` of the Array of family `serial`. It repeats every eight indexes.
 i64 famInt(int64_t serial, size_t i) { return kTag + serial * 16 + static_cast<i64>(i % 8); }
 
+/// Builds family `serial` with an Array of `len` elements, and returns its root, which is not rooted. A GC point.
+///
+/// Every third element, from index 0, is a leaf of `olds`, which must not be empty. Each other element, at index `i`,
+/// is number `i % 8`, counted from 0, of the family's own eight young `Just` values.
 HPointer buildFam(Allocator& a, int64_t serial, size_t len, const std::vector<std::unique_ptr<YRoot>>& olds) {
     std::vector<std::unique_ptr<YRoot>> young;
     for (size_t j = 0; j < 8; ++j) young.push_back(std::make_unique<YRoot>(a, justInt(famInt(serial, j))));
-    std::vector<HPointer> e(len);   // no allocation between the fill and the Array
+    std::vector<HPointer> e(len);   // not rooted: no GC point may come between the fill and the Array
     for (size_t i = 0; i < len; ++i)
         e[i] = (i % 3 == 0) ? olds[(static_cast<size_t>(serial) * 7919 + i) % olds.size()]->h : young[i % 8]->h;
     YRoot arr(a, alloc::arrayFromPointers(e));
@@ -175,6 +197,8 @@ HPointer buildFam(Allocator& a, int64_t serial, size_t len, const std::vector<st
     return level[0]->h;
 }
 
+/// Appends to `out` the Tuple2 parents of the family tree `p`, which has `depth` levels above them. Fails the run if a
+/// node on the way is not a Tuple2. The pointers are good until the next collection.
 void famParents(Allocator& a, HPointer p, int depth, std::vector<Tuple2*>& out) {
     void* o = a.resolve(p);
     if (!o || getHeader(o)->tag != Tag_Tuple2) failY("a family node changed", depth);
@@ -184,7 +208,11 @@ void famParents(Allocator& a, HPointer p, int depth, std::vector<Tuple2*>& out) 
     famParents(a, t->b.p, depth - 1, out);
 }
 
-// The family's Array (resolved), after checking every parent agrees on it.
+/// Returns the address of the Array of `f`, after checking that all its parents refer to it.
+///
+/// If `full`, also checks each parent's number, the Array's tag and length, and its elements: the young ones exactly,
+/// the old ones with `leafOk`. A failed check ends the run. The address is good while the family is reachable if the
+/// Array is a YLOS, which does not move, and otherwise until the next collection.
 void* famArray(Allocator& a, const Fam& f, bool full) {
     std::vector<Tuple2*> ps;
     famParents(a, f.root->h, kDepth, ps);
@@ -213,29 +241,32 @@ void* famArray(Allocator& a, const Fam& f, bool full) {
     return arr;
 }
 
-// The ylos-sweep geometry (shared with det-cr019).
+/// Returns the heap both arms use, with `workers` minor-collection threads (0 lets the runtime choose), promotion age
+/// `age` and lazy-sweep slices of `sweep_bytes` bytes.
+///
+/// Its blocks are small, so that a sweep has several to walk. Every Array of a family is a YLOS. A parallel minor
+/// sweeps nothing before it starts to copy, and while a sweep is pending a worker sweeps before it takes a new block,
+/// so the sweeping done in such a minor falls to its workers.
 HeapConfig ylosConfig(unsigned workers, unsigned age, size_t sweep_bytes) {
     HeapConfig cfg;
-    cfg.alloc_buffer_size = 4096;              // small blocks: a bag page per YLOS
-    cfg.large_object_threshold = 2048;         // largest size class 2 KiB: the YLOS band is (2 KiB, 4 KiB)
-    cfg.large_ptr_nursery_divisor = 0;         // every pointer-bearing large object is a YLOS
-    cfg.nursery_block_count = 64;              // 128 KiB per side: small, room for the LABs
+    cfg.alloc_buffer_size = 4096;
+    cfg.large_object_threshold = 2048;         // also the largest size class
+    cfg.large_ptr_nursery_divisor = 0;         // no large object goes to the nursery
+    cfg.nursery_block_count = 64;              // 128 KiB in each semi-space
     cfg.nursery_max_block_count = 64;
     cfg.gc_minor_threads = workers;
     cfg.minor_lab_bytes = 4096;
-    cfg.minor_parallel_min_bytes = 0;          // every minor is parallel
-    cfg.initial_old_gen_size = 64 * 1024;       // a low floor: dead blocks are released
+    cfg.minor_parallel_min_bytes = 0;          // no minor is too small to be parallel
+    cfg.initial_old_gen_size = 64 * 1024;       // a low floor, so that dead blocks can be released
     cfg.max_heap_size = 64ULL << 20;
     cfg.decommit_on_oldgen_release = false;
     cfg.gc_thread_mode = 0;
-    cfg.incremental_mark = false;              // STW majors: the sweep starts at a known point
-    // The legacy parallel minor (phase 6), explicitly (plans/region-nursery-everywhere.md
-    // Phase 4): CR-019's route -- a parallel minor sweeping a mixed block whose young YLOS
-    // another worker ages -- exists only on the legacy nursery (and is retired by HEAP_080).
+    cfg.incremental_mark = false;              // majors stop the world: the sweep starts at a known point
+    // The semi-space nursery. Its minors promote, and so can sweep; a minor of the region nursery never promotes.
     cfg.nursery_regions = 0;
     cfg.promotion_age = age;
-    cfg.small_class_heap_budget_bytes = 0;     // sweep-on-demand before a virgin block
-    cfg.minor_sweep_divisor = 0;               // no pre-drain slice: the workers sweep
+    cfg.small_class_heap_budget_bytes = 0;     // sweep before taking a new block
+    cfg.minor_sweep_divisor = 0;               // no sweep slice before the workers start
     cfg.demote_live_fraction = 0.5;
     cfg.sweep_work_budget = cfg.initial_sweep_budget = sweep_bytes;
     cfg.max_sweep_bytes_per_alloc = cfg.max_sweep_bytes_hard = sweep_bytes;
@@ -245,6 +276,13 @@ HeapConfig ylosConfig(unsigned workers, unsigned age, size_t sweep_bytes) {
 
 }  // namespace
 
+/// Runs the `ylos-sweep` arm, which the file comment describes, and returns 0. A failed check exits instead.
+///
+/// `argv[0]` is the arm's name, and the arguments after it are optional. They are the seed (1 if not given), the rounds
+/// (12), the workers (4), the jitter in microseconds (none), the promotion age (2) and the sweep slice in bytes (1024).
+/// The jitter is set as `ECO_GC_HELPER_JITTER_US` in the environment, unless it is `0`. The other numbers count as 0
+/// if they do not parse, so a mistyped number of rounds runs none and still passes. An age outside 1 to 3, or a sweep
+/// slice of 0, makes `HeapConfig::validate` throw, which nothing here catches.
 int ylosSweepMain(int argc, char** argv) {
     const uint64_t seed = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1;
     const int rounds = argc > 2 ? std::atoi(argv[2]) : 12;
@@ -274,9 +312,8 @@ int ylosSweepMain(int argc, char** argv) {
             const int d = 3 + static_cast<int>(rng() % 2);
             young.emplace_back(std::make_unique<YRoot>(a, tree(d, next, rng)), d);
         }
-        // A cohort is promoted by the minor after its `age`-th one (it lives
-        // through age + 1 minors; with the cohort added before the major, age
-        // + 2 cohorts are live): every minor promotes about `trees` trees.
+        // A batch is promoted by its (age + 1)-th minor. Keeping age + 2 batches keeps each one reachable until then,
+        // so every minor of step (4) has a batch to promote.
         while (young.size() > static_cast<size_t>(trees) * (age + 2)) young.pop_front();
     };
     auto checkAll = [&]() {
@@ -285,25 +322,21 @@ int ylosSweepMain(int argc, char** argv) {
         for (const auto& r : olds)
             if (!a.resolve(r->h) || !leafOk(a.resolve(r->h))) failY("an old value changed");
     };
-    // A small old population (kept for good): the families' old elements.
     for (int i = 0; i < 256; ++i) olds.push_back(std::make_unique<YRoot>(a, leaf(static_cast<int>(rng() % 4), next++)));
     for (unsigned m = 0; m <= age; ++m) a.minorGC();
     for (int round = 0; round < rounds; ++round) {
-        // (1) Finish the previous sweep (the mutator, no minor) and drop the
-        //     previous round's families and trees: at this round's major their
-        //     blocks are all dead (reclaimed, or queued empty), so the only
-        //     unswept mixed blocks are the population's and the new YLOS pages.
+        // (1) The dropped values that are in the old generation are found dead by the next major. A single-class block
+        //     then left partly live, but at most half, can be demoted to a mixed one, which the lazy sweep has to walk.
         OldGenSpaceTestAccess::driveSweepToCompletion(og);
         fams.clear();
         young.clear();
-        //     Tree cohorts aged so that the first minors after the major
-        //     already promote (a cohort needs `age` minors before it).
+        //     A batch needs `age` minors before the one that promotes it.
         for (unsigned m = 0; m < age; ++m) {
             youngTrees();
             a.minorGC();
         }
         youngTrees();
-        // (2) Young large object families (the Arrays in mixed bag pages).
+        // (2) The families.
         for (int k = 0; k < families; ++k) {
             ++serial;
             const size_t len = 260 + rng() % 240;   // 2096-4008 bytes
@@ -314,13 +347,13 @@ int ylosSweepMain(int argc, char** argv) {
             if (og.isYoungLarge(famArray(a, f, false))) ++ylos_at_birth;
             fams.push_back(std::move(f));
         }
-        // (3) A STW major: the Arrays are marked; a lazy sweep is pending.
+        // (3) The major.
         a.majorGC();
-        // (4) Parallel minors that promote young trees while the sweep is pending.
+        // (4) Minors that promote trees, while the sweep is pending if the major left it so.
         for (int m = 0; m < minors; ++m) {
             youngTrees();
             const bool sweeping = OldGenSpaceTestAccess::gcPhase(og) == GCPhase::Sweeping;
-            std::vector<void*> ahead;   // young Arrays the sweep has not reached yet
+            std::vector<void*> ahead;   // young Arrays the sweep has still to reach; they do not move
             if (sweeping) {
                 ++sweeping_minors;
                 for (const Fam& f : fams) {
@@ -362,28 +395,26 @@ int ylosSweepMain(int argc, char** argv) {
     return 0;
 }
 
-// ============================================================================
-// Register reproductions, Phase C Step 21 (plans/threaded-gc-register-repros-
-// impl.md): CR-019 as a deterministic TSan pair.
-//
-//   gc-heap-tsan det-cr019 {t1first|t2first}
-//
-// A YLOS Array Y (3,088 B, its own mixed bag page) is marked by a STW major and
-// the lazy sweep is pre-driven until Y is the next live object it reaches. Two
-// promotion workers of one heap, ordered by relaxed atomics only: T1 promotes
-// Y in place (promoteYoungLarge: large_body_index_ erase + the header's age = 0,
-// no lock; the minor would hold ylos_mu_, which T2 never takes), T2 promotes a
-// cell of an empty class, so its ladder sweeps on demand over Y (lazySweep's
-// getObjectSize(Y), under promo_mu_, which T1 never takes). No value oracle
-// (the header's tag and size are rewritten unchanged: undefined behaviour
-// only). Exit 0 clean, 3 NOT REACHED, 66 (TSan) a report.
-// ============================================================================
 #include "DetHandshake.hpp"
 
 #include <string>
 #include <sys/mman.h>
 #include <thread>
 
+/// Runs the `det-cr019` arm: the race of the file comment as one pair of accesses, by two threads in a fixed order.
+/// Returns 0 if both accesses happened, or if a sweep is pending but Y (below) is in an LOS block, which no sweep
+/// walks. Otherwise returns `det::kNotReached`. It prints which.
+///
+/// `argv[1]` is `t2first` for the second thread to go first; anything else, or nothing, means `t1first`.
+///
+/// In the present runtime the run ends before the threads start. The Array Y is found to be in an LOS block, which no
+/// sweep walks, so the arm prints "route RETIRED" and returns 0. The rest runs only if Y is in a block that the sweep
+/// walks. Then the setup sweeps until Y is the next live object. T1 promotes Y in place, which writes its header, as a
+/// minor would under `ylos_mu_`. T2 promotes a cell of a size class with none free, so it sweeps, under `promo_mu_`,
+/// and reads Y's header to step over it. Only relaxed atomics order the two, so TSan sees no ordering between them.
+///
+/// The printed line, not the result, shows whether both accesses happened. TSan is what reports a race, with exit code
+/// 66. No value is checked.
 int ylosDetMain(int argc, char** argv) {
     using OA = OldGenSpaceTestAccess;
     const bool t1first = !(argc > 1 && std::strcmp(argv[1], "t2first") == 0);
@@ -394,7 +425,7 @@ int ylosDetMain(int argc, char** argv) {
         return det::kNotReached;
     };
     HeapConfig cfg = ylosConfig(2, 2, 8);
-    cfg.gc_minor_threads = 1;   // serial setup minors: deterministic placement
+    cfg.gc_minor_threads = 1;   // serial minors, so that the setup places objects the same way each run
     cfg.validate();
     auto& a = Allocator::instance();
     a.initialize(cfg);
@@ -402,36 +433,35 @@ int ylosDetMain(int argc, char** argv) {
     a.initThread();
     ThreadLocalHeap* h = AllocatorTestAccess::getThreadHeap(a);
     OldGenSpace& og = h->getOldGen();
-    // (1) An old population, promoted.
+    // (1) A population of leaves, promoted by the third minor.
     std::vector<std::unique_ptr<YRoot>> olds;
     int64_t next = 1;
     for (int i = 0; i < 256; ++i) olds.push_back(std::make_unique<YRoot>(a, leaf(i % 4, next++)));
     for (int m = 0; m < 3; ++m) a.minorGC();
-    // (2) D: a pointer-free large string (its own page; absorbs the major's initial slice).
+    // (2) D, a large String. Its body, which holds no references, is allocated ahead of Y.
     std::vector<u16> dchars(1450, u'd');
     YRoot D(a, alloc::allocString(dchars.data(), dchars.size()));
-    // (3) Y: a YLOS Array of 384 old pointers (3,088 B) on its own page after D.
+    // (3) Y, a YLOS Array of 3,088 bytes. All its elements are old, so it has no young children.
     std::vector<HPointer> e;
     for (size_t i = 0; i < 384; ++i) e.push_back(olds[i % olds.size()]->h);
     YRoot Yr(a, alloc::arrayFromPointers(e));
     void* Y = a.resolve(Yr.h);
     if (!og.isYoungLarge(Y)) return notReached("Y is not a YLOS object at birth");
-    // (4) A STW major: Y is marked, a lazy sweep is pending over its page.
+    // (4) A major marks Y. The steps below need it to leave a lazy sweep pending.
     a.majorGC();
     Y = a.resolve(Yr.h);
     const BlockId idY = OA::blockOf(og, Y);
     if (!og.isYoungLarge(Y)) return notReached("Y is not young after the major");
     if (OA::gcPhase(og) != GCPhase::Sweeping) return notReached("no sweep pending after the major");
     if (idY.valid() && og.isLosBlock(idY)) {
-        // plans/large-object-space.md D2 (HEAP_080): a YLOS lives in an LOS block,
-        // which no sweep ever walks; the header-write-vs-sweep-read race has no
-        // route left. Recorded as "route retired" in the concurrency register.
+        // No sweep walks an LOS block, so no sweep can read Y's header.
         std::printf("%s: route RETIRED: Y lives in an LOS block, never swept\n", arm.c_str());
         std::fflush(stdout);
         return 0;
     }
     if (!idY.valid() || !OA::sweepWillReach(og, idY, Y)) return notReached("the sweep will not reach Y");
-    // Pre-sweep until the next live object the sweep reaches is Y.
+    // Whether the next block the sweep walks is Y's, and Y the first object marked in it from the sweep's position on.
+    // The sweep clears the mark of each object it steps over.
     const BlockTable& bt = OA::getBlockTable(og);
     auto nextLiveIsY = [&]() {
         const size_t pos0 = OA::getSweepBufferIndex(og);
@@ -452,7 +482,9 @@ int ylosDetMain(int argc, char** argv) {
             return notReached("the pre-sweep passed Y or never reached it");
         OA::lazySweep(og, NUM_SIZE_CLASSES, 8);
     }
-    // An empty class: no free cell, no queued block, no cursor after the pre-sweep (2048 expected).
+    // The largest class with no free cell listed, no block queued and no current block, so that T2 cannot be served
+    // without a sweep. A free cell in the lists above the classes in use could be split to serve T2, so those lists
+    // must be empty.
     size_t c = OA::numSizeClasses(og);
     while (c-- > 0) {
         if (OA::getFreeList(og, c) == nullptr && OA::partialQueueLength(og, c) == 0 &&
@@ -462,16 +494,9 @@ int ylosDetMain(int argc, char** argv) {
     if (c >= OA::numSizeClasses(og)) return notReached("no empty size class");
     for (size_t k = OA::numSizeClasses(og); k < NUM_SIZE_CLASSES; ++k)
         if (OA::getFreeList(og, k)) return notReached("a mixed-only class has a free cell (split rung)");
-    // TSan keeps four shadow slots per 8-byte granule and, when a new access
-    // finds none free and none of its own, overwrites a pseudo-random one
-    // (chosen by the thread's trace position, which a spin makes random). The
-    // setup's many main-thread accesses fill Y's header granule, so in t2first
-    // T2's size read or T1's read half of `age = 0` evicted T2's tag read in
-    // about one run in five and the report was lost. Re-map Y's page in place
-    // (MAP_FIXED: TSan's mmap interceptor resets the range's shadow) and copy
-    // its bytes back: the main thread then holds ONE slot per granule, and
-    // T2's two reads plus T1's read fit without an eviction. The page's
-    // contents, protection and address are unchanged; no other thread exists.
+    // This assumes that TSan remembers only a few accesses for each 8 bytes, so that the setup's accesses to Y's header
+    // could push out the one that a report needs. Mapping the page again at the same address is meant to make TSan
+    // forget them, and copying the bytes back leaves one access by this thread. The page's contents do not change.
     {
         const size_t pg = 4096;
         char* page = reinterpret_cast<char*>(reinterpret_cast<uintptr_t>(Y) & ~(uintptr_t)(pg - 1));
@@ -480,7 +505,7 @@ int ylosDetMain(int argc, char** argv) {
             return notReached("re-mapping Y's page failed");
         std::memcpy(page, save.data(), pg);
     }
-    // (5) The pair.
+    // (5) The two accesses.
     auto& ctx = og.promoCtx();
     og.beginParallelPromotion(ctx, 2);
     std::atomic<int> step{0};
@@ -488,12 +513,12 @@ int ylosDetMain(int argc, char** argv) {
     const size_t csz = OA::classToSize(c);
     std::thread t1([&] {
         if (!t1first) det::waitFor(step, 1);
-        og.promoteYoungLarge(Y);   // no lock: large_body_index_ erase, header age = 0
+        og.promoteYoungLarge(Y);   // takes no lock itself
         if (t1first) det::post(step, 1);
     });
     std::thread t2([&] {
         if (t1first) det::waitFor(step, 1);
-        p2 = og.allocatePromotion(ctx.w[1], csz, false);   // ladder -> sweepOnDemandAllocate -> lazySweep over Y
+        p2 = og.allocatePromotion(ctx.w[1], csz, false);   // sweeps over Y
         if (!t1first) det::post(step, 1);
     });
     t1.join();

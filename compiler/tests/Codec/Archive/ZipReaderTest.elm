@@ -1,9 +1,19 @@
 module Codec.Archive.ZipReaderTest exposing (suite)
 
-{-| `Codec.Archive.ZipReader.entries` on an archive written by Python's `zipfile`: a directory
-entry, a stored file and a deflated one, in that order, followed by an archive comment (so the
-end-of-central-directory record is not at the very end). The archive's SHA-1, as `sha1sum` gives
-it, checks `Codec.Sha1` on the same bytes.
+{-| Checks that `Codec.Archive.ZipReader.entries` unpacks an archive, without which a package
+download could lose or garble files unnoticed.
+
+The fixture is one archive, written by Python's `zipfile`, holding a directory entry, a stored file
+and a deflated one, in that order, followed by an archive comment, so the end-of-central-directory
+record is not at the very end.
+
+  - The three entries come back in that order, with their names and their contents as text.
+  - Bytes that are not an archive give `Nothing`.
+  - `Codec.Sha1.hex` of the archive is the digest that `sha1sum` gives, which also shows that the
+    fixture is intact.
+
+Among what is not tested: damaged, encrypted or Zip64 archives, and other compression methods.
+
 -}
 
 import Bytes exposing (Bytes)
@@ -15,6 +25,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The archive the tests read, whose layout the module docstring gives.
+-}
 fixture : Bytes
 fixture =
     fromHex
@@ -32,6 +44,8 @@ fixture =
         )
 
 
+{-| Returns the bytes that `text` writes as pairs of lowercase hexadecimal digits.
+-}
 fromHex : String -> Bytes
 fromHex text =
     let
@@ -53,6 +67,8 @@ fromHex text =
     Encode.encode (Encode.sequence (pairs (String.toList text)))
 
 
+{-| The archive tests, and the SHA-1 of the fixture.
+-}
 suite : Test
 suite =
     Test.describe "Codec.Archive.ZipReader"

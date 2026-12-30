@@ -2,7 +2,7 @@ module TestLogic.Generate.CodeGen.CharTypeMapping exposing (expectCharTypeMappin
 
 {-| Checks that the `eco.char.*` ops in the MLIR generated for a program give
 the `Char` side the type `i32`, so that a conversion or comparison emitted with
-some other width is caught (CGEN\_015).
+some other width is caught.
 
 The code generator's type for a `Char` is `i32`
 (`Compiler.GenerateMlir.Types.ecoChar`), and for an `Int` it is `i64`. An
@@ -15,12 +15,12 @@ argument that introduces the SSA name within the enclosing top-level op
     `i64` result;
   - an `eco.char.fromInt` that does not take one `i64` operand and give one
     `i32` result;
-  - any other `eco.char.*` op (the comparisons) with an operand that is not
-    `i32`;
+  - any other `eco.char.*` op, such as the comparison `eco.char.cmp_order`,
+    with an operand that is not `i32`;
   - an `eco.char.*` operand with no definition in its top-level op.
 
 Among what is not checked: a `Char` constant, a case on a `Char`, and the
-result types of the comparisons.
+result types of the ops other than the two conversions.
 
 @docs expectCharTypeMapping, expectCharTypeMappingWithOps
 
@@ -43,8 +43,8 @@ import TestLogic.Generate.CodeGen.Invariants
 import TestLogic.TestPipeline exposing (runToMlir)
 
 
-{-| Creates an expectation that `srcModule` compiles to MLIR and that its
-`eco.char.toInt` operands and `eco.char.fromInt` results are `i32`.
+{-| Creates an expectation that `srcModule` compiles to MLIR and that no
+`eco.char.*` op in the result breaks the type rules the module docstring lists.
 
 The expectation fails with the test pipeline's error message, prefixed
 `Compilation failed:`, if compilation fails, and otherwise with every

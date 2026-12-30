@@ -3,6 +3,8 @@ package eco.runtime.platform;
 import eco.runtime.Closure;
 import eco.runtime.Cons;
 import eco.runtime.Custom;
+import eco.runtime.DebugOutput;
+import eco.runtime.EcoMain;
 import eco.runtime.Empty;
 import eco.runtime.Record;
 import eco.runtime.Rt;
@@ -68,13 +70,14 @@ public final class Effects {
      * homes are always in the native table, so they are always in the simulated order, whether or not
      * the JVM program loads their Java manager.
      */
-    public static final List<String> BUILTIN_ORDER = List.of("Time", "Http", TaskManager.HOME);
+    public static final List<String> BUILTIN_ORDER = List.of("Time", "Http", TaskManager.HOME, "Random");
 
     /**
      * The classes whose static initialisers declare the built-in managers other than Task
      * ({@link Managers#registerBuiltin}); loaded by name at program start, skipped when absent.
      */
-    static final List<String> BUILTIN_PROVIDERS = List.of("eco.kernel.elm.Time", "eco.kernel.elm.Http");
+    static final List<String> BUILTIN_PROVIDERS =
+            List.of("eco.kernel.elm.Time", "eco.kernel.elm.Http", "eco.kernel.elm.random.RandomManager");
 
     private static final Map<String, java.util.function.Supplier<Manager>> builtinFactories =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -131,7 +134,7 @@ public final class Effects {
 
     /**
      * {@code eco_register_all_effect_managers}: once per program, loads the built-in providers and
-     * registers Time, Http and Task in native order (a home whose Java manager does not exist still
+     * registers Time, Http, Task and Random in native order (a home whose Java manager does not exist still
      * takes its place in the simulated order).
      */
     public static void registerCoreManagers() {
@@ -276,9 +279,6 @@ public final class Effects {
 
     /** {@code PlatformRuntime::dispatchEffects}. */
     private static void dispatchEffects(Object cmdBag, Object subBag) {
-        if (managers.isEmpty()) {
-            return;
-        }
         // The scratch table is filled in manager-table order and iterated in its own order
         // (PlatformRuntime.cpp:411-427): both are the native unordered_map orders.
         Map<String, Gathered> scratch = new LinkedHashMap<>();
@@ -313,10 +313,20 @@ public final class Effects {
     private record Pending(Object bag, Object taggers) {}
 
     /**
+     * {@code unknownManager} (PlatformRuntime.cpp): writes the native message where {@code eco_output_text} writes and
+     * ends the process with status 1, because an effect belongs to a manager that is not registered. Never returns.
+     */
+    private static Error unknownManager(String home) {
+        DebugOutput.write("This program uses the effect manager " + home
+                + ", which this version of eco does not support.\n");
+        throw EcoMain.terminate(1);
+    }
+
+    /**
      * {@code PlatformRuntime::gatherEffects}: walks {@code bag} with an explicit worklist (no
      * recursion per nesting level), visiting leaves in order; an {@code Fx_Map} conses its tagger on
      * the taggers list, so the list holds the innermost tagger first. A leaf whose home has no manager
-     * is dropped.
+     * ends the program ({@link #unknownManager}).
      */
     private static void gatherEffects(boolean isCmd, Object bag, Map<String, Gathered> scratch) {
         ArrayDeque<Pending> stack = new ArrayDeque<>();
@@ -334,7 +344,7 @@ public final class Effects {
 
                     Gathered g = scratch.get(home);
                     if (g == null) {
-                        continue;
+                        throw unknownManager(home);
                     }
                     // A port leaf of an Int, Float or Char (Platform.leaf_Int/_Float/_Char) holds its
                     // payload raw: it is handed to the port's manager as a slot, never boxed.

@@ -1,25 +1,27 @@
 //===- EcoToJvmString.cpp - The eco.string.* and eco.parser.is_sub_char templates ----===//
 //
-// The String and Parser kernels that call back into Elm once per Char (EcoStringOps.td, "String
-// callback ops"), which the compiler emits under `stringTemplates` (JVM phase 5 H12; plans/
-// jvm-phase5-08-string-templates.md). Natively EcoSpanTemplate expands them over the String's span; on
-// the JVM they follow the array recipe (EcoToJvmArray.cpp):
+// How the ops that apply a callback to the Chars of a String become JVM code. They are the folds, `any`, `all`, `map`
+// and `filter` of String, and the parser's `isSubChar`, which applies its callback to at most one Char.
 //
-//   * With a direct callee (directCallee: the op's captures, then the Char as an i32, then the
-//     accumulator for a fold), the op becomes a loop at the call site over the code points of the flat
-//     String (eco.runtime.StringLoops.flat: an EStr, a rope's cached flat copy, null for Empty), read
-//     with EStr.codePointAt (forward) or EStr.codePointBefore (foldr, backward), which decode as native:
-//     a high surrogate followed by a low one is one Char, any other unit (a lone surrogate) a Char of
-//     its own value. The callee is called with invokestatic. any and all stop at the first Char that
-//     decides them; map and filter append to an eco.runtime.EStrBuilder (appendCodePoint, which writes
-//     a kept Char's own units) and build (Empty for no units); is_sub_char reads one Char
-//     (StringLoops.subCharAt / subCharNext: -1 outside or rejected, -2 for an accepted newline, else
-//     the offset after it).
-//   * Without one, the op is the kernel call the switch-off MLIR makes: eco.kernel.elm.String's
-//     foldl / foldr (or the twin of the accumulator's kind, foldl$OJO_J ...), any, all, map, filter;
-//     eco.kernel.elm.Parser.isSubChar.
+// A kernel function that is given a closure has to call it through the closure. If the op names the callback's
+// function and `directCallee` accepts it, code at the call site can call that function itself and does not read the
+// closure. The direct call passes the Char unboxed if the function takes it so, and boxed otherwise. So each op has
+// two lowerings: `lowerStringDirect` emits such code, a loop except for `isSubChar`, and `lowerStringTemplateOp`
+// falls back on a call of the kernel function if there is no function to call directly.
 //
-// Callback order is native's (SPAN_014): first to last, except foldr, last to first.
+// The operands of an op are the callback, then the other operands of the kernel function, with the String last, and
+// then the values that the callback captures. A direct call passes the captures, then the Char, then the accumulator if
+// the op is a fold.
+//
+// The code that `lowerStringDirect` emits works on the flat form of the String, an `EStr`, whose UTF-16 units can be
+// read by index. For a String that is a rope, a tree of pieces, `StringLoops.flat` makes a flat copy and keeps it in
+// the rope, where later calls find it. The empty String has no `EStr` and is represented by null, so only helpers
+// that accept null may be given the flat form before the length or the offset has been checked.
+//
+// The unit of iteration is the code point, not the UTF-16 unit. A high surrogate followed by a low one is one Char,
+// and any other surrogate is a Char of its own. The Chars are visited first to last, except in `foldr`, which goes
+// from last to first. `any` and `all` stop at the first Char that decides the answer. A program can observe the
+// calls, for example through `Debug.log`, so both lowerings make them in the same order.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,11 +33,17 @@ namespace eco::jvm {
 
 namespace {
 
+/// The class of static helpers for the code emitted here.
 constexpr const char *LoopsC = "eco/runtime/StringLoops";
+/// The class of a flat, non-empty String.
 constexpr const char *EStrC = "eco/runtime/EStr";
+/// The type descriptor of `EStrC`.
 constexpr const char *EStrDesc = "Leco/runtime/EStr;";
+/// The class of the growable buffer in which `map` and `filter` collect their result.
 constexpr const char *BuilderC = "eco/runtime/EStrBuilder";
+/// The class of the String kernel functions, which are called when there is no direct callee.
 constexpr const char *StringK = "eco/kernel/elm/String";
+/// The class of the parser kernel functions, called for `isSubChar` when there is no direct callee.
 constexpr const char *ParserK = "eco/kernel/elm/Parser";
 
 } // namespace
@@ -73,6 +81,10 @@ bool FunctionConverter::lowerStringTemplateOp(mlir::Operation *op, bool &handled
         std::string base = n == "eco.string.foldl" ? "foldl" : "foldr";
         SsaKind ak = kindOf(op->getOperand(1), op);
         SsaKind rk = kindOf(r, op);
+        // The kernel has a twin of each fold for an Int, a Float and a Char accumulator, which takes and returns it
+        // unboxed. The suffix gives the kinds of the arguments and then of the result: O is an object, J an Int, D a
+        // Float and C a Char. If the accumulator is of another kind, or the op's result is not of the accumulator's
+        // kind, the accumulator is passed as an object.
         const char *twin = ak != rk ? nullptr : ak == SsaKind::I64 ? "$OJO_J" : ak == SsaKind::F64 ? "$ODO_D"
                                                                   : ak == SsaKind::I32 ? "$OCO_C" : nullptr;
         push(op->getOperand(0));
@@ -109,9 +121,9 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
     mlir::Value r = op->getResult(0);
     mlir::ValueRange captures = op->getOperands().drop_front(1 + nk);
     using Arg = std::pair<std::function<void()>, SsaKind>;
-    mlir::Value str = op->getOperand(nk); // the String is the last kernel operand
+    mlir::Value str = op->getOperand(nk);
 
-    // e = StringLoops.flat(str); len = StringLoops.length(e).
+    // The flat String, or null if it is empty.
     Local e = cb.newLocal(JType::Ref, EStrC);
     Local len = cb.newLocal(JType::Int);
     push(str);
@@ -119,7 +131,11 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
     cb.store(e);
 
     if (n == "eco.parser.is_sub_char") {
-        // cp = subCharAt(e, offset); cp < 0 -> -1; f cp False -> -1; else subCharNext(e, offset, cp).
+        // The result is -1 if the offset is outside the String or the callback rejects the Char there, -2 if it
+        // accepts a newline, and otherwise the next offset. `subCharAt` gives -1 for an offset outside the String.
+        // For the next offset `subCharNext` adds 2 if the unit at the offset is a surrogate, even a lone one, as the
+        // kernel function does, and otherwise 1. After a lone surrogate the result is therefore one unit too far, and
+        // can be past the end of the String.
         Local off = cb.newLocal(JType::Long);
         Local cp = cb.newLocal(JType::Int);
         Local res = cb.newLocal(JType::Long);
@@ -154,7 +170,9 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
     cb.store(len);
     Local cp = cb.newLocal(JType::Int);
     Arg ch{[this, cp]() { cb.load(cp); }, SsaKind::I32};
-    // i = 0 .. len (or len .. 0): cp = e.codePointAt(i), i += units(cp); body(next, end).
+    // Emits a loop over the Chars, last to first if `down` is true. Each round stores a Char in `cp`, moves the index
+    // past it, and then runs what `body` emits. `body` is given the labels for the next round and for the end of the
+    // loop. The empty String gives no round, so its null is not dereferenced.
     auto loop = [&](bool down, auto body) {
         Local i = cb.newLocal(JType::Int);
         Label head = cb.newLabel(), end = cb.newLabel();
@@ -176,7 +194,7 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
         cb.load(i);
         cb.invokeVirtual(EStrC, down ? "codePointBefore" : "codePointAt", "(I)I");
         cb.store(cp);
-        // The units of cp: 2 above 0xFFFF, else 1.
+        // A Char above 0xFFFF takes two units, and any other Char takes one.
         Label one = cb.newLabel(), stepped = cb.newLabel();
         cb.load(cp);
         cb.iconst(0xFFFF);
@@ -222,7 +240,7 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
         loop(false, [&](Label next, Label end) {
             SsaKind rk = callDirect(f, captures, {ch}, op);
             convertTop(rk, SsaKind::I1, op);
-            // any: continue while False; all: continue while True.
+            // `any` goes on while the answers are False, `all` while they are True.
             cb.ifZero(any ? Cond::Eq : Cond::Ne, next);
             cb.iconst(any ? 1 : 0);
             cb.store(res);
@@ -233,7 +251,8 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
         pop(r);
         return true;
     }
-    // map / filter: an EStrBuilder of len units' capacity.
+    // What is left is `map` and `filter`. The buffer starts with room for as many ASCII units as the String has. It
+    // is allocated anew at the first unit that is not ASCII, and whenever a `map` needs more room than it has.
     bool map = n == "eco.string.map";
     Local b = cb.newLocal(JType::Ref, BuilderC);
     cb.load(len);
@@ -241,6 +260,8 @@ bool FunctionConverter::lowerStringDirect(mlir::Operation *op, const FuncSym &f,
     cb.store(b);
     loop(false, [&](Label next, Label) {
         if (map) {
+            // The buffer stays on the stack while the callback runs. That is allowed only because `callDirect` and
+            // `convertTop` emit no label or branch, where the stack would have to be empty.
             cb.load(b);
             SsaKind rk = callDirect(f, captures, {ch}, op);
             convertTop(rk, SsaKind::I32, op);

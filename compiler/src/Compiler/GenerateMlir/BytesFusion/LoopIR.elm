@@ -10,20 +10,20 @@ described between recognising it and emitting it.
 An `elm/bytes` encoder or decoder can be compiled to straight reads and writes
 on a buffer, instead of being built as a value and walked at run time, when its
 shape is known at compile time. This module is the description of that shape:
-a list of operations, each one a read, a write, a loop, or a step that combines
+a list of operations, such as a read, a write, a loop, or a step that combines
 earlier results. It holds only types, and does no recognition or emission
 itself.
 
-Two ideas run through every type here.
+Two ideas run through these types.
 
 The _cursor_ is the current read or write position in the buffer. Every read or
 write starts at the cursor and moves it on by the number of bytes it covers.
 Operations carry a cursor name as a `String`, but nothing in this module gives
 that name a meaning.
 
-Values are not lowered here. A value to be written, a length, a function to
-apply or a constant to produce is kept as a `Mono.MonoExpr`, to be compiled
-when the operations are emitted.
+Elm expressions are not lowered here. Where an operation needs the value of one,
+such as a value to write or a function to apply, it holds the expression as a
+`Mono.MonoExpr`, to be compiled when the operations are emitted.
 
 An encoder is an `EncoderProgram`: allocate a buffer whose size is a
 `WidthExpr`, write into it with a list of `Op`, and return it. A decoder is a
@@ -51,13 +51,13 @@ type Endianness
     | BE
 
 
-{-| An expression for the size in bytes of the buffer an encoder writes,
-computed partly at compile time and partly at run time.
+{-| An expression for the size in bytes of the buffer an encoder writes. Some
+parts of it may be known only at run time.
 
 `WConst` is a size known at compile time, and `WAdd` is the sum of two sizes.
 
 `WStringUtf8Width` is the number of bytes the string its expression produces
-occupies when encoded as UTF-8, which is not its length in characters.
+occupies when encoded as UTF-8, which can differ from its `String.length`.
 
 `WBytesWidth` is the length of the bytes value its expression produces.
 
@@ -97,18 +97,17 @@ carries a cursor name as its first argument.
 
 `WriteU8`, `WriteU16`, `WriteU32`, `WriteF32` and `WriteF64` write the value
 their expression produces as an unsigned integer or a float of that many bits,
-in the given byte order where there is more than one byte. They are named
-unsigned, but nothing here prevents a signed value being written with them.
+in the given byte order where there is more than one byte. The integer writes are
+named unsigned, but nothing here prevents a signed value being written with them.
 
 `WriteBytesCopy` copies the bytes value its expression produces, and
 `WriteUtf8` writes the string its expression produces as UTF-8.
 
 `WriteEachItem` writes every element of a list. `iterExpr` produces the list,
-`bodyOps` are the writes for one element, `itemVar` is the name by which
-the expressions in `bodyOps` refer to the current element, and `itemType` is
-the element's type. `itemByteWidth` is
-the number of bytes `bodyOps` write for one element, which must be the same for
-every element.
+`bodyOps` are the writes for one element, `itemVar` is the name by which the
+expressions in `bodyOps` refer to the current element, and `itemType` is the
+element's type. `itemByteWidth` is the number of bytes `bodyOps` write for one
+element, which must be the same for every element.
 
 `WriteOpaque` writes an encoder value that was not recognised, by handing it to
 the run-time encoder whole. Its size must be counted by a `WOpaqueWidth`.
@@ -144,9 +143,9 @@ type alias DecoderProgram =
 
 
 {-| One step of a fused decoder. A decoder produces a `Maybe`: `Nothing` when
-it fails, otherwise `Just` its result. Each read takes a cursor name as the
-first argument. Where a constructor produces a value the last argument is the
-placeholder that names that value.
+it fails, otherwise `Just` its result. A single read takes a cursor name as its
+first argument, and a loop takes it as its second. Where a constructor produces a
+value the last argument is the placeholder that names that value.
 
 `ReadU8` through `ReadF64` read a fixed number of bytes as an unsigned or
 signed integer or a float of that many bits, in the given byte order where
@@ -170,12 +169,12 @@ checked once before the loop, and the decoder fails if they are not all there.
 Its arguments are the count, the cursor name, the item read, the order of the
 resulting list and the result placeholder.
 
-`LoopSentinelDecodeList` decodes items, each one fixed-width integer read,
-until one equals the integer sentinel. Each read is bounds-checked, and running
-out of input before the sentinel fails the decoder. The sentinel itself is
-consumed but not put in the list. Its arguments are the sentinel, the cursor
-name, the item read, the order of the resulting list and the result
-placeholder.
+`LoopSentinelDecodeList` decodes items, each one fixed-width read, until one
+equals the integer sentinel. The read must be an integer one, though the type
+allows a float. Each read is bounds-checked, and running out of input before the
+sentinel fails the decoder. The sentinel itself is consumed but not put in the
+list. Its arguments are the sentinel, the cursor name, the item read, the order of
+the resulting list and the result placeholder.
 
 `ReturnNothing` ends the decoder with `Nothing`.
 

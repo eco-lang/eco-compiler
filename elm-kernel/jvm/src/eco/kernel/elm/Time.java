@@ -14,7 +14,7 @@ import eco.runtime.Shapes;
  * and the declaration of the {@code "Time"} effect manager ({@link TimeManager},
  * TimeEffectManager.cpp). The static initialiser registers the manager as a built-in
  * ({@link Managers#registerBuiltin}), so it takes the native place in the dispatch order (Time, Http,
- * Task: EffectManagerRegistry.cpp:13-22); {@code Effects} loads this class at worker start.
+ * Task, Random: EffectManagerRegistry.cpp:13-22); {@code Effects} loads this class at worker start.
  *
  * <p>{@code now}, {@code here} and {@code getZoneName} return Binding Tasks that read the clock or the
  * zone each time they are stepped, never when built ({@link Tasks#sync}). Values (D4): a {@code Posix}

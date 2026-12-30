@@ -1,6 +1,8 @@
 //===- EcoJitTls.cpp - Inline TLS for JIT code ----------------------------===//
 //
-// See EcoJitTls.h and CGEN_104 (JitHostTls).
+// The largest part of this file is `scanInlineTls`, one scan of an ELF object that serves both the rewrite and the
+// refusal. The scan reads the relocations in `SHT_REL` and `SHT_RELA` sections. It lists what it accepts there, not
+// what it refuses, so a relocation of an unforeseen type against a thread-local symbol is an error.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,29 +23,31 @@
 #include <cstring>
 #include <vector>
 
-// Inline TLS needs the words in the initial static TLS block, at the same
-// offset on every thread: glibc, or a static musl build that was checked
-// (ECO_JIT_TLS_MUSL, ECO_JIT_TLS_STATIC_MUSL). Any other libc keeps the call
-// form (the 12 review's T3).
+// `ECO_JIT_TLS_SUPPORTED` is defined where the host can offer inline TLS. The words must be in the thread-local block
+// laid out at program start, at the same offset on every thread. That is relied on with glibc, and with a static musl
+// build that was checked. The build defines `ECO_JIT_TLS_STATIC_MUSL` for a static musl host configured with
+// `ECO_JIT_TLS_MUSL`, and `ECO_JIT_TLS_UNVERIFIED_HOST` for one that was not. With any other libc, JIT code keeps
+// the call form.
 #if defined(__x86_64__) && defined(__ELF__) && !defined(ECO_JIT_TLS_UNVERIFIED_HOST) &&             \
     (defined(__GLIBC__) || defined(ECO_JIT_TLS_STATIC_MUSL))
 #define ECO_JIT_TLS_SUPPORTED 1
 
-// The static linker's own initial-exec offset of each word: in an executable
-// it relaxes these loads to the constant itself.
+/// Returns the offset of `eco_tl_bump_state` from the thread pointer. It asks for the offset with the relocation that
+/// inline TLS in compiled code uses, `R_X86_64_GOTTPOFF`, so the value is the one the host program itself uses.
 static int64_t tpoffBumpState() {
     int64_t o;
     __asm__("movq eco_tl_bump_state@GOTTPOFF(%%rip), %0" : "=r"(o));
     return o;
 }
 
+/// Returns the offset of `eco_tl_root_sp` from the thread pointer, in the same way.
 static int64_t tpoffRootSp() {
     int64_t o;
     __asm__("movq eco_tl_root_sp@GOTTPOFF(%%rip), %0" : "=r"(o));
     return o;
 }
 
-// The thread pointer: %fs:0 holds it (x86-64 TLS variant II).
+/// Returns the calling thread's thread pointer, which x86-64 ELF systems keep at `%fs:0`.
 static uintptr_t threadPointer() {
     uintptr_t t;
     __asm__("movq %%fs:0, %0" : "=r"(t));
@@ -54,7 +58,9 @@ static uintptr_t threadPointer() {
 namespace eco::jit {
 
 using namespace llvm;
+/// The ELF layout of the objects read here: 64-bit, little-endian.
 using ELF64LE = object::ELF64LE;
+/// LLVM's reader for such an object. It refers to the object's bytes and does not own them.
 using ELFFile64 = object::ELFFile<ELF64LE>;
 
 std::optional<HostTlsOffsets> hostTlsOffsets() {
@@ -83,11 +89,12 @@ Error checkHostTlsOffsets(const HostTlsOffsets &offsets) {
 
 namespace {
 
-// An Elf64_Rela is r_offset, r_info, r_addend, eight bytes each.
+/// The position in bytes of `r_info`, which holds the relocation's type, inside an `Elf64_Rela`. The record is
+/// `r_offset`, `r_info` and `r_addend`, eight bytes each.
 constexpr uint64_t kRelaInfoOffset = 8;
 static_assert(sizeof(ELF64LE::Rela) == 24, "Elf64_Rela is 24 bytes");
 
-// Whether `name` is one of the two words compiled code may reference.
+/// Returns whether `name` is one of `kInlineTlsSymbols`, the variables JIT code may refer to.
 bool isInlineTlsName(StringRef name) {
     for (const char *n : eco::kInlineTlsSymbols)
         if (name == n)
@@ -95,7 +102,7 @@ bool isInlineTlsName(StringRef name) {
     return false;
 }
 
-// The section's name, or "section <index>" when it has none we can read.
+/// Returns the name of `sec`, or "section <index>" if the name cannot be read. `index` must be the section's own.
 std::string sectionName(const ELFFile64 &elf, const ELF64LE::Shdr &sec, size_t index) {
     if (Expected<StringRef> n = elf.getSectionName(sec))
         return n->str();
@@ -104,8 +111,8 @@ std::string sectionName(const ELFFile64 &elf, const ELF64LE::Shdr &sec, size_t i
     return "section " + std::to_string(index);
 }
 
-// One refusal: "object '<id>': unsupported thread-local reference: <what>
-// against '<sym>' at <section>+0x<off>".
+/// Makes the error for a thread-local reference or definition that is not accepted. It reads "object '<objectId>':
+/// unsupported thread-local reference: <what> against '<symbol>' at <section>+0x<offset>", with `offset` in hex.
 Error refusal(StringRef objectId, StringRef what, StringRef symbol, StringRef section,
               uint64_t offset) {
     std::string text;
@@ -115,19 +122,22 @@ Error refusal(StringRef objectId, StringRef what, StringRef symbol, StringRef se
     return createStringError(os.str());
 }
 
+/// Makes the error for an object whose ELF structures cannot be read. `err` is the cause, and its text is included.
 Error malformed(StringRef objectId, Error err) {
     return createStringError("object '" + objectId.str() +
                              "': cannot read it for the TLS rewrite: " + toString(std::move(err)));
 }
 
-// Whether `bytes[offset-3 .. offset-1]` is `movq disp(%rip), %reg` or
-// `addq disp(%rip), %reg`: REX.W with no X and no B bit (0x48, or 0x4C for
-// r8-r15), opcode 0x8B or 0x03 (the add form LLVM emits when the word's
-// address itself is a value, the 12 review's T1), ModRM mod 00 rm 101
-// (RIP-relative). The displacement is the 4 bytes at `offset`. Under the
-// GOTPCREL retyping both read the offset the GOT slot holds, and the
-// instruction is never changed. Not checked, harmless under the retyping
-// (T5): prefixes before REX (LLVM emits no %fs: override on these loads).
+/// Returns whether the four bytes at `offset` in `bytes` are the displacement of `movq disp(%rip), %reg` or
+/// `addq disp(%rip), %reg`. It is false if the instruction would not fit in `bytes`.
+///
+/// The three bytes before the displacement are tested. They must be a REX prefix of 0x48, or 0x4C for `r8` to `r15`,
+/// then opcode 0x8B (`movq`) or 0x03 (`addq`), then a ModRM byte with mod 00 and rm 101, which means relative to
+/// `%rip`. LLVM can emit the `addq` form when the address of the word is itself wanted as a value. Both forms read the
+/// GOT entry, so both work when that entry is reached through `R_X86_64_GOTPCREL`.
+///
+/// Prefixes before the REX byte are not looked at. The rewrite leaves the instruction as it is, so a prefix has the
+/// effect it would have had with the original relocation. LLVM puts no `%fs` override on these instructions.
 bool isRipRelativeLoadOrAdd(ArrayRef<uint8_t> bytes, uint64_t offset) {
     if (offset < 3 || offset + 4 > bytes.size())
         return false;
@@ -140,17 +150,19 @@ bool isRipRelativeLoadOrAdd(ArrayRef<uint8_t> bytes, uint64_t offset) {
 
 namespace {
 
-// `rewriteInlineTlsRelocations` (rewrite) or `refuseInlineTlsRelocations`
-// (refuse-only: even the accepted form is refused).
+/// Does the work of `rewriteInlineTlsRelocations` if `rewrite` is true, and of `refuseInlineTlsRelocations` if not.
+///
+/// Nothing is patched until the whole object has passed. Relocations are looked at first, so that a refusal can name
+/// the place in the code, and then the symbol tables and the section flags.
 Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuffer> object,
                                                       bool rewrite) {
     const StringRef bytes = object->getBuffer();
     if (!bytes.starts_with(ELF::ElfMagic))
-        return std::move(object);   // not ELF: nothing of ours
+        return std::move(object);
     Expected<ELFFile64> parsed = ELFFile64::create(bytes);
     if (!parsed) {
         consumeError(parsed.takeError());
-        return std::move(object);   // not ELF64 little-endian: nothing of ours
+        return std::move(object);   // too short for an ELF header
     }
     const ELFFile64 &elf = *parsed;
     if (elf.getHeader().e_machine != ELF::EM_X86_64 ||
@@ -164,9 +176,8 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
         return malformed(id, sectionsOr.takeError());
     const auto sections = *sectionsOr;
 
-    // 1-2. Every relocation against the two names, or against any
-    // thread-local symbol: only the accepted form passes.
-    std::vector<uint64_t> patches;   // file offsets of r_info words to rewrite
+    // A relocation counts as thread-local by its symbol, not by its type.
+    std::vector<uint64_t> patches;   // file offsets of the `r_info` fields to rewrite
     for (size_t i = 0; i < sections.size(); ++i) {
         const ELF64LE::Shdr &relSec = sections[i];
         if (relSec.sh_type != ELF::SHT_RELA && relSec.sh_type != ELF::SHT_REL)
@@ -180,7 +191,7 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
         if (!strtab)
             return malformed(id, strtab.takeError());
 
-        // The symbol a relocation names (null for none) and its name.
+        // Returns the symbol a relocation refers to and its name, or null and an empty name if it refers to none.
         auto symbolOf = [&](const ELF64LE::Rel &r) -> Expected<std::pair<const ELF64LE::Sym *, StringRef>> {
             auto sym = elf.getRelocationSymbol(r, &symtab);
             if (!sym)
@@ -193,7 +204,8 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
             return std::make_pair(*sym, *name);
         };
 
-        if (relSec.sh_type == ELF::SHT_REL) {   // x86-64 objects use RELA; refuse TLS in REL
+        // `SHT_REL` is not expected for x86-64, so no thread-local reference in such a section is accepted.
+        if (relSec.sh_type == ELF::SHT_REL) {
             auto rels = elf.rels(relSec);
             if (!rels)
                 return malformed(id, rels.takeError());
@@ -234,7 +246,7 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
             };
             if (!rewrite || !ours || type != ELF::R_X86_64_GOTTPOFF || r.r_addend != -4)
                 return refuse();
-            // Only code is patched (the 12 review's T5).
+            // In a data section the bytes could look like the instruction by chance.
             if (!(target.sh_flags & ELF::SHF_EXECINSTR))
                 return refuse();
             if (!haveContents) {
@@ -249,8 +261,7 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
             patches.push_back(relSec.sh_offset + index * sizeof(ELF64LE::Rela) + kRelaInfoOffset);
         }
     }
-    // 3. No definition of the two names, no other thread-local symbol and no
-    // thread-local section (TLS defined in JIT code needs the ORC runtime).
+    // Thread-local variables defined in JIT code would need the ORC runtime, which the engine does not use.
     for (size_t i = 0; i < sections.size(); ++i) {
         const ELF64LE::Shdr &symtab = sections[i];
         if (symtab.sh_type != ELF::SHT_SYMTAB)
@@ -295,7 +306,7 @@ Expected<std::unique_ptr<MemoryBuffer>> scanInlineTls(std::unique_ptr<MemoryBuff
     if (!copy)
         return createStringError("object '" + id.str() + "': no memory for the TLS rewrite");
     std::memcpy(copy->getBufferStart(), bytes.data(), bytes.size());
-    for (uint64_t at : patches)   // the low word of r_info is the type
+    for (uint64_t at : patches)   // the low half of `r_info` is the type
         support::endian::write32le(copy->getBufferStart() + at, ELF::R_X86_64_GOTPCREL);
     return std::unique_ptr<MemoryBuffer>(std::move(copy));
 }
@@ -320,13 +331,14 @@ Error checkInlineTlsAgreement(bool jitInlineTls, const std::optional<HostTlsOffs
 
 namespace {
 
-// Rules 3 and 4 of the decision: the host's offsets, checked, once per
-// process; or why there are none.
+/// What the host offers any engine that links with JITLink: the offsets, or the reason there are none.
 struct HostDecision {
     std::optional<HostTlsOffsets> offsets;
     std::string reason;
 };
 
+/// Returns the host's offsets after checking them on the calling thread. The work is done by the first call, and later
+/// calls return the same object, which lasts until the process exits.
 const HostDecision &hostDecision() {
     static const HostDecision decision = [] {
         HostDecision d;
@@ -369,8 +381,7 @@ std::optional<HostTlsOffsets> decideHostTlsWith(const eco::EcoJITOptions &engine
 
 std::optional<HostTlsOffsets> decideHostTls(const eco::EcoJITOptions &engine,
                                             std::string *offReason) {
-    // Read once per process, so every caller (lowering, the engine, --verbose)
-    // sees one value (the 12 review's T4).
+    // Kept, so that every caller acts on one value even if the environment changes.
     static const std::optional<std::string> value = []() -> std::optional<std::string> {
         const char *v = std::getenv("ECO_JIT_TLS");
         return v ? std::optional<std::string>(v) : std::nullopt;

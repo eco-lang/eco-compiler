@@ -1,9 +1,18 @@
 //===- FixtureResults.hpp - The results of the report fixture ----------------===//
 //
-// The 13 tests of tests/unit/fixture/tests/FixtureTests.elm with the result each gives under elm-test-rs: labels,
-// outcome, failure text, fuzz input and Debug.log text. eco-test-fake-worker --fixture plays them (FakeWorker.cpp);
-// SupervisorTest.cpp checks every report of that run against them. The failure texts are the console's (what
-// elm-test-runner's ConsoleColor shows for each failure); the other reports carry the same text in their own form.
+// The tests of the supervisor's reports need a run whose results are known in advance. This table is that run: the 13
+// tests of the Elm module tests/unit/fixture/tests/FixtureTests.elm, each with the result it should give. The program
+// that plays the results (FakeWorker.cpp, with --fixture) and the test that checks the reports made from them
+// (SupervisorTest.cpp) both read it, so the two agree without an Elm program being compiled or run.
+//
+// Because both sides read the table, those tests cannot show that it matches FixtureTests.elm or what a real worker
+// sends: a wrong result would be played and expected alike. `FixtureTest::given` is only played, not checked. A change
+// to FixtureTests.elm that adds, removes or reorders tests, or alters something this table holds, has to be repeated
+// here. The table in tests/supervisor/run-supervisor-tests.py, which runs the Elm module with real workers, has the
+// same tests but holds less about each. It needs the change too, as far as it holds what changed.
+//
+// A test's id is its index in the table, and the table is in the order of FixtureTests.elm. SupervisorTest.cpp picks
+// tests 7 and 9 by id, so a test inserted before them changes which tests it picks.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,21 +25,22 @@
 
 namespace Elm::EcoTest::Fixture {
 
-// A test's outcome, as elm-test-rs reports it.
+/// The outcome of a fixture test.
 enum class Outcome { Pass, Fail, Todo };
 
-/**
- * One test of tests/unit/fixture/tests/FixtureTests.elm, in id order.
- */
+/// One test of FixtureTests.elm and the result it should give.
 struct FixtureTest {
-    std::vector<std::string> labels;  // Innermost first, as the worker protocol holds them.
+    std::vector<std::string> labels;  ///< Innermost first. A todo has only those of the suites around it.
     Outcome outcome;
-    std::string message;              // The failure's text, or the todo's.
-    std::optional<std::string> given;  // A fuzz failure's input.
-    std::string log;                  // The Debug.log text the test writes ("" for none).
+    /// The text of the todo, or of the failure as the plain console report words it, not indented. The text of test 11,
+    /// "list differs", lacks the sentence about the first difference that the report ends it with. Empty for a pass.
+    std::string message;
+    std::optional<std::string> given;  ///< The input a fuzz test failed on. Empty for any other result.
+    std::string log;                  ///< What the test writes with `Debug.log`, newlines included. Empty if nothing.
 };
 
-// The fixture's tests, in id order (the order of FixtureTests.elm).
+/// Returns the fixture's tests, in id order. The reference is to a static object, valid until the program's static
+/// objects are destroyed.
 inline const std::vector<FixtureTest>& fixtureTests() {
     static const std::vector<FixtureTest> tests = {
         {{"passes", "Fixture"}, Outcome::Pass, "", std::nullopt, ""},

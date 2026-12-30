@@ -1,31 +1,27 @@
 //===- MJSExports.cpp - elm-explorations/linear-algebra's MJS kernel -------===//
 //
-// The C exports of `Elm.Kernel.MJS`, the kernel behind elm-explorations/linear-algebra 1.0.3's
-// `Math.Vector2`, `Math.Vector3`, `Math.Vector4` and `Math.Matrix4` (86 functions). The formulas are a
-// port of the package's `src/Elm/Kernel/MJS.js`, transcribed line by line: the same expressions, the same
-// operand order, the same `1.0 / x` then multiply (plans/eco-0.3.0-elm-explorations-03-linear-algebra-on-
-// tensor.md, Design 2). Their contracts are on the declarations in `ExplorationsKernelExports.h`.
+// The native kernel of elm-explorations/linear-algebra must give the numbers that the package's JavaScript kernel,
+// `src/Elm/Kernel/MJS.js` in linear-algebra 1.0.3, gives. This file is therefore a port of MJS.js, function by
+// function. `ExplorationsKernelExports.h` states what each kernel returns, and how vectors, matrices and records are
+// stored.
 //
-// Storage (Design 1). A `Vec2`, `Vec3` or `Vec4` is an F64 tensor (HEAP_099) of shape [2], [3] or [4]; a
-// `Mat4` is an F64 tensor of shape [4,4] holding MJS's 16 numbers in its column-major order: element
-// `4*(c-1) + (r-1)` is m_rc. Through eco/experimental's Tensor API the tensor of a Mat4 is therefore the
-// transpose of the mathematical matrix.
+// Floating-point results depend on how a formula is written, so the arithmetic below is fixed, not a matter of style:
 //
-// Records (Design 5). Record fields are laid out by field name (`computeRecordLayout`, all Floats unboxed),
-// so `{ x, y, z, w }` has the slots w, x, y, z (slot 0 of a Vec4 record is element 3), and the Mat4 record
-// has the slots m11, m12, m13, m14, m21, ..., m44: slot `4*(r-1) + (c-1)` is element `4*(c-1) + (r-1)`.
-// Reading tolerates a slot holding a boxed Float.
+// - Each formula has the operations and the operand order of MJS.js. Where MJS.js computes `1.0 / x` and multiplies by
+//   it, so does this file, because dividing by `x` can round differently.
+// - A sum starts from its first term. Started from 0.0, a sum of terms that are all -0 would be +0. For this reason
+//   the sums are written out.
+// - A multiplication and an addition are not fused into one operation that rounds once. The pragma below forbids this
+//   to a compiler that honours it, and `CMakeLists.txt` also passes `-ffp-contract=off` when this file is compiled.
 //
-// Bit agreement (ruling M6). Every result equals what MJS.js computes on node, bit for bit, except the
-// three kernels that call tan, sin or cos (`m4x4makePerspective`, `m4x4makeRotate`, `m4x4rotate`), which use
-// the C++ library as `Basics.tan/sin/cos` do and can differ in the last bit. For that, no expression here
-// may be contracted into a fused multiply-add: the pragma below says so for every compiler that honours
-// it, and the library's target also gets -ffp-contract=off (elm-explorations-kernel/CMakeLists.txt). No
-// generic tensor loop is used either: a loop that starts a sum from 0.0 turns a sum of -0 terms into +0.
+// The exceptions to equal bits are `m4x4makePerspective`, `m4x4makeRotate` and `m4x4rotate`. They call `std::tan`,
+// `std::sin` or `std::cos`, whose results can differ from those of JavaScript's functions.
 //
-// Allocation (Design 8). Each kernel that returns a vector or matrix reads its operands into C++ locals
-// before it allocates, then writes the result; nothing is held across an allocation, so nothing needs
-// rooting. The Float-returning kernels allocate nothing.
+// Each allocation on the Elm heap in this file is a GC point, as `HeapHelpers.hpp` defines it: it may move the
+// objects that the arguments refer to. A kernel that returns an `HPtr` copies the numbers it needs into C++ arrays,
+// computes there, and allocates only then, so no argument has to be rooted. A new tensor is filled before anything
+// else is allocated. Only `m4x4inverse` allocates twice. The kernels that return a `double` allocate nothing, so they
+// may read the heap in place.
 //
 // The formulas are MJS.js's, which carries this notice:
 //
@@ -65,7 +61,7 @@
 #include <cmath>
 #include <vector>
 
-// No FMA contraction anywhere below (ruling M6, Design 3).
+// No multiplication and addition below may be fused, as the file comment explains.
 #pragma clang fp contract(off)
 
 using namespace Elm;
@@ -74,15 +70,21 @@ using namespace Elm::Kernel;
 namespace {
 
 // ---- Reading and building values
+//
+// A pointer parameter in this section must not be null.
 
-// Copies the `n` elements of the F64 tensor `v` (a Vec2, Vec3, Vec4 or Mat4) into `out`.
+/// Copies the elements of `v`, a Vec2, Vec3, Vec4 or Mat4, into `out`, which must have room for `n`.
+///
+/// `v` must have exactly `n` elements (asserted).
 void load(HPtr v, double* out, i64 n) {
     const double* d = Eco::TensorOps::f64(v.toBits(), n);
     for (i64 i = 0; i < n; i++) out[i] = d[i];
 }
 
-// Returns a new F64 tensor of shape `dims` holding `n` elements copied from `xs`, which must not point into
-// the heap. A GC point.
+/// Returns a new F64 tensor of shape `dims` that holds a copy of the `n` elements at `xs`. A GC point.
+///
+/// `n` must be the product of `dims`; this is not checked. `xs` must not point into the Elm heap, because it is read
+/// after the allocation.
 HPtr make(std::initializer_list<i64> dims, const double* xs, i64 n) {
     double* out;
     HPointer t = Eco::TensorOps::newF64(dims, &out);
@@ -90,58 +92,84 @@ HPtr make(std::initializer_list<i64> dims, const double* xs, i64 n) {
     return HPtr::fromHPointer(t);
 }
 
+/// Returns a new Vec2 of the 2 elements at `xs`, which must be as `make` requires. A GC point.
 HPtr make2(const double* xs) { return make({2}, xs, 2); }
+/// Returns a new Vec3 of the 3 elements at `xs`, which must be as `make` requires. A GC point.
 HPtr make3(const double* xs) { return make({3}, xs, 3); }
+/// Returns a new Vec4 of the 4 elements at `xs`, which must be as `make` requires. A GC point.
 HPtr make4(const double* xs) { return make({4}, xs, 4); }
+/// Returns a new Mat4 of the 16 elements at `xs`, column by column. `xs` must be as `make` requires. A GC point.
 HPtr make16(const double* xs) { return make({4, 4}, xs, 16); }
 
-// Returns the Float in slot `i` of the record `r`, unboxed (kind 2) or a boxed `ElmFloat` (kind 0).
+/// Returns the Float in slot `i` of `r`, whether the slot holds it raw or as a boxed `ElmFloat`.
+///
+/// A slot whose kind is not 2, the kind of a raw Float, is taken to hold a boxed one. This is not checked. `r` must not
+/// be null, and `i` must be less than its number of fields.
 double floatSlot(const Record* r, u32 i) {
     if (recordSlotKind(r, i) == 2) return r->values[i].f;
     const void* box = Export::toPtr(Export::encode(r->values[i].p));
     return static_cast<const ElmFloat*>(box)->value;
 }
 
-// Copies the `n` Float fields of the record `rec`, in slot order, into `out`.
+/// Copies the fields of the record `rec`, in slot order, into `out`, which must have room for `n`.
+///
+/// `rec` must have exactly `n` fields (asserted), and all of them must be Floats, which is not checked.
 void loadRecord(HPtr rec, double* out, u32 n) {
     const Record* r = static_cast<const Record*>(Export::toPtr(rec.toBits()));
     assert(r && r->header.tag == Tag_Record && r->header.size == n && "MJS: record of the wrong shape");
     for (u32 i = 0; i < n; i++) out[i] = floatSlot(r, i);
 }
 
-// Returns a record of the `n` unboxed Floats `xs`, in slot order, with the kind mask `mask` (2 bits per
-// slot, kind 2 each). A GC point.
+/// Returns a new record whose slots hold the `n` Floats at `xs` raw, in that order. A GC point.
+///
+/// `mask` gives the kind of each slot in 2 bits, slot 0 in the lowest. It must be the `kMask` constant for `n` slots.
 HPtr makeRecord(const double* xs, u32 n, u64 mask) {
     std::vector<Unboxable> values(n);
     for (u32 i = 0; i < n; i++) values[i].f = xs[i];
     return HPtr::fromHPointer(alloc::record(values, mask));
 }
 
+/// The kind mask of a `{ x, y }` record: 2 slots of kind 2, a raw Float.
 constexpr u64 kMaskVec2 = 0xA;
+/// The kind mask of a `{ x, y, z }` record: 3 slots of kind 2, a raw Float.
 constexpr u64 kMaskVec3 = 0x2A;
+/// The kind mask of a `{ x, y, z, w }` record: 4 slots of kind 2, a raw Float.
 constexpr u64 kMaskVec4 = 0xAA;
+/// The kind mask of the record form of a Mat4: 16 slots of kind 2, a raw Float.
 constexpr u64 kMaskMat4 = 0xAAAAAAAA;
 
-// JavaScript's Math.PI (M_PI is not standard C++).
+/// The value of JavaScript's `Math.PI`. The usual `M_PI` is not standard C++.
 constexpr double kPi = 3.141592653589793;
 
-// ---- The MJS.js "Local" helpers, on plain arrays (its scratch arrays become C++ locals)
+// ---- Formulas on plain arrays
+//
+// Each function up to `m4x4transposeLocal` is the MJS.js function of the same name after its `_MJS_` prefix. `a`, `b`
+// and `m` are read and `r` receives the result. None may be null. An array has 2, 3 or 4 elements for a vector, as
+// the function's name says, and 16 for a matrix. A matrix is stored column by column, except on the record side of
+// the two record conversions, which use `m4x4transposeLocal` to change between that order and row by row. Where
+// MJS.js passes one of its module-level scratch arrays, the kernels below pass a local array. Nothing here allocates
+// on the Elm heap, so an argument may point into it.
 
+/// Returns the length of the vector `a`.
 double v2lengthLocal(const double* a) {
     return std::sqrt(a[0] * a[0] + a[1] * a[1]);
 }
 
+/// Writes `a - b` to `r`.
 void v3subLocal(const double* a, const double* b, double* r) {
     r[0] = a[0] - b[0];
     r[1] = a[1] - b[1];
     r[2] = a[2] - b[2];
 }
 
+/// Returns the length of the vector `a`.
 double v3lengthLocal(const double* a) {
     return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
 }
 
-// `a` and `r` may be the same array: each element is read before it is written.
+/// Writes `a` multiplied by 1 / |a| to `r`. The elements are NaN if `a` is the zero vector.
+///
+/// `a` and `r` may be the same array: each element is read before it is written.
 void v3normalizeLocal(const double* a, double* r) {
     double im = 1.0 / v3lengthLocal(a);
     r[0] = a[0] * im;
@@ -149,25 +177,30 @@ void v3normalizeLocal(const double* a, double* r) {
     r[2] = a[2] * im;
 }
 
+/// Writes `a - b` multiplied by 1 / |a - b| to `r`. The elements are NaN if `a` equals `b`.
 void v3directionLocal(const double* a, const double* b, double* r) {
     v3subLocal(a, b, r);
     v3normalizeLocal(r, r);
 }
 
+/// Returns the dot product of `a` and `b`.
 double v3dotLocal(const double* a, const double* b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+/// Writes the cross product of `a` and `b`, in that order, to `r`, which must be neither of them.
 void v3crossLocal(const double* a, const double* b, double* r) {
     r[0] = a[1] * b[2] - a[2] * b[1];
     r[1] = a[2] * b[0] - a[0] * b[2];
     r[2] = a[0] * b[1] - a[1] * b[0];
 }
 
+/// Returns the length of the vector `a`.
 double v4lengthLocal(const double* a) {
     return std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
 }
 
+/// Writes to `r` the perspective projection that `Elm_Kernel_MJS_m4x4makeFrustum` returns for the same arguments.
 void m4x4makeFrustumLocal(double left, double right, double bottom, double top, double znear, double zfar,
                           double* r) {
     r[0] = 2 * znear / (right - left);
@@ -188,6 +221,7 @@ void m4x4makeFrustumLocal(double left, double right, double bottom, double top, 
     r[15] = 0;
 }
 
+/// Writes to `r` the orthographic projection that `Elm_Kernel_MJS_m4x4makeOrtho` returns for the same arguments.
 void m4x4makeOrthoLocal(double left, double right, double bottom, double top, double znear, double zfar,
                         double* r) {
     r[0] = 2 / (right - left);
@@ -208,6 +242,7 @@ void m4x4makeOrthoLocal(double left, double right, double bottom, double top, do
     r[15] = 1;
 }
 
+/// Writes the matrix product `a b` to `r`.
 void m4x4mulLocal(const double* a, const double* b, double* r) {
     double a11 = a[0];
     double a21 = a[1];
@@ -260,6 +295,7 @@ void m4x4mulLocal(const double* a, const double* b, double* r) {
     r[15] = a41 * b14 + a42 * b24 + a43 * b34 + a44 * b44;
 }
 
+/// Writes to `r` the matrix that scales by `x`, `y` and `z` along the three axes.
 void m4x4makeScale3Local(double x, double y, double z, double* r) {
     r[0] = x;
     r[1] = 0;
@@ -279,6 +315,7 @@ void m4x4makeScale3Local(double x, double y, double z, double* r) {
     r[15] = 1;
 }
 
+/// Writes to `r` the matrix that translates by (`x`, `y`, `z`).
 void m4x4makeTranslate3Local(double x, double y, double z, double* r) {
     r[0] = 1;
     r[1] = 0;
@@ -298,6 +335,7 @@ void m4x4makeTranslate3Local(double x, double y, double z, double* r) {
     r[15] = 1;
 }
 
+/// Writes the transpose of `m` to `r`, which must not be `m`.
 void m4x4transposeLocal(const double* m, double* r) {
     r[0] = m[0]; r[1] = m[4]; r[2] = m[8]; r[3] = m[12];
     r[4] = m[1]; r[5] = m[5]; r[6] = m[9]; r[7] = m[13];
@@ -305,7 +343,9 @@ void m4x4transposeLocal(const double* m, double* r) {
     r[12] = m[3]; r[13] = m[7]; r[14] = m[11]; r[15] = m[15];
 }
 
-// m4x4scale3 and m4x4scale: column j of `m` times `x`, `y`, `z`, the last column kept.
+/// Writes to `r` the matrix `m` with its first column multiplied by `x`, its second by `y` and its third by `z`.
+///
+/// MJS.js has no such function: it repeats this body in `m4x4scale3` and `m4x4scale`.
 void m4x4scaleLocal(double x, double y, double z, const double* m, double* r) {
     r[0] = m[0] * x;
     r[1] = m[1] * x;
@@ -325,7 +365,9 @@ void m4x4scaleLocal(double x, double y, double z, const double* m, double* r) {
     r[15] = m[15];
 }
 
-// m4x4translate3 and m4x4translate (MJS.js repeats the body in each).
+/// Writes to `r` the matrix `m` multiplied on the right by the translation by (`x`, `y`, `z`).
+///
+/// MJS.js has no such function: it repeats this body in `m4x4translate3` and `m4x4translate`.
 void m4x4translateLocal(double x, double y, double z, const double* m, double* r) {
     double m11 = m[0];
     double m21 = m[1];
@@ -394,12 +436,12 @@ HPtr Elm_Kernel_MJS_v2setY(double y, HPtr a) {
 HPtr Elm_Kernel_MJS_v2toRecord(HPtr a) {
     double v[2];
     load(a, v, 2);
-    return makeRecord(v, 2, kMaskVec2);   // slots x, y
+    return makeRecord(v, 2, kMaskVec2);
 }
 
 HPtr Elm_Kernel_MJS_v2fromRecord(HPtr rec) {
     double r[2];
-    loadRecord(rec, r, 2);   // slots x, y
+    loadRecord(rec, r, 2);
     return make2(r);
 }
 
@@ -532,12 +574,12 @@ HPtr Elm_Kernel_MJS_v3setZ(double z, HPtr a) {
 HPtr Elm_Kernel_MJS_v3toRecord(HPtr a) {
     double v[3];
     load(a, v, 3);
-    return makeRecord(v, 3, kMaskVec3);   // slots x, y, z
+    return makeRecord(v, 3, kMaskVec3);
 }
 
 HPtr Elm_Kernel_MJS_v3fromRecord(HPtr rec) {
     double r[3];
-    loadRecord(rec, r, 3);   // slots x, y, z
+    loadRecord(rec, r, 3);
     return make3(r);
 }
 
@@ -635,6 +677,7 @@ HPtr Elm_Kernel_MJS_v3mul4x4(HPtr pm, HPtr pv) {
     load(pv, v, 3);
     double w;
 
+    // `tmp` holds the first three elements of a row of `m`: row 4, then rows 1, 2 and 3.
     tmp[0] = m[3];
     tmp[1] = m[7];
     tmp[2] = m[11];
@@ -708,13 +751,13 @@ HPtr Elm_Kernel_MJS_v4setW(double w, HPtr a) {
 HPtr Elm_Kernel_MJS_v4toRecord(HPtr a) {
     double v[4];
     load(a, v, 4);
-    double slots[4] = {v[3], v[0], v[1], v[2]};   // slots w, x, y, z
+    double slots[4] = {v[3], v[0], v[1], v[2]};   // The slots are w, x, y, z.
     return makeRecord(slots, 4, kMaskVec4);
 }
 
 HPtr Elm_Kernel_MJS_v4fromRecord(HPtr rec) {
     double slots[4];
-    loadRecord(rec, slots, 4);   // slots w, x, y, z
+    loadRecord(rec, slots, 4);   // The slots are w, x, y, z.
     double r[4] = {slots[1], slots[2], slots[3], slots[0]};
     return make4(r);
 }
@@ -836,9 +879,9 @@ HPtr Elm_Kernel_MJS_m4x4identity() {
 
 HPtr Elm_Kernel_MJS_m4x4fromRecord(HPtr rec) {
     double s[16];
-    loadRecord(rec, s, 16);   // slot 4*(r-1) + (c-1) holds m_rc
+    loadRecord(rec, s, 16);
     double m[16];
-    m4x4transposeLocal(s, m);   // element 4*(c-1) + (r-1) is m_rc
+    m4x4transposeLocal(s, m);   // The slots hold the matrix row by row, and a Mat4 holds it column by column.
     return make16(m);
 }
 
@@ -846,7 +889,7 @@ HPtr Elm_Kernel_MJS_m4x4toRecord(HPtr pm) {
     double m[16];
     load(pm, m, 16);
     double s[16];
-    m4x4transposeLocal(m, s);
+    m4x4transposeLocal(m, s);   // From column by column to the row by row order of the slots.
     return makeRecord(s, 16, kMaskMat4);
 }
 
@@ -889,9 +932,9 @@ HPtr Elm_Kernel_MJS_m4x4inverse(HPtr pm) {
 
     double det = m[0] * r[0] + m[1] * r[4] + m[2] * r[8] + m[3] * r[12];
 
-    // `det === 0`: true for -0 too; a NaN det gives Just of NaNs.
+    // True for -0 too, and false for NaN, as `det === 0` is in MJS.js.
     if (det == 0) {
-        return HPtr::fromHPointer(alloc::nothing());
+        return HPtr::fromHPointer(alloc::nothing());  // ordinary Maybe: Maybe Mat4, a kernel-owned payload
     }
 
     det = 1.0 / det;
@@ -900,8 +943,9 @@ HPtr Elm_Kernel_MJS_m4x4inverse(HPtr pm) {
         r[i] = r[i] * det;
     }
 
-    // `just` roots the tensor across its allocation.
+    // `make16` returns a complete tensor, and `just` roots it across the allocation of the `Just`.
     HPtr t = make16(r);
+    // ordinary Maybe: Maybe Mat4, a kernel-owned payload
     return HPtr::fromHPointer(alloc::just(alloc::boxed(t.toHPointer()), true));
 }
 
@@ -911,6 +955,7 @@ HPtr Elm_Kernel_MJS_m4x4inverseOrthonormal(HPtr pm) {
     m4x4transposeLocal(m, r);
     double t[3] = {m[12], m[13], m[14]};
     r[3] = r[7] = r[11] = 0;
+    // `c0`, `c1` and `c2` are the first three columns of `m`, without their last elements.
     double c0[3] = {r[0], r[4], r[8]};
     r[12] = -v3dotLocal(c0, t);
     double c1[3] = {r[1], r[5], r[9]};
@@ -1158,7 +1203,7 @@ HPtr Elm_Kernel_MJS_m4x4makeLookAt(HPtr peye, HPtr pcenter, HPtr pup) {
     load(peye, eye, 3);
     load(pcenter, center, 3);
     load(pup, up, 3);
-    // MJS.js's _MJS_v3temp1Local .. 3 and _MJS_m4x4temp1Local, 2.
+    // `x`, `y` and `z` are the axes of the camera. `tm1` has them as its rows, and `tm2` translates by `-eye`.
     double z[3], x[3], y[3], tm1[16], tm2[16], r[16];
     v3directionLocal(eye, center, z);
     v3crossLocal(up, z, x);

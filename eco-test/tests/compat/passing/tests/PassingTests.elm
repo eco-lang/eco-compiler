@@ -1,10 +1,16 @@
 module PassingTests exposing (arithmetic, suite)
 
+{-| Checks that eco-test reports passing unit tests as elm-test-rs does: at the top of a group, in
+nested groups, and in more than one exposed value and module (`Second` is the other module).
+-}
+
 import Compat exposing (Shape(..))
 import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| Five passing tests, at three depths of `describe`.
+-}
 suite : Test
 suite =
     describe "Passing"
@@ -20,6 +26,8 @@ suite =
         ]
 
 
+{-| A second exposed value, one passing test outside any group.
+-}
 arithmetic : Test
 arithmetic =
     test "a second exposed test" (\_ -> Expect.atLeast 0 (Compat.factorial 3))

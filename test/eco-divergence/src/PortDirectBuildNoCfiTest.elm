@@ -1,20 +1,19 @@
 port module PortDirectBuildNoCfiTest exposing (main)
 
-{-| PortDirectBuildTest, with the host reached through a frame that has no unwind
-information (test/support/NoCfiThunk.cpp, an assembly thunk with no CFI): a stack
-walk cannot get past it, so the collections forced inside the direct build are
-correct only because the walk starts at the runtime's transition frame (HEAP_096).
-Run with ECO_TEST_NO_HOST_BOUNDARY=1 as the negative control, it must fail.
+{-| The program of `PortDirectBuildTest`, with the host reached through a frame that has no unwind
+information. A stack walk cannot get past such a frame, so a collection during the host's direct
+build would miss the Elm frames beyond it, unless the walk starts at the frame the runtime sets up
+before it calls the host.
 
-A host answers each outgoing payload, inside the delivery, with a value built
-straight into the Elm heap (a direct builder, plans/native-port-values.md step 8):
-the name and the list shared from the payload, the bytes written reversed from
-the payload's own bytes, and a custom value. A minor collection runs at the start
-of every direct-builder call (and a major one every third, `ECO_TEST_DIRECT_COLLECT`),
-so every build runs with its values and the program's moving; the program keeps
-a large model across the port calls and checks it afterwards.
+The frame is an assembly thunk in test/support/NoCfiThunk.cpp, on x86-64 Linux; elsewhere it is an
+ordinary function. The host shares the name and the list of the payload, writes the payload's
+bytes reversed, and adds a custom value. It runs with collections forced during the direct-builder
+calls: a minor one before each allocation and after most calls, and a major one at every third of
+those (`ECO_TEST_DIRECT_COLLECT=3`).
 
-The host is test/support/DirectHarness.hpp (`directNoCfiOut` -> `directNoCfiIn`).
+The CHECK lines fix each answer, and that a large model held across the port calls is still intact
+when the last answer arrives. With `ECO_TEST_NO_HOST_BOUNDARY=1` the walk does not start at the
+runtime's frame, and the test is expected to fail.
 
 -}
 
@@ -34,31 +33,47 @@ import Dict exposing (Dict)
 import Platform
 
 
+{-| The custom value the host builds from the number of bytes: `Empty` for none, `Small` for up to
+eight, `Large` with a label for more.
+-}
 type Size
     = Empty
     | Small Int
     | Large Int String
 
 
+{-| What the program sends.
+-}
 type alias Out =
     { name : String, data : Bytes, items : List Int }
 
 
+{-| What the host answers: `name` and `items` shared from the payload, its bytes reversed, and
+their number as a `Size`.
+-}
 type alias In =
     { name : String, reversed : Bytes, items : List Int, size : Size }
 
 
+{-| Sends a payload to the host, which answers on `directNoCfiIn`.
+-}
 port directNoCfiOut : Out -> Cmd msg
 
 
+{-| Receives the host's answers.
+-}
 port directNoCfiIn : (In -> msg) -> Sub msg
 
 
+{-| Encodes each number as one unsigned byte.
+-}
 bytesOf : List Int -> Bytes
 bytesOf ns =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 ns))
 
 
+{-| Returns the bytes as a list of unsigned 8-bit values.
+-}
 toList : Bytes -> List Int
 toList bytes =
     let
@@ -73,6 +88,8 @@ toList bytes =
         |> Maybe.withDefault []
 
 
+{-| The payloads sent, with 0, 5 and 100000 bytes, one for each constructor of `Size`.
+-}
 payloads : List Out
 payloads =
     [ { name = "none", data = bytesOf [], items = [] }
@@ -81,22 +98,27 @@ payloads =
     ]
 
 
-{-| A large live model, kept across every port call and checked at the end.
+{-| A dictionary of 20000 entries, held in the model during the port calls and compared at the
+end.
 -}
 bigModel : Dict Int String
 bigModel =
     Dict.fromList (List.map (\i -> ( i, "value " ++ String.fromInt i )) (List.range 1 20000))
 
 
+{-| The large value held across the port calls, and the number of answers still to come.
+-}
 type alias Model =
     { model : Dict Int String, left : Int }
 
 
+{-| An answer from the host.
+-}
 type Msg
     = Got In
 
 
-{-| The name, whether the bytes came back reversed and the list unchanged, and the size.
+{-| Returns the name, whether the bytes came back reversed and the list unchanged, and the size.
 -}
 check : In -> ( String, Bool, Size )
 check got =

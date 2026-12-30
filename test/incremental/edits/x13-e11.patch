@@ -1,0 +1,25 @@
+--- a/Terminal/Main.elm
++++ b/Terminal/Main.elm
+@@ -66,7 +66,7 @@
+ -}
+ main : IO.Program
+ main =
+-    IO.runOrHandOver Test.forward
++    IO.runOrHandOver (if verbosity == Loud then Test.forward else Test.forward)
+         (app
+             |> Task.andThen (\() -> Exit.exitSuccess)
+         )
+@@ -794,3 +794,13 @@
+ reflow : String -> D.Doc
+ reflow string =
+     String.words string |> List.map D.fromChars |> D.fillSep
++
++
++type Verbosity
++    = Quiet
++    | Loud
++
++
++verbosity : Verbosity
++verbosity =
++    Quiet

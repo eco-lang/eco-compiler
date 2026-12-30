@@ -30,15 +30,19 @@ Most constructors carry a `Row` and a `Col`, counted from 1 as
 `Compiler.Core.Annotation` describes. A constructor that wraps a nested
 error with a position of its own carries the position where the parse of the
 wrapped part began, which is where `Compiler.Lexer.Primitives.specialize` or
-`inContext` was applied. Only the innermost position is the point where the
-parse stopped. A `Space`, `Char`, `String_`, `Number` or `Escape` error has no
-position, and the nearest constructor around it that has one is given its
-position directly by the scanner that failed, not by `specialize`.
+`inContext` was applied. The innermost position is set by the parser or scanner
+that failed. It is often the point where the parse stopped, but not always: an
+unclosed `"""` string, for one, is placed at its opening quotes. A `Space`,
+`Char`, `String_`, `Number` or `Escape` error has no position, and the nearest
+constructor around it that has one is given its position directly by the
+scanner that failed, not by `specialize`.
 
 Many types have two constructors for the same expectation, one with `Indent` in
-its name. The plain one means that something other than the expected text was
-found. The `Indent` one means that the next text was not indented far enough to
-belong to the construct, by the layout rule `Compiler.Parse.Space` describes.
+its name. The plain one means that the expected text was not found. The `Indent`
+one means that the next text was not indented far enough to belong to the
+construct, by the layout rule `Compiler.Parse.Space` describes. The end of a file
+whose last character is a line break counts as text that is not indented.
+`TupleIndentExpr1` has a second meaning, which `Tuple` describes.
 
 A report, a `Report.Report`, has a title, a region and a message. `toReport`
 follows the path down to the innermost constructor and builds the report from
@@ -148,25 +152,25 @@ import Utils.Bytes.Encode as BE
 {-| A syntax error in one module: either its text could not be parsed, or it
 parsed but breaks a rule about its header or its name.
 
-`ParseError` is a failure of the parse itself, located by a `Module` error. It
-is the only constructor that describes a failed parse. `Builder.Deps.Details`
-also builds `ParseError (ModuleBadEnd 0 0)` to mark a module blocked by a
-dependency that failed, where no parse failed.
+`ParseError` is a failure to parse an Elm module, located by a `Module` error.
+`Builder.Deps.Details` also builds `ParseError (ModuleBadEnd 0 0)` to mark a
+module blocked by a dependency that failed, where no parse failed.
 
 `ModuleNameUnspecified` is a module with no `module` declaration, and carries
 the name it was expected to declare. Its report points at row 1, column 1 and
 shows no excerpt of the source. `ModuleNameMismatch` carries the expected name
 and the declared one with its region.
 
-`UnexpectedPort` is a port declared in a module that is not a `port module`, and
-`NoPorts` is a `port module` that declares no port. `NoPortsInPackage` carries
-the name and region of a port declared in a package, and
-`NoPortModulesInPackage` the region of a `port module` declaration in a package.
-`NoEffectsOutsideKernel` is an `effect module` in a project that may not have
-one.
+`UnexpectedPort` is a header that is not `port module` on a module that declares
+a port, and `NoPorts` a `port module` header on a module that declares none.
+Both carry the region of the header's keywords. `NoPortsInPackage` carries
+the name and region of a port declared under a plain `module` header in a
+package, and `NoPortModulesInPackage` the region of the `port module` keywords
+in a package. `NoEffectsOutsideKernel` is an `effect module` in a project that
+may not have one.
 
-`BadKernel` is a problem with the kernel imports of a kernel project, in the
-header of a kernel `.js` file or, for `KernelImportAlias`, in an Elm module.
+`BadKernel` is a problem with a kernel `.js` file or, for `KernelImportAlias`,
+also with an import in an Elm module of a kernel project.
 
 -}
 type Error
@@ -186,16 +190,17 @@ type Error
 `import` lines, then a JavaScript body whose kernel tags (`__List_map`) name
 the values the header imports.
 
-`KernelHeaderSyntax` is a header that does not parse, at the position where
-the parse stopped. `KernelUnknownTag` is a tag in the body that is in no tag
-category and names no imported value, with its position and its name without
-the leading `__`.
+`KernelHeaderSyntax` is a header that does not parse. An error inside the
+imports is placed at the start of the first import. `KernelUnknownTag` is a tag
+in the body that names no imported value and is not of a kind that needs no
+import, such as `__DEBUG` or a JavaScript field (`__name`). It carries the tag's
+position and its name without the leading `__`.
 
 The rest carry the region of the import's module name and that name, and are
 forms the Elm import syntax allows but a kernel header does not:
 `KernelImportAlias` an `as` on an import of a kernel module (also refused in an
-Elm module of a kernel project), `KernelDottedWithoutAlias` a module whose name
-has a dot imported without `as`, `KernelExposingAll` an `exposing (..)`,
+Elm module of a kernel project), `KernelDottedWithoutAlias` an Elm module whose
+name has a dot imported without `as`, `KernelExposingAll` an `exposing (..)`,
 `KernelExposingCtors` a type exposed with its constructors (`Maybe(..)`),
 carrying the type's name as well, and `KernelExposingOperator` an operator,
 carrying the operator as well.
@@ -222,26 +227,36 @@ that `Error` describes, with no parse behind it.
 `ModuleSpace` carries a whitespace error, a tab or a multi-line comment with no
 end.
 
-`ModuleProblem` is a `module` declaration that goes wrong other than in its name
-or its exposing list, `ModuleName` one whose module name is missing, in a
-`module` or an `effect module` declaration, and `ModuleExposing` carries an
-error in its exposing list. `PortModuleProblem`, `PortModuleName` and
-`PortModuleExposing` are the same for a `port module` declaration. `Effect` is
-an error in an `effect module` declaration other than a missing module name or
-a whitespace error, and is reported without detail.
+`ModuleProblem` is a point in a `module` declaration before its exposing list
+where `exposing` is missing, or where what follows is not indented. `ModuleName`
+is a point in a `module` or `effect module` declaration where the indented text
+after `module` is not a module name, or has a bad part after a dot, as in
+`Json.decode`. `ModuleExposing` carries an error in the exposing list of a
+`module` declaration. `PortModuleProblem`, `PortModuleName` and
+`PortModuleExposing` are the same for a `port module` declaration, and
+`PortModuleProblem` is also a `port` with no indented `module` after it. `Effect`
+is an error in an `effect module` declaration other than a bad module name, or a
+whitespace error outside its exposing list, and is reported without detail. A
+file whose first word is `port` or `effect` is read as starting with one of
+these declarations.
 
-`FreshLine` is a point in the header or among the imports where the next line
-should start in column 1 and does not.
+`FreshLine` is a point before or after the header, or after the module's doc
+comment, where what follows should start in column 1 and does not.
 
-`ImportStart`, `ImportName`, `ImportAs`, `ImportAlias` and `ImportExposing` are
-an import that goes wrong at the `import` keyword, the module name, the `as`
-keyword, the alias and the `exposing` keyword, and `ImportExposingList` carries
-an error in its exposing list. `ImportEnd` is an import followed by something
-other than `as`, `exposing` or a new line. `ImportIndentName`,
-`ImportIndentAlias` and `ImportIndentExposingList` are the `Indent` forms for
-the module name, the alias and the exposing list.
+`ImportName` and `ImportAlias` are an import that goes wrong at the module name
+and at the alias, and `ImportExposingList` carries an error in its exposing
+list. `ImportEnd` is a point after the module name, the alias or the exposing
+list where what comes next neither continues the import nor starts in column 1.
+`ImportIndentName`, `ImportIndentAlias` and `ImportIndentExposingList` are the
+`Indent` forms for the module name, the alias and the exposing list.
 
-`Infix` is any error in an infix operator declaration.
+`ImportStart`, `ImportAs` and `ImportExposing` are a missing `import`, `as` and
+`exposing` keyword. `Compiler.Parse.Module` does not fail with them: without an
+`import` the list of imports ends, and in place of the other two it gives
+`ImportEnd`.
+
+`Infix` is an error in an infix operator declaration that directly follows the
+imports, or another one, in a module of a kernel project.
 
 `Declarations` carries an error in the declarations. Its own position is not
 used by the report.
@@ -275,13 +290,15 @@ type Module
 {-| An error in an exposing list, of a module declaration or of an import.
 
 `ExposingSpace` carries a whitespace error. `ExposingStart` is a missing opening
-parenthesis. `ExposingValue` is an entry that is none of `..`, a value, a type
-or a parenthesised operator. `ExposingOperator` is an opening parenthesis in the
-list not followed by an operator, `ExposingOperatorReserved` carries a symbol
-found there that cannot be an operator, and `ExposingOperatorRightParen` is an
-operator not followed directly by `)`. `ExposingTypePrivacy` is a type followed
-by parentheses that do not hold exactly `..`. `ExposingEnd` is an entry followed
-by something other than a comma or `)`.
+parenthesis. `ExposingValue` is an entry that is not a value, a type or a
+parenthesised operator, nor a `..` directly after the opening parenthesis and
+any whitespace. `ExposingOperator` is an opening parenthesis in the list not
+followed by an operator, `ExposingOperatorReserved` carries a symbol found there
+that cannot be an operator, and `ExposingOperatorRightParen` is an operator not
+followed directly by `)`. `ExposingTypePrivacy` is a type followed by
+parentheses that do not hold exactly `..`. `ExposingEnd` is an entry followed by
+something other than a comma or `)`, or a `..` for the whole list followed by
+something other than `)`.
 
 `ExposingIndentEnd` and `ExposingIndentValue` are the `Indent` forms for the
 closing parenthesis and for an entry.
@@ -306,12 +323,13 @@ type Exposing
 
 {-| An error in a top-level declaration.
 
-`DeclStart` is a point where a declaration should start and none does.
-`DeclSpace` carries a whitespace error between declarations. `Port`, `DeclType`
-and `DeclDef` carry an error in a port declaration, in a declaration starting
-with `type`, and in a definition, whose name `DeclDef` also carries.
-`DeclFreshLineAfterDocComment` is a doc comment not followed by a declaration
-starting in column 1.
+`DeclStart` is a point where the first declaration, or the one after a doc
+comment, should start and none does. `DeclSpace` carries a whitespace error in a
+doc comment or in the gap after it. `Port`, `DeclType` and `DeclDef` carry an
+error in a port declaration, in a declaration starting with `type`, and in a
+definition, whose name `DeclDef` also carries. `DeclFreshLineAfterDocComment` is
+a point after a doc comment where what follows should start in column 1 and does
+not.
 
 -}
 type Decl
@@ -327,13 +345,13 @@ type Decl
 
 `DeclDefSpace` carries a whitespace error. `DeclDefEquals` is a point before the
 `=` where the definition cannot go on: neither an argument nor the `=` follows,
-nor, directly after the name, a `:`. `DeclDefType`, `DeclDefArg` and
+nor, directly after the first name, a `:`. `DeclDefType`, `DeclDefArg` and
 `DeclDefBody` carry an error in the annotation's type, in an argument pattern
 and in the body.
 
-After an annotation, `DeclDefNameRepeat` is a definition missing from the next
-line, and `DeclDefNameMatch` carries the name of a definition that differs from
-the annotation's.
+After an annotation, `DeclDefNameRepeat` is a point where no name follows in
+column 1, and `DeclDefNameMatch` carries the name of a definition that differs
+from the annotation's.
 
 `DeclDefIndentType`, `DeclDefIndentEquals` and `DeclDefIndentBody` are the
 `Indent` forms for the annotation's type, for what follows the name or an
@@ -397,8 +415,8 @@ type DeclType
 `AliasSpace` carries a whitespace error. `AliasName` is a missing type name.
 `AliasEquals` is a point after the name where neither a type variable nor `=`
 follows. `AliasBody` carries an error in the aliased type. `AliasIndentEquals`
-and `AliasIndentBody` are the `Indent` forms for what follows the name and for
-the aliased type.
+is the `Indent` form for the name as well as for what follows it, and
+`AliasIndentBody` the one for the aliased type.
 
 -}
 type TypeAlias
@@ -421,6 +439,10 @@ argument types.
 `CT_IndentEquals` and `CT_IndentBar` are the `Indent` forms of `CT_Equals` and
 `CT_Bar`. `CT_IndentAfterEquals` and `CT_IndentAfterBar` are the `Indent` forms
 for the variant that should follow the `=` and a `|`.
+
+`Compiler.Parse.Declaration` does not fail with `CT_Name`, `CT_Bar` or
+`CT_IndentBar`: a missing name is a `DT_Name`, and a missing `|` ends the
+declaration.
 
 -}
 type CustomType
@@ -449,11 +471,13 @@ parenthesised expression or tuple, and an anonymous function. `Char`, `String_`,
 
 `Start` is a point where an expression should begin and none does.
 
-`Dot` is a point where a `.` was expected, to start a record accessor, and
-`Access` is a `.` not followed by a field name.
+`Access` is a `.` not followed by a field name. `Dot` is a missing `.` at the
+start of a record accessor. `Compiler.Parse.Expression` does not fail with it,
+because an accessor is only one of the ways an expression can start.
 
-`OperatorRight` carries an operator that is not followed by an expression, and
-`IndentOperatorRight` one whose following expression is not indented far enough.
+`OperatorRight` carries an operator, other than a `-` read as a negation, after
+which no expression begins, and `IndentOperatorRight` one whose following
+expression is not indented far enough.
 `OperatorReserved` carries a symbol, such as `=` or `->`, found where an
 operator could follow an expression but which cannot be one.
 
@@ -515,12 +539,15 @@ function such as `(+)`.
 
 `TupleExpr` carries an error in an expression inside the parentheses, and
 `TupleSpace` a whitespace error. `TupleEnd` is an entry followed by something
-other than a comma or `)`. `TupleOperatorClose` is an operator after `(` that is
-not followed directly by `)`, and `TupleOperatorReserved` carries a symbol after
-`(` that cannot be an operator.
+other than a comma or `)`. `TupleOperatorClose` is an operator directly after
+`(` that is not followed directly by `)` or, for `-`, by a term to negate.
+`TupleOperatorReserved` carries a symbol directly after `(` that cannot be an
+operator.
 
 `TupleIndentExpr1`, `TupleIndentExprN` and `TupleIndentEnd` are the `Indent`
 forms for the first entry, for an entry after a comma, and for the closing `)`.
+`TupleIndentExpr1` is also a `(` followed directly by text that begins no entry,
+such as `(]`.
 
 -}
 type Tuple
@@ -583,11 +610,12 @@ expression after its arrow, and `CaseArrow` is a missing `->` after a pattern.
 
 `CaseIndentOf`, `CaseIndentExpr`, `CaseIndentPattern`, `CaseIndentArrow` and
 `CaseIndentBranch` are the `Indent` forms for the `of`, the inspected
-expression, a pattern, an arrow and a branch's expression.
+expression, the first pattern, an arrow and a branch's expression.
 
 `CasePatternAlignment` is a pattern not lined up with the branches before it.
 Its `Int` is the column the pattern should start at, though the report shows it
-as a number of spaces.
+as a number of spaces. `Compiler.Parse.Expression` does not fail with it: text
+out of line with the branches ends the `case` instead.
 
 -}
 type Case
@@ -634,14 +662,16 @@ type If
 
 {-| An error in a `let` expression.
 
-`LetSpace` carries a whitespace error. `LetDefName` is a point where the name of
-a definition, or a pattern to destructure, was expected. `LetDef` carries an
-error in the definition it names, and `LetDestruct` one in a destructuring
-definition such as `( a, b ) = pair`. `LetIn` is a missing `in`, and `LetBody`
-carries an error in the expression after it.
+`LetSpace` carries a whitespace error. `LetDefName` is a point where the first
+definition should start, with a name or a pattern to destructure, and none does.
+`LetDef` carries an error in the definition it names, and `LetDestruct` one in a
+destructuring definition such as `( a, b ) = pair`. `LetIn` is a missing `in`,
+and `LetBody` carries an error in the expression after it.
 
 `LetDefAlignment` is a definition not lined up with the one before it. Its `Int`
 is the column the definitions start at, and the report does not use it.
+`Compiler.Parse.Expression` does not fail with it: text out of line with the
+definitions ends them, and an `in` is expected next.
 
 `LetIndentDef`, `LetIndentIn` and `LetIndentBody` are the `Indent` forms for the
 first definition, the `in` and the body.
@@ -660,23 +690,24 @@ type Let
     | LetIndentBody Row Col
 
 
-{-| An error in a definition inside a `let` expression. The constructors mirror
-those of `DeclDef`.
+{-| An error in a definition inside a `let` expression. The constructors other
+than `DefAlignment` mirror those of `DeclDef`.
 
 `DefSpace` carries a whitespace error. `DefEquals` is a point before the `=`
 where the definition cannot go on: neither an argument nor the `=` follows, nor,
-directly after the name, a `:`. `DefType`, `DefArg` and `DefBody` carry an error
-in the annotation's type, in an argument pattern and in the body. After an
-annotation, `DefNameRepeat` is a missing definition, and `DefNameMatch` carries
-the name of a definition that differs from the annotation's.
+directly after the first name, a `:`. `DefType`, `DefArg` and `DefBody` carry an
+error in the annotation's type, in an argument pattern and in the body. After an
+annotation, `DefNameRepeat` is a point in the annotation's column where no name
+follows, and `DefNameMatch` carries the name of a definition that differs from
+the annotation's.
 
 `DefIndentEquals`, `DefIndentType` and `DefIndentBody` are the `Indent` forms
 for what follows the name or an argument, for the annotation's type and for the
 body.
 
-`DefAlignment` is a definition not lined up with its annotation. Its `Int` is
-the column the definition should start at, though the report shows it as a
-number of spaces.
+`DefAlignment` is a point after an annotation where what follows, a definition
+or not, does not start in the annotation's column. Its `Int` is that column,
+though the report shows it as a number of spaces.
 
 -}
 type Def
@@ -693,8 +724,8 @@ type Def
     | DefAlignment Int Row Col
 
 
-{-| An error in a destructuring definition inside a `let` expression, such as `(
-a, b ) = pair`.
+{-| An error in a destructuring definition inside a `let` expression, such as
+`( a, b ) = pair`.
 
 `DestructSpace` carries a whitespace error. `DestructPattern` and `DestructBody`
 carry an error in the pattern and in the expression after the `=`, and
@@ -834,9 +865,8 @@ type Type
 `TRecordOpen` is a point after `{` where neither a field name nor `}` follows,
 `TRecordField` a missing field name, and `TRecordColon` a field name not
 followed by `:` (or, after the first name, by `|`). `TRecordType` carries an
-error in a field's type, and `TRecordEnd` is a field type followed by
-something other than a comma or `}`.
-`TRecordSpace` carries a whitespace error.
+error in a field's type, and `TRecordEnd` is a field type followed by something
+other than a comma or `}`. `TRecordSpace` carries a whitespace error.
 
 `TRecordIndentOpen`, `TRecordIndentField`, `TRecordIndentColon`,
 `TRecordIndentType` and `TRecordIndentEnd` are the `Indent` forms for what
@@ -860,9 +890,11 @@ type TRecord
 
 {-| An error in a parenthesised or tuple type.
 
-`TTupleOpen` is a point after `(` where no type follows, and `TTupleEnd` a type
-followed by something other than a comma or `)`. `TTupleType` carries an error
-in a type inside the parentheses, and `TTupleSpace` a whitespace error.
+`TTupleOpen` is a point after `(` where no type follows. `Compiler.Parse.Type`
+does not fail with it: it gives a `TTupleType` holding a `TStart` there.
+`TTupleEnd` is a type followed by something other than a comma or `)`.
+`TTupleType` carries an error in a type inside the parentheses, and
+`TTupleSpace` a whitespace error.
 
 `TTupleIndentType1`, `TTupleIndentTypeN` and `TTupleIndentEnd` are the `Indent`
 forms for the first type, for a type after a comma, and for the closing `)`.
@@ -918,15 +950,16 @@ type String_
 {-| An error in an escape sequence in a character or string literal.
 
 `EscapeUnknown` is a backslash followed by a character that starts no escape.
-`BadUnicodeFormat` is a `\u` not followed by hexadecimal digits in curly braces.
-`BadUnicodeCode` is a code point above `10FFFF`. `BadUnicodeLength` is a code
-point written with fewer than four or more than six digits, and carries, after
-the width, the number of digits and the code point.
+`BadUnicodeFormat` is a `\u` without a `{`, or whose digits are not followed by
+a `}`. `BadUnicodeCode` is a code point above `10FFFF`, or `\u{}` with no
+digits. `BadUnicodeLength` is any other code point written with fewer than four
+or more than six digits, and carries, after the width, the number of digits and
+the code point.
 
 The first `Int` of each of the last three is the number of columns the report
-highlights from the backslash: 2 plus the number of hexadecimal digits for
-`BadUnicodeFormat`, and 3 plus that number for the other two. It does not cover
-a closing `}`.
+highlights from the backslash. For `BadUnicodeFormat` it ends after the `u`, or
+after the `{` and its digits when there is a `{`. For the other two it covers
+the whole escape, the closing `}` included.
 
 -}
 type Escape
@@ -940,12 +973,13 @@ type Escape
 
 `NumberEnd` is a number that does not end cleanly, such as one followed directly
 by a letter. `NumberDot` carries the integer written before a `.` that no digit
-follows. `NumberHexDigit` is a bad digit in a hexadecimal literal, and
-`NumberNoLeadingZero` a `0` followed by another digit. `NumberInexactOnHost` is an integer literal whose 64-bit value the
-JavaScript-hosted compiler cannot hold exactly (more than 53 significant bits);
-it is reported at the start of the literal. Only a pattern's literal gets it: an
-expression's literal is accepted (`Compiler.Parse.Number.expressionNumber`), and
-its use at type `Int` is reported at monomorphization instead.
+follows. `NumberHexDigit` is a missing or bad digit in a hexadecimal literal,
+and `NumberNoLeadingZero` a `0` followed by another digit.
+
+`NumberInexactOnHost` is an integer literal in a pattern whose 64-bit value the
+JavaScript-hosted compiler cannot hold exactly (more than 53 significant bits).
+It is reported at the start of the literal. `Compiler.Parse.Number` accepts such
+a literal in an expression.
 
 Every report of a `Number` error highlights the single column at its position.
 
@@ -1234,10 +1268,7 @@ innermost error.
 A `ModuleBadEnd` at column 1 is reported as a line that does not start a
 declaration, by `toDeclStartReport`, and at any other column by the text found
 there, by `toWeirdEndReport`. A `FreshLine` is reported as too much
-indentation when `Code.whatIsNext` reads the keyword `module`, `import`, `type`
-or `port` there. `whatIsNext` keeps the identifier characters of the whole rest
-of the line, so this happens only when no other identifier character follows
-the keyword on its line.
+indentation when the keyword `module`, `import`, `type` or `port` is there.
 
 -}
 toParseErrorReport : Code.Source -> Module -> Report.Report
@@ -1615,8 +1646,7 @@ characters such as `;`, `,` and `$`. Anything else gets
 `toWeirdEndSyntaxProblemReport`.
 
 A word or operator is highlighted for the length of the text `whatIsNext`
-returns for it, one column more for a lower-case name. That text can be longer
-than the token at the position.
+returns for it, and a lower-case name for one column more.
 
 -}
 toWeirdEndReport : Code.Source -> Row -> Col -> Report.Report
@@ -2340,11 +2370,9 @@ toDeclarationsReport source decl =
 {-| Builds the report for a point at `row` and `col` where a declaration should
 start and does not, choosing the advice by what `Code.whatIsNext` finds there:
 an unmatched closing bracket, a reserved word, a capitalised name, or one of a
-fixed set of symbols. A `case` or `if` keyword gets an example of that
-expression written inside a definition. `whatIsNext` keeps the identifier
-characters of the whole rest of the line, so a keyword is recognised only when
-no other identifier character follows it on its line. Anything else gets
-`toDeclStartWeirdDeclarationReport`.
+few symbols such as `(` and `"`. A `case` or `if` keyword gets an example of
+that expression written inside a definition. Anything else, operator characters
+included, gets `toDeclStartWeirdDeclarationReport`.
 -}
 toDeclStartReport : Code.Source -> Row -> Col -> Report.Report
 toDeclStartReport source row col =
@@ -3293,8 +3321,8 @@ customTypeNote =
 -- ====== DECL DEF ======
 
 
-{-| Builds the report for an error in the top-level definition of `name` whose
-parse began at `startRow` and `startCol`.
+{-| Builds the report for an error in the top-level definition of `name`, where
+`startRow` and `startCol` are the position just after the name.
 
 Where an argument or `=` was expected, a reserved word, an arrow and any other
 operator get advice of their own; an arrow is taken as a sign of a `:` missing
@@ -3662,10 +3690,10 @@ innermost out to the definition it belongs to.
 `InNode` is one enclosing construct, of the kind its `Node` names, inside the
 rest of the chain. Its row and column are where the enclosing record, list,
 parentheses, anonymous function, `if` or `case` began; for the `if` and `case`
-nodes that is the start of the whole expression. `InDef` is the
-definition of the given name, and `InDestruct` a destructuring definition in a
-`let`, which has no single name; each carries the position its parse began at.
-Every chain ends in one of these two.
+nodes that is the start of the whole expression. `InDef` is the definition of
+the given name, and carries the position just after that name. `InDestruct` is a
+destructuring definition in a `let`, which has no single name, and carries the
+position its pattern starts at. Every chain ends in one of these two.
 
 -}
 type Context
@@ -3743,8 +3771,8 @@ them on with the construct added to the context, except that a `let` body keeps
 the context it had, and the body of a `let` definition or destructuring starts
 a new context, `InDef` or `InDestruct`, in place of the enclosing one. That
 is how `Start`, an expression missing, can name what was being parsed and show
-it from its start. An operator with no expression after it gets advice suited
-to the operator.
+the source from the position the context carries. An operator with no expression
+after it gets advice suited to the operator.
 
 -}
 toExprReport : Code.Source -> Context -> Expr -> Row -> Col -> Report.Report
@@ -4838,7 +4866,8 @@ toUnfinishLetReport source row col startRow startCol message =
 
 
 {-| Builds the report for an error in the definition of `name` inside a `let`
-expression, whose parse began at `startRow` and `startCol`.
+expression, where `startRow` and `startCol` are the position just after the
+name.
 
 Its reports mirror those of `toDeclDefReport`, with small differences in
 wording. A `DefAlignment` report gives its column as the number of spaces of
@@ -5575,9 +5604,7 @@ noteForCaseIndentError =
 lies in.
 
 For `IfIndentElse`, when the line after `row` starts with `else`, the report
-says that `else` needs more indentation and highlights four columns from the
-position `Code.nextLineStartsWithKeyword` returns. That position is not in
-general the column of the `else`.
+says that `else` needs more indentation and highlights the word.
 
 -}
 toIfReport : Code.Source -> Context -> If -> Row -> Col -> Report.Report
@@ -5853,11 +5880,10 @@ toIfReport source context if_ startRow startCol =
 `startRow` and `startCol`, where `context` is the chain of constructs the record
 lies in.
 
-Where a field name was expected, a reserved word, a second comma and a closing
-brace after a trailing comma get advice of their own. For `RecordIndentEnd`,
-when the line after `row` starts with `}`, the report says that brace needs more
-indentation, placed at the position `Code.nextLineStartsWithCloseCurly` returns,
-which is not in general the column of the brace.
+A reserved word where a field name was expected gets advice of its own, and so,
+except directly after the `{`, do a second comma and a closing brace after a
+trailing comma. For `RecordIndentEnd`, when the line after `row` starts with
+`}`, the report says that brace needs more indentation and highlights it.
 
 -}
 toRecordReport : Code.Source -> Context -> Record -> Row -> Col -> Report.Report
@@ -8166,11 +8192,10 @@ toTypeReport source context tipe startRow startCol =
 {-| Builds the report for an error in a record type whose parse began at
 `startRow` and `startCol`.
 
-Where a field name was expected, a reserved word, a second comma and a closing
-brace after a trailing comma get advice of their own. For `TRecordIndentEnd`,
-when the line after `row` starts with `}`, the report says that brace needs more
-indentation, placed at the position `Code.nextLineStartsWithCloseCurly` returns,
-which is not in general the column of the brace.
+A reserved word where a field name was expected gets advice of its own, and so,
+except directly after the `{`, do a second comma and a closing brace after a
+trailing comma. For `TRecordIndentEnd`, when the line after `row` starts with
+`}`, the report says that brace needs more indentation and highlights it.
 
 -}
 toTRecordReport : Code.Source -> TContext -> TRecord -> Row -> Col -> Report.Report

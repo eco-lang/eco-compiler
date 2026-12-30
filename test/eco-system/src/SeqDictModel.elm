@@ -1,10 +1,11 @@
 module SeqDictModel exposing (run)
 
-{-| Checks SeqDict and SeqSet against a plain list of pairs, with keys of many kinds.
-`run` returns the failures: none when everything passes. `contentEquality` adds the checks of
-`==` on SeqDicts, which need eco's SeqDict-aware `==` (`CtorTag.seqDict`, `seqDictEq` in
-elm-kernel/src/core/Utils.cpp natively; compiler/kernel-overrides/SeqDictEquality.js on
-JavaScript).
+{-| Checks SeqDict and SeqSet against the simplest thing that behaves the same, a plain list of
+pairs, for SeqDictRandomizedTest. This is not a test itself: it has no `main`.
+
+A pseudo-random sequence of inserts and removes, with keys of several kinds, is applied to a SeqDict
+and to the list side by side. Some fixed checks of SeqDict and SeqSet follow.
+
 -}
 
 import Dict
@@ -12,6 +13,9 @@ import SeqDict exposing (SeqDict)
 import SeqSet
 
 
+{-| A key of one of eight kinds. Ints, Strings, tuples, records, lists, Dicts, Chars and a bare
+constructor are each hashed in their own way.
+-}
 type Key
     = KInt Int
     | KStr String
@@ -23,12 +27,17 @@ type Key
     | KNothing
 
 
-{-| A deterministic pseudo-random sequence, so the test needs no elm/random. -}
+{-| Returns the number after `seed` in a fixed pseudo-random sequence, so that each run does the
+same steps and the test needs no elm/random.
+-}
 next : Int -> Int
 next seed =
     modBy 2147483647 (seed * 48271)
 
 
+{-| Returns the key for `n`. There are few enough different keys that the sequence of steps meets
+the same one many times.
+-}
 keyFor : Int -> Key
 keyFor n =
     let
@@ -40,7 +49,7 @@ keyFor n =
             KInt (v - 150)
 
         1 ->
-            -- Built by ++, so the native backend holds some as ropes, others flat.
+            -- Built by ++, so that a backend may hold some as ropes and others flat.
             KStr (String.repeat (modBy 3 v) "ab" ++ String.fromInt v)
 
         2 ->
@@ -53,7 +62,8 @@ keyFor n =
             KList (List.range 0 (modBy 20 v))
 
         5 ->
-            -- Same contents, built in different orders, so the trees differ in shape.
+            -- Meant to fill equal Dicts in two orders, so that their trees can differ. But `n` is
+            -- odd here, so only the second branch is ever taken.
             if modBy 2 n == 0 then
                 KDict (Dict.fromList (List.map (\i -> ( i, String.fromInt i )) (List.range 0 (modBy 9 v))))
 
@@ -67,10 +77,19 @@ keyFor n =
             KNothing
 
 
+{-| The SeqDict under test and the list it must agree with.
+
+`ref` holds the pairs in insertion order. `seed` is the last pseudo-random number. `errors` names
+the steps after which the two disagreed, the latest first.
+
+-}
 type alias Model =
     { dict : SeqDict Key Int, ref : List ( Key, Int ), seed : Int, errors : List String }
 
 
+{-| Does to a list of pairs what `SeqDict.insert` does to a SeqDict: replaces the value of a present
+key where it stands, or adds the pair at the end.
+-}
 refInsert : Key -> Int -> List ( Key, Int ) -> List ( Key, Int )
 refInsert k v ref =
     if List.any (\( k2, _ ) -> k2 == k) ref then
@@ -88,6 +107,10 @@ refInsert k v ref =
         ref ++ [ ( k, v ) ]
 
 
+{-| Removes a pseudo-random key from both dictionaries, or inserts it with the value `i`, and
+records an error unless the lookup of that key and the size then agree. About one step in three is a
+removal.
+-}
 step : Int -> Model -> Model
 step i model =
     let
@@ -114,6 +137,14 @@ step i model =
         { m | errors = ("step " ++ String.fromInt i) :: m.errors }
 
 
+{-| Returns the names of the checks that fail, and so an empty list when everything passes: 3,000
+steps, then the order and every lookup of the final dictionary, then the fixed checks.
+
+`contentEquality` adds the checks that `==` ignores removed entries. They need a `==` that knows
+SeqDict: `seqDictEq` in elm-kernel/src/core/Utils.cpp natively, and
+compiler/kernel-overrides/SeqDictEquality.js on JavaScript.
+
+-}
 run : { contentEquality : Bool } -> List String
 run { contentEquality } =
     let
@@ -129,7 +160,7 @@ run { contentEquality } =
         bigDict =
             SeqDict.fromList (List.map (\i -> ( i, i * 2 )) (List.range 1 20000))
 
-        -- Removing 1 of 10 entries leaves a hole: SeqDict only compacts below 80% full.
+        -- Leaves a gap: SeqDict compacts its array only when fewer than half the places are live.
         withHole =
             SeqDict.fromList (List.map (\i -> ( i, String.fromInt i )) (List.range 1 10)) |> SeqDict.remove 1
 

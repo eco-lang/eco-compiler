@@ -1,8 +1,8 @@
 module SystemEnvironmentStdioSharedTest exposing (main)
 
-{-| The standard streams `System.environment` gives are the flags' streams: writes through
-either, each awaited, come out in the order they were made (plans/compiler-io-on-eco-system.md
-P1.1).
+{-| The standard output that `System.environment` gives must be the same stream as the one in the
+flags. The program writes to the two in turn, waiting for each write, and the four lines must come
+out in the order they were made.
 -}
 
 -- CHECK: one

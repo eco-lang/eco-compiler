@@ -1,13 +1,21 @@
 //===- EcoSplit.cpp - Partition in MLIR, translate and lower in parallel --===//
 //
-// The split has to agree with the partition-worker mode of `runEcoBackend`
-// about one case. An exported `$cap` that nothing takes the address of is
-// called only by direct calls whose types match. Every partition holding a
-// copy of it sees the same body after the same expansions, so the `$cap`
-// prepass marks it for inlining in all of them or in none. Such a function is
-// therefore exported *late*: its owner exports it only if it survives the
-// prepass. If it was deleted, every importer must have inlined its copies too,
-// and `lowerMlirSplit` checks that after the workers join.
+// One case has to agree with the partition-worker mode of `runEcoBackend`. Consider a `$cap` function that other
+// partitions import and whose address is never taken, so that it is used only by direct calls of its own type. Such a
+// function is exported *late*: its owner exports it only if it survives the prepass that inlines `$cap` functions, so
+// that a body inlined everywhere can be deleted. The prepass of each partition decides for itself whether to mark the
+// function for inlining. The copies start from the same body, so the decisions are expected to agree, but nothing
+// checks that they do. If the owner deleted the function, `lowerMlirSplit` returns an error when a copy that an
+// importer marked still has its body after the prepass. A copy that was not marked is not reported, and a call left
+// to it could be an undefined reference at link time. A `$cap` function judged too big to import is not late, because
+// the other partitions declare it and need the owner's body. At level `None` nothing is imported, and a `$cap`
+// function that other partitions declare and whose address is never taken is late all the same, which is harmless
+// because no prepass runs there to delete it.
+//
+// A definition that a partition owns is moved, not cloned. The partitions are first built in
+// parallel without the definitions they own, while the source is only read, and the copies and
+// declarations are made from it. The moves come after, on one thread, since they unlink operations
+// from the single block of the source module.
 //
 //===----------------------------------------------------------------------===//
 #include "EcoSplit.h"
@@ -17,6 +25,8 @@
 
 #include "Passes/EcoCapHoistCore.h"
 #include "Passes/EcoSymbolGraph.h"
+#include "Passes/EcoSymbolScan.h"
+#include "Passes/EcoDeferredBodies.h"
 #include "Passes/EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -32,10 +42,13 @@
 
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 
@@ -58,32 +71,30 @@ namespace eco {
 
 namespace {
 
-// Returns whether environment variable `n` is exactly `0`.
+/// Returns whether environment variable `n` is exactly `0`.
 bool envZero(const char *n) {
     const char *e = ::getenv(n);
     return e && e[0] == '0' && e[1] == '\0';
 }
-// Returns whether environment variable `n` is set, not empty and not `0`.
+/// Returns whether environment variable `n` is set, not empty and not `0`.
 bool envOn(const char *n) {
     const char *e = ::getenv(n);
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-// Returns the `$cap` prepass's instruction threshold, from
-// `ECO_CAP_INLINE_MAX_INSTS` or 64 by default. At 0 no import copies are made.
-// It repeats `runCapInlinePrepass`'s reading of the variable; the two must
-// change together.
+/// Returns the limit on instructions that the backend's prepass sets for the `$cap` functions it
+/// inlines, from `ECO_CAP_INLINE_MAX_INSTS`, or 64 by default. At 0 the import rules copy no `$cap`
+/// function, and the prepass inlines none. When `ECO_CAP_INLINE_LIST` is set, the prepass goes by
+/// that list and not by this limit. `runCapInlinePrepass` in EcoBackend.cpp reads the variable for
+/// itself, and the two must change together.
 unsigned capInlineMaxInsts() {
     if (const char *e = ::getenv("ECO_CAP_INLINE_MAX_INSTS"))
         return (unsigned)strtoul(e, nullptr, 10);
     return 64;
 }
 
-// Returns plan 08 option P's op cap, from `ECO_SPLIT_IMPORT_LEAF_MAX_OPS`, or
-// 128 by default; 0 turns leaf import copies off. With a cap K above 0, a
-// function stamped `gc-leaf-function` with at most K MLIR ops is also
-// import-copied into every partition that reaches it by direct calls, as
-// `EcoSplit.h` describes.
+/// Returns the highest cost of a leaf import copy, from `ECO_SPLIT_IMPORT_LEAF_MAX_OPS`, or 128 by
+/// default; 0 turns these copies off. The variable is read once.
 unsigned importLeafMaxOps() {
     static const unsigned k = [] {
         if (const char *e = ::getenv("ECO_SPLIT_IMPORT_LEAF_MAX_OPS"))
@@ -93,30 +104,7 @@ unsigned importLeafMaxOps() {
     return k;
 }
 
-// Returns the inline threshold stamped on solo callees (plan 08 §2d), from
-// `ECO_SPLIT_SOLO_INLINE_THRESHOLD`, or 15225 by default (LLVM's default
-// threshold of 225 plus its 15,000 bonus for the last call to a local
-// function); 0 turns the stamp off.
-unsigned soloInlineThreshold() {
-    static const unsigned t = [] {
-        if (const char *e = ::getenv("ECO_SPLIT_SOLO_INLINE_THRESHOLD"))
-            return (unsigned)strtoul(e, nullptr, 10);
-        return 15225u;
-    }();
-    return t;
-}
-
-// Appends the passthrough entry `key`=`value` to `op`.
-void addPassthroughValue(Operation *op, StringRef key, StringRef value) {
-    Builder b(op->getContext());
-    SmallVector<Attribute> pt;
-    if (auto a = op->getAttrOfType<ArrayAttr>("passthrough"))
-        pt.append(a.begin(), a.end());
-    pt.push_back(b.getArrayAttr({b.getStringAttr(key), b.getStringAttr(value)}));
-    op->setAttr("passthrough", b.getArrayAttr(pt));
-}
-
-// Returns whether `op` carries the passthrough `gc-leaf-function`.
+/// Returns whether `op`'s `passthrough` attribute has the valueless entry `gc-leaf-function`.
 bool isGcLeafOp(Operation *op) {
     if (auto pt = op->getAttrOfType<ArrayAttr>("passthrough"))
         for (Attribute a : pt)
@@ -126,8 +114,8 @@ bool isGcLeafOp(Operation *op) {
     return false;
 }
 
-// Returns the `eco-cap-*` entries of `op`'s `passthrough` attribute as one
-// string, sorted, so that two ops' facts can be compared for equality.
+/// Returns the `eco-cap-*` entries of `op`'s `passthrough` attribute as one sorted string, so that
+/// the facts of two operations can be compared for equality.
 std::string capFacts(Operation *op) {
     std::vector<std::string> facts;
     if (auto pt = op->getAttrOfType<ArrayAttr>("passthrough"))
@@ -151,7 +139,7 @@ std::string capFacts(Operation *op) {
     return out;
 }
 
-// Removes every valueless entry `key` from `op`'s `passthrough` attribute.
+/// Removes every valueless entry `key` from `op`'s `passthrough` attribute.
 void dropPassthrough(Operation *op, StringRef key) {
     auto pt = op->getAttrOfType<ArrayAttr>("passthrough");
     if (!pt)
@@ -163,28 +151,32 @@ void dropPassthrough(Operation *op, StringRef key) {
     op->setAttr("passthrough", ArrayAttr::get(op->getContext(), keep));
 }
 
-// The clock the split's timings use.
+/// The clock that the split's timings use.
 using Clock = std::chrono::steady_clock;
-// How many partition workers may run at once (benchmarks/lowering-mem-loop.md,
-// M7): `ECO_SPLIT_MAX_WORKERS`, or one per core by default; 0 means no limit.
-// Each running worker holds its partition's LLVM module, so with more
-// partitions than cores (choosePartitionCountForCount) the limit bounds the
-// peak without losing parallelism. Workers are admitted in partition order,
-// and LPT gives the lowest partitions the costliest functions, so the longest
-// ones start first.
+/// Returns how many partition workers may run at once, from `ECO_SPLIT_MAX_WORKERS`, or one per
+/// core by default; 0 means no limit.
+///
+/// A running worker holds the LLVM module of its partition. There can be more partitions than
+/// cores, so the default bounds the memory in use while still allowing one worker per core.
 unsigned maxConcurrentWorkers() {
     if (const char *e = ::getenv("ECO_SPLIT_MAX_WORKERS"))
         return (unsigned)strtoul(e, nullptr, 10);
     return std::max(1u, std::thread::hardware_concurrency());
 }
 
-/**
- * Admits partition workers in index order, at most `limit` at a time.
- */
+/// A gate that admits partition workers in the order of their indices, at most a given number at a
+/// time.
+///
+/// Every worker from 0 up must call `enter` once, with its own index, and `leave` when it is done.
+/// A worker that never enters blocks those after it. Workers start in partition order because the
+/// assignment of owners deals the functions that it counts as costliest to partitions 0, 1, 2 and
+/// so on, and those are best started first. The calls may come from different threads.
 class WorkerGate {
 public:
+    /// Creates a gate for `limit` workers at a time. With 0 it admits every worker at once, in any
+    /// order.
     explicit WorkerGate(unsigned limit) : limit(limit) {}
-    // Blocks until it is partition `i`'s turn and a slot is free.
+    /// Blocks until it is partition `i`'s turn and fewer than the limit are inside.
     void enter(unsigned i) {
         if (!limit)
             return;
@@ -194,7 +186,7 @@ public:
         ++running;
         cv.notify_all();
     }
-    // Frees the slot taken by `enter`.
+    /// Gives up the place taken by `enter`.
     void leave() {
         if (!limit)
             return;
@@ -205,22 +197,25 @@ public:
 
 private:
     const unsigned limit;
+    /// Guards `next` and `running`.
     std::mutex m;
     std::condition_variable cv;
+    /// The index of the worker to admit next, and the number now inside.
     unsigned next = 0, running = 0;
 };
 
-// Compact calls (benchmarks/lowering-mem-loop.md, M8). An `llvm.call` carries
-// 320 bytes of properties, room for every optional call attribute, and the
-// compiler's module holds 1.4 million calls, most of them plain calls to
-// marker and runtime declarations (`__eco_resolve_fwd`, `__eco_hptr_to_slot`,
-// ...). Before the split, each such call becomes an unregistered
-// `eco.mcall` op holding just its operands, results and a `callee`
-// attribute; partition translation turns it back into the same call.
+/// The name of the operation that stands for a plain direct call to a function that is only
+/// declared, a *compact call*.
+///
+/// An `llvm.call` has storage for every optional attribute of a call, used or not, and a program
+/// can hold a great many plain calls to markers and runtime functions. Replacing each by an
+/// unregistered operation with just its operands, its results and a `callee` attribute saves that
+/// memory. Translation to LLVM IR turns it back into the same call.
 constexpr llvm::StringLiteral kCompactCall = "eco.mcall";
 
-// Returns whether `c` is a direct call with nothing but default properties,
-// so that `builder.CreateCall(callee, operands)` translates it exactly.
+/// Returns whether `c` is a direct call with nothing but default properties and no discardable
+/// attributes, so that `IRBuilder::CreateCall` with the callee and the operands translates it
+/// exactly.
 bool isPlainCall(LLVM::CallOp c) {
     if (!c.getCalleeAttr() || !c->getDiscardableAttrDictionary().empty() ||
         !c.getOpBundleOperands().empty() || c.getOpBundleTags())
@@ -248,52 +243,55 @@ bool isPlainCall(LLVM::CallOp c) {
     return true;
 }
 
-// Replaces every plain call (`isPlainCall`) to a function `module` only
-// declares with an `eco.mcall`. Calls to defined functions stay
-// `llvm.call`, which the symbol graph reads as call edges.
-void compactCalls(ModuleOp module) {
+/// Replaces every plain call (`isPlainCall`) to a function that `module` only declares with a
+/// compact call. Calls to defined functions stay as they are, because the symbol graph sees a call
+/// only in an `llvm.call` and takes the callee of a compact call for a function whose address is
+/// taken. The functions are changed in parallel.
+///
+/// With `scan`, a function whose body has not been read is treated when it is.
+void compactCalls(ModuleOp module, const symscan::ProgramScan *scan) {
     MLIRContext *ctx = module.getContext();
-    llvm::DenseSet<StringAttr> decls;
+    auto decls = std::make_shared<llvm::DenseSet<StringAttr>>();
     std::vector<LLVM::LLVMFuncOp> defs;
     for (auto f : module.getOps<LLVM::LLVMFuncOp>()) {
-        if (f.isExternal())
-            decls.insert(f.getSymNameAttr());
+        if (scan ? !scan->defines(f.getSymNameAttr()) : f.isExternal())
+            decls->insert(f.getSymNameAttr());
         else
             defs.push_back(f);
     }
     OperationName name(kCompactCall, ctx);
     StringAttr calleeKey = StringAttr::get(ctx, "callee");
-    eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
+    auto compact = [decls, name, calleeKey](Operation *function) {
         std::vector<LLVM::CallOp> calls;
-        for (size_t k = lo; k < hi; ++k) {
-            calls.clear();
-            defs[k].walk([&](LLVM::CallOp c) {
-                if (c.getCalleeAttr() &&
-                    decls.contains(c.getCalleeAttr().getAttr()) &&
-                    isPlainCall(c))
-                    calls.push_back(c);
-            });
-            for (LLVM::CallOp c : calls) {
-                OperationState st(c.getLoc(), name);
-                st.addOperands(c->getOperands());
-                st.addTypes(c->getResultTypes());
-                st.addAttribute(calleeKey, c.getCalleeAttr());
-                OpBuilder b(c);
-                Operation *n = b.create(st);
-                c->replaceAllUsesWith(n->getResults());
-                c->erase();
-            }
+        function->walk([&](LLVM::CallOp c) {
+            if (c.getCalleeAttr() && decls->contains(c.getCalleeAttr().getAttr()) && isPlainCall(c))
+                calls.push_back(c);
+        });
+        for (LLVM::CallOp c : calls) {
+            OperationState st(c.getLoc(), name);
+            st.addOperands(c->getOperands());
+            st.addTypes(c->getResultTypes());
+            st.addAttribute(calleeKey, c.getCalleeAttr());
+            OpBuilder b(c);
+            Operation *n = b.create(st);
+            c->replaceAllUsesWith(n->getResults());
+            c->erase();
         }
+    };
+    eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k)
+            compact(defs[k]);
     });
+    if (scan && scan->bodies)
+        scan->bodies->setAfterRead(compact);
 }
 
-/**
- * Translates `eco.mcall` (see `compactCalls`) as the plain `llvm.call` it
- * replaced.
- */
+/// The translation of compact calls to LLVM IR, an interface to be attached to the `eco` dialect.
 struct CompactCallTranslation : public LLVMTranslationDialectInterface {
     using LLVMTranslationDialectInterface::LLVMTranslationDialectInterface;
 
+    /// Fails without a message for any operation but a compact call, and with one if the callee is
+    /// not in the module.
     LogicalResult
     convertOperation(Operation *op, llvm::IRBuilderBase &builder,
                      LLVM::ModuleTranslation &mt) const final {
@@ -312,60 +310,62 @@ struct CompactCallTranslation : public LLVMTranslationDialectInterface {
     }
 };
 
-// Returns the seconds elapsed since `t`.
+/// Returns the seconds elapsed since `t`.
 double secs(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
 }
 
 } // namespace
 
-/**
- * The whole-module facts of a split (EcoSplit.h): the symbol graph, op
- * costs, solo callees, import candidates and the module's non-symbol
- * operations. Built once by `buildSplitFacts`, read-only afterwards, and
- * shared by every partition or unit built from it.
- */
+// The members have the values that `computeSplitFacts` gives them, or `decodeSplitFactsUnbound` and
+// then `bindSplitFacts`. A "per node" array has one entry for each node of `g`.
 struct SplitFacts {
     ~SplitFacts();
+    /// The source module; null while the facts are unbound.
     ModuleOp src;
+    /// The context in which the names are interned. Set in unbound facts too, not owned, and must
+    /// outlive them.
     MLIRContext *ctx = nullptr;
     symgraph::Graph g;
+    /// The number of nodes in `g`.
     size_t n = 0;
-    // Defined functions, in graph order, and every node's op count (the LPT
-    // cost and the leaf-import size; 0 for anything but a defined function).
+    /// The defined functions, in module order.
     std::vector<uint32_t> defFns;
+    /// Per node, the cost of a defined function; 0 for any other node.
     std::vector<uint64_t> cost;
-    // `$cap` import copies wanted (optimisation above None and a non-zero
-    // prepass threshold); leaf import cap (0: none); solo inline threshold
-    // (0: no stamp).
+    /// The settings, as in `SplitFactsParams`.
     bool imports = false;
-    unsigned leafMaxOps = 0, soloThreshold = 0;
-    // Per node: a solo callee; a `$cap` too big to import; address taken.
-    std::vector<char> solo, capTooBig, addressTaken;
-    // Whether any symbol refers to `eco_enable_list_chunks`, which becomes
-    // the `eco-list-chunks` module flag of every module built.
+    unsigned leafMaxOps = 0;
+    /// Per node, whether it is a `$cap` function judged too big to import, and whether its address
+    /// is taken.
+    std::vector<char> capTooBig, addressTaken;
+    /// Whether any symbol refers to `eco_enable_list_chunks`, which says that the program may build
+    /// chunked lists. Each piece then gets the module flag `eco-list-chunks`, since it may not hold
+    /// that reference itself.
     bool listChunks = false;
-    // The source's top-level operations that are not symbols.
+    /// The source's top-level operations that are not symbols; empty while the facts are unbound.
     std::vector<Operation *> nonSymbol;
-    // Facts decoded without their module (tiering 12, A5): how many non-symbol operations
-    // `bindSplitFacts` must find. `src` is null and no node has an operation until then.
+    /// For decoded facts, the number of operations that `bindSplitFacts` must find for `nonSymbol`;
+    /// 0 for computed ones.
     uint32_t unboundNonSymbol = 0;
-    // When set, the operation building the facts took this long (stats).
+    /// The functions of the source whose bodies have not been read, or null.
+    std::shared_ptr<DeferredBodies> bodies;
+    /// When the computing or decoding of these facts began, for the statistics.
     Clock::time_point started;
 
-    // Returns whether node `i` is a defined `$cap` function.
+    /// Returns whether node `i` is a defined `$cap` function.
     bool isCap(uint32_t i) const {
         return g.nodes[i].isFunc && g.nodes[i].isDef &&
                g.nodes[i].name.getValue().ends_with("$cap");
     }
-    // Returns whether node `i` is a small GC-free function, a leaf import
-    // candidate (plan 08 P). A leaf `$cap` is a `$cap` import, never a leaf one.
+    /// Returns whether node `i` is a candidate for a leaf import copy: a defined function stamped
+    /// `gc-leaf-function` that is cheap enough and is not a `$cap`. The facts must be bound.
     bool isSmallLeaf(uint32_t i) const {
         return leafMaxOps > 0 && g.nodes[i].isFunc && g.nodes[i].isDef &&
                !isCap(i) && cost[i] <= leafMaxOps && isGcLeafOp(g.nodes[i].op);
     }
-    // Returns whether a direct call to node `i` from outside its owner makes
-    // an import copy of it.
+    /// Returns whether a piece that calls node `i` directly, and does not own it, gets an import
+    /// copy of it. The facts must be bound.
     bool importCandidate(uint32_t i) const {
         return (imports && isCap(i) && !capTooBig[i]) || isSmallLeaf(i);
     }
@@ -373,15 +373,13 @@ struct SplitFacts {
 
 namespace {
 
-// Builds the `SplitFacts` of `src` (see `buildSplitFacts` in EcoSplit.h).
-// With `serial` nothing runs on the context's pool. `cancel`, when given, is
-// read once per function walked and between the phases; once it is set the
-// build stops and null is returned.
+/// Computes the facts for `buildSplitFacts`, whose parameters these are. Returns null if `cancel`
+/// was found set.
 std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
                                               unsigned leafMaxOps,
-                                              unsigned soloThreshold,
                                               const std::atomic<bool> *cancel = nullptr,
-                                              bool serial = false) {
+                                              bool serial = false,
+                                              const symscan::ProgramScan *scan = nullptr) {
     auto cancelled = [cancel] {
         return cancel && cancel->load(std::memory_order_relaxed);
     };
@@ -391,142 +389,45 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     F->ctx = src.getContext();
     F->imports = imports;
     F->leafMaxOps = leafMaxOps;
-    F->soloThreshold = soloThreshold;
     MLIRContext *ctx = src.getContext();
-    F->g = symgraph::build(src, /*keepUnusedAddressOf=*/true, serial, cancel);
+    symscan::ProgramScan own;
+    if (!scan) {
+        own = symscan::scanProgram(src, serial, cancel);
+        scan = &own;
+    }
+    if (cancelled())
+        return nullptr;
+    F->bodies = scan->bodies;
+    F->g = symgraph::build(src, *scan, /*keepUnusedAddressOf=*/true, serial);
     if (cancelled())
         return nullptr;
     symgraph::Graph &g = F->g;
     const size_t n = F->n = g.nodes.size();
 
-    // Op counts of the defined functions (the LPT cost).
     std::vector<uint32_t> &defFns = F->defFns;
     for (uint32_t i = 0; i < n; ++i)
         if (g.nodes[i].isFunc && g.nodes[i].isDef)
             defFns.push_back(i);
     std::vector<uint64_t> &cost = F->cost;
     cost.assign(n, 0);
-    eco::forEachChunk(ctx, defFns.size(), [&](size_t lo, size_t hi) {
-        for (size_t k = lo; k < hi; ++k) {
-            if (cancelled())
-                return;
-            uint32_t i = defFns[k];
-            uint64_t c = 1;
-            g.nodes[i].op->walk([&](Operation *) { ++c; });
-            cost[i] = c;
-        }
-    }, 16, serial);
-    if (cancelled())
-        return nullptr;
-
-    // Solo callees (plan 08 §2d): GC-free functions other than `main` with
-    // exactly one direct call site in the module, no address taken and no
-    // reference from a non-symbol operation. In the whole module LLVM inlines
-    // such a callee at almost any size, because it is local and the call is
-    // its last use; in a partition it is often exported, which loses that
-    // bonus, so its definitions get an explicit inline threshold instead.
-    std::vector<char> &solo = F->solo;
-    solo.assign(n, 0);
-    if (soloThreshold > 0) {
-        std::vector<int> caller(n, -1);
-        std::vector<char> bad(n, 0);
-        for (uint32_t t : g.extraRoots)
-            bad[t] = 1;
-        for (uint32_t i = 0; i < n; ++i)
-            for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
-                uint32_t t = g.outTarget[e];
-                if (symgraph::takesAddress(g.outKind[e]) || t == i ||
-                    caller[t] >= 0 || !g.nodes[i].isFunc ||
-                    !g.nodes[i].isDef)
-                    bad[t] = 1;
-                else
-                    caller[t] = (int)i;
-            }
-        std::vector<uint32_t> cand;
-        for (uint32_t t = 0; t < n; ++t)
-            if (!bad[t] && caller[t] >= 0 && g.nodes[t].isFunc &&
-                g.nodes[t].isDef && isGcLeafOp(g.nodes[t].op) &&
-                g.nodes[t].name.getValue() != "main")
-                cand.push_back(t);
-        // One call site, not just one calling function.
-        eco::forEachChunk(ctx, cand.size(), [&](size_t lo, size_t hi) {
-            for (size_t k = lo; k < hi; ++k) {
-                if (cancelled())
-                    return;
-                uint32_t t = cand[k];
-                unsigned sites = 0;
-                g.nodes[caller[t]].op->walk([&](LLVM::CallOp c) {
-                    if (auto cal = c.getCalleeAttr())
-                        if (cal.getAttr() == g.nodes[t].name)
-                            ++sites;
-                });
-                solo[t] = sites == 1;
-            }
-        }, 16, serial);
-        if (cancelled())
-            return nullptr;
+    std::vector<const symscan::SymbolScan *> scanOf(n, nullptr);
+    for (uint32_t i : defFns) {
+        scanOf[i] = scan->find(g.nodes[i].name);
+        cost[i] = scanOf[i]->ops;
     }
 
-    // `$cap` bodies too big for the worker's inline prepass (more than
-    // `capInlineMaxInsts()` LLVM instructions) are only ever dropped back to
-    // declarations there, so they are not imported at all
-    // (benchmarks/lowering-mem-loop.md, M6). The size test here is a lower
-    // bound on the instruction count, with a 2x margin: ops LLVM folds into
-    // constants while translating are not counted.
+    // `$cap` bodies estimated to have more instructions than the backend's prepass inlines. They
+    // are not imported, because the prepass is then taken to leave the copy, and the backend keeps
+    // such a copy after the prepass only if it is stamped `gc-leaf-function`. Operations expected
+    // to fold into constants while translating are not counted.
     std::vector<char> &capTooBig = F->capTooBig;
     capTooBig.assign(n, 0);
     if (imports && !envZero("ECO_SPLIT_SKIP_BIG_CAP")) {
         const uint64_t limit = capInlineMaxInsts();
-        std::vector<uint32_t> caps;
         for (uint32_t i : defFns)
-            if (F->isCap(i) && cost[i] > limit)
-                caps.push_back(i);
-        eco::forEachChunk(ctx, caps.size(), [&](size_t lo, size_t hi) {
-            for (size_t k = lo; k < hi; ++k) {
-                if (cancelled())
-                    return;
-                uint32_t i = caps[k];
-                llvm::DenseMap<Operation *, bool> folds;
-                std::function<bool(Operation *)> foldable =
-                    [&](Operation *op) -> bool {
-                    if (op->hasTrait<OpTrait::ConstantLike>() ||
-                        isa<LLVM::AddressOfOp, LLVM::UndefOp, LLVM::PoisonOp,
-                            LLVM::ZeroOp>(op))
-                        return true;
-                    if (op->getNumRegions() || op->getNumResults() == 0 ||
-                        isa<LLVM::CallOp, LLVM::CallIntrinsicOp>(op) ||
-                        !isMemoryEffectFree(op))
-                        return false;
-                    auto it = folds.find(op);
-                    if (it != folds.end())
-                        return it->second;
-                    folds[op] = false; // cycles (through phis) do not fold
-                    bool f = true;
-                    for (Value v : op->getOperands()) {
-                        Operation *d = v.getDefiningOp();
-                        if (!d || !foldable(d)) {
-                            f = false;
-                            break;
-                        }
-                    }
-                    return folds[op] = f;
-                };
-                uint64_t insts = 0;
-                g.nodes[i].op->walk([&](Operation *op) {
-                    if (isa<LLVM::LLVMFuncOp>(op) ||
-                        op->getName().getStringRef().starts_with("llvm.intr.dbg"))
-                        return;
-                    if (!foldable(op))
-                        ++insts;
-                });
-                capTooBig[i] = insts > limit;
-            }
-        }, 16, serial);
-        if (cancelled())
-            return nullptr;
+            capTooBig[i] = F->isCap(i) && scanOf[i]->instructions > limit;
     }
 
-    // A `$cap` with no address-taking in-edge is exported late (file comment).
     std::vector<char> &addressTaken = F->addressTaken;
     addressTaken.assign(n, 0);
     for (uint32_t i = 0; i < n; ++i)
@@ -536,9 +437,6 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     for (uint32_t t : g.extraTakes)
         addressTaken[t] = 1;
 
-    // The one whole-module expansion gate: a reference to
-    // `eco_enable_list_chunks` from any symbol becomes the `eco-list-chunks`
-    // module flag in every partition.
     {
         int ce = g.lookup(StringAttr::get(ctx, "eco_enable_list_chunks"));
         if (ce >= 0)
@@ -553,34 +451,45 @@ std::unique_ptr<SplitFacts> computeSplitFacts(ModuleOp src, bool imports,
     return F;
 }
 
-// How `buildModuleFromRoles` treats the functions a module owns.
+/// What `buildModuleFromRoles` does with the symbols that a module owns.
 enum class OwnedOps {
-    Move,    // recorded in `BuiltModule::moves`, moved in later (buildPartitions)
-    Clone,   // cloned, the source unchanged (cloneUnitModule)
+    Move, ///< Leaves them out and lists them in `BuiltModule::moves`.
+    Clone, ///< Clones them.
 };
 
-/**
- * One module built from a role set, and what its caller must still do.
- */
+/// A module made by `buildModuleFromRoles`, with what its caller must still do.
 struct BuiltModule {
     OwningOpRef<ModuleOp> mod;
-    // `OwnedOps::Move`: each owned node and the op it goes after (the last op
-    // made in the module before it, or null for the front).
+    /// With `OwnedOps::Move`, the nodes still to be moved into `mod`, in order. Each comes with the
+    /// operation of `mod` it goes after, which is the last one made before it, or null if it goes
+    /// at the front.
     std::vector<std::pair<uint32_t, Operation *>> moves;
-    // The first symbol whose declaration or copy lost its owner's eco-cap
-    // facts, or empty (the fact check).
+    /// The first function whose declaration or copy fails the fact check, or empty if none does.
     std::string factFailure;
+    /// The first function whose body could not be read, or empty if there is none.
+    std::string unread;
 };
 
-// Builds one module from `members`, the node indices of `F.g` with their
-// roles (1 owned, 2 import copy, 3 declaration), ascending by index, as
-// `EcoSplit.h`'s file comment describes (role 4: a demoted global definition,
-// `cloneDataSliceModule`). Owned functions are recorded for a
-// later move or cloned (`owned`). `withNonSymbolOps` also clones the source's
-// non-symbol operations other than the module flags (partition 0, or the
-// data unit). `hiddenProgramDecls` gives declarations of symbols the source
-// defines hidden visibility (lazy units, CGEN_106) instead of default. Reads
-// `F` and its source only, so several threads may call it at once.
+/// Builds a module from `members` and stores it in `out`.
+///
+/// `members` lists node indices of `F.g` in the order the module is to have, each with its role:
+///
+/// - 1: owned, treated as `owned` says.
+///
+/// - 2: an import copy, which must be a function.
+///
+/// - 3: a declaration. A symbol that is neither a function nor a global is cloned without its
+///   regions instead.
+///
+/// - 4: a demoted global definition, as `DataSlicePlan` defines it.
+///
+/// The module gets the source's attributes, apart from its name, and its module flags, with
+/// `eco-list-chunks` added when `F.listChunks` is set. With `withNonSymbolOps` it also gets clones
+/// of the source's other top-level operations that are not symbols. `hiddenProgramDecls` is as in
+/// `UnitModuleSpec`.
+///
+/// `F` must be bound. It and its source are only read, so several threads may call this at once,
+/// each with its own `out`, on the condition that `SplitFacts` gives in EcoSplit.h.
 void buildModuleFromRoles(const SplitFacts &F,
                           llvm::ArrayRef<std::pair<uint32_t, uint8_t>> members,
                           bool withNonSymbolOps, OwnedOps owned,
@@ -588,15 +497,12 @@ void buildModuleFromRoles(const SplitFacts &F,
     const symgraph::Graph &g = F.g;
     ModuleOp src = F.src;
     MLIRContext *ctx = src.getContext();
-    // Test hook: drop `eco-cap-covered` from the declarations / copies
-    // of one symbol, or of every symbol with `*`, so that tests can see the
-    // fact check fail.
+    // The fault that `ECO_SPLIT_FAULT_DROP_COVERED` injects, for tests of the fact check.
     const char *faultCovered = ::getenv("ECO_SPLIT_FAULT_DROP_COVERED");
     auto faultHits = [&](StringRef name) {
         return faultCovered &&
                (StringRef(faultCovered) == "*" || name == faultCovered);
     };
-    const unsigned soloThreshold = F.soloThreshold;
 
     OpBuilder b(ctx);
     ModuleOp m = ModuleOp::create(src.getLoc());
@@ -604,31 +510,25 @@ void buildModuleFromRoles(const SplitFacts &F,
         if (na.getName() != SymbolTable::getSymbolAttrName())
             m->setAttr(na.getName(), na.getValue());
     b.setInsertionPointToEnd(m.getBody());
-    Operation *last = nullptr; // the last op made in `m`
+    Operation *last = nullptr; // The last operation made in `m`.
     for (auto [i, role] : members) {
         Operation *op = g.nodes[i].op;
+        if (F.bodies && (role == 1 || role == 2) && !F.bodies->ensure(op) && out.unread.empty())
+            out.unread = g.nodes[i].name.getValue().str();
         switch (role) {
         case 1:
             if (owned == OwnedOps::Move) {
                 out.moves.push_back({i, last});
             } else {
-                Operation *c = b.clone(*op);
-                if (F.solo[i])
-                    addPassthroughValue(c, "function-inline-threshold",
-                                        std::to_string(soloThreshold));
-                last = c;
+                last = b.clone(*op);
             }
             break;
         case 2: {
             Operation *c = b.clone(*op);
-            if (F.solo[i])
-                addPassthroughValue(c, "function-inline-threshold",
-                                    std::to_string(soloThreshold));
             cast<LLVM::LLVMFuncOp>(c).setLinkage(
                 LLVM::Linkage::AvailableExternally);
-            // A lazy unit's copy of a program function is hidden like its
-            // declarations, so a copy the backend drops back to a
-            // declaration is still known as a program function.
+            // The backend may turn the copy back into a declaration, which must then be known as a
+            // function of the program, as the declarations made here are.
             if (hiddenProgramDecls)
                 cast<LLVM::LLVMFuncOp>(c).setVisibility_(LLVM::Visibility::Hidden);
             if (faultHits(g.nodes[i].name.getValue()))
@@ -654,21 +554,26 @@ void buildModuleFromRoles(const SplitFacts &F,
                 gv.removeValueAttr();
                 gv.setLinkage(LLVM::Linkage::External);
                 gv.setVisibility_(vis);
+                // A declaration is used only for its address. A length would make this unit's
+                // digest depend on the size of the definition, and an array such as
+                // `__eco_type_roots` grows with every type added.
+                if (hiddenProgramDecls)
+                    if (auto at = dyn_cast<LLVM::LLVMArrayType>(gv.getGlobalType()))
+                        gv.setGlobalType(LLVM::LLVMArrayType::get(at.getElementType(), 0));
             }
             m.getBody()->push_back(d);
             last = d;
             break;
         }
         case 4: {
-            // A global definition another data slice owns, as the data unit's
-            // slicing demotes it (tiering 12, B1): no value or initializer,
-            // external, hidden, no comdat, every other attribute kept.
             Operation *d = op->cloneWithoutRegions();
             auto gv = cast<LLVM::GlobalOp>(d);
             gv.removeValueAttr();
             gv.setLinkage(LLVM::Linkage::External);
             gv.setVisibility_(LLVM::Visibility::Hidden);
             gv.removeComdatAttr();
+            if (auto at = dyn_cast<LLVM::LLVMArrayType>(gv.getGlobalType()))
+                gv.setGlobalType(LLVM::LLVMArrayType::get(at.getElementType(), 0));
             m.getBody()->push_back(d);
             last = d;
             break;
@@ -705,26 +610,37 @@ void buildModuleFromRoles(const SplitFacts &F,
     out.mod = OwningOpRef<ModuleOp>(m);
 }
 
-/**
- * The partitions of a module, with what each must export; each vector has
- * one entry per partition.
- */
+/// The partitions of a module, with what each must export. Each vector has one entry per partition.
 struct SplitPlan {
     std::vector<OwningOpRef<ModuleOp>> mods;
-    // Owned functions another partition declares or copies, other than those
-    // in `exportsLate`.
+    /// The owned functions that another partition declares or copies, except those in
+    /// `exportsLate`.
     std::vector<std::vector<std::string>> exports;
-    // Owned functions to export only if they survive the owner's prepass.
+    /// The owned functions to export only if they survive the owner's prepass, as the file comment
+    /// explains.
     std::vector<std::vector<std::string>> exportsLate;
 };
 
-// Builds `N` partitions of the source of `F`, as `EcoSplit.h`'s file comment
-// describes: LPT owners, then the roles of each partition, its module (owned
-// definitions moved in, in the source's order) and its exports. `N` must be
-// at least 1. Returns an error if a declaration or copy fails the fact check;
-// the source then still holds every definition. With `ECO_MLIR_SPLIT_STATS`
-// set to a value other than empty or `0`, prints a summary of the split to
-// stderr.
+/// Returns whether `name` is `__eco_type_<13 hex digits>_<13 hex digits>`, the name of a type
+/// descriptor global, or is the name of the array of the descriptors' roots or of its count.
+bool isTypeDescriptorGlobalName(llvm::StringRef name) {
+    if (name == "__eco_type_roots" || name == "__eco_type_root_count")
+        return true;
+    if (!name.consume_front("__eco_type_") || name.size() != 27 || name[13] != '_')
+        return false;
+    for (size_t k = 0; k < name.size(); ++k)
+        if (k != 13 && !llvm::isHexDigit(name[k]))
+            return false;
+    return true;
+}
+
+/// Builds `N` partitions, at least 1, of the source of `F`, by the rules in EcoSplit.h, and says
+/// what each must export. The owned definitions are moved out of the source, in the source's order,
+/// so afterwards the source is incomplete and `F` must not be used.
+///
+/// Returns an error if the fact check fails; the definitions have been moved by then. The
+/// environment variable `ECO_MLIR_SPLIT_OWNERS` names a file to write the owners to, and
+/// `ECO_MLIR_SPLIT_STATS`, set to anything but empty or `0`, prints a summary to stderr.
 llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
     ModuleOp src = F.src;
     MLIRContext *ctx = src.getContext();
@@ -735,12 +651,10 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
     const bool imports = F.imports;
     const unsigned leafMaxOps = F.leafMaxOps;
 
-    // Ownership: LPT over functions (cost desc, then name), deterministic.
-    // A function above a tenth of the average partition load counts as a
-    // whole partition's worth (benchmarks/lowering-mem-loop.md, M7): code
-    // generation grows faster than linearly in function size, and the
-    // compiler's two largest functions (~35k ops) made their partitions finish
-    // up to 17 s after the rest. `ECO_SPLIT_SOLO_BIG=0` turns this off.
+    // Owners of functions. A function above a tenth of the average load counts as at least a whole
+    // partition's worth, so that its partition is given little else: the time to generate code is
+    // taken to grow faster than the size of a function, and the partition would otherwise finish
+    // long after the rest.
     std::vector<int> owner(n, -1);
     {
         std::vector<uint64_t> lptCost(cost);
@@ -770,14 +684,14 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
             heap.push({l.first + lptCost[f], l.second});
         }
     }
-    // Globals: the owner of their first already-placed referrer in module
-    // order, else 0.
+    // Owners of globals. Type descriptors are passed over here, and so go to partition 0 below.
     for (uint32_t i = 0; i < n; ++i) {
         if (owner[i] < 0)
             continue;
         for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e) {
             uint32_t t = g.outTarget[e];
-            if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0)
+            if (g.nodes[t].isGlobal && g.nodes[t].isDef && owner[t] < 0 &&
+                !isTypeDescriptorGlobalName(g.nodes[t].name.getValue()))
                 owner[t] = owner[i];
         }
     }
@@ -785,16 +699,14 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         if (g.nodes[i].isDef && owner[i] < 0)
             owner[i] = 0;
 
-    // Per-partition membership: 1 = owned, 2 = import copy, 3 = declaration.
+    // Per partition and node, the role as in `buildModuleFromRoles`, or 0 if the partition does not
+    // name it.
     std::vector<std::vector<uint8_t>> role(N, std::vector<uint8_t>(n, 0));
     for (uint32_t i = 0; i < n; ++i)
         if (owner[i] >= 0)
             role[owner[i]][i] = 1;
 
-    // Imports: the closure over direct-call edges into `$cap` bodies owned
-    // elsewhere (AlwaysInliner inlines recursively), only when the prepass
-    // will run, and into small leaf functions (the -O2 inliner is recursive
-    // too) when `leafMaxOps` is above 0.
+    // Import copies: everything reachable by direct calls through import candidates.
     std::vector<uint64_t> importCount(N, 0), leafImportCount(N, 0);
     if (imports || leafMaxOps > 0) {
         parallelForEach(ctx, llvm::seq<unsigned>(0, N), [&](unsigned p) {
@@ -822,8 +734,7 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         });
     }
 
-    // Declarations: everything an owned definition or an import copy names
-    // that the partition does not hold. Non-symbol top-level ops go to 0.
+    // Declarations: what the owned definitions and the copies name and the partition does not hold.
     parallelForEach(ctx, llvm::seq<unsigned>(0, N), [&](unsigned p) {
         for (uint32_t i = 0; i < n; ++i) {
             if (role[p][i] != 1 && role[p][i] != 2)
@@ -840,8 +751,8 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
                     role[0][t] = 3;
     });
 
-    // Exports: owned functions some other partition declares or imports
-    // (an un-inlined import copy is dropped back to a declaration).
+    // A function that another partition copies counts too, because an import copy is not emitted,
+    // so a call to it that is not inlined needs the owner's definition.
     std::vector<std::vector<char>> exported(N);
     for (unsigned p = 0; p < N; ++p)
         exported[p].assign(n, 0);
@@ -856,11 +767,7 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
     plan.exports.resize(N);
     plan.exportsLate.resize(N);
     std::vector<std::string> s6(N);
-    // Owned definitions are not cloned but MOVED into their partition, after
-    // the parallel clone (benchmarks/lowering-mem-loop.md, M4): each has one
-    // home, and the clones other partitions make of it read it first. For
-    // partition p, `moves[p]` lists (owned node, the op it goes after: the
-    // last op made in the partition before it, or null for the front).
+    // Per partition, what `BuiltModule::moves` lists.
     std::vector<std::vector<std::pair<uint32_t, Operation *>>> moves(N);
     parallelForEach(ctx, llvm::seq<unsigned>(0, N), [&](unsigned p) {
         std::vector<std::pair<uint32_t, uint8_t>> members;
@@ -876,10 +783,8 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         s6[p] = std::move(built.factFailure);
         for (uint32_t i = 0; i < n; ++i)
             if (exported[p][i]) {
-                // A `$cap` too big to import is declared by its callers'
-                // partitions, so its owner must keep it: exported at once.
-                // (If the size bound were ever wrong and the owner inlined
-                // and deleted it, those declarations would fail at link.)
+                // The callers of a `$cap` judged too big to import only declare it, so its owner
+                // must keep it whatever the prepass does.
                 if (F.isCap(i) && !F.addressTaken[i] && !F.capTooBig[i])
                     plan.exportsLate[p].push_back(
                         g.nodes[i].name.getValue().str());
@@ -888,9 +793,8 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
             }
     });
 
-    // The moves, serial: they unlink ops from the one source block. Each owned
-    // op goes after its anchor, or after the op moved just before it when
-    // both share the anchor, so the partition keeps the source's order.
+    // An operation whose anchor is also that of the one moved before it goes after that one, which
+    // keeps the source's order.
     for (unsigned p = 0; p < N; ++p) {
         Block *body = plan.mods[p]->getBody();
         Operation *prevAnchor = nullptr, *prevMoved = nullptr;
@@ -902,16 +806,14 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
                 op->moveAfter(after);
             else
                 op->moveBefore(body, body->begin());
-            if (F.solo[i])
-                addPassthroughValue(op, "function-inline-threshold",
-                                    std::to_string(F.soloThreshold));
             prevAnchor = anchor;
             prevMoved = op;
             first = false;
         }
     }
 
-    // The fact check is an error in every build type, not an assertion.
+    // An error in every build type, not an assertion, because a program built from such a partition
+    // could corrupt its heap.
     for (unsigned p = 0; p < N; ++p)
         if (!s6[p].empty())
             return llvm::createStringError(
@@ -920,10 +822,8 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
                 "not carry its owner's eco-cap facts (01 S6)",
                 p, s6[p].c_str());
 
-    // Plan 08 S0/S1 census: with `ECO_MLIR_SPLIT_OWNERS` set to a path, writes
-    // one line per defined function: name, owner, op count, `leaf` when it
-    // carries `gc-leaf-function` (else `gc`), and the partitions holding an
-    // import copy of it.
+    // One line per defined function: its name, its owner, its cost, `leaf` or `gc` for whether it
+    // is stamped `gc-leaf-function`, and the partitions that hold an import copy of it, or `-`.
     if (const char *path = ::getenv("ECO_MLIR_SPLIT_OWNERS"); path && *path) {
         std::ofstream os(path);
         for (uint32_t i : defFns) {
@@ -961,9 +861,7 @@ llvm::Expected<SplitPlan> buildPartitions(SplitFacts &F, unsigned N) {
         llvm::errs() << "[mlir-split] N=" << N << " defined=" << defFns.size()
                      << " imports(min/avg/max)=" << imin << "/" << isum / N
                      << "/" << imax << " leafImports(avg/max)=" << lsum / N
-                     << "/" << lmax0 << " solo="
-                     << std::count(F.solo.begin(), F.solo.end(), 1)
-                     << " exports=" << exps
+                     << "/" << lmax0 << " exports=" << exps
                      << " decls=" << decls << " ops(min/max)=" << lmin << "/"
                      << lmax << " chunks=" << F.listChunks
                      << " build=" << secs(F.started) << "s\n";
@@ -986,10 +884,7 @@ namespace eco {
 SplitFactsParams splitFactsParamsForLevel(unsigned optLevel) {
     SplitFactsParams p;
     p.imports = optLevel > 0 && capInlineMaxInsts() != 0;
-    // The partition worker's tier is `cgu` (the drivers' default), so above
-    // -O0 leaf import copies and solo stamps are made, as lowerMlirSplit does.
     p.leafMaxOps = optLevel > 0 ? importLeafMaxOps() : 0;
-    p.soloThreshold = optLevel > 0 ? soloInlineThreshold() : 0;
     return p;
 }
 
@@ -1003,23 +898,29 @@ void registerSplitTranslations(MLIRContext &ctx) {
     ctx.appendDialectRegistry(reg);
 }
 
-void prepareSplitSource(ModuleOp module) {
+void prepareSplitSource(ModuleOp module, const symscan::ProgramScan *scan) {
     registerSplitTranslations(*module.getContext());
-    compactCalls(module);
+    compactCalls(module, scan);
 }
 
 namespace {
 
-constexpr llvm::StringLiteral kFactsMagic("eco-split-facts=2\n");
+/// The first bytes of encoded facts: the name of the format and its version. Bytes with another
+/// version are refused, so the number must change whenever the format does.
+constexpr llvm::StringLiteral kFactsMagic("eco-split-facts=3\n");
+/// The flags of a `symgraph::Node`, as bits combined with `|`. They are stored in encoded facts, so
+/// changing one changes the format.
 enum NodeBits : uint8_t { kFunc = 1, kGlobal = 2, kDef = 4, kInterposable = 8, kLocalGlobal = 16 };
+/// All the bits of `NodeBits` together, for refusing a byte with others.
 constexpr uint8_t kAllNodeBits = 31;
 
+/// Returns the flags of `n` as `NodeBits`.
 uint8_t nodeBits(const symgraph::Node &n) {
     return (n.isFunc ? kFunc : 0) | (n.isGlobal ? kGlobal : 0) | (n.isDef ? kDef : 0) |
            (n.interposable ? kInterposable : 0) | (n.localGlobal ? kLocalGlobal : 0);
 }
 
-// A node with `bits` and no operation (the facts of a module not loaded yet, tiering 12, A5).
+/// Returns a node with the name `name`, the flags `bits` and no operation.
 symgraph::Node nodeFromBits(StringAttr name, uint8_t bits) {
     symgraph::Node n;
     n.name = name;
@@ -1031,8 +932,9 @@ symgraph::Node nodeFromBits(StringAttr name, uint8_t bits) {
     return n;
 }
 
-// The node of top-level operation `op` as symgraph::build makes it (without edges); false for
-// an operation that is not a symbol.
+/// Sets `n` to the node that `symgraph::build` makes for the top-level operation `op`, and returns
+/// true. Returns false, leaving `n` alone, if `op` is not a symbol. The two must agree on every
+/// flag, or facts that were stored would not bind.
 bool nodeOf(Operation &op, symgraph::Node &n) {
     auto nameAttr = op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
     if (!nameAttr)
@@ -1063,7 +965,6 @@ std::string encodeSplitFacts(const SplitFacts &F) {
     w.raw(kFactsMagic);
     w.u8(F.imports ? 1 : 0);
     w.u32(F.leafMaxOps);
-    w.u32(F.soloThreshold);
     w.u8(F.listChunks ? 1 : 0);
     w.u32((uint32_t)F.n);
     for (const symgraph::Node &n : F.g.nodes) {
@@ -1077,7 +978,6 @@ std::string encodeSplitFacts(const SplitFacts &F) {
     w.u32s(F.g.extraTakes);
     w.u32s(F.defFns);
     w.u64s(F.cost);
-    w.u8s(F.solo);
     w.u8s(F.capTooBig);
     w.u8s(F.addressTaken);
     w.u32((uint32_t)F.nonSymbol.size());
@@ -1096,7 +996,6 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
     F->ctx = ctx;
     F->imports = r.flag();
     F->leafMaxOps = r.u32();
-    F->soloThreshold = r.u32();
     F->listChunks = r.flag();
     const uint32_t n = r.count(5);
     std::vector<std::string> names(n);
@@ -1113,11 +1012,10 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
     g.extraTakes = r.u32s();
     F->defFns = r.u32s();
     F->cost = r.u64s();
-    std::vector<uint8_t> solo = r.u8s(), capTooBig = r.u8s(), addressTaken = r.u8s();
+    std::vector<uint8_t> capTooBig = r.u8s(), addressTaken = r.u8s();
     const uint32_t nonSymbol = r.u32();
     if (!r.atEnd())
         return bad("truncated, malformed or trailing bytes");
-    // The arrays: sizes, ranges, the CSR form.
     const size_t m = g.outTarget.size();
     if (g.outBegin.size() != (size_t)n + 1 || g.outBegin.front() != 0 || g.outBegin.back() != m ||
         g.outKind.size() != m)
@@ -1132,13 +1030,12 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
         for (uint32_t x : *v)
             if (x >= n)
                 return bad("node index out of range");
-    if (F->cost.size() != n || solo.size() != n || capTooBig.size() != n || addressTaken.size() != n)
+    if (F->cost.size() != n || capTooBig.size() != n || addressTaken.size() != n)
         return bad("per-node arrays of the wrong size");
-    for (const std::vector<uint8_t> *v : {&solo, &capTooBig, &addressTaken})
+    for (const std::vector<uint8_t> *v : {&capTooBig, &addressTaken})
         for (uint8_t x : *v)
             if (x > 1)
                 return bad("a flag is not 0 or 1");
-    // The nodes, named in the context, with no operation until `bindSplitFacts`.
     g.nodes.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
         if (bits[i] & ~kAllNodeBits)
@@ -1148,7 +1045,6 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
             return bad("node name " + names[i] + " twice");
         g.nodes.push_back(nodeFromBits(name, bits[i]));
     }
-    // The defined functions, in graph order.
     {
         std::vector<uint32_t> defFns;
         for (uint32_t i = 0; i < n; ++i)
@@ -1158,14 +1054,13 @@ llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFactsUnbound(MLIRContext 
             return bad("the defined functions do not match the nodes");
     }
     F->n = n;
-    F->solo.assign(solo.begin(), solo.end());
     F->capTooBig.assign(capTooBig.begin(), capTooBig.end());
     F->addressTaken.assign(addressTaken.begin(), addressTaken.end());
     F->unboundNonSymbol = nonSymbol;
     return std::move(F);
 }
 
-llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
+llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module, const symscan::ProgramScan *scan) {
     auto bad = [](const llvm::Twine &why) {
         return llvm::createStringError(llvm::Twine("split facts: ") + why);
     };
@@ -1173,7 +1068,6 @@ llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
         return bad("already bound");
     if (module.getContext() != F.ctx)
         return bad("the module is in another context");
-    // The binding: node i is the i-th top-level symbol operation, with its name and kind.
     std::vector<Operation *> ops, nonSymbol;
     ops.reserve(F.n);
     for (Operation &op : *module.getBody()) {
@@ -1182,6 +1076,8 @@ llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
             nonSymbol.push_back(&op);
             continue;
         }
+        if (scan && node.isFunc)
+            node.isDef = scan->defines(node.name);
         const uint32_t i = (uint32_t)ops.size();
         if (i >= F.n || node.name != F.g.nodes[i].name || nodeBits(node) != nodeBits(F.g.nodes[i]))
             return bad("node " + llvm::Twine(i) + " (" +
@@ -1194,15 +1090,18 @@ llvm::Error bindSplitFacts(SplitFacts &F, ModuleOp module) {
     for (uint32_t i = 0; i < F.n; ++i)
         F.g.nodes[i].op = ops[i];
     F.nonSymbol = std::move(nonSymbol);
+    if (scan)
+        F.bodies = scan->bodies;
     F.src = module;
     return llvm::Error::success();
 }
 
-llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(ModuleOp module, llvm::StringRef in) {
+llvm::Expected<std::unique_ptr<SplitFacts>> decodeSplitFacts(ModuleOp module, llvm::StringRef in,
+                                                             const symscan::ProgramScan *scan) {
     auto F = decodeSplitFactsUnbound(module.getContext(), in);
     if (!F)
         return F.takeError();
-    if (llvm::Error err = bindSplitFacts(**F, module))
+    if (llvm::Error err = bindSplitFacts(**F, module, scan))
         return std::move(err);
     return std::move(*F);
 }
@@ -1212,7 +1111,7 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
         why = what;
         return false;
     };
-    if (a.imports != b.imports || a.leafMaxOps != b.leafMaxOps || a.soloThreshold != b.soloThreshold)
+    if (a.imports != b.imports || a.leafMaxOps != b.leafMaxOps)
         return differ("parameters");
     if (a.listChunks != b.listChunks)
         return differ("listChunks");
@@ -1234,8 +1133,6 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
         return differ("defFns");
     if (a.cost != b.cost)
         return differ("cost");
-    if (a.solo != b.solo)
-        return differ("solo");
     if (a.capTooBig != b.capTooBig)
         return differ("capTooBig");
     if (a.addressTaken != b.addressTaken)
@@ -1247,10 +1144,9 @@ bool splitFactsEqual(const SplitFacts &a, const SplitFacts &b, std::string &why)
 
 llvm::Expected<std::unique_ptr<SplitFacts>>
 buildSplitFacts(ModuleOp module, bool imports, unsigned leafMaxOps,
-                unsigned soloThreshold, const std::atomic<bool> *cancel,
-                bool serial) {
+                const std::atomic<bool> *cancel, bool serial, const symscan::ProgramScan *scan) {
     std::unique_ptr<SplitFacts> facts = computeSplitFacts(
-        module, imports, leafMaxOps, soloThreshold, cancel, serial);
+        module, imports, leafMaxOps, cancel, serial, scan);
     if (!facts)
         return llvm::make_error<LoweringCancelled>();
     return std::move(facts);
@@ -1277,7 +1173,7 @@ std::vector<std::vector<uint32_t>> referencedUnits(
         if (g.nodes[i].isFunc && g.nodes[i].isDef)
             nodeUnit[i] = unitOf(g.nodes[i].name.getValue());
     std::vector<std::vector<uint32_t>> out(members.size());
-    std::vector<uint32_t> seenGlobal(F.n, UINT32_MAX);   // last unit that visited it
+    std::vector<uint32_t> seenGlobal(F.n, UINT32_MAX); // Per node, the last unit that visited it.
     for (uint32_t u = 0; u < members.size(); ++u) {
         if (cancel && cancel->load(std::memory_order_relaxed))
             break;
@@ -1318,14 +1214,15 @@ std::vector<std::vector<uint32_t>> referencedUnits(
 
 namespace {
 
-// The roles of `cloneUnitModule`'s module for `spec`, ascending by node.
+/// Returns the members of the module that `cloneUnitModule` builds for `spec`, with their roles as
+/// in `buildModuleFromRoles`: owned symbols, then import copies, then declarations, each group in
+/// byte order of the names. Returns an error if an index in `spec.owned` is not that of a defined
+/// function. `F` must be bound.
 llvm::Expected<std::vector<std::pair<uint32_t, uint8_t>>>
 unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
     const symgraph::Graph &g = F.g;
-    // The unit's roles, sparse: owned, then the import closure of the owned
-    // functions and their copies, then what any of them names.
     llvm::DenseMap<uint32_t, uint8_t> role;
-    std::vector<uint32_t> held;   // owned and copied, in discovery order
+    std::vector<uint32_t> held; // The owned and copied symbols, whose references must be resolved.
     for (uint32_t i : spec.owned) {
         if (i >= F.n || !g.nodes[i].isFunc || !g.nodes[i].isDef)
             return llvm::createStringError(std::errc::invalid_argument,
@@ -1340,8 +1237,7 @@ unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
             if (g.nodes[i].isGlobal && g.nodes[i].isDef &&
                 role.try_emplace(i, 1).second)
                 held.push_back(i);
-    // The arms' symbols (CGEN_113): small defined functions copied, the rest
-    // declared (below, after the copies' closure).
+    // Declared only at the end, because the copies' own calls may still ask for a copy of one.
     std::vector<uint32_t> extraDecls;
     for (uint32_t i : spec.extraImports) {
         if (i >= F.n || role.count(i))
@@ -1377,8 +1273,15 @@ unitModuleRoles(const SplitFacts &F, const UnitModuleSpec &spec) {
         for (uint32_t t : g.extraRoots)
             role.try_emplace(t, 3);
 
+    // The order must not depend on the source's, or an equal unit would get another digest and
+    // object.
     std::vector<std::pair<uint32_t, uint8_t>> members(role.begin(), role.end());
-    std::sort(members.begin(), members.end());
+    std::sort(members.begin(), members.end(),
+              [&](const std::pair<uint32_t, uint8_t> &a, const std::pair<uint32_t, uint8_t> &b) {
+                  if (a.second != b.second)
+                      return a.second < b.second;
+                  return g.nodes[a.first].name.getValue() < g.nodes[b.first].name.getValue();
+              });
     return members;
 }
 
@@ -1398,14 +1301,16 @@ cloneUnitModule(ModuleOp module, const SplitFacts &F, const UnitModuleSpec &spec
     BuiltModule built;
     buildModuleFromRoles(F, members, /*withNonSymbolOps=*/spec.withGlobals,
                          OwnedOps::Clone, spec.hiddenProgramDecls, built);
+    if (!built.unread.empty())
+        return llvm::createStringError(std::errc::io_error, "the body of '%s' cannot be read", built.unread.c_str());
     if (!built.factFailure.empty())
         return llvm::createStringError(
             std::errc::invalid_argument,
             "EcoSplit: a unit's declaration or copy of '%s' does not carry "
             "its owner's eco-cap facts (01 S6)",
             built.factFailure.c_str());
-    // Every owned function is exported: any of them can be reached later
-    // through its stub, so every body must survive the `$cap` prepass.
+    // All are exported at once, none late: any of them can be called later from another unit, so no
+    // body may be deleted by the prepass.
     info.exports.clear();
     info.exportsLate.clear();
     for (uint32_t i : spec.owned)
@@ -1439,10 +1344,10 @@ uint64_t splitFactsGlobalDefinitions(const SplitFacts &F) {
 
 namespace {
 
-// Calls `fn` with the node of every symbol `op`'s own attributes name (no
-// nested operation), except the attributes named in `skip`: what
-// `SymbolTable::getSymbolUses` finds in a clone of `op` without regions and
-// without those attributes.
+/// Calls `fn` with the node of each symbol that `op`'s own attributes name, except those of the
+/// attributes in `skip`. Operations nested in `op` are not examined, and names that are not nodes
+/// of `g` are passed over. These are the symbols that a clone of `op` without its regions and those
+/// attributes would name. A symbol may come up more than once.
 void shallowSymbolUses(Operation *op, llvm::ArrayRef<StringRef> skip, const symgraph::Graph &g,
                        llvm::function_ref<void(uint32_t)> fn) {
     for (NamedAttribute na : op->getAttrDictionary()) {
@@ -1458,17 +1363,6 @@ void shallowSymbolUses(Operation *op, llvm::ArrayRef<StringRef> skip, const symg
 
 } // namespace
 
-namespace {
-// The global definitions in node order: `DataSlicePlan::defs` (the data unit owns every one).
-std::vector<uint32_t> globalDefinitions(const SplitFacts &F) {
-    std::vector<uint32_t> out;
-    for (uint32_t i = 0; i < F.n; ++i)
-        if (F.g.nodes[i].isGlobal && F.g.nodes[i].isDef)
-            out.push_back(i);
-    return out;
-}
-} // namespace
-
 bool splitFactsBound(const SplitFacts &F) { return (bool)F.src; }
 
 void forEachSplitFactsGlobal(const SplitFacts &F, llvm::function_ref<void(llvm::StringRef)> f) {
@@ -1477,20 +1371,30 @@ void forEachSplitFactsGlobal(const SplitFacts &F, llvm::function_ref<void(llvm::
             f(n.name.getValue());
 }
 
-unsigned dataSliceCount(const SplitFacts &F, unsigned maxGlobals) {
-    const uint64_t defs = globalDefinitions(F).size();
-    return (unsigned)std::max<uint64_t>(1, (defs + maxGlobals - 1) / std::max(1u, maxGlobals));
+unsigned dataSliceCount(uint64_t definitions, unsigned perSlice) {
+    perSlice = std::max(1u, perSlice);
+    uint64_t slices = 1;
+    while (slices * perSlice < definitions)
+        slices *= 2;
+    return (unsigned)slices;
+}
+
+unsigned dataSliceOf(llvm::StringRef name, unsigned slices) {
+    if (slices <= 1)
+        return 0;
+    const unsigned bits = llvm::Log2_32(slices);
+    return (unsigned)(llvm::xxh3_64bits(name) >> (64 - bits));
 }
 
 std::vector<std::string> dataSliceExportedNames(const SplitFacts &F, unsigned maxGlobals,
                                                 unsigned part) {
-    const std::vector<uint32_t> defs = globalDefinitions(F);
+    const unsigned slices = dataSliceCount(splitFactsGlobalDefinitions(F), maxGlobals);
     std::vector<std::string> out;
-    const size_t from = (size_t)part * maxGlobals;
-    const size_t to = std::min(defs.size(), from + maxGlobals);
-    for (size_t k = from; k < to; ++k)
-        if (!F.g.nodes[defs[k]].localGlobal)
-            out.push_back(F.g.nodes[defs[k]].name.getValue().str());
+    for (const symgraph::Node &node : F.g.nodes)
+        if (node.isGlobal && node.isDef && !node.localGlobal &&
+            dataSliceOf(node.name.getValue(), slices) == part)
+            out.push_back(node.name.getValue().str());
+    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -1519,8 +1423,8 @@ llvm::Expected<DataSlicePlan> planDataSlices(ModuleOp module, const SplitFacts &
     for (auto [i, role] : p.members) {
         Operation *op = g.nodes[i].op;
         if (role == 1) {
-            // A global definition: what it names once demoted (its own
-            // attributes but the value and the comdat).
+            // What the definition still names once demoted, that is, without its value and its
+            // comdat.
             p.defs.push_back(i);
             auto gv = cast<LLVM::GlobalOp>(op);
             const StringRef skip[] = {gv.getValueAttrName().getValue(),
@@ -1537,8 +1441,6 @@ llvm::Expected<DataSlicePlan> planDataSlices(ModuleOp module, const SplitFacts &
             for (uint32_t e = g.outBegin[i]; e < g.outBegin[i + 1]; ++e)
                 use(g.outTarget[e]);
         } else if (role == 3) {
-            // A declaration: its attributes without regions (a global's value
-            // removed).
             llvm::SmallVector<StringRef, 1> skip;
             if (auto gv = dyn_cast<LLVM::GlobalOp>(op))
                 skip.push_back(gv.getValueAttrName().getValue());
@@ -1547,6 +1449,21 @@ llvm::Expected<DataSlicePlan> planDataSlices(ModuleOp module, const SplitFacts &
     }
     for (uint32_t t : g.extraRoots)
         use(t);
+    p.count = dataSliceCount(p.defs.size(), maxGlobals);
+    p.defSlice.resize(p.defs.size());
+    p.sliceBegin.assign(p.count + 1, 0);
+    for (size_t k = 0; k < p.defs.size(); ++k) {
+        p.defSlice[k] = dataSliceOf(g.nodes[p.defs[k]].name.getValue(), p.count);
+        p.sliceBegin[p.defSlice[k] + 1] += 1;
+    }
+    for (unsigned s = 0; s < p.count; ++s)
+        p.sliceBegin[s + 1] += p.sliceBegin[s];
+    p.sliceDefs.resize(p.defs.size());
+    {
+        std::vector<uint32_t> at(p.sliceBegin.begin(), p.sliceBegin.end() - 1);
+        for (size_t k = 0; k < p.defs.size(); ++k)
+            p.sliceDefs[at[p.defSlice[k]]++] = (uint32_t)k;
+    }
     return std::move(p);
 }
 
@@ -1556,14 +1473,15 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
         return llvm::createStringError(std::errc::invalid_argument,
                                        "cloneDataSliceModule: the facts are of another module");
     const symgraph::Graph &g = F.g;
-    const uint64_t lo = (uint64_t)part * p.maxGlobals;
-    const uint64_t hi = std::min<uint64_t>(lo + p.maxGlobals, p.defs.size());
-    // What the module names before unused declarations go: every member's
-    // part that does not depend on the slice, the demoted definitions' own
-    // attributes, and the slice's definitions in full.
+    if (part >= p.count)
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "cloneDataSliceModule: no slice %u of %u", part, p.count);
+    // What the module names: what every slice names, what the definitions of other slices name when
+    // demoted, and all that this slice's definitions name.
     std::vector<char> used(p.baseUsed);
     std::vector<uint32_t> demoted(p.demotedCount);
-    for (uint64_t k = lo; k < hi; ++k) {
+    for (uint32_t s = p.sliceBegin[part]; s < p.sliceBegin[part + 1]; ++s) {
+        const uint64_t k = p.sliceDefs[s];
         const uint32_t i = p.defs[k];
         for (uint32_t e = p.demotedBegin[k]; e < p.demotedBegin[k + 1]; ++e)
             demoted[p.demotedUses[e]] -= 1;
@@ -1579,7 +1497,7 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
     for (auto [i, role] : p.members) {
         if (role == 1) {
             const uint64_t k = def++;
-            if (k >= lo && k < hi)
+            if (p.defSlice[k] == part)
                 members.push_back({i, 1});
             else if (used[i])
                 members.push_back({i, 4});
@@ -1593,6 +1511,8 @@ llvm::Expected<OwningOpRef<ModuleOp>> cloneDataSliceModule(ModuleOp module, cons
     BuiltModule built;
     buildModuleFromRoles(F, members, /*withNonSymbolOps=*/true, OwnedOps::Clone,
                          /*hiddenProgramDecls=*/true, built);
+    if (!built.unread.empty())
+        return llvm::createStringError(std::errc::io_error, "the body of '%s' cannot be read", built.unread.c_str());
     if (!built.factFailure.empty())
         return llvm::createStringError(
             std::errc::invalid_argument,
@@ -1621,7 +1541,7 @@ unsigned mlirSplitPartitionCount(ModuleOp module, const EcoBackendJob &job) {
 llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                            unsigned N, EcoBackendResult *result) {
     MLIRContext *ctx = module.getContext();
-    // Registered once, before any worker translates concurrently.
+    // Before any worker translates, because the context is shared.
     registerBuiltinDialectTranslation(*ctx);
     registerLLVMDialectTranslation(*ctx);
     if (!envZero("ECO_SPLIT_COMPACT_CALLS")) {
@@ -1634,7 +1554,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         if (base.stats)
             s = std::make_unique<LoweringStats::Scope>(
                 *base.stats, "  compact calls (parallel)");
-        compactCalls(module);
+        compactCalls(module, nullptr);
     }
 
     const bool imports =
@@ -1650,17 +1570,15 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                             base.parallelOpt == ParallelOpt::Cgu;
         std::unique_ptr<SplitFacts> facts = computeSplitFacts(
             module, imports,
-            cguOpt ? importLeafMaxOps() : 0,
-            cguOpt ? soloInlineThreshold() : 0);
+            cguOpt ? importLeafMaxOps() : 0);
         auto planOr = buildPartitions(*facts, N);
         if (!planOr)
             return planOr.takeError();
         plan = std::move(*planOr);
     }
 
-    // The source module is no longer needed: destroy its body off the
-    // critical path. The partitions are independent clones; attributes and
-    // types live in the shared context.
+    // Erasing what is left of the source takes time, so it runs beside the lowering. The partitions
+    // share nothing with it but the context.
     std::thread teardown([module]() mutable {
         for (Operation &op : llvm::make_early_inc_range(*module.getBody())) {
             op.dropAllReferences();
@@ -1668,7 +1586,6 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         }
     });
 
-    // Object paths: the caller's for partition 0, temporaries for the rest.
     std::vector<std::string> paths{base.objectFilePath};
     std::vector<std::string> owned;
     for (unsigned i = 1; i < N; ++i) {
@@ -1696,6 +1613,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
         info[i].exportsLate = std::move(plan.exportsLate[i]);
         threads.emplace_back([&, i] {
             gate.enter(i);
+            // Leaves the gate however the worker returns.
             struct Leave {
                 WorkerGate &g;
                 ~Leave() { g.leave(); }
@@ -1716,7 +1634,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 lm = translateModuleToLLVMIR(*plan.mods[i], lctx,
                                              "eco-part-" + std::to_string(i),
                                              kDisableLLVMVerify);
-                plan.mods[i] = nullptr; // free this partition's MLIR now
+                plan.mods[i] = nullptr; // Frees the partition's MLIR before the lowering.
             }
             if (!lm) {
                 errs[i] = "translation failed for partition " +
@@ -1724,7 +1642,7 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 ++failures;
                 return;
             }
-            // The C entry wrapper owns `main`.
+            // The program's C entry point defines `main` itself.
             if (llvm::Function *mf = lm->getFunction("main"))
                 mf->setName("eco_main");
             if (hasReachabilityStamp(*lm))
@@ -1744,8 +1662,8 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
             EcoBackendJob job = base;
             job.tm = tm.get();
             job.objectFilePath = paths[i];
-            job.splitEligible = true; // keeps the parallel tier
-            job.splitCodegen = 1;     // ... but never split again
+            job.splitEligible = true; // Without it the parallel tier would not apply.
+            job.splitCodegen = 1; // A partition is not split again.
             job.partition = &info[i];
             EcoBackendResult r;
             if (auto err = runEcoBackend(*lm, job, &r)) {
@@ -1774,9 +1692,8 @@ llvm::Error lowerMlirSplit(ModuleOp module, const EcoBackendJob &base,
                 return llvm::createStringError(std::errc::io_error, "%s",
                                                e.c_str());
     }
-    // An importer that could not fully inline a marked copy of a body its
-    // owner deleted would leave an undefined reference at link; name it here
-    // instead.
+    // A marked import copy that is left, of a body that its owner deleted, could be an undefined
+    // reference at link time, where the message would not name the cause.
     {
         llvm::StringSet<> deleted;
         for (auto &pi : info)

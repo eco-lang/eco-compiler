@@ -1,6 +1,15 @@
 //===- JvmPeephole.cpp - jvm-peephole: local simplifications on SSA form ----===//
 //
-// See JvmPeephole.h.
+// Most of this file chooses and applies twins. In a chain, whether a call can
+// return its result raw depends on the call that uses it, and whether that call
+// can take the argument raw depends on the call that produces it. A chain is
+// therefore decided as a whole, from its last call back. `chooseTwin` searches
+// without changing anything. Where a twin would take the result of another
+// kernel call raw, it calls itself for that call, unless the result has other
+// uses or the search has gone `MaxChain` calls back. `rewriteTwin` then changes
+// the calls. For each chained argument it searches again, because `chooseTwin`
+// returns only the twin of the last call. That search may go further back than
+// the first, and so may choose a different twin.
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,11 +31,12 @@ namespace eco::jvm::ir {
 
 namespace {
 
-// The eco runtime's boxing helpers and the unboxing helper that inverts each.
+/// The names of a boxing method of `eco/runtime/Rt` and of the unboxing method that inverts it.
 struct BoxPair {
     const char *box;
     const char *unbox;
 };
+/// The boxing methods for the four kinds of raw value. The choice of twins looks only for the first three.
 constexpr BoxPair kBoxPairs[] = {
     {"boxInt", "unboxInt"},
     {"boxFloat", "unboxFloat"},
@@ -34,7 +44,8 @@ constexpr BoxPair kBoxPairs[] = {
     {"boxBool", "unboxBool"},
 };
 
-// The helper name when `op` calls eco/runtime/Rt.<name>, else "".
+/// Returns the name of the method if `op` is a static call to `eco/runtime/Rt`, and otherwise an empty string. The text
+/// belongs to the MLIR context and is valid as long as the context.
 llvm::StringRef rtCall(Operation *op) {
     auto call = dyn_cast<InvokeStaticOp>(op);
     if (!call || call.getCallee().getRootReference().getValue() != "eco/runtime/Rt") {
@@ -43,7 +54,7 @@ llvm::StringRef rtCall(Operation *op) {
     return call.getCallee().getLeafReference().getValue();
 }
 
-// True when `op` is Rt.unbox*(Rt.box*(x)) of a matching pair: it cannot throw.
+/// Returns whether `op` unboxes the result of the boxing method of the same kind. Such an unboxing cannot throw.
 bool isUnboxOfBox(Operation *op) {
     llvm::StringRef n = rtCall(op);
     for (const BoxPair &p : kBoxPairs) {
@@ -55,6 +66,7 @@ bool isUnboxOfBox(Operation *op) {
     return false;
 }
 
+/// Returns whether `op` calls one of the boxing methods of `eco/runtime/Rt`.
 bool isBox(Operation *op) {
     llvm::StringRef n = rtCall(op);
     for (const BoxPair &p : kBoxPairs) {
@@ -65,13 +77,18 @@ bool isBox(Operation *op) {
     return false;
 }
 
-// The parameter letters (O J D C, `?` for any other type) and the result letter of a descriptor, or
-// false for a malformed one.
+/// Reads the method descriptor `d` into the letters that `KernelTwinTable` defines, one for each parameter in `params`
+/// and one for the result in `result`.
+///
+/// Returns false if a parenthesis is missing, a type is cut short, or the result is missing or followed by more text.
+/// `params` may then hold some letters, and `result` may not be set. A character that begins no type gives `?` and is
+/// not an error.
 bool descriptorLetters(llvm::StringRef d, std::string &params, char &result) {
     params.clear();
     if (!d.consume_front("(")) {
         return false;
     }
+    // Takes one type off the front of `s` and sets `l` to its letter. Returns false if it is missing or cut short.
     auto one = [](llvm::StringRef &s, char &l) {
         if (s.empty()) {
             return false;
@@ -127,9 +144,12 @@ bool descriptorLetters(llvm::StringRef d, std::string &params, char &result) {
     return one(d, result) && d.empty();
 }
 
-// The Rt.box* helper of a letter, and the unboxes that take a box of that kind.
+/// Returns the name of the method of `eco/runtime/Rt` that boxes a value of letter `l`, or an empty string if `l` is
+/// not `J`, `D` or `C`. The text is a literal.
 const char *boxOf(char l) { return l == 'J' ? "boxInt" : l == 'D' ? "boxFloat" : l == 'C' ? "boxChar" : ""; }
 
+/// Returns whether `op` is a call that takes a boxed value and returns its content raw, with letter `l`. That is the
+/// `unbox` method of `eco/runtime/Rt` for the kind, or the `result` method of `eco/runtime/Closure`.
 bool isUnboxOf(Operation *op, char l) {
     auto call = dyn_cast<InvokeStaticOp>(op);
     if (!call || call.getArgs().size() != 1) {
@@ -142,9 +162,12 @@ bool isUnboxOf(Operation *op, char l) {
     return (owner == "eco/runtime/Rt" && name == rt) || (owner == "eco/runtime/Closure" && name == cl);
 }
 
-// The twins of a kernel call (owner, name, descriptor), or nullptr. Kernels are external: never a
-// class of the module (nor of the generated program's package, whose classes are taken out of the
-// module one by one while a jar streams).
+/// Returns the twins of the method that `call` names, or null if it has none. The pointer is valid as long as one from
+/// `KernelTwinTable::lookup`.
+///
+/// A class of the program is not a kernel, whatever the table says. A class found in the module is therefore refused,
+/// and so is any name that starts with `eco/program/`: a class that has been detached from its module cannot look up
+/// the others.
 const std::vector<KernelTwinTable::Twin> *twinRows(InvokeStaticOp call, const KernelTwinTable &twins) {
     if (call.getCallee().getNestedReferences().size() != 1) {
         return nullptr;
@@ -158,30 +181,36 @@ const std::vector<KernelTwinTable::Twin> *twinRows(InvokeStaticOp call, const Ke
     return rows;
 }
 
+/// How many calls back from its start a search for a twin goes, through arguments that other kernel calls produce. An
+/// argument produced further back counts as one that cannot be raw. `rewriteTwin` searches again from each producer, so
+/// it can go further back than the first search did.
 constexpr int MaxChain = 4;
 
+/// Returns the twin that `call` can be changed to, or null if none fits. A twin fits if it differs from the method
+/// called in at least one position, and each position that differs can be raw. The twin with the most such positions is
+/// chosen, and among equals the first by name. The pointer is valid as long as one from `KernelTwinTable::lookup`.
+///
+/// `forced` is 0, or the letter that the twin must return because the call that uses the result takes it raw. With 0, a
+/// changed result must have an unboxing of its kind as its only use. `depth` is as for `argCancellable`, for `call`.
 const KernelTwinTable::Twin *chooseTwin(InvokeStaticOp call, const KernelTwinTable &twins, char forced, int depth);
 
-// Argument `a` can be passed raw as kind `k`: an Rt.box of that kind used only here, or (a chain of
-// kernel calls: Array.foldl's inner fold feeding the outer fold's accumulator) the result, used only
-// here, of a kernel call that has a twin returning `k` (closures-and-calls.md §14.5, extended to chains).
+/// Returns whether the argument `a` of a kernel call can be passed raw with letter `k`: it is a box of that kind, or it
+/// is the result of another kernel call that has no other use and has a fitting twin that returns `k`.
+///
+/// `depth` is how many calls back from the start of the search the call that takes `a` is, 0 being the start. At
+/// `MaxChain` only a box is accepted.
 bool argCancellable(Value a, char k, const KernelTwinTable &twins, int depth) {
     auto def = dyn_cast_or_null<InvokeStaticOp>(a.getDefiningOp());
     if (!def) {
         return false;
     }
     if (def.getCallee().getRootReference().getValue() == "eco/runtime/Rt") {
-        // A box of that kind, whatever its other uses: they keep it (a box has no observable identity: no
-        // Elm operation and no runtime code compares boxed primitives by reference), this call takes
-        // the raw value.
+        // Other uses of the box do not matter: they keep it, and this call takes the raw value.
         return def.getCallee().getLeafReference().getValue() == boxOf(k) && def.getArgs().size() == 1;
     }
     return a.hasOneUse() && depth < MaxChain && chooseTwin(def, twins, k, depth + 1) != nullptr;
 }
 
-// The twin `call` takes, or nullptr (closures-and-calls.md §14.5): every changed position cancellable, the most
-// changed positions, ties by twin name. `forced` (a letter) when the result feeds a twin's argument of
-// that kind: the twin must return it.
 const KernelTwinTable::Twin *chooseTwin(InvokeStaticOp call, const KernelTwinTable &twins, char forced, int depth) {
     const std::vector<KernelTwinTable::Twin> *rows = twinRows(call, twins);
     if (!rows) {
@@ -227,8 +256,12 @@ const KernelTwinTable::Twin *chooseTwin(InvokeStaticOp call, const KernelTwinTab
     return best;
 }
 
-// Rewrites `call` to `twin` and returns the twin call (its result raw when the twin's result is
-// primitive). A chained argument is rewritten first. The caller replaces the uses of a changed result.
+/// Creates a call to `twin` in front of `call` and returns it. `twin` must be what `chooseTwin` returned for `call`.
+/// The calls that produce chained arguments are rewritten first, in the same way.
+///
+/// If the type of the result is unchanged, its uses are moved to the new call. Otherwise the caller must replace them.
+/// Adds the number of calls created to `count`. The replaced calls are not erased, but appended to `dead`, each after
+/// the calls that produce its arguments.
 InvokeStaticOp rewriteTwin(InvokeStaticOp call, const KernelTwinTable::Twin &twin, const KernelTwinTable &twins,
                            unsigned &count, std::vector<Operation *> &dead) {
     std::string orig;
@@ -245,6 +278,7 @@ InvokeStaticOp rewriteTwin(InvokeStaticOp call, const KernelTwinTable::Twin &twi
         if (def.getCallee().getRootReference().getValue() == "eco/runtime/Rt") {
             args.push_back(def.getArgs()[0]);
         } else {
+            // Not null: the search that chose `twin` found one here with at most this much depth left.
             const KernelTwinTable::Twin *inner = chooseTwin(def, twins, twin.letters[i], 1);
             args.push_back(rewriteTwin(def, *inner, twins, count, dead).getR());
         }
@@ -265,11 +299,13 @@ InvokeStaticOp rewriteTwin(InvokeStaticOp call, const KernelTwinTable::Twin &twi
     if (twin.result == orig_r && call.getR()) {
         call.getR().replaceAllUsesWith(t.getR());
     }
-    dead.push_back(call.getOperation()); // Erased by selectTwin, consumers first.
+    dead.push_back(call.getOperation());
     return t;
 }
 
-// Retargets `call` to a twin when one fits (closures-and-calls.md §14.5). Returns the number of calls rewritten.
+/// Changes `call` to a twin if one fits, together with the calls of its chain, and returns the number of calls changed.
+/// The ops of the old calls are erased and added to `erased`, whose pointers may only be compared.
+/// If the twin returns a raw value for a boxed one, the unboxing that used the result is erased too, but not added.
 unsigned selectTwin(InvokeStaticOp call, const KernelTwinTable &twins, llvm::DenseSet<Operation *> &erased) {
     const KernelTwinTable::Twin *best = chooseTwin(call, twins, 0, 0);
     if (!best) {
@@ -286,6 +322,7 @@ unsigned selectTwin(InvokeStaticOp call, const KernelTwinTable &twins, llvm::Den
         result_use->getResult(0).replaceAllUsesWith(t.getR());
         result_use->erase();
     }
+    // An op can be erased only when its result is unused, so the calls that use a result go first.
     for (Operation *op : llvm::reverse(dead)) {
         erased.insert(op);
         op->erase();
@@ -369,8 +406,8 @@ PeepholeCounts peepholeMethod(MethodOp method, const KernelTwinTable *twins) {
                 calls.push_back(call);
             }
         }
-        // Outermost calls first (a call whose result feeds another kernel call is rewritten with it):
-        // walk from the last; a call already rewritten as part of a chain is gone.
+        // From the last call to the first, because a chain is found from its last call, and within a block that
+        // call comes after those that feed it. A call changed as part of a chain is already gone.
         llvm::DenseSet<Operation *> erased;
         for (InvokeStaticOp call : llvm::reverse(calls)) {
             if (!erased.contains(call.getOperation())) {
@@ -387,7 +424,6 @@ PeepholeCounts peepholeMethod(MethodOp method, const KernelTwinTable *twins) {
         }
     }
     for (Operation *op : ops) {
-        // unbox(box(x)) -> x.
         llvm::StringRef n = rtCall(op);
         for (const BoxPair &p : kBoxPairs) {
             if (n != p.unbox || op->getNumOperands() != 1) {
@@ -400,7 +436,8 @@ PeepholeCounts peepholeMethod(MethodOp method, const KernelTwinTable *twins) {
                 c.box_unbox++;
             }
         }
-        // checkcast to the operand's own type or to Object.
+        // The operand's type may be narrower than `Object`. It is accepted wherever `Object` is, as the operand of a
+        // jump too.
         if (auto cc = dyn_cast<CheckCastOp>(op)) {
             Type from = cc.getX().getType();
             Type to = cc.getType();
@@ -410,7 +447,7 @@ PeepholeCounts peepholeMethod(MethodOp method, const KernelTwinTable *twins) {
             }
         }
     }
-    // Dead ops, until none is left (erasing one can make its operands' producers dead).
+    // Repeated because erasing an op can leave the producers of its operands unused, in blocks already passed too.
     for (bool changed = true; changed;) {
         changed = false;
         for (Block &b : method.getBody()) {
@@ -435,10 +472,12 @@ PeepholeCounts peepholeMethod(MethodOp method, const KernelTwinTable *twins) {
 
 namespace {
 
+/// The pass `jvm-peephole`, as `createJvmPeepholePass` describes it.
 class JvmPeepholePass : public PassWrapper<JvmPeepholePass, OperationPass<>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(JvmPeepholePass)
 
+    /// Creates the pass with the table `twins`, or with none if it is null.
     explicit JvmPeepholePass(std::shared_ptr<const KernelTwinTable> twins) : twins(std::move(twins)) {}
 
     llvm::StringRef getArgument() const override { return "jvm-peephole"; }
@@ -453,8 +492,8 @@ public:
                 methods.push_back(m);
             }
         });
-        // On one class (the driver's per-class tasks, which are themselves the parallelism) the
-        // methods go in order: a nested parallel loop would let the waiting task run other classes.
+        // A single class may be processed by a task of a thread pool. If that is the context's pool, waiting for a
+        // parallel loop in here could run other tasks of the pool in the middle of this one, so there is no loop.
         if (isa<ModuleOp>(getOperation())) {
             const KernelTwinTable *t = twins.get();
             parallelForEach(&getContext(), methods, [t](MethodOp m) { (void)peepholeMethod(m, t); });

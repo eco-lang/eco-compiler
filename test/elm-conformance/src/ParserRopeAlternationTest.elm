@@ -1,9 +1,18 @@
 module ParserRopeAlternationTest exposing (main)
 
-{-| `Parser.run` alternating between three rope sources (plans/native-vs-js-gaps.md N3: the flattened copy of
-each is kept while the program alternates), with `symbol`, `keyword`, `chompWhile` and `getChompedString`
-over the start of each, a parser that reads past the middle of a rope (both children), and a nested run on a
-slice of a rope. Recorded from Elm on node.
+{-| `Parser.run` alternating between three sources that are each built by `++`.
+
+A long String built by `++` can be a rope, a tree of smaller Strings. Where compiled native code
+reads a rope itself, without a parser kernel, it reads a flat copy and keeps the last few, so that a
+program going back and forth between sources does not copy one at every step; a copy kept for the
+wrong source would show as a failed parse. These sources are meant as ropes, but with the default
+heap settings native `++` copies Strings this short into a flat one.
+
+`alternating` counts 300 runs of `symbol` that succeed, 100 on each source, and those that fail.
+`chomped` uses `chompWhile` and `getChompedString` at the start of each source, `across` reads past
+the middle of each, through both halves, and `nested` parses the end cut from a source.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -15,6 +24,9 @@ slice of a rope. Recorded from Elm on node.
 import Parser exposing ((|.), (|=), Parser)
 
 
+{-| Three sources of two runs of 2,000 characters and an ending `xyz`. The last has a run that is
+not ASCII.
+-}
 ropes : List String
 ropes =
     [ String.repeat 2000 "a" ++ String.repeat 2000 "b" ++ "xyz"
@@ -23,11 +35,15 @@ ropes =
     ]
 
 
+{-| Produces a parser for the first character of `src`.
+-}
 firstUnit : String -> Parser ()
 firstUnit src =
     Parser.symbol (String.left 1 src)
 
 
+{-| A parser for the number of UTF-16 units before the first `x`.
+-}
 countRun : Parser Int
 countRun =
     Parser.getChompedString (Parser.chompWhile (\c -> c /= 'x'))

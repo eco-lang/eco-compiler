@@ -1,6 +1,44 @@
-// TlsRelocRewrite (T2, plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104): the rewrite of
-// initial-exec references to the runtime's two TLS words into GOT loads, on objects the eco target
-// emits in-process, and its refusal of every other thread-local reference.
+// Tests of `rewriteInlineTlsRelocations` and `refuseInlineTlsRelocations`, which prepare an object for the JIT linker.
+// The first edits relocations in the bytes of an object file. If it accepted a reference that it should refuse, JIT
+// code could read or write something other than the runtime's thread-local word.
+//
+// Compiled code may refer directly to two thread-local words of the runtime, `eco_tl_bump_state` and `eco_tl_root_sp`.
+// In the *initial-exec* form it loads the word's offset from the thread pointer out of an entry of the global offset
+// table (GOT), and the relocation for that load is `R_X86_64_GOTTPOFF`. The rewrite changes the type of the relocation
+// to `R_X86_64_GOTPCREL`, an ordinary GOT reference, and leaves the instruction alone. `EcoJitTls.h` says why.
+//
+// The objects are compiled in memory from the LLVM IR in this file, for the target that eco compiles for. Where a test
+// needs a form that this IR does not produce, it patches bytes of the object, at places given by
+// `TlsTestSupport::relocations` or found in the section headers. No object is linked and none of the code is run. The
+// tests are registered only in x86-64 ELF builds, and elsewhere the suite is empty.
+//
+// What the tests establish about the rewrite:
+//
+// - `accepted`: an object that uses both words, compiled at -O0 and at -O2, comes back as a copy with the same
+//   identifier. Each `R_X86_64_GOTTPOFF` has become `R_X86_64_GOTPCREL` with the same symbol and addend, and no byte
+//   outside those type fields differs.
+// - `highRegister`: the same change is made when the REX prefix of each load is switched between 0x48 and 0x4C.
+// - `addFormAccepted`: an object with an `addq` from the GOT is accepted, and no `R_X86_64_GOTTPOFF` is left in it.
+// - `unchanged`: an object without thread-local references, and a buffer that is not an object, come back as the same
+//   buffer.
+// - `localExecRefused`, `nonTlsReferenceRefused`, `code4Refused`, `tlsdescRefused`: a relocation of another type is
+//   refused, with an error that gives its type and symbol.
+// - `generalAndLocalDynamicRefused`, `otherTlsRefused`: the general-dynamic and local-dynamic forms, and an
+//   initial-exec reference to another variable, are refused with an error that gives the symbol.
+// - `otherInstructionRefused`, `otherAddendRefused`, `shortOffsetRefused`, `nonTextSectionRefused`: an object that
+//   would be accepted is refused after one kind of patch: to the opcode, the addend, the relocation's offset, or the
+//   flag that makes its section executable.
+// - `definitionRefused`, `threadLocalSectionRefused`, `undefinedOtherTlsSymbolRefused`: a definition of one of the two
+//   words, a definition of another thread-local variable, and an undefined thread-local symbol that no relocation
+//   uses are refused.
+// - `relSectionRefused`: an object whose `SHT_RELA` headers were changed to `SHT_REL` gives an error of some kind.
+//
+// About the scan that only refuses, `refuseOnly` shows that it returns an error for the object that `accepted` uses,
+// and returns an object without thread-local references as the same buffer.
+//
+// Among what is not tested: that a rewritten object links and reads the right word; the rule for thread-local
+// relocations in a well-formed `SHT_REL` section; the rule for a thread-local section that has no thread-local symbol;
+// the refusal-only scan on an undefined symbol that no relocation uses; and ELF objects for another machine.
 
 #include "JitTests.hpp"
 #include "JitTestSupport.hpp"
@@ -23,7 +61,8 @@ using TlsTestSupport::relocations;
 
 namespace {
 
-// One initial-exec load of each name, as the backend declares them.
+/// LLVM IR for one function that loads `eco_tl_bump_state` and one that stores to `eco_tl_root_sp`, both declared
+/// initial-exec. Most tests start from the object it compiles to.
 const char *kBoth = R"ir(
 @eco_tl_bump_state = external thread_local(initialexec) global ptr, align 8
 @eco_tl_root_sp = external thread_local(initialexec) global ptr, align 8
@@ -40,13 +79,16 @@ define void @set_root(ptr %p) {
 declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir";
 
-// Runs the rewrite on a copy of `bytes`; returns the result or its error text.
+/// The outcome of one call of `rewriteInlineTlsRelocations`.
 struct Rewritten {
-    std::unique_ptr<llvm::MemoryBuffer> buffer;
-    std::string error;
+    std::unique_ptr<llvm::MemoryBuffer> buffer;   ///< The buffer returned, or null after an error.
+    std::string error;                            ///< The text of the error, or empty if there was none.
+    /// The address of the buffer passed in, for comparing with `buffer`. It must not be dereferenced, because that
+    /// buffer has been destroyed unless it is also the one returned.
     const llvm::MemoryBuffer *given = nullptr;
 };
 
+/// Runs `rewriteInlineTlsRelocations` on a copy of `bytes` whose buffer identifier is `name`, and returns the outcome.
 Rewritten rewrite(const std::string &bytes, const std::string &name = "t.o") {
     Rewritten out;
     auto in = objectBuffer(bytes, name);
@@ -59,7 +101,8 @@ Rewritten rewrite(const std::string &bytes, const std::string &name = "t.o") {
     return out;
 }
 
-// The GOTTPOFF relocations of `bytes` against the two names; at least one of each.
+/// Returns the `R_X86_64_GOTTPOFF` relocations of the object `bytes`, whatever symbol each names. Fails the test unless
+/// both `eco_tl_bump_state` and `eco_tl_root_sp` are among the symbols.
 std::vector<Reloc> tlsLoads(const std::string &bytes) {
     std::vector<Reloc> out;
     std::set<std::string> seen;
@@ -73,13 +116,14 @@ std::vector<Reloc> tlsLoads(const std::string &bytes) {
     return out;
 }
 
-// Checks that `after` is `before` with each GOTTPOFF turned into GOTPCREL (same symbol and
-// addend) and no other byte changed.
+/// Checks that the object in `afterBuf` is `before` with the type of each `R_X86_64_GOTTPOFF` relocation changed to
+/// `R_X86_64_GOTPCREL`, the same symbol and addend, and no other byte changed. `before` must refer to both words in
+/// that form, or the test fails.
 void expectRewritten(const std::string &before, const llvm::MemoryBuffer &afterBuf) {
     const std::string after = afterBuf.getBuffer().str();
     TEST_ASSERT(after.size() == before.size());
     std::vector<Reloc> loads = tlsLoads(before);
-    std::set<uint64_t> allowed;   // bytes of the r_info type words
+    std::set<uint64_t> allowed;   // file offsets of the relocations' type fields, the low half of `r_info`
     for (const Reloc &r : loads)
         for (uint64_t i = 0; i < 4; ++i) allowed.insert(r.infoAt + i);
     for (size_t i = 0; i < before.size(); ++i)
@@ -101,6 +145,8 @@ void expectRewritten(const std::string &before, const llvm::MemoryBuffer &afterB
     }
 }
 
+/// Checks that the rewrite refuses the object `bytes`, given the name `bad.o`, with an error text that has the wording
+/// of a thread-local refusal for that name and contains `needle`.
 void expectRefused(const std::string &bytes, const std::string &needle) {
     Rewritten r = rewrite(bytes, "bad.o");
     if (r.error.empty()) TEST_FAIL("the rewrite accepted an object it must refuse (" + needle + ")");
@@ -109,19 +155,21 @@ void expectRefused(const std::string &bytes, const std::string &needle) {
         TEST_FAIL("unexpected refusal text: " + r.error + " (expected " + needle + ")");
 }
 
-// (i) at -O0 and -O2.
+/// Checks that the object made from `kBoth` is rewritten into a copy with the same identifier, at -O0 and at -O2.
 void testAccepted() {
     for (unsigned level : {0u, 2u}) {
         const std::string obj = compileIR(kBoth, level);
         Rewritten r = rewrite(obj);
         if (!r.error.empty()) TEST_FAIL("refused: " + r.error);
-        TEST_ASSERT(r.buffer.get() != r.given);   // a copy
+        TEST_ASSERT(r.buffer.get() != r.given);
         TEST_ASSERT(r.buffer->getBufferIdentifier() == "t.o");
         expectRewritten(obj, *r.buffer);
     }
 }
 
-// (i-b) the destination register r8-r15 (REX 0x4C) is accepted the same way.
+/// Checks that the rewrite accepts either REX prefix, by switching the prefix of each load between 0x48 and 0x4C. With
+/// 0x4C the destination is one of `r8` to `r15`. The -O2 object that is patched here is accepted as it is in
+/// `testAccepted`.
 void testHighRegister() {
     std::string obj = compileIR(kBoth, 2);
     for (const Reloc &r : tlsLoads(obj)) {
@@ -134,7 +182,8 @@ void testHighRegister() {
     expectRewritten(obj, *r.buffer);
 }
 
-// (ii) no TLS and (iii) not an object: the same buffer comes back.
+/// Checks that an object without thread-local references, and a buffer that is not an object, come back as the same
+/// buffer.
 void testUnchanged() {
     const std::string plain = compileIR("define i64 @f(i64 %x) {\n  ret i64 %x\n}\n", 2);
     Rewritten a = rewrite(plain);
@@ -143,7 +192,8 @@ void testUnchanged() {
     TEST_ASSERT(b.error.empty() && b.buffer.get() == b.given);
 }
 
-// (iv) local-exec TPOFF32.
+/// Checks that a local-exec reference to a variable other than the two words is refused. That form has the offset from
+/// the thread pointer in the instruction, with the relocation `R_X86_64_TPOFF32`.
 void testLocalExecRefused() {
     expectRefused(compileIR(R"ir(
 @x = external thread_local(localexec) global ptr, align 8
@@ -156,7 +206,8 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir", 2), "R_X86_64_TPOFF32 against 'x'");
 }
 
-// (v) GOTTPOFF against another thread-local name.
+/// Checks that an initial-exec reference to a thread-local variable other than the two words is refused. The error is
+/// checked only for the symbol, which the rule for undefined thread-local symbols would report too.
 void testOtherTlsRefused() {
     expectRefused(compileIR(R"ir(
 @other_tls = external thread_local(initialexec) global ptr, align 8
@@ -169,7 +220,7 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir", 2), "against 'other_tls'");
 }
 
-// (vi) a plain (not thread-local) reference to one of the names.
+/// Checks that a reference to `eco_tl_root_sp` as an ordinary variable, not a thread-local one, is refused.
 void testNonTlsReferenceRefused() {
     expectRefused(compileIR(R"ir(
 @eco_tl_root_sp = external global ptr, align 8
@@ -180,7 +231,7 @@ define ptr @f() {
 )ir", 2), "R_X86_64_REX_GOTPCRELX against 'eco_tl_root_sp'");
 }
 
-// (vii) a definition of one of the names.
+/// Checks that an object that defines `eco_tl_bump_state` itself is refused.
 void testDefinitionRefused() {
     expectRefused(compileIR(R"ir(
 @eco_tl_bump_state = thread_local(initialexec) global ptr null, align 8
@@ -193,9 +244,8 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir", 2), "definition against 'eco_tl_bump_state'");
 }
 
-// (viii) the instruction is neither movq nor addq: the opcode byte patched to 0x2B (sub).
-// (Until the 12 review, T1, this case patched it to 0x03, the add form LLVM really emits, which
-// is now accepted: testAddFormAccepted.)
+/// Checks that a relocation is refused when its instruction is neither `movq` nor `addq`. The opcode of one load is
+/// patched to 0x2B, which is `subq`.
 void testOtherInstructionRefused() {
     std::string obj = compileIR(kBoth, 2);
     const Reloc r = tlsLoads(obj).front();
@@ -203,9 +253,11 @@ void testOtherInstructionRefused() {
     expectRefused(obj, "R_X86_64_GOTTPOFF against '" + r.symbol + "'");
 }
 
-// The 12 review's T1: a function whose TLS address is itself a value (passed to a call) compiles
-// at -O2 to `movq %fs:0, %reg; addq eco_tl_bump_state@GOTTPOFF(%rip), %reg` (REX.W 03 /r). The
-// rewrite accepts it: under the GOTPCREL retyping the add adds the offset the GOT slot holds.
+/// LLVM IR for a function that uses the address of `eco_tl_bump_state` as a value: it passes the address to a call and
+/// returns it.
+///
+/// At -O2 this compiles to `movq %fs:0, %reg` and `addq eco_tl_bump_state@GOTTPOFF(%rip), %reg`. The `addq` adds the
+/// offset held in the GOT entry, so it works after the rewrite as the `movq` form does.
 const char *kAddForm = R"ir(
 @eco_tl_bump_state = external thread_local(initialexec) global ptr, align 8
 define void @g(ptr %p) noinline {
@@ -219,6 +271,8 @@ define ptr @h() {
 declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir";
 
+/// Checks that the rewrite accepts the `addq` form and leaves no `R_X86_64_GOTTPOFF` behind. It does not check what the
+/// relocation became. The test fails if LLVM stops emitting that form for `kAddForm`.
 void testAddFormAccepted() {
     const std::string obj = compileIR(kAddForm, 2);
     bool add = false;
@@ -233,27 +287,33 @@ void testAddFormAccepted() {
         TEST_ASSERT(x.type != llvm::ELF::R_X86_64_GOTTPOFF);
 }
 
-// Patches the 32-bit relocation type of `r` in `obj`.
+/// Overwrites the type of the relocation `r` in the object `obj` with `type`. `r` must come from `obj`.
 void setType(std::string &obj, const Reloc &r, uint32_t type) {
     std::memcpy(&obj[r.infoAt], &type, sizeof type);
 }
 
-// The 12 review's T6: forms the rewrite refuses, each pinned.
-void testCode4Refused() {   // APX R_X86_64_CODE_4_GOTTPOFF
+/// Checks that `R_X86_64_CODE_4_GOTTPOFF`, an initial-exec relocation for instructions of the APX extension, is
+/// refused against one of the two words. Only the type is patched, not the instruction.
+void testCode4Refused() {
     std::string obj = compileIR(kBoth, 2);
     const Reloc r = tlsLoads(obj).front();
     setType(obj, r, llvm::ELF::R_X86_64_CODE_4_GOTTPOFF);
     expectRefused(obj, "R_X86_64_CODE_4_GOTTPOFF against '" + r.symbol + "'");
 }
 
-void testTlsdescRefused() {   // GOTPC32_TLSDESC against one of the names
+/// Checks that `R_X86_64_GOTPC32_TLSDESC`, a relocation of the TLS descriptor form, is refused against one of the two
+/// words. Only the type is patched, not the instruction.
+void testTlsdescRefused() {
     std::string obj = compileIR(kBoth, 2);
     const Reloc r = tlsLoads(obj).front();
     setType(obj, r, llvm::ELF::R_X86_64_GOTPC32_TLSDESC);
     expectRefused(obj, "R_X86_64_GOTPC32_TLSDESC against '" + r.symbol + "'");
 }
 
-void testGeneralAndLocalDynamicRefused() {   // TLSGD and TLSLD (PIC objects)
+/// Checks that a reference to `eco_tl_bump_state` is refused when the variable is declared general-dynamic (the empty
+/// model) and when it is declared local-dynamic. In position-independent code, which is what is compiled here, those
+/// forms use `R_X86_64_TLSGD` and `R_X86_64_TLSLD`. The error is checked for the symbol, not for the type.
+void testGeneralAndLocalDynamicRefused() {
     for (const char *model : {"", "(localdynamic)"}) {
         const std::string ir = std::string("@eco_tl_bump_state = external thread_local") + model +
                                R"ir( global ptr, align 8
@@ -268,7 +328,13 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
     }
 }
 
-void testRelSectionRefused() {   // a TLS relocation in an SHT_REL section
+/// Checks that the rewrite returns some error for an object whose `SHT_RELA` section headers were changed to `SHT_REL`.
+///
+/// Only the type and entry size in the headers are patched. The sections still hold 24-byte `Elf64_Rela` records, and
+/// each function's section has one, so its size is not a multiple of the 16-byte `Elf64_Rel`. LLVM's reader reports
+/// that, and the rewrite stops there, before it looks at a relocation. The error text is not checked, so this test
+/// does not show that a thread-local relocation in a well-formed `SHT_REL` section is refused.
+void testRelSectionRefused() {
     std::string obj = compileIR(kBoth, 2);
     using ELFT = llvm::object::ELF64LE;
     auto elf = llvm::object::ELFFile<ELFT>::create(llvm::StringRef(obj));
@@ -282,7 +348,7 @@ void testRelSectionRefused() {   // a TLS relocation in an SHT_REL section
             const uint32_t rel = llvm::ELF::SHT_REL;
             std::memcpy(&obj[shoff + i * sizeof(ELFT::Shdr) + 4], &rel, sizeof rel);   // sh_type
             const uint64_t entsize = sizeof(ELFT::Rel);
-            std::memcpy(&obj[shoff + i * sizeof(ELFT::Shdr) + 56], &entsize, sizeof entsize);
+            std::memcpy(&obj[shoff + i * sizeof(ELFT::Shdr) + 56], &entsize, sizeof entsize);   // sh_entsize
             patched = true;
         }
     TEST_ASSERT(patched);
@@ -290,11 +356,16 @@ void testRelSectionRefused() {   // a TLS relocation in an SHT_REL section
     if (r.error.empty()) TEST_FAIL("a TLS relocation in an SHT_REL section was accepted");
 }
 
-void testThreadLocalSectionRefused() {   // a thread-local definition and section, no relocation
+/// Checks that an object that defines a thread-local variable `t`, and has no relocation against it, is refused. The
+/// symbol is what is reported. The scan looks at section flags only after the symbols, so the rule for a thread-local
+/// section is not reached.
+void testThreadLocalSectionRefused() {
     expectRefused(compileIR("@t = thread_local global i64 0, align 8\n", 2), "against 't'");
 }
 
-void testUndefinedOtherTlsSymbolRefused() {   // an undefined thread-local symbol, no relocation
+/// Checks that an undefined thread-local symbol other than the two words is refused even when no relocation refers to
+/// it. The relocation that did is patched to refer to no symbol.
+void testUndefinedOtherTlsSymbolRefused() {
     std::string obj = compileIR(R"ir(
 @other_tls = external thread_local(initialexec) global ptr, align 8
 define ptr @f() {
@@ -306,13 +377,15 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 )ir", 2);
     for (const Reloc &r : relocations(obj))
         if (r.symbol == "other_tls") {
-            const uint32_t none = 0;   // the symbol index (high word of r_info) cleared
+            const uint32_t none = 0;   // the symbol index, the high half of `r_info`
             std::memcpy(&obj[r.infoAt + 4], &none, sizeof none);
         }
     expectRefused(obj, "undefined thread-local symbol against 'other_tls'");
 }
 
-void testShortOffsetRefused() {   // r_offset < 3: no room for the instruction's prefix
+/// Checks that a relocation at offset 1 of its section is refused. The three bytes of the instruction that come before
+/// its displacement would have to start before the section.
+void testShortOffsetRefused() {
     std::string obj = compileIR(kBoth, 2);
     const Reloc r = tlsLoads(obj).front();
     const uint64_t one = 1;
@@ -320,7 +393,9 @@ void testShortOffsetRefused() {   // r_offset < 3: no room for the instruction's
     expectRefused(obj, "R_X86_64_GOTTPOFF against '" + r.symbol + "'");
 }
 
-void testNonTextSectionRefused() {   // the 12 review's T5: the patched section is not executable
+/// Checks that the relocations are refused when the section they apply to is not marked executable. Its bytes are left
+/// alone, so the instruction itself is still one that the rewrite accepts.
+void testNonTextSectionRefused() {
     std::string obj = compileIR(kBoth, 2);
     using ELFT = llvm::object::ELF64LE;
     auto elf = llvm::object::ELFFile<ELFT>::create(llvm::StringRef(obj));
@@ -332,13 +407,15 @@ void testNonTextSectionRefused() {   // the 12 review's T5: the patched section 
         const ELFT::Shdr &s = (*sections)[i];
         if (s.sh_type == llvm::ELF::SHT_RELA && s.sh_info < sections->size()) {
             uint64_t flags = (*sections)[s.sh_info].sh_flags & ~uint64_t(llvm::ELF::SHF_EXECINSTR);
-            std::memcpy(&obj[shoff + s.sh_info * sizeof(ELFT::Shdr) + 8], &flags, sizeof flags);
+            std::memcpy(&obj[shoff + s.sh_info * sizeof(ELFT::Shdr) + 8], &flags, sizeof flags);   // sh_flags
         }
     }
     expectRefused(obj, "against 'eco_tl_");
 }
 
-// The 12 review's T2: the refuse-only scan an engine without host TLS offsets runs.
+/// Checks `refuseInlineTlsRelocations`, the scan for an engine that does not have the host's thread-local offsets. It
+/// returns an error for the object made from `kBoth`, whose text has the relocation type and the start of the words'
+/// names, and returns an object without thread-local references as the same buffer.
 void testRefuseOnly() {
     const std::string obj = compileIR(kBoth, 2);
     auto r = eco::jit::refuseInlineTlsRelocations(objectBuffer(obj, "bad.o"));
@@ -354,7 +431,7 @@ void testRefuseOnly() {
     TEST_ASSERT(ok->get() == given);
 }
 
-// (ix) an addend other than -4.
+/// Checks that a relocation with an addend other than -4 is refused. The addend is patched to 0.
 void testOtherAddendRefused() {
     std::string obj = compileIR(kBoth, 2);
     const Reloc r = tlsLoads(obj).front();
@@ -366,7 +443,7 @@ void testOtherAddendRefused() {
 }  // namespace
 
 void registerTlsRelocRewriteTests(Testing::TestSuite& suite) {
-#if defined(__x86_64__) && defined(__ELF__)   // the cases compile for the host and parse ELF (Windows emits COFF)
+#if defined(__x86_64__) && defined(__ELF__)   // The cases compile for the host and read x86-64 ELF.
     suite.add(Testing::TestCase("TlsRelocRewrite/accepted", testAccepted));
     suite.add(Testing::TestCase("TlsRelocRewrite/highRegister", testHighRegister));
     suite.add(Testing::TestCase("TlsRelocRewrite/unchanged", testUnchanged));

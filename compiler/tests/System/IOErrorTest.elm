@@ -1,9 +1,25 @@
 module System.IOErrorTest exposing (suite)
 
-{-| `System.IOError.fromFileSystem` classifies eco/system failures as the eco/kernel kernels
-classified the same errno (ENOENT 1, EACCES/EPERM 2, ENOTDIR 3, EISDIR 4, EEXIST 5, ENOSPC 6,
-EMFILE/ENFILE 7, EBADF 9), always naming the path the compiler gave, so the reports built from
-them read as before (plans/compiler-io-on-eco-system.md D8).
+{-| Checks how `System.IOError` classifies and words the failures of eco/system's
+file operations. A failure put in the wrong class, or reported with another path
+than the one the compiler gave, would make an error report misleading without
+stopping a build that works.
+
+The failures are built by hand from an error code, about a path that differs
+from the one given to `fromFileSystem`.
+
+  - Eleven codes each give their constructor. Those that carry a path carry the
+    one the compiler gave. The classes are those `Eco.IO.Error.tagFromCode` gives
+    the same codes, except that it does not know `ERR_FS_EISDIR`, the code of a
+    non-recursive remove of a directory.
+  - A code of no known class, `EBUSY`, keeps eco/system's message, followed by
+    the path the compiler gave.
+  - `toString` words three errors as `Eco.IO.Error.toString` does: one with a
+    path, one whose path is `Nothing` and one with an optional path.
+
+Among what is not tested: `fromStream`, `fromKernel`, and the wording of
+`PermissionDenied` and some other constructors.
+
 -}
 
 import Expect
@@ -13,8 +29,9 @@ import System.IOError as IOErr exposing (IOError(..))
 import Test exposing (Test)
 
 
-{-| A failure as eco/system's kernels report one, about a path eco/system parsed (which the
-conversion must not use).
+{-| Converts a failure with the code `code`, given the path `src/Main.elm`. The
+failure itself is about `/elsewhere`, which the conversion must not use as the
+path of its result.
 -}
 fsError : String -> IOError
 fsError code =
@@ -22,6 +39,8 @@ fsError code =
         (FileSystem.Internal.decodeError (Path.fromPosixString "/elsewhere") ( code, code ++ ": described, open '/elsewhere'" ))
 
 
+{-| The tests of `fromFileSystem` and `toString`.
+-}
 suite : Test
 suite =
     Test.describe "System.IOError"

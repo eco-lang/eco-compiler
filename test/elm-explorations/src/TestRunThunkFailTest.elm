@@ -1,10 +1,14 @@
 module TestRunThunkFailTest exposing (main)
 
-{-| Failing expectations run through `Test.Runner` and the
-`Elm.Kernel.Test.runThunk` kernel (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5). The failure texts come from `Test.Internal.toString`, an alias of
-`Elm.Kernel.Debug.toString`, so they pin that it prints records and custom types
-(constructor names, nested values) as Elm does (caveat 4).
+{-| A failing expectation must come back from `Test.Runner`, which runs each test through the kernel
+`Elm.Kernel.Test.runThunk`, with the right description and reason, or a test report misleads.
+
+The tests fail through several expectations and on values of several types. A todo and a test with a
+blank description are there too, which `Test` itself turns into failures. The texts of the compared
+values come from `Test.Internal.toString`, which is an alias of `Elm.Kernel.Debug.toString`. The
+expected lines thus also check that a value printed through that alias shows its record fields,
+constructor names and nested values as Elm does.
+
 -}
 
 -- CHECK: fail / int: ["fail: Expect.equal reason Equality \"42\" \"43\""]
@@ -33,12 +37,17 @@ import Test exposing (Test, describe, test)
 import TestRunnerHelp
 
 
+{-| A custom type whose constructors hold a Float, an Int and a record, for the failure texts to
+print.
+-}
 type Shape
     = Circle Float
     | Square Int
     | Named { name : String, sides : List Int }
 
 
+{-| The failing tests. The labels of the todo and of the blank test are only `fail`.
+-}
 suite : Test
 suite =
     describe "fail"

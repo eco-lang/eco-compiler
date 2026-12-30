@@ -1,22 +1,20 @@
 module Compiler.GenerateMlir.StringSwitchesTest exposing (suite)
 
-{-| Pins what the phase-5 compiler switches emit
-(plans/jvm-phase5-05-compiler-switches.md, H12, H13, H14):
+{-| Three configuration settings choose between ways of compiling the same Elm code that give the
+same results, so a setting that stopped having its effect would not show in what a program
+computes. These tests look for the ops in the MLIR.
 
-  - String `++` (`Elm.Kernel.Utils.append` on two Strings) is the span
-    sequence of `StringSpan.append` under the default configuration, and the
-    plain `eco.string.append` op, never an `Elm_Kernel_Utils_append` call,
-    with `spanIntrinsics` off.
-  - `Elm.Kernel.String.foldl` is the `eco.string.foldl` template op under the
-    default configuration, an `Elm_Kernel_String_foldl` call with
-    `spanIntrinsics` off, and the template op again, with no span op, with
-    `spanIntrinsics` off and `stringTemplates` on.
-  - `==` on two Lists is an `eco.value.eq` without a `type_id` attribute
-    unless `valueEqTypes` is on, and with one when it is. So is the test of a
-    String-literal pattern.
+  - String `++` (`Elm.Kernel.Utils.append` on two Strings) contains `eco.string.append` with
+    `spanIntrinsics` on, as by default, and off. With it on there is an `eco.string.shape` as well,
+    and with it off neither that nor a span op. Neither calls `Elm_Kernel_Utils_append`.
+  - `Elm.Kernel.String.foldl` is the template op `eco.string.foldl` by default, and a call of
+    `Elm_Kernel_String_foldl` with `spanIntrinsics` off. `stringTemplates`, when set, decides
+    instead: on, it gives the template op with `spanIntrinsics` off, and no span op; off, it gives
+    the kernel call with `spanIntrinsics` on.
+  - `Elm.Kernel.Utils.equal` on two Lists, and the test of a String-literal pattern, are an
+    `eco.value.eq` that names the type of its operands only with `valueEqTypes` on.
 
-Each program maps a lambda over a list literal, so that the operands are not
-constants (`TestLogic.TestPipeline.runToMlirWith`, `SB.makeKernelModule`).
+Each program maps a lambda over a list literal, so that the operands are not constants.
 
 -}
 
@@ -28,7 +26,7 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| The switch tests.
+{-| The tests listed in the module docstring.
 -}
 suite : Test
 suite =
@@ -84,11 +82,16 @@ suite =
         ]
 
 
+{-| The default configuration, under a local name because a record update needs one.
+-}
 productionConfig : Config.EcoConfig
 productionConfig =
     Pipeline.productionConfig
 
 
+{-| The default configuration with `spanIntrinsics` off, and so, as `stringTemplates` is not set,
+the String templates off too.
+-}
 spansOff : Config.EcoConfig
 spansOff =
     { productionConfig | spanIntrinsics = False }
@@ -108,9 +111,10 @@ expectMlir cfg program expectations =
                 |> Expect.equal expectations
 
 
-{-| Compiles `program` under `cfg` and expects at least one `eco.value.eq`
-line, every one of them with a `type_id` attribute when `typed` and none
-otherwise.
+{-| Compiles `program` under `cfg` and expects at least one `eco.value.eq` line, all of them
+naming the type of their operands when `typed` and none otherwise. The type is named by a
+`type_id` attribute, or, with `names.typeDescs` on as by default, by a `type` attribute that
+refers to a type descriptor.
 -}
 expectValueEqLines : Config.EcoConfig -> Src.Module -> Bool -> Expect.Expectation
 expectValueEqLines cfg program typed =
@@ -123,7 +127,10 @@ expectValueEqLines cfg program typed =
                 eqLines =
                     String.lines mlirOutput |> List.filter (String.contains "eco.value.eq")
             in
-            ( List.isEmpty eqLines, List.map (String.contains "type_id") eqLines |> List.all ((==) typed) )
+            ( List.isEmpty eqLines
+            , List.map (\l -> String.contains "type_id" l || String.contains "type = @__eco_type_" l) eqLines
+                |> List.all ((==) typed)
+            )
                 |> Expect.equal ( False, True )
 
 

@@ -1,27 +1,39 @@
 module SeqDictAlgebra exposing (bench, benchUnionSmall)
 
-{-| `DictAlgebra`'s workload on eco/system's `SeqDict`: `union`, `intersect`, `diff` and `merge`
-on two large dicts whose keys overlap in a known way (multiples of 2 and multiples of 3 below
-`n`), repeated three times with the values shifted. `SeqDict` builds each result by folding one
-side's entries in insertion order and inserting or removing them one at a time, so this measures
-that fold-and-insert against `Dict`'s tree rebuilds (dict-algebra, at the same size).
+{-| Times the operations of eco/system's `SeqDict` that combine two dicts. `DictAlgebra` does the
+same work on `Dict`, so the two can be compared at equal sizes.
 
-Checked at every size in closed form, as dict-algebra is: the sizes are the counts of multiples of
-2, of 3, of 6 and of 2 but not 3, and every value sum is a sum over an arithmetic progression.
+A `SeqDict` finds a key by its hash and keeps its entries in insertion order. `union` inserts the
+entries of its first argument into the second one at a time. `intersect` goes through the entries of
+its first argument and rebuilds the dict from those it keeps. `diff` does the same, unless its
+second argument is at most an eighth of the size of the first, in which case it removes the keys one
+at a time. What `merge` builds is up to the functions given to it, which here insert one entry at a
+time.
+
+  - `bench` (seqdict-algebra): `union`, `intersect`, `diff` and `merge` on two large dicts, whose
+    keys are the multiples of 2 and the multiples of 3 below `n`. The two share the multiples of 6.
+    Here `diff` rebuilds.
+  - `benchUnionSmall` (seqdict-union-small): `union` and `diff` of one large dict and many small
+    ones. Here `diff` removes keys one at a time, for an `n` of 8 or more.
+
+The checks use figures computed without a `SeqDict`. For `bench` these are the size and the sum of
+the values of each result, which follow from the number and the sum of the multiples of 2, 3 and 6.
+The order of the entries is not checked. Both workloads are meant for a positive `n`.
 
 -}
 
 import SeqDict exposing (SeqDict)
 
 
-{-| The multiples of `step` below `n`, each mapped to `k * shift`.
+{-| Returns a dict whose keys are the multiples of `step` from 0 to `n - 1`, for a positive `n`. The
+value of each key is the key times `shift`.
 -}
 multiples : Int -> Int -> Int -> SeqDict Int Int
 multiples step shift n =
     SeqDict.fromList (List.map (\k -> ( k, k * shift )) (List.range 0 ((n - 1) // step) |> List.map (\i -> i * step)))
 
 
-{-| Count and sum of the multiples of `step` below `n`.
+{-| Returns the number of multiples of `step` from 0 to `n - 1`, and their sum, for a positive `n`.
 -}
 progression : Int -> Int -> ( Int, Int )
 progression step n =
@@ -29,7 +41,7 @@ progression step n =
         count =
             (n - 1) // step + 1
 
-        -- 0 + step + ... + (count - 1) * step, with the even factor halved first (see ListFold)
+        -- The even factor is halved before multiplying: `//` gives a 32-bit result in JavaScript.
         sum =
             if modBy 2 count == 0 then
                 step * (count // 2) * (count - 1)
@@ -40,11 +52,21 @@ progression step n =
     ( count, sum )
 
 
+{-| Returns the sum of the values of a dict.
+-}
 valueSum : SeqDict Int Int -> Int
 valueSum d =
     SeqDict.foldl (\_ v s -> s + v) 0 d
 
 
+{-| Combines the multiples of 2 and the multiples of 3 below `n` with each of the four operations,
+and returns whether the results have the expected sizes and value sums.
+
+A multiple of 2 has itself times `shift` as its value, and a multiple of 3 itself times `shift + 1`.
+The expected sums count a multiple of 6 with the first dict's value after `union` and `intersect`,
+and with the sum of the two values after `merge`.
+
+-}
 pass : Int -> Int -> Bool
 pass n shift =
     let
@@ -72,7 +94,6 @@ pass n shift =
         diff =
             SeqDict.diff twos threes
 
-        -- keys in both get the sum of their values; keys in one keep theirs
         merged =
             SeqDict.merge
                 (\k v acc -> SeqDict.insert k v acc)
@@ -82,7 +103,6 @@ pass n shift =
                 threes
                 SeqDict.empty
     in
-    -- union prefers the first dict's values; intersect keeps the first's values for keys in both
     (SeqDict.size union == c2 + c3 - c6)
         && (valueSum union == shift * s2 + (shift + 1) * (s3 - s6))
         && (SeqDict.size inter == c6)
@@ -93,15 +113,24 @@ pass n shift =
         && (valueSum merged == shift * s2 + (shift + 1) * s3)
 
 
+{-| Runs `union`, `intersect`, `diff` and `merge` on two overlapping dicts, for three sets of
+values, and returns whether the check passed. The size `n` is the bound below which the keys lie.
+-}
 bench : Int -> Bool
 bench n =
     List.all (pass n) [ 1, 2, 3 ]
 
 
-{-| `union` of 64 small dicts (each `n / 64` keys, disjoint from the large one) into one large dict of `n`
-keys, and `diff` of the large dict and 64 small dicts of keys it holds: the shape `insert`ing a few keys
-into a big map takes, where a rebuild of the whole result would cost the big map's size every time.
-Checked in closed form: every result's size, and lookups of its first, last and boundary keys.
+{-| Runs 64 rounds that each combine a large dict of `n` keys with small dicts of `n // 64` keys, or
+of one key where that is 0, and returns whether the check passed. A round takes the `union` of a
+small dict and the large one, which have no key in common, and the `diff` of the large dict and a
+small one whose keys it holds. Each round starts from the same large dict, not from the last round's
+result.
+
+The check compares the size of each result with the expected one. It looks up the first and last key
+of the small dict and the last key of the large one in the union. In the difference it looks up the
+first key removed and, where there is one, the key after the last one removed.
+
 -}
 benchUnionSmall : Int -> Bool
 benchUnionSmall n =

@@ -1,37 +1,32 @@
 module Compiler.ConfigTest exposing (suite)
 
-{-| Tests that a `mono` object in `eco-config.json` which sets some of its keys
-but not `engine` keeps the monomorphizer engine of `Compiler.Config.default`.
+{-| Tests three parts of `Compiler.Config`: the default of `mono.engine`, the names
+in the inliner's whitelist and blacklist, and `cse.hashMerge`.
 
-`Config.decoder` treats the file as a partial override of `default`, so a
-missing key keeps its default value. Without these tests, a fallback for a
-missing `engine` that differs from `default`'s would go unnoticed: setting one
-lambda-set (LSS) setting or one watchdog limit would then also switch engines.
+`Config.decoder` treats `eco-config.json` as a partial override of `default`,
+so a missing key keeps its default value. Without the engine tests, a fallback
+for a missing `engine` that differs from `default`'s would go unnoticed: setting
+one lambda-set (LSS) setting or one watchdog limit would then also switch
+engines. Without the name tests, a malformed inliner entry could be kept
+and match nothing, with no warning.
 
-The fixtures are short JSON documents written inline, each decoded with
-`Config.decoder` through `Compiler.Json.Decode.fromByteString`; only the
-decoded `mono.engine` is compared.
+The fixtures are short JSON documents and names written inline.
 
 What the tests establish:
 
-  - A document with no `mono` object decodes to `default`'s engine.
-  - A `mono` object with only `lss`, with only `limits`, or with no keys
-    decodes to `default`'s engine.
+  - A document with no `mono` object, and a `mono` object with only `lss`, with
+    only `limits`, or with no keys, decode to `default`'s engine.
   - An explicit `"engine": "subst"` decodes to `EngineSubst`.
-
-It also tests inliner whitelist and blacklist names
-(plans/seqdict-hash-once-per-function.md, A1):
-
   - `Config.parseInlineName` reads `package:Module.name` and a bare
     `Module.name` (module = everything before the last `.`), and rejects an
     entry with no `.`, an empty module part or name, more than one `:`, or a
     package that is not two non-empty names around one `/`.
   - `Config.clamp` drops a malformed `inline.whitelist` or `inline.blacklist`
     entry with one warning each and keeps the well-formed ones in order.
-  - `cse.hashMerge` is on by default and decodes from the file.
+  - `cse.hashMerge` is on by default, and a file can turn it off.
 
-Among what is not tested: the `"solver"` and `"diff"` engine strings, an
-unrecognized engine string, and every other setting.
+Among what is not tested here: the `"solver"` and `"diff"` engine strings, and
+an unrecognized engine string.
 
 -}
 
@@ -59,8 +54,8 @@ engineOf src =
             Err ("eco-config did not decode: " ++ src)
 
 
-{-| The tests of the `mono.engine` fallback, as the module docstring lists
-them.
+{-| The tests of the `mono.engine` default, the inliner names and
+`cse.hashMerge`.
 -}
 suite : Test
 suite =
@@ -113,7 +108,7 @@ decodeWith f src =
             Err ("eco-config did not decode: " ++ src)
 
 
-{-| The `parseInlineName` and `clamp` tests of the module docstring.
+{-| The `parseInlineName` tests, and the `clamp` test of malformed entries.
 -}
 inlineNameTests : Test
 inlineNameTests =

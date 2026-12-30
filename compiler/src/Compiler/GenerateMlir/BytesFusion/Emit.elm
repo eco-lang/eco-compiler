@@ -3,35 +3,37 @@ module Compiler.GenerateMlir.BytesFusion.Emit exposing (ExprCompiler, emitFusedD
 {-| Turns a fused `elm/bytes` encoder or decoder, described in the operations
 of `Compiler.GenerateMlir.BytesFusion.LoopIR`, into MLIR, so that an encoder
 writes straight into one buffer and a decoder reads straight from its input.
-No encoder or decoder value is walked at run time, except for a subtree that
-was not recognised.
+The fused decoder is not walked at run time, and the fused encoder is walked only
+in the parts that were not recognised.
 
-The output is mostly span operations (`eco.span.*`, design_docs/span-fusion.md),
-whose central value is the _cursor_ (`!eco.span.cursor<bytes, u8>`): a position in a
-buffer. Every span read or write takes a cursor and returns a new one, moved on by
-the bytes it covered, so the module threads the current cursor's SSA name through
-everything it emits. Values that
-the operations carry as `Mono.MonoExpr` are compiled by an `ExprCompiler`
-supplied by the caller, which lets this module compile expressions without
-importing the expression generator.
+Much of the output is span operations (`eco.span.*`), whose central value is the
+_cursor_ (`!eco.span.cursor<bytes, u8>`): a position in a buffer. A read or a write
+takes a cursor and returns a new one, moved on by the bytes it covered, so the
+module threads the current cursor's SSA name through the operations it emits.
+Values that the operations carry as `Mono.MonoExpr` are compiled by an
+`ExprCompiler` supplied by the caller, which lets this module compile expressions
+without importing the expression generator.
 
 `emitFusedEncoder` emits the encoder: the buffer's total width in bytes as an
-`i32`, an `eco.span.alloc` of that size, which also gives a cursor on it, then one
-write op per write, a list loop as an `scf.while` over the list's cons cells, and
-last an `eco.span.finish` of the buffer and the final cursor, where the buffer is
-published. Integer and float writes take `i64` and `f64`, so a boxed `!eco.value`
-is unboxed first. A subtree that was not recognised is written whole by
-`eco.bytes.encoder_write`. The values of the top-level writes are compiled before
-`eco.span.alloc`, so that no allocation they make happens while the cursor is
-live.
+`i32`, an `eco.span.alloc` of that size, which also gives a cursor on it, then the
+writes, a list loop as an `scf.while` over the list's cells, and last an
+`eco.span.finish` of the buffer and the final cursor, after which nothing writes
+into the buffer. Integer and float writes take `i64` and `f64`, so a boxed
+`!eco.value` is unboxed first. A subtree that was not recognised is written whole
+by `eco.bytes.encoder_write`. The values of the top-level writes are _hoisted_:
+compiled before `eco.span.alloc`, so that no allocation they make happens while
+the cursor is live. The values a list loop writes for each item are compiled
+inside the loop.
 
-`emitFusedDecoder` emits the decoder, whose result is a `Maybe`. Each read is
+`emitFusedDecoder` emits the decoder, whose result is a `Maybe`. A single read is
 guarded: an `eco.span.require` checks that its bytes are there, and an `scf.if` runs
 the read and all the remaining operations in its then-branch and gives
 `Nothing` in its else-branch, so the operations nest one level per read. A
-UTF-8 read nests once more on its own validity result. The counted loop checks
-all its bytes before the loop; the sentinel loop checks before each item. A
-decoder that reaches its end gives `Just` its result value.
+UTF-8 read nests once more on its own validity result. A loop reads many items:
+the counted loop checks all their bytes before it starts, the sentinel loop checks
+before each item, and the operations after a loop nest in an `scf.if` too. A
+decoder that passes its checks gives `Just` its result value, unless it meets a
+`ReturnNothing`, which gives `Nothing`.
 
 @docs ExprCompiler, emitFusedDecoder, emitFusedEncoder, CompileExprResult
 
@@ -94,8 +96,8 @@ spanCursorType =
     NamedStruct "eco.span.cursor<bytes, u8>"
 
 
-{-| The `family` attribute of `eco.span.length`, the one span op with no cursor
-to name its family: the `i32` 0, `bytes`.
+{-| The `family` attribute of `eco.span.length`, which takes no cursor that would
+name its family: the `i32` 0, `bytes`.
 -}
 bytesFamilyAttr : MlirAttr
 bytesFamilyAttr =
@@ -131,8 +133,7 @@ emitFusedEncoderTagged compileExpr ctx program =
                 |> emitInitCursor program.width
                 |> (\state -> List.foldl emitOp state program.writes)
 
-        -- The buffer is published here: nothing writes into it afterwards, and
-        -- the lowering ends its builder bracket here when it has one (SPAN_003).
+        -- Marks where the buffer is complete: nothing may write into it after this op.
         ( finalCtx, finishOp ) =
             Ops.mlirOp writtenState.ctx "eco.span.finish"
                 |> Ops.opBuilder.withOperands [ writtenState.bufferVar, writtenState.cursor ]
@@ -149,9 +150,9 @@ emitFusedEncoderTagged compileExpr ctx program =
 loop walks, ahead of the rest of the encoder, in op order, and queues the
 results in `hoisted` for `compileValue` to hand out.
 
-A value expression may call a function that allocates, and an allocation while
-the cursor is live is a garbage-collection point the later lowering has to work
-around. Compiled first, the values leave the cursor's live range free of them.
+A value expression may call a function that allocates. An allocation can move the
+buffer, so a cursor that is live across one may have to be rebuilt after it, which
+the native lowering does. Compiling these values first avoids that for them.
 Elm values are immutable, so compiling them earlier gives the same values. The
 values written inside a loop's body are still compiled inside the loop.
 
@@ -490,8 +491,7 @@ Returns the ops, the SSA name of the count, and the context after them.
       scf.yield %k1, %tail
     }
 
-It reads only list cells and allocates nothing, so it is a cheap pass before
-the buffer is allocated, for a list loop with no length written before it.
+It only follows the tails of the list and does not read its elements.
 
 -}
 emitListCount : String -> Context -> ( List MlirOp, String, Context )
@@ -1025,9 +1025,9 @@ emitWriteEachItem r state =
         ( afterListArg, ctx17 ) =
             Context.freshVar ctx16
 
-        -- An Int or Float head is projected unboxed, never as !eco.value and
-        -- then unboxed: the head may be stored unboxed, and unboxing would
-        -- read that raw word as a heap pointer.
+        -- An Int, Float or Char head is projected at its raw type, not as
+        -- !eco.value and then unboxed: the head may be stored unboxed, and
+        -- unboxing would read that raw word as a heap pointer.
         headType =
             Types.monoTypeToAbi r.itemType
 
@@ -1106,8 +1106,8 @@ emitWriteEachItem r state =
           -- loop. Left mapped, the item's name would stand for an SSA value of
           -- the loop region in the code after it, where a later binding of the
           -- same name (a callee's parameter name such as `_v0` is common)
-          -- would find it already defined. The tables keyed by local name
-          -- are restored for the same reason.
+          -- would find it already defined. Three more tables keyed by local
+          -- name are restored for the same reason.
           ctx =
             { ctx24
                 | varMappings = ctx0.varMappings
@@ -1131,9 +1131,10 @@ emitWriteEachItem r state =
 nested `scf.if` operations.
 
 `result` is the placeholder of the value the decoder gives when it reaches its
-end. `varMapping` maps each placeholder named in the operations to the SSA name of
-the value produced for it, and `varTypes` gives the MLIR type of those SSA
-names.
+end. `varMapping` maps a placeholder to the SSA name of the value produced for it,
+once that value has been emitted, and `varTypes` gives the MLIR type of those SSA
+names. `nullWord` is the word of `Nothing` where the type of the decoder's result
+is nullable, and `Nothing` where it is not.
 
 -}
 type alias DecoderEmitState =
@@ -1144,6 +1145,7 @@ type alias DecoderEmitState =
     , compileExpr : ExprCompiler
     , varMapping : Dict.Dict String String
     , varTypes : Dict.Dict String MlirType
+    , nullWord : Maybe Mono.NullWord
     }
 
 
@@ -1152,16 +1154,19 @@ is `bytesVar` and compiling its expressions with `compileExpr`. Returns the ops
 in order, the SSA name of the decoder's `Maybe` result, and the context after
 them.
 
-The result is `Nothing` when a read finds too few bytes left, when a UTF-8 read
-finds invalid UTF-8, when a decoding loop runs out of input, when a counted
-loop's total byte count does not fit in 32 bits, or when the operations end in
-`ReturnNothing`. Otherwise it is `Just` the value of the program's `result`
-placeholder. An `Int`, `Float` or `Char` result is stored unboxed in the
-`Just`.
+The result is `Nothing` when a read finds too few bytes left or is given a
+negative length, when a UTF-8 read finds invalid UTF-8, when a decoding loop runs
+out of input, when a counted loop needs more than 2147483647 bytes, or when a
+`ReturnNothing` is reached. Otherwise it is `Just` the value of the program's
+`result` placeholder. A value held as a raw `i64`, `f64` or `i32` is stored
+unboxed in the `Just`.
+
+`nullWord` tells how the type of the result is held. If it is a word, the type is
+nullable: `Just` a value is that value, and `Nothing` is the word.
 
 -}
-emitFusedDecoder : ExprCompiler -> Context -> String -> IR.DecoderProgram -> ( List MlirOp, String, Context )
-emitFusedDecoder compileExpr ctx bytesVar program =
+emitFusedDecoder : Maybe Mono.NullWord -> ExprCompiler -> Context -> String -> IR.DecoderProgram -> ( List MlirOp, String, Context )
+emitFusedDecoder nullWord compileExpr ctx bytesVar program =
     let
         ( cursorVar, ctx1 ) =
             Context.freshVar ctx
@@ -1184,6 +1189,7 @@ emitFusedDecoder compileExpr ctx bytesVar program =
             , compileExpr = compileExpr
             , varMapping = Dict.empty
             , varTypes = Dict.empty
+            , nullWord = nullWord
             }
 
         ( resultOps, resultVar, finalCtx ) =
@@ -1195,9 +1201,9 @@ emitFusedDecoder compileExpr ctx bytesVar program =
 {-| Emits the decoder operations `ops` from `state`. Returns the ops, the SSA
 name of the `Maybe` result, and the context after them.
 
-A read emits an `eco.span.require` of its bytes and an `scf.if` on the result. The
-then-branch holds the read and everything emitted for the operations after it;
-the else-branch gives the embedded `Nothing` constant.
+A single read emits an `eco.span.require` of its bytes and an `scf.if` on the
+result. The then-branch holds the read and everything emitted for the operations
+after it; the else-branch gives `Nothing`. The two loops have checks of their own.
 
     %ok = eco.span.require %cur, <width>
     %result = scf.if %ok -> !eco.value {
@@ -1209,16 +1215,17 @@ the else-branch gives the embedded `Nothing` constant.
       scf.yield %nothing
     }
 
-`Apply*` and `PushValue` operations emit their ops in line, with no check. Each
-operation's value is recorded against its placeholder in `varMapping`, which is
-how a later operation, such as a read whose length is an earlier value, finds it.
+`Apply*` and `PushValue` operations emit their ops in line, with no check. The
+value an operation produces is recorded against its placeholder in `varMapping`,
+which is how a later operation, such as a read whose length is an earlier value,
+finds it.
 
 The end of the operations ends the decoder with `Just` the value of the
 state's `result` placeholder. Operations after a `ReturnNothing` are ignored.
 
-It crashes the compiler when the `result` placeholder has no value: every
-operation binds its placeholder, and the placeholder of a `fail`, which names
-no value, follows the `ReturnNothing` that ends the emission first.
+It crashes the compiler when the end is reached and the `result` placeholder has
+no value. A decoder that ends in `ReturnNothing` may name a placeholder without
+one, since its `result` is then not looked up.
 
 -}
 emitDecoderOpsNested : List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
@@ -1361,7 +1368,7 @@ emitReadWithNestedScfIf read placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1385,10 +1392,9 @@ emitReadWithNestedScfIf read placeholderVar restOps state =
 
 
 {-| Turns `readOp`, an `eco.span.extract` whose bytes are `bytesVar`, into an
-`eco.span.advance` over the same count when none of `laterOps` uses the bytes:
-`bytes n |> andThen (\_ -> ...)` skips `n` bytes, and copying them into a new
-object only to drop it costs an allocation of `n` bytes, a large one for a
-long skip.
+`eco.span.advance` over the same count when none of `laterOps` uses the bytes, and
+otherwise returns it unchanged. A decoder such as `bytes n |> andThen (\_ -> ...)`
+only skips `n` bytes, and need not copy them into a new object first.
 -}
 skipIfUnused : String -> List MlirOp -> MlirOp -> MlirOp
 skipIfUnused bytesVar laterOps readOp =
@@ -1433,9 +1439,10 @@ blockUsesVar var block =
 
 
 {-| Emits a read of a bytes value whose length is the value of `lenExpr`,
-guarded by an `eco.span.require` of that length and then truncated to `i32`
-for the read, with the remaining operations nested in the guard's
-then-branch. The bytes read are bound to `placeholderVar`.
+guarded by an `eco.span.require` of that length, with the remaining operations
+nested in the guard's then-branch. The bytes read are bound to `placeholderVar`.
+When nothing emitted for the remaining operations uses them, the read only moves
+the cursor.
 -}
 emitReadBytesNested : Mono.MonoExpr -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitReadBytesNested lenExpr placeholderVar restOps state =
@@ -1461,8 +1468,8 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
             Context.freshVar ctxTrunc1
 
         -- The require takes the untruncated length: a negative one, or one of
-        -- 2^32 or more, must fail it rather than pass truncated (BFOPS_013).
-        -- The truncated one is used only where the require has passed.
+        -- 2^32 or more, must fail it rather than pass truncated. The truncated
+        -- one is used only where the require has passed.
         requireAttrs =
             Dict.singleton "_operand_types"
                 (ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr lenResult.resultType ])
@@ -1514,7 +1521,7 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1539,10 +1546,8 @@ emitReadBytesNested lenExpr placeholderVar restOps state =
 
 {-| Emits a read of a UTF-8 string whose length in bytes is the value of
 `lenExpr`, and binds the string to `placeholderVar`. An `eco.span.require` of
-that length guards the read, which takes it truncated to `i32`, and the read's
-own result saying
-the bytes are valid UTF-8 guards the remaining operations; either failing gives
-`Nothing`.
+that length guards the read, and the read's own result, whether the bytes are
+valid UTF-8, guards the remaining operations; either failing gives `Nothing`.
 -}
 emitReadUtf8Nested : Mono.MonoExpr -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitReadUtf8Nested lenExpr placeholderVar restOps state =
@@ -1568,8 +1573,8 @@ emitReadUtf8Nested lenExpr placeholderVar restOps state =
             Context.freshVar ctxTrunc1
 
         -- The require takes the untruncated length: a negative one, or one of
-        -- 2^32 or more, must fail it rather than pass truncated (BFOPS_013).
-        -- The truncated one is used only where the require has passed.
+        -- 2^32 or more, must fail it rather than pass truncated. The truncated
+        -- one is used only where the require has passed.
         requireAttrs =
             Dict.singleton "_operand_types"
                 (ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr lenResult.resultType ])
@@ -1610,7 +1615,7 @@ emitReadUtf8Nested lenExpr placeholderVar restOps state =
             }
 
         ( validIfOp, validIfVar, ctx6 ) =
-            emitIfElseNothing readOkVar (emitDecoderOpsNested restOps updatedState)
+            emitIfElseNothing state readOkVar (emitDecoderOpsNested restOps updatedState)
 
         ( ctx7, thenYieldOp ) =
             Ops.mlirOp ctx6 "scf.yield"
@@ -1624,7 +1629,7 @@ emitReadUtf8Nested lenExpr placeholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1681,8 +1686,8 @@ emitReadBytesVarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctxTrunc1
 
         -- The require takes the untruncated length: a negative one, or one of
-        -- 2^32 or more, must fail it rather than pass truncated (BFOPS_013).
-        -- The truncated one is used only where the require has passed.
+        -- 2^32 or more, must fail it rather than pass truncated. The truncated
+        -- one is used only where the require has passed.
         requireAttrs =
             Dict.singleton "_operand_types"
                 (ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr lenType ])
@@ -1734,7 +1739,7 @@ emitReadBytesVarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1792,8 +1797,8 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctxTrunc1
 
         -- The require takes the untruncated length: a negative one, or one of
-        -- 2^32 or more, must fail it rather than pass truncated (BFOPS_013).
-        -- The truncated one is used only where the require has passed.
+        -- 2^32 or more, must fail it rather than pass truncated. The truncated
+        -- one is used only where the require has passed.
         requireAttrs =
             Dict.singleton "_operand_types"
                 (ArrayAttr Nothing [ TypeAttr spanCursorType, TypeAttr lenType ])
@@ -1834,7 +1839,7 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             }
 
         ( validIfOp, validIfVar, ctx6 ) =
-            emitIfElseNothing readOkVar (emitDecoderOpsNested restOps updatedState)
+            emitIfElseNothing state readOkVar (emitDecoderOpsNested restOps updatedState)
 
         ( ctx7, thenYieldOp ) =
             Ops.mlirOp ctx6 "scf.yield"
@@ -1848,7 +1853,7 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
             Context.freshVar ctx7
 
         ( ctx9, nothingOp ) =
-            Ops.ecoConstantNothing ctx8 nothingVar
+            nothingOf state ctx8 nothingVar
 
         ( ctx10, elseYieldOp ) =
             Ops.mlirOp ctx9 "scf.yield"
@@ -1875,12 +1880,8 @@ emitReadUtf8VarNested lenPlaceholderVar resultPlaceholderVar restOps state =
 `argPlaceholders`, binds the result to `resultPlaceholder`, and emits the
 remaining operations after it.
 
-The application is compiled as an ordinary Elm call, `fnExpr a1 .. an`, with
-each `ai` a fresh local bound to the value read, so the expression generator
-calls the function at its own ABI: a kernel such as `String.length` returns an
-unboxed `Int`, which a hand-built `eco.papExtend` would take for a pointer.
-When `fnExpr`'s type does not give the parameter types, `emitApplyPapExtend`
-applies it with a generic `eco.papExtend` instead.
+A lambda literal with as many parameters as there are arguments is compiled in
+place, by `emitApplyInPlace`. Any other function is called, by `emitApplyCall`.
 
 -}
 emitApplyNested : Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
@@ -1897,10 +1898,15 @@ emitApplyNested fnExpr argPlaceholders resultPlaceholder restOps state =
             emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state
 
 
-{-| Applies the lambda literal `\p1 .. pn -> body` in place (plans/eco-span-06 D6):
-each parameter is bound to the value read for it, each capture to the expression
-it captures (a `let` around `body`), and `body` is compiled where the call would
-be. No closure is built and nothing is applied generically.
+{-| Applies a lambda literal in place, given its `info` and `body`, binds the
+result to `resultPlaceholder`, and emits the remaining operations after it.
+
+Each parameter is bound to the value of its argument, each capture to the
+expression it captures (a `let` around `body`), and `body` is compiled where the
+call would be, so no closure is built for the lambda. An argument placeholder with
+no value is used as an SSA name itself, and one of unknown type is taken to be an
+`!eco.value`.
+
 -}
 emitApplyInPlace : Mono.ClosureInfo -> Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state =
@@ -1944,8 +1950,7 @@ emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state =
         bodyResult =
             state.compileExpr withCaptures ctxArgs
 
-        -- The body's value as a call would return it: a Bool boxed, as a function's
-        -- result is (REP rule: Bool is never unboxed in heap fields).
+        -- The body's value as a call would return it: a raw Bool (`i1`) is boxed.
         boxed =
             if bodyResult.resultType == I1 then
                 let
@@ -1977,7 +1982,16 @@ emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state =
     ( bodyResult.ops ++ boxed.ops ++ restBodyOps, resultVar, finalCtx )
 
 
-{-| `emitApplyNested` for a function that is not a lambda literal: an ordinary call. -}
+{-| Emits a call of the function `fnExpr` on the values bound to
+`argPlaceholders`, binds the result to `resultPlaceholder`, and emits the
+remaining operations after it.
+
+The call is compiled as the Elm expression `fnExpr a1 .. an`, with each `ai` a
+fresh local bound to the argument's value, so the expression generator chooses
+how the function is called. When the parameters in the first stage of `fnExpr`'s
+type are not as many as the arguments, `emitApplyPapExtend` applies it instead.
+
+-}
 emitApplyCall : Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state =
     let
@@ -2023,9 +2037,8 @@ emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state =
                     ( [], state.ctx )
                     (List.map2 Tuple.pair argPlaceholders paramTypes)
 
-            -- A global or kernel is called directly, so its result has the
-            -- callee's own type (a kernel's `Int` is unboxed); any other function
-            -- value is applied generically.
+            -- A global or kernel gets the call kind that allows a direct call, and
+            -- any other function value the generic kind.
             callInfo =
                 case fnExpr of
                     Mono.MonoVarGlobal _ _ _ ->
@@ -2067,13 +2080,13 @@ emitApplyCall fnExpr argPlaceholders resultPlaceholder restOps state =
         ( callResult.ops ++ restBodyOps, resultVar, finalCtx )
 
 
-{-| Emits an `eco.papExtend` that applies the function `fnExpr` compiles to to
-the values bound to `argPlaceholders`, binds the result to `resultPlaceholder`,
-and emits the remaining operations after it.
+{-| Emits an `eco.papExtend` that applies the value of `fnExpr` to the values
+bound to `argPlaceholders`, binds the result to `resultPlaceholder`, and emits
+the remaining operations after it.
 
-The result's type is taken from `fnExpr`'s type after as many arguments as are
-given. An argument placeholder with no value is used as an SSA name itself, and
-one of unknown type is taken to be an `!eco.value`.
+The result's type is the one `fnExprReturnType` gives. An argument placeholder
+with no value is used as an SSA name itself, and one of unknown type is taken to
+be an `!eco.value`.
 
 -}
 emitApplyPapExtend : Mono.MonoExpr -> List String -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
@@ -2143,8 +2156,8 @@ emitApplyPapExtend fnExpr argPlaceholders resultPlaceholder restOps state =
     ( fnResult.ops ++ [ papExtendOp ] ++ restBodyOps, resultVar, finalCtx )
 
 
-{-| Returns the ABI type of what `fnExpr` returns once applied to `nArgs`
-arguments, from the type recorded on the expression.
+{-| Returns the ABI type of the type that `uncurryReturnType` finds for
+`nArgs` arguments in the type recorded on `fnExpr`.
 -}
 fnExprReturnType : Mono.MonoExpr -> Int -> MlirType
 fnExprReturnType fnExpr nArgs =
@@ -2155,10 +2168,11 @@ fnExprReturnType fnExpr nArgs =
     Types.monoTypeToAbi (uncurryReturnType fnType nArgs)
 
 
-{-| Returns the type left after a function of type `monoType` consumes
-`remainingArgs` arguments, stepping through nested function types as many
-parameters at a time as each has. A type that is not a function is returned as
-it is, even with arguments left over.
+{-| Returns the type reached by handing `remainingArgs` arguments to the
+nested function types of `monoType`, as many at a time as each has parameters. A
+function type that gets only some of its arguments is stepped over whole, so the
+parameters still missing are not in the type returned. A type that is not a
+function is returned as it is, even with arguments left over.
 -}
 uncurryReturnType : Mono.MonoType -> Int -> Mono.MonoType
 uncurryReturnType monoType remainingArgs =
@@ -2202,7 +2216,8 @@ emitPushValueNested valueExpr placeholderVar restOps state =
 
 {-| Emits `Just` the value `varName`. A value whose recorded type is `i64`,
 `f64` or `i32` is stored unboxed, with that type's slot kind; anything else,
-including a value of unknown type, is stored as an `!eco.value`.
+including a value of unknown type, is stored as an `!eco.value`. Where the result
+is nullable, `Just` the value is the value itself.
 -}
 emitJustResultWithVar : String -> DecoderEmitState -> ( List MlirOp, String, Context )
 emitJustResultWithVar varName state =
@@ -2211,7 +2226,11 @@ emitJustResultWithVar varName state =
             Dict.get varName state.varTypes
                 |> Maybe.withDefault Types.ecoValue
     in
-    if Types.isUnboxable varType then
+    if state.nullWord /= Nothing then
+        -- The payload of a nullable type is never an Int, Float or Char.
+        ( [], varName, state.ctx )
+
+    else if Types.isUnboxable varType then
         let
             ( justVar, ctx1 ) =
                 Context.freshVar state.ctx
@@ -2234,7 +2253,19 @@ emitJustResultWithVar varName state =
         ( [ justOp ], justVar, ctx2 )
 
 
-{-| Emits the embedded `Nothing` constant.
+{-| Builds `Nothing` of the decoder's `Maybe`: its null word if that type is nullable.
+-}
+nothingOf : DecoderEmitState -> Context -> String -> ( Context, MlirOp )
+nothingOf state ctx var =
+    case state.nullWord of
+        Just nullWord ->
+            Ops.ecoNullWord ctx var nullWord
+
+        Nothing ->
+            Ops.ecoConstantNothing ctx var
+
+
+{-| Emits `Nothing` as the decoder's result, in the form that `nothingOf` gives it.
 -}
 emitNothingResult : DecoderEmitState -> ( List MlirOp, String, Context )
 emitNothingResult state =
@@ -2243,7 +2274,7 @@ emitNothingResult state =
             Context.freshVar state.ctx
 
         ( ctx2, nothingOp ) =
-            Ops.ecoConstantNothing ctx1 nothingVar
+            nothingOf state ctx1 nothingVar
     in
     ( [ nothingOp ], nothingVar, ctx2 )
 
@@ -2447,8 +2478,8 @@ emitLoopResultThenRest order acc cursor resultPlaceholder restOps state =
 {-| Emits `scf.if %ok` whose then-branch is `thenBody` (its ops and result) and
 whose else-branch is `Nothing`. Returns the op and its result.
 -}
-emitIfElseNothing : String -> ( List MlirOp, String, Context ) -> ( MlirOp, String, Context )
-emitIfElseNothing okVar ( thenOps, thenResult, ctx0 ) =
+emitIfElseNothing : DecoderEmitState -> String -> ( List MlirOp, String, Context ) -> ( MlirOp, String, Context )
+emitIfElseNothing state okVar ( thenOps, thenResult, ctx0 ) =
     let
         ( ctx1, thenYield ) =
             Ops.scfYieldMany ctx0 [ ( thenResult, Types.ecoValue ) ]
@@ -2457,7 +2488,7 @@ emitIfElseNothing okVar ( thenOps, thenResult, ctx0 ) =
             Context.freshVar ctx1
 
         ( ctx3, nothingOp ) =
-            Ops.ecoConstantNothing ctx2 nothingVar
+            nothingOf state ctx2 nothingVar
 
         ( ctx4, elseYield ) =
             Ops.scfYieldMany ctx3 [ ( nothingVar, Types.ecoValue ) ]
@@ -2484,7 +2515,7 @@ operations after it.
 
 A negative count is taken as zero. The bytes of all the items are checked once,
 before the loop: an `eco.span.require` of the count times the item width, together with
-a check that the product fits in 32 bits. When the check fails the decoder gives
+a check that the product is at most 2147483647. When the check fails the decoder gives
 `Nothing`; otherwise the reads inside the loop need no check of their own. The
 loop is an `scf.while` over a counter, the cursor and the list so far, which
 reads an item and conses it until the counter reaches zero.
@@ -2625,7 +2656,7 @@ emitLoopDecodeListNested count read order resultPlaceholder restOps state =
             emitLoopResultThenRest order whileAcc whileCursor resultPlaceholder restOps { state | ctx = ctx32 }
 
         ( ifOp, ifVar, ctx34 ) =
-            emitIfElseNothing okVar ( [ nilOp, whileOp ] ++ restOps_, restResult, ctx33 )
+            emitIfElseNothing state okVar ( [ nilOp, whileOp ] ++ restOps_, restResult, ctx33 )
     in
     ( countOps
         ++ [ zeroOp, clampOp, limitOp, fitsOp, widthOp, totalOp, truncOp, requireOp, okOp, ifOp ]
@@ -2637,8 +2668,7 @@ emitLoopDecodeListNested count read order resultPlaceholder restOps state =
 {-| Emits the count of a `LoopDecodeList` as an `i64`.
 
 It crashes the compiler when the count is a placeholder with no value, or an
-expression whose value is not an `i64`: a count expression is an `Int` local
-variable, which REP_SSA_001 makes an `i64`.
+expression whose value is not an `i64`.
 
 -}
 emitLoopCount : IR.LoopCount -> DecoderEmitState -> ( List MlirOp, String, Context )
@@ -2682,7 +2712,8 @@ An item equal to the sentinel is consumed and sets the flag, and any other item
 is consed. When the loop stops without the sentinel, because the input ran out,
 the decoder gives `Nothing`.
 
-The comparison with the sentinel is an integer comparison on the value read.
+The comparison with the sentinel is an integer comparison on the value read, so
+`read` must be an integer read.
 
 -}
 emitLoopSentinelDecodeListNested : Int -> FixedReadOp -> IR.ListOrder -> String -> List DecoderOp -> DecoderEmitState -> ( List MlirOp, String, Context )
@@ -2821,6 +2852,6 @@ emitLoopSentinelDecodeListNested sentinel read order resultPlaceholder restOps s
             emitLoopResultThenRest order whileAcc whileCursor resultPlaceholder restOps { state | ctx = ctx32 }
 
         ( ifOp, ifVar, ctx34 ) =
-            emitIfElseNothing whileFound ( restOps_, restResult, ctx33 )
+            emitIfElseNothing state whileFound ( restOps_, restResult, ctx33 )
     in
     ( [ nilOp, sentinelOp, falseOp, trueOp, widthOp, whileOp, ifOp ], ifVar, ctx34 )

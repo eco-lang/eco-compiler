@@ -1,9 +1,10 @@
 module Compiler.Type.PostSolve exposing (postSolve, NodeTypes)
 
 {-| Rewrites the solver's node types for two kinds of node once solving is
-done. A kernel function has no Elm declaration, so nothing gives a reference to
-it a type, and this module works one out. A string, character or float literal
-or unit is given its fixed type, whatever the solver recorded.
+done. A kernel function has no Elm declaration, so the solver's type for a
+reference to it may say no more than the reference's context does, and this
+module works out a type from the kernel's uses. A string, character or float
+literal or unit is given its fixed type, whatever the solver recorded.
 
 Each expression node's type is recorded in one of two ways, and
 `Compiler.Type.Constrain.Typed.Expression` decides which. A _Group A_
@@ -26,18 +27,20 @@ one per kernel function, under the first-usage-wins rule and the keying that
     anything else, every kernel alias contributes its type: an annotated one
     its annotated type, and an unannotated one its type in the solver's
     `annotations`, if that has one.
-2.  Then the declarations are walked in order. A call whose function is a
-    kernel reference contributes the function type from its arguments' node
-    types to its own node type. A bare kernel reference passed as an argument
+2.  Then the declarations are walked in the order of `Can.Decls`, which need not
+    be that of the source. A call whose function is a kernel reference
+    contributes the function type from its arguments' node types to its own
+    node type. A bare kernel reference passed as an argument
     to a kernel call contributes the parameter type at its position in the
     called kernel's entry, or `Can.TVar "a"` where the entry has no parameter
     there. One passed to a constructor call contributes the type of the
     parameter it is passed for, taken from the constructor's annotation, with
     the annotation's type variables found by matching its result type against
-    the call's node type. A bare kernel reference that is an operand of a
-    binary operator contributes its own node type, the operator's parameter
-    type as instantiated there, and one that is the body of a `case` branch contributes the
-    `case` expression's node type.
+    the call's node type. A call that gives the constructor only some of its
+    arguments does not match, and contributes nothing this way. A bare kernel
+    reference that is an operand of a binary operator contributes its own node
+    type, the operator's parameter type as instantiated there, and one that is
+    the body of a `case` branch contributes the `case` expression's node type.
 
 A kernel reference walked after its kernel has an entry, or whose own position
 creates the entry, gets that entry as its node type, so those occurrences of
@@ -115,8 +118,8 @@ postSolve annotations (Can.Module canData) nodeTypes0 =
 
 
 {-| Builds the kernel type environment that the module's kernel aliases alone
-give, before any expression is walked. Aliases are taken in declaration order,
-so where two aliases name one kernel the first one's type is kept.
+give, before any expression is walked. Aliases are taken in the order of
+`decls`, so where two aliases name one kernel the first one's type is kept.
 -}
 seedKernelAliases :
     Dict Name (Can.Annotation Name)
@@ -126,8 +129,8 @@ seedKernelAliases annotations decls =
     seedKernelAliasesHelp annotations decls Dict.empty
 
 
-{-| Returns `env` with an entry added for each kernel alias among `decls`, in
-declaration order.
+{-| Returns `env` with the types of the kernel aliases among `decls` added, in
+the order of `decls`. A kernel that already has an entry keeps it.
 -}
 seedKernelAliasesHelp :
     Dict Name (Can.Annotation Name)
@@ -154,9 +157,10 @@ seedKernelAliasesHelp annotations decls env =
 
 
 {-| Returns `env` with the definition's type added for its kernel, when `def`
-is a kernel alias, and `env` unchanged otherwise. An annotated definition
-contributes its annotated type; an unannotated one is looked up in
-`annotations` by name.
+is a kernel alias, its type is known and the kernel has no entry yet. Otherwise
+`env` is returned unchanged. The type of an annotated definition is its
+annotated type; that of an unannotated one is looked up in `annotations` by
+name.
 -}
 checkDefForAlias :
     Dict Name (Can.Annotation Name)
@@ -192,8 +196,9 @@ checkDefForAlias annotations def env =
 
 
 {-| Returns `env` with the type `annotations` gives `defName` added for the
-kernel, when `body` is a bare kernel reference, and `env` unchanged otherwise,
-including when `annotations` has no entry for `defName`.
+kernel, when `body` is a bare kernel reference, `annotations` has an entry for
+`defName` and the kernel has no entry yet. Otherwise `env` is returned
+unchanged.
 -}
 checkKernelAliasBody :
     Dict Name (Can.Annotation Name)
@@ -220,7 +225,7 @@ checkKernelAliasBody annotations defName (A.At _ exprInfo) env =
 
 
 {-| Returns the node types and kernel type environment after walking every
-definition of `decls`, in declaration order.
+definition of `decls`, in the order of `decls`.
 -}
 postSolveDecls :
     Dict Name (Can.Annotation Name)
@@ -396,11 +401,10 @@ postSolvePattern (A.At _ patInfo) nodeTypes0 kernel0 =
 {-| Returns the node types and kernel type environment after walking one
 expression and everything inside it.
 
-A string, character or float literal, or unit, gets its fixed type. A kernel
-reference gets its kernel's entry, if it has one by now, and otherwise keeps
-the solver's type. Every other node keeps the solver's type; the calls,
-binary operators and `case` expressions inside it are where kernel types are
-inferred.
+A string, character or float literal, or unit, gets its fixed type. When the
+expression is itself a kernel reference, it gets its kernel's entry, if there is
+one by now, and otherwise keeps the solver's type. Any other expression keeps
+the solver's type for its own node.
 
 -}
 postSolveExpr :
@@ -773,8 +777,7 @@ both are returned unchanged.
 The operand's type is its node type from the solver, the operator's parameter
 type as instantiated at this use. `annotationType`, the parameter type in the
 operator's annotation, is used only when the node has no type: it is written
-in the operator's own type variables, so for `|>` it is the bare variable `a`,
-which says nothing about the kernel.
+in the operator's own type variables, not in the types of this use.
 
 -}
 inferBinopKernelType :
@@ -940,8 +943,8 @@ asKernelRef (A.At _ info) =
 {-| Returns the node types and kernel type environment with each bare kernel
 reference among `args` given the type in the same position of
 `expectedTypes`, when its kernel has no entry yet: the type is recorded for
-the kernel and written to the argument's node. An argument beyond the end of
-`expectedTypes` is given `Can.TVar "a"`. Other arguments, and kernel
+the kernel and written to the argument's node. Such a reference beyond the end
+of `expectedTypes` is given `Can.TVar "a"`. Other arguments, and kernel
 references whose kernel already has an entry, are left as they are; they are
 expected to have been walked already.
 -}
@@ -998,7 +1001,8 @@ being matched are not compared, and a `Filled` alias on either side is
 replaced by its body, except that a type variable of `scheme` is bound to an
 alias as it stands. Two record types match only with the same extension
 variable, or none, and the same field names. A `Holey` alias is not looked
-into: it matches only a type `==` to it.
+into: unless a type variable of `scheme` is bound to it, it is compared with
+`==`.
 
 -}
 unifySchemeToType : Can.Type Name -> Can.Type Name -> Maybe Subst
@@ -1129,8 +1133,11 @@ unifyFieldList subst list1 list2 =
 
 
 {-| Returns `tipe` with every type variable that `subst` binds replaced by its
-binding, including inside the body of a `Holey` alias. A record's extension
-variable is left as it is.
+binding. A record's extension variable is left as it is.
+
+The body of a `Holey` alias is written in terms of the alias's own parameters.
+They are replaced too, wherever `subst` binds a variable of the same name.
+
 -}
 applySubst : Subst -> Can.Type Name -> Can.Type Name
 applySubst subst tipe =

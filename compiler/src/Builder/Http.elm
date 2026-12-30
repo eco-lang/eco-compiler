@@ -16,10 +16,10 @@ failure comes back as an `Err`. This module adds two request headers to every
 the caller's continuation, and turns a failure into an `Error`. `get`, `post` and
 `getArchive` return `Task Never (Result e a)`. `get` and `post` take a
 function from `Error` to the caller's error type, while `getArchive` takes a
-fixed error value that it returns for any failure.
+fixed error value for a failed download or an archive that cannot be read.
 
-A _manager_ is the value a caller threads through to every request. It carries
-nothing, and no function here reads it.
+A _manager_ is a value that `get` and `post` take. It carries nothing, and no
+function here reads it.
 
 Archives are fetched by `getArchive`, which returns the archive's SHA-1 and its
 entries as a `Codec.Archive.Zip.Archive`, unpacked in Elm by
@@ -56,8 +56,8 @@ import Utils.Bytes.Encode as BE
 -- ====== MANAGER ======
 
 
-{-| A handle that requests are made through. Every manager is the same, and
-holding one gives no capability: the functions that take one ignore it.
+{-| The value that `get` and `post` take as their first argument. Every manager
+is the same, and the functions that take one ignore it.
 -}
 type Manager
     = Manager
@@ -109,9 +109,9 @@ on the response body.
 
 A `User-Agent` of `elm/` and the compiler's version and an `Accept-Encoding`
 of `gzip` are added in front of `headers`. A failure gives `Err` of the
-`Error`, converted by the caller's function: a `BadHttp` whose status is the
-response's, or code 0 with the failure's detail as its text when no status was
-received.
+`Error`, converted by the caller's function: a `BadHttp` with the status of a
+response outside 200 to 299, or, for any other failure of the request, with
+code 0 and the failure's detail as its text.
 
 -}
 get : Manager -> String -> List Header -> (Error -> e) -> (String -> Task Never (Result e a)) -> Task Never (Result e a)
@@ -157,10 +157,10 @@ fetch method _ url headers onError onSuccess =
 header (`""` for none) and its whole body, as sent.
 
 A response with a status outside 200 to 299 fails with a `BadHttp` that keeps
-its status code and text, and its body is not read. A failure without a
-response fails with status code 0 and a short description as the text:
-`bad URL: <url>`, `timeout` or `network error`, or the stream's error when the
-body could not be read to its end.
+its status code and text, and its body is not read. Any other failure has status
+code 0 and a short description as the text: `bad URL: <url>`, `timeout` or
+`network error`, or the stream's error when the body could not be read to its
+end.
 
 -}
 download : Http.Method.Method -> String -> List Header -> Task Error ( String, Bytes )
@@ -208,9 +208,9 @@ readAll body =
             )
 
 
-{-| Undoes the `Content-Encoding` a server applied: `gzip`, and `deflate` (zlib
-wrapped), as the old kernels' Node `zlib` did, and nothing for any other.
-`Nothing` if the body does not decompress.
+{-| Returns `body` with the given `Content-Encoding` undone, or `Nothing` if it
+does not decompress. `gzip` and `deflate`, which is read as the zlib format, are
+undone. For any other encoding, `body` is returned as it is.
 -}
 decompress : String -> Bytes -> Maybe Bytes
 decompress encoding body =
@@ -246,8 +246,8 @@ userAgent =
 
 
 {-| Why a request failed: the URL that was requested, the response's status
-code and its status text. Code 0 means no response arrived, and the text is
-then the failure's detail.
+code and its status text. Code 0 stands for a failure other than a status
+outside 200 to 299, and the text is then the failure's detail.
 -}
 type Error
     = BadHttp String Int String
@@ -281,7 +281,8 @@ shaToChars =
 {-| Downloads the ZIP archive at `url` and runs the continuation on its SHA
 and its entries.
 
-Any failure gives `Err defaultError`; the cause of the failure is discarded.
+If the download fails or the archive cannot be read, the result is
+`Err defaultError`, and the cause is discarded.
 No headers are added. The SHA is the SHA-1 of the archive as downloaded, in 40
 lowercase hexadecimal digits. The entries are in the order of the archive's
 central directory, each with its contents decoded as UTF-8 text.

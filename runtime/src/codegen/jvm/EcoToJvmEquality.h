@@ -1,38 +1,72 @@
 //===- EcoToJvmEquality.h - typed equality methods for eco.value.eq ---------===//
 //
-// JVM phase 5 H14 stage 2 (plans/jvm-phase5-09-equality.md). Under the compiler switch
-// `valueEqTypes` every eco.value.eq carries `type_id`, a type-table id of the type both operands
-// have (design_docs/jvm-backend/README.md §2.4). For such a site the lowering calls
+// `==` on two Elm values compares them by structure. On the JVM the general way
+// to do that is the Java method `Structural.equal`, which finds out what the two
+// objects are as it goes. Where the compiler knows the type of the operands, this
+// component generates a method for that type instead, which reads the fields of
+// the expected classes directly.
 //
-//   * Rt.stringEq for a String;
-//   * a generated static method <pkg>Eq.eq$<id>(Object,Object)Z for a type it can specialise;
-//   * Rt.valueEq (Structural.equal) for everything else, and for a site without type_id.
+// The operation is `eco.value.eq`. It may carry an attribute `type_id`, the index
+// in the module's `eco.type_table` of the type that both operands have. The
+// compiler records that type only when the setting `valueEqTypes` is on, and may
+// write it in another form, as a type descriptor or a type key. The functions of
+// EcoTypeKeys.h turn those forms into an index, and the one that the module needs
+// must have run first.
 //
-// The methods are exactly Structural.equal (the semantic specification), only faster:
+// Every `eco.value.eq`, with or without a `type_id`, is called a site here.
+// `EqPlan` reads the sites and the type table, decides how each site is lowered,
+// and generates the methods. They are static methods called `eq$<type id>`, all in
+// one class.
 //
-//   * the same object is equal (a NaN-holding one too);
-//   * every fast path is guarded by `instanceof` of the class the type's layout names (a
-//     hash-slotted <Layout>$H subclass passes), and for constructors by equal tags within the
-//     type's own tags; any other pair (a constant, a kernel value of a type with a fake
-//     constructor, a Json Value, a generic or unexpected class) goes to Structural.equal;
-//   * typed slots (J/D/C) compare raw, Floats by IEEE ==, as Structural compares a pair of typed
-//     slots; a boxed slot compares by its static type: a String by Rt.stringEq, a type with a
-//     method by that method, any other type by Structural.equal (identity first, as Structural's
-//     nested pairs), and a type variable or unknown id by the class's slot$ helper (a Double pair
-//     by IEEE == even when it is one object, as Structural's `leaf`);
-//   * a list loops over its cells (no recursion over the spine); the tail of a cell pair that is
-//     not of the element's cell class goes to Structural.equal;
-//   * a type that can reach itself (Expr, Can.Type, a list of a tree...) gets no method: its sites
-//     and its fields use Structural.equal, so no generated method recurses with the data; the
-//     methods' call graph is a DAG bounded by the static type;
-//   * no method for: type variables, functions, Bool, Unit, wide layouts (over 125 slots), empty
-//     records, Wrapper/Nullable/Tagged kinds, elm/core's Dict, Set and Array (type_meta builtin,
-//     or a *_elm_builtin constructor), and any type with a reserved constructor tag (0xFFF0 and
-//     above: Json, SeqDict, Dict nodes).
+// `Structural.equal` defines the answer. A generated method must give the same one
+// for every pair of values, and is only a faster way to it. It works like this:
 //
-// A constructor type whose inline body would pass about 250 bytecode bytes has one helper
-// eq$<id>$<tag> per constructor with fields, so every hot method stays under HotSpot's 325-byte
-// inlining limit.
+//   * An object is equal to itself, even if it holds a NaN.
+//   * If both objects are instances of the class that the type's layout gives
+//     (EcoToJvmShapes.h), the fields are compared. An object of a subclass, such as
+//     one with a hash slot, is an instance too. For a constructor the two tags must
+//     also be equal and belong to a constructor of the type that has fields. If the
+//     tags differ and neither is above the type's largest, the values are unequal.
+//   * Any other pair is passed to `Structural.equal`. Examples are a constructor
+//     without fields, which is a constant, and an object that a kernel built in
+//     another class.
+//   * An Int or Char field is compared as a number, and a Float field by IEEE 754,
+//     so that NaN is unequal to itself.
+//   * An object field is compared according to its type: a String by `Rt.stringEq`,
+//     a type that has a method by that method, and most others by
+//     `Structural.equal`. A field whose type is a type variable may hold a boxed
+//     Float. It is compared by a helper method, `slot$`, because two boxed Floats
+//     in a field are compared by IEEE 754 even if they are one object.
+//   * A list is compared in a loop over its cells. The loop ends when both lists
+//     reach the same object or two heads differ. Otherwise the rest of the
+//     comparison is passed to `Structural.equal` at a node that is not a cell of
+//     the element's class, and at a chunk view whose run goes on after the view's
+//     own element. A chunk view is a node that stands for a run of elements in an
+//     array (runtime/jvm/src/eco/runtime/ListChunk.java).
+//
+// Not every type gets a method. A type that contains itself, directly or through
+// other types that would have methods, gets none, so generated methods never call
+// each other in a cycle and the depth of their calls does not grow with the data.
+// The tail of a list does not count as something the list contains.
+//
+// There is also no method for:
+//
+//   * a primitive type, a function type or a type variable;
+//   * the empty record, a custom type whose constructors have no fields, and a
+//     type with a layout too wide to have a class of its own;
+//   * a type that the compiler does not represent with an object of its own for
+//     every constructor that has fields. These are the kinds `TKWrapper`,
+//     `TKNullable` and `TKTagged` of the type table, which are described in
+//     compiler/src/Compiler/GenerateMlir/TypeTable.elm;
+//   * a type that the type table marks as one that needs special treatment, such
+//     as `Dict`, `Set` and `Array`, except `Maybe`;
+//   * a type with a constructor whose name ends in `_elm_builtin`, or whose tag is
+//     0xFFF0 or above, a range reserved for values that the kernels know.
+//
+// The JVM's compiler inlines only methods of limited size. If a type has at least
+// two constructors with fields and its method is likely to be too long, the
+// comparison of each such constructor's fields moves to a helper method,
+// `eq$<type id>$<tag>`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -51,39 +85,58 @@
 
 namespace eco::jvm::equality {
 
-// How an eco.value.eq is lowered.
+/// How an `eco.value.eq` is lowered.
 enum class SiteKind {
-    Generic, // Rt.valueEq
-    String,  // Rt.stringEq
-    Method,  // <pkg>Eq.eq$<id>
+    Generic, ///< By a call of `Rt.valueEq`, which calls `Structural.equal`.
+    String,  ///< By a call of `Rt.stringEq`.
+    Method,  ///< By a call of the type's generated method.
 };
 
+/// The decision how each `eco.value.eq` of one module is lowered, together with the methods that this calls for.
+///
+/// A new plan is empty: every type is lowered as `Generic`. Call `build` once, before any other member is used. Then
+/// ask `site` about each operation, and call `emitClass` so that the methods exist in the program. The plan refers to
+/// nothing in the module after `build`.
 class EqPlan {
 public:
+    /// Creates an empty plan.
     EqPlan();
     ~EqPlan();
     EqPlan(const EqPlan &) = delete;
     EqPlan &operator=(const EqPlan &) = delete;
 
-    // Reads the module's eco.type_table and every eco.value.eq's type_id; `shape_keys` are the
-    // module's generated layout keys (shapes::collectLayoutKeys). Never fails: whatever it does not
-    // understand is lowered generically.
+    /// Makes the plan for `module`. `package` is put as it stands before the class name `Eq`, so it should end in a
+    /// slash. `shape_keys` must be what `shapes::collectLayoutKeys` returns for the module.
+    ///
+    /// Each `type_id` must already be an index into the type table. Type descriptors and type keys (EcoTypeKeys.h) must
+    /// have been replaced before. No error is reported. A type is lowered as `Generic` if the table does not have it,
+    /// or does not have all of its fields or constructors.
     void build(mlir::ModuleOp module, const std::string &package, const std::vector<std::string> &shape_keys);
 
-    // The lowering of an eco.value.eq with `type_id` = id.
+    /// Returns how to lower an `eco.value.eq` whose `type_id` is `id`. An operation without a `type_id` must be
+    /// lowered as `Generic`.
     SiteKind site(int64_t id) const;
-    // The class holding the methods.
+    /// Returns the internal name of the class that holds the methods. It is empty before `build`. The class exists only
+    /// if there is a method to put in it. The reference is valid as long as the plan.
     const std::string &className() const { return cls; }
-    // "eq$<id>".
+    /// Returns the name of the method for the type `id`. The method exists only if `site(id)` is `Method`.
     static std::string methodName(int64_t id);
+    /// The descriptor of every generated method: it takes two objects and returns whether they are equal.
     static constexpr const char *Desc = "(Ljava/lang/Object;Ljava/lang/Object;)Z";
 
-    // Emits the class (nothing when no method is needed). Returns "" or an error.
+    /// Generates the class with the methods, or nothing if no type has one. Returns an empty string, or a message that
+    /// names the class or method if it fails.
+    ///
+    /// The methods refer to the classes of the layouts in `shape_keys`, which must be generated too.
     std::string emitClass(ModuleBuilder &builder) const;
 
-    // "eq: <n> sites typed (<m> methods, <s> String, <g> generic)" for --method-stats.
+    /// Returns a line of statistics: how many `eco.value.eq` the module has, how many of those with a `type_id` are
+    /// lowered in each way, how many have no `type_id`, and how many types have a method. It starts with `; `, so that
+    /// it can follow other text. It is empty if no `eco.value.eq` has a `type_id`.
     std::string statsText() const;
 
+    /// The plan's data, with the functions that work it out and those that generate the methods. It is defined in the
+    /// source file.
     struct Impl;
 
 private:

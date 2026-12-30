@@ -195,9 +195,14 @@ endif()
 # the dependency explicitly guards against stale ninja depfiles after .td edits.
 set_source_files_properties(
     Passes/RCElimination.cpp
+    Passes/EcoDensifyTypeIds.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp
+    Passes/EcoListFusion.cpp
+    Passes/EcoOwnerTokens.cpp
+    Passes/EcoScopes.cpp
+    Passes/EcoStackObjects.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
@@ -240,9 +245,14 @@ set(ECO_ECOPASSES_MLIR_LIBS
 
 add_mlir_library(EcoPasses
     Passes/RCElimination.cpp
+    Passes/EcoDensifyTypeIds.cpp
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp
+    Passes/EcoListFusion.cpp
+    Passes/EcoOwnerTokens.cpp
+    Passes/EcoScopes.cpp
+    Passes/EcoStackObjects.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
@@ -255,6 +265,8 @@ add_mlir_library(EcoPasses
     Passes/EcoGcFreePropagation.cpp
     Passes/EcoReachability.cpp
     Passes/EcoSymbolGraph.cpp
+    Passes/EcoSymbolScan.cpp
+    Passes/EcoDeferredBodies.cpp
     Passes/UndefinedFunction.cpp
     Passes/CheckEcoClosureCaptures.cpp
     # GC preparation pass (root sets, allocation grouping)
@@ -352,6 +364,9 @@ add_llvm_executable(ecoc
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
@@ -477,6 +492,9 @@ add_mlir_library(EcoRunner
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
@@ -603,6 +621,9 @@ add_library(EcoRuntimeStatic STATIC
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
@@ -833,6 +854,7 @@ endif()
 
 add_library(EcoProgramLoader STATIC
     ../jit/EcoProgramLoader.cpp
+    EcoProgramParts.cpp  # Here and not in EcoNativeDriverStatic, because eco make never lowers in parts (CGEN_120).
     ../jit/CodeSlab.cpp
     ../jit/EcoUnitScheduler.cpp
     ../jit/EcoStubBlock.cpp
@@ -850,6 +872,7 @@ add_library(EcoProgramLoader STATIC
     ../jit/EcoJitTls.cpp
     ../jit/EcoUnitDigest.cpp
     ../jit/EcoUnitLoweringKey.cpp
+    ../jit/EcoProgramCompare.cpp
     ../jit/EcoProgramItems.cpp
     ../jit/EcoProgramStore.cpp
     ../jit/EcoProgramModuleLoad.cpp
@@ -1741,7 +1764,7 @@ target_include_directories(eco-native-lower-check PRIVATE
 target_include_directories(eco-native-lower-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../jit)
 target_link_libraries(eco-native-lower-check PRIVATE EcoNativeDriverStatic)
 target_sources(eco-native-lower-check PRIVATE ../jit/EcoStubBlock.cpp ../jit/CodeSlab.cpp
-    ../jit/EcoProgramItems.cpp)
+    ../jit/EcoProgramItems.cpp ../jit/EcoProgramCompare.cpp EcoProgramParts.cpp)
 target_link_libraries(eco-native-lower-check PRIVATE MLIRBytecodeWriter MLIRBytecodeReader)
 target_compile_features(eco-native-lower-check PRIVATE cxx_std_20)
 

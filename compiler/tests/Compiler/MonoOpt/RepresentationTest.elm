@@ -1,22 +1,21 @@
 module Compiler.MonoOpt.RepresentationTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.Representation`, the one-loop node rewrite of
-the representation passes (plans/constructor-representation-levels.md §13,
-R3).
+{-| Two passes change how custom types are represented. _Erasure_
+(`Compiler.MonoOpt.EraseWrappers`) replaces a type that only wraps another by the type inside, and
+`Compiler.MonoOpt.NullableMaybe` holds `Just x` as `x`. `Compiler.MonoOpt.Representation` does both
+in one walk over each node. If the shared walk did not come to the same result as one pass after
+the other, a node could read a value in a form that no other node builds.
 
-The tests establish, on a program with a wrapper inside a `Maybe` (`type W = W
-{ n : Int }`, a `case` on `Just (W r)`, built with `Just (W ...)` and
-`Nothing`):
+The fixture has a wrapper inside a `Maybe`: `type W = W { n : Int }`, and a `case` on `Just (W r)`.
+The tests establish:
 
-  - `Representation.run` with the erasure plan and the nullable choice gives
-    the same nodes, the same nullable table and the same counts as
-    `EraseWrappers.erase` followed by `NullableMaybe.run` on the erased graph;
-  - it erases `W`, makes the `Maybe` nullable and rewrites at least one
-    decision-tree test, so the comparison is not between two graphs left
-    alone;
-  - a function that mentions neither an erased nor a nullable type (`inc :
-    Int -> Int`) is not visited (R4), and every node the loop does not visit
-    is returned as the same value.
+  - `Representation.run` gives the same nodes, call edges and next lambda index, the same nullable
+    types and the same statistics as erasure followed by `NullableMaybe.run` on the erased graph.
+    It erases one constructor, makes one type nullable and rewrites at least one test, so the
+    comparison is not between two unchanged graphs.
+  - `EraseWrappers.rewriteNodes`, the walk itself, run for the erasure alone, does not visit
+    `inc : Int -> Int`, which mentions no erased type. The nodes it does not visit come back equal
+    to what they were.
 
 -}
 
@@ -42,11 +41,11 @@ import Compiler.AST.SourceBuilder
 import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.Representation as Representation
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Expect
 import Hash
 import Set
@@ -54,6 +53,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The comparison of the two ways, and the test of which nodes are visited.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.Representation"
@@ -66,36 +67,30 @@ suite =
                     Ok { globalTypeEnv, monoGraph } ->
                         let
                             kv =
-                                KernelVisible.compute globalTypeEnv monoGraph
-
-                            meets =
-                                RepresentationMeets.collect monoGraph
+                                visibleTypes globalTypeEnv monoGraph
 
                             opts =
-                                { allowUnboxed = False, meetsOk = identity, meets = meets }
+                                { allowUnboxed = False }
 
                             nullOpts =
                                 { userTypes = False }
 
                             -- Two passes, one after the other.
-                            ( erased, eraseStats1, e ) =
-                                EraseWrappers.eraseKeeping opts kv monoGraph
+                            ( erased, eraseStats1 ) =
+                                EraseWrappers.erase opts kv monoGraph
 
                             kvErased =
-                                EraseWrappers.translateKv e kv
-
-                            meetsErased =
-                                RepresentationMeets.translate (EraseWrappers.eraseType e) meets
+                                visibleTypes globalTypeEnv erased
 
                             ( Mono.MonoGraph sequential, nullStats1 ) =
-                                NullableMaybe.run nullOpts kvErased meetsErased erased
+                                NullableMaybe.run nullOpts kvErased erased
 
                             -- One loop.
                             plan =
                                 EraseWrappers.plan opts kv monoGraph
 
                             ( Mono.MonoGraph fused, eraseStats2, nullStats2 ) =
-                                Representation.run plan (Just (NullableMaybe.choose nullOpts kvErased meetsErased plan.ctorShapes)) monoGraph
+                                Representation.run plan (Just (NullableMaybe.choose nullOpts kvErased plan.ctorShapes)) monoGraph
 
                             nullableKeys g =
                                 Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) [] g.repr.nullable
@@ -121,13 +116,10 @@ suite =
                     Ok { globalTypeEnv, monoGraph } ->
                         let
                             kv =
-                                KernelVisible.compute globalTypeEnv monoGraph
-
-                            meets =
-                                RepresentationMeets.collect monoGraph
+                                visibleTypes globalTypeEnv monoGraph
 
                             plan =
-                                EraseWrappers.plan { allowUnboxed = False, meetsOk = identity, meets = meets } kv monoGraph
+                                EraseWrappers.plan { allowUnboxed = False } kv monoGraph
 
                             rewritten =
                                 EraseWrappers.rewriteNodes plan (\_ -> False) (\x _ -> ( Nothing, x )) () monoGraph
@@ -135,7 +127,7 @@ suite =
                             (Mono.MonoGraph g) =
                                 monoGraph
 
-                            -- The SpecIds of the defined functions whose type is `Int -> Int`: `inc`.
+                            -- The SpecIds of the functions defined with type `Int -> Int`: `inc`.
                             incSpecs =
                                 Array.toIndexedList g.nodes
                                     |> List.filterMap
@@ -169,8 +161,35 @@ suite =
         ]
 
 
-{-| `type W = W { n : Int }`, `get : Maybe W -> Int` (a case on `Just (W r)`),
-`inc : Int -> Int`, `testValue = get (Just (W { n = 1 })) + inc 2`.
+{-| Returns the kernel-visible types of a graph.
+-}
+visibleTypes : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KernelVisible.KvSet
+visibleTypes typeEnv (Mono.MonoGraph g) =
+    KernelVisible.ofShapes typeEnv g.ctorShapes
+
+
+{-| The fixture:
+
+    type W
+        = W { n : Int }
+
+    get : Maybe W -> Int
+    get m =
+        case m of
+            Just (W r) ->
+                r.n
+
+            _ ->
+                0
+
+    inc : Int -> Int
+    inc x =
+        x + 1
+
+    testValue : Int
+    testValue =
+        get (Just (W { n = 1 })) + inc 2
+
 -}
 program : Src.Module
 program =

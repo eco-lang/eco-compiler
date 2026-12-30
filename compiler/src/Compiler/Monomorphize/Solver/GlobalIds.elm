@@ -5,19 +5,17 @@ module Compiler.Monomorphize.Solver.GlobalIds exposing
     , mint
     )
 
-{-| Dense integer ids for the globals of one solver run, so that the run's
-per-global tables can be `Array`s indexed by id instead of maps keyed by a
-global or by its comparable String.
+{-| The solver keeps tables with an entry per global, and this module numbers the
+globals so that such a table can be an `Array` indexed by number instead of a map
+keyed by the global.
 
-An id is a global's position in `globals`. `fromSorted` numbers a list of
-globals from 0 in list order; the solver seeds it with the program's globals in
-sorted order (`TOpt.toComparableGlobal`), so a seeded global's id is its rank in
-that order, the same on both backends. `mint` gives a global not yet numbered
-the next id.
+The number is the global's _id_. Ids are dense: they count up from 0 without gaps,
+in the order in which globals are first numbered. `fromSorted` numbers a list of
+globals, and `mint` gives a global not yet numbered the next id.
 
-Ids live in memory for one run only. They are never written to an artifact and
-must never reach the compiler's output: a `TOpt.Global` does not carry its id,
-and a table indexed by id is read by id, never emitted in id order.
+An id therefore depends on the order of numbering: two `GlobalIds` built apart can
+give one global different ids. Code that lets an id decide something in the
+compiler's output makes the output depend on that order.
 
 
 # Ids
@@ -46,9 +44,12 @@ import Compiler.IR.Mono as Mono
 import Kv exposing (Kv)
 
 
-{-| The numbered globals. `byGlobal` maps each global to its id and `globals`
-holds the global at the index of each id, so the ids are exactly
-`0 .. Array.length globals - 1`.
+{-| The numbered globals. `byGlobal` maps a global to its id, and `globals` holds
+at each id's index the global with that id.
+
+The two fields must agree, which the functions here see to and the type does not
+enforce.
+
 -}
 type alias GlobalIds =
     { byGlobal : Kv Mono.Global Int
@@ -64,7 +65,11 @@ empty =
 
 
 {-| Numbers `globals` from 0 in list order. A global listed again keeps the id
-of its first occurrence, so the ids stay dense.
+of its first occurrence and uses up no other.
+
+The list is neither sorted nor checked here. If it is sorted, the ids follow
+sorted order.
+
 -}
 fromSorted : List Mono.Global -> GlobalIds
 fromSorted globals =
@@ -85,7 +90,8 @@ globalAt id ids =
     Array.get id ids.globals
 
 
-{-| How many globals are numbered: one more than the largest id.
+{-| Returns how many globals are numbered, which is also the next id `mint` will
+give.
 -}
 size : GlobalIds -> Int
 size ids =

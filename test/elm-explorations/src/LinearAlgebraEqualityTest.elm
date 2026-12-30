@@ -1,10 +1,13 @@
 module LinearAlgebraEqualityTest exposing (main)
 
-{-| `==` and `/=` on elm-explorations/linear-algebra values, which Elm compares element by element
-(`_Utils_eqHelp` walks a `Float64Array`'s indices with `===`): equal vectors built separately are
-equal, unequal ones are not, a vector holding NaN equals itself only when it is the same value (bound
-to one name), and -0 equals 0. Also inside tuples, lists, records and `Maybe`. The expected output
-is stock Elm's.
+{-| `==` and `/=` on elm-explorations/linear-algebra values compare them element by element, as
+Elm does by walking a `Float64Array`'s indices with `===`. Comparing them by identity or by their
+bits would give wrong answers for separately built vectors, NaN and -0.
+
+Equal values built separately are equal and unequal ones are not. A vector holding NaN equals
+itself when both sides are the same value (bound to one name), but not an equal copy. -0 equals 0.
+Vectors are also compared inside tuples, lists and records, and matrices inside `Maybe`. The
+expected output is stock Elm's.
 
 -}
 
@@ -39,6 +42,8 @@ import Math.Vector3 as V3 exposing (Vec3, vec3)
 import Math.Vector4 as V4 exposing (vec4)
 
 
+{-| A NaN element, which is not equal to itself.
+-}
 nan : Float
 nan =
     0 / 0
@@ -53,6 +58,8 @@ main =
         }
 
 
+{-| Logs the result of each comparison that the expected output lists.
+-}
 report : ()
 report =
     let

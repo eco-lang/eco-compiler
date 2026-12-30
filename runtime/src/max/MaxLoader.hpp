@@ -1,17 +1,16 @@
-/// \file MaxLoader.hpp
-/// Loads Modular MAX's engine library (libmax) into the process on first use.
-///
-/// eco does not link libmax: the library is about 300 MB with its kernel packages, comes from the
-/// `max` Python wheel that deps/max/ pins (installed by uv), and exists only for Linux glibc and
-/// macOS arm64. eco loads it with dlopen when something first asks for it, so a program that
-/// never uses MAX neither needs nor loads it, and builds without MAX link exactly as before.
-///
-/// Every C API function eco calls is listed once, in ECO_MAX_FUNCTIONS; the loader resolves all of
-/// them and refuses a library that lacks any, so a MAX upgrade that renames or drops one fails at
-/// load time with the function's name, not at the first call.
-///
-/// Before handing a module to MAX, check it with eco::max::verifyModule (MaxVerify.hpp):
-/// M_compileModelSync crashes on input it cannot parse instead of reporting an error.
+// Lets eco use Modular MAX, an engine that compiles and runs tensor graphs, without linking its library.
+//
+// The engine library, libmax, is large and comes separately, inside an installed `max` Python wheel. So it is an
+// optional part, found at run time: `load` opens it when it is first asked to, and a program that never calls `load`
+// neither needs the library nor opens it. MAX's C headers are still needed to compile this file.
+//
+// Without a linker to match names, eco keeps its own list of MAX functions, `ECO_MAX_FUNCTIONS`. `load` looks up the
+// whole list at once and refuses a library that lacks any of them. A MAX release that renamed or dropped one is
+// therefore reported when it is loaded, with the function's name, and not at the first call. `Api` is the table of the
+// functions found.
+//
+// A module should be checked with `eco::max::verifyModule` (MaxVerify.hpp) before it is given to `M_compileModelSync`,
+// which may crash the process on input that it cannot read.
 #pragma once
 
 #include "max/c/common.h"
@@ -26,7 +25,10 @@
 
 namespace eco::max {
 
-/// The C API functions eco uses. Add one here (and only here) to use it.
+/// Expands to `X(name)` for each function of MAX's C API that `Api` offers.
+///
+/// `X` must be a macro that takes the function's name. To offer another function, add it to this list: the members of
+/// `Api` and the lookup in `load` are both generated from it. A MAX header included above must declare the function.
 #define ECO_MAX_FUNCTIONS(X)                                                                      \
     X(M_version)                                                                                  \
     X(M_newStatus)                                                                                \
@@ -58,32 +60,46 @@ namespace eco::max {
     X(M_getTensorData)                                                                            \
     X(M_freeTensor)
 
-/// One function pointer per entry of ECO_MAX_FUNCTIONS, typed from MAX's own declarations.
+/// The functions of a loaded MAX library, one pointer for each entry of `ECO_MAX_FUNCTIONS`.
+///
+/// Each member has the name and the type of the function in MAX's headers. The members of a newly made `Api` are null;
+/// in the one that `load` returns, none is.
 struct Api {
+/// Declares the member of `Api` for the function `name`.
 #define ECO_MAX_API_MEMBER(name) decltype(&::name) name = nullptr;
     ECO_MAX_FUNCTIONS(ECO_MAX_API_MEMBER)
 #undef ECO_MAX_API_MEMBER
 };
 
-/// Where MAX is and which version eco expects.
+/// Which MAX library to load: where it is installed, and the version it must have.
 struct LoadOptions {
-    /// The `modular` directory of the installed wheel (site-packages/modular): it holds
-    /// lib/libmax.so (lib/libmax.dylib on macOS) and lib/mojo, the kernel packages.
+    /// The `modular` directory of the installed wheel (site-packages/modular). It must hold the library, as
+    /// lib/libmax.dylib on macOS and lib/libmax.so elsewhere. `load` fails if this is empty.
     std::filesystem::path packageRoot;
-    /// The MAX version eco was built against (deps/versions.env MAX_VERSION). A library reporting
-    /// another version is refused. Empty skips the check.
+    /// The version the library must report, normally the one eco was built against. The text must match exactly. Empty
+    /// accepts any version.
     std::string expectedVersion;
 };
 
-/// Loads libmax once per process and returns its functions, or nullptr with `error` set. Later
-/// calls return the first result (and the first error), whatever their options. Thread-safe.
+/// Loads the MAX library that `options` describes and returns its functions, or returns null and sets `error` to the
+/// reason.
 ///
-/// Before loading, it sets the variables libmax reads at start-up, keeping any the user has set:
-///   - MODULAR_MAX_PACKAGE_ROOT, MODULAR_MOJO_MAX_PACKAGE_ROOT: packageRoot;
-///   - MODULAR_MOJO_MAX_IMPORT_PATH: packageRoot/lib/mojo;
-///   - MODULAR_TELEMETRY_ENABLED=0: MAX sends telemetry by default; eco opts out unless asked;
-///   - MODULAR_THREAD_BUSY_WAIT_US and MODULAR_RUNTIME_THREAD_BUSY_WAIT_TIME_US: MAX aborts when
-///     they differ, so when only one is set the other is given the same value.
+/// Loading is attempted once per process. Later calls give the first call's result, or its error, and ignore their own
+/// `options`. The exception is an attempt that ended in a C++ exception, such as `std::bad_alloc`: the next call tries
+/// again. On success `error` is left as it was. The library is never unloaded, so the returned table and the functions
+/// in it can be used until the process exits.
+///
+/// Several threads may call this at once; the others wait while one loads. The call that loads also writes environment
+/// variables, so no other thread may be reading or changing the environment by other means at that time.
+///
+/// If the library file exists, these variables are dealt with before it is opened, for MAX to read. Any that are set
+/// stay set even if loading then fails. A variable that already has a value, even an empty one, keeps it. A failure to
+/// set one is not reported.
+///   - `MODULAR_MAX_PACKAGE_ROOT` and `MODULAR_MOJO_MAX_PACKAGE_ROOT` are set to `packageRoot`.
+///   - `MODULAR_MOJO_MAX_IMPORT_PATH` is set to lib/mojo in `packageRoot`, where MAX's kernel packages are.
+///   - `MODULAR_TELEMETRY_ENABLED` is set to 0, to turn off telemetry, which MAX is assumed to send by default.
+///   - `MODULAR_THREAD_BUSY_WAIT_US` and `MODULAR_RUNTIME_THREAD_BUSY_WAIT_TIME_US` are assumed to make MAX abort when
+///     they differ. If just one is set, the other is given its value. Otherwise both are left alone.
 const Api *load(const LoadOptions &options, std::string &error);
 
 } // namespace eco::max

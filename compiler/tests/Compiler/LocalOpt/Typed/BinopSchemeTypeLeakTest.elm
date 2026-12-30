@@ -59,6 +59,7 @@ import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.PreMono.AliasForward as AliasForward
+import Compiler.PreMono.AssignMVarIdsHelpers as AssignMVarIdsHelpers
 import Compiler.PreMono.EntryPrep as EntryPrep
 import Data.Map
 import Data.Set
@@ -105,12 +106,12 @@ suite =
                                 artifacts.canonical
 
                             assigned =
-                                EntryPrep.assignIn ( False, False ) canonical.name "main" (withMulAlias artifacts.globalGraph)
+                                EntryPrep.assignIn ( False, False ) canonical.name "main" (AssignMVarIdsHelpers.decodedGraph (withMulAlias artifacts.globalGraph))
 
                             ( forwardedGraph, forwardedState, _ ) =
                                 AliasForward.run Config.default.inline assigned.mvarState assigned.graph
                         in
-                        case Monomorphize.monomorphizeWithLimitsAssigned Config.defaultLimits "main" artifacts.globalTypeEnv { assigned | graph = forwardedGraph, mvarState = forwardedState } of
+                        case Monomorphize.monomorphizeWithLimitsAssigned False Config.defaultLimits "main" artifacts.globalTypeEnv { assigned | graph = forwardedGraph, mvarState = forwardedState } of
                             Err msg ->
                                 Expect.fail msg
 
@@ -275,7 +276,7 @@ children expr =
         TOpt.TrackedFunction _ _ body _ ->
             [ body ]
 
-        TOpt.Let _ body _ ->
+        TOpt.Let _ _ body _ ->
             [ body ]
 
         TOpt.If branches final _ ->

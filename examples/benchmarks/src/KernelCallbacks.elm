@@ -1,23 +1,28 @@
 module KernelCallbacks exposing (bench)
 
-{-| Library functions that call a small function once per element, over `n` elements:
-`List.sortBy` on a record field, `Array.initialize`, `Array.map` and `Array.foldl`, and
-`List.map2`. Each function is a one-liner, so the work is the call of it from the library.
-
-Checked at every size: the sorted keys are `0 .. n-1` (the keys are a permutation when `n` is
-not a multiple of 7919), the array sums are `n(n-1)/2` and twice that, and the `List.map2`
-products are summed again with `List.foldl`. The closed form halves the even factor first,
-because `//` on the official compiler's JavaScript truncates to 32 bits.
-
+{-| Times library functions that call a function given to them: `List.sortBy` on a record field,
+`Array.initialize`, `Array.map`, `Array.foldl` and `List.map2`. The functions given do one small
+operation each or none, so that the cost of calling them shows.
 -}
 
 import Array
 
 
+{-| An element of the list to sort. `key` is what it is sorted by, and `payload` is its position
+before the sort, which no check reads.
+-}
 type alias Item =
     { key : Int, payload : Int }
 
 
+{-| Runs each of these library functions over `n` elements and returns whether every check passed.
+
+The sorted keys must be `0 .. n-1`. They start as a permutation of those numbers unless `n` is a
+multiple of 7919, so at a positive multiple the check fails. The two array sums must be
+`n(n-1)/2` and twice that. The sum of the `List.map2` products must equal the same sum made with
+`List.foldl` alone.
+
+-}
 bench : Int -> Bool
 bench n =
     let
@@ -46,6 +51,7 @@ bench n =
         squares =
             List.sum (List.map2 (\a b -> a * b) xs xs)
 
+        -- The even factor is halved first: `//` truncates its result to 32 bits in JavaScript.
         pairs =
             if modBy 2 n == 0 then
                 (n // 2) * (n - 1)

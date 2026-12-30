@@ -1,0 +1,458 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Config.elm src/Compiler/Config.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Config.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Config.elm	2026-12-27 17:15:41.222395535 +0000
+@@ -676,7 +676,7 @@
+ defaultLss : LssConfig
+ defaultLss =
+     { enabled = True
+-    , maxSetSize = 0
++    , maxSetSize = 1
+     , maxSpecsPerGlobal = 0
+     , report = False
+     , qCensus = False
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Core/TypeIds.elm src/Compiler/Core/TypeIds.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Core/TypeIds.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Core/TypeIds.elm	2026-12-27 17:15:41.202394244 +0000
+@@ -1,5 +1,5 @@
+ module Compiler.Core.TypeIds exposing
+-    ( MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
++    ( MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+     , ArrowPh, ArrowId, firstArrowId, ArrowSlot(..)
+     )
+ 
+@@ -31,7 +31,7 @@
+ `Can.TLambda`, because what identity an arrow has depends on how far the
+ compiler has got.
+ 
+-@docs MVarPh, MVarId, firstMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
++@docs MVarPh, MVarId, firstMVarId, boxedMVarId, paramMVarId, LamPh, SrcLambdaId, firstSrcLambdaId
+ @docs ArrowPh, ArrowId, firstArrowId, ArrowSlot
+ 
+ -}
+@@ -62,6 +62,15 @@
+     Id.first
+ 
+ 
++{-| The id that stands for any boxed type variable in keys and in stored types,
++where the variable's own id says nothing. No supply reaches it, so no variable
++of the program has it and no table of the program's variables has an entry for it.
++-}
++boxedMVarId : MVarId
++boxedMVarId =
++    Id.fromComparable -1
++
++
+ {-| The first of a range of ids below `firstMVarId`, which a supply starting at
+ `firstMVarId` never reaches. `Compiler.Monomorphize.Analysis` numbers the
+ parameters of a union from here, so that a parameter's id is not also the id of
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm src/Compiler/GenerateMlir/Expr.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/Expr.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/GenerateMlir/Expr.elm	2026-12-27 17:15:41.210394761 +0000
+@@ -1960,7 +1960,7 @@
+     case func of
+         Mono.MonoCall region ((Mono.MonoVarKernel _ _ home name _) as kernel) kernelArgs resultType callInfo ->
+             if KernelAbi.selectsByResult home name && Types.isUnboxable (Types.monoTypeToAbi resultType) then
+-                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue) callInfo)
++                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue) callInfo)
+ 
+             else
+                 generateExpr ctx func
+diff -ru /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/UnitRecord.elm src/Compiler/GenerateMlir/UnitRecord.elm
+--- /tmp/ic/tree/compiler/src/Compiler/GenerateMlir/UnitRecord.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/GenerateMlir/UnitRecord.elm	2026-12-27 17:15:41.202394244 +0000
+@@ -12,7 +12,7 @@
+ under a key can be compared with one just made. So a type is written without two
+ parts that can differ between builds. The lambda set of a function type is read
+ back as `Mono.topLegacy`, and the id of a type variable as
+-`TypeIds.firstMVarId`. `Compiler.GenerateMlir.Context.typeInfosResolved` says why
++`TypeIds.boxedMVarId`. `Compiler.GenerateMlir.Context.typeInfosResolved` says why
+ the readers of a registered type do not need them.
+ 
+ @docs UnitRecord, encode, decode
+@@ -375,10 +375,10 @@
+                         BD.succeed Mono.MUnit
+ 
+                     6 ->
+-                        BD.succeed (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue)
++                        BD.succeed (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue)
+ 
+                     7 ->
+-                        BD.succeed (Mono.MVar TypeIds.firstMVarId Mono.CNumber)
++                        BD.succeed (Mono.MVar TypeIds.boxedMVarId Mono.CNumber)
+ 
+                     8 ->
+                         BD.map Mono.mList ref
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm src/Compiler/IR/Mono.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Mono.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Mono.elm	2026-12-27 17:15:41.210394761 +0000
+@@ -838,7 +838,7 @@
+ 
+ {-| Returns the layout key of a type, as a `Hashed` value: the type with
+ every arrow annotation replaced by `keyTop`, every `MVar _ CNumber` by `MInt`
+-and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with the smart
++and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with the smart
+ constructors. Two types have `==` layout keys exactly when `eqKeyLayout` holds
+ between them. A type that is already its own key is not rebuilt.
+ -}
+@@ -854,7 +854,7 @@
+ 
+ {-| Returns the spec key of a type, as a `Hashed` value: the type with every
+ ⊤ given the provenance code of `keyTop`, every `MVar _ CNumber` replaced by
+-`MInt` and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with
++`MInt` and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with
+ the smart constructors; `LVar` and `LSet` annotations are kept.
+ 
+ A type with an `LPartial` arrow anywhere is its own key, unnormalized, because
+@@ -886,11 +886,11 @@
+                     KeyChanged MInt
+ 
+                 CEcoValue ->
+-                    if id == TypeIds.firstMVarId then
++                    if id == TypeIds.boxedMVarId then
+                         KeySame
+ 
+                     else
+-                        KeyChanged (MVar TypeIds.firstMVarId CEcoValue)
++                        KeyChanged (MVar TypeIds.boxedMVarId CEcoValue)
+ 
+         MList x ->
+             case normKey annoSensitive (Hash.value x) of
+@@ -3741,7 +3741,7 @@
+ -}
+ portLeafValueType : MonoType
+ portLeafValueType =
+-    MVar TypeIds.firstMVarId CEcoValue
++    MVar TypeIds.boxedMVarId CEcoValue
+ 
+ 
+ {-| Returns the flags type of a `main` of type `mainType` when that is a
+@@ -4222,7 +4222,7 @@
+ representatives keep apart.
+ 
+ It makes the merges the string makes and no others: `MVar _ CNumber` becomes
+-`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.firstMVarId`; every ⊤
++`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.boxedMVarId`; every ⊤
+ becomes `topWiden`; and `LPartial xs` becomes `LSet xs`. A type needing none of
+ them is returned as it is, so it keeps its hash slot; a
+ composite that is rebuilt is built with the smart constructors, and its
+@@ -4250,11 +4250,11 @@
+                     Just MInt
+ 
+                 CEcoValue ->
+-                    if id == TypeIds.firstMVarId then
++                    if id == TypeIds.boxedMVarId then
+                         Nothing
+ 
+                     else
+-                        Just (MVar TypeIds.firstMVarId CEcoValue)
++                        Just (MVar TypeIds.boxedMVarId CEcoValue)
+ 
+         MList inner ->
+             Maybe.map mList (specKeyTypeChanged (Hash.value inner))
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Typed/FreeLocals.elm src/Compiler/IR/Typed/FreeLocals.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Typed/FreeLocals.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Typed/FreeLocals.elm	2026-12-27 17:15:41.226395793 +0000
+@@ -111,8 +111,11 @@
+ name that starts with `_` adds no step to the path. No name in Elm source does;
+ `_v3`, which the compiler makes, is one that does.
+ 
++A lambda that is an argument of a call has the call's function and the argument's
++index before its `k`, and the lambdas inside it have both in their path.
++
+ `k` is the lambda's position, from 0, among the holder's lambdas with an id and
+-the same path, a lambda coming before those inside it and the parts of an
++the same path and place, a lambda coming before those inside it and the parts of an
+ expression in the order of `children`. So if a holder has one definition
+ `let go x = ...`, inside no other `let` definition and a `Def`, its function is
+ `#go:0`, and a lambda in its body that no inner definition encloses is `#go:1`
+@@ -171,32 +174,71 @@
+ -}
+ holdersOf : String -> List (TOpt.Expr TypeIds.MVarId) -> CoreDict.Dict Int String -> CoreDict.Dict Int String
+ holdersOf prefix exprs acc =
+-    Tuple.second (List.foldl (holderExpr prefix "") ( CoreDict.empty, acc ) exprs)
++    Tuple.second (List.foldl (holderExpr prefix "" "") ( CoreDict.empty, acc ) exprs)
++
++
++{-| Returns what the function of a call is called in the name of a lambda passed to
++it: its module and name, or its own name for a local. Anything else gives `?`.
++-}
++calleeText : TOpt.Expr TypeIds.MVarId -> String
++calleeText func =
++    case func of
++        TOpt.VarGlobal _ (TOpt.Global (ModuleName.Canonical _ moduleName) name) _ ->
++            moduleName ++ "." ++ name
++
++        TOpt.VarCycle _ (ModuleName.Canonical _ moduleName) name _ ->
++            moduleName ++ "." ++ name
++
++        TOpt.VarBox _ (TOpt.Global (ModuleName.Canonical _ moduleName) name) _ ->
++            moduleName ++ "." ++ name
++
++        TOpt.VarKernel _ _ home name _ ->
++            home ++ "." ++ name
++
++        TOpt.VarLocal name _ ->
++            name
++
++        TOpt.TrackedVarLocal _ name _ ->
++            name
++
++        _ ->
++            "?"
+ 
+ 
+ {-| Returns the count of lambdas with an id met so far per path, and `acc` with
+ those in `expr`, `expr` included, named in pre-order, `path` being the path of
+ `expr`'s position.
+ -}
+-holderExpr : String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
+-holderExpr prefix path expr ( counts, acc ) =
++holderExpr : String -> String -> String -> TOpt.Expr TypeIds.MVarId -> ( CoreDict.Dict String Int, CoreDict.Dict Int String ) -> ( CoreDict.Dict String Int, CoreDict.Dict Int String )
++holderExpr prefix path role expr ( counts, acc ) =
+     let
++        slot =
++            path ++ ":" ++ role
++
++        k =
++            Maybe.withDefault 0 (CoreDict.get slot counts)
++
+         named lam =
+             let
+                 raw =
+                     Id.toComparable lam
+-
+-                k =
+-                    Maybe.withDefault 0 (CoreDict.get path counts)
+             in
+-            ( CoreDict.insert path (k + 1) counts
++            ( CoreDict.insert slot (k + 1) counts
+             , if CoreDict.member raw acc then
+                 acc
+ 
+               else
+-                CoreDict.insert raw (prefix ++ path ++ ":" ++ String.fromInt k) acc
++                CoreDict.insert raw (prefix ++ slot ++ String.fromInt k) acc
+             )
+ 
++        -- What is inside a lambda that is an argument counts apart from what is beside it.
++        within =
++            if String.isEmpty role then
++                path
++
++            else
++                path ++ "/" ++ role ++ String.fromInt k
++
+         next =
+             case expr of
+                 TOpt.Function (Just lam) _ _ _ ->
+@@ -224,15 +266,31 @@
+                 afterDef =
+                     case def of
+                         TOpt.Def _ n bound _ ->
+-                            holderExpr prefix (inner n) bound next
++                            holderExpr prefix (inner n) "" bound next
+ 
+                         TOpt.TailDef _ n _ loopBody _ _ ->
+-                            holderExpr prefix (inner n) loopBody next
++                            holderExpr prefix (inner n) "" loopBody next
++            in
++            holderExpr prefix path "" body afterDef
++
++        TOpt.Function (Just _) _ body _ ->
++            holderExpr prefix within "" body next
++
++        TOpt.TrackedFunction (Just _) _ body _ ->
++            holderExpr prefix within "" body next
++
++        TOpt.Call _ func args _ ->
++            let
++                callee =
++                    calleeText func
+             in
+-            holderExpr prefix path body afterDef
++            List.foldl
++                (\( i, arg ) st -> holderExpr prefix path (callee ++ "@" ++ String.fromInt i ++ "~") arg st)
++                (holderExpr prefix path "" func next)
++                (List.indexedMap Tuple.pair args)
+ 
+         _ ->
+-            List.foldl (holderExpr prefix path) next (children expr)
++            List.foldl (holderExpr prefix path "") next (children expr)
+ 
+ 
+ 
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-27 17:15:41.222395535 +0000
+@@ -1136,10 +1136,8 @@
+ 
+ {-| The settle passes.
+ 
+-`SettleVarCtorRows` is `settleVarCtorRows`, which fills set variables in constructor
+-rows.
+-
+-`SettleCtorRows` is `settleCtorRows`, which fills ⊤ annotations in constructor rows.
++`WidenCtorRows` is `widenCtorRows`, which gives every constructor row its type without
++lambda sets.
+ 
+ `SettleVarSuccessors` is `settleVarSuccessors`, which fills the results of partially
+ applied members.
+@@ -1148,8 +1146,7 @@
+ 
+ -}
+ type SettlePass
+-    = SettleVarCtorRows
+-    | SettleCtorRows
++    = WidenCtorRows
+     | SettleVarSuccessors
+     | SettleVarLambda
+ 
+@@ -1158,8 +1155,7 @@
+ -}
+ settlePasses : List ( String, SettlePass )
+ settlePasses =
+-    [ ( "settle: set variables in constructor rows", SettleVarCtorRows )
+-    , ( "settle: constructor rows", SettleCtorRows )
++    [ ( "settle: constructor rows", WidenCtorRows )
+     , ( "settle: successors, first", SettleVarSuccessors )
+     , ( "settle: closure results", SettleVarLambda )
+     , ( "settle: successors, second", SettleVarSuccessors )
+@@ -1184,11 +1180,8 @@
+ runSettle : Array (Maybe Contribution.Part) -> Dict.Dict Int String -> SettlePass -> S -> S
+ runSettle parts holders pass s =
+     case pass of
+-        SettleVarCtorRows ->
+-            settleVarCtorRows s
+-
+-        SettleCtorRows ->
+-            settleCtorRows holders s
++        WidenCtorRows ->
++            widenCtorRows s
+ 
+         SettleVarSuccessors ->
+             settleVarSuccessors s
+@@ -1860,6 +1853,36 @@
+             anno
+ 
+ 
++{-| Returns the state with every constructor row of the registry at its type with all
++lambda sets ⊤.
++
++A constructor's code stores its arguments and does not call them, so it is the same
++whatever functions they are. The specs of one constructor that differ only in lambda
++sets then have equal types and are merged, and the symbol of the one that is left says
++nothing about who stores what.
++-}
++widenCtorRows : S -> S
++widenCtorRows s =
++    if not s.env.lss.enabled then
++        s
++
++    else
++        { s
++            | registry =
++                Registry.foldlLive
++                    (\idx key monoType reg ->
++                        case SettleInputs.ctorRowGlobal s key of
++                            Just _ ->
++                                Registry.updateRegistryType idx (Mono.widenSets monoType) reg
++
++                            Nothing ->
++                                reg
++                    )
++                    s.registry
++                    s.registry
++        }
++
++
+ {-| Returns the state with every constructor row of the registry that carries a
+ ⊤ enriched from the other rows of the same constructor. Does nothing with LSS
+ off.
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SpecCodec.elm src/Compiler/Monomorphize/Solver/SpecCodec.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SpecCodec.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/SpecCodec.elm	2026-12-27 17:15:41.206394503 +0000
+@@ -371,7 +371,7 @@
+         done ground ( ( i, t ), sc1 ) =
+             ( i, ground, { sc1 | t = t } )
+     in
+-    if raw == 0 && c == 0 then
++    if raw == Id.toComparable TypeIds.boxedMVarId && c == 0 then
+         done True ( addRow (Row 6 [ 0, 2, 0 ] [] []) sc.t, sc )
+ 
+     else
+@@ -1642,7 +1642,7 @@
+             ( VType Mono.MUnit, s )
+ 
+         ( 6, _, _ ) ->
+-            ( VType (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue), s )
++            ( VType (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue), s )
+ 
+         ( 7, _, _ ) ->
+             composed (types kids |> Maybe.andThen (\ts -> Maybe.map Mono.mList (List.head ts)))
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SpecState.elm src/Compiler/Monomorphize/Solver/SpecState.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-27 08:47:35.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-27 17:15:41.214395019 +0000
+@@ -291,7 +291,7 @@
+ -}
+ formatVersion : Int
+ formatVersion =
+-    2
++    3
+ 
+ 
+ {-| Writes the two parts of a hash as floats. Each part is below 2^52, so a
+@@ -524,19 +524,11 @@
+ 
+ 
+ {-| Returns the text that a file must have as its `entry` to be used. It names the
+-entry module, and says whether the program's type variable 0 is a `number`: that
+-variable also stands for the boxed variables of filing types
+-(`SpecCodec.varRow`), which then have that class too.
++entry module.
+ -}
+ entryOf : S -> String
+ entryOf s =
+     MonoKeys.monoGlobalName (Mono.Global s.env.currentModule "")
+-        ++ (if Dict.get 0 s.env.superStatic == Just Vars.Number then
+-                "number"
+-
+-            else
+-                ""
+-           )
+ 
+ 
+ {-| Returns the global with these names (`Stored`), or `Nothing` when they are
+diff -ru /tmp/ic/tree/compiler/src/Compiler/PreMono/TypedDebugValues.elm src/Compiler/PreMono/TypedDebugValues.elm
+--- /tmp/ic/tree/compiler/src/Compiler/PreMono/TypedDebugValues.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/PreMono/TypedDebugValues.elm	2026-12-27 17:15:41.218395276 +0000
+@@ -39,7 +39,7 @@
+ A lambda is typed from the reference's type at the use. `Fresh.freshenArrows`
+ gives that type new arrow ids and leaves its type variables those of the
+ enclosing definition, and `Fresh.mintNewNode` gives the lambda its own ids.
+-The number in a `_dbgN` name counts up through the whole graph.
++The number in a `_dbgN` name counts up from 0 in each top-level definition.
+ 
+ @docs Metrics, emptyMetrics
+ @docs run
+@@ -116,7 +116,7 @@
+             AliasForward.aliasMap graph
+ 
+         ( newNodes, ctx1 ) =
+-            Dict.mapAccumL (\_ _ node c -> rewriteNode c node)
++            Dict.mapAccumL (\_ _ node c -> rewriteNode { c | fresh = 0 } node)
+                 { state = state, fresh = 0, metrics = emptyMetrics, aliases = aliases }
+                 nodes
+     in
+@@ -145,10 +145,10 @@
+         TOpt.Cycle names values funcDefs deps ->
+             let
+                 ( newValues, ctxV ) =
+-                    mapList ctx values (\c ( n, e ) -> Tuple.mapFirst (Tuple.pair n) (rewriteExpr c e))
++                    mapList ctx values (\c ( n, e ) -> Tuple.mapFirst (Tuple.pair n) (rewriteExpr { c | fresh = 0 } e))
+ 
+                 ( newFuncs, ctxF ) =
+-                    mapList ctxV funcDefs rewriteDef
++                    mapList ctxV funcDefs (\c def -> rewriteDef { c | fresh = 0 } def)
+             in
+             ( TOpt.Cycle names newValues newFuncs deps, ctxF )
+ 

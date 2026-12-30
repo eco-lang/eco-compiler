@@ -1,8 +1,14 @@
 module MarkdownStrongEmphasisTest exposing (main)
 
-{-| `***both***` (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked nests strong outside emphasis; CommonMark (rule 14) nests emphasis outside strong.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| Text between triple asterisks, `***both***`, is both strong and emphasised, and the nesting
+has to be chosen. Eco must put `strong` inside `em`, as CommonMark does (rule 14 of its
+rules for emphasis).
+
+`marked` puts `em` inside `strong`.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><p><strong><em>both</em></strong></p>\n</div>
@@ -16,6 +22,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

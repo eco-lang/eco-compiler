@@ -1,10 +1,12 @@
 module ProcessRunHugeDurationTest exposing (main)
 
-{-| A `ChildProcess.run` whose `runDuration` is longer than any timer can wait means no limit
-(system-kernel/src/ChildProcess.elm `RunDuration`). Since the timer service maps a delay it
-cannot represent to 1 ms (TIME-08), a run with `Milliseconds` beyond 2147483647 ms (Node's timer
-range) used to have its child killed at once; now it runs to its end. The largest delay that is
-still a limit, 2147483647 ms, is honoured as one and does not fire either.
+{-| Checks that a `runDuration` of more than 2147483647 ms, the longest delay a Node.js timer takes,
+means no limit. A timer given a delay beyond its range fires after 1 ms, so either of the two longer
+limits used here, passed on to a timer, would kill the child at once.
+
+Each run sleeps for 0.2 seconds and prints `done`. The limits are 2147483647, which is still a limit
+and must not expire here, and two longer ones. All three runs must reach their end.
+
 -}
 
 -- LINUX-ONLY: uses sh
@@ -21,6 +23,9 @@ import System
 import Task exposing (Task)
 
 
+{-| Runs the child with a limit of `ms` milliseconds, and returns a line with the limit and the
+result.
+-}
 runWith : Int -> Task x String
 runWith ms =
     P.run "sh"

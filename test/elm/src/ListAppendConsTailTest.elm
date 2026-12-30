@@ -1,9 +1,13 @@
 module ListAppendConsTailTest exposing (main)
 
-{-| `xs ++ ys` copies xs and shares ys. When ys starts with cons cells, the copy's length is counted only for a
-chunked result (plans/native-perf-gaps-from-jvm-study.md P3.6): a short xs is cons cells and does not walk ys, a
-long one is a chunk whose logical length includes all of ys. Each result's length and sum are checked, and
-`List.length` of a chunk reads that logical length.
+{-| `xs ++ ys` copies `xs` and shares `ys`. A copy of fewer than four elements is made of cons
+cells, and a longer one of chunks, objects that hold a run of elements and the length of the whole
+list from there on. That length has to include all of `ys`, which here starts with cons cells that
+must be counted. A wrong count would show in `List.length` of the result.
+
+The length and the sum of each result are checked, for a copy of three elements (`short`), one of
+ten (`long`), 33 appends of one or five elements (`mixed`), and `long` with 5,000 elements dropped.
+A short copy is also meant not to walk `ys`, which these results cannot show.
 
 -}
 
@@ -13,6 +17,8 @@ long one is a chunk whose logical length includes all of ys. Each result's lengt
 -- CHECK: drop: (5010,12552555)
 
 
+{-| Returns the numbers `n` down to 1, built with `::` so that the list is made of cons cells.
+-}
 consList : Int -> List Int
 consList n =
     List.foldl (\x acc -> x :: acc) [] (List.range 1 n)

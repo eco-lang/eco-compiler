@@ -1,10 +1,18 @@
 module BytesSkipUnusedTest exposing (main)
 
-{-| A fused decoder that reads `Bytes.Decode.bytes n` only to skip it, `D.bytes n |> D.andThen (\_ -> ...)`,
-with a constant length (`skipConst`) and with a length read from the input (`skipRead`). Nothing reads
-the bytes, so the fused code moves the cursor with `eco.span.advance` instead of copying them out with
-`eco.span.extract` (PR #54 part 2; plans/fused-encoder-item-bindings.md). The preceding bounds check
-still fails a short input. The results are checked too.
+{-| A decoder that reads `Bytes.Decode.bytes n` only to skip it, as in
+`D.bytes n |> D.andThen (\_ -> ...)`, gives the value after the skipped bytes, and still fails when
+there are too few bytes to skip.
+
+`const` skips a constant 4 bytes, and `read` a length taken from the input. Both then read 513.
+`short` has 2 bytes where 4 are to be skipped, and gives `Nothing`.
+
+
+## eco
+
+Nothing uses the skipped bytes, so the fused decoder need not copy them out. The CHECK-MLIR lines
+assert that it moves the cursor with `eco.span.advance`, and that the program has no
+`eco.span.extract`, which makes the copy.
 
 -}
 
@@ -19,11 +27,15 @@ import Bytes.Decode as D
 import Bytes.Encode as E
 
 
+{-| Skips 4 bytes and reads a big-endian 16-bit integer.
+-}
 skipConst : Bytes -> Maybe Int
 skipConst bytes =
     D.decode (D.bytes 4 |> D.andThen (\_ -> D.unsignedInt16 BE)) bytes
 
 
+{-| Reads a length from one byte, skips that many bytes and reads a big-endian 16-bit integer.
+-}
 skipRead : Bytes -> Maybe Int
 skipRead bytes =
     D.decode (D.unsignedInt8 |> D.andThen (\n -> D.bytes n |> D.andThen (\_ -> D.unsignedInt16 BE))) bytes

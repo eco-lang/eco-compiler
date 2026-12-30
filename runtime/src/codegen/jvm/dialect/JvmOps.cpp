@@ -1,18 +1,42 @@
 //===- JvmOps.cpp - the `jvm` dialect: op verifiers and definitions ---------===//
 //
-// The verifier rules of README.md ("Verifier rules"), in four groups:
+// The code that rewrites `jvm` methods and turns them into class files relies on
+// rules that a class, a method and an instruction must keep. The verifiers in
+// this file check most of the rules that JvmOps.td does not declare through
+// types, constraints and traits; JvmDialect.cpp checks the dialect's types and
+// its `jvm.` attributes. They do not check everything the JVM requires, so the
+// JVM may still refuse a class that passes. Most of the file is verifiers and
+// their helpers; the rest is the other C++ code that the op definitions in
+// JvmOps.td call for.
 //
-//   * per-op rules (verify()): operand and result types against the op's
-//     descriptor or table row, inline-operand ranges, stack-form-only ops
-//     outside a stack-form method;
-//   * member references (verifySymbolUses()): @"owner"::@member resolved FROM
-//     THE MODULE (the nearest symbol table of an op in a method is its
-//     jvm.class), checked when the owner is a jvm.class of the module, trusted
-//     otherwise;
-//   * structure (ClassOp, FieldOp, MethodOp verify()): access flags, special
-//     methods, the `locals` table;
-//   * the forms (MethodOp::verifyRegions()): SSA-form entry arguments and
-//     uninitialised objects; the stack-form operand-stack discipline.
+// A verifier may be about one of four things:
+//
+//   * One op: its operands and results against its descriptor, its constants,
+//     and whether it may occur in the form its method has.
+//   * A member reference, written @"owner"::@member. If the op is in a module
+//     and the owner is a `jvm.class` of that module, the member must exist, as
+//     far as the module shows, and fit the use. A member of any other class is
+//     trusted, except that java/lang/Object has only the methods known here. If
+//     the op is in no module, as in a class detached from its module, no member
+//     is looked up. The search starts at the module because the nearest symbol
+//     table of an op in a method is its class.
+//   * The structure of a class, field or method.
+//   * The form of a method body.
+//
+// The first and third are checked by the `verify` functions, member references by
+// `verifySymbolUses`, and the form of a body by `MethodOp::verifyRegions`.
+//
+// A method body is in one of two forms. In SSA form, the entry block's arguments
+// are the receiver and the parameters, a value passes to another block's
+// arguments only as an operand of `jvm.goto`, and an object whose constructor
+// has not run is used once, by the constructor call. In stack form, blocks have
+// no arguments, the method has a table of its locals, and the ops of a block
+// work on an operand stack that is empty at the start and end of the block. An
+// abstract or native method has no body and no form.
+//
+// The members of a `jvm.class` are symbols and must have different names, so a
+// class cannot overload a method, or have a field and a method of the same name.
+// A member is therefore looked up by its name alone.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,7 +57,7 @@ namespace {
 
 // ========== Shared checks ==========
 
-// Rejects a stack-form-only op outside a stack-form method.
+/// Refuses an op that is not in a stack-form method.
 LogicalResult requireStackForm(Operation *op) {
     MethodOp m = enclosingMethod(op);
     if (!m || !m.isStackForm()) {
@@ -42,13 +66,15 @@ LogicalResult requireStackForm(Operation *op) {
     return success();
 }
 
-// The descriptor spelling of an expected type, for messages ("I", "Ljava/lang/String;").
+/// Returns the descriptor of `t` for use in a message, such as `I` or `Ljava/lang/String;`, or `?` if it has none.
 std::string spell(Type t) {
     std::string d = descriptorOf(t);
     return d.empty() ? "?" : d;
 }
 
-// Checks that `value` may be passed where the descriptor expects `expected`.
+/// Checks that a value of type `value` may be used where a descriptor or an array asks for `expected`: a number must
+/// have the same type, and a reference must be assignable, as `isAssignable` decides with `op` as the scope. An object
+/// whose constructor has not run is refused. `what` names the value in the error, which is reported on `op`.
 LogicalResult checkValue(Operation *op, Type value, Type expected, const Twine &what) {
     auto vk = computationalType(value);
     auto ek = computationalType(expected);
@@ -62,7 +88,8 @@ LogicalResult checkValue(Operation *op, Type value, Type expected, const Twine &
     return success();
 }
 
-// Checks that a result has exactly the descriptor's type.
+/// Checks that the result type of `op` is exactly `expected`, the type its descriptor gives. An assignable type is not
+/// enough.
 LogicalResult checkResult(Operation *op, Type result, Type expected) {
     if (result != expected) {
         return op->emitOpError() << "result has type " << result << ", the descriptor says " << spell(expected);
@@ -70,7 +97,7 @@ LogicalResult checkResult(Operation *op, Type result, Type expected) {
     return success();
 }
 
-// Checks the shape @"owner"::@member of a member reference.
+/// Checks that `ref` has the shape @"owner"::@member, with one nested name. Whether the member exists is not checked.
 LogicalResult checkMemberRef(Operation *op, SymbolRefAttr ref) {
     if (ref.getNestedReferences().size() != 1) {
         return op->emitOpError() << "expects a member reference @\"owner\"::@member, got " << ref;
@@ -78,10 +105,13 @@ LogicalResult checkMemberRef(Operation *op, SymbolRefAttr ref) {
     return success();
 }
 
+/// Returns the class name in a member reference. The text is valid as long as the MLIR context.
 llvm::StringRef ownerOf(SymbolRefAttr ref) { return ref.getRootReference().getValue(); }
+/// Returns the member name in a member reference. The text is valid as long as the MLIR context.
 llvm::StringRef memberOf(SymbolRefAttr ref) { return ref.getLeafReference().getValue(); }
 
-// Checks a field descriptor and returns its value type.
+/// Returns the type of a value of a field with descriptor `desc`, or reports on `op` that the descriptor is malformed.
+/// A narrow type such as `Z` gives `i32`.
 FailureOr<Type> fieldType(Operation *op, llvm::StringRef desc) {
     Type t = valueTypeFromDescriptor(op->getContext(), desc);
     if (!t) {
@@ -90,7 +120,7 @@ FailureOr<Type> fieldType(Operation *op, llvm::StringRef desc) {
     return t;
 }
 
-// Checks a method descriptor and returns its types.
+/// Returns the types in the method descriptor `desc`, or reports on `op` why `parseMethodTypes` refuses it.
 FailureOr<MethodTypes> methodTypes(Operation *op, llvm::StringRef desc) {
     std::string err;
     auto m = parseMethodTypes(op->getContext(), desc, &err);
@@ -100,7 +130,8 @@ FailureOr<MethodTypes> methodTypes(Operation *op, llvm::StringRef desc) {
     return *m;
 }
 
-// Checks that a receiver may be used as an instance of `owner`.
+/// Checks that `receiver` may be used as an instance of class `owner`: it must be a reference that is assignable to
+/// `owner`, as `isAssignable` decides. A malformed owner name is an error too.
 LogicalResult checkReceiver(Operation *op, Value receiver, llvm::StringRef owner) {
     Type owner_type = typeFromClassConstant(op->getContext(), owner);
     if (!owner_type) {
@@ -117,21 +148,30 @@ LogicalResult checkReceiver(Operation *op, Value receiver, llvm::StringRef owner
     return success();
 }
 
-// The methods of java/lang/Object (JDK 27), by name: its constructor and what every class inherits.
+/// Returns whether `n` is the name of the constructor of java/lang/Object or of a method that classes inherit from it,
+/// as of JDK 27.
 bool isObjectMethod(llvm::StringRef n) {
     return n == "<init>" || n == "equals" || n == "hashCode" || n == "toString" || n == "getClass" || n == "clone" ||
            n == "finalize" || n == "notify" || n == "notifyAll" || n == "wait";
 }
 
-// What a member reference resolved to.
+/// The outcome of looking up a member. If `op` is null and `trusted` is false, no such member was found.
 struct Member {
-    Operation *op = nullptr; // The jvm.field or jvm.method; null when not found or trusted.
-    bool trusted = false;    // The owner (or a superclass on the way) is outside the module.
+    Operation *op = nullptr; ///< The op found, a field or a method, valid until it is erased. Null if none was found.
+    bool trusted = false;    ///< The member may be defined outside the module, so its use is accepted unchecked.
 };
 
-// Looks `name` up in module class `owner` and its module superclasses (and, for methods, their
-// interfaces). A chain that leaves the module at a class other than java/lang/Object is trusted;
-// one that reaches java/lang/Object without finding the member trusts only Object's own methods.
+/// Looks for a member called `name` in class `owner` of `module`. If the class has none and `inherited` is true, looks
+/// in what it inherits from: for a method (`want_method`) its interfaces in order and then its superclass, for a field
+/// only its superclass, each searched in the same way. The first of them that gives a member or a trusted result ends
+/// the search.
+///
+/// The member found may be of the other kind: the caller must check whether it is a field or a method. The result is
+/// trusted if the search reaches a class or interface that is not in the module. java/lang/Object is the exception:
+/// there a method is trusted if `isObjectMethod` knows its name, and nothing else is found.
+///
+/// `depth` is the number of steps taken so far, 0 for a first call. A class other than java/lang/Object that is more
+/// than 64 steps away, as in a cycle of superclasses, gives a trusted result.
 Member findMember(SymbolTableCollection &st, ModuleOp module, llvm::StringRef owner, llvm::StringRef name,
                   bool want_method, bool inherited, int depth = 0) {
     Member r;
@@ -162,9 +202,13 @@ Member findMember(SymbolTableCollection &st, ModuleOp module, llvm::StringRef ow
     return findMember(st, module, cls.getSuperName(), name, want_method, true, depth + 1);
 }
 
-// The symbol check of one member reference: when the owner is a module class, the member must
-// exist (in it or, unless a constructor, a module superclass), be a field or method as `want`,
-// and have the descriptor and the staticness of the use.
+/// Checks the member that `ref` names against its use by `op`. `MemberOp` is `FieldOp` or `MethodOp`, the kind of
+/// member the use needs.
+///
+/// If `findMember` finds the member, it must be of that kind, have exactly the descriptor `desc`, and be static or not
+/// as `want_static` says. If it finds none, that is an error. A constructor is looked for only in the class named,
+/// because constructors are not inherited. Succeeds without checking if the member is trusted, if `op` is in no module,
+/// or if `ref` does not have the shape that `checkMemberRef` requires.
 template <typename MemberOp>
 LogicalResult checkMemberUse(Operation *op, SymbolTableCollection &st, SymbolRefAttr ref, llvm::StringRef desc,
                              bool want_static) {
@@ -200,8 +244,8 @@ LogicalResult checkMemberUse(Operation *op, SymbolTableCollection &st, SymbolRef
     return success();
 }
 
-// The owner of an invokeinterface must not be a module class that is not an interface, and the
-// owner of the other invokes must not be a module interface (unless `itf`).
+/// Checks that the owner that `ref` names is an interface if `want_interface` is true, and is not one otherwise.
+/// Succeeds if the owner is not a class of the module that `op` is in.
 LogicalResult checkInterfaceOwner(Operation *op, SymbolRefAttr ref, bool want_interface) {
     auto cls = dyn_cast_or_null<ClassOp>(lookupModuleClass(op, ownerOf(ref)));
     if (!cls) {
@@ -218,6 +262,11 @@ LogicalResult checkInterfaceOwner(Operation *op, SymbolRefAttr ref, bool want_in
 
 // ========== Invokes ==========
 
+/// Checks a call of a method other than a constructor or class initialiser, both of which it refuses. If `has_receiver`
+/// is true, the first operand is the receiver and must be usable as an instance of the callee's owner. The other
+/// operands must be assignable to the parameters in the descriptor. There must be a result exactly when the descriptor
+/// returns a value, and it must have exactly that type. `InvokeOp` is an op with a callee, a descriptor, arguments and
+/// an optional result. Whether the method exists is not checked here.
 template <typename InvokeOp>
 LogicalResult verifyInvoke(InvokeOp op, bool has_receiver) {
     SymbolRefAttr callee = op.getCallee();
@@ -259,6 +308,9 @@ LogicalResult verifyInvoke(InvokeOp op, bool has_receiver) {
 
 // ========== Access flags: `public|static` (custom<ClassAccess> & co. in JvmOps.td) ==========
 
+/// Parses one or more access flags separated by `|`, such as `public|static`, and sets `attr` to their union.
+/// `symbolize` must return the flags that a word stands for, or `std::nullopt` for an unknown word, which is an error.
+/// On failure `attr` is unchanged.
 template <typename AttrT, typename EnumT>
 ParseResult parseAccess(OpAsmParser &p, AttrT &attr, std::optional<EnumT> (*symbolize)(llvm::StringRef)) {
     EnumT flags{};
@@ -278,25 +330,38 @@ ParseResult parseAccess(OpAsmParser &p, AttrT &attr, std::optional<EnumT> (*symb
     return success();
 }
 
-// Shared successor-operand implementation of the branches that carry none.
+/// Returns the successor operands of a branch that passes no values to its target. The result refers to `op`, which
+/// must outlive it.
 SuccessorOperands noSuccessorOperands(Operation *op) { return SuccessorOperands(MutableOperandRange(op, 0, 0)); }
 
 } // namespace
 
+/// Parses the access flags of a class, such as `public|final`, into `a`, which a failure leaves unchanged.
 ParseResult parseClassAccess(OpAsmParser &p, ClassAccessAttr &a) { return parseAccess(p, a, symbolizeClassAccess); }
+/// Parses the access flags of a field, such as `public|final`, into `a`, which a failure leaves unchanged.
 ParseResult parseFieldAccess(OpAsmParser &p, FieldAccessAttr &a) { return parseAccess(p, a, symbolizeFieldAccess); }
+/// Parses the access flags of a method, such as `public|final`, into `a`, which a failure leaves unchanged.
 ParseResult parseMethodAccess(OpAsmParser &p, MethodAccessAttr &a) { return parseAccess(p, a, symbolizeMethodAccess); }
+/// Prints the access flags of a class in the form that `parseClassAccess` reads.
 void printClassAccess(OpAsmPrinter &p, Operation *, ClassAccessAttr a) { p << stringifyClassAccess(a.getValue()); }
+/// Prints the access flags of a field in the form that `parseFieldAccess` reads.
 void printFieldAccess(OpAsmPrinter &p, Operation *, FieldAccessAttr a) { p << stringifyFieldAccess(a.getValue()); }
+/// Prints the access flags of a method in the form that `parseMethodAccess` reads.
 void printMethodAccess(OpAsmPrinter &p, Operation *, MethodAccessAttr a) { p << stringifyMethodAccess(a.getValue()); }
 
 // ========== Constants ==========
 
+/// Folds the op to its int constant.
 OpFoldResult IConstOp::fold(FoldAdaptor) { return getValueAttr(); }
+/// Folds the op to its long constant.
 OpFoldResult LConstOp::fold(FoldAdaptor) { return getValueAttr(); }
+/// Folds the op to its float constant.
 OpFoldResult FConstOp::fold(FoldAdaptor) { return getValueAttr(); }
+/// Folds the op to its double constant.
 OpFoldResult DConstOp::fold(FoldAdaptor) { return getValueAttr(); }
 
+/// Checks that the text can be a constant of a class file: UTF-8, in which encoded surrogates are allowed, that takes
+/// at most 65,535 bytes in modified UTF-8.
 LogicalResult LdcStringOp::verify() {
     llvm::StringRef s = getValue();
     std::optional<size_t> n = modifiedUtf8Length(std::string_view(s.data(), s.size()));
@@ -310,6 +375,9 @@ LogicalResult LdcStringOp::verify() {
     return success();
 }
 
+/// Checks the shape of the target, that the descriptor is a field or method descriptor as the kind needs, that `itf`
+/// occurs only with invokestatic and invokespecial, and that the target is `<init>` exactly when the kind is
+/// newinvokespecial.
 LogicalResult LdcMethodHandleOp::verify() {
     if (failed(checkMemberRef(*this, getTarget()))) {
         return failure();
@@ -335,6 +403,7 @@ LogicalResult LdcMethodHandleOp::verify() {
     return success();
 }
 
+/// Checks the target against the use that the kind stands for. Whether its owner is an interface is not checked.
 LogicalResult LdcMethodHandleOp::verifySymbolUses(SymbolTableCollection &st) {
     switch (getKind()) {
     case RefKind::getstatic:
@@ -350,13 +419,15 @@ LogicalResult LdcMethodHandleOp::verifySymbolUses(SymbolTableCollection &st) {
     }
 }
 
+/// Checks that the descriptor is a well-formed method descriptor.
 LogicalResult LdcMethodTypeOp::verify() { return methodTypes(*this, getDescriptor()); }
 
 // ========== Locals and the operand stack ==========
 
 namespace {
 
-// The type of local `index` of the enclosing stack-form method, after checking the index.
+/// Returns the type of local `index` in the `locals` table of the method around `op`. Reports an error if that method
+/// is not in stack form or the table has no such entry.
 FailureOr<Type> localType(Operation *op, uint32_t index) {
     if (failed(requireStackForm(op))) {
         return failure();
@@ -372,6 +443,9 @@ FailureOr<Type> localType(Operation *op, uint32_t index) {
 
 } // namespace
 
+/// Checks that the method is in stack form and has the local, and that the result has exactly the local's type. The one
+/// exception is local 0 of a constructor, which may also be loaded as an object of its class whose constructor has not
+/// run. Whether the load comes before the call that initialises the object is not checked.
 LogicalResult LoadOp::verify() {
     auto lt = localType(*this, getLocal());
     if (failed(lt)) {
@@ -381,8 +455,8 @@ LogicalResult LoadOp::verify() {
     if (rt == *lt) {
         return success();
     }
-    // The receiver of an instance <init> is uninitializedThis until the super or this
-    // constructor runs.
+    // Outside java/lang/Object, the JVM types the receiver of an <init> as uninitializedThis until a constructor of the
+    // class or its superclass has been called on it, while the table gives only the type it has afterwards.
     MethodOp m = enclosingMethod(*this);
     auto u = dyn_cast<UninitType>(rt);
     if (u && getLocal() == 0 && !m.isStatic() && m.getSymName() == "<init>" && isRefTo(*lt, u.getClassName())) {
@@ -391,6 +465,7 @@ LogicalResult LoadOp::verify() {
     return emitOpError() << "local " << getLocal() << " holds " << *lt << ", the load says " << rt;
 }
 
+/// Checks that the method is in stack form and has the local, and that the value is assignable to the local's type.
 LogicalResult StoreOp::verify() {
     auto lt = localType(*this, getLocal());
     if (failed(lt)) {
@@ -403,6 +478,7 @@ LogicalResult StoreOp::verify() {
     return success();
 }
 
+/// Checks that the method is in stack form and has the local, and that the local is an `i32`.
 LogicalResult IIncOp::verify() {
     auto lt = localType(*this, getLocal());
     if (failed(lt)) {
@@ -414,16 +490,24 @@ LogicalResult IIncOp::verify() {
     return success();
 }
 
+/// Checks that the op is in a stack-form method.
 LogicalResult DupOp::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult Dup2Op::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult DupX1Op::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult SwapOp::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult PopOp::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult Pop2Op::verify() { return requireStackForm(*this); }
+/// Checks that the op is in a stack-form method.
 LogicalResult FallthroughOp::verify() { return requireStackForm(*this); }
 
-// ========== Arrays (the C++ half of the table rows for aaload / aastore) ==========
+// ========== Arrays ==========
 
+/// Checks that the result has exactly the array's element type.
 LogicalResult AALoadOp::verify() {
     Type e = cast<ArrayType>(getX0().getType()).getElementType();
     if (getR0().getType() != e) {
@@ -432,11 +516,13 @@ LogicalResult AALoadOp::verify() {
     return success();
 }
 
+/// Checks that the stored value is assignable to the array's element type.
 LogicalResult AAStoreOp::verify() {
     Type e = cast<ArrayType>(getX0().getType()).getElementType();
     return checkValue(*this, getX2().getType(), e, "stored value");
 }
 
+/// Checks that the elements of the new array are references.
 LogicalResult ANewArrayOp::verify() {
     Type e = cast<ArrayType>(getType()).getElementType();
     if (!isReference(e)) {
@@ -445,6 +531,7 @@ LogicalResult ANewArrayOp::verify() {
     return success();
 }
 
+/// Checks that the elements of the new array are primitives.
 LogicalResult NewArrayOp::verify() {
     if (isReference(cast<ArrayType>(getType()).getElementType())) {
         return emitOpError() << "newarray makes arrays of primitives; use jvm.anewarray";
@@ -454,6 +541,7 @@ LogicalResult NewArrayOp::verify() {
 
 // ========== Fields ==========
 
+/// Checks the shape of the field reference, the descriptor, and that the result has exactly the type it gives.
 LogicalResult GetStaticOp::verify() {
     if (failed(checkMemberRef(*this, getField()))) {
         return failure();
@@ -462,6 +550,7 @@ LogicalResult GetStaticOp::verify() {
     return failed(t) ? failure() : checkResult(*this, getType(), *t);
 }
 
+/// Checks the shape of the field reference, the descriptor, and that the value is assignable to the type it gives.
 LogicalResult PutStaticOp::verify() {
     if (failed(checkMemberRef(*this, getField()))) {
         return failure();
@@ -470,6 +559,8 @@ LogicalResult PutStaticOp::verify() {
     return failed(t) ? failure() : checkValue(*this, getValue().getType(), *t, "stored value");
 }
 
+/// Checks the shape of the field reference, the receiver, the descriptor, and that the result has exactly the type it
+/// gives.
 LogicalResult GetFieldOp::verify() {
     if (failed(checkMemberRef(*this, getField())) || failed(checkReceiver(*this, getObject(), ownerOf(getField())))) {
         return failure();
@@ -478,6 +569,8 @@ LogicalResult GetFieldOp::verify() {
     return failed(t) ? failure() : checkResult(*this, getType(), *t);
 }
 
+/// Checks the shape of the field reference, the receiver, the descriptor, and that the value is assignable to the type
+/// it gives.
 LogicalResult PutFieldOp::verify() {
     if (failed(checkMemberRef(*this, getField())) || failed(checkReceiver(*this, getObject(), ownerOf(getField())))) {
         return failure();
@@ -486,44 +579,60 @@ LogicalResult PutFieldOp::verify() {
     return failed(t) ? failure() : checkValue(*this, getValue().getType(), *t, "stored value");
 }
 
+/// Checks that the reference fits a static field, as `checkMemberUse` does.
 LogicalResult GetStaticOp::verifySymbolUses(SymbolTableCollection &st) {
     return checkMemberUse<FieldOp>(*this, st, getField(), getDescriptor(), true);
 }
+/// Checks that the reference fits a static field, as `checkMemberUse` does.
 LogicalResult PutStaticOp::verifySymbolUses(SymbolTableCollection &st) {
     return checkMemberUse<FieldOp>(*this, st, getField(), getDescriptor(), true);
 }
+/// Checks that the reference fits an instance field, as `checkMemberUse` does.
 LogicalResult GetFieldOp::verifySymbolUses(SymbolTableCollection &st) {
     return checkMemberUse<FieldOp>(*this, st, getField(), getDescriptor(), false);
 }
+/// Checks that the reference fits an instance field, as `checkMemberUse` does.
 LogicalResult PutFieldOp::verifySymbolUses(SymbolTableCollection &st) {
     return checkMemberUse<FieldOp>(*this, st, getField(), getDescriptor(), false);
 }
 
 // ========== Invokes ==========
 
+/// Checks the call as `verifyInvoke` does, without a receiver.
 LogicalResult InvokeStaticOp::verify() { return verifyInvoke(*this, false); }
+/// Checks the call as `verifyInvoke` does, with the first operand as the receiver.
 LogicalResult InvokeVirtualOp::verify() { return verifyInvoke(*this, true); }
+/// Checks the call as `verifyInvoke` does, with the first operand as the receiver.
 LogicalResult InvokeSpecialOp::verify() { return verifyInvoke(*this, true); }
+/// Checks the call as `verifyInvoke` does, with the first operand as the receiver.
 LogicalResult InvokeInterfaceOp::verify() { return verifyInvoke(*this, true); }
 
+/// Checks that the callee fits a static method, as `checkMemberUse` does, and that its owner, if it is in the module,
+/// is an interface exactly when `itf` is given.
 LogicalResult InvokeStaticOp::verifySymbolUses(SymbolTableCollection &st) {
     if (failed(checkInterfaceOwner(*this, getCallee(), getItf()))) {
         return failure();
     }
     return checkMemberUse<MethodOp>(*this, st, getCallee(), getDescriptor(), true);
 }
+/// Checks that the callee fits an instance method, as `checkMemberUse` does, and that its owner, if it is in the
+/// module, is not an interface.
 LogicalResult InvokeVirtualOp::verifySymbolUses(SymbolTableCollection &st) {
     if (failed(checkInterfaceOwner(*this, getCallee(), false))) {
         return failure();
     }
     return checkMemberUse<MethodOp>(*this, st, getCallee(), getDescriptor(), false);
 }
+/// Checks that the callee fits an instance method, as `checkMemberUse` does, and that its owner, if it is in the
+/// module, is an interface exactly when `itf` is given.
 LogicalResult InvokeSpecialOp::verifySymbolUses(SymbolTableCollection &st) {
     if (failed(checkInterfaceOwner(*this, getCallee(), getItf()))) {
         return failure();
     }
     return checkMemberUse<MethodOp>(*this, st, getCallee(), getDescriptor(), false);
 }
+/// Checks that the callee fits an instance method, as `checkMemberUse` does, and that its owner, if it is in the
+/// module, is an interface.
 LogicalResult InvokeInterfaceOp::verifySymbolUses(SymbolTableCollection &st) {
     if (failed(checkInterfaceOwner(*this, getCallee(), true))) {
         return failure();
@@ -533,8 +642,9 @@ LogicalResult InvokeInterfaceOp::verifySymbolUses(SymbolTableCollection &st) {
 
 namespace {
 
-// Is `v` the receiver of the enclosing instance method: entry-block argument 0 (SSA form) or a
-// load of local 0 (stack form)?
+/// Returns whether `v` is argument 0 of the entry block of `m`, or the result of a load of local 0. In an instance
+/// method these are the receiver in SSA form and in stack form, provided that no other value was stored in local 0.
+/// Returns false for a static method.
 bool isThis(Value v, MethodOp m) {
     if (m.isStatic()) {
         return false;
@@ -548,6 +658,13 @@ bool isThis(Value v, MethodOp m) {
 
 } // namespace
 
+/// Checks a constructor call. The descriptor must return nothing, the arguments must match it, and the receiver, the
+/// result and the `keep` operand, a second reference to the same new object, must be of one class, as far as they are
+/// present. The constructor must belong to that class. If the receiver is the `this` of a constructor, it may belong to
+/// the direct superclass instead.
+///
+/// In SSA form there must be a result and no kept copy. In stack form there must be a result exactly when there is a
+/// kept copy: that copy lies below the receiver on the stack, and the result takes its place.
 LogicalResult InvokeSpecialInitOp::verify() {
     SymbolRefAttr ctor = getCtor();
     if (failed(checkMemberRef(*this, ctor))) {
@@ -578,7 +695,6 @@ LogicalResult InvokeSpecialInitOp::verify() {
         return emitOpError() << "in SSA form there is no `keep` operand and there is a result";
     }
     if (ownerOf(ctor) != u.getClassName()) {
-        // Only the `this` of an <init> of class C may run C's superclass constructor.
         auto cls = method ? method->getParentOfType<ClassOp>() : ClassOp();
         bool super_call = cls && method.getSymName() == "<init>" && isThis(getReceiver(), method) &&
                           cls.getSymName() == u.getClassName() && cls.getSuperName() == ownerOf(ctor);
@@ -599,12 +715,14 @@ LogicalResult InvokeSpecialInitOp::verify() {
     return success();
 }
 
+/// Checks that the class named has an instance method `<init>` with this descriptor, as `checkMemberUse` does.
 LogicalResult InvokeSpecialInitOp::verifySymbolUses(SymbolTableCollection &st) {
     return checkMemberUse<MethodOp>(*this, st, getCtor(), getDescriptor(), false);
 }
 
 // ========== Control flow ==========
 
+/// Checks that the condition is `eq` or `ne`, because references have no order.
 LogicalResult IfACmpOp::verify() {
     if (getCond() != Cond::eq && getCond() != Cond::ne) {
         return emitOpError() << "compares references only for eq or ne";
@@ -612,6 +730,8 @@ LogicalResult IfACmpOp::verify() {
     return success();
 }
 
+/// Checks that there is a target besides the default, and that the key of the last target fits in a signed 32-bit
+/// integer.
 LogicalResult TableSwitchOp::verify() {
     if (getTargets().empty()) {
         return emitOpError() << "needs at least one target";
@@ -623,6 +743,7 @@ LogicalResult TableSwitchOp::verify() {
     return success();
 }
 
+/// Checks that there is one key for each target besides the default, and that the keys strictly increase.
 LogicalResult LookupSwitchOp::verify() {
     auto keys = getKeys();
     if (keys.size() != getTargets().size()) {
@@ -636,6 +757,8 @@ LogicalResult LookupSwitchOp::verify() {
     return success();
 }
 
+/// Checks the returned value against the result in the method's descriptor: there must be one exactly when the
+/// descriptor has a result, and it must be assignable to it. Succeeds without checking if the op is in no method.
 LogicalResult ReturnOp::verify() {
     MethodOp m = enclosingMethod(*this);
     if (!m) {
@@ -657,23 +780,38 @@ LogicalResult ReturnOp::verify() {
     return checkValue(*this, getValue().getType(), t->result, "returned value");
 }
 
+/// Returns the operands that the branch passes to the target's block arguments. The result refers to this op, which
+/// must outlive it.
 SuccessorOperands GotoOp::getSuccessorOperands(unsigned) { return SuccessorOperands(getDestOperandsMutable()); }
+/// Returns the only successor. It is valid as long as the block exists.
 Block *GotoOp::getSuccessorForOperands(ArrayRef<Attribute>) { return getDest(); }
-// `lhs` is the operand's type, `rhs` the block argument's.
+/// Returns whether an operand of type `lhs` may be passed to a block argument of type `rhs`: the types must be equal,
+/// or `lhs` any reference and `rhs` java/lang/Object. This is stricter than `isAssignable`: where another class is
+/// expected, even a reference to a subclass of it needs a `jvm.checkcast` first.
 bool GotoOp::areTypesCompatible(Type lhs, Type rhs) {
     return lhs == rhs || (isReference(lhs) && isRefTo(rhs, "java/lang/Object"));
 }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands FallthroughOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands IfOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands IfICmpOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands IfACmpOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands IfNullOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands IfNonNullOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands TableSwitchOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
+/// Returns an empty list, because the branch passes no values. The result refers to this op, which must outlive it.
 SuccessorOperands LookupSwitchOp::getSuccessorOperands(unsigned) { return noSuccessorOperands(*this); }
 
 // ========== Module structure ==========
 
+/// Checks that the class, its superclass and its interfaces have the form of internal names, that an interface is also
+/// abstract, and that the members are fields and methods.
 LogicalResult ClassOp::verify() {
     if (!typeFromClassConstant(getContext(), getSymName()) || getSymName().starts_with("[")) {
         return emitOpError() << "class name \"" << getSymName() << "\" is not an internal name";
@@ -699,8 +837,15 @@ LogicalResult ClassOp::verify() {
     return success();
 }
 
+/// Checks that the descriptor is a well-formed field descriptor.
 LogicalResult FieldOp::verify() { return fieldType(*this, getDescriptor()); }
 
+/// Checks the descriptor, the special names, whether there is a body, and the `locals` table. The contents of the body
+/// are left to `verifyRegions`. An abstract or native method must have no body and no form, and any other must have a
+/// body. `<clinit>` must be a static `()V`, and `<init>` an instance method that returns nothing.
+///
+/// A method has a `locals` table exactly when it is in stack form. The table must start with the receiver, if there is
+/// one, and the parameters, at exactly their types, and hold only value types.
 LogicalResult MethodOp::verify() {
     auto types = methodTypes(*this, getDescriptor());
     if (failed(types)) {
@@ -735,7 +880,6 @@ LogicalResult MethodOp::verify() {
                                  << ", not a JVM value type";
         }
     }
-    // The table starts with the receiver and the parameters, at their exact types.
     std::vector<Type> want;
     if (!isStatic()) {
         want.push_back(RefType::get(getContext(), (*this)->getParentOfType<ClassOp>().getSymName()));
@@ -756,7 +900,7 @@ LogicalResult MethodOp::verify() {
 
 namespace {
 
-// Every op of a method body is a jvm op (both forms).
+/// Checks that the body of `m` holds only `jvm` ops. Both forms require this.
 LogicalResult verifyOnlyJvmOps(MethodOp m) {
     for (Block &b : m.getBody()) {
         for (Operation &op : b) {
@@ -768,9 +912,13 @@ LogicalResult verifyOnlyJvmOps(MethodOp m) {
     return success();
 }
 
-// SSA form: the entry block's arguments are the receiver and the parameters at their exact types
-// (the receiver of an instance <init> is !jvm.uninit until its super call), and every
-// uninitialised object is used exactly once, as the receiver of a jvm.invokespecial_init.
+/// Checks the rules of SSA form that concern the whole body. The entry block's arguments must be the receiver, if there
+/// is one, and the parameters, at exactly their types. An object whose constructor has not run must be used exactly
+/// once, as the receiver of a `jvm.invokespecial_init`, and must not be an argument of any other block. The receiver of
+/// an `<init>` is such an object, except in java/lang/Object, which has no superclass constructor to call.
+///
+/// `m` must have a body and a well-formed descriptor. The types of `jvm.goto` operands are not checked here but through
+/// `GotoOp::areTypesCompatible`.
 LogicalResult verifySsaForm(MethodOp m) {
     auto types = parseMethodTypes(m.getContext(), m.getDescriptor());
     Block &entry = m.getBody().front();
@@ -822,10 +970,13 @@ LogicalResult verifySsaForm(MethodOp m) {
     return success();
 }
 
-// Stack form: no block arguments; in each block every op's operands are exactly the top of the
-// simulated operand stack, in operand order, and are popped; each result is pushed and used
-// exactly once; the stack is empty after the terminator; the successor a block falls through to
-// (jvm.fallthrough, the not-taken edge of a conditional branch) is the next block.
+/// Checks the rules of stack form that concern the whole body, by simulating the operand stack through each block. No
+/// block may have arguments. The stack is empty at the start of a block. The operands of each op must be exactly the
+/// top of the stack, the last operand on top, and the op removes them. Each result is pushed in order and must be used
+/// exactly once. After the last op of the block the stack must be empty again.
+///
+/// A block that can run on into another must be directly followed by it. That is the target of a `jvm.fallthrough`, or
+/// the successor that a conditional branch goes to when it is not taken.
 LogicalResult verifyStackForm(MethodOp m) {
     std::vector<Value> stack;
     for (Block &b : m.getBody()) {
@@ -874,9 +1025,11 @@ LogicalResult verifyStackForm(MethodOp m) {
 
 } // namespace
 
+/// Checks the body, if there is one, by the rules of the form that the method is in. MLIR calls this after the ops in
+/// the body have been verified.
 LogicalResult MethodOp::verifyRegions() {
     if (getBody().empty() || !parseMethodTypes(getContext(), getDescriptor())) {
-        return success(); // Abstract, or reported by verify().
+        return success(); // No body, or a descriptor that verify() reports.
     }
     if (failed(verifyOnlyJvmOps(*this))) {
         return failure();

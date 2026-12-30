@@ -1,24 +1,24 @@
 module EraseWrapperMoveOnlyTest exposing (main)
 
-{-| Single-constructor wrappers stored in `Array`s and in lists joined with
-`++`, compared with `==` and printed with `Debug.toString`.
+{-| A wrapper, a type with one constructor of one field, can be held as the bare field. The tests
+check that this still happens when the wrapper is stored in an `Array` or a list, and that `==`,
+`Debug.log` and the `Array` functions still see the wrapper's values.
 
-  - `P Int`: an `Array P` built with `push`, read with `get`, changed with
-    `set`, summed with `foldl`, mapped and appended.
+elm/core reaches such values through kernel aliases such as `Elm.JsArray.push`, whose shared
+specialization has a type variable for the element. A type variable normally keeps a wrapper from
+being erased, but these kernels never look inside the element, so it does not here. `P` is erased
+to an `Int` and `Q` to a `Float`, and the `CHECK-MLIR-NOT` lines check that the MLIR builds neither
+constructor.
+
+  - `P Int`: an `Array P` built with `push`, read with `get`, changed with `set`, summed with
+    `foldl`, mapped, and appended.
   - `R Int`: an `Array R` sliced.
   - `Q Float`: a list of `Q` joined with `++`, compared and printed.
   - `Box { n : Int }`: an `Array Box` mapped, and a `Box` compared.
 
-## eco
-
-Each wrapper is met through a type variable only in the shared specialization
-of a kernel alias (`Elm.JsArray.push`, `List.append`, …), which never looks
-inside the element (plans/constructor-representation-followups.md F4). So `P`
-is erased to an `Int` and `Q` to a `Float`: neither constructor is built.
-
-`R` stays a heap value: `Array.slice` reaches elm/core's `sliceLeft`, whose
-let-bound `helper` keeps a type variable nothing fixes (MONO_021), met by a call
-argument (`repr-meets-var: other:callArg`), which F4's rule does not cover.
+`R` is a type of its own because slicing `P` would keep `P` a heap value: `Array.slice` reaches
+elm/core's `sliceLeft`, whose let-bound `helper` keeps a type variable that nothing fixes and
+receives the elements as a call argument. No check says how `R` is held.
 
 -}
 
@@ -39,22 +39,32 @@ import Array exposing (Array)
 import Html exposing (text)
 
 
+{-| The wrapper of an `Int` that must be erased although it is stored in an `Array`.
+-}
 type P
     = P Int
 
 
+{-| The wrapper of a `Float` that must be erased although it is stored in a list.
+-}
 type Q
     = Q Float
 
 
+{-| The wrapper used only with `Array.slice`, kept apart from `P`.
+-}
 type R
     = R Int
 
 
+{-| A wrapper whose field is a record.
+-}
 type Box
     = Box { n : Int }
 
 
+{-| Returns the number inside a `P`.
+-}
 unP : P -> Int
 unP (P x) =
     x

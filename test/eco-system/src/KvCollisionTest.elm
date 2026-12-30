@@ -1,13 +1,23 @@
 module KvCollisionTest exposing (main)
 
-{-| Kv with keys whose hashes collide in full, on either backend (the key sets of
-SeqDictCollisionTest): natively, three Strings built to share a hash, lists equal in their first 256
-items, and values that differ only below nesting depth 16; on JS, Floats with the same integer part
-and the same deep nesting. Each group is mixed with 2,000 Int keys, so that collision nodes are
-pushed below branches that other keys share and are hoisted again when those keys go. For each group
-the checks are: every key found; replacing a value inside a collision, with the size unchanged;
-removing collision keys one by one down to none, the size counting down; removing all the Int keys
-first; and a fold that visits every entry once.
+{-| Checks Kv with keys whose hashes are equal in full. Such keys share a _collision node_ of the
+trie, which ordinary keys rarely reach, so a fault in it could lose or duplicate entries unnoticed.
+
+The keys are those of SeqDictCollisionTest. By eco's native hash, the groups that collide are three
+Strings built to share a hash, lists equal in their first 256 items, and values that differ only
+below nesting depth 16. By the JavaScript hash they include Floats with the same integer part, and
+the same deep nesting. All groups run on every backend. Each is mixed with 2,000 Int keys, so that
+collision nodes are pushed below branches that other keys share, and are hoisted again when those
+keys go.
+
+The Bools of a group check, in order:
+
+  - every key is found with its value;
+  - replacing the value of the first colliding key works, and leaves the size unchanged;
+  - removing the colliding keys one by one, down to none, takes each away and counts the size down;
+  - the Int keys are all still there after that;
+  - removing all the Int keys instead leaves the colliding ones;
+  - a fold visits as many entries as there are keys, and their values have the right sum.
 
 -}
 
@@ -21,11 +31,15 @@ import System
 import Task
 
 
+{-| A chain of constructors, for values that differ only at the bottom.
+-}
 type Nest
     = Bottom Int
     | Wrap Nest
 
 
+{-| Wraps `leaf` in `depth` constructors.
+-}
 nest : Int -> Int -> Nest
 nest depth leaf =
     if depth <= 0 then
@@ -35,6 +49,8 @@ nest depth leaf =
         Wrap (nest (depth - 1) leaf)
 
 
+{-| A key of the mixed dictionary: one of the colliding group, or an Int.
+-}
 type Key a
     = Colliding a
     | Plain Int
@@ -45,6 +61,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Runs the checks for one group of colliding keys, and returns one Bool for each.
+-}
 group : List a -> List Bool
 group colliding =
     let
@@ -101,6 +119,8 @@ group colliding =
     ]
 
 
+{-| Runs the four groups and logs one line for each.
+-}
 report : () -> ()
 report () =
     let

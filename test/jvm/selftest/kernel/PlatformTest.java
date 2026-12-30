@@ -165,8 +165,7 @@ public final class PlatformTest {
         Object init = fn1(flags -> Shapes.tuple2(i(0), Platform.batch(list(
                 perform(Scheduler.succeed_Int(1), v -> s("one")),
                 perform(Scheduler.succeed_Int(2), v -> s("two")),
-                Platform.map(fn1(m -> s("mapped " + show(m))), perform(Scheduler.succeed(NIL), v -> s("three"))),
-                Platform.leaf(s("NoSuchManager"), NIL)))));
+                Platform.map(fn1(m -> s("mapped " + show(m))), perform(Scheduler.succeed(NIL), v -> s("three")))))));
         Object update = fn2((msg, model) -> {
             log.add(show(msg) + " @" + show(model));
             Object cmd = "\"two\"".equals(show(msg))

@@ -1,6 +1,6 @@
 module Compiler.Monomorphize.Solver.Translate exposing
     ( translate
-    , demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine
+    , demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine, recordPort
     )
 
 {-| The solver engine monomorphizes a program one specialization at a time, and
@@ -9,12 +9,12 @@ monomorphized node.
 
 A _demand_ is the MonoType a specialization of a global is requested at. The
 engine gives each work item a union-find store of its own (see
-`Compiler.Monomorphize.Solver.Store` for loads, unification and read-back), and every
-type here is decided in that store. The definition's annotation is unified
-with the demand first (`demandUnifyRoot`), so the annotation's type variables,
-which the body shares through the item's memo, take on the demanded types.
-Each expression is then translated (`translate`), and every global it refers
-to is enqueued as a spec of its own at the type this use needs.
+`Compiler.Monomorphize.Solver.Store` for loads, unification and read-back), in
+which type variables are resolved. The definition's annotation is unified with
+the demand first (`demandUnifyRoot`), so the annotation's type variables, which
+the body shares through the item's memo, take on the demanded types. Each
+expression is then translated (`translate`), and a reference to a global demands
+a spec of that global at the type this use needs.
 
 A node's type normally comes from classifying its canonical type, which reads
 the store for the type variables the item has bound. Before a child is
@@ -22,46 +22,49 @@ translated, its type is _connected_ to the type its context gives it: the two
 are unified, best effort, so the child sees what the context already knows.
 List elements, tuple slots, record fields, branches of an `if` or `case`, the
 bodies of `let` and destructuring, and tail-call arguments are connected this
-way. A call unifies the callee's freshly instantiated type with its arguments
-and with the call's type before translating the arguments, which is how a
-demand reaches a local's uses. A broken invariant aborts the build
+way. A call translated in full (`translateGlobalCallSlow`) unifies the callee's
+freshly instantiated type with its arguments and with the call's type before
+translating the arguments, which is how a demand reaches a local's uses. An
+unbound root or a missing constructor field aborts the build
 (`Engine.crashFailure`).
 
 A `let` that binds a function, or a value with functions inside it and a free
 type variable, is specialized once per type it is used at (or translated once
-under its own name when it is never used): the
-`let` body is translated first, each use recording its type, and each recorded
-type gets its own copy of the definition (`f`, `f$1`, ...), translated again at
-that type in a scratch store. A `let` that binds a value of unresolved `number`
-type is treated the same way, with copies `n$v1`, ... . A local tail-recursive
-function is also translated after the body: once under its own name when it is
-used at one type or none, and once per type otherwise.
+under its own name when it is never used). The `let` body is translated first,
+each use recording its type, and each recorded type gets its own copy of the
+definition (`f`, `f$1`, ...), translated at that type in a scratch store. A
+`let` that binds a value of unresolved `number` type is translated first, under
+its own name, and the other types its uses record then get copies `n$v1`, ... .
+A local tail-recursive function is also translated after the body: once under
+its own name when it is used at one type or none, and once per type otherwise.
 
-Under lambda-set specialization (LSS, `env.lss.enabled`) every arrow in the
-store also carries a _lambda set_: the _members_ that can reach it, each member
-an id for one function value. This module writes the members it can see. A
-lambda gets its own member on the first arrows of its type, one per parameter.
-A reference to a global or constructor gets a `g|` or `c|` member on its head
-arrow, and a reference to a kernel or accessor a `k|` or `a|` member there. A
-partial application of a global gets a
-`p|` member of its own, never the global's, since it is the global with some
-arguments already bound. A kernel's sets are poisoned (made ⊤, meaning
-anything may reach them) unless `KernelSetFacts` says otherwise. Where a
-container or branch has several children, the sets of the result are joined
-over all of them, because one child's set is a claim the others can falsify.
+Under lambda-set specialization (LSS, `env.lss.enabled`) an arrow loaded into the
+store also has a slot for a _lambda set_: the _members_ that can reach it, each
+member an id for one function value. This module writes the members it can see. A
+lambda gets its own member on the first arrows of its type, one per parameter,
+but a definition's own lambda on the first arrow only, with `p|` members below. A
+reference to a global or constructor gets a `g|` or `c|` member on its head
+arrow, or a `k|` member when the global is an alias of a kernel. An accessor can
+get an `a|` member there when it is a call's argument. A partial application of a
+global gets a `p|` member, never the global's own, since it is the global with some
+arguments already bound. A kernel's sets are poisoned (made ⊤, meaning anything
+may reach them) unless `KernelSetFacts` says otherwise. Where the type of a
+list, `if` or `case` is taken from its translated children, their sets are
+joined, because one child's set is a claim the others can falsify.
 
 Lambda sets make _devirtualization_ possible: an indirect call through a local
 variable whose set has exactly one member, standing for a constructor, a global
-function or a kernel registered for it, is rewritten into a direct call when
-the call supplies exactly that target's parameters. A set may be
-provisional; when a spec's demand widens later, the engine translates the node
-again and the decision is made again.
+function or a kernel registered for it, can become a direct call when the call
+supplies the number of arguments that target takes (`devirtDirectTarget`). A use
+translated later could still add functions at the arrows a value's users supply,
+so a complete set on such an arrow is replaced by ⊤ in the type of a reference,
+for example (`Engine.widenConsumed`).
 
-Much of the file is census code, gated on `lss.report`, that counts how
-members were written and read without changing what is generated.
+Some of the code is a census: it counts how members were written and read, for
+the report that `lss.report` turns on.
 
 @docs translate
-@docs demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine
+@docs demandUnifyRoot, enumNode, specializeCtorViaScheme, specializeCycle, specializePort, stampSelfSpine, recordPort
 
 -}
 
@@ -82,10 +85,10 @@ import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
-import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Monomorphize.Analysis as Analysis
 import Compiler.Monomorphize.KernelAbi as KernelAbi
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import System.Crash
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), Step)
@@ -94,7 +97,9 @@ import Compiler.Monomorphize.Solver.LssInfer as LssInfer
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Zonk as Zonk
 import Compiler.Monomorphize.State as State
+import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Compiler.Type.UnionFind as UF
+import Data.Graph as Graph
 import Data.Map as DMap
 import Data.NonEmptyList as NE
 import Data.Set as EverySet
@@ -105,12 +110,12 @@ import Maybe.Extra as Maybe
 import Set
 
 
-{-| Returns the MonoType of `canType` as `Store.classifyDirect` reads it,
-with every arrow ⊤ labelled `topKind`.
+{-| Returns the MonoType of `canType` as `Store.classifyDirect` reads it: the
+arrows of `canType` itself are ⊤ labelled `topKind`, and those inside a type
+variable the item has bound keep the sets the store has for them.
 
 The label is one of the `Mono.tkClass*` provenance codes and says which kind of
-expression was being classified. It is diagnostic only: nothing that decides
-code reads a ⊤'s label.
+expression was being classified.
 
 -}
 classifyAs : Int -> Can.Type TypeIds.MVarId -> Engine.S -> ( Mono.MonoType, Engine.S )
@@ -131,9 +136,9 @@ demandUnify annCanType demand s0 =
 {-| Does what `demandUnify` does and also returns the variable the annotation
 was loaded as.
 
-The variable is returned because a load mints new arrow structure each time;
-only type variables are shared through the memo. Loading a ground annotation
-again would therefore not see the lambda sets the demand put on its arrows.
+The variable is returned because its arrows hold the demand's lambda sets.
+Another occurrence of the type, such as the type of the definition's body, shares
+its type variables through the memo when loaded, but can have arrows of its own.
 
 -}
 demandUnifyVar : Can.Type TypeIds.MVarId -> Mono.MonoType -> Engine.S -> ( Vars.Variable, Engine.S )
@@ -163,7 +168,7 @@ also kept for that census (`qSigRoot`), whatever the body.
 -}
 demandUnifyRoot : Can.Type TypeIds.MVarId -> Mono.MonoType -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Engine.S
 demandUnifyRoot annCanType demand expr s0 =
-    case demandUnifyVar annCanType demand s0 of
+    case demandUnifyVar annCanType demand (encloses annCanType s0) of
         ( annVar, s1 ) ->
             let
                 -- Not limited to lambdas: a value such as `fns = [ incr, decr ]` has arrows too.
@@ -211,7 +216,8 @@ translated.
 
 The unification is best effort and never fails the build; a mismatch leaves
 the variables as they were. When both types are ground and contain no arrow the
-step is skipped, because the loads would touch no memo and mint no set slot.
+step is skipped, because the loads would bind no type variable and mint no set
+slot.
 
 -}
 connectTypes : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
@@ -232,9 +238,8 @@ connectTypes childCan parentCan s0 =
 
 {-| Connects each argument of a tail call with the parameter in the same
 position, as `connectTypes` does. The parameters are those of the current loop
-frame (`withLoopFrame`), which is always the callee's: a tail call is built
-only for a self-call in tail position of its own definition, with its
-arguments in parameter order. With no frame nothing is connected.
+frame (`withLoopFrame`), the function the tail call jumps back to. With no frame
+nothing is connected.
 -}
 connectTailCallArgs : List ( Name, TOpt.Expr TypeIds.MVarId ) -> Engine.S -> Engine.S
 connectTailCallArgs args s0 =
@@ -273,18 +278,15 @@ other than the parameter itself. `funcVar` is the function's type variable, the
 one its parameter types are read back from; the parameters are its first
 arrows, in order. Runs before those types are read for the loop body.
 
-A tail call is a jump back to the top of the loop, so what it passes reaches
-the parameter's uses in the whole body, including those translated before the
-tail call is reached. The parameter types are read once, from the definition's
+A tail call is a jump back to the top of the loop, so what it passes reaches the
+parameter's uses in the whole body, including those translated before the tail
+call is reached. The parameter types are read once, from the definition's
 demand, before the body is translated (`specializeCycleFuncDef`,
 `translateTailDefSingle`, `retranslateTailAtInstance`), so a member that only a
 tail call brings would be missing from them: a call through the parameter could
 be devirtualized to the one function the loop was entered with, and the
-functions the tail calls pass would never run
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F1, where `Compiler.Type.Solve.solveGo`
-dropped its occurs checks so). ⊤ is always sound (LSS_005). A parameter that
-every tail call passes on unchanged keeps its sets, and so does a parameter
-whose type has no arrow, since poisoning it changes nothing.
+functions the tail calls pass would never run. ⊤ is always sound. A parameter
+that every tail call passes on unchanged keeps its sets.
 
 -}
 poisonTailCallChangedParams : Name -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Vars.Variable -> Engine.S -> Engine.S
@@ -333,7 +335,8 @@ poisonChangedParamsGo changed names funcVar s0 =
                             s1
 
 
-{-| `poisonTailCallChangedParams` when the function has a type variable.
+{-| Does what `poisonTailCallChangedParams` does when `maybeFuncVar` holds the
+function's type variable, and nothing otherwise.
 -}
 poisonTailCallChangedMaybe : Name -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Maybe Vars.Variable -> Engine.S -> Engine.S
 poisonTailCallChangedMaybe name typedArgs body maybeFuncVar s0 =
@@ -478,8 +481,8 @@ recordFieldCanType f t =
             Nothing
 
 
-{-| Translates one TypedOptimized expression into a monomorphized expression,
-taking every type from the current work item's store.
+{-| Translates one TypedOptimized expression into a monomorphized expression, as
+part of the current work item.
 -}
 translate : TOpt.Expr TypeIds.MVarId -> Step Mono.MonoExpr
 translate expr s0 =
@@ -569,7 +572,7 @@ producerKey expr s =
         TOpt.Case _ _ _ _ _ ->
             "branch"
 
-        TOpt.Let _ _ _ ->
+        TOpt.Let _ _ _ _ ->
             "let"
 
         TOpt.Destruct _ _ _ ->
@@ -648,11 +651,13 @@ censusCallGlobal func =
 
 {-| Translates one expression by its form; `translate` adds the census on top.
 
-A node's type is normally classified from its canonical type. Where that
-leaves type variables, a container or branch takes its structure from its
-translated children instead, with lambda sets joined over all of them
-(`joinBranchTypes`), because one child's set is a claim that the others can
-falsify. A `TOpt.Shader` becomes a call of the kernel `Elm.Kernel.WebGL.shader`
+A tuple or record literal takes its type from its translated parts. The type of
+a list, `if` or `case` is classified from its canonical type, and where that
+leaves type variables it is taken from the translated children instead, if there
+are any, with their lambda sets joined (`joinBranchTypes`), because one child's
+set is a claim that the others can falsify. With LSS on, a non-empty list whose
+classified type has no type variable is still given its elements' joined sets.
+A `TOpt.Shader` becomes a call of the kernel `Elm.Kernel.WebGL.shader`
 (`shaderKernelCall`).
 
 -}
@@ -698,8 +703,8 @@ translateDispatch expr s0 =
                         case classifyAs Mono.tkClassLocal meta.tipe s1 of
                             ( resolvedType, s2 ) ->
                                 case Engine.recordLocalInstance name resolvedType s2 of
-                                    ( ( freshName, instType, _ ), s3 ) ->
-                                        ( Mono.MonoVarLocal freshName instType, s3 )
+                                    ( ( freshName, instType, ord ), s3 ) ->
+                                        ( Mono.MonoVarLocal freshName instType, publishLocalMultiUse name ord meta.tipe s3 )
 
                     else if isNM then
                         -- A let-bound number: record this use's type and name its binding (n, n$v1, ...).
@@ -713,12 +718,12 @@ translateDispatch expr s0 =
                         -- The type bound by the enclosing let, lambda or destructor can be more concrete than the meta.
                         case maybeBound of
                             Just boundType ->
-                                ( Mono.MonoVarLocal name boundType, s1 )
+                                ( Mono.MonoVarLocal name boundType, publishType meta.tipe boundType s1 )
 
                             Nothing ->
                                 case classifyAs Mono.tkClassLocal meta.tipe s1 of
                                     ( monoType, s2 ) ->
-                                        ( Mono.MonoVarLocal name monoType, s2 )
+                                        ( Mono.MonoVarLocal name monoType, publishSelfUse name meta.tipe s2 )
 
         TOpt.TrackedVarLocal _ name meta ->
             translate (TOpt.VarLocal name meta) s0
@@ -738,12 +743,12 @@ translateDispatch expr s0 =
         TOpt.VarKernel region kernelPrefix home name meta ->
             case deriveKernelAbiTypeRef ( kernelPrefix, home, name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType meta.tipe s1), s1 )
+                    ( Mono.MonoVarKernel region kernelPrefix home name (checkKernelValueAbi home name funcMonoType meta.tipe s1), publishRef expr meta.tipe s1 )
 
         TOpt.VarDebug region name _ _ meta ->
             case deriveKernelAbiTypeRef ( "Elm", "Debug", name ) meta.tipe s0 of
                 ( funcMonoType, s1 ) ->
-                    ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType meta.tipe s1), s1 )
+                    ( Mono.MonoVarKernel region "Elm" "Debug" name (checkKernelValueAbi "Debug" name funcMonoType meta.tipe s1), publishRef expr meta.tipe s1 )
 
         TOpt.List region exprs meta ->
             let
@@ -915,15 +920,18 @@ translateDispatch expr s0 =
                             ( Mono.MonoRecordCreate monoFieldsRev recType, s3 )
 
         TOpt.Access record _ fieldName meta ->
-            translateAccess record fieldName meta s0
+            case translateAccess record fieldName meta s0 of
+                ( access, s1 ) ->
+                    ( access, publishType meta.tipe (Mono.typeOf access) s1 )
 
         TOpt.Update _ record updates meta ->
             -- An update has exactly its record's type; unconnected, a let-polymorphic record's variables stay open.
             translateUpdate record updates meta.tipe (connectTypes (TOpt.typeOf record) meta.tipe s0)
 
-        TOpt.Let def body meta ->
-            -- Same type to the type checker, but separate arrow set slots per occurrence; see the Destruct arm.
-            translateLet def body meta.tipe (connectTypes (TOpt.typeOf body) meta.tipe s0)
+        TOpt.Let grouping def body meta ->
+            -- Same type to the type checker, but the two occurrences can have separate set slots;
+            -- see the Destruct arm.
+            translateLet grouping def body meta.tipe (connectTypes (TOpt.typeOf body) meta.tipe s0)
 
         TOpt.Case label root decider jumps meta ->
             case classifyAs Mono.tkClassCase meta.tipe s0 of
@@ -958,7 +966,7 @@ translateDispatch expr s0 =
             -- A number slot projected from a let-bound number root is translated body first by
             -- `specializeNumberDestruct`, so its uses decide the root's instances. The slot may be a scalar or a
             -- compound with a `number` variable (a tuple, list, record or custom field); a compound slot is then a
-            -- number root itself for the names destructured from it, or read from it, below (F2).
+            -- number root itself for the names destructured from it, or read from it, below.
             case connectTypes (TOpt.typeOf body) meta.tipe s0 of
                 s0d ->
                     case Engine.numberMultiRootType (pathRootName path) s0d of
@@ -967,24 +975,31 @@ translateDispatch expr s0 =
                                 Just eagerRootType ->
                                     case classifyAs Mono.tkClassDestr dmeta.tipe s1 of
                                         ( eagerLeaf, s2 ) ->
-                                            if (isScalarNumber eagerLeaf || mentionsNumberVar eagerLeaf) && refineRootInstance s1.env.globalTypeEnv eagerRootType path eagerLeaf /= Nothing then
-                                                specializeNumberDestruct dname path dmeta (pathRootName path) eagerRootType body s2
+                                            case
+                                                if isScalarNumber eagerLeaf || mentionsNumberVar eagerLeaf then
+                                                    refineRootInstance eagerRootType path eagerLeaf s2
 
-                                            else
-                                                case refinedSlotRoot s2.env.globalTypeEnv eagerRootType path eagerLeaf of
-                                                    Just refinedRootType ->
-                                                        -- A slot whose type is already concrete here, such as a list's tail at `List Float`
-                                                        -- in a `Float` copy, is read from the root's instance at that type.
-                                                        case Engine.recordNumberInstance (pathRootName path) refinedRootType s2 of
-                                                            ( ( freshRootName, _ ), s3 ) ->
-                                                                generalDestruct
-                                                                    (TOpt.Destructor dname (replacePathRoot freshRootName path) dmeta)
-                                                                    body
-                                                                    meta
-                                                                    (Engine.insertVar freshRootName refinedRootType s3)
+                                                else
+                                                    ( Nothing, s2 )
+                                            of
+                                                ( Just _, s3 ) ->
+                                                    specializeNumberDestruct dname path dmeta (pathRootName path) eagerRootType body s3
 
-                                                    Nothing ->
-                                                        generalDestruct destructor body meta s2
+                                                ( Nothing, s3 ) ->
+                                                    case refinedSlotRoot eagerRootType path eagerLeaf s3 of
+                                                        ( Just refinedRootType, s4 ) ->
+                                                            -- A slot whose type is already concrete here, such as a list's tail at `List Float`
+                                                            -- in a `Float` copy, is read from the root's instance at that type.
+                                                            case Engine.recordNumberInstance (pathRootName path) refinedRootType s4 of
+                                                                ( ( freshRootName, _ ), s5 ) ->
+                                                                    generalDestruct
+                                                                        (TOpt.Destructor dname (replacePathRoot freshRootName path) dmeta)
+                                                                        body
+                                                                        meta
+                                                                        (Engine.insertVar freshRootName refinedRootType s5)
+
+                                                        ( Nothing, s4 ) ->
+                                                            generalDestruct destructor body meta s4
 
                                 Nothing ->
                                     generalDestruct destructor body meta s1
@@ -1007,21 +1022,16 @@ translateDispatch expr s0 =
             specializeLambda srcLam (List.map (\( locName, pt ) -> ( A.toValue locName, pt )) trackedParams) body meta.tipe s0
 
         TOpt.Shader src attributes uniforms meta ->
-            -- A GLSL shader is a call of the kernel `Elm.Kernel.WebGL.shader` with its
-            -- unescaped source and its attribute and uniform names, in `EverySet.toList`
-            -- order (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, W1). The
-            -- Subst engine builds the same call (`Subst.Specialize`), with
-            -- `Mono.topDeclOther` for `Mono.topSynth`, as each does for `Platform.leaf`.
+            -- A GLSL shader becomes a kernel call; `shaderKernelCall` lists its arguments.
             case classifyAs Mono.tkClassMisc meta.tipe s0 of
                 ( monoType, s1 ) ->
                     ( shaderKernelCall A.zero src attributes uniforms monoType, s1 )
 
 
-{-| The call of the kernel `Elm.Kernel.WebGL.shader` that a GLSL shader of
-type `shaderType` becomes: its source, unescaped (`Shader.unescape`), and the
-names of its attributes and of its uniforms, as two lists in `EverySet.toList`
-order. The kernel has no alias, so it is called at its reference's type, three
-parameters (MONO\_037).
+{-| Builds the call of the kernel `Elm.Kernel.WebGL.shader` that a GLSL shader
+of type `shaderType` becomes. Its arguments are the shader's source, unescaped
+(`Shader.unescape`), and the names of its attributes and of its uniforms, as two
+lists in `EverySet.toList` order.
 -}
 shaderKernelCall : A.Region -> Shader.Source -> EverySet.EverySet String Name -> EverySet.EverySet String Name -> Mono.MonoType -> Mono.MonoExpr
 shaderKernelCall region (Shader.Source src) attributes uniforms shaderType =
@@ -1067,10 +1077,9 @@ translateIfBranch ifCanType ( cond, bodyExpr ) s0 =
 {-| Specializes the member `name` of a group of mutually recursive definitions
 at `demand`, producing that member's node only.
 
-References from it to itself or to other members enqueue those members as
-specs of their own, so a group of any size becomes one node per member, each
-made in its own work item. `name` is the demanded global's own name, which
-always names a member; a name that matches none aborts the build.
+A reference to a member, from inside the group or outside it, demands a spec of
+that member alone, so each member gets nodes of its own, made in separate work
+items. A `name` that matches no member aborts the build.
 
 -}
 specializeCycle : Name -> List ( Name, TOpt.Expr TypeIds.MVarId ) -> List (TOpt.Def TypeIds.MVarId) -> Mono.MonoType -> Step Mono.MonoNode
@@ -1121,14 +1130,13 @@ specializeCycleValue vexpr demand s0 =
 -- ====== PORTS ======
 
 
-{-| Specializes the port `name` of module `home` at `requestedMonoType`, the one-parameter
-function type from `paramType` to `resultType`, as a closure that calls the
-kernel `Elm.Platform.leaf` with the port's name and its argument: the payload
-of an outgoing port, the tagger of an incoming one. No encoder or decoder runs:
-the runtime reads and builds the Elm values themselves (PORT\_002). The port is
-recorded with its payload type (`Mono.portPayloadType`). With LSS on, every
-lambda set in the port's type is made ⊤ first, since the port's functions are
-handed to the runtime.
+{-| Specializes the port `name` of module `home` at `requestedMonoType`, the
+one-parameter function type from `paramType` to `resultType`, as a closure that
+calls the kernel `Elm.Platform.leaf` with the port's name and its argument: the
+payload of an outgoing port, the tagger of an incoming one. The closure calls no
+encoder or decoder. The port is recorded with its payload type
+(`Mono.portPayloadType`). With LSS on, the lambda sets of the port's type are
+made ⊤ in the store first; the node keeps `requestedMonoType` as it is.
 
 -}
 specializePort : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
@@ -1154,8 +1162,8 @@ poisonPortArrowsIfOn canType s =
 
 
 {-| Builds the port closure that `specializePort` describes. The leaf kernel's
-value parameter is `Mono.portLeafValueType`, so the argument is passed boxed
-whatever the payload type is.
+value parameter is given the type `Mono.portLeafValueType`, whatever the payload
+type is.
 -}
 specializePortBody : Bool -> ModuleName.Canonical -> Name -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Step Mono.MonoNode
 specializePortBody incoming home name canType requestedMonoType paramType resultType s0 =
@@ -1219,7 +1227,12 @@ specializePortBody incoming home name canType requestedMonoType paramType result
 already there.
 -}
 recordPort : Mono.PortRegistration -> Engine.S -> Engine.S
-recordPort reg s =
+recordPort reg s0 =
+    let
+        s : Engine.S
+        s =
+            Engine.recordWrite (Engine.WrotePort reg) s0
+    in
     if List.any (\p -> p.key == reg.key) s.ports then
         s
 
@@ -1229,12 +1242,13 @@ recordPort reg s =
 
 {-| Specializes a function member of a recursive group at `demand`.
 
-A plain definition is translated after `demandUnifyRoot` seeds its annotation.
-A tail-recursive definition becomes a `MonoTailFunc`. With LSS on, its type
-takes its structure from classifying the annotation and its lambda sets from
-the seeded annotation in the store, and each parameter is classified and given
-the sets peeled from that type. With LSS off, the parameters and type are
-classified only.
+A plain definition is translated after `demandUnifyRoot` seeds its annotation. A
+tail-recursive definition becomes a `MonoTailFunc`. With LSS on, its type takes
+its structure from classifying the annotation and its lambda sets from the
+seeded annotation in the store, in which the parameters that a tail call changes
+were made ⊤ first (`poisonTailCallChangedParams`). Each parameter is classified,
+and given the sets peeled from that type when the type has as many parameters.
+With LSS off, the parameters and type are classified only.
 
 -}
 specializeCycleFuncDef : TOpt.Def TypeIds.MVarId -> Mono.MonoType -> Step Mono.MonoNode
@@ -1249,7 +1263,8 @@ specializeCycleFuncDef def demand =
         TOpt.TailDef _ tailName typedArgs body defType _ ->
             \sIn ->
                 if sIn.env.lss.enabled then
-                    -- A classify or a fresh load could not see the lambda sets the demand put on the seeded variable.
+                    -- Classifying puts ⊤ on the type's own arrows, so the demand's lambda sets
+                    -- are read from the seeded variable.
                     case demandUnifyVar defType demand sIn of
                         ( annVar, s1a ) ->
                             let
@@ -1432,7 +1447,7 @@ specializeLambda srcLam params body canType s0 =
                             params
                             s1
             in
-            case allocLambdaId s2 of
+            case allocLambdaId (connectLambdaResult (List.length params) canType body s2) of
                 ( lambdaId, s3 ) ->
                     case Engine.scoped (\sx -> translate body (insertVars monoParams sx)) s3 of
                         ( monoBody, s4 ) ->
@@ -1454,25 +1469,44 @@ specializeLambda srcLam params body canType s0 =
                             )
 
 
+{-| Connects, with LSS on, a lambda's body to the result of the lambda's type
+`canType`, which is what follows its first `n` arrows, so that the functions the
+body returns reach the sets of that type. The two usually have the same arrows,
+but not when the body is a name typed by an annotation.
+-}
+connectLambdaResult : Int -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Engine.S
+connectLambdaResult n canType body s0 =
+    if not (s0.env.lss.enabled && LssInfer.canTypeMentionsArrow (TOpt.typeOf body)) then
+        s0
+
+    else
+        case Store.loadTypeS canType s0 of
+            ( funcVar, s1 ) ->
+                unifyResultWithExpected funcVar n (TOpt.typeOf body) s1
+
+
 {-| Returns a lambda's type and, under LSS, the member id minted for it.
 
 With LSS off this is the classified type and no member.
 
-With LSS on, the lambda's type is loaded into the store, the lambda's own
-member is written into the sets of the first `arity` arrows of its result
-spine, and the type is read back, so those arrows carry the lambda together
-with whatever the demand put there. `arity` is the lambda's parameter count,
-so the arrows of a function the body returns are not marked. The structure of
-the result still comes from classifying `canType`; only the lambda sets come
-from the store.
+With LSS on, the lambda's type is loaded into the store, members are written into
+the sets of the first `arity` arrows of its result spine, and the type is read
+back, so those arrows carry them together with whatever the demand put there. The
+member is the lambda's own, except below the head arrow of a lambda recorded as a
+root (see below), where it is a partial application of the global. `arity` is the
+lambda's parameter count, so the arrows of a function the body returns are not
+marked. The structure of the result still comes from classifying `canType`; only
+the lambda sets come from the store.
 
 A definition's own lambda uses the annotation variable `demandUnifyRoot` kept,
-when its type matches ignoring arrow ids, instead of a fresh load, so the
-demand's sets reach its parameters. The kept variable is then cleared. Such a
-lambda's member is also recorded as the root lambda of the current global, so
-that it is minted under the global's key, except when a let-bound function's
-instance is being re-translated (the id would name the enclosing global
-instead) or the global is a kernel alias.
+when its type matches ignoring arrow ids, instead of loading the type through
+the item's memos, so the demand's sets reach its parameters. The kept variable
+is then cleared. Such a lambda is also recorded as the root lambda of the
+current global, so that its member is minted under the global's key, except when
+a let-bound function's instance is being translated, where the id would name the
+enclosing global instead. The type of any other lambda is widened
+(`Engine.widenConsumed`), since what is given the lambda may be translated after
+it.
 
 -}
 classifyLambdaHead : Int -> Maybe TypeIds.SrcLambdaId -> Can.Type TypeIds.MVarId -> Step ( Mono.MonoType, Maybe Int )
@@ -1482,7 +1516,7 @@ classifyLambdaHead arity srcLam canType s0 =
             ( maybeRootVar, s0b ) =
                 case s0.itemAux.lssRootAnn of
                     Just ( annCanType, annVar ) ->
-                        -- Arrow ids differ per occurrence, so the match must ignore them.
+                        -- Arrow ids can differ between occurrences, so the match must ignore them.
                         if sameCanTypeIgnoringArrows annCanType canType then
                             let
                                 aux0 =
@@ -1544,7 +1578,23 @@ classifyLambdaHead arity srcLam canType s0 =
                             ( zonked, s3 ) ->
                                 case classifyAs Mono.tkClassLambda canType s3 of
                                     ( classified, s4 ) ->
-                                        ( ( Mono.overlayAnnotations classified zonked, maybeMid ), s4 )
+                                        let
+                                            headType : Mono.MonoType
+                                            headType =
+                                                Mono.overlayAnnotations classified zonked
+
+                                            ( typeOut, s5 ) =
+                                                Engine.consDeepS
+                                                    (if maybeRootVar == Nothing then
+                                                        -- What is given it may be translated later.
+                                                        Engine.widenConsumed True headType
+
+                                                     else
+                                                        headType
+                                                    )
+                                                    s4
+                                        in
+                                        ( ( typeOut, maybeMid ), s5 )
 
     else
         case classifyAs Mono.tkClassLambda canType s0 of
@@ -1564,15 +1614,24 @@ allocLambdaId =
 -- ====== VAR REFERENCES ======
 
 
-{-| Translates a reference to a global that is not being called as a
-`MonoVarGlobal`. The reference's type comes from `classifyRef`, and a spec of
-the global at that type is enqueued (`enqueueSpecStamped`).
+{-| Translates a reference to a global as a `MonoVarGlobal`. The reference's
+type comes from `classifyRef`, with LSS on also widened
+(`Engine.widenConsumed`), and a spec of the global at that type is enqueued
+(`enqueueSpecStamped`).
 -}
 translateVarRef : TOpt.Expr TypeIds.MVarId -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateVarRef refExpr region global canType s0 =
     case classifyRef refExpr canType s0 of
-        ( monoType, s1 ) ->
-            case enqueueSpecStamped global monoType s1 of
+        ( monoType0, s1 ) ->
+            let
+                ( monoType, s1c ) =
+                    if s1.env.lss.enabled then
+                        Engine.consDeepS (Engine.widenConsumed True monoType0) s1
+
+                    else
+                        ( monoType0, s1 )
+            in
+            case enqueueSpecStamped global monoType s1c of
                 ( specId, s2 ) ->
                     ( Mono.MonoVarGlobal region specId monoType, s2 )
 
@@ -1580,11 +1639,11 @@ translateVarRef refExpr region global canType s0 =
 {-| Returns the type of a reference to a global.
 
 With LSS on and an arrow in `canType`, the type is loaded into the store, the
-referenced value's own member is written into its head set
-(`injectArgLambdaMember`, the same as for a call argument), and the type is
-read back. Classifying alone would put ⊤ on every arrow, so a bare reference
-such as the elements of `[ incr, decr ]` would carry no set. Otherwise the type
-is classified.
+members of the referenced value are written into its sets
+(`injectArgLambdaMember`, the same as for a call argument), and the type is read
+back. Classifying alone would put ⊤ on the arrows of `canType`, so a bare
+reference such as the elements of `[ incr, decr ]` would carry no set. Otherwise
+the type is classified.
 
 -}
 classifyRef : TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> ( Mono.MonoType, Engine.S )
@@ -1629,10 +1688,11 @@ monoTypeMentionsEco mt =
 -- ====== CALLS ======
 
 
-{-| Translates a call by the form of its callee: a global (whose annotation
-is preferred to the reference's type), a kernel or `Debug` function, a local
-(which may be a let-bound function), or any other expression, which is an
-indirect call.
+{-| Translates a call by the form of its callee: a global or a member of a
+recursive group (whose annotation is preferred to the reference's type), a
+kernel or `Debug` function, a local (which may be a let-bound function), or any
+other expression, which is an indirect call. A reference to a `Box` constructor
+is among the others.
 -}
 translateCall : A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateCall region func args callCanType =
@@ -1653,6 +1713,11 @@ translateCall region func args callCanType =
                         in
                         translateGlobalCall region funcRegion ref funcCanType args callCanType s1
 
+        TOpt.VarCycle funcRegion home name funcMeta ->
+            -- A recursive group's own member is called as any other global, so that its signature
+            -- says which functions the call returns.
+            translateCall region (TOpt.VarGlobal funcRegion (TOpt.Global home name) funcMeta) args callCanType
+
         TOpt.VarKernel funcRegion kernelPrefix home name funcMeta ->
             translateKernelCall region funcRegion kernelPrefix home name ( kernelPrefix, home, name ) funcMeta.tipe args callCanType
 
@@ -1660,7 +1725,7 @@ translateCall region func args callCanType =
             translateKernelCall region funcRegion "Elm" "Debug" name ( "Elm", "Debug", name ) funcMeta.tipe args callCanType
 
         TOpt.TrackedVarLocal _ name funcMeta ->
-            -- An untracked `VarLocal` is generated code's argument or record operand, never a callee.
+            -- An untracked `VarLocal` goes to `translateIndirectCall` below.
             localCalleeCall region func name funcMeta args callCanType
 
         _ ->
@@ -1686,9 +1751,9 @@ localCalleeCall region func name funcMeta args callCanType s0 =
 
 The function's type is instantiated afresh, its parameters are unified with the
 arguments' types and its result with the call's type, and the arguments are
-translated. The function's instance is then recorded at the read-back type, and
-the callee becomes a reference to that instance's binding (`f`, `f$1`, ...).
-So `applyTwo (\x y -> x) 1 2` gives `applyTwo` an instance at `Int`.
+translated. The function's instance is then recorded for the read-back type
+(`Engine.recordLocalInstance`), and the callee becomes a reference to that
+instance's binding (`f`, `f$1`, ...).
 
 -}
 translateLocalMultiCall : A.Region -> Name -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -1697,7 +1762,7 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
         argCount =
             List.length args
     in
-    case instantiate funcCanType s0 of
+    case instantiateUse (TOpt.VarLocal name { tipe = funcCanType, tvar = Nothing }) s0 of
         ( funcVar, s1 ) ->
             case unifyParamsCollect funcVar args s1 of
                 ( argStash, s2 ) ->
@@ -1711,7 +1776,7 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
                                                 ( funcMonoType, s5 ) ->
                                                     case callResultType argCount funcMonoType callCanType s5 of
                                                         ( resultMonoType, s6 ) ->
-                                                            case Engine.recordLocalInstance name funcMonoType s6 of
+                                                            case Engine.recordLocalInstance name funcMonoType s6 |> publishLocalMultiCall name funcVar of
                                                                 ( ( freshName, instType, _ ), s7 ) ->
                                                                     ( Mono.MonoCall region
                                                                         (Mono.MonoVarLocal freshName instType)
@@ -1722,16 +1787,17 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
                                                                     )
 
 
-{-| Translates a call whose callee is an arbitrary expression rather than a
-global or kernel reference: a local holding a function, a field access, the
+{-| Translates a call whose callee has no translation of its own in
+`translateCall`, such as a local holding a function, a field access or the
 result of another call.
 
 The callee's type is first connected to the shape `arg1 -> ... -> result`
-(`appShapeConnect`), since for a function taken out of a pattern this call is
-the only place its type meets concrete arguments. The arguments and the callee
-are then translated, and the call is devirtualized when `devirtDirectTarget`
-names a single target; otherwise it stays indirect (`indirectCallFallback`).
-Under `lss.report` the call is counted as saturating or partial.
+(`appShapeConnect`), since the type of a function taken out of a pattern may
+meet concrete arguments only here. The arguments and the callee are then
+translated, and the call is devirtualized when `devirtDirectTarget` names a
+single target and, for a kernel, the kernel's guards accept the call; otherwise
+it stays indirect (`indirectCallFallback`). Under `lss.report` the call is
+counted as saturating or partial.
 
 -}
 translateIndirectCall : A.Region -> TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -1756,8 +1822,7 @@ translateIndirectCall region func args callCanType s0 =
 built from the arguments' and the call's types.
 
 The callee's type is first unified with the type bound to it in the variable
-environment (`enrichFromEnv`), which links it to its declaration's types; a
-rebuilt tail call's types are otherwise consistent only among themselves. When
+environment (`enrichFromEnv`), which links it to its declaration's types. When
 the callee is a local bound by a destructuring pattern, the shape is also
 unified with the destructor's type, which carries it back to the value the
 function was taken from.
@@ -1845,8 +1910,9 @@ translateIndirectCallBody region func args callCanType s0 =
                                                 indirectCallFallback region monoFunc monoArgs (List.length args) callCanType (bumpKernelDeclineEmission home name monoArgs resultMonoType s5)
 
                                             else
-                                                -- `kernelDevirtShapeOk` passed only the registered arity, so this never splits.
-                                                kernelCallAtDeclaredArity region region kernelPrefix home name (TOpt.typeOf func) funcMonoType monoArgs resultMonoType (bumpDevirtKernel s5)
+                                                -- `kernelDevirtEmissionOk` has checked the argument
+                                                -- count against the registered arity.
+                                                kernelCallAtDeclaredArity region region kernelPrefix home name (TOpt.typeOf func) funcMonoType monoArgs resultMonoType (Engine.noteRead (Engine.kernelFact ( kernelPrefix, home, name )) (bumpDevirtKernel s5))
 
                         ( Nothing, s3 ) ->
                             indirectCallFallback region monoFunc monoArgs (List.length args) callCanType s3
@@ -1882,11 +1948,12 @@ kernelDevirtArity prefix home name =
 {-| Tells whether a kernel's derived ABI type passes the kernel's shape guard
 `guard` from `KernelFacts`, for the registered `arity`.
 
-A guard that lists positions requires that none of those positions, peeled
-from the derived type, is an unboxed scalar (`unboxedScalar`). For
-`List.cons` the positions are the tail and the result, which are lists and so
-are always boxed; a derived type with a scalar there means the call's types
-are not reliable. A type with too few parameters fails.
+A guard that lists positions requires that none of those positions, peeled from
+the derived type, is an unboxed scalar (`unboxedScalar`). For `List.cons` the
+positions are the tail and the result, which are lists and so are always boxed;
+a derived type with a scalar there means the call's types are not reliable.
+Under such a guard, a type with too few parameters fails too. `ShapeAny` accepts
+any type.
 
 -}
 kernelDevirtShapeOk : Int -> KernelFacts.ShapeGuard -> Mono.MonoType -> Bool
@@ -1960,14 +2027,12 @@ peelArrowGo remaining tipe acc =
 {-| Tells whether a direct kernel call may be emitted with these translated
 arguments and result type.
 
-Code generation declares the kernel from the argument and result types of the
-call, not from the callee's type, so the guard is checked on them as well: the
-call must supply exactly the registered number of arguments, the guarded
-positions must not be unboxed scalars, and no argument or result type may
-contain a `number` variable anywhere. Such a variable means the types are not
-settled yet; it may later be closed to `Int` (see `unboxedScalar`), which can
-make the declaration disagree with another of the same kernel. `arity` and
-`guard` are the kernel's registration in `KernelFacts`.
+`kernelDevirtShapeOk` checks the derived type; this checks the types the call
+itself has. The call must supply exactly the registered number of arguments, the
+guarded positions must not be unboxed scalars, and no argument or result type
+may contain a `number` variable anywhere. Such a variable means the types are
+not settled yet; it may later be closed to `Int` (see `unboxedScalar`). `arity`
+and `guard` are the kernel's registration in `KernelFacts`.
 
 -}
 kernelDevirtEmissionOk : Int -> KernelFacts.ShapeGuard -> List Mono.MonoExpr -> Mono.MonoType -> Bool
@@ -2059,14 +2124,10 @@ There is one only when LSS is on, the callee is a local variable (so dropping
 the callee expression drops no computation), and the head lambda set of the
 callee's translated type has exactly one member. A member that stands for a
 global (`Engine.standaloneMemberGlobal`) is decided by `devirtGlobalTarget`,
-unless the global is an alias of a kernel, which is decided like a kernel. A
-member that stands for a kernel is decided by `devirtKernelTarget`. A
-partial-application member stands for neither, so it is never a target. A
-kernel target also needs the call to supply exactly its registered number of
-arguments.
-
-The set may be provisional. If the spec's demand widens later, the node is
-translated again and the decision is made again with the wider set.
+unless the global is an alias of a kernel, which is never a target. A member
+that stands for a kernel is decided by `devirtKernelTarget`. A
+partial-application member stands for neither, so it is never a target. A kernel
+target also needs the call to supply exactly its registered number of arguments.
 
 -}
 devirtDirectTarget : TOpt.Expr TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Mono.MonoExpr -> Step (Maybe DevirtTarget)
@@ -2084,7 +2145,12 @@ devirtDirectTarget func args monoFunc s0 =
                     ( Nothing, s1 ) ->
                         devirtKernelTarget m (List.length args) s1
 
-                    ( Just ctorGlobal, s1 ) ->
+                    ( Just ctorGlobal, s1raw ) ->
+                        let
+                            s1 : Engine.S
+                            s1 =
+                                Engine.noteRead (Engine.targetFact ctorGlobal) s1raw
+                        in
                         case LssInfer.kernelAliasOf ctorGlobal s1 of
                             Just _ ->
                                 -- Every member mint maps a kernel alias to its kernel's `k|` member, so this
@@ -2214,12 +2280,19 @@ recordKernelArityMiss s =
     { s | lssStats = { stats | declinedKernelArity = stats.declinedKernelArity + 1 } }
 
 
-{-| Tells whether a global's node, following links, is a constructor with
-fields (`Ctor` or `Box`). An enum is not.
+{-| Tells whether a global's node, following links, is a `Ctor` or a `Box`. An
+`Enum` is not.
 -}
 isCtorNode : TOpt.Global -> Engine.S -> Bool
 isCtorNode g s =
-    case Engine.nodeOf g s.env of
+    isCtor (Engine.ifaceNodeOf g s.env) s
+
+
+{-| Does what `isCtorNode` does for a global whose node is `node`.
+-}
+isCtor : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
+isCtor node s =
+    case node of
         Just (TOpt.Ctor _ _ _) ->
             True
 
@@ -2227,7 +2300,7 @@ isCtorNode g s =
             True
 
         Just (TOpt.Link target) ->
-            isCtorNode target s
+            isCtor (Engine.linkedNodeOf target s.env) s
 
         _ ->
             False
@@ -2238,7 +2311,14 @@ tracked definition, or a recursive group.
 -}
 isBodyNode : TOpt.Global -> Engine.S -> Bool
 isBodyNode g s =
-    case Engine.nodeOf g s.env of
+    isBody (Engine.ifaceNodeOf g s.env) s
+
+
+{-| Does what `isBodyNode` does for a global whose node is `node`.
+-}
+isBody : Maybe (TOpt.Node TypeIds.MVarId) -> Engine.S -> Bool
+isBody node s =
+    case node of
         Just (TOpt.Define _ _ _) ->
             True
 
@@ -2249,14 +2329,14 @@ isBodyNode g s =
             True
 
         Just (TOpt.Link target) ->
-            isBodyNode target s
+            isBody (Engine.linkedNodeOf target s.env) s
 
         _ ->
             False
 
 
-{-| Tells whether a callee is a reference to a local variable. Only a
-`TrackedVarLocal` is ever a callee.
+{-| Tells whether a callee is a reference to a local variable, as a
+`TrackedVarLocal`.
 -}
 calleeIsPlainVar : TOpt.Expr TypeIds.MVarId -> Bool
 calleeIsPlainVar func =
@@ -2393,17 +2473,16 @@ peelResultAnno n t =
 {-| Translates a call to a global function.
 
 The type the callee is demanded at is found by instantiating its type afresh,
-unifying its parameters with the arguments' types and its result with the
-call's type, and reading the result back; `translateGlobalCallSlow` does this
-in full. Two faster paths give the same result where they can:
-`translateGlobalCallFast` for a callee whose type has no variables, and
-`translateGlobalCallGroundMemo` for a call whose argument and result types have
-none. Neither is taken while a let-bound function or number is having its uses
-recorded, because the full path records them. With LSS on, neither is taken
-unless the callee's signature is trivial, no argument's type has an arrow, and
-the call is not a partial application with a function-typed result
-(`lssFastOk`, `needsPapSlow`), because the fast paths would put ⊤ on every
-arrow.
+unifying its parameters with the arguments' types and its result with the call's
+type, and reading the result back; `translateGlobalCallSlow` does this in full.
+There are two faster paths: `translateGlobalCallFast` for a callee whose type
+has no variables, and `translateGlobalCallGroundMemo` for a call whose argument
+and result types have none. Neither is taken while a let-bound function or
+number is having its uses recorded, because the full path records them. With LSS
+on, neither is taken unless the callee's signature is trivial, no argument's
+type has an arrow, and the call is not a partial application with a
+function-typed result (`lssFastOk`, `needsPapSlow`), because the fast paths do
+not write the members and signature sets that such a call needs.
 
 -}
 translateGlobalCall : A.Region -> A.Region -> Engine.GlobalRef -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -2433,10 +2512,9 @@ translateGlobalCall region funcRegion ref funcCanType args callCanType s =
 
 {-| Tells whether a call must take the full path because, with LSS on, it
 supplies fewer arguments than the global's declared arity and its result type
-has an arrow. Such a partial application needs store structure for its
-result's arrows to carry the partial-application member, and the fast paths
-build none. `lssFastOk` never looks at the call's result type, so `(::) x`
-would otherwise take a fast path.
+has an arrow. Such a partial application gets its member from
+`unifyResultThenInjectPap`, which the fast paths do not call. `lssFastOk` never
+looks at the call's result type, so `(::) x` would otherwise take a fast path.
 -}
 needsPapSlow : Engine.GlobalRef -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Engine.S -> Bool
 needsPapSlow ref args callCanType s =
@@ -2497,8 +2575,8 @@ canTypeHasArrow t =
 
 
 {-| Tells whether two canonical types are equal once every arrow id is
-ignored. A definition's annotation and its body's type give the same arrow
-different ids, so plain `==` would not match them. Types that are already
+ignored. A definition's annotation and its body's type can give the same arrow
+different ids, and plain `==` would then not match them. Types that are already
 equal are not copied.
 -}
 sameCanTypeIgnoringArrows : Can.Type TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Bool
@@ -2692,17 +2770,20 @@ translateGlobalCallFast region funcRegion ref funcCanType args callCanType s0 =
 
 
 {-| Translates a call to a global whose argument and result types have no
-variables, memoising the outcome.
+variables, memoizing the outcome.
 
 The memo key is the global together with the function type built from the
-argument types and the call's type. On a miss the callee's type is
-instantiated, unified with them and read back, the spec is enqueued, and the
-callee's type, the result type and the spec id are stored. On a hit those are
-reused and only the arguments are translated. Ground types touch no type
-variable of the item, so a hit leaves the store as a miss would have, apart
-from the instantiation itself. The key's arrows all carry ⊤, which is enough
-because `lssFastOk` keeps calls whose types could carry lambda sets off this
-path.
+argument types and the call's type. On a miss the callee's type is instantiated,
+unified with them and read back, the spec is enqueued, and the callee's type,
+the result type and the spec id are stored. On a hit those are reused and only
+the arguments are translated. The key says nothing about lambda sets, which is
+enough because `lssFastOk` keeps calls whose arguments' types have an arrow off
+this path.
+
+A call's result type may still have an arrow, and what the store holds for that
+arrow comes from the rest of the item that missed. Kept as it is, the entry
+would depend on which item asked first, so with LSS on the callee's type is
+widened to ⊤ before it is stored.
 
 -}
 translateGlobalCallGroundMemo : A.Region -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -2719,7 +2800,15 @@ translateGlobalCallGroundMemo region funcRegion global funcCanType args callCanT
         ( Just ( funcMonoType, resultMonoType, specId ), s1 ) ->
             -- The spec was enqueued on the miss, so it is not enqueued again.
             case Engine.traverse translate args s1 of
-                ( monoArgs, s2 ) ->
+                ( monoArgs, s2a ) ->
+                    let
+                        s2 =
+                            if s2a.staleLog.on then
+                                Engine.recordDemand specId (Tuple.first (stampSelfSpine global funcMonoType s2a)) s2a
+
+                            else
+                                s2a
+                    in
                     ( Mono.MonoCall region
                         (Mono.MonoVarGlobal funcRegion specId funcMonoType)
                         monoArgs
@@ -2739,7 +2828,18 @@ translateGlobalCallGroundMemo region funcRegion global funcCanType args callCanT
                                 (unifyParamsWithArgExprs funcVar args s2)
                     in
                     case Store.zonkToMono funcVar s3 of
-                        ( funcMonoType, s4 ) ->
+                        ( funcRead, s4 ) ->
+                            let
+                                -- An arrow of the call's type has a slot in this item's store, so what is
+                                -- read back there is this item's; another item must not get it.
+                                funcMonoType : Mono.MonoType
+                                funcMonoType =
+                                    if s4.env.lss.enabled && canTypeHasArrow callCanType then
+                                        Mono.widenSets funcRead
+
+                                    else
+                                        funcRead
+                            in
                             case callResultType (List.length args) funcMonoType callCanType s4 of
                                 ( resultMonoType, s5 ) ->
                                     case translateArgsLambdasLast args s5 of
@@ -2761,11 +2861,10 @@ The callee's type is instantiated afresh with its signature facts applied
 (`instantiateLss`), its parameters are unified with the arguments' types
 (`unifyParamsCollect`) and its result with the call's type, and a partial
 application gets its member (`unifyResultThenInjectPap`). Only then are the
-arguments translated, so that a use of a local inside an argument sees the
-type the call demands of it. The callee's type is read back, a spec is
-enqueued at it, and the call is built. With LSS on, a constructor applied to
-an argument whose type has a set variable or a non-legacy ⊤
-(`Mono.hasVarAnno`) marks the spec (`Engine.markFlexCtorSpec`).
+arguments translated, so that a use of a local inside an argument sees the type
+the call demands of it. The callee's type is read back, with LSS on also widened
+unless the global is a constructor (`widenLate`), a spec is enqueued at it, and
+the call is built.
 
 -}
 translateGlobalCallSlow : A.Region -> A.Region -> TOpt.Global -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -2786,24 +2885,19 @@ translateGlobalCallSlow region funcRegion global funcCanType args callCanType s0
                                     case censusArgs global args s3b of
                                         s4 ->
                                             case Store.zonkToMono funcVar s4 of
-                                                ( funcMonoType, s5 ) ->
+                                                ( funcRead, s5r ) ->
+                                                    let
+                                                        ( funcMonoType, s5 ) =
+                                                            if s5r.env.lss.enabled && not (isCtorNode global s5r) then
+                                                                Engine.consDeepS (widenLate argCount funcRead) s5r
+
+                                                            else
+                                                                ( funcRead, s5r )
+                                                    in
                                                     case callResultType argCount funcMonoType callCanType s5 of
                                                         ( resultMonoType, s6 ) ->
                                                             case enqueueSpecStamped global funcMonoType s6 of
-                                                                ( specId, s7pre ) ->
-                                                                    let
-                                                                        s7 =
-                                                                            if
-                                                                                s7pre.env.lss.enabled
-                                                                                    && not (List.isEmpty monoArgs)
-                                                                                    && List.any (Mono.hasVarAnno << Mono.typeOf) monoArgs
-                                                                                    && isCtorNode global s7pre
-                                                                            then
-                                                                                Engine.markFlexCtorSpec specId s7pre
-
-                                                                            else
-                                                                                s7pre
-                                                                    in
+                                                                ( specId, s7 ) ->
                                                                     ( Mono.MonoCall region
                                                                         (Mono.MonoVarGlobal funcRegion specId funcMonoType)
                                                                         monoArgs
@@ -2811,6 +2905,58 @@ translateGlobalCallSlow region funcRegion global funcCanType args callCanType s0
                                                                         Mono.defaultCallInfo
                                                                     , s7
                                                                     )
+
+
+{-| Returns the type of a global called with `n` arguments with ⊤ in place of
+the sets that something translated later could still add to: those of what is
+passed to the functions the call returns, and of what the callee passes to the
+functions it is given. The sets of the functions the call itself passes stay,
+since the arguments have been translated.
+-}
+widenLate : Int -> Mono.MonoType -> Mono.MonoType
+widenLate n monoType =
+    case monoType of
+        Mono.MFunction anno args ret ->
+            if n > 0 then
+                Mono.mFunction anno
+                    (List.map (\a -> widenGiven (Hash.value a)) args)
+                    (widenLate (n - List.length args) (Hash.value ret))
+
+            else
+                Engine.widenConsumed True monoType
+
+        _ ->
+            Engine.widenConsumed True monoType
+
+
+{-| Returns the type of an argument with ⊤ on the arrows inside the parameters
+of the functions it holds, whose functions the callee supplies.
+-}
+widenGiven : Mono.MonoType -> Mono.MonoType
+widenGiven monoType =
+    let
+        go : Hash.Hashed Mono.MonoType -> Mono.MonoType
+        go t =
+            widenGiven (Hash.value t)
+    in
+    case monoType of
+        Mono.MFunction anno args ret ->
+            Mono.mFunction anno (List.map (\a -> Mono.widenSets (Hash.value a)) args) (go ret)
+
+        Mono.MList t ->
+            Mono.mList (go t)
+
+        Mono.MTuple ts ->
+            Mono.mTuple (Mono.tupleMap go ts)
+
+        Mono.MRecord fields ->
+            Mono.mRecord (Dict.map (\_ t -> go t) fields)
+
+        Mono.MCustom home name args ->
+            Mono.mCustom home name (List.map go args)
+
+        _ ->
+            monoType
 
 
 {-| Counts, under `lss.report`, the arguments of a call to `global` whose
@@ -3005,7 +3151,7 @@ argShapeName arg =
         TOpt.TrackedVarLocal _ _ _ ->
             "local"
 
-        TOpt.Let _ _ _ ->
+        TOpt.Let _ _ _ _ ->
             "letWrapped"
 
         TOpt.If _ _ _ ->
@@ -3020,10 +3166,9 @@ argShapeName arg =
 
 {-| Translates a call to a kernel function.
 
-The kernel's type is derived from the call first (`deriveKernelAbiTypeCall`),
-which unifies its parameters with the arguments' types, so the arguments are
-translated after their variables are concrete: in `1.4 * n`, `n`'s number
-variable is already `Float` when `n` is translated.
+The kernel's type is derived from the call first
+(`deriveKernelAbiTypeCallStash`), which unifies its parameters with the
+arguments' types, so that the arguments are translated with what that settles.
 
 -}
 translateKernelCall : A.Region -> A.Region -> Name -> Name -> Name -> ( String, String, String ) -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -3034,12 +3179,12 @@ translateKernelCall region funcRegion kernelPrefix home name kernelId funcCanTyp
                 ( monoArgs, s2 ) ->
                     case callResultType (List.length args) funcMonoType callCanType s2 of
                         ( resultMonoType, s3 ) ->
-                            kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType s3
+                            kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType funcMonoType monoArgs resultMonoType (publishType callCanType resultMonoType s3)
 
 
-{-| Builds the call of a kernel to `monoArgs` under MONO_037, given the kernel's
-type at the call (`funcMonoType`, derived from the reference's type
-`funcCanType`) and the call's result type.
+{-| Builds the call of a kernel to `monoArgs`, given the kernel's type at the
+call (`funcMonoType`, derived from the reference's type `funcCanType`) and the
+call's result type.
 
 A kernel takes its declared arity `k` of arguments (`LssInfer.kernelDeclaredArity`).
 When the use makes the kernel's result variable a function, its type has more
@@ -3085,11 +3230,11 @@ kernelCallAtDeclaredArity region funcRegion kernelPrefix home name funcCanType f
             ( Mono.MonoCall region (Mono.MonoVarKernel funcRegion kernelPrefix home name funcMonoType) monoArgs resultMonoType Mono.defaultCallInfo, s0 )
 
 
-{-| Returns a kernel's type cut to its declared arity `k` (MONO_037): when the
-type has more than `k` parameters over all its stages, what follows the `k`th is
-replaced by a fresh `CEcoValue` variable. That part is a function the kernel
-returns, and a function crosses the ABI boxed either way (REP_ABI_001). A type
-with `k` parameters or fewer, or `k` below 1, is returned as it is.
+{-| Returns a kernel's type cut to its declared arity `k`: when the type has
+more than `k` parameters over all its stages, what follows the `k`th is replaced
+by a fresh `CEcoValue` variable. That part is a function the kernel returns, and
+a function crosses the ABI boxed either way. A type with `k` parameters or
+fewer, or `k` below 1, is returned as it is.
 -}
 cutKernelType : Int -> Mono.MonoType -> Step Mono.MonoType
 cutKernelType k monoType s =
@@ -3184,8 +3329,9 @@ bindKernelArgs k monoArgs s0 =
         ( ( [], monoArgs ), s0 )
 
 
-{-| Whether evaluating an expression could log or crash: anything but a
-literal, a reference, an accessor, a closure or the unit value.
+{-| Tells whether an expression is taken as one whose evaluation could log or
+crash: any form but a literal, a reference, an accessor, a closure or the unit
+value.
 -}
 mayHaveEffect : Mono.MonoExpr -> Bool
 mayHaveEffect expr =
@@ -3268,12 +3414,13 @@ deriveKernelAbiTypeCall kernelId canFuncType args s0 =
 {-| Does `deriveKernelAbiTypeCall`, also returning the `ArgStash` of each
 argument, for translating the arguments with `translateArgsWith`.
 
-When an argument is a let-bound number (`StashNumberMulti`) and the call's
-type is given, the kernel's result is unified with it before the arguments are
-read back, as `translateGlobalCallSlow` does for a global. The argument's fresh
-copy of its type meets the kernel's parameter, and for a kernel such as
-`Basics.mul : number -> number -> number` only the result says whether this
-use is an `Int` or a `Float`.
+When an argument is a let-bound number (`StashNumberMulti`) and the call's type
+is given, the kernel's result is unified with it before the arguments are read
+back, as `translateGlobalCallSlow` does for a global. The argument's fresh copy
+of its type meets the kernel's parameter, and for a kernel such as
+`Basics.mul : number -> number -> number` it can be the result that says whether
+this use is an `Int` or a `Float`. When no argument is one, only the lambda sets
+of the result and the call's type are joined (`joinKernelResult`).
 
 -}
 deriveKernelAbiTypeCallStash : ( String, String, String ) -> Can.Type TypeIds.MVarId -> List (TOpt.Expr TypeIds.MVarId) -> Maybe (Can.Type TypeIds.MVarId) -> Step ( Mono.MonoType, List ArgStash )
@@ -3290,10 +3437,35 @@ deriveKernelAbiTypeCallStash kernelId canFuncType args maybeCallCanType =
                                         ( ( funcVar, stash ), unifyResultWithExpected funcVar (List.length args) callCanType s2 )
 
                                     else
-                                        ( ( funcVar, stash ), s2 )
+                                        ( ( funcVar, stash ), joinKernelResult funcVar (List.length args) callCanType s2 )
 
                                 Nothing ->
                                     ( ( funcVar, stash ), s2 )
+
+
+{-| Joins, with LSS on, the lambda sets of what remains of a kernel's type after
+`argCount` arrows with those of the call's type, so that functions the kernel
+takes from its arguments and returns, as `List.cons` does, reach the call's
+type. The types are not unified. Where the two types stop matching, as when the
+kernel's result variable is in no argument, sets of the call's type become ⊤
+(`LssInfer.joinArrowSets`).
+-}
+joinKernelResult : Vars.Variable -> Int -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+joinKernelResult funcVar argCount callCanType s0 =
+    if not (s0.env.lss.enabled && LssInfer.canTypeMentionsArrow callCanType) then
+        s0
+
+    else
+        case resultVarAfter funcVar argCount s0 of
+            ( maybeResultVar, s1 ) ->
+                case Store.loadTypeS callCanType s1 of
+                    ( callVar, s2 ) ->
+                        case maybeResultVar of
+                            Just resultVar ->
+                                LssInfer.joinArrowSets identity resultVar callVar s2
+
+                            Nothing ->
+                                Store.poisonArrowSets callVar s2
 
 
 {-| Tells whether an argument's stash is for a let-bound number.
@@ -3327,14 +3499,14 @@ fresh instantiation; the argument's translation reads it back to record the
 function's instance at the type this call demands.
 
 `StashNumberMulti` is for an argument that is a reference to a let-bound
-number (`translateNumberMultiLet`). The type checker gives every use of such a
-value the binding's own type, so the uses share its variables; unified
-directly, an `Int` use and a `Float` use would meet in one variable. Its type is
-instantiated afresh for this call instead, and the argument's translation reads
-the fresh variable back to record the number's instance at the type this call
-demands.
+number (`translateNumberMultiLet`). A use of such a value carries the binding's
+own type, so the uses share its variables; unified directly, an `Int` use and a
+`Float` use would meet in one variable. Its type is instantiated afresh for this
+call instead, and the argument's translation reads the fresh variable back to
+record the number's instance at the type this call demands.
 
-`StashNone` is for every other argument, which is translated normally.
+`StashNone` is for every other argument, and for one the function's type has no
+parameter for. It is translated normally.
 
 -}
 type ArgStash
@@ -3346,11 +3518,11 @@ type ArgStash
 {-| Unifies, best effort, each parameter of a function variable with the
 corresponding argument, and returns one `ArgStash` per argument.
 
-An argument that refers to a let-bound function is unified as a fresh
-instantiation of its type. Any other argument is unified as `argUnifyVar`
-loads it, which also brings in the type bound to a local in the variable
-environment and writes the argument's own member into its lambda sets. When
-the function variable runs out of arrows, the remaining arguments are left
+An argument that refers to a let-bound function or a let-bound number is unified
+as a fresh instantiation of its type. Any other argument is unified as
+`argUnifyVar` loads it, which also brings in the type bound to a local in the
+variable environment and writes the argument's own member into its lambda sets.
+When the function variable runs out of arrows, the remaining arguments are left
 ununified.
 
 -}
@@ -3370,7 +3542,7 @@ unifyParamsCollect funcVar args s0 =
                                     case maybeLM of
                                         Just _ ->
                                             -- No `injectArgLambdaMember` here: `translateArgsWith` writes the instance's member.
-                                            case instantiate (TOpt.typeOf arg) s2 of
+                                            case instantiateUse arg s2 of
                                                 ( freshVar0, s3 ) ->
                                                     case unifyStepBestEffort pParam freshVar0 s3 of
                                                         s4 ->
@@ -3382,7 +3554,7 @@ unifyParamsCollect funcVar args s0 =
                                             case numberMultiArgName arg s2 of
                                                 ( Just _, s2n ) ->
                                                     -- A let-bound number: each use gets its own copy of the type, so an `Int` use and a `Float` use do not meet.
-                                                    case instantiate (TOpt.typeOf arg) s2n of
+                                                    case instantiateUse arg s2n of
                                                         ( freshVar0, s3 ) ->
                                                             case unifyStepBestEffort pParam freshVar0 s3 of
                                                                 s4 ->
@@ -3404,8 +3576,9 @@ unifyParamsCollect funcVar args s0 =
 
 
 {-| Counts, under `lss.report`, the arguments left ununified because the
-callee's type ran out of arrows: how many there were, and each one that is a
-call with an arrow in its type, by the class of its callee.
+callee's type ran out of arrows, when at least one of them is a call with an
+arrow in its type: how many were left, and each such call by the class of its
+callee.
 -}
 censusStashMiss : List (TOpt.Expr TypeIds.MVarId) -> Engine.S -> Engine.S
 censusStashMiss args s0 =
@@ -3459,8 +3632,10 @@ An argument that refers to a let-bound function becomes a reference to the
 function's instance at the read-back fresh instantiation. Under LSS that
 instance's member is then written into the instantiation
 (`injectLocalMultiUseMember`); it is written after the instance is recorded so
-that the instance is keyed by the demanded type alone. Every other argument is
-translated normally. The stash has one entry per argument.
+that the type the instance is keyed by does not hold it. An argument that refers
+to a let-bound number becomes a reference to the number's instance in the same
+way, with no member to write. Every other argument is translated normally. The
+stash has one entry per argument.
 
 -}
 translateArgsWith : List ArgStash -> List (TOpt.Expr TypeIds.MVarId) -> Step (List Mono.MonoExpr)
@@ -3474,8 +3649,9 @@ translateArgsWith stash args s0 =
                             ( instType0, s1 ) ->
                                 case Engine.recordLocalInstance localName instType0 s1 of
                                     ( ( freshName, instType, ord ), s2 ) ->
-                                        -- The callee is read back after all arguments, so its demand carries this member.
-                                        case injectLocalMultiUseMember localName ord v s2 of
+                                        -- A global or let-bound callee is read back after
+                                        -- the arguments, so its type carries this member.
+                                        case sealLocalMultiUse localName ord v s2 of
                                             s3 ->
                                                 ( Mono.MonoVarLocal freshName instType, s3 )
 
@@ -3506,32 +3682,25 @@ translateArgsLambdasLast args =
 but, with LSS on, runs it over the items in rising order of `tier`, keeping
 the order of `items` within one tier.
 
-Call arguments are tiered by `argTier`: the arguments that only read the
-lambda sets of their type when they are translated go after the arguments
-that write into them.
+Call arguments are tiered by `argTier`: lambda literals go last, and references
+to global functions just before them.
 
 Translating a lambda literal reads its type back and files the demands of the
-calls in its body, so the lambda sets on its parameters must already hold
-every function value that can reach them. A sibling argument can add to those
-sets: in `List.foldl (\x acc -> andThen (\_ -> f x) acc) (pure ()) xs` the
-accumulator's set gets `pure ()`'s member only when the call `pure ()` is
-translated. Translated first, the lambda would see a set without it, file
-`andThen` at a one-member set, and the call `acc s` inside `andThen` would be
-stamped as a direct call to the lambda, which is wrong for the first
-iteration. A lambda literal's own member is written before any argument is
-translated (`injectArgLambdaMember`), so lambdas lose nothing by going last.
-This is the rule `translateLocalMultiLet` follows for let-bound functions,
-whose right-hand sides are translated after the uses in the let body.
+calls in its body, so the lambda sets on its parameters must already hold every
+function value that can reach them. A sibling argument can add to those sets: in
+`List.foldl (\x acc -> andThen (\_ -> f x) acc) (pure ()) xs` the accumulator's
+set gets `pure ()`'s member only when the call `pure ()` is translated.
+Translated first, the lambda would see a set without it, file `andThen` at a
+one-member set, and the call `acc s` inside `andThen` would become a direct call
+to the lambda, which is wrong for the first iteration.
 
 A reference to a global function has the same need: translating it files the
 global's specialization at the sets its type has at that moment. In
 `List.map2 (<|) [ isA, isB ] xs` the sets of `(<|)`'s first parameter get
-`isB`'s member only when the list is translated; translated first, `(<|)`
-would be filed at a set that a sibling can still grow, and its body would call
-the one function the set held (plans/eco-0.3.0-elm-exp-issue-fixes.md F2,
-where an earlier `List.map isA` had already put `isA` in the shared set). It
-goes after the other arguments but before the lambda literals, because its
-own translation writes its signature's sets (`instantiateLss`), which a lambda
+`isB`'s member only when the list is translated; translated first, `(<|)` would
+be filed at a set that a sibling can still grow. Such a reference goes after the
+other arguments but before the lambda literals, because its own translation
+writes its signature's sets (`LssInfer.connectRefSignature`), which a lambda
 sibling may need.
 
 -}
@@ -3560,9 +3729,9 @@ traverseByTier tier step items s0 =
                     ( List.map Tuple.second (List.sortBy Tuple.first results), s1 )
 
 
-{-| The order a call's argument is translated in, by `traverseByTier`: a
-reference to a global or recursive-group function goes after the other
-arguments (1), and a lambda literal last (2).
+{-| Returns the tier `traverseByTier` translates a call's argument in: 2, the
+last, for a lambda literal, 1 for a reference to a global or a member of a
+recursive group whose type is a function, and 0 for any other argument.
 -}
 argTier : TOpt.Expr TypeIds.MVarId -> Int
 argTier arg =
@@ -3589,12 +3758,11 @@ argTier arg =
                 0
 
 
-{-| Returns the source lambda id and parameter count of a let-bound
-function's right-hand side when it is a lambda literal with an id.
+{-| Returns the source lambda id and parameter count of a let-bound function's
+right-hand side when it is a `TrackedFunction` with an id.
 -}
 rhsLamOf : TOpt.Expr TypeIds.MVarId -> Maybe ( TypeIds.SrcLambdaId, Int )
 rhsLamOf defBody =
-    -- A let-bound lambda is a `TrackedFunction`; an untracked `Function` is generated code, never let-bound.
     case defBody of
         TOpt.TrackedFunction (Just lam) params _ _ ->
             Just ( lam, List.length params )
@@ -3846,9 +4014,8 @@ argDeepCensus arg s =
 
 {-| Writes, with LSS on, the member of the let-bound function instance being
 translated into `canVar`'s sets, when `name` is that function referring to
-itself from inside its own right-hand side, as `helper` passing `helper` on.
-Nothing else in scope gives that reference a member. Any other local is left
-alone.
+itself from inside its own right-hand side, as `helper` passing `helper` on. Any
+other local is left alone.
 -}
 injectRetranslatingSelf : Name -> Vars.Variable -> Engine.S -> Engine.S
 injectRetranslatingSelf name canVar s0 =
@@ -3881,18 +4048,21 @@ injectArgLambdaMember arg canVar s0 =
 {-| Writes into `canVar`'s lambda sets the member of the function value
 `arg` is, by its form.
 
-This is needed because each load makes new arrow structure: the sets the
-lambda's own translation writes into are not the ones `canVar` has, and
-`canVar` is what the callee's parameter is unified with.
+Loading a type writes no member. A call argument's `canVar` is unified with the
+callee's parameter before the argument is translated, so its member is written
+here and not left to that translation.
 
 A lambda literal gets its member on the first arrows of the result spine, one
-per parameter. A global, cycle member, enum or box gets its `g|` or `c|`
-member on the head arrow and partial-application members (`p|`) on the deeper
-arrows of its spine; a global that is an alias of a kernel gets the kernel's
-`k|` member at the head instead, with the `p|` members keyed by the alias. A
-kernel reference gets its `k|` member at the head only, and an accessor its
-`a|` member at the head only. A local is handled by
-`injectRetranslatingSelf`. Anything else gets nothing here.
+per parameter. A global, cycle member, enum or box gets its `g|` or `c|` member
+on the head arrow and partial-application members (`p|`) on the arrows below it
+that are within its declared arity; a global that is an alias of a kernel gets the
+kernel's `k|` member at the head instead, with the `p|` members keyed by the
+alias. A global or cycle member is also given its signature's sets for its other arrows
+(`LssInfer.connectRefSignature`). A kernel reference gets its `k|` member at the
+head only, and an accessor its `a|` member at the head only. The arrows below a
+kernel's head that the kernel produces are ⊤, as is a `Debug` function, which
+has no member. A local is handled by `injectRetranslatingSelf`. Anything else
+gets nothing here.
 
 -}
 injectArgLambdaMemberGo : TOpt.Expr TypeIds.MVarId -> Vars.Variable -> Engine.S -> Engine.S
@@ -3915,7 +4085,7 @@ injectArgLambdaMemberGo arg canVar s =
                         standaloneArgMember (Engine.KeyGlobal g) g canVar s
             of
                 s1 ->
-                    LssInfer.injectPapSuccessors g canVar s1
+                    LssInfer.connectRefSignature g (TOpt.typeOf arg) canVar (LssInfer.injectPapSuccessors g canVar s1)
 
         TOpt.VarEnum _ g _ _ ->
             LssInfer.injectPapSuccessors g
@@ -3931,6 +4101,7 @@ injectArgLambdaMemberGo arg canVar s =
             LssInfer.injectPapSuccessors (TOpt.Global home name)
                 canVar
                 (standaloneArgMember (Engine.KeyGlobal (TOpt.Global home name)) (TOpt.Global home name) canVar s)
+                |> LssInfer.connectRefSignature (TOpt.Global home name) (TOpt.typeOf arg) canVar
 
         TOpt.Accessor _ field _ ->
             case Engine.memberIdFor (Engine.KeyAccessor field) (Engine.bumpArgFlowCensus "argArm|accessor" s) of
@@ -3945,9 +4116,139 @@ injectArgLambdaMemberGo arg canVar s =
 
         TOpt.VarKernel _ kernelPrefix home name _ ->
             standaloneArgKernelMember ( kernelPrefix, home, name ) canVar (Engine.bumpArgFlowCensus "argArm|kernel" s)
+                |> LssInfer.topProduced 1 canVar
+
+        TOpt.VarDebug _ _ _ _ _ ->
+            LssInfer.topProduced 0 canVar s
 
         _ ->
             s
+
+
+{-| Joins the lambda sets of `monoType`, the type an expression was translated
+at, into the store's slots of its canonical type (`LssInfer.publishValue`). A set
+that `monoType` leaves unknown counts as ⊤ on an arrow whose functions come from
+the value.
+
+The type of a definition's parameter and the types of its uses come from
+different occurrences of the annotation, and so can have different slots. Without
+this, a use of a parameter beside another function, as in `[ p, dec ]`, could
+leave `p`'s functions out of the list's set.
+
+-}
+publishType : Can.Type TypeIds.MVarId -> Mono.MonoType -> Engine.S -> Engine.S
+publishType canType monoType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                case Store.monoTypeToVarS monoType s1 of
+                    ( ownVar, s2 ) ->
+                        LssInfer.publishValue ownVar useVar s2
+
+    else
+        s0
+
+
+{-| Writes what is known of a kernel or `Debug` reference into the slots of its
+type, as for a call argument (`injectArgLambdaMember`).
+-}
+publishRef : TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishRef refExpr canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                injectArgLambdaMember refExpr useVar s1
+
+    else
+        s0
+
+
+{-| Writes a use of instance `ord` of the let-bound function `name`, whose type
+is `canType`, into that type's slots (`sealLocalMultiUse`).
+-}
+publishLocalMultiUse : Name -> Int -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishLocalMultiUse name ord canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                sealLocalMultiUse name ord useVar s1
+
+    else
+        s0
+
+
+{-| Writes the member of instance `ord` of the let-bound function `name` into
+`v`, its loaded type (`injectLocalMultiUseMember`), and makes the other arrows
+the function produces ⊤. Its right-hand side is translated after its uses, so
+the functions it returns are not known here.
+-}
+sealLocalMultiUse : Name -> Int -> Vars.Variable -> Engine.S -> Engine.S
+sealLocalMultiUse name ord v s0 =
+    if s0.env.lss.enabled then
+        LssInfer.topProduced (localMultiArrows name s0) v (injectLocalMultiUseMember name ord v s0)
+
+    else
+        s0
+
+
+{-| Returns how many arrows of the result spine `injectLocalMultiUseMember`
+writes for the let-bound function `name`: the parameters of its lambda, one for
+a partial application, and none for any other right-hand side.
+-}
+localMultiArrows : Name -> Engine.S -> Int
+localMultiArrows name s =
+    case List.head (List.filter (\e -> e.defName == name) s.localMulti) of
+        Just entry ->
+            case ( entry.rhsLam, entry.rhsPap ) of
+                ( Just ( _, arity ), _ ) ->
+                    arity
+
+                ( Nothing, Just _ ) ->
+                    1
+
+                ( Nothing, Nothing ) ->
+                    0
+
+        Nothing ->
+            0
+
+
+{-| Does what `sealLocalMultiUse` does for the callee type `funcVar` of a call,
+given the instance just recorded.
+-}
+publishLocalMultiCall : Name -> Vars.Variable -> ( ( String, Mono.MonoType, Int ), Engine.S ) -> ( ( String, Mono.MonoType, Int ), Engine.S )
+publishLocalMultiCall name funcVar ( ( freshName, instType, ord ), s0 ) =
+    ( ( freshName, instType, ord ), sealLocalMultiUse name ord funcVar s0 )
+
+
+{-| Writes a use of a name with no type in the variable environment, such as a
+let-bound function inside its own right-hand side, into its type's slots: the
+member `injectRetranslatingSelf` gives it, if any, and ⊤ for the other arrows
+whose functions come from the value.
+-}
+publishSelfUse : Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+publishSelfUse name canType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow canType then
+        case Store.loadTypeS canType s0 of
+            ( useVar, s1 ) ->
+                let
+                    named : Int
+                    named =
+                        case s1.itemAux.retranslating of
+                            Just ( selfName, _, arity ) ->
+                                if selfName == name then
+                                    arity
+
+                                else
+                                    0
+
+                            Nothing ->
+                                0
+                in
+                LssInfer.topProduced named useVar (injectRetranslatingSelf name useVar s1)
+
+    else
+        s0
 
 
 {-| Writes the standalone member under `key` for global `g` into `canVar`'s
@@ -3991,17 +4292,16 @@ declared arity.
 A partial application is not the global itself: it is the global with
 `argCount` arguments already bound. It therefore gets a member of its own,
 `p|<global>|<argCount>`, registered as a partial application, and never the
-global's `g|` or `k|` member. Were it to get the global's member, a call
-through a set holding only that member would be rewritten into a direct call
-of the global with the bound arguments missing. No direct-call rewrite acts on
-a `p|` member, but it still counts as a member, so a branch join that meets a
-partial application has a set of two rather than a wrong set of one.
+global's `g|` or `k|` member, which would say that nothing is bound yet.
+`devirtDirectTarget` never acts on a `p|` member, but it still counts as a
+member, so a branch join that meets a partial application has a set of two
+rather than a wrong set of one.
 
 The member goes on the head arrow of the call's result. Each arrow deeper is a
 partial application with one more argument bound, so it gets
 `p|<global>|<argCount + i>` (`LssInfer.injectPapSuccessorsFrom`). Nothing is
-written, and the case is counted, when the result variable is not an arrow
-spine at that depth. A saturated or over-applied call is left alone.
+written, and the case is counted, when the callee's type has fewer than
+`argCount` arrows. A saturated or over-applied call is left alone.
 
 -}
 injectPapMember : TOpt.Global -> Vars.Variable -> Int -> Engine.S -> Engine.S
@@ -4047,15 +4347,13 @@ injectPapMember global funcVar argCount s0 =
                                 (LssInfer.injectSpineMemberId 1 mid residualVar s3a)
 
 
-{-| Returns the member id for arrow depth `d` of global `g`'s own type, the
-same id a reference to `g` gets elsewhere.
+{-| Returns the member id for arrow depth `d` of global `g`'s own type.
 
 At depth 0 it is the kernel's `k|` member for an alias of a kernel, the `c|`
 member for a constructor or box, and otherwise the global's member: the ground
-id from `groundKey` when one is given, else `g|`. At depth `d` greater than 0
-it is the partial-application member `p|<g>|<d>`. A kernel, enum, effect
-manager or port node, or a global with no node, has no member at depth 0
-(`Nothing`).
+id from `groundKey` when one is given, else `g|`. At depth `d` greater than 0 it
+is the partial-application member `p|<g>|<d>`. An enum, effect manager or port
+node, or a global with no node, has no member at depth 0 (`Nothing`).
 
 -}
 memberIdForDepth : TOpt.Global -> Int -> Maybe (() -> Hashed Mono.MonoType) -> Step (Maybe Int)
@@ -4073,7 +4371,7 @@ memberIdForDepth g d groundKey s0 =
                         ( Just mid, s1 )
 
             Nothing ->
-                case Engine.nodeOf g s0.env of
+                case Engine.ifaceNodeOf g s0.env of
                     Just (TOpt.Ctor _ _ _) ->
                         case Engine.standaloneMemberIdFor (Engine.KeyCtor g) g s0 of
                             ( mid, s1 ) ->
@@ -4088,7 +4386,7 @@ memberIdForDepth g d groundKey s0 =
                         ( Nothing, s0 )
 
                     Just (TOpt.Enum _ _) ->
-                        -- Members are minted only for arrow-typed references, and an enum is not a function.
+                        -- An enum is not a function, so its type has no head arrow to stamp.
                         ( Nothing, s0 )
 
                     Just (TOpt.PortIncoming _) ->
@@ -4126,14 +4424,22 @@ hold `g` partially applied. The head arrow gets the kernel's `k|` member when
 `g` is an alias of a kernel, the `c|` member when `g` is a constructor or box,
 and otherwise `g`'s own member, minted under the key of the demand with
 its sets widened. The arrow at depth `d` below it gets the partial-application
-member `p|<g>|<d>`. Arrows past the declared arity belong to whatever the body
-returns and are not touched.
+member `p|<g>|<d>`.
 
-The declared arity is `LssInfer.declaredArityOf`, which is at least 1, so even
-a global with no parameters gets its head arrow stamped. An arrow whose set is
-already an `LSet` keeps it; any other annotation, including an `LPartial`, is
-replaced by the one-member set. A kernel, effect manager or port has no
-member, and its type is returned unstamped.
+Arrows past the declared arity belong to whatever the body returns. When `g`
+takes no function, at any stage, and its final result has none in it, they lose
+their sets: what the body returns follows from the body alone, so a set there
+says only what the user of `g` puts beside it, as in `if c then g n else h`, and
+would make another specialization of `g` for each such company. Callers know the
+functions `g` returns from its signature. When a later stage takes a function,
+the arrows are not touched, as the sets on that function are for the body to use.
+
+The declared arity is `LssInfer.declaredArityOf`, which is 1 for a definition
+with no parameters, so its head arrow is stamped too. Whatever an arrow had is
+replaced by the one-member set. It can have had more members when `g` stands
+beside other functions, as in `[ f, g ]`: they say what the list holds, not what
+`g` is, and would make `g`'s key depend on them. A global that has no member
+(`memberIdForDepth`) has its type returned unstamped.
 
 -}
 stampSelfSpine : TOpt.Global -> Mono.MonoType -> Step Mono.MonoType
@@ -4147,8 +4453,16 @@ stampSelfSpine g monoType s0 =
             -- of a plain global reads the key.
             groundKey =
                 Just (\() -> Engine.specWidenedKeyOf (Mono.widenSets monoType))
+
+            arity =
+                LssInfer.declaredArityOf g s0
         in
-        stampSpineGo g groundKey (LssInfer.declaredArityOf g s0) 0 monoType s0
+        stampSpineGo g
+            groundKey
+            arity
+            0
+            (LambdaFacts.widenResult arity monoType)
+            s0
 
 
 {-| Stamps the arrows of `monoType`'s result spine from depth `d` up to
@@ -4179,25 +4493,26 @@ stampSpineGo g groundKey arity d monoType s0 =
 
                     ( Just mid, s1 ) ->
                         let
-                            ( anno2, s2 ) =
-                                case anno of
-                                    Mono.LSet _ ->
-                                        ( anno, Engine.bumpArgFlowCensus "regid|alreadySet" s1 )
+                            s2 =
+                                Engine.bumpArgFlowCensus
+                                    (if anno == Mono.LSet [ mid ] then
+                                        "regid|alreadySet"
 
-                                    _ ->
-                                        ( Mono.LSet [ mid ], Engine.bumpArgFlowCensus "regid|stamped" s1 )
+                                     else
+                                        "regid|stamped"
+                                    )
+                                    s1
                         in
                         case stampSpineGo g groundKey arity (d + 1) (Hash.value ret) s2 of
                             ( ret2, s3 ) ->
-                                ( Mono.mFunction anno2 (List.map Hash.value args) ret2, s3 )
+                                ( Mono.mFunction (Mono.LSet [ mid ]) (List.map Hash.value args) ret2, s3 )
 
             _ ->
                 ( monoType, s0 )
 
 
 {-| Enqueues a spec of `global` at `monoType` after stamping the global's own
-members on it (`stampSelfSpine`), so the spec is keyed and stored at the
-stamped type.
+members on it (`stampSelfSpine`), so that the demand carries them.
 -}
 enqueueSpecStamped : TOpt.Global -> Mono.MonoType -> Engine.S -> ( Mono.SpecId, Engine.S )
 enqueueSpecStamped global monoType s0 =
@@ -4222,6 +4537,25 @@ enrichCensusRow boundType s =
 
     else
         Engine.bumpArgFlowCensus "enrich|withSets" s
+
+
+{-| Returns a store variable for the type bound to a local, which `boundType` is in the
+variable environment.
+
+A `MonoType` cannot say that a record may have more fields, so an open type bound by a
+destructuring is loaded from the destructor's canonical type, which can. With
+`let ( get, _ ) = ( .a, 1 ) in get { a = 1, b = 2 }`, `boundType` would close the record of
+`get` at the one field `a`.
+
+-}
+boundTypeVar : Name -> Mono.MonoType -> Engine.S -> ( Vars.Variable, Engine.S )
+boundTypeVar localName boundType s =
+    case ( Mono.containsAnyMVar boundType, Dict.get localName s.derivedDestructors ) of
+        ( True, Just destructorType ) ->
+            Store.loadTypeS destructorType s
+
+        _ ->
+            Store.monoTypeToVarS boundType s
 
 
 {-| Unifies, best effort, `canVar` (the loaded type of `arg`) with types the
@@ -4254,7 +4588,7 @@ enrichFromEnv arg canVar s0 =
                                             enrichCensusRow boundType s2
 
                                         else
-                                            case Store.monoTypeToVarS boundType s2 of
+                                            case boundTypeVar localName boundType s2 of
                                                 ( boundVar, s3 ) ->
                                                     unifyStepBestEffort canVar boundVar (enrichCensusRow boundType s3)
 
@@ -4378,7 +4712,7 @@ deriveKernelAbiTypeKeeping kernelId canFuncType funcVarStep s0 =
                 ( funcVar, sB ) ->
                     case Store.zonkToMono funcVar sB of
                         ( monoAfterSubst, sC ) ->
-                            case currentMVarEnv sC of
+                            case currentMVarEnv canFuncType sC of
                                 ( mvarEnv, sD ) ->
                                     case KernelAbi.deriveKernelAbiMode abiKey canFuncType of
                                         KernelAbi.UseSubstitution ->
@@ -4512,6 +4846,58 @@ instantiate canType =
     Store.loadTypeIsolated canType
 
 
+{-| Notes the type that the `let`-bound name `name` has where it is bound (see `instantiateUse`).
+-}
+withBoundType : Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+withBoundType name tipe s =
+    let
+        aux =
+            s.itemAux
+    in
+    { s | itemAux = { aux | boundTypes = Dict.insert name tipe aux.boundTypes } }
+
+
+{-| Loads the type of `use`, a reference to a let-bound function or number, as `instantiate` does. A
+type variable that the bound value's own type has too is one of an enclosing definition, and stays
+the item's: in
+
+    f : List a -> Int
+    f list =
+        let
+            get _ =
+                List.head list
+        in
+        count get
+
+the call of `count` does not say what `a` is, but `f` does.
+
+-}
+instantiateUse : TOpt.Expr TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
+instantiateUse use s =
+    let
+        useType =
+            TOpt.typeOf use
+
+        boundType name =
+            case Dict.get name s.localCanTypes of
+                Just t ->
+                    Just t
+
+                Nothing ->
+                    Dict.get name s.itemAux.boundTypes
+    in
+    case accessedLocalName use |> Maybe.andThen boundType of
+        Just defType ->
+            let
+                own =
+                    List.map Engine.mvarIdKey (TypeSubst.collectMVarIds defType [])
+            in
+            Store.loadTypeOfUse (List.filter (\v -> List.member (Engine.mvarIdKey v) own) (TypeSubst.collectMVarIds useType [])) useType s
+
+        Nothing ->
+            instantiate useType s
+
+
 {-| Instantiates a global's type afresh, as `instantiate` does, and with LSS
 on applies the global's signature facts to the new arrows
 (`LssInfer.instantiateWithSignature`).
@@ -4539,7 +4925,7 @@ unifyBestEffortS v1 v2 s =
             { s1 | store = s.store }
 
 
-{-| The same as `unifyBestEffortS`.
+{-| Does what `unifyBestEffortS` does.
 -}
 unifyStepBestEffort : Vars.Variable -> Vars.Variable -> Engine.S -> Engine.S
 unifyStepBestEffort v1 v2 s =
@@ -4617,22 +5003,23 @@ resultVarAfter funcVar n s0 =
                         ( Nothing, s1 )
 
 
-{-| Records in the census that an arrow was applied; the same as
-`LssInfer.noteApplied`.
+{-| Counts an application of an arrow in the census, as `LssInfer.noteApplied`
+does.
 -}
 noteAppliedS : Vars.Content -> Engine.S -> Engine.S
 noteAppliedS =
     LssInfer.noteApplied
 
 
-{-| Returns a type-variable environment for the `KernelAbi` helpers, starting
-at the engine's next variable id and holding only the static super-class
-table. `number` constraints recorded during specialization are left out, so
-another item's constraint cannot make a kernel's variable a `number`.
+{-| Returns a type-variable environment for the `KernelAbi` helpers to convert
+`canType` in, starting at the engine's next variable id and holding only the
+static super-class table. `number` constraints recorded during specialization
+are left out, so another item's constraint cannot make a kernel's variable a
+`number`.
 -}
-currentMVarEnv : Step State.MVarEnv
-currentMVarEnv =
-    \s -> ( State.initMVarEnv s.nextMVarId s.env.superStatic, s )
+currentMVarEnv : Can.Type TypeIds.MVarId -> Step State.MVarEnv
+currentMVarEnv canType =
+    \s -> ( State.initMVarEnv s.nextMVarId (Engine.classesFor canType s.env), s )
 
 
 
@@ -4683,10 +5070,11 @@ refineAccessType overlay classified recordType fieldName =
             classified
 
 
-{-| Tells whether two types differ, but only where one has `Int` or `Float`
-and the other has the other or a `number` variable. That is what a classified
-type looks like when a shared `number` variable was made `Float` by another
-use. Types equal up to their ⊤ labels (`Mono.eqModuloTopLabel`) do not differ.
+{-| Tells whether two types differ, but only in their lambda sets or where one
+has `Int` or `Float` and the other has the other or a `number` variable. The
+latter is what a classified type looks like when a shared `number` variable was
+made `Float` by another use. Types equal under `Mono.eqModuloTopLabel` do not
+differ.
 -}
 numericLeafOnlyDiff : Mono.MonoType -> Mono.MonoType -> Bool
 numericLeafOnlyDiff a b =
@@ -4697,9 +5085,9 @@ numericLeafOnlyDiff a b =
         sameShapeModuloNumeric a b
 
 
-{-| Tells whether two types have the same structure, treating `Int`, `Float`
-and a `number` variable as interchangeable (though `Int` against `Int` is
-compared with `==` like any other leaf). Lambda sets are ignored.
+{-| Tells whether two types have the same structure, where `Int`, `Float` and a
+`number` variable each match the other two. Two leaves of one kind, two `number`
+variables among them, are compared with `==`. Lambda sets are ignored.
 -}
 sameShapeModuloNumeric : Mono.MonoType -> Mono.MonoType -> Bool
 sameShapeModuloNumeric a b =
@@ -4754,7 +5142,7 @@ sameShapeModuloNumeric a b =
             a == b
 
 
-{-| `sameShapeModuloNumeric` of two child types.
+{-| Does what `sameShapeModuloNumeric` does for two child types.
 -}
 sameShapeModuloNumericHashed : Hashed Mono.MonoType -> Hashed Mono.MonoType -> Bool
 sameShapeModuloNumericHashed a b =
@@ -4848,12 +5236,10 @@ unionRecordTypes classified recordType =
 A definition of function type, or of a type that contains a function and has
 a free type variable, is translated once per type it is used at
 (`translateLocalMultiLet`). A definition of an unresolved `number` type is
-handled by `translateNumberMultiLet`. Any other value is translated once and
-bound at its classified type, or at the right-hand side's own type where the
-classified type has a type variable, is a narrower record, or differs only by
-`number` pollution (`numericLeafOnlyDiff`, for types without a `CEcoValue`
-variable). With LSS on, a classified type that is kept is given the right-hand
-side's lambda sets.
+handled by `translateNumberMultiLet`. A value whose type the definition leaves
+open, such as `{ a = Nothing }`, is translated once per type it is used at where
+its uses allow it (`translateOpenLet`). Any other value is translated once
+(`translateValueLet`).
 
 A tail-recursive definition is translated after the `let` body, so that the
 body's uses record the types it is used at. Used at one type or none, it is
@@ -4861,11 +5247,27 @@ translated once under its own name (`translateTailDefSingle`); used at two or
 more, once per type (`translateTailDefInstances`).
 
 -}
-translateLet : TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateLet def body letCanType sTop =
+translateLet : TOpt.Grouping -> TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateLet grouping def body letCanType sTop =
+    case groupOf grouping def body sTop of
+        Just ( members, groupBody ) ->
+            translateGroup members groupBody letCanType sTop
+
+        Nothing ->
+            translateLetAlone def body letCanType sTop
+
+
+{-| Translates a `let` whose definition does not belong to a group of functions that call one
+another and are used at several types.
+-}
+translateLetAlone : TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateLetAlone def body letCanType sTop =
     case def of
-        TOpt.Def _ name defBody defCanType ->
-            if isFunctionType defCanType || (typeContainsCanLambda defCanType && KernelAbiFacts.hasAnyFreeVar defCanType) then
+        TOpt.Def region name defBody defCanType ->
+            if opensNames name defCanType body sTop then
+                translateOpenDestructuring name defBody defCanType body letCanType sTop
+
+            else if isFunctionType defCanType || (typeContainsCanLambda defCanType && KernelAbiFacts.hasAnyFreeVar defCanType) then
                 translateLocalMultiLet name defBody body letCanType sTop
 
             else
@@ -4875,43 +5277,11 @@ translateLet def body letCanType sTop =
                             translateNumberMultiLet name defBody body letCanType s1
 
                         else
-                            case translate defBody s1 of
-                                ( monoDefBody, s2 ) ->
-                                    case classifyAs Mono.tkClassLet defCanType s2 of
-                                        ( defMonoType0, s3 ) ->
-                                            let
-                                                bodyType =
-                                                    Mono.typeOf monoDefBody
+                            if mayBeOpen defCanType s1 then
+                                translateOpenLet (letKey region name) name defBody defCanType body letCanType s1
 
-                                                useBodyType =
-                                                    Mono.containsAnyMVar defMonoType0
-                                                        || recordKeySubset defMonoType0 bodyType
-                                                        || (not (monoTypeMentionsEco bodyType) && numericLeafOnlyDiff defMonoType0 bodyType)
-
-                                                letOverlay =
-                                                    s3.env.lss.enabled
-
-                                                defType =
-                                                    if useBodyType then
-                                                        bodyType
-
-                                                    else if letOverlay then
-                                                        Mono.overlayAnnotations defMonoType0 bodyType
-
-                                                    else
-                                                        defMonoType0
-
-                                                -- Counts a binding whose right-hand side's lambda sets are dropped.
-                                                s3b =
-                                                    if not s3.env.lss.report || useBodyType || letOverlay || not (canTypeHasArrow defCanType) then
-                                                        s3
-
-                                                    else
-                                                        Engine.bumpArgFlowCensus "leak|letAnno" s3
-                                            in
-                                            Engine.scoped
-                                                (\sx -> finishLet (Mono.MonoDef name monoDefBody) body letCanType (Engine.insertVar name defType sx))
-                                                s3b
+                            else
+                                translate defBody s1 |> translateValueLet name defCanType body letCanType
 
         TOpt.TailDef _ name typedArgs tailBody defCanType _ ->
             case
@@ -4923,7 +5293,7 @@ translateLet def body letCanType sTop =
                             ( declType, s1 ) ->
                                 Engine.scoped (\sx -> translate body (Engine.insertVar name declType sx)) s1
                     )
-                    sTop
+                    { sTop | localCanTypes = Dict.insert name defCanType sTop.localCanTypes }
             of
                 ( ( monoBody0, entry ), s3 ) ->
                     -- Takes part in handing nested let-functions' use-site overlays up (see `flushLocalMultiEnrich`).
@@ -4935,6 +5305,861 @@ translateLet def body letCanType sTop =
 
                                 Nothing ->
                                     translateTailDefSingle name typedArgs tailBody defCanType entry monoBody letCanType s4
+
+
+{-| Returns the functions of a recursive group whose outermost `Let` is that of `def`, and the
+expression that the group's `Let`s are around.
+
+The result is `Nothing` for a `Let` that is `Alone`. It is also `Nothing` when no member's type has a
+type variable of its own: each function then has one type, and `translateLetAlone` will do.
+-}
+groupOf : TOpt.Grouping -> TOpt.Def TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Maybe ( List ( Name, TOpt.Expr TypeIds.MVarId ), TOpt.Expr TypeIds.MVarId )
+groupOf grouping0 def0 body0 s =
+    let
+        ownVariable ( _, rhs ) =
+            List.any (\v -> not (Dict.member (Engine.mvarIdKey v) s.itemAux.enclosing)) (TypeSubst.collectMVarIds (TOpt.typeOf rhs) [])
+
+        go grouping def body members =
+            case ( grouping, def, body ) of
+                ( TOpt.WithNext, TOpt.Def _ name rhs _, TOpt.Let next def1 body1 _ ) ->
+                    go next def1 body1 (( name, rhs ) :: members)
+
+                ( TOpt.Alone, TOpt.Def _ name rhs _, _ ) ->
+                    ( List.reverse (( name, rhs ) :: members), body )
+
+                _ ->
+                    -- A `TailDef` is never of a group (`LocalOpt.Typed.Expression`).
+                    ( [], body )
+    in
+    case go grouping0 def0 body0 [] of
+        ( (_ :: _ :: _) as members, body ) ->
+            if List.any ownVariable members then
+                Just ( members, body )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Translates a group of local functions that call one another, with one copy of a function for each
+type it is used at in `body` or in a copy of a member.
+
+The body is translated first, then a copy for each recorded type, which can record further types,
+until none is new. While a member is translated its own entry is off the stack, so that a use of
+itself keeps its name, as in `buildLocalDefs`.
+-}
+translateGroup : List ( Name, TOpt.Expr TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateGroup members body letCanType s0 =
+    let
+        entryOf ( name, rhs ) =
+            { defName = name
+            , instances = Mono.specMapEmpty
+            , rhsLam = rhsLamOf rhs
+            , rhsPap = Nothing
+            , grouped = True
+            , pendingEnrich = Dict.empty
+            }
+
+        count =
+            List.length members
+
+        withNames sx =
+            List.foldl
+                (\( name, rhs ) st ->
+                    case classifyAs Mono.tkClassLet (TOpt.typeOf rhs) st of
+                        ( t, st1 ) ->
+                            Engine.insertVar name t st1
+                )
+                sx
+                members
+
+        sA =
+            { s0
+                | localCanTypes = List.foldl (\( name, rhs ) acc -> Dict.insert name (TOpt.typeOf rhs) acc) s0.localCanTypes members
+                , localMulti = List.map entryOf members ++ s0.localMulti
+            }
+
+        instancesOf name st =
+            List.take count st.localMulti
+                |> List.filter (\e -> e.defName == name)
+                |> List.concatMap (\e -> Mono.specMapValues e.instances)
+
+        copy ( name, rhs ) inst st =
+            let
+                own =
+                    List.filter (\e -> e.defName == name) (List.take count st.localMulti)
+
+                others =
+                    List.filter (\e -> e.defName /= name) (List.take count st.localMulti)
+
+                outer =
+                    List.drop count st.localMulti
+
+                back st1 =
+                    { st1 | localMulti = own ++ st1.localMulti }
+
+                off =
+                    { st | localMulti = others ++ outer }
+            in
+            case retranslateAtInstance name inst.ordinal rhs inst.monoType off of
+                ( e, st1 ) ->
+                    ( Mono.MonoDef inst.freshName (MonoTraverse.renameLocal name inst.freshName e), back st1 )
+
+        allInstances st =
+            List.concatMap (\member -> List.map (Tuple.pair member) (instancesOf (Tuple.first member) st)) members
+
+        -- `parents` gives for each copy the copy that asked for it, with that one's function and type.
+        go parents built defs st =
+            let
+                before =
+                    allInstances st
+            in
+            case List.filter (\( _, inst ) -> not (Dict.member inst.freshName built)) before of
+                [] ->
+                    ( defs, st )
+
+                ( ( name, _ ) as member, inst ) :: _ ->
+                    if growsWithoutEnd name inst parents then
+                        ( defs
+                        , Engine.notePendingFailure
+                            (Engine.LimitExceeded
+                                ("polymorphic recursion cannot be monomorphized: the local function "
+                                    ++ name
+                                    ++ " calls itself, through other local functions, at ever larger types."
+                                )
+                            )
+                            st
+                        )
+
+                    else
+                        case copy member inst st of
+                            ( d, st1 ) ->
+                                go
+                                    (List.foldl
+                                        (\( _, i ) acc ->
+                                            if List.any (\( _, o ) -> o.freshName == i.freshName) before then
+                                                acc
+
+                                            else
+                                                Dict.insert i.freshName ( name, inst ) acc
+                                        )
+                                        parents
+                                        (allInstances st1)
+                                    )
+                                    (Dict.insert inst.freshName () built)
+                                    (d :: defs)
+                                    st1
+
+        growsWithoutEnd name inst parents =
+            let
+                ancestors i acc =
+                    case Dict.get i.freshName parents of
+                        Just ( n, p ) ->
+                            ancestors p
+                                (if n == name then
+                                    p.monoType :: acc
+
+                                 else
+                                    acc
+                                )
+
+                        Nothing ->
+                            acc
+
+                above =
+                    ancestors inst []
+            in
+            List.any
+                (\t1 -> Engine.strictlyContains t1 inst.monoType && List.any (\t0 -> Engine.strictlyContains t0 t1) above)
+                above
+    in
+    case Engine.scoped (\sx -> translate body (withNames sx)) sA of
+        ( monoBody, s1 ) ->
+            case go Dict.empty Dict.empty [] s1 of
+                ( defs, s2 ) ->
+                    let
+                        entries =
+                            List.take count s2.localMulti
+
+                        entry =
+                            { defName = String.join "+" (List.map Tuple.first members)
+                            , instances = Mono.specMapEmpty
+                            , rhsLam = Nothing
+                            , rhsPap = Nothing
+                            , grouped = True
+                            , pendingEnrich = List.foldl (\e acc -> Dict.union e.pendingEnrich acc) Dict.empty entries
+                            }
+
+                        wrapped =
+                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse (inOrderOfUse (List.reverse defs)))
+                    in
+                    case flushLocalMultiEnrich entry.defName entry [] wrapped { s2 | localMulti = List.drop count s2.localMulti } of
+                        ( expr, s3 ) ->
+                            case classifyAs Mono.tkClassLet letCanType s3 of
+                                ( letType0, s4 ) ->
+                                    ( retypeLet
+                                        (if
+                                            Mono.containsAnyMVar letType0
+                                                || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
+                                         then
+                                            Mono.typeOf monoBody
+
+                                         else
+                                            letType0
+                                        )
+                                        expr
+                                    , s4
+                                    )
+
+
+{-| Orders the copies of a group so that each one comes after the ones it mentions, with those that
+mention each other next to one another. `Compiler.MonoOpt.LetGroup` finds the closures to build
+together only in that order.
+-}
+inOrderOfUse : List Mono.MonoDef -> List Mono.MonoDef
+inOrderOfUse defs =
+    let
+        nameOf def =
+            case def of
+                Mono.MonoDef n _ ->
+                    n
+
+                Mono.MonoTailDef n _ _ ->
+                    n
+
+        rhsOf def =
+            case def of
+                Mono.MonoDef _ e ->
+                    e
+
+                Mono.MonoTailDef _ _ e ->
+                    e
+
+        names =
+            Set.fromList (List.map nameOf defs)
+
+        mentioned def =
+            MonoTraverse.foldExpr
+                (\e acc ->
+                    case e of
+                        Mono.MonoVarLocal n _ ->
+                            if Set.member n names then
+                                Set.insert n acc
+
+                            else
+                                acc
+
+                        _ ->
+                            acc
+                )
+                Set.empty
+                (rhsOf def)
+    in
+    Graph.stronglyConnComp (List.map (\d -> ( d, nameOf d, Set.toList (mentioned d) )) defs)
+        |> List.concatMap
+            (\scc ->
+                case scc of
+                    Graph.AcyclicSCC d ->
+                        [ d ]
+
+                    Graph.CyclicSCC d ds ->
+                        d :: ds
+            )
+
+
+{-| Builds the `let` of a value that has been translated once.
+
+The name is bound at the value's classified type, or at the right-hand side's own
+type where the classified type has a type variable, is a narrower record, or
+differs only as `numericLeafOnlyDiff` allows (for types without a `CEcoValue`
+variable). With LSS on, a classified type that is kept is given the right-hand
+side's lambda sets.
+
+-}
+translateValueLet : Name -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> ( Mono.MonoExpr, Engine.S ) -> ( Mono.MonoExpr, Engine.S )
+translateValueLet name defCanType body letCanType ( monoDefBody, s2 ) =
+    case classifyAs Mono.tkClassLet defCanType s2 of
+        ( defMonoType0, s3 ) ->
+            let
+                bodyType =
+                    Mono.typeOf monoDefBody
+
+                useBodyType =
+                    Mono.containsAnyMVar defMonoType0
+                        || recordKeySubset defMonoType0 bodyType
+                        || (not (monoTypeMentionsEco bodyType) && numericLeafOnlyDiff defMonoType0 bodyType)
+
+                letOverlay =
+                    s3.env.lss.enabled
+
+                defType =
+                    if useBodyType then
+                        bodyType
+
+                    else if letOverlay then
+                        Mono.overlayAnnotations defMonoType0 bodyType
+
+                    else
+                        defMonoType0
+
+                -- Counts a binding whose right-hand side's lambda sets are dropped.
+                s3b =
+                    if not s3.env.lss.report || useBodyType || letOverlay || not (canTypeHasArrow defCanType) then
+                        s3
+
+                    else
+                        Engine.bumpArgFlowCensus "leak|letAnno" s3
+            in
+            Engine.scoped
+                (\sx -> finishLet (Mono.MonoDef name monoDefBody) body letCanType (Engine.insertVar name defType sx))
+                s3b
+
+
+{-| Tells whether a `let`-bound value of type `defCanType` can turn out to have an open
+type: its classified type has a type variable before the value is translated, which can
+only decide more of it.
+-}
+mayBeOpen : Can.Type TypeIds.MVarId -> Engine.S -> Bool
+mayBeOpen defCanType s =
+    KernelAbiFacts.hasAnyFreeVar defCanType && isOpenAt defCanType s
+
+
+{-| Tells whether the classified type of `canType` has a type variable now.
+-}
+isOpenAt : Can.Type TypeIds.MVarId -> Engine.S -> Bool
+isOpenAt canType s =
+    Mono.containsAnyMVar (Tuple.first (classifyAs Mono.tkClassLet canType s))
+
+
+{-| A name that a destructuring `let` binds: what the right-hand side is bound to, or a name
+that one of the destructors after it binds. `open` says that its type is known only from its
+uses.
+-}
+type alias Bound =
+    { name : Name
+    , path : TOpt.Path
+    , tipe : Can.Type TypeIds.MVarId
+    , open : Bool
+    }
+
+
+{-| One copy of the right-hand side of a destructuring `let`: store variables for its type and for
+the types of the bound names in it, the type each name is taken at, and the instances of the
+names (bound name, name of the instance) that are read from this copy.
+-}
+type alias Copy =
+    { slots : Dict.Dict Name Vars.Variable
+    , taken : Dict.Dict Name Mono.MonoType
+    , reads : List ( Name, Name )
+    }
+
+
+{-| Returns the names a destructuring `let` binds, in order, and the expression they are in
+scope in. The first is the name of the right-hand side.
+-}
+boundBy : Name -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> ( List Bound, TOpt.Expr TypeIds.MVarId )
+boundBy name defCanType body s =
+    let
+        bound n path tipe =
+            { name = n, path = path, tipe = tipe, open = mayBeOpen tipe s }
+
+        go acc expr =
+            case expr of
+                TOpt.Destruct (TOpt.Destructor n path meta) inner _ ->
+                    if List.any (\b -> b.name == pathRootName path) acc then
+                        go (bound n path meta.tipe :: acc) inner
+
+                    else
+                        ( List.reverse acc, expr )
+
+                _ ->
+                    ( List.reverse acc, expr )
+    in
+    go [ bound name (TOpt.Root name) defCanType ] body
+
+
+{-| Tells whether a `let` takes its value apart and binds a name whose type only the uses of
+the name say. A value made of numbers only is left to `translateNumberMultiLet`.
+-}
+opensNames : Name -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Engine.S -> Bool
+opensNames name defCanType body s =
+    case body of
+        TOpt.Destruct (TOpt.Destructor _ path _) _ _ ->
+            (pathRootName path == name)
+                && List.any .open (List.drop 1 (Tuple.first (boundBy name defCanType body s)))
+                && not (Tuple.first (isNumberMultiEligible defCanType s))
+
+        _ ->
+            False
+
+
+{-| Translates a `let` that takes a value apart, as `let ( get, set ) = rhs in body`, where the
+type of a name is known only from its uses.
+
+The body is translated first, and each use of such a name records its type. The right-hand side is
+then translated once for each combination of types that is needed: as long as the recorded types fit
+one type of the right-hand side, as they do when each name is used at one type, there is one
+copy.
+-}
+translateOpenDestructuring : Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateOpenDestructuring name defBody defCanType letBody letCanType s0 =
+    let
+        ( members, body ) =
+            boundBy name defCanType letBody s0
+    in
+    case translateUsesOf members body (connectTypes (TOpt.typeOf body) letCanType s0) of
+        ( ( monoBody0, entries0 ), s1 ) ->
+            let
+                ( monoBody, entries ) =
+                    Dict.foldl
+                        (\n entry ( b, acc ) -> mergeInstances b entry |> Tuple.mapSecond (\e -> Dict.insert n e acc))
+                        ( monoBody0, Dict.empty )
+                        entries0
+            in
+            case Engine.foldlS (placeMember members entries monoBody) [] members s1 of
+                ( placed, s2 ) ->
+                    case (if List.isEmpty placed then newCopy members s2 |> Tuple.mapFirst List.singleton else ( placed, s2 )) of
+                        ( copies, s3 ) ->
+                            case Engine.foldlS (buildCopy members entries defBody) ( [], Dict.empty ) (List.indexedMap Tuple.pair copies) s3 of
+                                ( ( wrapsRev, types ), s4 ) ->
+                                    case classifyAs Mono.tkClassLet letCanType s4 of
+                                        ( letType0, s5 ) ->
+                                            let
+                                                withSets =
+                                                    if s5.env.lss.enabled then
+                                                        overlayLocalMultiUses Dict.empty types monoBody
+
+                                                    else
+                                                        monoBody
+
+                                                letType =
+                                                    if
+                                                        Mono.containsAnyMVar letType0
+                                                            || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
+                                                    then
+                                                        Mono.typeOf monoBody
+
+                                                    else
+                                                        letType0
+                                            in
+                                            ( List.foldl (\wrap acc -> wrap acc) withSets wrapsRev |> retypeLet letType, s5 )
+
+
+{-| Translates `body` with the uses of each open name recorded, and returns it with what was
+recorded, by name.
+-}
+translateUsesOf : List Bound -> TOpt.Expr TypeIds.MVarId -> Step ( Mono.MonoExpr, Dict.Dict Name Engine.NumberMultiEntry )
+translateUsesOf members body s0 =
+    let
+        bind member s =
+            case classifyAs Mono.tkClassDestr member.tipe s of
+                ( t, s1 ) ->
+                    Engine.insertVar member.name t s1
+
+        go rest s =
+            case rest of
+                [] ->
+                    Tuple.mapFirst (\e -> ( e, Dict.empty )) (Engine.scoped (\sx -> translate body (List.foldl bind sx members)) s)
+
+                member :: others ->
+                    if member.open then
+                        case Engine.withLocalMulti Nothing Nothing member.name (go others) (withBoundType member.name member.tipe s) of
+                            ( ( ( e, entries ), entry ), s1 ) ->
+                                case flushLocalMultiEnrich member.name entry [] e s1 of
+                                    ( e1, s2 ) ->
+                                        ( ( e1, Dict.insert member.name entry entries ), s2 )
+
+                    else
+                        go others s
+    in
+    go members s0
+
+
+{-| Adds what is read from the bound name `member` to the copies: each instance of an open name,
+or the name itself when its type is known, to the first copy that can have that type.
+-}
+placeMember : List Bound -> Dict.Dict Name Engine.NumberMultiEntry -> Mono.MonoExpr -> Bound -> List Copy -> Step (List Copy)
+placeMember members entries monoBody member copies s0 =
+    if member.open then
+        case Dict.get member.name entries of
+            Just entry ->
+                case
+                    Engine.foldlS (\inst acc -> placeRead members member.name inst.freshName inst.monoType acc)
+                        copies
+                        (List.sortBy .ordinal (Mono.specMapValues entry.instances))
+                        s0
+                of
+                    ( placed, s1 ) ->
+                        -- A `case` reads a name at its own type without a reference to it. The first
+                        -- instance has the name itself, and then has that type too, since such a name
+                        -- is not generalized.
+                        if not (List.any (\i -> i.freshName == member.name) (Mono.specMapValues entry.instances)) && readAsRoot member.name monoBody then
+                            case classifyAs Mono.tkClassDestr member.tipe s1 of
+                                ( t, s2 ) ->
+                                    placeRead members member.name member.name t placed s2
+
+                        else
+                            ( placed, s1 )
+
+            Nothing ->
+                ( copies, s0 )
+
+    else if pathIsRoot member.path then
+        ( copies, s0 )
+
+    else
+        case classifyAs Mono.tkClassDestr member.tipe s0 of
+            ( t, s1 ) ->
+                placeRead members member.name member.name t copies s1
+
+
+{-| Tells whether a `case` or a destructor in `body` reads from the variable `name` itself.
+-}
+readAsRoot : Name -> Mono.MonoExpr -> Bool
+readAsRoot name body =
+    MonoTraverse.foldExpr
+        (\e acc ->
+            acc
+                || (case e of
+                        Mono.MonoCase _ root _ _ _ ->
+                            root == name
+
+                        Mono.MonoDestruct (Mono.MonoDestructor _ path _) _ _ ->
+                            MonoTraverse.pathRoot path == name
+
+                        Mono.MonoVarLocal n _ ->
+                            n == name
+
+                        _ ->
+                            False
+                   )
+        )
+        False
+        body
+
+
+{-| Tells whether a path is a variable itself and not a part of it.
+-}
+pathIsRoot : TOpt.Path -> Bool
+pathIsRoot path =
+    case path of
+        TOpt.Root _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Adds the read of the bound name `name` at type `t`, whose name in the output is `instance`, to the
+first of `copies` that can have that type, or to a new copy.
+-}
+placeRead : List Bound -> Name -> Name -> Mono.MonoType -> List Copy -> Step (List Copy)
+placeRead members name instance t copies s0 =
+    let
+        read copy =
+            { copy | reads = ( name, instance ) :: copy.reads, taken = Dict.insert name t copy.taken }
+    in
+    case copies of
+        [] ->
+            case newCopy members s0 of
+                ( copy, s1 ) ->
+                    ( [ read copy ], Tuple.second (takeAt name t copy s1) )
+
+        copy :: rest ->
+            case Dict.get name copy.taken of
+                Just taken ->
+                    if Mono.eqKeyLayout taken t then
+                        ( read copy :: rest, s0 )
+
+                    else
+                        placeRead members name instance t rest s0 |> Tuple.mapFirst ((::) copy)
+
+                Nothing ->
+                    case takeAt name t copy s0 of
+                        ( True, s1 ) ->
+                            ( read copy :: rest, s1 )
+
+                        ( False, s1 ) ->
+                            placeRead members name instance t rest { s1 | store = s0.store } |> Tuple.mapFirst ((::) copy)
+
+
+{-| Gives the slot of `name` in `copy` the type `t`, and tells whether it can have it.
+-}
+takeAt : Name -> Mono.MonoType -> Copy -> Step Bool
+takeAt name t copy s0 =
+    case Dict.get name copy.slots of
+        Just slot ->
+            case Store.monoTypeToVarS t s0 of
+                ( var, s1 ) ->
+                    Store.unifyStep slot var s1
+
+        Nothing ->
+            ( False, s0 )
+
+
+{-| Returns a copy with type variables of its own (but see `knownIn`). The types of all bound names are instantiated
+together, since one variable can be in several of them.
+-}
+newCopy : List Bound -> Step Copy
+newCopy members s0 =
+    let
+        joint =
+            List.foldr (\m acc -> Can.TTuple m.tipe acc Nothing) Can.TUnit members
+
+        slotsOf rest var acc s =
+            case rest of
+                [] ->
+                    ( acc, s )
+
+                m :: others ->
+                    case Engine.liftIO (UF.get var) s of
+                        ( desc, s1 ) ->
+                            case desc.content of
+                                Vars.Structure (Vars.Tuple1 a b _) ->
+                                    slotsOf others b (Dict.insert m.name a acc) s1
+
+                                _ ->
+                                    ( acc, s1 )
+    in
+    case knownIn (TypeSubst.collectMVarIds joint []) s0 of
+        ( known, sK ) ->
+            case Store.loadTypeOfUse known joint sK of
+                ( var, s1 ) ->
+                    case slotsOf members var Dict.empty s1 of
+                        ( slots, s2 ) ->
+                            ( { slots = slots, taken = Dict.empty, reads = [] }, s2 )
+
+
+{-| Returns those of the type variables whose type the item's store knows. They belong to an enclosing
+definition, so all copies share them.
+-}
+knownIn : List TypeIds.MVarId -> Step (List TypeIds.MVarId)
+knownIn ids s0 =
+    List.foldl
+        (\id ( acc, s ) ->
+            case classifyAs Mono.tkClassMisc (Can.TVar id) s of
+                ( t, s1 ) ->
+                    ( if Mono.containsAnyMVar t then
+                        acc
+
+                      else
+                        id :: acc
+                    , s1
+                    )
+        )
+        ( [], s0 )
+        ids
+
+
+{-| Translates the right-hand side for one copy, and returns functions that put its definition and
+the destructors that read from it around an expression, and the types of the instances.
+-}
+buildCopy : List Bound -> Dict.Dict Name Engine.NumberMultiEntry -> TOpt.Expr TypeIds.MVarId -> ( Int, Copy ) -> ( List (Mono.MonoExpr -> Mono.MonoExpr), Dict.Dict Name Mono.MonoType ) -> Step ( List (Mono.MonoExpr -> Mono.MonoExpr), Dict.Dict Name Mono.MonoType )
+buildCopy members entries defBody ( index, copy ) ( wraps0, types0 ) s0 =
+    let
+        -- The name that the other destructors of this copy read a bound name from.
+        rootOf member =
+            if index == 0 && not (Dict.member member.name entries) then
+                member.name
+
+            else
+                member.name ++ "$r" ++ String.fromInt index
+
+        roots =
+            Dict.fromList (List.map (\m -> ( m.name, rootOf m )) members)
+
+        readsOf member =
+            List.filter (\( n, _ ) -> n == member.name) (List.reverse copy.reads) |> List.map Tuple.second
+
+        -- Bound names that are read, or that one that is needed is read from.
+        needed =
+            List.foldr
+                (\m acc ->
+                    if Dict.member m.name acc || not (List.isEmpty (readsOf m)) then
+                        Dict.insert (pathRootName m.path) () (Dict.insert m.name () acc)
+
+                    else
+                        acc
+                )
+                Dict.empty
+                members
+
+        asRoot member =
+            List.any (\m -> not (pathIsRoot m.path) && pathRootName m.path == member.name && Dict.member m.name needed) members
+
+        destruct member ( wraps, types ) s =
+            let
+                path =
+                    replacePathRoot (Maybe.withDefault member.name (Dict.get (pathRootName member.path) roots)) member.path
+
+                names =
+                    EverySet.toList
+                        (EverySet.fromList identity
+                            (readsOf member
+                                ++ (if asRoot member then
+                                        [ rootOf member ]
+
+                                    else
+                                        []
+                                   )
+                            )
+                        )
+            in
+            if List.isEmpty names then
+                ( ( wraps, types ), s )
+
+            else
+                case specializePath path s of
+                    ( monoPath, s1 ) ->
+                        let
+                            t =
+                                Mono.getMonoPathType monoPath
+                        in
+                        ( ( List.foldl (\n acc -> (\e -> Mono.MonoDestruct (Mono.MonoDestructor n monoPath t) e (Mono.typeOf e)) :: acc) wraps names
+                          , List.foldl (\n acc -> Dict.insert n t acc) types names
+                          )
+                        , List.foldl (\n sx -> Engine.insertVar n t sx) s1 names
+                        )
+    in
+    case ( members, List.head members |> Maybe.andThen (\m -> Dict.get m.name copy.slots) ) of
+        ( root :: others, Just rootVar ) ->
+            case Store.zonkToMono rootVar s0 of
+                ( rootType, s1 ) ->
+                    case retranslateAtInstance root.name index defBody rootType s1 of
+                        ( value, s2 ) ->
+                            let
+                                t =
+                                    Mono.typeOf value
+
+                                define n e =
+                                    \inner -> Mono.MonoLet (Mono.MonoDef n e) inner (Mono.typeOf inner)
+
+                                rootWraps =
+                                    List.foldl (\n acc -> define n (Mono.MonoVarLocal (rootOf root) t) :: acc)
+                                        (define (rootOf root) value :: wraps0)
+                                        (readsOf root)
+
+                                rootTypes =
+                                    List.foldl (\n acc -> Dict.insert n t acc) types0 (readsOf root)
+                            in
+                            Engine.scoped
+                                (\sx -> Engine.foldlS destruct ( rootWraps, rootTypes ) others (Engine.insertVar (rootOf root) t sx))
+                                s2
+
+        _ ->
+            ( ( wraps0, types0 ), s0 )
+
+
+{-| Returns the name of a `let` in `ItemAux.openLets`: the bound name and where the
+definition starts.
+-}
+letKey : A.Region -> Name -> String
+letKey (A.Region (A.Position row col) _) name =
+    name ++ "@" ++ String.fromInt row ++ ":" ++ String.fromInt col
+
+
+{-| Translates a `let` that binds a value whose type its definition may leave open
+(`mayBeOpen`), as in `let r = { a = Nothing } in f r`. Only the uses say what the type
+variable is, as for a function, so the value is translated once per type it is used at.
+With a variable left in it, the value and its uses could have different forms
+(`Compiler.Monomorphize.RepresentationMeets`).
+
+The value is first translated as a trial, to see whether its type is open. If it is, the
+`let` body is translated with the uses recorded, and each recorded type gets a definition
+(`finishLocalMultiLet`). A value used at two types is thus computed twice. If a use has a
+type that the open type cannot become (`closes`), such as a record with fewer fields, the
+value is translated once, as if its type were not open.
+
+Every translation that is not used is dropped with the state it left. If a trial also tried
+the open `let`s inside it, each level of nesting would double the work. So a trial does not
+look at their uses, and a `let` that was given up once is not tried again in this item
+(`Engine.OpenLets`). An expression is then translated one more time for each open `let`
+whose value it is in.
+
+-}
+translateOpenLet : String -> Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
+translateOpenLet key name defBody defCanType body letCanType s0 =
+    let
+        openLets =
+            s0.itemAux.openLets
+
+        once s =
+            translate defBody s |> translateValueLet name defCanType body letCanType
+    in
+    if openLets.inTrial then
+        once (setOpenLets { openLets | skipped = True } s0)
+
+    else if Dict.member key openLets.givenUp then
+        once s0
+
+    else
+        let
+            ( trial, sTrial ) =
+                translate defBody (setOpenLets { openLets | inTrial = True, skipped = False } s0)
+
+            openType =
+                Mono.typeOf trial
+        in
+        if not (Mono.containsAnyMVar openType && isOpenAt defCanType sTrial) then
+            if sTrial.itemAux.openLets.skipped then
+                once s0
+
+            else
+                translateValueLet name defCanType body letCanType ( trial, setOpenLets openLets sTrial )
+
+        else
+            case translateLetUses name defBody body s0 of
+                ( ( monoBody, entry ), s1 ) ->
+                    if List.all (\inst -> closes openType inst.monoType) (Mono.specMapValues entry.instances) then
+                        finishLocalMultiLet name defBody letCanType ( ( monoBody, entry ), s1 )
+
+                    else
+                        once (setOpenLets { openLets | givenUp = Dict.insert key () s1.itemAux.openLets.givenUp } s0)
+
+
+{-| Returns the state with `ItemAux.openLets` replaced.
+-}
+setOpenLets : Engine.OpenLets -> Engine.S -> Engine.S
+setOpenLets openLets s =
+    let
+        aux =
+            s.itemAux
+    in
+    { s | itemAux = { aux | openLets = openLets } }
+
+
+{-| Tells whether `b` is `a` with types in place of its type variables, apart from
+lambda sets.
+-}
+closes : Mono.MonoType -> Mono.MonoType -> Bool
+closes a b =
+    let
+        all xs ys =
+            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> closes (Hash.value x) (Hash.value y)) xs ys)
+    in
+    case ( a, b ) of
+        ( Mono.MVar _ _, _ ) ->
+            True
+
+        ( Mono.MList x, Mono.MList y ) ->
+            closes (Hash.value x) (Hash.value y)
+
+        ( Mono.MTuple xs, Mono.MTuple ys ) ->
+            all (Mono.tupleToList xs) (Mono.tupleToList ys)
+
+        ( Mono.MRecord xs, Mono.MRecord ys ) ->
+            Dict.keys xs == Dict.keys ys && all (Dict.values xs) (Dict.values ys)
+
+        ( Mono.MCustom home1 name1 xs, Mono.MCustom home2 name2 ys ) ->
+            home1 == home2 && name1 == name2 && all xs ys
+
+        ( Mono.MFunction _ params1 result1, Mono.MFunction _ params2 result2 ) ->
+            all (result1 :: params1) (result2 :: params2)
+
+        _ ->
+            Mono.eqKeyLayout a b
 
 
 {-| Returns the recorded instances of a let-bound function when there are two
@@ -4956,8 +6181,8 @@ under its own name, and builds the `let` around the already translated body.
 With one recorded instance, the definition's type is unified, best effort, with
 that instance's type in the item store, and the parameter and definition types
 come from it (`tailDefBindingTypes`); with none, they are classified. The
-`let`'s type is the body's type where the classified one has a type variable
-or differs only by `number` pollution.
+`let`'s type is the body's type where the classified one has a type variable, or
+where the body's has no `CEcoValue` variable and `numericLeafOnlyDiff` holds.
 
 -}
 translateTailDefSingle : Name -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Engine.NumberMultiEntry -> Mono.MonoExpr -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
@@ -4974,7 +6199,7 @@ translateTailDefSingle name typedArgs tailBody defCanType entry monoBody letCanT
         ( maybeAnnVar, s5 ) =
             case singleInstance of
                 Just instType ->
-                    case Store.loadTypeS defCanType s4 of
+                    case Store.loadTypeS defCanType (encloses defCanType s4) of
                         ( annVar, sL1 ) ->
                             case Store.monoTypeToVarS instType sL1 of
                                 ( demandVar, sL2 ) ->
@@ -5054,17 +6279,20 @@ translateTailDefInstances name typedArgs tailBody defCanType instances monoBody 
 parameters and body.
 
 The work happens in a scratch store, under the instance's own tag; the item's
-store, memos and state are put back afterwards. The definition's type is
-unified, best effort, with the instance's type, the parameter and definition
-types are taken from it (`tailDefBindingTypes`), and the body is translated
-under the function's bare name.
+store, memos and store-scoped state are put back afterwards. The definition's
+type is unified, best effort, with the instance's type, the parameter and
+definition types are taken from it (`tailDefBindingTypes`), and the body is
+translated under the function's bare name.
 
 -}
 retranslateTailAtInstance : Name -> Int -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Mono.MonoType -> Step ( List ( Name, Mono.MonoType ), Mono.MonoExpr )
 retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
     case Engine.localInstanceTagFor ord s0 of
-        ( instTag, sT ) ->
+        ( instTag, sOuter ) ->
             let
+                ( known, sT ) =
+                    knownVariables sOuter
+
                 clearedA =
                     Engine.clearedAux sT.itemAux
 
@@ -5076,7 +6304,7 @@ retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
                         ( annVar, sx1 ) ->
                             case Store.monoTypeToVarS instType sx1 of
                                 ( demandVar, sx2 ) ->
-                                    case tailDefBindingTypes (Just annVar) typedArgs defCanType (poisonTailCallChangedParams name typedArgs tailBody annVar (unifyStepBestEffort annVar demandVar sx2)) of
+                                    case tailDefBindingTypes (Just annVar) typedArgs defCanType (poisonTailCallChangedParams name typedArgs tailBody annVar (seedVariables known (unifyStepBestEffort annVar demandVar (encloses defCanType sx2)))) of
                                         ( ( monoParams, defType ), sx3 ) ->
                                             case
                                                 withLoopFrame typedArgs
@@ -5096,10 +6324,12 @@ retranslateTailAtInstance name ord typedArgs tailBody defCanType instType s0 =
 {-| Returns a local tail-recursive function's parameter types and its own
 type.
 
-Each parameter is classified as a parameter and the function's type as a
-`let`. With LSS on and a seeded annotation variable, the function's type is
-given the lambda sets of that variable read back, and each parameter is given
-the sets of the matching parameter peeled from it when the counts agree.
+Each parameter is classified as a parameter and the function's type as a `let`.
+With LSS on and a seeded annotation variable, the function's type is given the
+lambda sets of that variable read back and then widened
+(`Engine.widenConsumed`), since a use of the function may be translated later.
+Each parameter is given the sets of the matching parameter peeled from it when
+the counts agree.
 
 -}
 tailDefBindingTypes : Maybe Vars.Variable -> List ( A.Located Name, Can.Type TypeIds.MVarId ) -> Can.Type TypeIds.MVarId -> Step ( List ( Name, Mono.MonoType ), Mono.MonoType )
@@ -5123,7 +6353,8 @@ tailDefBindingTypes maybeAnnVar typedArgs defCanType s0 =
                                 ( zonkedType, s3 ) ->
                                     let
                                         funcType =
-                                            Mono.overlayAnnotations classifiedType zonkedType
+                                            -- A use of the function may be translated after it.
+                                            Engine.widenConsumed True (Mono.overlayAnnotations classifiedType zonkedType)
 
                                         peeled =
                                             extractFieldTypes (List.length typedArgs) funcType
@@ -5142,8 +6373,8 @@ tailDefBindingTypes maybeAnnVar typedArgs defCanType s0 =
 
 
 {-| Translates a `let` body and builds the `let` around `monoDef`. The
-`let`'s type is the body's type where the classified one has a type variable
-or differs only by `number` pollution.
+`let`'s type is the body's type where the classified one has a type variable, or
+where the body's has no `CEcoValue` variable and `numericLeafOnlyDiff` holds.
 -}
 finishLet : Mono.MonoDef -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 finishLet monoDef body letCanType s0 =
@@ -5181,17 +6412,24 @@ per type it is used at.
 
 The right-hand side is translated first at the type it has now (the eager
 instance), and recorded as the first instance, which keeps the bare name. The
-`let` body is then translated, each use recording the type it needs. A use as
-a call's argument takes that type from the call, through a fresh copy of the
-binding's type (`StashNumberMulti`), because every use carries the binding's
-own type variables. Each
-other recorded type gets a copy named `n$v<k>`, translated again at that type
-(`buildFloatDefs`). The eager definition is outermost and the copies are
-nested inside it.
+`let` body is then translated, each use recording the type it needs. A use as a
+call's argument takes that type from the call, through a fresh copy of the
+binding's type (`StashNumberMulti`), because every use carries the binding's own
+type variables. Each other recorded type gets a copy named `n$v<k>`, translated
+again at that type (`buildFloatDefs`). The eager definition is outermost and the
+copies are nested inside it.
+
+The eager definition is left out when there is a copy and the `let` body does not
+use the bare name. The value is then computed once for each type it is needed at,
+which shows when computing it has an effect, such as `Debug.log`.
 
 -}
 translateNumberMultiLet : Name -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
-translateNumberMultiLet name defBody body letCanType s0 =
+translateNumberMultiLet name defBody body letCanType sOuter =
+    let
+        s0 =
+            withBoundType name (TOpt.typeOf defBody) sOuter
+    in
     case translate defBody s0 of
         ( eagerBody, s1 ) ->
             case
@@ -5220,10 +6458,25 @@ translateNumberMultiLet name defBody body letCanType s0 =
                                             else
                                                 letType0
 
-                                        bodyWithFloats =
-                                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse floatDefs)
+                                        eagerDef =
+                                            Mono.MonoDef name eagerBody
+
+                                        ( outerDef, innerDefs ) =
+                                            case floatDefs of
+                                                [] ->
+                                                    ( eagerDef, [] )
+
+                                                first :: rest ->
+                                                    if exprReferencesLocal name monoBody then
+                                                        ( eagerDef, floatDefs )
+
+                                                    else
+                                                        ( first, rest )
+
+                                        bodyWithInner =
+                                            List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody (List.reverse innerDefs)
                                     in
-                                    ( Mono.MonoLet (Mono.MonoDef name eagerBody) bodyWithFloats letType, s6 )
+                                    ( Mono.MonoLet outerDef bodyWithInner letType, s6 )
 
 
 {-| Returns a definition for each recorded instance of a let-bound number
@@ -5252,9 +6505,9 @@ retranslateAt defBody instType s0 =
     retranslateWithTag s0.itemAux.currentLocalInstance s0.itemAux.retranslating defBody instType s0
 
 
-{-| Translates instance `ord` of the let-bound function `name` again at
-`instType`, as `retranslateWithTag` does, under the instance's own tag
-(`Engine.localInstanceTagFor`), so lambdas minted inside it get member ids
+{-| Translates instance `ord` of the let-bound function `name` at `instType`, as
+`retranslateWithTag` does, under the instance's own tag
+(`Engine.localInstanceTagFor`), so lambdas minted inside it can get member ids
 apart from the same lambdas in other instances. When the right-hand side is a
 lambda, a reference to `name` inside it is given this instance's member
 (`injectRetranslatingSelf`).
@@ -5273,14 +6526,16 @@ global state are kept, so the expression can refer to outer locals and
 enqueue specs.
 
 The scratch store is seeded through `demandUnifyRoot`, so a lambda right-hand
-side takes its type from the demand. State that names store variables is
-cleared on entry (`Engine.clearedAux`), because those indices mean nothing in
-the item's store.
+side takes its type from the demand. `Engine.clearedAux` is applied on entry,
+because the item's variables mean nothing in the scratch store.
 
 -}
 retranslateWithTag : Int -> Maybe ( Name, TypeIds.SrcLambdaId, Int ) -> TOpt.Expr TypeIds.MVarId -> Mono.MonoType -> Step Mono.MonoExpr
-retranslateWithTag instTag retranslating defBody instType s0 =
+retranslateWithTag instTag retranslating defBody instType sOuter =
     let
+        ( known, s0 ) =
+            knownVariables sOuter
+
         clearedA =
             Engine.clearedAux s0.itemAux
 
@@ -5288,22 +6543,82 @@ retranslateWithTag instTag retranslating defBody instType s0 =
             { s0 | store = Engine.freshStore, memo = Dict.empty, revMemo = Array.empty, itemAux = { clearedA | currentLocalInstance = instTag, retranslating = retranslating } }
 
         step =
-            \sx -> translate defBody (demandUnifyRoot (TOpt.typeOf defBody) instType defBody sx)
+            \sx -> translate defBody (seedVariables known (demandUnifyRoot (TOpt.typeOf defBody) instType defBody sx))
     in
     case step sFresh of
         ( monoExpr, s1 ) ->
             ( monoExpr, { s1 | store = s0.store, memo = s0.memo, revMemo = s0.revMemo, itemAux = Engine.restoredAux s0.itemAux s1.itemAux } )
 
 
-{-| Tells whether a `let` definition of type `defCanType` should be
-specialized per use type as a number: its type has a free variable constrained
-to `number` in the item's super table, and its classified type is a numeric
-shape (`isNumericFixableShape`) that still holds an unresolved `number`
-variable. A classified type with none, such as `Dict Int String` in a
-specialization where the variable is already decided, has one type at every
-use; taking the per-use path for it re-specialized the value at a use whose
-type came from a fresh copy defaulted to `Int`
-(test/elm/src/LetValueSpecializedAtTwoTypesTest.elm).
+{-| Notes that the code translated from here on is inside a definition of type `canType`, whose
+type variables are fixed there.
+-}
+encloses : Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
+encloses canType s =
+    case TypeSubst.collectMVarIds canType [] of
+        [] ->
+            s
+
+        ids ->
+            let
+                aux =
+                    s.itemAux
+            in
+            { s | itemAux = { aux | enclosing = List.foldl (\i acc -> Dict.insert (Engine.mvarIdKey i) i acc) aux.enclosing ids } }
+
+
+{-| Returns what the item's store knows of the type variables of the enclosing definitions and of
+the extensions of records, for a scratch store to start from (`seedVariables`).
+-}
+knownVariables : Engine.S -> ( List ( TypeIds.MVarId, Mono.MonoType ), Engine.S )
+knownVariables s0 =
+    Dict.foldl
+        (\key var ( acc, s ) ->
+            case classifyAs Mono.tkClassMisc (Can.TVar var) s of
+                ( Mono.MVar _ _, s1 ) ->
+                    ( acc, s1 )
+
+                ( Mono.MRecord fields, s1 ) ->
+                    ( ( var, Mono.MRecord fields ) :: acc, s1 )
+
+                ( t, s1 ) ->
+                    if Dict.member key s0.itemAux.enclosing then
+                        ( ( var, t ) :: acc, s1 )
+
+                    else
+                        ( acc, s1 )
+        )
+        ( [], s0 )
+        (Dict.union s0.itemAux.enclosing s0.itemAux.extVars)
+
+
+{-| Gives the type variables that `knownVariables` found their types, in the scratch store an inner
+definition is translated in. A scratch store starts without them, and a part of the inner definition
+that has such a variable, and that neither its own type nor a variable in scope fixes, would be seen
+to have an unknown type.
+-}
+seedVariables : List ( TypeIds.MVarId, Mono.MonoType ) -> Engine.S -> Engine.S
+seedVariables known s0 =
+    List.foldl
+        (\( id, t ) s ->
+            case Store.loadTypeS (Can.TVar id) s of
+                ( var, s1 ) ->
+                    case Store.monoTypeToVarS t s1 of
+                        ( tVar, s2 ) ->
+                            unifyStepBestEffort var tVar s2
+        )
+        s0
+        known
+
+
+{-| Tells whether a `let` definition of type `defCanType` should be specialized
+per use type as a number: its type has a free variable constrained to `number`
+in the type checker's super table, and its classified type is a numeric shape
+(`isNumericFixableShape`) that still holds an unresolved `number` variable. A
+classified type with none, such as `Dict Int String` in a specialization where
+the variable is already decided, is not eligible: a use that takes its type from
+a fresh copy of the binding's could then be given another type than the one
+decided.
 -}
 isNumberMultiEligible : Can.Type TypeIds.MVarId -> Step Bool
 isNumberMultiEligible defCanType s0 =
@@ -5318,11 +6633,11 @@ isNumberMultiEligible defCanType s0 =
 
 
 {-| Tells whether any free type variable of a canonical type is constrained
-to `number` in the item's super table.
+to `number` in the type checker's super table.
 -}
 hasNumberVar : Can.Type TypeIds.MVarId -> Step Bool
 hasNumberVar defCanType s =
-    ( List.any (\id -> Dict.get (Id.toComparable id) s.superTable == Just Vars.Number) (KernelAbi.freeVarIds defCanType [])
+    ( List.any (\id -> Engine.classOf id s.env == Just Vars.Number) (KernelAbi.freeVarIds defCanType [])
     , s
     )
 
@@ -5402,9 +6717,9 @@ monoTypeMentionsNumeric mt =
 {-| Translates a field access.
 
 When the record is a let-bound number value being specialized per use and the
-access's classified type is `Int` or `Float`, the record's eager type with
-only this field set to that type is recorded as an instance of the record, and
-the access reads from that instance (`r$v<k>`). Each access thus picks its own
+access's classified type is `Int` or `Float`, the record's eager type with this
+field set to that type (`refineRootInstance`) is recorded as an instance of the
+record, and the access reads from that instance. Each access thus picks its own
 instance; flowing the type through the store instead would reach the other
 uses, which share type variables. Otherwise the access is translated by
 `genericAccess`.
@@ -5419,14 +6734,14 @@ translateAccess record fieldName meta s0 =
                     case classifyAs Mono.tkClassMisc meta.tipe s1 of
                         ( demand, s2 ) ->
                             if demand == Mono.MFloat || demand == Mono.MInt then
-                                case refineRootInstance s2.env.globalTypeEnv eagerRootType (TOpt.Field fieldName (TOpt.Root rname)) demand of
-                                    Just refinedRootType ->
-                                        case Engine.recordNumberInstance rname refinedRootType s2 of
-                                            ( ( freshName, instType ), s3 ) ->
-                                                ( Mono.MonoRecordAccess (Mono.MonoVarLocal freshName instType) fieldName demand, s3 )
+                                case refineRootInstance eagerRootType (TOpt.Field fieldName (TOpt.Root rname)) demand s2 of
+                                    ( Just refinedRootType, s3 ) ->
+                                        case Engine.recordNumberInstance rname refinedRootType s3 of
+                                            ( ( freshName, instType ), s4 ) ->
+                                                ( Mono.MonoRecordAccess (Mono.MonoVarLocal freshName instType) fieldName demand, s4 )
 
-                                    Nothing ->
-                                        genericAccess record fieldName meta s2
+                                    ( Nothing, s3 ) ->
+                                        genericAccess record fieldName meta s3
 
                             else
                                 genericAccess record fieldName meta s2
@@ -5486,10 +6801,11 @@ genericAccess record fieldName meta s0 =
 
 {-| Translates a destructuring that binds one name.
 
-The destructor's canonical type is remembered under the bound name, and
-connected to the type of the slot it reads in the root's canonical type. A
-later call of a function bound this way (`appShapeConnect`) can then carry
-its argument types back to the value it was taken from.
+The destructor's canonical type is remembered under the bound name. Where the
+root is bound by a `let` that `translateLocalMultiLet` handles and the path is of
+tuple elements and record fields, it is also connected to the type of the slot it
+reads. A later call of a function bound this way (`appShapeConnect`) can then
+carry its argument types back to the value it was taken from.
 
 -}
 generalDestruct : TOpt.Destructor TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> Step Mono.MonoExpr
@@ -5515,33 +6831,45 @@ generalDestruct ((TOpt.Destructor dname0 _ dmeta0) as destructor) body meta s0 =
 {-| Translates the destructor (`specializeDestructor`), binds its name at
 the destructor's type, and translates the body. The node's type is the
 classified one, or the body's type where that has a type variable.
+
+Where the destructor's type has a type variable, as that of `get` in
+`let ( get, set ) = ( .a, \\x m -> { m | a = x } ) in get r`, the uses in the body close it
+(`appShapeConnect`). The destructor is then translated once more after the body, and
+the first translation is dropped with the state it left.
+
 -}
 generalDestructBody : TOpt.Destructor TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> TOpt.Meta TypeIds.MVarId -> Step Mono.MonoExpr
 generalDestructBody destructor body meta s0 =
     case classifyAs Mono.tkClassDestr meta.tipe s0 of
         ( monoType0, s1 ) ->
             case specializeDestructor destructor s1 of
-                ( monoDestructor, s2 ) ->
+                ( (Mono.MonoDestructor name _ destructorType) as monoDestructor, s2 ) ->
                     let
-                        (Mono.MonoDestructor destructorName _ destructorType) =
-                            monoDestructor
-                    in
-                    Engine.scoped
-                        (\sx ->
-                            case translate body (Engine.insertVar destructorName destructorType sx) of
-                                ( monoBody, sx1 ) ->
-                                    ( Mono.MonoDestruct monoDestructor
-                                        monoBody
-                                        (if Mono.containsAnyMVar monoType0 then
-                                            Mono.typeOf monoBody
+                        inBody s =
+                            Engine.scoped (\sx -> translate body (Engine.insertVar name destructorType sx)) s
 
-                                         else
-                                            monoType0
-                                        )
-                                    , sx1
-                                    )
-                        )
-                        s2
+                        finish destr monoBody =
+                            Mono.MonoDestruct destr
+                                monoBody
+                                (if Mono.containsAnyMVar monoType0 then
+                                    Mono.typeOf monoBody
+
+                                 else
+                                    monoType0
+                                )
+                    in
+                    if Mono.containsAnyMVar destructorType then
+                        -- Only the uses in the body say what the open type is, so the destructor waits for them.
+                        case inBody s1 of
+                            ( monoBody, s3 ) ->
+                                case specializeDestructor destructor s3 of
+                                    ( closedDestructor, s4 ) ->
+                                        ( finish closedDestructor monoBody, s4 )
+
+                    else
+                        case inBody s2 of
+                            ( monoBody, s3 ) ->
+                                ( finish monoDestructor monoBody, s3 )
 
 
 {-| Translates a destructuring of a number slot, a scalar or a compound with a
@@ -5550,10 +6878,10 @@ per use.
 
 The bound name is itself treated as a number specialized per use, and the body
 is translated first, each use recording its type. For each recorded type, an
-instance of the root with only this slot set to that type is recorded on the
-root (the root's own `let` emits it), and a destructor reading from that root
-instance is emitted under the instance's name. The destructor for the bare
-name is emitted only when the body still refers to it.
+instance of the root with this slot set to that type (`refineRootInstance`) is
+recorded on the root, and a destructor reading from that root instance is emitted
+under the instance's name. The destructor for the bare name is emitted only when
+the body still refers to it.
 
 -}
 specializeNumberDestruct : Name -> TOpt.Path -> TOpt.Meta TypeIds.MVarId -> Name -> Mono.MonoType -> TOpt.Expr TypeIds.MVarId -> Step Mono.MonoExpr
@@ -5589,100 +6917,108 @@ specializeNumberDestruct dname path dmeta rootName eagerRootType body s0 =
 
 
 {-| Builds, for one recorded instance of a destructured name, the root
-instance with only this slot set to the instance's type, records it on the
-root, and returns a destructor under the instance's name that reads from it.
+instance with this slot set to the instance's type, records it on the root, and
+returns a destructor under the instance's name that reads from it.
 Returns `Nothing` when the slot cannot be set (`refineRootInstance`).
 -}
 buildRefinedDestructor : Name -> Mono.MonoType -> TOpt.Path -> Engine.NumberInstance -> Step (Maybe Mono.MonoDestructor)
 buildRefinedDestructor rootName eagerRootType path inst s0 =
-    buildRefinedDestructorWith s0.env.globalTypeEnv rootName eagerRootType path inst s0
-
-
-{-| Does the work of `buildRefinedDestructor` with the global type
-environment given.
--}
-buildRefinedDestructorWith : TypeEnv.GlobalTypeEnv -> Name -> Mono.MonoType -> TOpt.Path -> Engine.NumberInstance -> Step (Maybe Mono.MonoDestructor)
-buildRefinedDestructorWith gte rootName eagerRootType path inst s0 =
-    case refineRootInstance gte eagerRootType path inst.monoType of
-        Just refinedRootType ->
-            case Engine.recordNumberInstance rootName refinedRootType s0 of
-                ( ( freshRootName, _ ), s1 ) ->
-                    case specializePath (replacePathRoot freshRootName path) (Engine.insertVar freshRootName refinedRootType s1) of
-                        ( monoPath, s2 ) ->
+    case refineRootInstance eagerRootType path inst.monoType s0 of
+        ( Just refinedRootType, s1 ) ->
+            case Engine.recordNumberInstance rootName refinedRootType s1 of
+                ( ( freshRootName, _ ), s2 ) ->
+                    case specializePath (replacePathRoot freshRootName path) (Engine.insertVar freshRootName refinedRootType s2) of
+                        ( monoPath, s3 ) ->
                             let
                                 dtype =
                                     Mono.getMonoPathType monoPath
                             in
                             ( Just (Mono.MonoDestructor inst.freshName monoPath dtype)
-                            , Engine.insertVar inst.freshName dtype s2
+                            , Engine.insertVar inst.freshName dtype s3
                             )
 
-        Nothing ->
-            ( Nothing, s0 )
+        ( Nothing, s1 ) ->
+            ( Nothing, s1 )
 
 
 {-| Returns `container` with the slot `path` selects (a tuple element, record
-field, constructor field or unboxed value) replaced by `leaf`, other slots
-unchanged. A constructor field may have any declared type: the type arguments
-it mentions are rebound to the parts of `leaf` at the same positions
-(`rebindTypeArgs`). A list's head slot sets the type of every element
-(`replaceListSlot`). Returns `Nothing` for a path it cannot follow, or a `leaf`
-whose shape does not match the slot's type.
+field, constructor field or unboxed value) replaced by `leaf`. Other slots
+change where they depend on the same type: a `number` variable of a replaced
+tuple element or record field is replaced in them too (`bindNumberVars`). A
+constructor field may have any declared type: the type arguments it mentions are
+rebound to the parts of `leaf` at the same positions (`rebindTypeArgs`). A
+list's head slot sets the type of every element (`replaceListSlot`). Returns
+`Nothing` for a path it cannot follow, or where a constructor field's declared
+type or a list's tail does not match `leaf`.
 -}
-refineRootInstance : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Maybe Mono.MonoType
-refineRootInstance gte container path leaf =
+refineRootInstance : Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+refineRootInstance container path leaf s0 =
     case path of
         TOpt.Root _ ->
-            Just leaf
+            ( Just leaf, s0 )
 
         TOpt.Index idx hint subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen
+            navigateType container subPath s0
+                |> andThenFound
                     (\subC ->
                         case hint of
                             TOpt.HintCustom ctorName ->
-                                replaceCustomSlot gte ctorName (Index.toMachine idx) subC leaf
+                                replaceCustomSlot ctorName (Index.toMachine idx) subC leaf
 
                             TOpt.HintList ->
-                                replaceListSlot subC (Index.toMachine idx) leaf
+                                Tuple.pair (replaceListSlot subC (Index.toMachine idx) leaf)
 
                             _ ->
-                                replaceIndexSlot subC (Index.toMachine idx) leaf
+                                Tuple.pair (replaceIndexSlot subC (Index.toMachine idx) leaf)
                     )
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+                |> andThenFound (refineRootInstance container subPath)
 
         TOpt.Field fieldName subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen (\subC -> replaceRecordSlot subC fieldName leaf)
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+            navigateType container subPath s0
+                |> andThenFound (\subC -> Tuple.pair (replaceRecordSlot subC fieldName leaf))
+                |> andThenFound (refineRootInstance container subPath)
 
         TOpt.Unbox subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen (\subC -> replaceUnboxSlot gte subC leaf)
-                |> Maybe.andThen (\newSub -> refineRootInstance gte container subPath newSub)
+            navigateType container subPath s0
+                |> andThenFound (\subC -> replaceUnboxSlot subC leaf)
+                |> andThenFound (refineRootInstance container subPath)
+
+
+{-| Goes on with `next` when the step before found something, keeping its state
+either way, so that a lookup that found nothing is still noted
+(`Engine.unionOf`).
+-}
+andThenFound : (a -> Step (Maybe b)) -> ( Maybe a, Engine.S ) -> ( Maybe b, Engine.S )
+andThenFound next ( found, s ) =
+    case found of
+        Just x ->
+            next x s
+
+        Nothing ->
+            ( Nothing, s )
 
 
 {-| Returns the type of a let-bound number root `eagerRootType` whose slot
 `path` has the compound numeric type `leaf`, such as a list's tail at
 `List Float`, when that differs from the root's eager type; `Nothing` for a
-scalar slot, a slot that still has a `number` variable (both handled by
-`specializeNumberDestruct`), one the root cannot be refined at, or one already
-of the eager type.
+scalar slot, a slot that still has a `number` variable, one whose type is not a
+numeric shape (`isNumericFixableShape`), one the root cannot be refined at, or
+one already of the eager type.
 -}
-refinedSlotRoot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Maybe Mono.MonoType
-refinedSlotRoot gte eagerRootType path leaf =
+refinedSlotRoot : Mono.MonoType -> TOpt.Path -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+refinedSlotRoot eagerRootType path leaf s0 =
     if isScalarNumber leaf || mentionsNumberVar leaf || not (isNumericFixableShape leaf) then
-        Nothing
+        ( Nothing, s0 )
 
     else
-        refineRootInstance gte eagerRootType path leaf
-            |> Maybe.andThen
+        refineRootInstance eagerRootType path leaf s0
+            |> andThenFound
                 (\refined ->
                     if refined == eagerRootType then
-                        Nothing
+                        Tuple.pair Nothing
 
                     else
-                        Just refined
+                        Tuple.pair (Just refined)
                 )
 
 
@@ -5710,20 +7046,21 @@ constructor `ctorName`'s field `idx` mentions rebound so that the field's type
 becomes `leaf` (`rebindTypeArgs`); `Nothing` when the field is missing or
 `leaf` does not match the field's declared shape.
 -}
-replaceCustomSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
-replaceCustomSlot gte ctorName idx container leaf =
+replaceCustomSlot : Name -> Int -> Mono.MonoType -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+replaceCustomSlot ctorName idx container leaf s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    findCtorArg ctorName idx unionData.alts
-                        |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\(Can.Union unionData) ->
+                            findCtorArg ctorName idx unionData.alts
+                                |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns `MCustom home typeName` with each parameter that the declared field
@@ -5744,8 +7081,10 @@ rebindTypeArgs home typeName vars typeArgs fieldCanType leaf =
 
 {-| Binds the type variables of a declared type to the parts of `mono` at the
 same positions; a function type binds through its parameters and result, its
-mono stages peeled one parameter at a time. `Nothing` on a shape mismatch or a
-conflicting binding.
+mono stages peeled one parameter at a time. `Nothing` on a conflicting binding
+or a shape mismatch. The check of the shape is partial: the names of types are
+not compared, so a declared type without arguments matches `Int` and a record
+alike.
 -}
 matchParams : Can.Type Name -> Mono.MonoType -> Dict.Dict Name Mono.MonoType -> Maybe (Dict.Dict Name Mono.MonoType)
 matchParams canType mono acc =
@@ -5838,112 +7177,113 @@ constructor's single field mentions rebound so that the field's type becomes
 `leaf` (`rebindTypeArgs`); `Nothing` when the type is not such a wrapper or
 `leaf` does not match the field's declared shape.
 -}
-replaceUnboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Mono.MonoType -> Maybe Mono.MonoType
-replaceUnboxSlot gte container leaf =
+replaceUnboxSlot : Mono.MonoType -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+replaceUnboxSlot container leaf s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    case unionData.alts of
-                        [ Can.Ctor c ] ->
-                            case c.args of
-                                [ fieldCanType ] ->
-                                    rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\((Can.Union unionData) as union) ->
+                            onlyField union
+                                |> Maybe.andThen (\fieldCanType -> rebindTypeArgs home typeName unionData.vars (List.map Hash.value typeArgs) fieldCanType leaf)
+                        )
+                    )
 
-                                _ ->
-                                    Nothing
+        _ ->
+            ( Nothing, s0 )
 
-                        _ ->
-                            Nothing
 
-                Nothing ->
+{-| Returns the declared type of the single field of a custom type with one
+constructor of one field.
+-}
+onlyField : Can.Union -> Maybe (Can.Type Name)
+onlyField (Can.Union unionData) =
+    case unionData.alts of
+        [ Can.Ctor c ] ->
+            case c.args of
+                [ fieldCanType ] ->
+                    Just fieldCanType
+
+                _ ->
                     Nothing
 
         _ ->
             Nothing
 
 
-{-| Returns the type of the slot `path` selects in `container`, or `Nothing`
-for a list path or a path it cannot follow. A constructor field's type is its
+{-| Returns the type of the slot `path` selects in `container`, or `Nothing` for
+a list path or a path it cannot follow. A constructor field's type is its
 declared type instantiated at `container`'s type arguments. A record field step
-never reaches it: record patterns bind names only, so a `Field` step is never
-under another step.
+is one of the steps it does not follow.
 -}
-navigateType : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> TOpt.Path -> Maybe Mono.MonoType
-navigateType gte container path =
+navigateType : Mono.MonoType -> TOpt.Path -> Step (Maybe Mono.MonoType)
+navigateType container path s0 =
     case path of
         TOpt.Root _ ->
-            Just container
+            ( Just container, s0 )
 
         TOpt.Index idx hint subPath ->
-            navigateType gte container subPath
-                |> Maybe.andThen
+            navigateType container subPath s0
+                |> andThenFound
                     (\c ->
                         case hint of
                             TOpt.HintCustom ctorName ->
-                                customSlot gte ctorName (Index.toMachine idx) c
+                                customSlot ctorName (Index.toMachine idx) c
 
                             TOpt.HintList ->
-                                Nothing
+                                Tuple.pair Nothing
 
                             _ ->
-                                tupleSlot c (Index.toMachine idx)
+                                Tuple.pair (tupleSlot c (Index.toMachine idx))
                     )
 
         TOpt.Unbox subPath ->
-            navigateType gte container subPath |> Maybe.andThen (unboxSlot gte)
+            navigateType container subPath s0 |> andThenFound unboxSlot
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of constructor `ctorName`'s field `idx` in the custom
 type `container`: its declared type instantiated at `container`'s type
 arguments (`Analysis.instantiateCtorField`).
 -}
-customSlot : TypeEnv.GlobalTypeEnv -> Name -> Int -> Mono.MonoType -> Maybe Mono.MonoType
-customSlot gte ctorName idx container =
+customSlot : Name -> Int -> Mono.MonoType -> Step (Maybe Mono.MonoType)
+customSlot ctorName idx container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    findCtorArg ctorName idx unionData.alts
-                        |> Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs))
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\(Can.Union unionData) ->
+                            findCtorArg ctorName idx unionData.alts
+                                |> Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs))
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of the single field of a custom type with one
 constructor of one field: its declared type instantiated at the type's
 arguments (`Analysis.instantiateCtorField`).
 -}
-unboxSlot : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Maybe Mono.MonoType
-unboxSlot gte container =
+unboxSlot : Mono.MonoType -> Step (Maybe Mono.MonoType)
+unboxSlot container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion gte home typeName of
-                Just (Can.Union unionData) ->
-                    case unionData.alts of
-                        [ Can.Ctor c ] ->
-                            case c.args of
-                                [ fieldCanType ] ->
-                                    Just (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs) fieldCanType)
-
-                                _ ->
-                                    Nothing
-
-                        _ ->
-                            Nothing
-
-                Nothing ->
-                    Nothing
+            Engine.unionOf home typeName s0
+                |> Tuple.mapFirst
+                    (Maybe.andThen
+                        (\((Can.Union unionData) as union) ->
+                            Maybe.map (Analysis.instantiateCtorField unionData.vars (List.map Hash.value typeArgs)) (onlyField union)
+                        )
+                    )
 
         _ ->
-            Nothing
+            ( Nothing, s0 )
 
 
 {-| Returns the type of tuple element `i`.
@@ -5958,8 +7298,10 @@ tupleSlot t i =
             Nothing
 
 
-{-| Returns the tuple type with element `i` replaced by `leaf`, or `Nothing`
-when `i` is out of range or the type is not a tuple.
+{-| Returns the tuple type with element `i` replaced by `leaf`, and with the
+`number` variables of the old element replaced in the other elements too
+(`bindNumberVars`), or `Nothing` when `i` is out of range or the type is not a
+tuple.
 -}
 replaceIndexSlot : Mono.MonoType -> Int -> Mono.MonoType -> Maybe Mono.MonoType
 replaceIndexSlot t i leaf =
@@ -5991,7 +7333,8 @@ replaceIndexSlot t i leaf =
 
 
 {-| Returns the record type with field `f` set to `leaf`, adding it if it is
-missing.
+missing. The `number` variables of the field's old type are replaced in the
+other fields too (`bindNumberVars`). `Nothing` when the type is not a record.
 -}
 replaceRecordSlot : Mono.MonoType -> String -> Mono.MonoType -> Maybe Mono.MonoType
 replaceRecordSlot t f leaf =
@@ -6283,53 +7626,230 @@ with a free type variable), once per type the binding is used at.
 
 The `let` body is translated first, each use recording the type it needs. Each
 recorded type gets a definition (`f`, `f$1`, ...) whose right-hand side is
-translated again at that type in a scratch store (`buildLocalDefs`); a binding
-the body never uses gets one definition at its classified type. With LSS on,
-the uses are then given the lambda sets of their instance's definition
-(`flushLocalMultiEnrich`). The `let`'s type is computed from the body before
-that overlay.
+translated at that type in a scratch store (`buildLocalDefs`); a binding
+the body never uses gets one definition at its classified type. With LSS on, the
+uses are then given the lambda sets of their instance's definition
+(`flushLocalMultiEnrich`). The `let`'s type is classified. It is the type the
+body had before that overlay instead where classifying leaves a type variable,
+or where the body's type has no `CEcoValue` variable and the two differ only as
+`numericLeafOnlyDiff` allows.
 
 -}
 translateLocalMultiLet : Name -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> Step Mono.MonoExpr
 translateLocalMultiLet name defBody body letCanType s0 =
+    translateLetUses name defBody body s0 |> finishLocalMultiLet name defBody letCanType
+
+
+{-| Translates the body of a `let`, and returns it with the types that the uses of the
+bound name recorded.
+-}
+translateLetUses : Name -> TOpt.Expr TypeIds.MVarId -> TOpt.Expr TypeIds.MVarId -> Step ( Mono.MonoExpr, Engine.NumberMultiEntry )
+translateLetUses name defBody body s0 =
     let
         sA =
             { s0 | localCanTypes = Dict.insert name (TOpt.typeOf defBody) s0.localCanTypes }
     in
-    case
-        Engine.withLocalMulti (rhsLamOf defBody)
-            (rhsPapOf defBody sA)
-            name
-            (\sB ->
-                case classifyAs Mono.tkClassLet (TOpt.typeOf defBody) sB of
-                    ( declType, s1 ) ->
-                        -- Bound for readers other than a variable use, such as a destructor's root.
-                        Engine.scoped (\sx -> translate body (Engine.insertVar name declType sx)) s1
-            )
-            sA
-    of
-        ( ( monoBody, entry ), s3 ) ->
-            case buildLocalDefs name defBody entry s3 of
-                ( instanceDefs, s4 ) ->
-                    case flushLocalMultiEnrich name entry instanceDefs monoBody s4 of
-                        ( monoBody1, s5 ) ->
-                            case classifyAs Mono.tkClassLet letCanType s5 of
-                                ( letType0, s6 ) ->
-                                    let
-                                        letType =
-                                            if
-                                                Mono.containsAnyMVar letType0
-                                                    || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
-                                            then
-                                                Mono.typeOf monoBody
+    Engine.withLocalMulti (rhsLamOf defBody)
+        (rhsPapOf defBody sA)
+        name
+        (\sB ->
+            case classifyAs Mono.tkClassLet (TOpt.typeOf defBody) sB of
+                ( declType, s1 ) ->
+                    -- Bound for readers other than a variable use, such as a destructor's root.
+                    Engine.scoped (\sx -> translate body (Engine.insertVar name declType sx)) s1
+        )
+        sA
 
-                                            else
-                                                letType0
-                                    in
-                                    ( List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody1 (List.reverse instanceDefs)
-                                        |> retypeLet letType
-                                    , s6
-                                    )
+
+{-| Makes the definition of each recorded type and builds the `let`s around the translated
+body, as `translateLocalMultiLet` describes.
+-}
+finishLocalMultiLet : Name -> TOpt.Expr TypeIds.MVarId -> Can.Type TypeIds.MVarId -> ( ( Mono.MonoExpr, Engine.NumberMultiEntry ), Engine.S ) -> ( Mono.MonoExpr, Engine.S )
+finishLocalMultiLet name defBody letCanType ( ( monoBody0, entry0 ), s3 ) =
+    let
+        -- A copy of a function costs nothing when it runs, but one of a value is computed again.
+        ( monoBody, entry ) =
+            if exprIsLambda defBody then
+                ( monoBody0, entry0 )
+
+            else
+                mergeInstances monoBody0 entry0
+    in
+    case buildLocalDefs name defBody entry s3 of
+        ( instanceDefs, s4 ) ->
+            case flushLocalMultiEnrich name entry instanceDefs monoBody s4 of
+                ( monoBody1, s5 ) ->
+                    case classifyAs Mono.tkClassLet letCanType s5 of
+                        ( letType0, s6 ) ->
+                            let
+                                letType =
+                                    if
+                                        Mono.containsAnyMVar letType0
+                                            || (not (monoTypeMentionsEco (Mono.typeOf monoBody)) && numericLeafOnlyDiff letType0 (Mono.typeOf monoBody))
+                                    then
+                                        Mono.typeOf monoBody
+
+                                    else
+                                        letType0
+                            in
+                            ( List.foldl (\d acc -> Mono.MonoLet d acc (Mono.typeOf acc)) monoBody1 (List.reverse instanceDefs)
+                                |> retypeLet letType
+                            , s6
+                            )
+
+
+{-| Drops the instances of a value that need no copy of their own, and gives their uses in
+`body` the name and type of another instance:
+
+  - one whose type is laid out like that of another one;
+  - one whose type still has a type variable, when every use of it reads a field that has the same
+    type in the other instance. In `( r.f 1, r.n )` the second use does not say what the type of
+    `r.f` is.
+
+A dropped instance's uses then count as uses of the other one, so each step starts afresh.
+
+-}
+mergeInstances : Mono.MonoExpr -> Engine.NumberMultiEntry -> ( Mono.MonoExpr, Engine.NumberMultiEntry )
+mergeInstances body0 entry =
+    let
+        fits body inst target =
+            (inst.ordinal /= target.ordinal)
+                && (Mono.eqKeyLayout inst.monoType target.monoType
+                        || (Mono.containsAnyMVar inst.monoType && onlyReadsFields inst target body)
+                   )
+
+        go body instances =
+            case firstFit body instances (List.reverse instances) of
+                Just ( inst, target ) ->
+                    go (moveUses (Dict.singleton inst.freshName target) body)
+                        (List.filter (\i -> i.ordinal /= inst.ordinal) instances)
+
+                Nothing ->
+                    ( body, instances )
+
+        firstFit body instances candidates =
+            case candidates of
+                [] ->
+                    Nothing
+
+                inst :: rest ->
+                    case List.filter (fits body inst) instances of
+                        target :: _ ->
+                            Just ( inst, target )
+
+                        [] ->
+                            firstFit body instances rest
+
+        all =
+            List.sortBy .ordinal (Mono.specMapValues entry.instances)
+
+        ( merged, kept ) =
+            go body0 all
+    in
+    if List.length kept == List.length all then
+        ( body0, entry )
+
+    else
+        ( merged, { entry | instances = List.foldl (\i acc -> Mono.specMapInsert i.monoType i acc) Mono.specMapEmpty kept } )
+
+
+{-| Tells whether each use of the instance `inst` in `body` reads a field whose type is the same in
+the instance `target`. The use in the captures of a closure counts for those inside it.
+-}
+onlyReadsFields : Engine.NumberInstance -> Engine.NumberInstance -> Mono.MonoExpr -> Bool
+onlyReadsFields inst target body =
+    let
+        isUse e =
+            case e of
+                Mono.MonoVarLocal n _ ->
+                    n == inst.freshName
+
+                _ ->
+                    False
+
+        count expr acc =
+            case expr of
+                Mono.MonoVarLocal n _ ->
+                    if n == inst.freshName then
+                        acc + 1
+
+                    else
+                        acc
+
+                Mono.MonoRecordAccess record field t ->
+                    if isUse record then
+                        case target.monoType of
+                            Mono.MRecord fields ->
+                                case Dict.get field fields of
+                                    Just ft ->
+                                        if Mono.eqKeyLayout t (Hash.value ft) then
+                                            acc - 1
+
+                                        else
+                                            acc
+
+                                    Nothing ->
+                                        acc
+
+                            _ ->
+                                acc
+
+                    else
+                        acc
+
+                Mono.MonoClosure info _ _ ->
+                    acc - List.length (List.filter (\( _, e, _ ) -> isUse e) info.captures)
+
+                _ ->
+                    acc
+    in
+    MonoTraverse.foldExpr count 0 body == 0
+
+
+{-| Gives each use of an instance in `moved` the name and type of the instance it is mapped to,
+also where a closure captures it. A closure that then captures one name twice keeps the first.
+-}
+moveUses : Dict.Dict Name Engine.NumberInstance -> Mono.MonoExpr -> Mono.MonoExpr
+moveUses moved body =
+    MonoTraverse.mapExpr
+        (\expr ->
+            case expr of
+                Mono.MonoVarLocal n _ ->
+                    Dict.get n moved |> Maybe.map (\i -> Mono.MonoVarLocal i.freshName i.monoType)
+
+                Mono.MonoClosure info inner t ->
+                    if List.any (\( n, _, _ ) -> Dict.member n moved) info.captures then
+                        Just
+                            (Mono.MonoClosure
+                                { info
+                                    | captures =
+                                        List.foldl
+                                            (\( n, e, u ) acc ->
+                                                let
+                                                    name =
+                                                        Dict.get n moved |> Maybe.map .freshName |> Maybe.withDefault n
+                                                in
+                                                if List.any (\( other, _, _ ) -> other == name) acc then
+                                                    acc
+
+                                                else
+                                                    ( name, e, u ) :: acc
+                                            )
+                                            []
+                                            info.captures
+                                            |> List.reverse
+                                }
+                                inner
+                                t
+                            )
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+        )
+        body
 
 
 {-| Returns the expression with the type of its outermost `MonoLet` replaced
@@ -6349,18 +7869,18 @@ retypeLet letType expr =
 function's instance given the lambda sets of that instance's right-hand side.
 With LSS off the body is returned unchanged.
 
-A use was translated before its instance's definition, so its type carries no
-sets of its own, while the definition, translated at the use's type, does. The
-values reaching the use are the values that definition produces, so its sets
-are overlaid onto the use (`Mono.overlayAnnotations`, which keeps the use's
-structure). Elm forbids shadowing, so matching uses by name is exact.
+A use in the `let` body was translated before its instance's definition, so its
+type can lack sets that the definition's type has. The value at the use is the
+one the definition produces, so the definition's sets are overlaid onto the use
+(`Mono.overlayAnnotations`, which keeps the use's structure). Uses are matched
+by name, within the scope of the instance definitions (`olmChain`).
 
-To walk each body once, the work is done only by the outermost let-bound
-function of the work item. A nested one, finding an enclosing entry on the
-let-function stack, adds its own instances, and those it inherited, to that
-entry's pending set and returns the body unchanged. The outermost one walks
-its body once (`overlayLocalMultiUses`). A group's uses inside its own
-right-hand sides are not overlaid; uses of enclosing groups' instances are.
+To walk each body once, a let-bound function that finds an enclosing entry on
+the let-function stack does no walk. It adds its own instances, and those it
+inherited, to that entry's pending set and returns the body unchanged. One that
+finds the stack empty walks its body once (`overlayLocalMultiUses`). A group's
+uses inside its own right-hand sides are not overlaid; uses of enclosing groups'
+instances are.
 
 -}
 flushLocalMultiEnrich : Name -> Engine.NumberMultiEntry -> List Mono.MonoDef -> Mono.MonoExpr -> Step Mono.MonoExpr
@@ -6416,10 +7936,11 @@ overlayLocalMultiUses groups env root =
     Maybe.withDefault root (olmExpr groups env root)
 
 
-{-| Returns the expression with instance uses overlaid, or `Nothing` when
-nothing in it changes, so that unchanged subtrees are not rebuilt. A chain of
-one group's instance definitions brings that group's bindings into scope for
-the body below it (`olmChain`, `olmGroup`).
+{-| Returns the expression with instance uses overlaid, or `Nothing` when it has
+no use in scope and no chain of instance definitions, so that other subtrees are
+not rebuilt. Either one counts as a change, even where the overlay leaves every
+type as it was. A chain of one group's instance definitions brings that group's
+bindings into scope for the body below it (`olmChain`, `olmGroup`).
 -}
 olmExpr : Dict.Dict String ( String, Mono.MonoType ) -> Dict.Dict String Mono.MonoType -> Mono.MonoExpr -> Maybe Mono.MonoExpr
 olmExpr groups env expr =
@@ -6878,7 +8399,7 @@ enrichCensusGo groups depth expr st =
 
 
 {-| Returns the definitions of a let-bound function's instances, each
-translated again at its type under the instance's position in recording order
+translated at its type under the instance's position in recording order
 (`retranslateAtInstance`). An unused function gets one definition under its
 own name, translated once in the item's store.
 -}
@@ -7291,7 +8812,7 @@ joinBranchTypes acc next =
             acc
 
 
-{-| `joinBranchTypes` of two child types.
+{-| Does what `joinBranchTypes` does for two child types.
 -}
 joinBranchChildren : Hashed Mono.MonoType -> Hashed Mono.MonoType -> Mono.MonoType
 joinBranchChildren acc next =
@@ -7496,17 +9017,17 @@ computeCustomFieldType : Name -> Int -> Mono.MonoType -> Step Mono.MonoType
 computeCustomFieldType ctorName index container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
-                Just (Can.Union unionData) ->
+            case Engine.unionOf home typeName s0 of
+                ( Just (Can.Union unionData), s1 ) ->
                     case findCtorArg ctorName index unionData.alts of
                         Just canArgType ->
-                            instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s0
+                            instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s1
 
                         Nothing ->
-                            ( Engine.crashFailure (EngineBug ("ctor field not found: " ++ ctorName ++ "@" ++ String.fromInt index)), s0 )
+                            ( Engine.crashFailure (EngineBug ("ctor field not found: " ++ ctorName ++ "@" ++ String.fromInt index)), s1 )
 
-                Nothing ->
-                    ( Engine.crashFailure (EngineBug ("union not found: " ++ typeName)), s0 )
+                ( Nothing, s1 ) ->
+                    ( Engine.crashFailure (EngineBug ("union not found: " ++ typeName)), s1 )
 
         _ ->
             ( Engine.crashFailure (EngineBug "custom field projection: container not Mono.mCustom"), s0 )
@@ -7520,13 +9041,13 @@ computeUnboxResultType : Mono.MonoType -> Step Mono.MonoType
 computeUnboxResultType container s0 =
     case container of
         Mono.MCustom home typeName typeArgs ->
-            case Analysis.lookupUnion s0.env.globalTypeEnv home typeName of
-                Just (Can.Union unionData) ->
+            case Engine.unionOf home typeName s0 of
+                ( Just (Can.Union unionData), s1 ) ->
                     case unionData.alts of
                         [ Can.Ctor c ] ->
                             case c.args of
                                 [ canArgType ] ->
-                                    instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s0
+                                    instantiateUnionType unionData.vars (List.map Hash.value typeArgs) canArgType s1
 
                                 _ ->
                                     ( Engine.crashFailure (EngineBug "unbox: constructor is not single-arg"), s0 )
@@ -7534,8 +9055,8 @@ computeUnboxResultType container s0 =
                         _ ->
                             ( Engine.crashFailure (EngineBug "unbox: type is not single-constructor"), s0 )
 
-                Nothing ->
-                    ( Engine.crashFailure (EngineBug ("unbox: union not found: " ++ typeName)), s0 )
+                ( Nothing, s1 ) ->
+                    ( Engine.crashFailure (EngineBug ("unbox: union not found: " ++ typeName)), s1 )
 
         _ ->
             ( Engine.crashFailure (EngineBug "unbox: container not Mono.mCustom"), s0 )
@@ -7684,15 +9205,15 @@ toptToMonoGlobal (TOpt.Global home name) =
 
 
 {-| Returns `abiType`, the type a kernel used as a function value gets, after
-checking REP_CLOSURE_003: the closure has the kinds of its Elm type. Every
-argument and the result that is an `Int`, `Float` or `Char` at the use
-(`useCanType`) must be one in `abiType` too (`KernelAbi.keepsUsePrimitives`);
-otherwise this crashes, naming the kernel. `PreMono.TypedKernelValues` turns
-every reference that would fail into a lambda around a saturated call.
+checking that it agrees with the use. An argument or result that is an `Int`,
+`Float` or `Char` at the use (`useCanType`) must be the same one in `abiType`
+(`KernelAbi.keepsUsePrimitives`); otherwise this crashes, naming the kernel.
+`Compiler.PreMono.TypedKernelValues` is the pass meant to turn such a reference
+into a lambda around a saturated call before it gets here.
 
-The body of a kernel alias (`succeed = Elm.Kernel.Json.succeed`) is exempt: the
-alias is only ever called saturated, as the wrapper of its saturated calls. The
+The body of a kernel alias (`succeed = Elm.Kernel.Json.succeed`) is exempt. The
 state the use type is read with is discarded, so the check changes nothing.
+
 -}
 checkKernelValueAbi : String -> String -> Mono.MonoType -> Can.Type TypeIds.MVarId -> Engine.S -> Mono.MonoType
 checkKernelValueAbi home name abiType useCanType s =

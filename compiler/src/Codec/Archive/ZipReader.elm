@@ -1,18 +1,24 @@
 module Codec.Archive.ZipReader exposing (Entry, entries)
 
-{-| Reads the entries of a ZIP archive, as the package manager needs them for
-the package archives it downloads.
+{-| Packages are downloaded as ZIP archives, and this module unpacks one that is
+held in memory.
 
-It reads the central directory at the end of the archive and takes each entry's
-data from where its local header says it starts, so it lists the entries in the
-central directory's order, as adm-zip's `getEntries`, which the compiler used
-before, did. Entries stored as they are (method 0) and deflated ones (method 8,
-inflated with `folkertdev/elm-flate`) are read; any other method, a Zip64
-archive, a split archive, or bytes that are not a well-formed archive make the
-whole read fail. Directory entries, whose names end in `/`, are listed too,
-with no data. Every field is read with `Bytes.Decode`, never with `Bitwise`, so
-the result is the same on eco's native backend, whose `Bitwise` is 64-bit, as
-on JavaScript.
+A ZIP archive is read from its end. Its last part, the _end-of-central-directory
+record_, says where the _central directory_ is: a list with one header for each
+entry, giving the entry's name, its compressed size, its compression method and
+the offset of its _local header_. The local header is followed by the entry's
+data. `entries` follows that chain, so it lists the entries in the central
+directory's order.
+
+Two compression methods are read: stored (method 0, the data as it is) and
+deflated (method 8). The read is all or nothing, so one entry that cannot be read
+makes the whole archive fail. Zip64, the extension of the format for large
+archives, is not supported, nor is an archive split over several disks.
+
+The data read is not verified. It is not compared with the CRC-32 checksum or the
+uncompressed size, and the flags, which say among other things that an entry is
+encrypted, are skipped, so an archive with damaged data can be read without an
+error.
 
 @docs Entry, entries
 
@@ -24,8 +30,11 @@ import Codec.Utf8 as Utf8
 import Flate
 
 
-{-| One entry of an archive: its name, the path within the archive, and its
-contents, inflated.
+{-| One entry of an archive, with its contents decompressed.
+
+`name` is the entry's path within the archive, read as UTF-8. An entry for a
+directory, whose name by convention ends in `/`, is an `Entry` like any other.
+
 -}
 type alias Entry =
     { name : String
@@ -33,8 +42,9 @@ type alias Entry =
     }
 
 
-{-| The entries of the archive, in the order of its central directory, or
-`Nothing` if it cannot be read.
+{-| Returns the entries of an archive in the order of its central directory, or
+`Nothing` if the directory or any entry cannot be read. The module docstring says
+what is not supported and what is not checked.
 -}
 entries : Bytes -> Maybe (List Entry)
 entries archive =
@@ -50,10 +60,14 @@ entries archive =
 -- ====== END OF CENTRAL DIRECTORY ======
 
 
-{-| The number of entries and the offset of the central directory, read from the
-end-of-central-directory record. The record is the last 22 bytes of an archive
-without a comment; an archive comment, at most 65535 bytes, comes after it, so
-the record is looked for from the end back over that many bytes.
+{-| Returns the number of entries and the offset of the central directory, from
+the end-of-central-directory record nearest the end of the archive that
+`endOfCentralDirectory` accepts.
+
+The record is the last 22 bytes of an archive without a comment. An archive
+comment, at most 65535 bytes, comes after it, so the search goes back from the
+end over that many bytes.
+
 -}
 findEndOfCentralDirectory : Bytes -> Maybe ( Int, Int )
 findEndOfCentralDirectory archive =
@@ -78,9 +92,11 @@ findEndOfCentralDirectory archive =
     search last
 
 
-{-| Reads an end-of-central-directory record: `Just` the entry count and the
-central directory's offset, or `Nothing` if the signature does not match or the
-archive is split over several disks or uses Zip64.
+{-| A decoder for an end-of-central-directory record, giving the entry count and
+the central directory's offset. It gives `Nothing` if the signature does not
+match, if the record describes an archive split over several disks, or if the
+count or the offset is the largest number its field holds, which in a Zip64
+archive means that the real value is elsewhere.
 -}
 endOfCentralDirectory : Decoder (Maybe ( Int, Int ))
 endOfCentralDirectory =
@@ -112,6 +128,11 @@ endOfCentralDirectory =
 
 
 {-| What a central directory header says about one entry.
+
+`method` is the number of the compression method, `compressedSize` is in bytes,
+and `localOffset` is where the entry's local header starts, counted from the
+start of the archive.
+
 -}
 type alias CentralEntry =
     { method : Int
@@ -121,8 +142,9 @@ type alias CentralEntry =
     }
 
 
-{-| Reads the remaining `n` central directory headers onto `acc`, most recent
-first, failing on a header without its signature.
+{-| Produces the decoder for one step of the loop over the central directory,
+where `n` headers are still to be read and `acc` holds those already read, most
+recent first. The loop ends with the headers in the directory's order.
 -}
 centralEntryStep : ( Int, List CentralEntry ) -> Decoder (Step ( Int, List CentralEntry ) (List CentralEntry))
 centralEntryStep ( n, acc ) =
@@ -133,8 +155,13 @@ centralEntryStep ( n, acc ) =
         centralEntry |> Decode.map (\entry -> Loop ( n - 1, entry :: acc ))
 
 
-{-| Reads one central directory header (46 bytes, then the name, extra field and
-comment).
+{-| A decoder for one central directory header: 46 bytes, then the name, extra
+field and comment.
+
+It fails on a wrong signature, and when a size or the offset is the largest
+number its field holds, which in a Zip64 archive means that the real value is
+elsewhere.
+
 -}
 centralEntry : Decoder CentralEntry
 centralEntry =
@@ -195,9 +222,14 @@ centralEntry =
 -- ====== ENTRY DATA ======
 
 
-{-| Reads an entry's data from the archive: past its local header (30 bytes,
-then its own name and extra field, whose lengths may differ from the central
-directory's), and inflated if it is deflated.
+{-| Returns the entry a central directory header describes, with its data taken
+from `archive` and decompressed, or `Nothing` if the local header or the data
+cannot be read or the compression method is neither stored nor deflated.
+
+The data starts after the local header. That header has a name and an extra field
+of its own, whose lengths may differ from the central directory's, so its length
+is read from it.
+
 -}
 readEntry : Bytes -> CentralEntry -> Maybe Entry
 readEntry archive entry =
@@ -221,8 +253,8 @@ readEntry archive entry =
         |> Maybe.map (\data -> { name = entry.name, data = data })
 
 
-{-| Reads a local file header and gives its length, failing on a header without
-its signature.
+{-| A decoder for the length in bytes of a local header: 30 bytes and the name
+and extra field that follow them. It fails on a wrong signature.
 -}
 localHeader : Decoder Int
 localHeader =
@@ -242,7 +274,8 @@ localHeader =
 -- ====== HELPERS ======
 
 
-{-| Runs `decoder` on the bytes from `offset` on.
+{-| Runs `decoder` on the bytes from `offset` on, giving `Nothing` if it fails or
+if `offset` is outside `bytes`.
 -}
 decodeAt : Int -> Decoder a -> Bytes -> Maybe a
 decodeAt offset decoder bytes =
@@ -253,7 +286,7 @@ decodeAt offset decoder bytes =
         Decode.decode (skip offset |> Decode.andThen (\_ -> decoder)) bytes
 
 
-{-| Skips `n` bytes.
+{-| Produces a decoder that skips `n` bytes.
 -}
 skip : Int -> Decoder ()
 skip n =

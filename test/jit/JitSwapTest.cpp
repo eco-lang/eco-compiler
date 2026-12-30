@@ -1,13 +1,50 @@
-// Hot loop swapping (plans/eco-run-tiering-08x5-loop-swapping.md, CGEN_109, HEAP_107): JitSwap/*.
-// An experiment behind a test host's switch: no shipped host selects it. The cases cover the two
-// forms of a request (swap sites in a tier-0 object, loop entries in a tier-1 object, their keys,
-// facts and refusals), and the engine end to end: a transfer in the middle of a call, the `only`
-// mode in which tier-1 code is reached through transfers alone, a unit whose two plans differ, and
-// the rule that a unit names only its own swap word. Every case that loads a program runs in a
-// forked child, since an engine reserves process-wide state.
+// Tests of loop swapping, by which a call that is running a loop in tier-0 code, the quick code that a unit (what the
+// JIT compiles together) first runs in, goes on in optimised tier-1 code without returning first. A value carried over
+// wrongly can give a wrong result with no crash, and a loop that never moves gives the right result slowly. So the
+// cases that run a program check its result, and most of them also the exact number of moves.
 //
-// No case asserts how long anything took, and none waits: a tier-1 object is published either
-// inside a first call's pause (sync mode) or by the test itself at a fixed iteration.
+// Only some loops can be moved; these are called admitted. Tier-0 code has a swap site on each back edge of such a
+// loop. The loop's entry is tier-1 code, a copy of the function that starts at the loop's header. Arming a site stores
+// what it needs to jump to the entry, and the jump is a transfer. `TierSwap` describes the modes. In the eager ones,
+// `On` and `Only`, the entries are part of the unit's tier-1 object, and are armed when that is published if its loops
+// agree with those of the tier-0 object. In the lazy ones, `Lazy` and `LazyOnly`, that publication starts a countdown
+// for each loop, and a loop that reaches 0 requests an entry, which is lowered as an object of its own. `Check` and
+// `LazyCheck` have sites and never transfer. eco-run uses `Lazy` unless told not to swap, and the other modes that swap
+// are reached only from a test host.
+//
+// The program that is run is `kFixture`, lowered at level 0 with one function to a unit: `work`, with two nested loops,
+// the inner of which calls a probe that a test can set, `spin`, with one loop, `leaf`, with none, and `main`, with one.
+// Loops are numbered with an outer loop before those inside it, so loop 0 of `work` is the outer one and loop 1 the
+// inner. The functions of `loopIr` are LLVM IR for the cases that change IR without running it.
+//
+// What the cases check:
+//
+// - ObjectsAndFacts: the swap symbols, facts, key lines and refused requests of the eager forms, and a run with
+//   swapping off.
+// - TransferMidCall: `On` with a tier-1 object published in the middle of a call of `work`. The call transfers once.
+// - OnlyMode: the counts of runs under `Only`, `Check` and `On`.
+// - PlansDiffer: a tier-1 object whose facts differ from the tier-0 object's is published and not armed.
+// - ForeignNamesRefused: objects that name swap symbols they have no right to are refused.
+// - SiteDigests: what the digest of one loop depends on.
+// - LazySiteNoCall: the check that a lazy site has no call but the swap call.
+// - EntryCloneMatchesEager: for a function with one loop, `addLoopEntry` and `addLoopEntries` make the same entry.
+// - LazyRefusedRequests: the requests that the lazy forms do not allow.
+// - LazyObjects: the symbols, facts and digests of the lazy forms.
+// - LazyPageLayout: the lazy layout of the swap page, and the scanner that finds requests.
+// - LazyForeignWordRefused: as ForeignNamesRefused, for tier-0 objects under `Lazy`.
+// - LazyCheckNeverWants: the counts of a run under `LazyCheck`.
+// - LazyTransferMidCall: as TransferMidCall, under `Lazy`, with the values of the loop words on the way.
+// - LazyExitCancels: an entry job that is running at the exit is cancelled.
+// - LazyOnlyMode: the counts of a run under `LazyOnly`.
+// - LazyPlansDiffer and LazyEntryFails: a loop whose entry is refused, or cannot be lowered, ends in tier 0.
+//
+// Among what is not tested: programs with a heap, and so a collection near a transfer; a transfer that carries anything
+// but 64-bit integers; units of several functions; a unit that becomes hot by its own count.
+//
+// The cases exist only on x86-64 Linux, and elsewhere none is registered. Each case that loads a program does so in a
+// forked child, because an engine reserves state of the whole process. The one time measured by the engine that a case
+// checks, in LazyOnlyMode, is only compared with 0. Two cases wait for the engine's threads with `waitFor`, and fail if
+// its limit is reached. Under `LazyOnly` the program itself waits for the answer to each request, with no limit.
 
 #include "JitTests.hpp"
 
@@ -52,6 +89,8 @@
 
 namespace {
 
+/// Checks `cond` in a scenario that runs in a forked child. If it is false, prints its text and the line on stderr and
+/// returns 1 from the enclosing function, which must return `int`. It is a macro because of that return.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -60,7 +99,7 @@ namespace {
         }                                                                                      \
     } while (0)
 
-#if defined(__linux__) && defined(__x86_64__)   // tiering is Linux x86-64 only
+#if defined(__linux__) && defined(__x86_64__)   // the only platform on which a run tiers
 
 using eco::LoopSwap;
 using eco::jit::LazyEngine;
@@ -71,19 +110,28 @@ using eco::jit::TierPolicy;
 using eco::jit::TierSeam;
 using eco::jit::TierSwap;
 
+/// Runs `scenario` in a forked child, and fails the case, with what the child wrote to stderr, unless the child exits
+/// with status 0. The child exits with the result of `scenario`.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
-// The fixture, one function per unit. `work(n, k)` has two nested loops: the inner one calls the
-// probe with j and adds (i + k) * j, where i + k is computed in the outer loop (a live-in of the
-// inner loop that is neither a phi nor an argument). `spin(n)` is one loop without a call. main
-// returns work(4, 5) + spin(100) five times over = 260 + 5 * 4950.
+/// The result of `work(4, 5)` in `kFixture`.
 constexpr int64_t kWork = 260;
+/// The result of the fixture's `main`: `work(4, 5)` plus five times `spin(100)`, which is 4950.
 constexpr int64_t kResult = kWork + 5 * 4950;
+/// The number of times one run of the fixture calls the probe: 4 passes of the outer loop of `work` with 5 of the
+/// inner.
 constexpr int kProbeCalls = 20;
+/// The program that the cases run, in MLIR's LLVM dialect.
+///
+/// `work(n, k)` has two nested loops. The inner one calls the function that `probe_ptr` points to with j, and adds
+/// (i + k) * j to the sum. The outer loop computes i + k, so to go on from the inner loop's header, code needs a value
+/// that is neither a phi of that header nor a parameter. `spin(n)` is one loop that calls nothing. `leaf(x)` is x + 1.
+/// `main` calls `work` once and then, in a loop of five passes, `spin` and `leaf`. `probe_ptr` starts as null, so
+/// `setProbe` must be called before `main` runs.
 const char *kFixture = R"mlir(
 module {
   llvm.mlir.global external @probe_ptr() : !llvm.ptr {
@@ -158,9 +206,11 @@ module {
 }
 )mlir";
 
-// Tiering on at -O0 with swap mode `swap`, one function per unit, no speculation. The detector
-// counts with the largest threshold, so nothing tiers unless the case forces it or publishes a
-// tier-1 object itself.
+/// Returns the options of a run that tiers from level 0 with swap mode `swap`, one function to a unit and no
+/// speculation. The threshold is the largest there is, so no unit gets to tier 1 unless the caller makes it.
+///
+/// It sets `ECO_JIT_UNIT_MAX_OPS` and removes four variables that the environment may have set, so it is for use in a
+/// child.
 LoadOptions swapOptions(TierSwap swap) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     for (const char *v : {"ECO_RUN_TIER", "ECO_RUN_TIER_HOT_MS", "ECO_CALL_CENSUS", "ECO_RUN_UNIT_LOG"})
@@ -176,7 +226,9 @@ LoadOptions swapOptions(TierSwap swap) {
     return o;
 }
 
-// The same with every unit tiered inside its first call's pause (forced, sync).
+/// Returns the options of `swapOptions(swap)` changed so that a unit that is called through its slot is taken to tier
+/// 1, unless that fails, before its first such call goes on: forced mode, in which a unit counts as hot at once, and
+/// sync mode.
 LoadOptions syncOptions(TierSwap swap) {
     LoadOptions o = swapOptions(swap);
     o.tierHotNs = 0;
@@ -184,10 +236,14 @@ LoadOptions syncOptions(TierSwap swap) {
     return o;
 }
 
+/// Loads the program `text` with the options `o` and starts its engine. A process can have only one such engine
+/// at a time.
 llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const LoadOptions &o) {
     return eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(text, "swap"), o);
 }
 
+/// Declares `p`, the loaded program `text` as an `llvm::Expected`. If the load fails, prints the error on stderr and
+/// returns 1 from the enclosing function. It is a macro because of the declaration and the return.
 #define LOAD_OR_FAIL(p, text, o)                                                       \
     auto p = load(text, o);                                                            \
     if (!p) {                                                                          \
@@ -195,10 +251,14 @@ llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const Load
         return 1;                                                                      \
     }
 
+/// Returns the unit of the function `name`, which is `eco_main` for the program's `main`. The function must exist: for
+/// an unknown name the result is the unit of function 0.
 uint32_t unitOf(const LazyEngine &e, const std::string &name) {
     return e.plan().index.functions[e.plan().index.byName.lookup(name)].unit;
 }
 
+/// Adds the names of the symbols of `object` to `defined` and `undefined`, leaving out those without a name. Returns
+/// false if the object cannot be read, when some names may have been added.
 bool symbolsOf(llvm::MemoryBufferRef object, std::set<std::string> &defined,
                std::set<std::string> &undefined) {
     auto obj = llvm::object::ObjectFile::createObjectFile(object);
@@ -220,7 +280,7 @@ bool symbolsOf(llvm::MemoryBufferRef object, std::set<std::string> &defined,
     return true;
 }
 
-// Lowers unit `u` at tier 0 with the engine's request and swap form `swap`.
+/// Lowers unit `u` with the engine's own tier-0 request, its swap form replaced by `swap`. Nothing is linked.
 llvm::Expected<eco::LoweredUnit> lowerCold(LazyEngine &e, uint32_t u, LoopSwap swap) {
     auto m = e.buildUnitModule(u);
     if (!m) return m.takeError();
@@ -229,7 +289,10 @@ llvm::Expected<eco::LoweredUnit> lowerCold(LazyEngine &e, uint32_t u, LoopSwap s
     return eco::lowerUnitModule(**m, r);
 }
 
-// Lowers unit `u` at tier 1 with swap form `swap`.
+/// Lowers unit `u` with the tier-1 request and swap form `swap`. Nothing is linked.
+///
+/// The module is the one for tier 0. The engine's own tier-1 jobs extract theirs with the split facts of
+/// `kTierUpLevel`, which can add copies of small functions.
 llvm::Expected<eco::LoweredUnit> lowerHot(LazyEngine &e, uint32_t u, LoopSwap swap) {
     auto m = e.buildUnitModule(u);
     if (!m) return m.takeError();
@@ -238,20 +301,25 @@ llvm::Expected<eco::LoweredUnit> lowerHot(LazyEngine &e, uint32_t u, LoopSwap sw
     return eco::lowerUnitModule(**m, r);
 }
 
+/// Returns the lines that `r` adds to the key of a cached object.
 std::string keyLines(const eco::UnitRequest &r) {
     std::string out;
     eco::jit::appendUnitRequestKey(r, out);
     return out;
 }
 
+/// Returns whether any of `names` begins with `prefix`.
 bool hasPrefix(const std::set<std::string> &names, const char *prefix) {
     for (const std::string &n : names)
         if (n.rfind(prefix, 0) == 0) return true;
     return false;
 }
 
+/// Does nothing. It is the probe of the cases that need none.
 void noProbe(int64_t) {}
 
+/// Makes `probe` the function that `work` calls, and returns whether the fixture's `probe_ptr` was found. The program
+/// must not be running.
 bool setProbe(LazyEngine &e, void (*probe)(int64_t)) {
     auto globals = e.jit().lookupAll({"probe_ptr"});
     if (!globals) {
@@ -262,11 +330,17 @@ bool setProbe(LazyEngine &e, void (*probe)(int64_t)) {
     return true;
 }
 
-// ObjectsAndFacts: the two forms of one unit. The tier-0 object with sites leaves its unit's swap
-// word and the transfer area undefined and defines no entry; the tier-1 object with entries
-// defines one entry per admitted loop and leaves only the area undefined; the two report the
-// same swap facts; each lowering is deterministic; and with the mode off the engine's request
-// has no swap form, its objects name nothing of it, and its key has no line for it.
+/// Checks the objects of `work` that the eager swap forms give, against those without a form.
+///
+/// The object with sites refers to the unit's swap word and the transfer area and neither defines nor refers to a loop
+/// entry. The object with entries defines the entries of both loops, and of the swap symbols refers to the area and to
+/// no swap word. Their facts are equal, with two entries. Two lowerings with the same form give the same bytes. The
+/// objects without a form have no facts and none of these names. For `leaf`, which has no loop, asking for sites does
+/// not change the object.
+///
+/// A request's key has a line for its swap form, and none without one. Sites are refused at tier 1 and entries at tier
+/// 0. The engine was loaded with swapping off: it has no swap page, its request for `work` has no form, and a run gives
+/// the right result with swap counts of 0.
 void testObjectsAndFacts() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::Off);
@@ -283,7 +357,6 @@ void testObjectsAndFacts() {
         CHILD_CHECK(sites->object->getBuffer() == sites2->object->getBuffer());
         CHILD_CHECK(entries->object->getBuffer() == entries2->object->getBuffer());
         CHILD_CHECK(sites->object->getBuffer() != plain->object->getBuffer());
-        // The facts: two loops, the same in both tiers; none without a swap form.
         CHILD_CHECK(plain->swap.empty() && hot->swap.empty());
         CHILD_CHECK(sites->swap.entries.size() == 2 && !sites->swap.digest.empty());
         CHILD_CHECK(sites->swap == entries->swap);
@@ -307,11 +380,9 @@ void testObjectsAndFacts() {
                 CHILD_CHECK(!hasPrefix(*s, eco::kSwapWordPrefix) && !hasPrefix(*s, eco::kLoopEntryPrefix) &&
                             !s->count(eco::kSwapAreaName));
         }
-        // A unit without a loop: a request for sites changes nothing in its object.
         auto leafPlain = lowerCold(e, leaf, LoopSwap::None), leafSites = lowerCold(e, leaf, LoopSwap::Sites);
         CHILD_CHECK(leafPlain && leafSites && leafSites->swap.empty());
         CHILD_CHECK(leafPlain->object->getBuffer() == leafSites->object->getBuffer());
-        // The key line: present exactly with a swap form, one value per form.
         eco::UnitRequest r = e.request(work);
         const std::string none = keyLines(r);
         r.loopSwap = LoopSwap::Sites;
@@ -321,13 +392,11 @@ void testObjectsAndFacts() {
         CHILD_CHECK(none.find("loopSwap") == std::string::npos);
         CHILD_CHECK(ks.find("loopSwap=sites\n") != std::string::npos &&
                     ke.find("loopSwap=entries\n") != std::string::npos && ks != ke);
-        // The refusals: sites belong to tier 0, entries to tier 1.
         for (bool hotRequest : {true, false}) {
             auto bad = hotRequest ? lowerHot(e, work, LoopSwap::Sites) : lowerCold(e, work, LoopSwap::Entries);
             CHILD_CHECK(!bad);
             CHILD_CHECK(llvm::toString(bad.takeError()).find("CGEN_109") != std::string::npos);
         }
-        // The engine with the mode off runs the program and counts nothing of it.
         CHILD_CHECK(setProbe(e, &noProbe));
         e.markMainStarted();
         CHILD_CHECK(p->entry() == kResult);
@@ -338,21 +407,23 @@ void testObjectsAndFacts() {
     });
 }
 
-// TransferMidCall: the probe, called from work's inner loop, publishes work's tier-1 object on
-// its 8th call (i = 1, j = 2). The call of work that is running then moves into tier-1 code at
-// the next back edge: every later probe call returns into the tier-1 object, there is exactly
-// one transfer, and the result is the same. The slots also lead to tier-1 code afterwards.
+/// What TransferMidCall shares with `midCallProbe`, which has no other way to get at it.
 struct MidCall {
-    LazyEngine *engine = nullptr;
-    uint32_t unit = 0;
-    std::optional<eco::LoweredUnit> hot;
-    std::atomic<uint64_t> hotLo{0}, hotHi{0};
+    LazyEngine *engine = nullptr;   ///< Not owned. Set before `main` runs, and valid while it does.
+    uint32_t unit = 0;              ///< The unit of `work`.
+    std::optional<eco::LoweredUnit> hot;        ///< The tier-1 object of `work`. Empty once the probe has used it.
+    std::atomic<uint64_t> hotLo{0}, hotHi{0};   ///< The address range of its code. 0 until it is published.
+    /// The number of probe calls, and of those from tier-0 code after the publication and from tier-1 code before and
+    /// after it. The call that publishes counts as before.
     int calls = 0, tier0After = 0, tier1Before = 0, tier1After = 0;
-    int publishAt = 7;
+    int publishAt = 7;   ///< The index, from 0, of the call that publishes. -1 for none, when every call is after.
     std::string error;
 };
+/// The state of TransferMidCall. Each forked child starts with a fresh copy.
 MidCall gMid;
 
+/// Counts the call by the tier of the code it returns to, and at call `publishAt` publishes the tier-1 object of `work`
+/// and waits for that to end.
 void midCallProbe(int64_t) {
     const uint64_t ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
     const uint64_t lo = gMid.hotLo.load(std::memory_order_acquire);
@@ -363,7 +434,7 @@ void midCallProbe(int64_t) {
     else
         (inHot ? gMid.tier1After : gMid.tier0After) += 1;
     if (n == gMid.publishAt && gMid.hot) {
-        // `publishHot` runs on a thread that is not the mutator.
+        // `publishHot` may not be called on the thread that runs the program.
         std::thread t([] {
             if (llvm::Error err = gMid.engine->publishHot(gMid.unit, std::move(*gMid.hot)))
                 gMid.error = llvm::toString(std::move(err));
@@ -373,6 +444,12 @@ void midCallProbe(int64_t) {
     }
 }
 
+/// Checks, with each linker, that a call of `work` moves to tier 1 while it runs.
+///
+/// The probe publishes the tier-1 object, with its entries, at its 8th call (i = 1, j = 2). The calls up to then come
+/// from tier-0 code and all later ones from the tier-1 object. The result is right, `work` is armed, and it has made
+/// one transfer. In a second run every probe call comes from tier-1 code and no transfer is added, so the slot leads
+/// there.
 void testTransferMidCall() {
     for (eco::jit::JITLinkerKind linker : {eco::jit::JITLinkerKind::RuntimeDyld, eco::jit::JITLinkerKind::JITLink})
         inChild([linker] {
@@ -404,11 +481,10 @@ void testTransferMidCall() {
                 return 1;
             }
             CHILD_CHECK(gMid.calls == kProbeCalls);
-            CHILD_CHECK(gMid.tier1Before == 0);                              // tier-0 code until then
-            CHILD_CHECK(gMid.tier0After == 0);                               // and none after
+            CHILD_CHECK(gMid.tier1Before == 0);
+            CHILD_CHECK(gMid.tier0After == 0);
             CHILD_CHECK(gMid.tier1After == kProbeCalls - gMid.publishAt - 1);
             CHILD_CHECK(e.swapPage()->armed(work) && e.swapPage()->transfers(work) == 1);
-            // Again, through the redirected slot: no transfer, tier-1 code from the start.
             gMid.calls = 0;
             gMid.publishAt = -1;
             gMid.tier1After = gMid.tier0After = 0;
@@ -418,19 +494,21 @@ void testTransferMidCall() {
             p->finishForExit();
             const LazyTotals t = p->lazyTotals();
             CHILD_CHECK(t.tierSwaps == 1 && t.tierSwapArmed == 1 && t.tierSwapRefused == 0);
-            CHILD_CHECK(t.tierSwapUnits == 3 && t.tierSwapSites == 4);   // work 2, spin 1, main 1
+            CHILD_CHECK(t.tierSwapUnits == 3 && t.tierSwapSites == 4);   // loops: `work` 2, `spin` 1, `main` 1
             const eco::jit::TierTestSnapshot snap = eco::jit::tierTestSnapshot();
             CHILD_CHECK(snap.swap == TierSwap::On && snap.swaps == 1 && snap.swapArmed == 1);
             return 0;
         });
 }
 
-// OnlyMode: forced and in sync, with the slots never redirected, tier-1 code is reached through
-// transfers and through nothing else. A call of a function with a loop transfers once, at its
-// first back edge: work, spin's first call, and then main, whose tier-1 code has its own copies
-// of spin and leaf (CGEN_107's imports), so spin's four later calls never leave it. Three
-// transfers, and the result is the same.
-// Under `check` the same run has sites and no entries: nothing is armed and nothing transfers.
+/// Checks the counts and the result of runs with the options of `syncOptions`.
+///
+/// Under `Only` the slots keep their tier-0 bodies, so a transfer is the only way into tier-1 code. There are three,
+/// one each in `work`, `spin` and `main`. `main` moves at the end of its first pass, and its tier-1 code has copies of
+/// `spin` and `leaf`, so the four later calls of `spin` do not go through its tier-0 code.
+///
+/// Under `Check` nothing is armed and nothing transfers. Under `On` two units are armed, but their first calls already
+/// enter tier-1 code and nothing transfers. In both, only `main` and `work` get to tier 1, because of those copies.
 void testOnlyMode() {
     for (TierSwap mode : {TierSwap::Only, TierSwap::Check, TierSwap::On})
         inChild([mode] {
@@ -449,11 +527,9 @@ void testOnlyMode() {
                 for (const char *f : {"work", "spin", "eco_main"})
                     CHILD_CHECK(e.swapPage()->transfers(unitOf(e, f)) == 1);
             } else if (mode == TierSwap::Check) {
-                // main and work (main's tier-1 code never calls spin or leaf).
                 CHILD_CHECK(t.tierPublished == 2 && t.tierSwapUnits == 2 && t.tierSwapSites == 3);
                 CHILD_CHECK(t.tierSwapArmed == 0 && t.tierSwaps == 0 && t.tierEntries == 2);
             } else {
-                // Armed, and every first call already enters tier-1 code: nothing to transfer.
                 CHILD_CHECK(t.tierPublished == 2 && t.tierSwapArmed == 2 && t.tierSwapRefused == 0);
                 CHILD_CHECK(t.tierSwaps == 0 && t.tierEntries == 2);
             }
@@ -461,8 +537,11 @@ void testOnlyMode() {
         });
 }
 
-// PlansDiffer: a tier-1 object whose swap facts are not those of its unit's tier-0 object is
-// published as any tier-1 object, and its unit is never armed (HEAP_107).
+/// Checks that a tier-1 object whose swap facts differ from those of its unit's tier-0 object is published but not
+/// armed.
+///
+/// The seam changes the digest of each object that has entries. Under `Only`, all four units are published, the three
+/// with loops count as refused, nothing transfers, and the result is right.
 void testPlansDiffer() {
     inChild([] {
         LoadOptions o = syncOptions(TierSwap::Only);
@@ -485,15 +564,20 @@ void testPlansDiffer() {
     });
 }
 
-// ForeignNamesRefused: a tier-0 object that names a swap word other than its own unit's, or a
-// loop entry, fails its link with no trace; `publishHot` refuses a tier-1 object that names a
-// swap word, or the transfer area without having entries. The program then runs as usual.
+/// Checks that objects which name swap symbols they have no right to are refused under `On`.
+///
+/// The names are added to the list of external names of a good lowering; the objects themselves do not use them. A
+/// tier-0 object is refused, with nothing left linked, for the swap word of another unit, a loop entry, or the transfer
+/// area when it has no sites. `publishHot` refuses a tier-1 object for a swap word, or for the area when it has no
+/// entries, and `spin` is then not armed. An unchanged tier-1 object of `spin` is afterwards published and armed. The
+/// program gives the right result before and after the publications.
 void testForeignNamesRefused() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::On);
         LOAD_OR_FAIL(p, kFixture, o);
         LazyEngine &e = *p->engine;
         const uint32_t spin = unitOf(e, "spin"), leaf = unitOf(e, "leaf");
+        // Checks that a tier-0 object of `u` that also names `extra` is refused. Returns 0 if so.
         auto refused = [&](uint32_t u, const std::string &extra) -> int {
             auto l = lowerCold(e, u, LoopSwap::Sites);
             CHILD_CHECK(!!l);
@@ -508,10 +592,11 @@ void testForeignNamesRefused() {
         };
         CHILD_CHECK(refused(spin, std::string(eco::kSwapWordPrefix) + "work") == 0);
         CHILD_CHECK(refused(spin, eco::loopEntryName(0, "work")) == 0);
-        CHILD_CHECK(refused(leaf, eco::kSwapAreaName) == 0);   // no sites of its own
+        CHILD_CHECK(refused(leaf, eco::kSwapAreaName) == 0);   // `leaf` has no sites
         CHILD_CHECK(setProbe(e, &noProbe));
         e.markMainStarted();
         CHILD_CHECK(p->entry() == kResult);
+        // Publishes a tier-1 object of `spin` on another thread, and returns the error's text, empty for none.
         auto publish = [&](eco::LoweredUnit lowered) {
             std::string text;
             std::thread t([&] {
@@ -529,7 +614,6 @@ void testForeignNamesRefused() {
         b->externalNames.push_back(eco::kSwapAreaName);
         CHILD_CHECK(publish(std::move(*b)).find("CGEN_109") != std::string::npos);
         CHILD_CHECK(!e.swapPage()->armed(spin));
-        // The unaltered lowering is published and armed.
         auto good = lowerHot(e, spin, LoopSwap::Entries);
         CHILD_CHECK(!!good);
         const std::string ok = publish(std::move(*good));
@@ -544,11 +628,12 @@ void testForeignNamesRefused() {
     });
 }
 
-// ---- Lazy loop entries (plans/eco-run-tiering-11-lazy-loop-entries.md, CGEN_110, HEAP_108) ----
+// ---- Lazy loop entries ----
 
 using eco::jit::EntryState;
 
-// Lowers unit `u`'s entry object of `entry` (`LoopSwap::Entry`).
+/// Lowers the object that holds only the loop entry `entry`, a loop of unit `u`. Nothing is linked. The module is the
+/// one for tier 0, as in `lowerHot`.
 llvm::Expected<eco::LoweredUnit> lowerEntry(LazyEngine &e, uint32_t u, const std::string &entry) {
     auto m = e.buildUnitModule(u);
     if (!m) return m.takeError();
@@ -559,9 +644,12 @@ llvm::Expected<eco::LoweredUnit> lowerEntry(LazyEngine &e, uint32_t u, const std
     return eco::lowerUnitModule(**m, r);
 }
 
-// A function `f` with one loop (two header phis) in LLVM IR. `variant`: "i32" makes the
-// accumulator an i32 (a live-in's type), "order" swaps the header's phis (the live-ins' order),
-// "order-i32" both, "attr" adds a function attribute (no part of the plan text).
+/// Returns LLVM IR for a module with a function `f`, which sums the numbers below its parameter in one loop, and a
+/// declaration of a function `g`, which `f` does not call.
+///
+/// The header has a phi for the counter and then one for the sum, both `i64`. `variant` changes that: "i32" makes the
+/// sum an `i32`, "order" puts its phi first, "order-i32" does both, and "attr" gives `f` the attribute `nounwind`. ""
+/// changes nothing.
 std::string loopIr(const std::string &variant) {
     const bool i32 = variant == "i32" || variant == "order-i32";
     const std::string acc = i32 ? "i32" : "i64";
@@ -579,6 +667,7 @@ std::string loopIr(const std::string &variant) {
            "exit:\n" + ret + "}\n";
 }
 
+/// Returns the module that `ir` describes, or fails the case if it does not parse. `ctx` must outlive the module.
 std::unique_ptr<llvm::Module> parseIr(llvm::LLVMContext &ctx, const std::string &ir) {
     llvm::SMDiagnostic diag;
     std::unique_ptr<llvm::Module> m = llvm::parseAssemblyString(ir, diag, ctx);
@@ -586,7 +675,7 @@ std::unique_ptr<llvm::Module> parseIr(llvm::LLVMContext &ctx, const std::string 
     return m;
 }
 
-// The site digest of `f`'s one admitted loop in `ir`.
+/// Returns the site digest of the one loop of the function `f` in `ir`. Fails the case unless exactly one is admitted.
 std::string siteDigestOf(const std::string &ir) {
     llvm::LLVMContext ctx;
     auto m = parseIr(ctx, ir);
@@ -595,15 +684,19 @@ std::string siteDigestOf(const std::string &ir) {
     return eco::loopSiteDigest(plan, plan.loops[0]);
 }
 
-// SiteDigests: a site digest is deterministic, ignores attributes, and changes with a
-// live-in's type or order; the lazy sites' facts carry one per admitted loop, the eager sites'
-// none.
+/// Checks what the digest of a single loop depends on, and which sites report one.
+///
+/// The digest has 16 characters, is the same for the same IR, and is not changed by the attribute `nounwind`. It
+/// changes with the type of a live-in. Exchanging the header's two phis changes it if their types differ. If both are
+/// `i64` it stays the same, so the digest does not show that the two have changed places.
+///
+/// Adding lazy sites reports the entry and the digest of the loop, and adding eager sites reports no digest of a single
+/// loop.
 void testSiteDigests() {
     const std::string base = siteDigestOf(loopIr(""));
     TEST_ASSERT(base.size() == 16 && base == siteDigestOf(loopIr("")));
     TEST_ASSERT(siteDigestOf(loopIr("attr")) == base);
     TEST_ASSERT(siteDigestOf(loopIr("i32")) != base);
-    // The order of two live-ins of one type is no change of the entry's ABI; of two types it is.
     TEST_ASSERT(siteDigestOf(loopIr("order")) == base);
     TEST_ASSERT(siteDigestOf(loopIr("order-i32")) != siteDigestOf(loopIr("i32")));
     llvm::LLVMContext ctx;
@@ -615,8 +708,8 @@ void testSiteDigests() {
     TEST_ASSERT(eco::addLoopSwapSites(*m2, {"f"}).siteDigests.empty());
 }
 
-// LazySiteNoCall: after the lazy sites the function verifies and no `eco.swap.*` block has a
-// call; `checkLoopSwapSites(..., lazy)` accepts that and refuses a call put into one.
+/// Checks that `checkLoopSwapSites` accepts lazy sites as they are made, and refuses them once a call other than the
+/// swap call is put into the first block of a site. The function with its sites passes LLVM's verifier.
 void testLazySiteNoCall() {
     llvm::LLVMContext ctx;
     auto m = parseIr(ctx, loopIr(""));
@@ -635,9 +728,12 @@ void testLazySiteNoCall() {
     TEST_ASSERT(llvm::toString(std::move(bad)).find("CGEN_110") != std::string::npos);
 }
 
-// EntryCloneMatchesEager: the entry function `addLoopEntry` makes is, before the backend, the
-// eager clone of the same loop; the isolation leaves `f` (the entry calls nothing) a hidden
-// declaration. A name that is not an admitted loop of a member is refused.
+/// Checks that `addLoopEntry` makes the same function as `addLoopEntries` does for the same loop, compared as printed
+/// IR before the backend runs.
+///
+/// The names of the entries are equal, and the digest of the single entry is its site digest. `f`, which the entry does
+/// not call, becomes a hidden declaration. `addLoopEntry` refuses a loop number that `f` does not have, a function that
+/// is not a member of the unit, and a name that is not that of a loop entry.
 void testEntryCloneMatchesEager() {
     llvm::LLVMContext ctx;
     auto eager = parseIr(ctx, loopIr("")), lazy = parseIr(ctx, loopIr(""));
@@ -661,14 +757,19 @@ void testEntryCloneMatchesEager() {
     }
 }
 
-// LazyRefusedRequests: each request the lazy forms do not allow is refused before anything is
-// lowered.
+/// Checks that `lowerUnitModule` refuses the requests that the lazy forms do not allow, with the expected text in the
+/// error.
+///
+/// They are: lazy sites at tier 1; an entry at tier 0; an entry request without a name; a name without the entry form,
+/// at either tier; a loop that `work` does not have; and either form in a request without members, which is how a
+/// request for the data unit looks.
 void testLazyRefusedRequests() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::Off);
         LOAD_OR_FAIL(p, kFixture, o);
         LazyEngine &e = *p->engine;
         const uint32_t work = unitOf(e, "work");
+        // Checks that lowering `work` with `r` gives an error whose text contains `rule`. Returns 0 if so.
         auto refused = [&](const eco::UnitRequest &r, const char *rule) -> int {
             auto m = e.buildUnitModule(work);
             CHILD_CHECK(!!m);
@@ -685,26 +786,26 @@ void testLazyRefusedRequests() {
         const eco::UnitRequest cold = e.request(work);
         const eco::UnitRequest hot = eco::hotUnitRequestFor(e.plan(), work, cold.lowering);
         eco::UnitRequest r = hot;
-        r.loopSwap = LoopSwap::LazySites;   // lazy sites are tier 0's
+        r.loopSwap = LoopSwap::LazySites;
         CHILD_CHECK(refused(r, "CGEN_110") == 0);
         r = cold;
-        r.loopSwap = LoopSwap::Entry;       // an entry is tier 1's
+        r.loopSwap = LoopSwap::Entry;
         r.loopEntry = entry;
         CHILD_CHECK(refused(r, "CGEN_110") == 0);
         r = hot;
-        r.loopSwap = LoopSwap::Entry;       // an entry request names its entry
+        r.loopSwap = LoopSwap::Entry;
         CHILD_CHECK(refused(r, "CGEN_110") == 0);
         r = hot;
-        r.loopEntry = entry;                // a name without the form
+        r.loopEntry = entry;
         CHILD_CHECK(refused(r, "CGEN_110") == 0);
         r = cold;
         r.loopEntry = entry;
         CHILD_CHECK(refused(r, "CGEN_110") == 0);
         r = hot;
         r.loopSwap = LoopSwap::Entry;
-        r.loopEntry = eco::loopEntryName(7, "work");   // not an admitted loop
+        r.loopEntry = eco::loopEntryName(7, "work");
         CHILD_CHECK(refused(r, "loop not admitted") == 0);
-        for (LoopSwap form : {LoopSwap::LazySites, LoopSwap::Entry}) {   // the data unit has neither
+        for (LoopSwap form : {LoopSwap::LazySites, LoopSwap::Entry}) {
             r = cold;
             r.owned.clear();
             r.loopSwap = form;
@@ -715,14 +816,19 @@ void testLazyRefusedRequests() {
     });
 }
 
-// LazyObjects: the tier-0 object with lazy sites names, of the swap names, exactly its unit's
-// region, the area, the requests and the wait words, defines none of them and no entry, is
-// abiStable, deterministic, and has the eager sites' entries and digest plus one site digest per
-// site. Each entry object (EntryObjectAlone) defines its entry and no other, names no body,
-// counter or swap word, is abiStable and deterministic, and its digest is its site's
-// (EntryDigestEqualsSite). A unit without a loop gets the same object as without the form
-// (LazySitesOnlyWhenAsked). spin calls nothing: its entry is stamped gc-leaf as its tier-1
-// body is (EntryStampedLeaf).
+/// Checks the objects that the lazy forms give for `work`, `spin` and `main`, four loops in all.
+///
+/// The object with lazy sites refers, of the names that begin with `__eco_swap`, to exactly the unit's own words, the
+/// transfer area, the requests word and the wait word. It defines none of them and no loop entry. Its bodies keep their
+/// calling interface, and a second lowering gives the same bytes. Its entries and digest are those of the eager sites,
+/// and it has a site digest for each entry.
+///
+/// The object of each entry defines that entry and no other. It has no bodies, and does not name a body, a unit's
+/// counter or swap words, the requests word or the wait word. The entry keeps its function's calling interface, a
+/// second lowering gives the same bytes, and the digest is that of its site.
+///
+/// For `leaf`, which has no loop, asking for lazy sites does not change the object. The tier-1 body of `spin` and the
+/// entry of its loop are both recorded as functions that never collect garbage.
 void testLazyObjects() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::Off);
@@ -768,7 +874,7 @@ void testLazyObjects() {
                                 !s->count(eco::kSwapRequestsName) && !s->count(eco::kSwapWaitName));
             }
         }
-        CHILD_CHECK(sites == 4);   // work 2, spin 1, main 1
+        CHILD_CHECK(sites == 4);   // `work` 2, `spin` 1, `main` 1
         const uint32_t leaf = unitOf(e, "leaf");
         auto leafPlain = lowerCold(e, leaf, LoopSwap::None), leafLazy = lowerCold(e, leaf, LoopSwap::LazySites);
         CHILD_CHECK(leafPlain && leafLazy && leafLazy->swap.empty());
@@ -777,6 +883,7 @@ void testLazyObjects() {
         auto spinHot = lowerHot(e, spin, LoopSwap::None);
         auto spinEntry = lowerEntry(e, spin, eco::loopEntryName(0, "spin"));
         CHILD_CHECK(spinHot && spinEntry);
+        // Returns whether `l` records its function `n` as one that never collects.
         auto stamped = [](const eco::LoweredUnit &l, const std::string &n) {
             const auto &s = l.gcReport.stampedDefs;
             return std::find(s.begin(), s.end(), n) != s.end();
@@ -787,10 +894,19 @@ void testLazyObjects() {
     });
 }
 
-// LazyPageLayout: the lazy layout's offsets, the loop word's stores and their guards, the
-// scanner; armLoop with an address among the word's states asserts; and an engine in a lazy
-// mode makes the lazy page with one region per sited unit, then runs the program with both
-// linkers.
+/// Checks `SwapPage` in the lazy layout, `LoopRequestScanner`, and the page that an engine makes.
+///
+/// The first child makes a page for four units, two of them with loop words. It checks the addresses, that `wantLoop`
+/// ignores 0 and `kLoopWordNever`, what `neverLoop` and `armLoop` store, and that `armed` stays false. It writes the
+/// words that JIT code would write, to check the count of transfers and the scanner. In this case the scanner does not
+/// report the site while its loop word is still 4096, nor when that word has become 0 and the requests word is as at
+/// the last scan. It reports the site once the requests word has changed too, and not a second time.
+///
+/// The second child arms a loop with an address below `kLoopWordLimit` and must not end normally with status 0. That
+/// relies on an assertion of `armLoop`, so the case fails in a build without assertions.
+///
+/// The others, one for each linker, run the fixture under `LazyCheck`. The units of `work` and `leaf`, of one function
+/// each, both have room for `kSwapMaxLoops` loops, although `leaf` has none. The data unit has no room for any.
 void testLazyPageLayout() {
     inChild([] {
         auto slab = eco::jit::CodeSlab::create(1 << 20);
@@ -806,20 +922,20 @@ void testLazyPageLayout() {
         CHILD_CHECK(page->loopWordAddress(3, 4) == base + 304 + 40);
         page->wantLoop(1, 2, 4096);
         CHILD_CHECK(page->loopWord(1, 2) == 4096 && page->loopWord(1, 1) == 0);
-        page->wantLoop(1, 1, eco::kLoopWordNever);   // not a countdown: nothing
+        page->wantLoop(1, 1, eco::kLoopWordNever);
         page->wantLoop(1, 1, 0);
         CHILD_CHECK(page->loopWord(1, 1) == 0);
         page->neverLoop(3, 0);
         CHILD_CHECK(page->loopWord(3, 0) == eco::kLoopWordNever);
         page->armLoop(3, 1, 0x7f0000001000ull);
         CHILD_CHECK(page->loopWord(3, 1) == 0x7f0000001000ull && !page->armed(3));
-        *reinterpret_cast<uint64_t *>(page->regionAddress(3)) = 2;   // as JIT code counts transfers
+        *reinterpret_cast<uint64_t *>(page->regionAddress(3)) = 2;
         CHILD_CHECK(page->transfers(3) == 2 && page->transfers(1) == 0);
         eco::jit::LoopRequestScanner scanner(*page);
         scanner.add({1, 2, 12});
-        CHILD_CHECK(scanner.scan().empty() && scanner.wanted() == 1);   // still counting down
+        CHILD_CHECK(scanner.scan().empty() && scanner.wanted() == 1);   // the word is still 4096
         *reinterpret_cast<uint64_t *>(page->loopWordAddress(1, 2)) = 0;
-        CHILD_CHECK(scanner.scan().empty());                            // the requests word is unchanged
+        CHILD_CHECK(scanner.scan().empty());   // the requests word is unchanged
         *reinterpret_cast<uint64_t *>(page->requestsAddress()) = 1;
         auto seen = scanner.scan();
         CHILD_CHECK(seen.size() == 1 && seen[0].id == 12 && scanner.wanted() == 0 && scanner.scan(true).empty());
@@ -841,7 +957,7 @@ void testLazyPageLayout() {
             LazyEngine &e = *p->engine;
             CHILD_CHECK(e.swapPage() && e.swapPage()->lazy());
             const uint32_t work = unitOf(e, "work"), leaf = unitOf(e, "leaf");
-            // Every code unit is sited (its loops are found when it is lowered); the data unit is not.
+            // The page is made before any unit is lowered, when the number of loops is not known.
             CHILD_CHECK(e.swapPage()->loopWords(work) == eco::kSwapMaxLoops &&
                         e.swapPage()->loopWords(leaf) == eco::kSwapMaxLoops &&
                         e.swapPage()->loopWords(e.dataUnitId()) == 0);
@@ -854,8 +970,10 @@ void testLazyPageLayout() {
         });
 }
 
-// LazyForeignWordRefused: a lazy-sited tier-0 object that names another unit's region, and a
-// unit without sites that names the requests or the wait word, fail their link with no trace.
+/// Checks that tier-0 objects which name swap symbols they have no right to are refused under `Lazy`, with nothing left
+/// linked: `spin` for the words of another unit, and `leaf`, which has no sites, for the requests word and the wait
+/// word. As in ForeignNamesRefused, only the list of external names is changed. The program then gives the right
+/// result.
 void testLazyForeignWordRefused() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::Lazy);
@@ -863,6 +981,8 @@ void testLazyForeignWordRefused() {
         LazyEngine &e = *p->engine;
         const uint32_t spin = unitOf(e, "spin"), leaf = unitOf(e, "leaf");
         CHILD_CHECK(e.request(spin).loopSwap == LoopSwap::LazySites);
+        // Checks that a tier-0 object of `u` that also names `extra` is refused with `rule` in the error. Returns 0
+        // if so.
         auto refused = [&](uint32_t u, const std::string &extra, const char *rule) -> int {
             auto l = lowerCold(e, u, e.request(u).loopSwap);
             CHILD_CHECK(!!l);
@@ -886,8 +1006,8 @@ void testLazyForeignWordRefused() {
     });
 }
 
-// LazyCheckNeverWants: under `lazy-check` the run has lazy sites and nothing is ever wanted,
-// requested or transferred; the tier-1 objects are published as under `check`.
+/// Checks that in a run under `LazyCheck` no countdown is started and nothing is requested, queued, armed, refused or
+/// transferred. The units published and those with sites are counted as under `Check`, and the result is right.
 void testLazyCheckNeverWants() {
     inChild([] {
         LoadOptions o = syncOptions(TierSwap::LazyCheck);
@@ -905,7 +1025,8 @@ void testLazyCheckNeverWants() {
     });
 }
 
-// Waits for `done` with no time assertion; a fail-safe ends a broken run instead of hanging it.
+/// Calls `done`, which returns a `bool`, again and again until it returns true, and returns true then. Returns false if
+/// that has not happened after 120 seconds, so that a broken run fails instead of hanging.
 template <typename F> bool waitFor(F done) {
     const auto give = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     while (!done()) {
@@ -915,26 +1036,27 @@ template <typename F> bool waitFor(F done) {
     return true;
 }
 
-// LazyTransferMidCall: the probe, called from work's inner loop, publishes work's tier-1 object
-// on its 8th call (i = 1, j = 2), which wants work's two loop words with the countdown 3. The
-// inner word reads 2, 1, 0, 0 at the next four calls (the third inner back edge requests: the
-// last of i = 1, taken before the exit test); the outer word 3, 3, 2, 2. At the 12th call the
-// probe waits until
-// the monitor has seen the request and the scheduler has lowered and armed the entry; the next
-// back edge transfers, and every later probe call returns into the entry's code. A second call
-// of work enters tier-1 code through its slot.
+/// What LazyTransferMidCall shares with `lazyMidProbe`.
 struct LazyMid {
-    LazyEngine *engine = nullptr;
-    uint32_t unit = 0;
-    std::optional<eco::LoweredUnit> hot;
-    std::atomic<uint64_t> lo{0}, hi{0};   // the newest tier-1 publication's code
+    LazyEngine *engine = nullptr;   ///< Not owned. Set before `main` runs, and valid while it does.
+    uint32_t unit = 0;              ///< The unit of `work`.
+    std::optional<eco::LoweredUnit> hot;   ///< The tier-1 object of `work`. Empty once the probe has used it.
+    /// The address range of the code last published for the unit at tier 1: the tier-1 object, and later the entry.
+    std::atomic<uint64_t> lo{0}, hi{0};
+    /// `publishAt` and `armAt` are the indices, from 0, of the calls that publish and that wait for the entry.
+    /// `inNewest` and `outside` count the calls after `armAt` by whether they return into the range above.
     int calls = 0, publishAt = 7, armAt = 11, inNewest = 0, outside = 0;
+    /// The loop words of loops 0 and 1, read at each call after `publishAt` up to `armAt`.
     std::vector<std::pair<uint64_t, uint64_t>> words;
-    bool armed = false;
+    bool armed = false;   ///< Whether the wait ended before the limit of `waitFor`.
     std::string error;
 };
+/// The state of LazyTransferMidCall. Each forked child starts with a fresh copy.
 LazyMid gLazy;
 
+/// Records the loop words and where the call returns to, as `LazyMid` describes. It publishes the tier-1 object of
+/// `work` at call `publishAt`, and at call `armAt` waits until one of the two loop words is armed. A refused or failed
+/// entry leaves no mark in the word under `Lazy`, so the wait then runs to its limit.
 void lazyMidProbe(int64_t) {
     const uint64_t ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
     const int n = gLazy.calls++;
@@ -954,6 +1076,7 @@ void lazyMidProbe(int64_t) {
         gLazy.hot.reset();
     }
     if (n == gLazy.armAt) {
+        // Returns whether loop word `k` holds an entry's address, or the value for "no entry will come".
         auto settled = [page](uint32_t k) {
             const uint64_t w = page->loopWord(gLazy.unit, k);
             return w >= eco::kLoopWordLimit || w == eco::kLoopWordNever;
@@ -962,13 +1085,23 @@ void lazyMidProbe(int64_t) {
     }
 }
 
+/// Checks, with each linker, that a call of `work` moves to an entry that its own loop has asked for.
+///
+/// The probe publishes the tier-1 object, which has no entries, at its 8th call (i = 1, j = 2). That starts a countdown
+/// from 3 for each loop of `work`. At the next four calls the inner loop's word is 2, 1, 0, 0, because its third back
+/// edge, at the end of the last pass of i = 1, makes the request. The outer loop's word is 3, 3, 2, 2. The 12th call
+/// waits until the engine has armed the entry, and all later calls come from the entry's code.
+///
+/// The result is right, `work` has made one transfer, and one request, one lowering and one armed entry are counted.
+/// The outer loop never makes a request. A second run gives the right result and adds no transfer. In tier-0 code
+/// `work` would transfer at its first inner back edge, since that loop is still armed, so it runs in tier 1.
 void testLazyTransferMidCall() {
     for (eco::jit::JITLinkerKind linker : {eco::jit::JITLinkerKind::RuntimeDyld, eco::jit::JITLinkerKind::JITLink})
         inChild([linker] {
             LoadOptions o = swapOptions(TierSwap::Lazy);
             o.engine.linker = linker;
             o.tierLoopRequestAfter = 3;
-            o.tierCountScanNs = 1'000'000;   // the monitor's rounds, which scan for requests
+            o.tierCountScanNs = 1'000'000;   // the monitor looks for requests in each round
             o.publishHooks.push_back([](uint32_t unit, int tier, uint64_t lo, uint64_t hi) {
                 if (tier == 1 && unit == gLazy.unit) {
                     gLazy.hi.store(hi, std::memory_order_release);
@@ -995,12 +1128,12 @@ void testLazyTransferMidCall() {
             const std::vector<uint64_t> inner{2, 1, 0, 0}, outer{3, 3, 2, 2};
             std::vector<uint64_t> w0, w1;
             for (auto [a, b] : gLazy.words) w0.push_back(a), w1.push_back(b);
-            const uint32_t k = 1;   // the inner loop is loop 1 (planLoopSwaps' order)
+            const uint32_t k = 1;   // the inner loop
             CHILD_CHECK(w0 == outer && w1 == inner);
             CHILD_CHECK(gLazy.inNewest == kProbeCalls - gLazy.armAt - 1 && gLazy.outside == 0);
             CHILD_CHECK(e.swapPage()->transfers(work) == 1);
             CHILD_CHECK(e.swapPage()->loopWord(work, k) >= eco::kLoopWordLimit);
-            CHILD_CHECK(e.swapPage()->loopWord(work, 1 - k) == 2);   // never requested
+            CHILD_CHECK(e.swapPage()->loopWord(work, 1 - k) == 2);
             gLazy.calls = 0;
             gLazy.publishAt = gLazy.armAt = -1;
             CHILD_CHECK(p->entry() == kResult);
@@ -1014,20 +1147,20 @@ void testLazyTransferMidCall() {
         });
 }
 
-// LazyExitCancels: an entry job held in flight (the test latch) is cancelled by finishForExit,
-// which waits for it. The probe publishes work's tier-1 object at its first call (countdown 5),
-// so the inner loop's fifth back edge requests (the outer word, with four back edges, never
-// does), and at its sixth call waits until the entry job is on a tier thread.
+/// What LazyExitCancels shares with `lazyHeldProbe`.
 struct LazyHeld {
-    LazyEngine *engine = nullptr;
-    uint32_t unit = 0, k = 0;   // k: the inner loop's number
-    std::optional<eco::LoweredUnit> hot;
+    LazyEngine *engine = nullptr;   ///< Not owned. Set before `main` runs, and valid while it does.
+    uint32_t unit = 0, k = 0;       ///< The unit of `work`, and the number of its inner loop.
+    std::optional<eco::LoweredUnit> hot;   ///< The tier-1 object of `work`. Empty once the probe has used it.
     int calls = 0;
-    bool held = false;
+    bool held = false;   ///< Whether the entry's job was seen in the state `Lowering`.
     std::string error;
 };
+/// The state of LazyExitCancels. The forked child starts with a fresh copy.
 LazyHeld gHeld;
 
+/// Publishes the tier-1 object of `work` at the first call, and at the sixth waits until the job for the inner loop's
+/// entry has started.
 void lazyHeldProbe(int64_t) {
     const int n = gHeld.calls++;
     if (n == 0 && gHeld.hot) {
@@ -1044,6 +1177,12 @@ void lazyHeldProbe(int64_t) {
     }
 }
 
+/// Checks that `finishForExit` cancels an entry job that is running, and leaves no tier work in flight.
+///
+/// `tierHoldLower` keeps the job from lowering anything until it is cancelled. The countdown is 5 and starts at the
+/// first probe call, so the inner loop of `work` makes its request at its fifth back edge, before the sixth call. The
+/// outer loop has only four back edges and makes none. The program gives the right result in tier-0 code; one request
+/// is counted as queued and cancelled, and none as lowered or armed.
 void testLazyExitCancels() {
     inChild([] {
         LoadOptions o = swapOptions(TierSwap::Lazy);
@@ -1057,7 +1196,7 @@ void testLazyExitCancels() {
         CHILD_CHECK(!!hot);
         gHeld.engine = &e;
         gHeld.unit = work;
-        gHeld.k = 1;   // the inner loop (LazyTransferMidCall checks the number)
+        gHeld.k = 1;
         gHeld.hot = std::move(*hot);
         CHILD_CHECK(setProbe(e, &lazyHeldProbe));
         e.markMainStarted();
@@ -1072,8 +1211,12 @@ void testLazyExitCancels() {
     });
 }
 
-// The lazy-only runs: forced and in sync, the slots never redirected, every requesting back edge
-// waiting until its entry is armed, refused or failed. `seam` alters entries.
+/// Runs the fixture under `LazyOnly` with the options of `syncOptions`. The slots keep their tier-0 bodies, and a loop
+/// that has made its request waits until it is answered.
+///
+/// Writes the run's counts to `t`, and the numbers of transfers made in `work`, `spin` and `main` to `transfers`.
+/// `seam` is called at the points of `TierSeam`, to change or fail entries. Returns 0, or 1 if the load or a check
+/// failed, when the two outputs may not have been written. Call it in a child.
 int lazyOnlyRun(LazyTotals &t, uint64_t transfers[3],
                 std::function<bool(TierSeam, uint32_t, eco::LoweredUnit *)> seam = nullptr) {
     LoadOptions o = syncOptions(TierSwap::LazyOnly);
@@ -1092,12 +1235,15 @@ int lazyOnlyRun(LazyTotals &t, uint64_t transfers[3],
     return 0;
 }
 
-// LazyOnlyMode: main, work and spin tier in their first calls' pauses, their loop words wanted
-// with the countdown 1. work's inner loop requests at its first back edge, waits, and the rest
-// of work runs in that entry (its outer word is never reached at tier 0). spin's first call
-// requests; then main's loop. main's entry has its own copy of spin (CGEN_107's imports of a
-// leaf), so spin's four later calls never leave it. Three entries, three transfers, as eager
-// `only`. LazyWaitReleased: the run ends, so every wait was released.
+/// Checks the counts and the result of a run under `LazyOnly`.
+///
+/// All four units are published at tier 1, and no first call enters tier-1 code through its slot. A countdown, of 1, is
+/// started for all four loops, and three make a request at their first back edge: the inner loop of `work`, and those
+/// of `spin` and `main`. All three entries are armed, and `work`, `spin` and `main` make one transfer each. The outer
+/// loop of `work` makes no request, because the rest of `work` runs in the inner loop's entry. As in OnlyMode, `main`'s
+/// tier-1 code has a copy of `spin`, so the later calls do not go through its tier-0 code. The run ends, so each wait
+/// was ended too. The total code size of the entries, and the longest time from the queueing of one to its being armed,
+/// are not 0.
 void testLazyOnlyMode() {
     inChild([] {
         LazyTotals t;
@@ -1115,9 +1261,11 @@ void testLazyOnlyMode() {
     });
 }
 
-// LazyPlansDiffer: an entry whose facts are not its tier-0 site's is refused: nothing linked,
-// the wait ends with `never`, the loop finishes in tier 0 and is never requested again. work's
-// outer loop, reached at tier 0 now, requests too: four requests, four refusals.
+/// Checks that an entry whose digest differs from its site's is refused, and that the loop then ends in tier 0.
+///
+/// The seam changes the digest of every entry. The outer loop of `work` now runs in tier-0 code too, so there are four
+/// requests, all lowered and all refused. None is armed, nothing transfers, and the result is right. Each loop makes
+/// only one request, although `spin` is called five times.
 void testLazyPlansDiffer() {
     inChild([] {
         LazyTotals t;
@@ -1134,8 +1282,11 @@ void testLazyPlansDiffer() {
     });
 }
 
-// LazyEntryFails: an entry whose lowering fails ends Failed, its unit stays published, its wait
-// ends, and it is never requested again (four requests, as in LazyPlansDiffer).
+/// Checks that a loop whose entry cannot be lowered ends in tier 0.
+///
+/// The seam fails every entry after it is lowered. There are four requests, as in LazyPlansDiffer, and all four are
+/// counted as failed and none as lowered or armed. All four units are still published, nothing transfers, and the
+/// result is right.
 void testLazyEntryFails() {
     inChild([] {
         LazyTotals t;

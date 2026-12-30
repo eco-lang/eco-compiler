@@ -1,0 +1,16 @@
+--- a/Compiler/Core/Name.elm
++++ b/Compiler/Core/Name.elm
+@@ -90,6 +90,13 @@
+ 
+ 
+ 
++{-| Unused helper (x12 edit e6). -}
++suffixAll : List String -> List String
++suffixAll names =
++    List.map (\n -> n ++ "_") names
++
++
++
+ -- ====== NAME ======
+ 
+ 

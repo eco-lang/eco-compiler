@@ -9,8 +9,8 @@ caller two binders of one name.
 _Binder capture_ is that failure: a binder in the inlined copy has the same
 name as a binder in the caller, so inside the caller's body one shadows the
 other. `InlineSimplify` avoids it by appending one suffix, `_pi` and a number
-unique to the copy, to every local name in the copied body, binders and uses
-alike.
+that differs between the copies in one definition, to every local name in the
+copied body, binders and uses alike.
 
 The fixture is `captureModule`, a module `Test` with two definitions.
 `split` takes a pair `p` and returns its first component through
@@ -26,12 +26,13 @@ The tests establish:
 
   - "an inlined Destruct binder does not shadow a caller binder":
     `TestLogic.Monomorphize.PreMonoBinderHygiene.expectPreMonoBinderHygiene`
-    finds no binder that the pre-monomorphization passes
-    (`Compiler.Pipeline.Steps.preMono`, with the pre-mono inliner switched on)
-    bind where its name is already in scope. The check reads the names bound,
-    not the value `testValue` computes. The same check runs over the standard
-    catalogue in `TestLogic.Monomorphize.PreMonoBinderHygieneTest`; it is kept
-    here for this fixture, which the catalogue does not hold.
+    runs the pre-monomorphization passes (`Compiler.Pipeline.Steps.preMono`)
+    twice, with the pre-mono inliner off, as it is by default, and with it on,
+    and finds no binder that they bind where its name is already in scope. The
+    check reads the names bound, not the value `testValue` computes. The same
+    check runs over the standard catalogue in
+    `TestLogic.Monomorphize.PreMonoBinderHygieneTest`; it is kept here for this
+    fixture, which the catalogue does not hold.
   - "split is inlined into testValue, ...": after the pass, `testValue`'s body
     no longer refers to `split` and binds exactly two names beginning with
     `a`, its own and the renamed copy of `split`'s. Without the inlining the
@@ -81,8 +82,8 @@ import TestLogic.TestPipeline as Pipeline
 
 
 {-| The two tests described in the module docstring. Each fails with the
-pipeline's message if `runToAssigned` fails. The first otherwise names each
-captured binder, with the global whose body holds it.
+pipeline's message if `runToAssigned` fails. The first otherwise names the
+captured binders, each with the global whose body holds it.
 -}
 suite : Test
 suite =
@@ -119,8 +120,8 @@ suite =
 
 {-| The default inline configuration with `preMono` switched on.
 
-`InlineSimplify.optimize` does not read `preMono`; `Builder.Generate` checks it
-before calling the pass. The pass reads its inlining threshold (`preMonoThreshold`),
+`InlineSimplify.optimize` does not read `preMono`; `Compiler.Pipeline.Steps.preMono`
+checks it before calling the pass. The pass reads its inlining threshold (`preMonoThreshold`),
 its round limit (`preMonoFixpointIterations`) and `report` from this record,
 and those are the defaults.
 
@@ -165,7 +166,7 @@ mentionsGlobal name expr =
         TOpt.VarGlobal _ (TOpt.Global _ n) _ ->
             n == name
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             (case def of
                 TOpt.Def _ _ bound _ ->
                     mentionsGlobal name bound
@@ -234,7 +235,7 @@ inside a record, a record update or a tail call.
 binders : TOpt.Expr TypeIds.MVarId -> List String
 binders expr =
     case expr of
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             defBinders def ++ binders body
 
         TOpt.Destruct (TOpt.Destructor n _ _) body _ ->

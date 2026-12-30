@@ -1,23 +1,46 @@
-// File watch unit tests of eco-system-core-test (system-kernel/src/eco-system/FileSystem/WatchService.cpp).
+// A file watcher that reports a change under the wrong path, or misses it, gives no error: the program simply acts on
+// stale files. These tests drive `Fs::WatchService`, the watcher behind the FileSystem kernel, through situations
+// where that is easy to get wrong: directories that are renamed, moved away or created all at once, a watched path
+// that is a symbolic link or that is deleted, and an overflow of the kernel's queue of changes. They are part of
+// `eco-system-core-test`.
 //
-// The WATCH-* guards drive Fs::WatchService (system-kernel/src/eco-system/FileSystem/WatchService.cpp)
-// directly: add / drain / hasEvents. In inotify mode records are turned into events only in `drain`, so the
-// test decides exactly when the watches for new directories are added, which makes the cases deterministic.
-// The service picks its mode once, at its first `instance()`, from ECO_SYSTEM_WATCH_POLL, so every case runs in
-// a child scenario started with that variable set to "0" (inotify) or "1" (poll). A child prints
-// `DEFECT=0|1 <what it saw>` and exits 0; a non-zero exit means its precondition failed (the setup did not
-// happen, or the watcher saw nothing at all), which the parent reports as a plain failure, never as "fixed".
+// The service has two modes, inotify and poll, which `WatchService.hpp` describes. On Linux it chooses one when it is
+// created, from the environment variable `ECO_SYSTEM_WATCH_POLL`. So each case is a child scenario
+// (`ChildScenario.hpp`), a function run in a fresh process, started with that variable set to `0` for inotify or `1`
+// for poll mode. The scenario calls the service directly. In inotify mode, once `add` has returned, the service adds
+// and drops the watches of sub-directories only when the test calls `drain`, so the test decides which changes happen
+// before that and which after. In poll mode the service looks once a second, and the test allows longer than that. The
+// files are in new directories under `/tmp`, which may stay behind when a scenario gives up early.
 //
-//   WATCH-02  a renamed sub-directory kept its old relative path (inotify): `b/x` was reported as `a/x`.
-//   WATCH-03  a sub-directory moved out of the watch was still reported (inotify): `sub/x`.
-//   WATCH-04  poll mode did not follow a watched symbolic link to a directory (lstat of the root): no event.
-//   WATCH-05  poll mode reported the whole tree again when the vanished root reappeared (D29: it must go silent).
-//   WATCH-07  an IN_Q_OVERFLOW record (wd -1) was dropped before its check; D29: one path-less Moved per watch.
-//   WATCH-08  entries of a new sub-tree created before its watch was added were not reported (inotify).
-// All six are fixed; each scenario is now a plain check (`DEFECT=0` expected).
+// A child that reaches its verdict prints `DEFECT=0` when it saw what it should and `DEFECT=1` when it did not,
+// followed by what it saw, and exits with 0. A child that ends before its verdict does not exit with 0. Its setup may
+// have failed, or the events from the service may not be what the scenario requires before it judges, so this too can
+// be a fault of the service. The test passes only when the child exits with 0 and prints `DEFECT=0`, and the message of
+// a failure includes what the child printed.
 //
-// WATCH-02/03/08 also have E2E tests (test/eco-system/src/FileWatchRenameDirTest.elm, FileWatchMoveOutTest.elm,
-// FileWatchNewTreeTest.elm); these are their deterministic twins.
+// What the scenarios check:
+//
+//   * `watch/rename-dir` (inotify): a file created in a renamed sub-directory is reported under the new path and not
+//     under the old one.
+//   * `watch/move-out` (inotify): a file created in a sub-directory that was moved out of the watched tree is not
+//     reported.
+//   * `watch/symlink-root` (both modes): when the watched path is a symbolic link to a directory, a file created in
+//     that directory is reported.
+//   * `watch/root-vanishes` (both modes): deleting the watched directory gives a Moved event with no path, which in
+//     poll mode is the only event, and creating it again gives no events.
+//   * `watch/queue-overflow` (inotify): an injected overflow record gives each of two watches a Moved event with no
+//     path.
+//   * `watch/new-tree` (inotify): when a tree of directories with a file in it is created before `drain` can watch any
+//     of it, each of its entries is reported.
+//
+// The first, second and last of these situations are also tested from Elm programs, `FileWatchRenameDirTest.elm`,
+// `FileWatchMoveOutTest.elm` and `FileWatchNewTreeTest.elm` in `test/eco-system/src`. There the program does not
+// control when `drain` runs.
+//
+// The scenarios run only on Linux. `watch/queue-overflow` needs a build with `ECO_TEST_HOOKS`, and fails without it.
+//
+// Among what is not tested: poll mode on the systems where it is the only mode; renames, moves and new trees in poll
+// mode; the kind of the events that carry a path; `remove`; a watch of a single file; and a real overflow.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -43,22 +66,26 @@ using Eco::System::Fs::WatchService;
 
 // --- Helpers used inside the child scenarios ---------------------------------------------------------------
 
-// A fresh directory under /tmp (mkdtemp); empty string on failure.
+/// Creates a new, empty directory under `/tmp` and returns its path, or an empty string on failure. The caller must
+/// delete it.
 std::string makeTempDir() {
     char tmpl[] = "/tmp/eco-watch-g11-XXXXXX";
     const char* d = ::mkdtemp(tmpl);
     return d ? std::string(d) : std::string();
 }
 
+/// Creates the file `p`, or empties it if it exists, and writes `text` to it. A failure is not reported.
 void writeFile(const std::string& p, const char* text) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     f << text;
 }
 
+/// Blocks the calling thread for `ms` milliseconds.
 void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-// Waits up to `waitMs` for a queued record, lets the burst settle for `settleMs`, and drains once. Returns
-// the events of watch `id` (all watches when `id` is 0).
+/// Waits up to `waitMs` milliseconds until something is queued, then `settleMs` more so that the rest of a burst can
+/// arrive, and drains the service once. Returns the events of watch `id`, or of every watch when `id` is 0. The events
+/// of other watches are discarded.
 std::vector<WatchEvent> waitDrain(int64_t id, int waitMs, int settleMs = 100) {
     auto& w = WatchService::instance();
     auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
@@ -71,7 +98,8 @@ std::vector<WatchEvent> waitDrain(int64_t id, int waitMs, int settleMs = 100) {
     return mine;
 }
 
-// Drains after a fixed wait (poll mode, whose thread runs once a second).
+/// Waits for `ms` milliseconds, drains the service once, and returns the events of watch `id`. The events of other
+/// watches are discarded. Unlike `waitDrain` it always waits the full time, which gives poll mode time to look.
 std::vector<WatchEvent> drainAfter(int64_t id, int ms) {
     sleepMs(ms);
     std::vector<WatchEvent> all, mine;
@@ -81,6 +109,7 @@ std::vector<WatchEvent> drainAfter(int64_t id, int ms) {
     return mine;
 }
 
+/// Formats `evs` for a message, as `[moved a, changed -]`, where `-` stands for an event with no path.
 std::string show(const std::vector<WatchEvent>& evs) {
     std::string s = "[";
     for (size_t i = 0; i < evs.size(); ++i) {
@@ -91,23 +120,28 @@ std::string show(const std::vector<WatchEvent>& evs) {
     return s + "]";
 }
 
+/// Returns whether some event in `evs`, of either kind, carries exactly the path `p`.
 bool hasPath(const std::vector<WatchEvent>& evs, const std::string& p) {
     return std::any_of(evs.begin(), evs.end(), [&](const WatchEvent& e) { return e.hasPath && e.path == p; });
 }
 
+/// Returns whether some event in `evs`, of either kind, carries a path in which `p` occurs anywhere.
 bool hasPathContaining(const std::vector<WatchEvent>& evs, const std::string& p) {
     return std::any_of(evs.begin(), evs.end(),
                        [&](const WatchEvent& e) { return e.hasPath && e.path.find(p) != std::string::npos; });
 }
 
-// Prints the verdict line the parent parses, and returns the child's exit status 0.
+/// Prints `DEFECT=1` if `defect` is true and `DEFECT=0` if not, followed on the same line by `how`, which says what was
+/// seen. The parent looks for `DEFECT=0` in the output. Returns the scenario's exit status, which is 0 either way.
 int verdict(bool defect, const std::string& how) {
     std::printf("DEFECT=%d %s\n", defect ? 1 : 0, how.c_str());
     std::fflush(stdout);
     return 0;
 }
 
-// Precondition failure: exit status 3 and a message on stderr.
+/// Reports on stderr that the scenario gives up before its verdict, because of `what`. That can be a failed setup, or
+/// events from the service that are not what the scenario requires before it judges. Returns the exit status for that,
+/// which makes the parent's check fail.
 int precondition(const std::string& what) {
     std::fprintf(stderr, "precondition failed: %s\n", what.c_str());
     std::fflush(stderr);
@@ -116,10 +150,13 @@ int precondition(const std::string& what) {
 
 // --- Parent side ---------------------------------------------------------------------------------------------
 
+/// The addition to a child's environment that selects inotify mode.
 const std::vector<std::pair<std::string, std::string>> kInotify = {{"ECO_SYSTEM_WATCH_POLL", "0"}};
+/// The addition to a child's environment that selects poll mode.
 const std::vector<std::pair<std::string, std::string>> kPoll = {{"ECO_SYSTEM_WATCH_POLL", "1"}};
 
-// Runs scenario `name` as a plain check: the child must exit 0 with `DEFECT=0`.
+/// Runs scenario `name` in a child process with `env` added to the environment, and checks that it exits with 0 and
+/// prints `DEFECT=0`. A child still running after `timeoutMs` milliseconds is killed, and the check fails.
 void runPlain(const std::string& name, const std::vector<std::pair<std::string, std::string>>& env,
               int timeoutMs = 30000) {
     std::printf("cross-check %s\n", name.c_str());
@@ -128,7 +165,11 @@ void runPlain(const std::string& name, const std::vector<std::pair<std::string, 
               name + ": " + r.describe() + "; stdout: " + r.out + "; stderr: " + r.err);
 }
 
-// --- WATCH-02: renamed sub-directory keeps its stale relative path (inotify) ---------------------------------
+/// Renames a sub-directory of a recursive inotify watch and then creates a file in it. The verdict is good when the
+/// file is reported as `b/x`, its path after the rename, and not as `a/x`. The events of the rename itself are only
+/// printed.
+///
+/// It guards against a watch that keeps the relative path a directory had when it was first seen.
 int scenarioRenameDir() {
     initCoreRuntime();
     const std::string d = makeTempDir();
@@ -137,10 +178,10 @@ int scenarioRenameDir() {
     const int64_t id = w.add(d, true);
     if (id <= 0) return precondition("add returned " + std::to_string(id));
     fs::create_directory(d + "/a");
-    auto e1 = waitDrain(id, 2000);   // maps IN_CREATE a and adds the watch on a
+    auto e1 = waitDrain(id, 2000);   // this drain adds the inotify watch on a
     if (!hasPath(e1, "a")) return precondition("no event for a: " + show(e1));
     fs::rename(d + "/a", d + "/b");
-    auto e2 = waitDrain(id, 2000);   // MOVED_FROM a, MOVED_TO b
+    auto e2 = waitDrain(id, 2000);   // this drain replaces the path a with b
     writeFile(d + "/b/x", "x");
     auto e3 = waitDrain(id, 2000);
     fs::remove_all(d);
@@ -149,7 +190,12 @@ int scenarioRenameDir() {
     return verdict(defect, "after rename " + show(e2) + "; file events " + show(e3) + " (expected b/x)");
 }
 
-// --- WATCH-03: a sub-directory moved out keeps being reported (inotify) ---------------------------------------
+/// Moves a sub-directory out of a recursive inotify watch and then creates a file in it. The verdict is good when no
+/// path containing `/x` is reported.
+///
+/// A second file, `marker`, is created in the watched directory afterwards. Its event shows that the watch still works
+/// and that an earlier record about `x` would have arrived too. Nothing here shows that the sub-directory was being
+/// watched before the move, and if it was not, the verdict is good as well.
 int scenarioMoveOut() {
     initCoreRuntime();
     const std::string r = makeTempDir();
@@ -159,7 +205,7 @@ int scenarioMoveOut() {
     const int64_t id = w.add(r, true);
     if (id <= 0) return precondition("add returned " + std::to_string(id));
     fs::create_directory(r + "/sub");
-    auto e1 = waitDrain(id, 2000);   // adds the watch on sub
+    auto e1 = waitDrain(id, 2000);   // this drain adds the inotify watch on sub
     if (!hasPath(e1, "sub")) return precondition("no event for sub: " + show(e1));
     fs::rename(r + "/sub", o + "/gone");
     auto e2 = waitDrain(id, 2000);
@@ -170,11 +216,14 @@ int scenarioMoveOut() {
     fs::remove_all(r);
     fs::remove_all(o);
     if (!hasPath(e3, "marker")) return precondition("no event for marker: " + show(e3));
-    const bool defect = hasPathContaining(e3, "/x");   // today: sub/x
+    const bool defect = hasPathContaining(e3, "/x");
     return verdict(defect, "after move-out " + show(e2) + "; then " + show(e3) + " (expected only marker)");
 }
 
-// --- WATCH-04: symbolic link as the watched root (both modes; poll is the defect) -----------------------------
+/// Watches a symbolic link to a directory, not recursively, and creates a file in the directory. The verdict is good
+/// when the file is reported under its name.
+///
+/// It guards against a poll mode that examines the link itself instead of following it, and so sees no directory.
 int scenarioSymlinkRoot() {
     initCoreRuntime();
     const std::string t = makeTempDir();
@@ -188,7 +237,7 @@ int scenarioSymlinkRoot() {
     if (id <= 0) return precondition("add(L) returned " + std::to_string(id));
     sleepMs(100);
     writeFile(t + "/d/f", "f");
-    // Poll runs once a second; collect for up to 3.5 s.
+    // Long enough for several polls, which come once a second.
     std::vector<WatchEvent> evs;
     auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
     while (!hasPath(evs, "f") && std::chrono::steady_clock::now() < until) {
@@ -200,9 +249,14 @@ int scenarioSymlinkRoot() {
                                            " (expected one for f)");
 }
 
-// --- WATCH-05: poll mode after the watched root vanishes and reappears ----------------------------------------
-// Verdict: the drain after the root reappears must be empty (D29: the watch is finished after its path-less
-// Moved). In poll mode the drain after the removal must also be exactly one path-less Moved (precondition).
+/// Deletes the directory of a recursive watch and creates it again with the same contents. The verdict is good when
+/// nothing is reported after it is created again, since the deletion ends the watch.
+///
+/// That the deletion gives a Moved event with no path is checked as a precondition. So is, in poll mode, that this is
+/// the only event. In inotify mode other events are allowed, such as those of the deleted entries.
+///
+/// In poll mode the first wait should end about half a second after one poll and half a second before the next. A poll
+/// that came while the directory was half deleted would add events and fail the precondition.
 int scenarioRootVanishes() {
     initCoreRuntime();
     const char* pm = std::getenv("ECO_SYSTEM_WATCH_POLL");
@@ -233,7 +287,11 @@ int scenarioRootVanishes() {
                                     show(e2) + "; after re-creation " + show(e3) + " (expected none)");
 }
 
-// --- WATCH-07: IN_Q_OVERFLOW (wd -1) must yield one path-less Moved per watch (inotify) -----------------------
+/// Injects the record by which the kernel says that its inotify queue overflowed, and looks for a Moved event with no
+/// path for each of two watches. Further events do not spoil the verdict.
+///
+/// It guards against dropping the record because its watch descriptor, -1, belongs to no watch. Without
+/// `ECO_TEST_HOOKS` the injection is not compiled, and the scenario reports a failed precondition.
 int scenarioQueueOverflow() {
     initCoreRuntime();
 #if ECO_TEST_HOOKS
@@ -264,7 +322,12 @@ int scenarioQueueOverflow() {
 #endif
 }
 
-// --- WATCH-08: a new sub-tree's entries created before its watches are added (inotify) ------------------------
+/// Creates three nested directories with a file in the innermost, all before the first `drain`, in a recursive inotify
+/// watch. The verdict is good when all four entries are reported by the next two drains. An entry may be reported more
+/// than once.
+///
+/// Until the first `drain` only the watched directory itself has an inotify watch, so the kernel reports only the
+/// outermost new directory. The service has to find the other entries itself.
 int scenarioNewTree() {
     initCoreRuntime();
     const std::string d = makeTempDir();
@@ -275,7 +338,7 @@ int scenarioNewTree() {
     fs::create_directories(d + "/a/b/c");
     writeFile(d + "/a/b/c/f", "f");
     auto evs = waitDrain(id, 2000);
-    auto more = waitDrain(id, 300);   // anything the watches added by the first drain produce
+    auto more = waitDrain(id, 300);   // events from the inotify watches that the first drain added
     evs.insert(evs.end(), more.begin(), more.end());
     fs::remove_all(d);
     if (!hasPath(evs, "a")) return precondition("no event for a: " + show(evs));
@@ -283,10 +346,10 @@ int scenarioNewTree() {
     return verdict(defect, "events " + show(evs) + " (expected a, a/b, a/b/c, a/b/c/f)");
 }
 
+/// Runs every scenario in this file, each in the mode or modes that the file comment gives for it.
 void testWatchGuards() {
     runPlain("watch/rename-dir", kInotify);
     runPlain("watch/move-out", kInotify);
-    // WATCH-04 and WATCH-05: both modes must agree.
     runPlain("watch/symlink-root", kInotify);
     runPlain("watch/symlink-root", kPoll);
     runPlain("watch/root-vanishes", kInotify);

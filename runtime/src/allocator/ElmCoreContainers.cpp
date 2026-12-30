@@ -1,9 +1,3 @@
-//===- ElmCoreContainers.cpp - Elm's compare on comparable values, by type --===//
-//
-// See ElmCoreContainers.hpp.
-//
-//===----------------------------------------------------------------------===//
-
 #include "ElmCoreContainers.hpp"
 
 namespace Elm {
@@ -11,30 +5,37 @@ namespace alloc {
 
 namespace {
 
-// Returns the object the boxed word `u.p` names, or null for a constant (the Empty constant is the empty
-// String or list).
+/// Returns the address of the object that the boxed word `u.p` refers to, or null if the word is a constant or the null
+/// word. For a String or a List, a constant is the empty one. The address is good until the next GC point.
 const void* objOf(Unboxable u) {
     uint64_t bits = hpBits(u.p);
     if (bits == 0 || isConstantBits(bits)) return nullptr;
     return Allocator::resolveFast(u.p);
 }
 
+/// Returns the value of the Int `u`, which is raw unless its slot kind `k` is 0. A boxed one must be a heap object.
 i64 intOf(Unboxable u, u8 k) { return k ? u.i : static_cast<const ElmInt*>(objOf(u))->value; }
+/// Returns the value of the Float `u`, with the slot kind `k` and the requirement of `intOf`.
 f64 floatOf(Unboxable u, u8 k) { return k ? u.f : static_cast<const ElmFloat*>(objOf(u))->value; }
+/// Returns the code point of the Char `u`, with the slot kind `k` and the requirement of `intOf`.
 u32 charOf(Unboxable u, u8 k) { return k ? static_cast<u32>(u.c) : static_cast<const ElmChar*>(objOf(u))->value; }
 
+/// Returns -1, 0 or 1 as `a` is below, equal to or above `b`.
 int sign(i64 a, i64 b) { return a < b ? -1 : (a > b ? 1 : 0); }
 
+/// Returns -1, 0 or 1 as `a` is below, equal to or above `b` in the order Elm's `compare` gives Floats: NaN equals NaN
+/// and is above every number, and -0 equals +0.
 int compareFloatTotal(double a, double b) {
     if (a < b) return -1;
     if (a > b) return 1;
-    if (a == b) return 0;  // also -0 and +0
+    if (a == b) return 0;
     const bool aNaN = a != a;
     const bool bNaN = b != b;
     return aNaN == bNaN ? 0 : (aNaN ? 1 : -1);
 }
 
-// Reads slot `i` of the tuple `t` (a Tuple2 or Tuple3) with its kind.
+/// Returns slot `i` of the tuple object `t`, and sets `kind` to its slot kind. `t` must be a Tuple2 or Tuple3, and `i`
+/// less than its number of slots.
 Unboxable tupleSlot(const void* t, uint32_t i, u8& kind) {
     const Header* h = static_cast<const Header*>(t);
     kind = static_cast<u8>(tupleFieldKind(h->unboxed, i));

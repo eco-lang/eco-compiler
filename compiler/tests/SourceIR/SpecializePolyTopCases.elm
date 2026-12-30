@@ -1,8 +1,8 @@
 module SourceIR.SpecializePolyTopCases exposing (expectSuite)
 
 {-| Programs in which `testValue` uses an annotated, polymorphic top-level
-function twice, in all but one case at two different types, for checking what a
-compiler stage does with such a function.
+function twice, at two different types, for checking what a compiler stage does
+with such a function. In the last case one of the two types is left open.
 
 Monomorphization makes a separate copy of a polymorphic function, a
 _specialization_, for each type the function is used at. A program that
@@ -19,8 +19,8 @@ definition carries a type annotation. The module is named `Test`, except in
 the last case, `TestMod`. Each module but the last has a `testValue` whose
 annotation is a pair type and whose body is a pair of two uses of the
 polymorphic function (in one case, two `let` definitions partially apply it and
-the pair calls those); the last adds its two uses as `Int`s. Five cases also define `addOne : Int -> Int`, to pass as
-a function argument.
+the pair calls those); the last adds its two uses as `Int`s. Five cases also
+define `addOne : Int -> Int`, to pass as a function argument.
 
 An integer literal has type `number` until something fixes it; here the
 annotations of `testValue` and `addOne` fix most of them to `Int`, but in three
@@ -57,13 +57,12 @@ The cases, in the order they run, by label:
   - "singleton at two types": `singleton : a -> List a` at `Int` and `String`.
   - "recursive count at List Int and an erased list": a non-tail-recursive
     `count : List a -> Int`, used as `count [ 1, 2 ] + count []` with
-    `testValue : Int`, so it is specialized once at `List Int` and once at a
-    list of an unconstrained variable that monomorphization erases. It once
-    broke the specializations apart wrongly: the `List Int` spec's binding of
-    `count`'s annotation variable leaked into the solver's global super table
-    (a self-recursive function is a `Cycle` node, whose annotation variables
-    the harvest did not exclude), and the erased spec's element was closed to
-    `Int`.
+    `testValue : Int`. One specialization is for a list of integers, and the
+    other for a list whose element type nothing fixes, which is _erased_: it
+    stays a type variable. The two share the annotation variable `a`. The case
+    is there for the fault in which `a` being a number in the first
+    specialization leaks into the second, whose element type is then wrongly
+    closed to `Int`.
 
 Among what is not tested:
 
@@ -865,7 +864,7 @@ singletonMulti expectFn _ =
 
 
 {-| Runs `expectFn` on a program that applies a recursive `count` to a list of
-`Int` and to the empty list. In Elm source:
+integer literals and to the empty list. In Elm source:
 
     count : List a -> Int
     count xs =

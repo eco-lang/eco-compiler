@@ -1,12 +1,11 @@
 module JsArrayInitializeFromListCharUnboxedTest exposing (main)
 
-{-| `Array.foldr (::) []` rebuilds the `List Char` an `Array` was made from with `Array.fromList`.
+{-| An `Array` of Chars holds them natively as raw values, not as pointers to boxed ones. The
+runtime must know which kind an array holds, or it would read an element's bits as something else.
 
-The list `['a', 'b', 'c']` is logged after the round trip and compared with the original.
-
-## eco
-
-The Char counterpart of test/eco-elm-core/src/JsArrayInitializeFromListFloatUnboxedTest.elm. It exercises the `initializeFromList` and `foldr` JsArray kernel paths (elm-kernel/src/core/JsArray.cpp) on unboxed Char slots.
+The program makes an `Array` from the list `['a', 'b', 'c']` with `Array.fromList` and turns it
+back into a list with `Array.foldr (::) []`. It logs the result and whether it equals the
+original. Natively the array is filled by `initializeFromList` in elm-kernel/src/core/JsArray.cpp.
 
 -}
 

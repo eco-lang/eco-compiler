@@ -1,24 +1,23 @@
 module TestLogic.Monomorphize.NoCEcoValueInUserFunctions exposing (expectNoResidualNumberVars, Violation)
 
-{-| Checks that no `number` type variable, `MVar _ CNumber`, is left anywhere
-in a monomorphized graph, since such a variable must not reach code
-generation (invariant MONO\_002).
+{-| Checks that monomorphization leaves no `number` type variable,
+`MVar _ CNumber`, in the types of a program's nodes and expressions. Such a
+variable has not been decided between `Int` and `Float`, which generated code
+holds as different raw values, so it must not reach code generation.
 
-This is the check invariant MONO\_021 names. MONO\_021 once asked that no
-`CEcoValue` variable be left in the types of user functions and closures; it
-now states the opposite, by design: as `Compiler.IR.Mono` describes
-`Constraint`, a `CEcoValue` variable stands for a value that is always boxed
-and may reach code generation, and type variables nothing fixes keep one. The
-only forbidden residual is a `CNumber` variable (MONO\_002):
-`Compiler.Monomorphize.Prune` closes every residual number variable to `MInt`
-(MONO\_028) and crashes if one survives the close in a node. That crash is detected with
-the same node walk (`MonoTraverse.anyNodeType`) that does the closing, so a
-type the walk misses is neither closed nor detected; the walk here is written
-independently of it.
+A `CEcoValue` variable is allowed, in the types of user functions and closures
+too, whatever this module's name suggests. As `Compiler.IR.Mono` describes
+`Constraint`, it stands for a value that is boxed and may reach code
+generation, and a type variable that nothing fixes keeps one.
+
+`Compiler.Monomorphize.Prune` closes a residual number variable to `MInt`. It
+looks for one with the node walk `Compiler.IR.Mono.Traverse.anyNodeType`, and a
+type that walk missed would be neither closed nor seen by a check that uses the
+same walk. The walk here is therefore written independently of it.
 
 The caller supplies the program. It is compiled with
-`TestLogic.TestPipeline.runToMono`, the production pipeline. The
-check looks at these types, at any depth inside them:
+`TestLogic.TestPipeline.runToMono`, under `Config.default` (the solver
+engine). The check looks at these types, at any depth inside them:
 
   - the type of every node, and the parameter types of a `MonoTailFunc`;
   - the type of every expression in every node body, as `Mono.typeOf` gives
@@ -26,9 +25,10 @@ check looks at these types, at any depth inside them:
     inline in a decision tree or in its jump list;
   - the parameter types of every closure and of every local `MonoTailDef`.
 
-Among what is not checked: the types written on decision-tree paths and on
-call metadata, `CEcoValue` variables anywhere, and the graph after global
-optimization.
+Among what is not checked: the types written on decision-tree and
+destructuring paths and on call and closure metadata, a constructor's field
+types, the registry's types, `CEcoValue` variables, the graph of the
+substitution engine, and the graph after global optimization.
 
 @docs expectNoResidualNumberVars, Violation
 

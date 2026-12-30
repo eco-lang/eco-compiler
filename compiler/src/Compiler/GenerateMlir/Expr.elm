@@ -4,48 +4,51 @@ module Compiler.GenerateMlir.Expr exposing
     , coerceResultToType
     , createDummyValue
     , collectLetBoundNames, addPlaceholderMappings
-    , lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+    , lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
     , fastRefBaseName
     )
 
-{-| Every function body the MLIR back end emits is made of expressions, and
-this module turns one monomorphized expression into the MLIR ops that compute
-it. `generateExpr` is that translation; nearly everything else in the file is
-a case of it or a helper to one.
+{-| The body of an Elm function is an expression, and this module turns one
+monomorphized expression into the MLIR ops that compute it. `generateExpr` is
+that translation; nearly everything else in the file is a case of it or a helper
+to one.
 
 The translation keeps track of the type each SSA value actually has, which is
 not always the type its Elm type maps to. `Compiler.GenerateMlir.Types`
 defines the two mappings: the _ABI type_ a value has at a boundary between
 pieces of code, where Bool is `!eco.value`, and the _operand type_ inside a
-function, where Bool is `i1`. A value can also be a _value aggregate_, a tuple
-or constructor held as one SSA value of type `!eco.tuple2<..>`,
-`!eco.tuple3<..>` or `!eco.custom<..>` instead of on the heap. So every
-`ExprResult` carries the SSA type of its value, and wherever a value meets a
-place that expects a particular type it is converted: boxed with `eco.box`,
+function, where Bool can be an `i1`. A value can also be a _value aggregate_, a
+tuple or constructor held as one SSA value of type `!eco.tuple2<..>`,
+`!eco.tuple3<..>` or `!eco.custom<..>` instead of on the heap. So an
+`ExprResult` carries the SSA type of its value, and a value that meets a
+place expecting another type can be converted: boxed with `eco.box`,
 put on the heap with `eco.to_heap`, unboxed with `eco.unbox`, or read back
 from the heap with `eco.from_heap` (`coerceResultToType`, `boxToEcoValue`).
 
-Calls are most of the file. How a call is made is decided mostly by the
+Calls are the largest part of the file. How a call is made is decided mostly by the
 optimizer, which attaches a `CallInfo` to it, and by tables in the context.
 A function value is a closure that takes its arguments in _stages_, groups
 that it takes one after another. A call to a global or kernel that supplies
 all it takes is ordinarily an `eco.call`; most other calls are applications
 through the closure, `eco.papExtend`, made stage by stage where the stages are
-known and left to the runtime where they are not. Some
-calls avoid the closure altogether: a constructor call can be built in place,
-a call the optimizer has proved to reach one particular closure calls that
-closure's code directly (a _fast dispatch_), some library functions become
-single ops (intrinsics), and calls to `Bytes.Encode.encode` and
-`Bytes.Decode.decode` can be compiled into straight-line reading and writing
-(_bytes fusion_, `Compiler.GenerateMlir.BytesFusion.Emit`).
+known and left to the runtime where they are not.
 
-Closures are created with `eco.papCreate` and their bodies are queued in the
-context to be emitted as functions of their own. Bindings in a let chain can
+Some calls are made in a cheaper way. A constructor call can be built in place,
+and a call the optimizer has proved to reach one particular closure can call that
+closure's code directly (a _fast dispatch_). Calls to some library functions
+become ops: an _intrinsic_ is an op or a few in place of the call, and a loop
+template is an op that calls the function's callback in a loop, as for
+`String.foldl`. Calls to `Bytes.Encode.encode` and `Bytes.Decode.decode` can be
+compiled into code that writes or reads the bytes directly (_bytes fusion_,
+`Compiler.GenerateMlir.BytesFusion.Emit`).
+
+A closure expression ordinarily becomes an `eco.papCreate`, and its body is queued in the
+context to be emitted as a function of its own. Bindings in a let chain can
 refer to bindings later in the chain, through closures, so before a chain is
 generated each of its names is given a _placeholder_, an SSA name a closure
-can capture before anything defines it; the binding's value is later renamed
-onto it. Closures at the head of a let chain that capture one another are
-created together by one `eco.papCreateGroup`.
+can capture before anything defines it, and the binding's value can later be
+renamed onto it. Closures that start a let chain and capture one another
+can be created together by one `eco.papCreateGroup`.
 
 An `if` becomes a value-producing `eco.case` whose alternatives end in
 `eco.yield`; so does a case's decision tree with at least one test, as
@@ -54,15 +57,17 @@ branch shared by several leaves is copied into each.
 
 A large part of the file serves one optimization: keeping tuples and constructors
 off the heap. A tuple literal or constructor call bound by a let can be built
-as a value aggregate when every use of it only reads its fields; an _escape
-walk_ (`walkPromo`) checks that. Two kinds of worker, prepared elsewhere and
-listed in the context, extend the same idea across calls. A `$psplit` worker
-takes a tuple or constructor parameter as its fields; a `$sret` worker returns
-the fields of its tuple result as separate results. Inside a `$sret` worker the
-expressions whose value is the function's result form its _result spine_,
-which the context's `sretTailLayout` marks; on the spine a tuple is built as an
-aggregate, and a case yields one value per field (a _decomposed yield_) and
-rebuilds the tuple after the case.
+as a value aggregate when an _escape walk_ (`walkPromo`) over the let's body
+admits every use of the name, for instance when it is only read field by field.
+Two kinds of worker, prepared elsewhere and listed in the context, extend the
+same idea across calls. A `$psplit` worker takes a tuple or constructor
+parameter as its fields; a `$sret` worker returns
+the fields of its result, a tuple or a constructor, as separate results. Inside a
+`$sret` worker the expressions whose value is the function's result form its
+_result spine_, which the context's `sretTailLayout` marks. On the spine a tuple
+with the slot types of the result is built as an aggregate, and a case of such a
+tuple yields one value per field (a _decomposed yield_) and rebuilds the tuple
+after the case.
 
 
 # Result Type
@@ -88,7 +93,7 @@ rebuilds the tuple after the case.
 # Let-binding Helpers
 
 @docs collectLetBoundNames, addPlaceholderMappings
-@docs lambdaIdToString, paramSplitAdmissible, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
+@docs lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
 @docs fastRefBaseName
 
 -}
@@ -117,6 +122,7 @@ import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.LetGroup as LetGroup exposing (ClosureBinding)
 import Compiler.IR.Source.StringLiteral as StringLiteral
@@ -140,9 +146,9 @@ import System.Crash exposing (crash)
 holds it, and the context to carry on with.
 
 `resultType` is the type the SSA value actually has, which can differ from
-what the expression's Mono type maps to at an ABI boundary (a Bool is `i1`
+what the expression's Mono type maps to at an ABI boundary (a Bool can be `i1`
 here, a promoted tuple is a value aggregate). A caller that needs a particular
-type coerces with `coerceResultToType`.
+type can coerce with `coerceResultToType`.
 
 -}
 type alias ExprResult =
@@ -332,8 +338,8 @@ lambda id, and the specialization whose top-level closure it is, if it is one.
 
 The two are needed because the function is emitted under different names. A
 specialization's top-level closure is emitted under the specialization's
-function name, never under its lambda id; every other closure is emitted under
-`lambdaIdToString` of its lambda id.
+function name, not under its lambda id; any other closure is emitted under
+`lambdaSymbolOf` of its lambda id.
 
 -}
 type alias FastRef =
@@ -350,30 +356,25 @@ fastRefBaseName ctx ( lambdaId, maybeSpec ) =
             specIdToFuncName ctx.registry specId
 
         Nothing ->
-            lambdaIdToString lambdaId
+            lambdaSymbolOf ctx lambdaId
 
 
-{-| Returns the MLIR function name of a specialization: the global's mangled
-home and name (or `accessor_` and the field name), then `_$_` and the
-specialization id. An id missing from the registry crashes
-(`Registry.keyOf`).
+{-| Returns the MLIR function name of a specialization (`StableNames.symbolOf`):
+the symbol the registry holds for it, or, when the registry holds none, a name
+made from its global and its specialization id. In the second case an id missing
+from the registry crashes.
 -}
 specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName =
+    StableNames.symbolOf
 
 
 {-| Creates a placeholder value of `mlirType`, for a place that needs a value
 whose contents do not matter, such as a path that is never reached. It is a
 zero constant for `i64`, `f64` and `i32`, and the Unit constant for every other
 type, so its type is `!eco.value` whenever `mlirType` is not one of those
-three. `mlirType` is an ABI or heap slot type, which is never `i1` (Bool is
-`!eco.value` there, REP\_ABI\_001).
+three. `mlirType` should be an ABI or heap slot type, where a Bool is
+`!eco.value` and not `i1`.
 -}
 createDummyValue : Ctx.Context -> MlirType -> ( List MlirOp, String, Ctx.Context )
 createDummyValue ctx mlirType =
@@ -420,10 +421,10 @@ returning its ops, its value and the context to continue with.
 
 The context's `sretTailLayout` marks the result spine, and only a tuple
 literal, let, destructuring, case or if keeps it for its own generation; every
-other expression clears it first, so that nothing off the spine is built as an
-aggregate. A call is first tried as a `$sret` call on the spine
-(`trySretFreshLeaf`), and a let as an inlined bytes decode
-(`tryInlinedDecodeFusion`). A record's fields are put in layout order, and a
+other expression clears it first. A call on the spine is first tried as a call that gives the spine's
+value as an aggregate: of the constructor the `$sret` worker returns, or of a
+global with a matching `$sret` worker of its own. A let is first tried as an
+inlined bytes decode. A record's fields are put in layout order, and a
 record access or update takes its layout from the type of the record it reads.
 
 A `MonoTailCall` crashes the compiler with `unscopedTailCallError`. A
@@ -733,11 +734,10 @@ A constant thunk is a zero-argument global listed, with its body, in the
 context's `arity0BySpec` table (`Ctx.ConstThunkRef`). Emitting the body lets
 later passes fold the constant.
 
-The body is generated in a fresh lexical scope: every name-keyed field of the
-context is emptied, so that a name bound in the body cannot see or overwrite
-one of the caller's, and restored afterwards. Everything else threads through,
-including the set of defined SSA values, which grows because the new values
-are defined in the caller's function.
+The body is generated in a fresh lexical scope: the variable mappings and the
+other context fields that describe the caller's local names are emptied, so that
+a name bound in the body cannot see or overwrite one of the caller's, and they
+are restored afterwards. The rest of the context threads through.
 
 -}
 generateConstThunkRef : Ctx.Context -> Ctx.FuncSignature -> Mono.MonoExpr -> ExprResult
@@ -786,12 +786,12 @@ generateConstThunkRef ctx sig body =
 The arity comes from the specialization's signature, because `monoType` can be
 a type variable even when the global is a function. A global with parameters
 becomes an `eco.papCreate` with no captures. A global with none is looked up in
-the context's constant tables, in this order: a nullary constructor with a
-null-cons tag becomes that `eco.constant`; one whose value is the embedded
-`Nothing` constant becomes that constant; a constant thunk has its body emitted
-in place (`generateConstThunkRef`); anything else is an `eco.call` with no
-arguments. These tables change only references made here: the global's own
-function is still emitted.
+the context's `arity0BySpec` table, which can say that its value is the null word
+of a nullable type, a null-cons word or the embedded `Nothing` constant, and it
+then becomes that constant. The table can also give a constant thunk's body,
+which is emitted in place (`generateConstThunkRef`). A global that is not in the
+table is an `eco.call` with no arguments. The table changes only references made
+here: the global's own function is still emitted.
 
 -}
 generateVarGlobal : Ctx.Context -> Mono.SpecId -> Mono.MonoType -> ExprResult
@@ -1020,14 +1020,15 @@ instanceClosureResult ctx var kernelPrefix home name monoType arity =
 
 {-| Generates a list literal. `[]` is the embedded Nil constant. A longer list
 is built from the last element forwards, one `eco.construct.list` per element
-onto the Nil constant. The head slot follows the static layout of the element
-type, as for tuples and records (REP\_HEAP\_001, HEAP\_046): an Int, Float or
-Char element is coerced to its ABI type and stored unboxed, which unboxes an
-element expression that yields `!eco.value` (a `Debug.log` call, for one), and
-any other element is boxed first. Compiled readers of a `List Int` read the
-head word as a raw Int (the list-cursor walk does not look at the cell's
-kind), so the kind must not depend on the element's SSA type. The list's type
-is registered in the type table either way.
+onto the Nil constant.
+
+The head slot follows the static layout of the element type, as the slots of
+tuples and records do. An Int, Float or Char element is coerced to its ABI type
+and stored unboxed, which unboxes an element expression that yields
+`!eco.value`, and any other element is boxed first. So the kind of a head slot
+does not depend on the element's SSA type. The list's type is registered in the
+type table either way.
+
 -}
 generateList : Ctx.Context -> List Mono.MonoExpr -> Mono.MonoType -> ExprResult
 generateList ctx items listType =
@@ -1190,7 +1191,7 @@ generateClosure ctx closureInfo body monoType =
 
         pendingLambda : Ctx.PendingLambda
         pendingLambda =
-            { name = lambdaIdToString closureInfo.lambdaId
+            { name = lambdaSymbolOf ctx closureInfo.lambdaId
             , captures = captureTypes
             , params = closureInfo.params
             , body = body
@@ -1210,7 +1211,7 @@ generateClosure ctx closureInfo body monoType =
                 Types.monoTypeToAbi monoType
 
             ( ctx4, callOp ) =
-                Ops.ecoCallNamed ctx3 resultVar (lambdaIdToString closureInfo.lambdaId) [] closureResultType
+                Ops.ecoCallNamed ctx3 resultVar (lambdaSymbolOf ctx closureInfo.lambdaId) [] closureResultType
         in
         { ops = captureOps ++ boxOps ++ [ callOp ]
         , resultVar = resultVar
@@ -1224,7 +1225,7 @@ generateClosure ctx closureInfo body monoType =
                 not (List.isEmpty closureInfo.captures)
 
             baseFuncName =
-                lambdaIdToString closureInfo.lambdaId
+                lambdaSymbolOf ctx closureInfo.lambdaId
 
             functionName =
                 if hasCaptures then
@@ -1303,14 +1304,29 @@ generateClosure ctx closureInfo body monoType =
         }
 
 
-{-| Returns the MLIR function name of an anonymous lambda: its home module's
-MLIR name, then `_lambda_` and the lambda's unique id.
+{-| Returns the MLIR function name of an anonymous lambda: its stable symbol
+(`StableNames.lambdaSymbols`) when `Ctx.lambdaSymbols` has one, and otherwise its legacy
+symbol `<home>_lambda_<uid>` (`StableNames.legacyLambdaSymbol`).
+
+The uid in a legacy symbol comes from a counter that runs over the whole
+program, so with `names.stable` on a lambda missing from the table crashes the
+compiler. Two cases keep the legacy symbol even then: a negative uid, which is
+that of a closure code generation makes itself, and an empty table, as for a graph
+with no closures.
+
 -}
-lambdaIdToString : Mono.LambdaId -> String
-lambdaIdToString lambdaId =
-    case lambdaId of
-        Mono.AnonymousLambda home uid ->
-            Names.canonicalToMLIRName home ++ "_lambda_" ++ String.fromInt uid
+lambdaSymbolOf : Ctx.Context -> Mono.LambdaId -> String
+lambdaSymbolOf ctx ((Mono.AnonymousLambda _ uid) as lambdaId) =
+    case Dict.get uid ctx.lambdaSymbols of
+        Just sym ->
+            sym
+
+        Nothing ->
+            if ctx.ecoConfig.names.stable && uid >= 0 && not (Dict.isEmpty ctx.lambdaSymbols) then
+                crash ("stable names: closure " ++ StableNames.legacyLambdaSymbol lambdaId ++ " has no stable symbol (legacyLambdaSymbols, NAME_001)")
+
+            else
+                StableNames.legacyLambdaSymbol lambdaId
 
 
 
@@ -1359,20 +1375,19 @@ make the call an ordinary kernel call. `KernelIntrinsics.kernelIntrinsicOn`
 decides what op a call could become; this decides whether to use it, given the
 configuration and the SSA types of the operands.
 
-`StringLength`, `AppendString`, `AppendList` and `StringOrderCompare` are
-admitted when their configuration flag is on. The intrinsics that compile to
-span sequences (`spanIntrinsic`: JsArray's, String's slice, reverse, affixes,
-case, toInt and cons, and elm/parser's) also need `spanIntrinsics`.
-`AppendString` does not: while `spanIntrinsics` is off it is the plain
-`eco.string.append` (`Intrinsics.generateOperationOps`, H13).
-`ValueEq` also needs both
-operands to be an `!eco.value` already (`StringEq` needs only that), because the intrinsic path can unbox
-but not box, and an operand may arrive as a value aggregate; so does
-`CompositeCompare`, which has no flag. `ConstructList`
-needs its flag, and admits a primitive head slot only when the head's SSA type
-is `!eco.value` or the slot's own type, so that a mismatched primitive is never
-written under the wrong head kind; a boxed head slot is always admitted. Every
-other intrinsic is admitted unconditionally.
+An operation that compiles to a span sequence (`spanIntrinsic`) is refused
+while `spanIntrinsics` is off. Some intrinsics have a flag of their own:
+`stringLengthOp` for `StringLength`, `appendSplit` for `AppendString` and
+`AppendList`, `stringOrderIntrinsic` for `StringOrderCompare`, `valueEq` for
+`ValueEq`, and `list.consIntrinsic` for `ConstructList`.
+
+`ValueEq`, `StringEq` and `CompositeCompare` need both operands to be an
+`!eco.value` already, because the intrinsic path can unbox but not box, and an
+operand may arrive as a value aggregate. `ConstructList` admits a primitive head
+slot only when the head's SSA type is `!eco.value` or the slot's own type, so
+that a mismatched primitive is never written under the wrong head kind; a boxed
+head slot needs only the flag. An operation named in neither paragraph is
+admitted once it passes the span test.
 
 -}
 gateIntrinsic : Ctx.Context -> KernelIntrinsics.Intrinsic ( String, MlirType ) -> Maybe (KernelIntrinsics.Intrinsic ( String, MlirType ))
@@ -1427,11 +1442,11 @@ gateIntrinsic ctx intrinsic =
                         Just intrinsic
 
 
-{-| Whether `operation` compiles to a span sequence (`Compiler.GenerateMlir.ArraySpan`,
-`StringSpan`, `ParserSpan`), and so is admitted only under `spanIntrinsics`.
-`StringLength`, a single `eco.span.length` of a String, is left to
-`stringLengthOp`, and `AppendString`, which without spans is one
-`eco.string.append`, to `appendSplit`.
+{-| Tells whether `operation` compiles to a span sequence
+(`Compiler.GenerateMlir.ArraySpan`, `StringSpan`, `ParserSpan`), and so is
+admitted only under `spanIntrinsics`. `StringLength`, a single
+`eco.span.length` of a String, is left to `stringLengthOp`, and `AppendString`,
+which without spans is one `eco.string.append`, to `appendSplit`.
 -}
 spanIntrinsic : KernelIntrinsics.Operation a -> Bool
 spanIntrinsic operation =
@@ -1494,13 +1509,12 @@ spanIntrinsic operation =
             False
 
 
-{-| The kernel home whose intrinsics a call of an elm/core global of module
-`moduleName` may use. `Elm.JsArray`'s definitions are aliases of the `JsArray`
-kernel (`Elm.JsArray.unsafeGet = Elm.Kernel.JsArray.unsafeGet`), so a call of
-one is matched as a call of the kernel, with the call's own argument and result
-types: `Array.get` on an `Array Int` becomes an inline `eco.span.load` (Compiler.GenerateMlir.ArraySpan). That
-read is a plain load, sound because a primitive `JsArray` is always of its
-primitive kind (HEAP_046). Every other module is its own home.
+{-| Returns the kernel home whose intrinsics a call of an elm/core global of
+module `moduleName` may use. `Elm.JsArray`'s definitions are aliases of the
+`JsArray` kernel (`Elm.JsArray.unsafeGet = Elm.Kernel.JsArray.unsafeGet`), so a
+call of one is matched as a call of the kernel, with the call's own argument and
+result types: `Array.get` on an `Array Int` becomes an inline `eco.span.load`
+(`Compiler.GenerateMlir.ArraySpan`). Every other module is its own home.
 -}
 coreIntrinsicHome : String -> String
 coreIntrinsicHome moduleName =
@@ -1594,9 +1608,10 @@ generateIntrinsic ctx argOps argTypes intrinsic =
 
 
 {-| Converts each argument to the ABI type of the matching entry of
-`expectedTypes`, judging by the argument's SSA type: a primitive is boxed where
-`!eco.value` is expected, and an `!eco.value` is unboxed where a primitive is.
-Any other mismatch, such as `i64` against `f64`, is passed through unchanged.
+`expectedTypes`, judging by the argument's SSA type: where `!eco.value` is
+expected the argument is converted to it (`boxToEcoValue`), and an `!eco.value`
+is unboxed where a primitive is expected.
+One primitive against another, such as `i64` against `f64`, is passed through unchanged.
 Arguments beyond the length of `expectedTypes` are dropped.
 -}
 boxToMatchSignatureTyped :
@@ -1699,7 +1714,8 @@ coerceResultToType ctx var actualTy expectedTy =
 attached to it rather than from the callee's type. A call through a closure
 value is coerced to the ABI type of `resultType`; a direct call to a global or
 kernel has the result type of what it calls (see
-`generateSaturatedCallNoFusion`).
+`generateSaturatedCallPlain`). A coercion kernel applied to its closure alone
+is not a call at all: its value is the closure (`generateCoercionKernelCall`).
 
 A _fast-dispatch stamp_ is the optimizer's finding that the callee value can
 only be one particular closure (`fastEvaluator` with its `captureAbi`). Only
@@ -1709,20 +1725,22 @@ only be one particular closure (`fastEvaluator` with its `captureAbi`). Only
 `CallDirectFlat` never does. When such a call carries one and supplies
 exactly the closure's next stage of arguments, it becomes a fast dispatch
 (`generateFastDispatchCall`) that calls that closure's code directly; when it
-supplies more, the first stage is a fast dispatch and the rest is applied
+supplies more, the first stage can be a fast dispatch and the rest applied
 generically (`generateStagedFastDispatchCall`). Without a usable stamp:
 
   - `CallGenericApply` becomes a generic `eco.papExtend`
-    (`generateGenericApply`), split in two when the callee's lambda set says
-    its first stage takes fewer arguments than the call passes
-    (`hintedGenericCall`, CGEN_094).
+    (`generateGenericApply`), which can be split in two when the callee's lambda
+    set says its first stage takes fewer arguments than the call passes
+    (`hintedGenericCall`).
   - `CallSegmentationUnknown` becomes an `eco.papExtend` without
     `remaining_arity` whose arguments are boxed to what the callee's evaluator
     takes, if that is known (`generateUnknownSegmentationCall`), and is
     split like `CallGenericApply`. With no arguments it is just the callee's
     value, which need not be a closure.
   - `CallDirectFlat` is a saturated call (`generateSaturatedCall`), or a
-    partial application when `resultType` is a function.
+    partial application when `resultType` is a function. `Debug.log`,
+    `Debug.todo` and `Crash.crash` are saturated with the arguments they take,
+    even at a function type.
   - `CallDirectKnownSegmentation` is a saturated call when it saturates one
     stage, and a stage-by-stage application otherwise. A saturated call whose
     callee is a global or kernel reference never consults the stamp, because
@@ -1739,9 +1757,9 @@ generateCall ctx func args resultType callInfo =
             generateCallByKind ctx func args resultType callInfo
 
 
-{-| The closure argument of a coercion kernel applied to it alone
-(`Compiler.IR.Kernel.Abi.coercionKernels`, MONO\_037's exception:
-`Elm.Kernel.HtmlAsJson.taggerFunction tagger`), else `Nothing`.
+{-| Returns the closure argument when the call is a coercion kernel
+(`Compiler.IR.Kernel.Abi.coercionKernels`) applied to it alone, as in
+`Elm.Kernel.HtmlAsJson.taggerFunction tagger`, and `Nothing` for any other call.
 -}
 coercionKernelClosure : Mono.MonoExpr -> List Mono.MonoExpr -> Maybe Mono.MonoExpr
 coercionKernelClosure func args =
@@ -1758,12 +1776,10 @@ coercionKernelClosure func args =
 
 
 {-| Generates a coercion kernel applied to its closure alone as that closure's
-value (plans/eco-0.3.0-elm-exp-issue-fixes.md F5): no kernel call and no
-partial application. The argument already is the Elm closure the call stands
-for, so only its Elm type changes (`Tagger` to `a -> msg`); in SSA both are
-`!eco.value`, and the value is coerced to the ABI of `resultType` in case the
-argument's generated type differs. Whoever applies the closure applies the real
-one, at its own parameter kinds.
+value, with no kernel call and no partial application. The argument already is
+the Elm closure the call stands for, so only its Elm type changes (`Tagger` to
+`a -> msg`). In SSA both are `!eco.value`, and the value is coerced to the ABI of
+`resultType` in case the argument's generated type differs.
 -}
 generateCoercionKernelCall : Ctx.Context -> Mono.MonoExpr -> Mono.MonoType -> ExprResult
 generateCoercionKernelCall ctx closure resultType =
@@ -1784,7 +1800,8 @@ generateCoercionKernelCall ctx closure resultType =
     }
 
 
-{-| `generateCall` for every call but a coercion kernel's: by the call's kind.
+{-| Generates a call that is not a coercion kernel's, by the call's kind, as
+`generateCall` describes.
 -}
 generateCallByKind : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
 generateCallByKind ctx func args resultType callInfo =
@@ -1884,11 +1901,11 @@ generateCallByKind ctx func args resultType callInfo =
 generic, or nothing when the configuration's `mono.stagingReport` census flag
 is off.
 
-The reasons written here are 1 to 6 for the shape of the callee
+The reasons written in this module are 1 to 6 for the shape of the callee
 (`gencallCalleeReason`), 7 for a batch after the first in a stage-by-stage
 application, 9 for the arguments beyond the first stage of a stamped call, and
 11 for the arguments beyond a hinted first stage (`generateHintedSplitCall`).
-The number 8 is not used.
+The pass `EcoPAPSimplify` can write 10 on an extend it fuses from two that carry no reason.
 
 -}
 gencallReasonAttr : Ctx.Context -> Int -> List ( String, MlirAttr )
@@ -1929,19 +1946,21 @@ gencallCalleeReason func =
             6
 
 
-{-| Generates `func` as the callee of an application: a closure value. A call of a kernel whose variant is
-chosen by its result type (`Crash.crash`, `Debug.todo`, `Dynamic.unsafeValue`) is generated with a boxed
-result, the root's: here its result is applied to more arguments, so it is a function whatever result type
-the call node records (an over-applied `crash "Module" "function" "message"` in the self-build had its node
-typed Int), and a primitive variant would give `eco.papExtend` a primitive callee
-(plans/primitive-boxing-elimination.md).
+{-| Generates `func` as the callee of an application: a closure value.
+
+A call of a kernel whose variant is chosen by the type of its result
+(`Crash.crash`, `Debug.todo`, `Dynamic.unsafeValue`) is generated with a boxed
+result. Here its result is applied to more arguments, so it is a function,
+whatever result type the call node records, and a variant with a primitive
+result would give `eco.papExtend` a primitive callee.
+
 -}
 generateCallee : Ctx.Context -> Mono.MonoExpr -> ExprResult
 generateCallee ctx func =
     case func of
         Mono.MonoCall region ((Mono.MonoVarKernel _ _ home name _) as kernel) kernelArgs resultType callInfo ->
             if KernelAbi.selectsByResult home name && Types.isUnboxable (Types.monoTypeToAbi resultType) then
-                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue) callInfo)
+                generateExpr ctx (Mono.MonoCall region kernel kernelArgs (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue) callInfo)
 
             else
                 generateExpr ctx func
@@ -1950,11 +1969,12 @@ generateCallee ctx func =
             generateExpr ctx func
 
 
-{-| Returns whether a call is `Debug.todo msg` or `Eco.Crash.crash msg` with its one argument: a kernel whose
-type variable is its result only, and which crashes when called. At a function type its flattened type has more
-parameters than the one it takes (`Debug.todo "fn" : Int -> Int`), so it is generated as a saturated call of the
-root, not as a partial application that would crash only when applied
-(plans/primitive-boxing-elimination.md step 7b, F6): Elm crashes when the expression is evaluated.
+{-| Returns whether a call is `Debug.todo msg` or `Eco.Crash.crash msg` with its
+one argument, kernels that crash when called. At a function type the
+kernel's flattened type has more parameters than the one it takes
+(`Debug.todo "fn" : Int -> Int`), so the call is generated as saturated and not
+as a partial application, which would crash only when applied: Elm crashes when
+the expression is evaluated.
 -}
 isResultOnlyKernelCall : Mono.MonoExpr -> List Mono.MonoExpr -> Bool
 isResultOnlyKernelCall func args =
@@ -1969,9 +1989,10 @@ isResultOnlyKernelCall func args =
             False
 
 
-{-| Generates `Debug.todo msg` or `Eco.Crash.crash msg` (`isResultOnlyKernelCall`) at a type whose ABI is not a
-primitive: a call of the boxed root, `(!eco.value) -> !eco.value`, which never returns. Its result stands for a
-value of the call's type, a closure included, as it is never produced.
+{-| Generates `Debug.todo msg` or `Eco.Crash.crash msg` (`isResultOnlyKernelCall`)
+at a type whose ABI is not a primitive, as a call of the kernel's root symbol
+with the type `(!eco.value) -> !eco.value`. The call never returns, so its result
+can stand for a value of the call's type, a closure included.
 -}
 generateResultOnlyKernelCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> ExprResult
 generateResultOnlyKernelCall ctx func args =
@@ -2006,8 +2027,7 @@ generateResultOnlyKernelCall ctx func args =
 
 
 {-| Crashes for a kernel call with more arguments than the kernel's type has
-parameters, which MONO_037 rules out: the extra arguments would be dropped or
-passed to a C++ function that ignores them.
+parameters. Earlier passes should not let one through.
 -}
 kernelOverApplied : String -> String -> Int -> Int -> Ctx.Context -> a
 kernelOverApplied home name argCount paramCount ctx =
@@ -2071,7 +2091,7 @@ that the runtime decides from the closure whether the call is saturated.
 
 Only Bool arguments are boxed; Int, Float and Char arguments are passed
 unboxed, with their kinds in `slot_kinds`. A `stageHint` is written as
-`_stage_hint` (CGEN_094). The op's result type follows the ABI
+`_stage_hint`. The op's result type follows the ABI
 of `resultType`: a primitive, with the matching `_result_kind`, when that is
 `i64`, `f64` or `i32`, and `!eco.value` otherwise. The result is not coerced
 further.
@@ -2104,8 +2124,8 @@ generateGenericApply ctx stageHint func args resultType =
 closure `( closureVar, closureType )` to the prepared `args`.
 
 `callKind` is the `_call_kind`, `reason` the `_gencall_reason` (written only
-under the census, `gencallReasonAttr`) and `stageHint` the `_stage_hint`
-(CGEN_094), written when present. The op's result type follows the ABI of
+under the census, `gencallReasonAttr`) and `stageHint` the `_stage_hint`,
+written when present. The op's result type follows the ABI of
 `resultType`: a primitive, with the matching `_result_kind`, when that is
 `i64`, `f64` or `i32`, and `!eco.value` otherwise.
 
@@ -2322,7 +2342,7 @@ generateGenericApplyCoerced ctx setArity func args resultType =
     }
 
 
-{-| The largest stage hint the front end writes. The guarded `sat[N]` fast
+{-| The largest stage hint this module writes. The guarded `sat[N]` fast
 edge exists only for sites of 1 to 8 new arguments (`emitSatBegin` in
 EcoToLLVMClosures.cpp), and a hint is worth acting on only where it lets a call
 take that edge: splitting a wider call would make two runtime calls where the
@@ -2343,11 +2363,11 @@ type GenericArm
 
 
 {-| Generates a generic call using `setArity`, the first-stage arity all
-members of the callee's lambda set agree on (CGEN_094). A hint `h` of 1 to
+members of the callee's lambda set agree on. A hint `h` of 1 to
 `stageHintMaxArgs` is written as `_stage_hint = h` on the extend, so that
 EcoPAPSimplify does not fuse a following extend past it; when the call passes
-more than `h` arguments it is split there (`generateHintedSplitCall`). Every
-fast path this enables is the guarded `sat[N]` edge, so a wrong hint costs
+more than `h` arguments it is split there (`generateHintedSplitCall`). The
+fast path the hint opens is the guarded `sat[N]` edge, so a wrong hint costs
 speed only. The result is not coerced.
 -}
 hintedGenericCall : GenericArm -> Ctx.Context -> Maybe Int -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> ExprResult
@@ -2394,8 +2414,9 @@ genericArmCall arm =
 the arity its callee's lambda set agrees on, as two extends: one of the first
 `h` arguments, carrying `_stage_hint = h`, which can take the guarded `sat[h]`
 edge, and a `segmentation_unknown` extend of the rest applied to its result
-(`_gencall_reason` 11). That is what the runtime's generic apply does with the
-unsplit call (CGEN_058), so the two agree whatever the closure's arity.
+(`_gencall_reason` 11). The runtime's generic apply does the same with the
+unsplit call: when it has enough arguments it calls the closure, and it applies
+the rest to the result.
 
 All the arguments are evaluated before either extend, as in the unsplit call,
 so a `Debug.log` in the closure's first stage still logs after them. The first
@@ -2586,19 +2607,18 @@ generateFastDispatchCall ctx func args resultType fastRef abi papPrefix =
 `eco.papExtend` ops, each taking at most the arguments its closure still needs.
 
 `sourceRemaining` is the number of arguments the closure still takes in its
-current stage, and becomes each op's `remaining_arity`. When a batch completes
-a stage, the result is the closure the stage returns, and the next batch is
-sized from `remainingStageArities`. Only the op that completes the last stage
-with no arguments left over has the type `saturatedReturnType`, with the
-matching `_result_kind`; every other op returns a closure of type
-`funcMlirType`. `saturatedReturnType` must be the return type of the function
-that last op actually runs, which for a call supplying more than one stage is
-not the type of the call itself.
+current stage. When a batch completes a stage, the result is the closure the
+stage returns, and the next batch is sized from `remainingStageArities`. Only the
+op that completes the last stage with no arguments left over has the type
+`saturatedReturnType`, with the matching `_result_kind`; every other op returns a
+closure of type `funcMlirType`. `saturatedReturnType` must be the ABI return type
+of the function that last op runs, which can differ from the ABI type of the
+call itself.
 
-Only the first batch carries `remaining_arity` and the call kind `kind`. A
-later batch is applied to a closure computed at run time, about which
-nothing is known, so it is a `segmentation_unknown` op without
-`remaining_arity`.
+Only the first batch carries `remaining_arity`, which is `sourceRemaining`, and
+the call kind `kind`. A later batch is applied to a closure computed at run time,
+which can be any function of its type, so it is a `segmentation_unknown` op
+without `remaining_arity`.
 
 If `sourceRemaining` is zero or less while arguments remain, those arguments
 are dropped and the current value is returned.
@@ -2845,9 +2865,12 @@ generateFlattenedPartialApplication ctx func args resultType =
     }
 
 
-{-| Returns the ABI type of `evaluatorReturnType`, the result of the function
-a saturating call actually runs. For a call that supplies more than one stage
-of arguments this differs from the ABI type of the call's own result.
+{-| Returns the ABI type of the call's `evaluatorReturnType`. For a callee applied
+stage by stage that is the type of what the callee returns once it has the
+arguments of all its known stages, whether or not this call supplies them all.
+It is the type `applyByStages` gives to the op that completes the last of those
+stages. It can differ from the ABI type of the call's own result, which is boxed
+or not by the type the call site sees.
 -}
 evaluatorAbiResultType : Mono.CallInfo -> MlirType
 evaluatorAbiResultType callInfo =
@@ -2858,7 +2881,9 @@ evaluatorAbiResultType callInfo =
 partial application or a call spanning several stages.
 
 An external or kernel callee (`FlattenedExternal`) goes to
-`generateFlattenedPartialApplication`. Any other callee has its arguments boxed
+`generateFlattenedPartialApplication`, except that `Debug.todo` and `Crash.crash`
+with their one argument are called (`generateResultOnlyKernelCall`).
+Any other callee has its arguments boxed
 to the callee's known parameter types (`boxArgsToEvaluatorParams`) and applied
 stage by stage from the `CallInfo` arities (`applyByStages`); the value is
 then coerced to the ABI of `resultType`. A callee whose value is not
@@ -3070,8 +3095,8 @@ left inside a fused encoder or decoder.
 
 Reification walks past let bindings without compiling them, so such an
 expression can name a variable that was never given an SSA value. Before
-compiling, each variable that is not in the context's `varMappings` is
-replaced by the expression `fusedLets` binds it to (see `resolveFusedLets`).
+compiling, such a variable is replaced by the expression `fusedLets` binds it to,
+as `resolveFusedLets` describes.
 A variable that is in `varMappings` is left alone.
 
 -}
@@ -3088,12 +3113,10 @@ bfExprCompiler fusedLets monoExpr compilerCtx =
     }
 
 
-{-| Returns `expr` with each local variable that has no entry in `varMappings`,
-and that nothing inside `expr` binds (a destructuring, a `let` or a closure
-parameter), replaced by the expression it is bound to in `fusedLets`,
-recursively. A variable not found there is left as it
-is. (The lets of an inlined loop item's body come bound with the value, by the
-reifier's `letInNode`.)
+{-| Returns `expr` with each variable expression whose name has no entry in
+`varMappings`, and that nothing inside `expr` binds (a destructuring, a `let` or a
+closure parameter), replaced by the expression it is bound to in `fusedLets`,
+recursively. A variable not found there is left as it is.
 -}
 resolveFusedLets : Dict.Dict Name.Name Mono.MonoExpr -> Ctx.Context -> Mono.MonoExpr -> Mono.MonoExpr
 resolveFusedLets fusedLets ctx expr =
@@ -3101,8 +3124,8 @@ resolveFusedLets fusedLets ctx expr =
         -- A name bound inside `expr` is defined where it is used, so it is not
         -- looked up elsewhere: a let of the same name in some inlined body is
         -- a different variable. Leaving it also keeps a closure inside `expr`
-        -- exactly as written, so that a lambda compiled both here and from its
-        -- own binding is the same lambda (MONO_019), not an inlined variant.
+        -- exactly as written: a lambda compiled both here and from its own
+        -- binding must be the same code, since both have one name.
         destructured : Set.Set Name.Name
         destructured =
             MonoTraverse.foldExpr
@@ -3147,8 +3170,8 @@ resolveFusedLets fusedLets ctx expr =
         expr
 
 
-{-| Returns every non-recursive let binding anywhere in `expr`, by name.
-Where a name is bound twice, the binding the fold visits last wins.
+{-| Returns the let bindings anywhere in `expr`, by name, leaving out tail-recursive
+definitions. Where a name is bound twice, the binding the fold visits last wins.
 -}
 collectFusedLets : Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
 collectFusedLets expr =
@@ -3165,8 +3188,8 @@ collectFusedLets expr =
         expr
 
 
-{-| Returns the bindings of `chain`, those inside their bound expressions, and
-those inside `body`, by name, for `bfExprCompiler`.
+{-| Returns, by name, the bindings of `chain` and those that `collectFusedLets`
+finds inside their bound expressions and inside `body`, for `bfExprCompiler`.
 -}
 fusedLetsFromChain : List ( Name.Name, Mono.MonoExpr ) -> Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
 fusedLetsFromChain chain body =
@@ -3176,10 +3199,10 @@ fusedLetsFromChain chain body =
         chain
 
 
-{-| Returns the non-recursive let bindings inside the decoder `expr` is, for
-the expressions a fused decoder leaves to `bfExprCompiler`. A local variable is
-followed through the context's decoder expressions (`decoderExprs`) to the
-expression it names.
+{-| Returns the let bindings inside the decoder `expr` is, leaving out tail-recursive
+definitions, for the expressions a fused decoder leaves to `bfExprCompiler`. A local
+variable is followed through the context's decoder expressions (`decoderExprs`) to
+the expression it names, for a few steps at most.
 
 A decoder that reached fusion inlined keeps the arguments of its combinators in
 `let`s of its own body (`map`'s function, `succeed`'s value). When the decoder is
@@ -3211,7 +3234,7 @@ decoderLets ctx expr =
     follow 8 expr
 
 
-{-| Returns the non-recursive let bindings inside any of `exprs`, by name.
+{-| Returns the let bindings inside any of `exprs`, by name, as `collectFusedLets` does.
 -}
 fusedLetsFromExprs : List Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
 fusedLetsFromExprs exprs =
@@ -3261,7 +3284,7 @@ tryDecodeFusionWithBindings ctx bindings body =
                                     bfExprCompiler (fusedLetsFromChain bindings body)
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx (Mono.typeOf innerBody)) exprCompiler ctx1 bytesVar decoderOps
                             in
                             Just
                                 { ops = bindingOps ++ bytesOps ++ mlirOps
@@ -3284,9 +3307,9 @@ tryDecodeFusionWithBindings ctx bindings body =
 
 
 {-| Returns the first of `bindings` (innermost first) whose expression reifies
-as a decoder. A binding that is a variable is followed: to an outer binding of
-that name in the chain (`resolveDecoderByName`), then to the context's cache of
-decoder expressions.
+as a decoder. A binding that is a variable can be followed to the expression it
+names, in the context's cache of decoder expressions or in an outer binding of
+the chain (`resolveDecoderByName`).
 -}
 resolveDecoderExpr : Mono.SpecializationRegistry -> Dict.Dict String Mono.MonoExpr -> List ( Name.Name, Mono.MonoExpr ) -> Maybe BFReify.DecoderNode
 resolveDecoderExpr registry decoderExprs bindings =
@@ -3392,9 +3415,9 @@ compileSkippedBindings ctx bindings =
 innermost binding first) that `exprs` need, directly or through other needed
 bindings.
 
-The bindings above a fused encoder are compiled before it, and most of them
-only built the encoder that fusion replaces, such as the list of item encoders
-of `sequence (List.map f xs)`. Compiling those would build the whole unused
+Of the bindings above a fused encoder, only these are compiled. The others can be what
+built the encoder that fusion replaces, such as the list of item encoders
+of `sequence (List.map f xs)`, and compiling those would build the unused
 encoder at run time.
 
 -}
@@ -3441,13 +3464,14 @@ liveBindings exprs innermostFirst =
 
 
 {-| Generates a fused encode of `encoderExpr`, or returns `Nothing` when the
-configuration's `bytesFusion` flag is off or the encoder cannot be reified.
+configuration's `bytesFusion.enabled` flag is off or the encoder cannot be
+reified.
 
 The lets at the head of `encoderExpr` are collected into `accumulated` and
 the expression under them is reified, with the collected bindings visible to
-reification. On success the bindings are compiled first
-(`compileSkippedBindings`), so that expressions left inside the fused encoder
-can refer to them, and the result is the encoded bytes as an `!eco.value`.
+reification. On success the bindings that the values left inside the fused
+encoder need are compiled first (`liveBindings`, `compileSkippedBindings`), and
+the result is the encoded bytes as an `!eco.value`.
 
 -}
 tryEncoderFusionWithBindings :
@@ -3524,7 +3548,7 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
 
 {-| Queues, as pending lambdas, the outermost closures of `exprs`.
 
-Fusion compiles an encoder's item lambdas inline and never generates the
+Fusion can compile an encoder's item lambdas inline without generating the
 closures, but the specializations the monomorphizer made for them stay in the
 registry, such as the `List.map` of `sequence (List.map f xs)`. Those name the
 lambda as a callee or fast evaluator, so it must still be defined. A lambda
@@ -3542,8 +3566,8 @@ queueSkippedLambdas exprs ctx =
                 (\e found ->
                     case e of
                         Mono.MonoClosure info body _ ->
-                            Dict.insert (lambdaIdToString info.lambdaId)
-                                { name = lambdaIdToString info.lambdaId
+                            Dict.insert (lambdaSymbolOf ctx info.lambdaId)
+                                { name = lambdaSymbolOf ctx info.lambdaId
                                 , captures = List.map (\( name, capture, _ ) -> ( name, Mono.typeOf capture )) info.captures
                                 , params = info.params
                                 , body = body
@@ -3627,6 +3651,40 @@ globalBytesFunction ctx specId =
             Nothing
 
 
+{-| Returns the null word of the type `t` if it is nullable.
+-}
+nullWordOf : Ctx.Context -> Mono.MonoType -> Maybe Mono.NullWord
+nullWordOf ctx t =
+    Ctx.nullableInfo "Expr.nullWordOf" ctx t |> Maybe.map .nullWord
+
+
+{-| Generates the call of the kernel `Bytes.decode` with a decoder function and the bytes, whose result `resVar` is a
+`Maybe` of type `resultType`. If that type is nullable the kernel is given the null word and returns the value itself.
+-}
+decodeCall : Ctx.Context -> String -> List ( String, MlirType ) -> Mono.MonoType -> ( List MlirOp, Ctx.Context )
+decodeCall ctx resVar args resultType =
+    case nullWordOf ctx resultType of
+        Just nullWord ->
+            let
+                ( nullVar, ctx1 ) =
+                    Ctx.freshVar ctx
+
+                ( ctx2, nullOp ) =
+                    Ops.ecoNullWord ctx1 nullVar nullWord
+
+                ( ctx3, callOp ) =
+                    Ops.ecoCallNamed ctx2 resVar "Elm_Kernel_Bytes_decodeNullable" (args ++ [ ( nullVar, Types.ecoValue ) ]) Types.ecoValue
+            in
+            ( [ nullOp, callOp ], ctx3 )
+
+        Nothing ->
+            let
+                ( ctx1, callOp ) =
+                    Ops.ecoCallNamed ctx resVar "Elm_Kernel_Bytes_decode" args Types.ecoValue
+            in
+            ( [ callOp ], ctx1 )
+
+
 {-| Returns the bytes argument of a two-argument kernel `Bytes.decode` call,
 found at `expr` or under any number of lets.
 -}
@@ -3688,10 +3746,11 @@ generateSaturatedCallFusionGate ctx kind func args resultType callInfo =
 call to that worker, or returns `Nothing` to leave it an ordinary call.
 
 A `$psplit` worker takes some tuple or constructor parameters as their fields,
-one argument per field (see `Context.PsplitInfo`). The call is redirected only
-when the argument at every such position can supply its fields without
-reading them from a heap object (`psplitArg`); otherwise the ordinary
-function, which takes the boxed value, is called.
+one argument per field (see `Context.PsplitInfo`). The call is redirected when the
+argument at one such position at least can supply its fields without reading them
+from a heap object (`psplitArg`). The fields of the others are read from their
+objects here, as the ordinary function would do. With no such argument the
+ordinary function, which takes the boxed values, is called.
 
 -}
 tryPsplitCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ExprResult
@@ -3705,20 +3764,38 @@ tryPsplitCall ctx func args =
                 case Dict.get specId ctx.psplitPromoted of
                     Just info ->
                         if List.length args == List.length info.paramPlans then
-                            List.foldr
-                                (\( mPlan, arg ) acc ->
-                                    case mPlan of
-                                        Just plan ->
-                                            Maybe.map2 (\parg rest -> PsplitPromoted plan parg :: rest)
-                                                (psplitArg ctx plan arg)
-                                                acc
+                            let
+                                callArgs : List PsplitCallArg
+                                callArgs =
+                                    List.map2
+                                        (\mPlan arg ->
+                                            case mPlan of
+                                                Just plan ->
+                                                    PsplitPromoted plan (Maybe.withDefault (PsplitBoxed arg) (psplitArg ctx plan arg))
 
-                                        Nothing ->
-                                            Maybe.map ((::) (PsplitPlain arg)) acc
-                                )
-                                (Just [])
-                                (List.map2 Tuple.pair info.paramPlans args)
-                                |> Maybe.map (emitPsplitCall ctx specId)
+                                                Nothing ->
+                                                    PsplitPlain arg
+                                        )
+                                        info.paramPlans
+                                        args
+
+                                inPieces : PsplitCallArg -> Bool
+                                inPieces callArg =
+                                    case callArg of
+                                        PsplitPromoted _ (PsplitBoxed _) ->
+                                            False
+
+                                        PsplitPromoted _ _ ->
+                                            True
+
+                                        PsplitPlain _ ->
+                                            False
+                            in
+                            if List.any inPieces callArgs then
+                                Just (emitPsplitCall ctx specId callArgs)
+
+                            else
+                                Nothing
 
                         else
                             Nothing
@@ -3738,8 +3815,9 @@ type PsplitCallArg
     | PsplitPromoted Ctx.SlotPlan PsplitArg
 
 
-{-| How an argument supplies the slots of a promoted parameter without a heap
-read (`psplitArg`): as `PsplitElements`, the elements of a tuple literal or
+{-| How an argument supplies the slots of a promoted parameter: read from the object
+of an expression with `PsplitBoxed`, and otherwise without a heap read
+(`psplitArg`), as `PsplitElements`, the elements of a tuple literal or
 the arguments of a constructor call, one per slot; as `PsplitSretCall`, the
 results of a call to a global's `$sret` worker with these arguments; as
 `PsplitSlots`, the slots of a variable already held as slots; or as
@@ -3750,6 +3828,7 @@ type PsplitArg
     | PsplitSretCall Int (List Mono.MonoExpr) Ctx.SretInfo
     | PsplitSlots (List ( String, MlirType ))
     | PsplitAggVar Name.Name
+    | PsplitBoxed Mono.MonoExpr
 
 
 {-| Returns how `arg` can supply the slots of `plan` without a heap read, or
@@ -3902,8 +3981,8 @@ emitPsplitCall ctx specId callArgs =
 {-| Generates the slot values an argument supplies for one promoted parameter,
 as `psplitArg` classified it: the elements of a literal or constructor call,
 each coerced to its slot type; the results of a `$sret` call; the slots of a
-variable already held as slots; or projections from a value-aggregate
-variable.
+variable already held as slots; projections from a value-aggregate
+variable; or projections from the object of any other expression.
 -}
 emitPsplitSlotArg : Ctx.Context -> Ctx.SlotPlan -> PsplitArg -> ( List MlirOp, List ( String, MlirType ), Ctx.Context )
 emitPsplitSlotArg ctx plan parg =
@@ -3942,7 +4021,7 @@ emitPsplitSlotArg ctx plan parg =
                 ( varName, varTy ) =
                     Ctx.lookupVar ctx v
 
-                -- The split value's slots are all of its slots (JVM_CGEN_009).
+                -- The value has no slots but those of the split.
                 kinds =
                     Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
 
@@ -3972,13 +4051,53 @@ emitPsplitSlotArg ctx plan parg =
             in
             ( List.reverse opsRev, List.reverse pairsRev, ctxOut )
 
+        PsplitBoxed arg ->
+            let
+                r =
+                    generateExpr ctx arg
 
-{-| Generates a saturated call to a constructor with fields as an
-`eco.construct.custom` in the caller, instead of a call to the constructor's
-function, when the configuration's `ctorInline` flag is on. The value is still
-allocated on the heap. Returns `Nothing` for a nullary constructor, whose
-value is a shared constant, for a call whose result is a function, and for
-any other callee.
+                ( coerceOps, boxedVar, ctxB ) =
+                    coerceResultToType r.ctx r.resultVar r.resultType Types.ecoValue
+
+                -- A split has one slot per field: these kinds are the whole object's.
+                kinds =
+                    Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
+
+                ( opsRev, pairsRev, ctxOut ) =
+                    List.foldl
+                        (\( idx, slotTy ) ( oa, pa, ca ) ->
+                            let
+                                ( pv, ca1 ) =
+                                    Ctx.freshVar ca
+
+                                ( ca2, projOp ) =
+                                    case plan.spec of
+                                        Ctx.SplitTuple layout ->
+                                            if Mono.tupleArity layout.elements == 2 then
+                                                Ops.ecoProjectTuple2 ca1 pv idx kinds slotTy boxedVar
+
+                                            else
+                                                Ops.ecoProjectTuple3 ca1 pv idx kinds slotTy boxedVar
+
+                                        Ctx.SplitCtor _ ->
+                                            Ops.ecoProjectCustom ca1 pv idx kinds slotTy boxedVar
+                            in
+                            ( projOp :: oa, ( pv, slotTy ) :: pa, ca2 )
+                        )
+                        ( [], [], ctxB )
+                        (List.indexedMap Tuple.pair plan.slotTypes)
+            in
+            ( r.ops ++ coerceOps ++ List.reverse opsRev, List.reverse pairsRev, ctxOut )
+
+
+{-| Generates a saturated call to a constructor with fields in the caller, instead
+of a call to the constructor's function.
+
+The field constructor of a nullable type is tried first, whatever the
+configuration: its value is its argument, so nothing is allocated for it. Any
+other constructor is built in place only while the `ctorInline` flag is on
+(`tryCtorInlineHeap`). Returns `Nothing` for any other call.
+
 -}
 tryCtorInline : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Maybe ExprResult
 tryCtorInline ctx func args resultType =
@@ -3991,8 +4110,9 @@ tryCtorInline ctx func args resultType =
 
 
 {-| Returns the argument of a saturated call to the field constructor of a
-nullable type (`Just x` of a `Maybe` that `NullableMaybe` made nullable), whose
-value is the argument itself (REP\_CONSTANT\_003).
+nullable type, such as `Just x` of a `Maybe` whose values need no box of their
+own, and `Nothing` for any other call. The value of such a call is the argument
+itself.
 -}
 nullableValueCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Maybe Mono.MonoExpr
 nullableValueCall ctx func args resultType =
@@ -4001,7 +4121,7 @@ nullableValueCall ctx func args resultType =
         ( Mono.MonoVarGlobal _ specId _, [ arg ] ) ->
             case Kv.get specId ctx.ctorBySpec of
                 Just shape ->
-                    case Ctx.nullableInfo ctx resultType of
+                    case Ctx.nullableInfo "Expr.nullableValueCall" ctx resultType of
                         Just info ->
                             if shape.name == info.valueCtor then
                                 Just arg
@@ -4038,6 +4158,16 @@ generateNullableValue ctx arg =
     }
 
 
+{-| Generates a saturated call to a constructor with fields in place, when the
+configuration's `ctorInline` flag is on. A constructor of a tagged union is
+built by `generateTaggedCreate`, which makes no object for the constructor when it is
+represented by its field alone; any other is allocated on the heap by
+`generateCustomCreateHeap`.
+
+Returns `Nothing` for a call whose result is a function, for a constructor
+without fields, and for any other callee.
+
+-}
 tryCtorInlineHeap : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Maybe ExprResult
 tryCtorInlineHeap ctx func args resultType =
     if not ctx.ecoConfig.ctorInline then
@@ -4055,7 +4185,7 @@ tryCtorInlineHeap ctx func args resultType =
                             (List.length args == List.length shape.fieldTypes)
                                 && not (List.isEmpty args)
                         then
-                            case Ctx.tagFormOf ctx resultType shape.name of
+                            case Ctx.tagFormOf "Expr.tryCtorInlineHeap" ctx resultType shape.name of
                                 Just ( index, form ) ->
                                     Just (generateTaggedCreate ctx shape args index form)
 
@@ -4086,13 +4216,17 @@ generateSaturatedCallNoFusion ctx kind func args resultType callInfo =
             generateSaturatedCallPlain ctx kind func args resultType callInfo
 
 
-{-| Generates `Hash.hashed arg` (plans/hashed-result-workers.md) when `hashedSpine`
-and `hashIntrinsic` are on and either `arg` is a saturated direct call to a
-function with a `$hashed` worker, which is then called instead and returns the
-view, or pushing `Hash.hashed` into `arg`'s spine slots something
-(`HashedSpine.worthPushing`), in which case the pushed expression is generated:
-its leaves are `Hash.hashed` calls of their own, which this does not push again
-because a leaf has no spine. `Nothing` for any other call.
+{-| Generates `Hash.hashed arg` when `hashedSpine` and `hashIntrinsic` are on and
+the call can be moved closer to where `arg` is built, and returns `Nothing` for
+any other call.
+
+When `arg` is a call to a function with a `$hashed` worker
+(`HashedSpine.promotedCallee`), the worker is called instead, and returns the
+`Hashed` itself. Otherwise, when `HashedSpine.worthPushing` says so, the call is
+pushed through the lets and branches of `arg` to its leaves, and the resulting
+expression is generated. Its leaves are `Hash.hashed` calls of their own, which
+are not pushed again because a leaf has no branches.
+
 -}
 tryHashedSpineCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
 tryHashedSpineCall ctx func args resultType callInfo =
@@ -4159,34 +4293,45 @@ the callee.
 A global is first checked against a few elm/bytes functions.
 `Bytes.Encode.encode` becomes a call to the kernel symbol
 `Elm_Kernel_Bytes_encode`: a fused encode was already tried, by
-`generateSaturatedCallFusionGate`. `Bytes.Decode.decode` becomes a fused decode when
-the decoder reifies, whatever the flag, and otherwise a call to
+`generateSaturatedCallFusionGate`. `Bytes.Decode.decode` becomes a fused decode
+when the decoder reifies (`resolveDecoderNode`), and otherwise a call to
 `Elm_Kernel_Bytes_decode` with field 0 of the `Decoder` value, its inner
-function, because that is what the kernel takes. A global of elm/core is
-replaced by an intrinsic op when `KernelIntrinsics` recognises it and
-`gateIntrinsic` admits it. Every other global is an `eco.call` to its function;
-arguments are converted by `boxToMatchSignatureTyped` and the call is typed by
+function, because that is what the kernel takes. A global of elm/core can become a
+callback op (`generateArrayTemplate`), or an intrinsic when `KernelIntrinsics`
+recognises it and `gateIntrinsic` admits it. Otherwise a global is an `eco.call` to its
+function; arguments are converted by `boxToMatchSignatureTyped` and the call is typed by
 the signature's return type.
 
-A kernel is checked in the same spirit. `Basics.logBase` becomes two
-`eco.float.log` ops and a division. A two-argument `Debug.log` becomes an
-`eco.dbg` op on the label and the boxed value, carrying type ids for both,
-and its value is the argument as it was generated, before boxing, so an Int,
-Float, Char or Bool keeps its immediate SSA type (REP\_SSA\_001). `Debug.toString` becomes a call to
-`Elm_Kernel_Debug_toString_typed` with the boxed value and its type id.
-`Bytes.encode` calls its kernel symbol, and `Bytes.decode` is fused when
-possible, as for the globals, and otherwise calls its kernel symbol. Any other kernel is an
-intrinsic when admitted, and otherwise an `eco.call` to the symbol
-`Context.registerKernelInstance` chooses for its argument and result types;
-the result type is the kernel ABI's, except for the `JsArray` builders and
-`List.map2` to `map5`, whose variant the call's own result type selects
+Some kernels have code of their own here:
+
+  - `Basics.logBase` becomes two `eco.float.log` ops and a division.
+  - `Debug.log` becomes an `eco.dbg` op on the label and the value, naming the
+    types of both. An Int, Float or Char is logged unboxed, and any other
+    value is boxed for the op. The call's value is the argument as it was
+    generated, before boxing, so it keeps its SSA type.
+  - `Debug.toString` becomes a call to `Elm_Kernel_Debug_toString_typed` with the
+    value and its type id, or to a variant of it that takes an Int, Float or
+    Char unboxed.
+  - `Bytes.encode` calls its kernel symbol, and `Bytes.decode` is fused when
+    possible, as for the globals, and otherwise calls its kernel symbol.
+  - The value hash kernels `FNV.hash`, `FNV.hashed` and `FNV.value` become ops
+    where that is possible and `hashIntrinsic` is on.
+  - `Dynamic.from` and `Dynamic.witnessFor` of the `Eco` prefix are also given the
+    id of a type (`generateDynamicTypedCall`).
+  - `VirtualDom.lazy` to `lazy8` capture their arguments in a thunk
+    (`generateLazyThunk`).
+
+A call of a kernel that takes a callback can become a callback op
+(`generateArrayTemplate`). Any other kernel is an intrinsic when admitted, and
+otherwise an `eco.call` to the symbol `Context.registerKernelInstance` chooses for
+its argument and result types. Its result type is the kernel ABI's, except where
+the call's own result type selects a variant of the kernel
 (`KernelAbi.callInstanceResultType`).
 
-A local variable or any other callee expression is applied by `eco.papExtend`
-stage by stage, as in `generateClosureApplication`, and its value is coerced
-to the ABI of `resultType`. The global and kernel arms are not coerced: their
-value has the type of what they call: the function's signature, the kernel
-instance or the intrinsic.
+A local variable or any other callee expression is applied by `eco.papExtend`,
+ordinarily stage by stage as in `generateClosureApplication`, and its value has
+the ABI type of `resultType`. A call to a global or kernel is not coerced: its
+value has the type of what it calls.
 
 -}
 generateSaturatedCallPlain : Ctx.Context -> DirectCallKind -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ExprResult
@@ -4258,7 +4403,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
@@ -4281,7 +4426,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     Ctx.freshVar ctx1b
 
                                 ( ctx1d, projectOp ) =
-                                    -- A Decoder is one boxed field (JVM_CGEN_009).
+                                    -- A Decoder has one field, which is boxed.
                                     Ops.ecoProjectCustom ctx1c innerVar 0 (Ops.projectionLayout ctx1c (\_ -> [ 0 ])) Types.ecoValue (Tuple.first decoderVar)
 
                                 kernelArgPairs : List ( String, MlirType )
@@ -4291,17 +4436,13 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                 ( resVar, ctx2 ) =
                                     Ctx.freshVar ctx1d
 
-                                kernelName : String
-                                kernelName =
-                                    "Elm_Kernel_Bytes_decode"
-
                                 callResultType =
                                     Types.ecoValue
 
-                                ( ctx3, callOp ) =
-                                    Ops.ecoCallNamed ctx2 resVar kernelName kernelArgPairs callResultType
+                                ( callOps, ctx3 ) =
+                                    decodeCall ctx2 resVar kernelArgPairs resultType
                             in
-                            { ops = argOps ++ decoderBoxOps ++ bytesBoxOps ++ [ projectOp, callOp ]
+                            { ops = argOps ++ decoderBoxOps ++ bytesBoxOps ++ (projectOp :: callOps)
                             , resultVar = resVar
                             , resultType = callResultType
                             , ctx = ctx3
@@ -4362,7 +4503,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                 argTypes =
                     List.map Mono.typeOf args
 
-                -- the kernel call itself, or the intrinsic it is admitted as
+                -- The kernel call itself, or the intrinsic it is admitted as.
                 genericKernelCall () =
                     case admittedIntrinsic ctx1 home name argTypes argsWithTypes resultType of
                         Just intrinsic ->
@@ -4384,9 +4525,9 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                         elmSig =
                                             Ctx.kernelFuncSignatureFromType funcType
 
-                                        -- The key under the kernel's own ABI types, then its argument types refined by
-                                        -- the call's (KernelAbi.callInstanceArgTypes): a boxed type-variable parameter
-                                        -- given an Int, Float or Char selects the variant that takes it raw.
+                                        -- A boxed type-variable parameter that the call gives an
+                                        -- Int, Float or Char can select the variant that takes it
+                                        -- unboxed (KernelAbi.callInstanceArgTypes).
                                         key0 : KernelAbi.KernelInstanceKey
                                         key0 =
                                             { prefix = kernelPrefix
@@ -4487,9 +4628,8 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         ( typeId, ctx1b ) =
                             Ctx.getOrCreateTypeIdForMonoType valueMonoType ctx1a_
 
-                        -- An Int, Float or Char is logged raw: the lowering passes its slot kind with the type id
-                        -- (plans/primitive-boxing-elimination.md step 7b). A Bool (a constant word) and any
-                        -- aggregate are boxed as before.
+                        -- An Int, Float or Char is logged unboxed: the lowering passes its
+                        -- slot kind with the type id. Any other value is boxed.
                         ( boxOps, ( boxedValueVar, loggedType ), ctx1c ) =
                             case rawPrimitiveSuffix valueType of
                                 Just _ ->
@@ -4510,12 +4650,22 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                         [ ( "_operand_types"
                                           , ArrayAttr Nothing [ TypeAttr Types.ecoValue, TypeAttr loggedType ]
                                           )
-                                        , ( "arg_type_ids"
-                                          , ArrayAttr (Just I64)
+                                        , if Ctx.typeDescsOn ctx1c then
+                                            -- The descriptors' symbols, not numbers.
+                                            ( "arg_types"
+                                            , ArrayAttr Nothing
+                                                [ Ctx.typeIdAttr ctx1c labelTypeId
+                                                , Ctx.typeIdAttr ctx1c typeId
+                                                ]
+                                            )
+
+                                          else
+                                            ( "arg_type_ids"
+                                            , ArrayAttr (Just I64)
                                                 [ IntAttr Nothing labelTypeId
                                                 , IntAttr Nothing typeId
                                                 ]
-                                          )
+                                            )
                                         ]
                                     )
                                 |> Ops.opBuilder.build
@@ -4527,11 +4677,9 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                     }
 
                 ( "FNV", "hashed", [ ( _, ( valueVar, _ ) ) ] ) ->
-                    -- Hash.hashed of a constructor built here is that object with a hash slot, and its
-                    -- Hashed is its view (CGEN_097, HEAP_090, HEAP_091): the construct allocates the slot,
-                    -- empty until the hash is first read, and eco.hashed.view makes the view.
-                    -- Any other argument (a bare or nullary constructor, a value built elsewhere) calls the
-                    -- kernel, which views an object that already has a slot and wraps anything else.
+                    -- Hash.hashed of a constructor built here is that object with a hash
+                    -- slot, seen through a view, so no wrapper is allocated. For any
+                    -- other argument the kernel is called.
                     case ( ctx1.ecoConfig.hashIntrinsic, generateHashedConstruct ctx1 argOps valueVar ) of
                         ( True, Just result ) ->
                             result
@@ -4540,10 +4688,8 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             genericKernelCall ()
 
                 ( "FNV", "hash", [ ( valueExpr, ( valueVar, valueType ) ) ] ) ->
-                    -- eco/system's value hash (Hash.hash, FNV.hash) at a known type becomes the
-                    -- eco.hash op, computed inline for Int, Float, Char and Bool
-                    -- (plans/seq-data-structures-performance.md D1), unless `hashIntrinsic` is off.
-                    -- An FNV.hash used as a function value still calls the kernel.
+                    -- eco/system's value hash (Hash.hash, FNV.hash). An FNV.hash used as
+                    -- a function value is not a call, and still names the kernel.
                     if ctx1.ecoConfig.hashIntrinsic then
                         generateHashOp ctx1 argOps valueExpr valueVar valueType
 
@@ -4551,12 +4697,10 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         genericKernelCall ()
 
                 ( "FNV", "value", [ ( _, ( hashedVar, hashedType ) ) ] ) ->
-                    -- Hash.value: the Hashed's value slot, one inline load (eco.hashed.value,
-                    -- HEAP_089), unless `hashIntrinsic` is off. At an Int, Float or Char result the
-                    -- wrapper holds the value raw (plans/primitive-boxing-elimination.md step 6f), and the
-                    -- op reads it raw; at any other concrete type the value is boxed, as the kernel's `a`
-                    -- result is. At a type-variable result the wrapper may hold a raw primitive whose kind
-                    -- only the wrapper knows, so the kernel is called: it boxes such a value (its ABI).
+                    -- Hash.value, read inline. A Hashed holds an Int, Float or Char
+                    -- unboxed, and the op reads it unboxed at such a result type. At a
+                    -- type-variable result only the Hashed itself knows the kind, so the
+                    -- kernel is called, which boxes such a value.
                     let
                         resAbi : MlirType
                         resAbi =
@@ -4597,8 +4741,9 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         genericKernelCall ()
 
                 ( "Dynamic", "from", [ ( _, ( valueVar, valueType ) ) ] ) ->
-                    -- eco/system's Dynamic.from (plans/dynamic.md): the kernel gets the id of the value's
-                    -- type before wrapper erasure, which Monomorphize.DynamicTypes put in printType.
+                    -- eco/experimental's Dynamic: the kernel gets the id of the type the
+                    -- value had before wrapper erasure, which
+                    -- Monomorphize.DynamicTypes put in printType.
                     if kernelPrefix == "Eco" then
                         generateDynamicTypedCall ctx1 argOps "Eco_Kernel_Dynamic_from_typed" callInfo.printType valueVar valueType
 
@@ -4606,7 +4751,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         genericKernelCall ()
 
                 ( "Dynamic", "witnessFor", [ ( _, ( unitVar, unitType ) ) ] ) ->
-                    -- Dynamic.witness: the id of the witnessed type, from printType likewise.
+                    -- The id of the witnessed type, from printType likewise.
                     if kernelPrefix == "Eco" then
                         generateDynamicTypedCall ctx1 argOps "Eco_Kernel_Dynamic_witnessFor_typed" callInfo.printType unitVar unitType
 
@@ -4614,12 +4759,9 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                         genericKernelCall ()
 
                 ( "Debug", "toString", [ ( valueExpr, ( valueVar, valueType ) ) ] ) ->
-                    -- The type id lets the typed kernel print constructor
-                    -- names. A Debug.toString closure value calls the
-                    -- one-parameter Elm_Kernel_Debug_toString instead. An Int,
-                    -- Float or Char is passed raw to the `_Int`, `_Float` or
-                    -- `_Char` variant (plans/primitive-boxing-elimination.md
-                    -- step 7b); any other value is boxed if it is not already.
+                    -- The type id lets the typed kernel print constructor names. A
+                    -- Debug.toString used as a function value names the one-parameter
+                    -- kernel Elm_Kernel_Debug_toString instead.
                     let
                         valueMonoType : Mono.MonoType
                         valueMonoType =
@@ -4648,7 +4790,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                             Ctx.freshVar ctx1c
 
                         ( ctx2b, typeIdOp ) =
-                            Ops.arithConstantInt ctx2a typeIdVar typeId
+                            Ops.arithConstantTypeId ctx2a typeIdVar typeId
 
                         ( resultVar, ctx2c ) =
                             Ctx.freshVar ctx2b
@@ -4697,7 +4839,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
 
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 bytesVar decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
@@ -4713,10 +4855,10 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                 ( resVar, ctx2 ) =
                                     Ctx.freshVar ctx1b
 
-                                ( ctx3, callOp ) =
-                                    Ops.ecoCallNamed ctx2 resVar "Elm_Kernel_Bytes_decode" argVarPairs Types.ecoValue
+                                ( callOps, ctx3 ) =
+                                    decodeCall ctx2 resVar argVarPairs resultType
                             in
-                            { ops = argOps ++ boxOps ++ [ callOp ]
+                            { ops = argOps ++ boxOps ++ callOps
                             , resultVar = resVar
                             , resultType = Types.ecoValue
                             , ctx = ctx3
@@ -4910,13 +5052,11 @@ tags 1 for the then branch and 0 for the else branch. A condition that arrives
 as `!eco.value` is unboxed first.
 
 The case's result type is the ABI type of the Elm type when that is an Int,
-Float or Char (`i64`, `f64`, `i32`), as `generateCase` declares it, and
-otherwise the then branch's SSA type; each branch is coerced to it. So a then
-branch of `!eco.value` (a type-variable kernel result such as a polymorphic
-`crash`) is unboxed, instead of the else branch being boxed
-(plans/primitive-boxing-elimination.md step 2b); a Bool or aggregate `if` keeps
-its then branch's `i1` or aggregate type. On the result spine it is the spine's
-type instead (`spineResultMlirType`), and both branches yield through
+Float or Char (`i64`, `f64`, `i32`), and otherwise the then branch's SSA type;
+each branch is coerced to it. So a then branch of `!eco.value` in an Int `if` is
+unboxed, instead of the else branch being boxed, and a Bool `if` has the SSA
+type of its then branch. On the result spine the case's result type is instead
+that of `spineResultMlirType`, and both branches yield through
 `emitSpineYield`. The condition is generated off the spine.
 
 -}
@@ -4958,8 +5098,8 @@ generateIf ctx branches final resultMonoType =
                                     Types.monoTypeToAbi resultMonoType
                             in
                             if Types.isUnboxable elmAbi then
-                                -- An Int, Float or Char if: the Elm type's ABI, as generateCase declares, so that a
-                                -- then branch of `!eco.value` is unboxed rather than the else branch boxed.
+                                -- The Elm type's ABI, so that a then branch of `!eco.value` is
+                                -- unboxed rather than the else branch boxed.
                                 elmAbi
 
                             else
@@ -5014,9 +5154,9 @@ generateIf ctx branches final resultMonoType =
 -- ====== LET GENERATION ======
 
 
-{-| The number of arguments after the function that `VirtualDom.lazyN` takes:
-1 for `lazy`, 2 for `lazy2`, up to 8, or `Nothing` for any other VirtualDom
-kernel.
+{-| Returns the number of arguments after the function that `VirtualDom.lazyN`
+takes: 1 for `lazy`, 2 for `lazy2`, up to 8, or `Nothing` for any other
+VirtualDom kernel.
 -}
 lazyArity : String -> Maybe Int
 lazyArity name =
@@ -5040,17 +5180,63 @@ lazyArity name =
                 Nothing
 
 
-{-| Generates a saturated `VirtualDom.lazyN f a1 … an` (plans/primitive-boxing-zero.md §4, D2) as
-`Elm_Kernel_VirtualDom_lazyThunk thunk`, where `thunk` is `lazyApplyN f a1 … an`: a partial application
-with one `()` parameter left, whose captures are `[f, a1, …, an]` in that order, each in its own kind
-(REP_CLOSURE_003, CGEN_049). Applying the thunk to `()` makes the call `f a1 … an`.
+{-| Returns the symbol of a local function minted in the function being
+generated (a `_tail_` function or a `_lazy` thunk), and the context after it.
 
-`argOps` and `argsWithTypes` are the already generated `f` and arguments, in that order. The thunk's code is
-a pending lambda named after the enclosing function, generated with the other lambdas; its body applies the
-captured `f` through the generic apply that handles any staging (`CallSegmentationUnknown`), as the kernel's
-own application used to. An Int, Float or Char argument is captured raw, so nothing is boxed; a Bool is
-captured as its embedded constant (`boxArgsForClosureBoundary`). `lazyThunk`'s type has no type variable an
-Int, Float or Char could fill, so its call boxes nothing either (REP_BOX_002).
+With `names.stable` on, the symbol is `stable ordinal enclosing`, where
+`enclosing` is `currentFuncName` without a diagnostic tag (`enclosingSymbol`)
+and `ordinal` is `localFnOrdinal`, the count of local functions minted so far in
+that function, which this increments. A body generated with no
+enclosing function crashes. With it off, the symbol is `legacy` and the context
+is unchanged.
+
+-}
+localFnSymbol : Ctx.Context -> String -> (Int -> String -> String) -> ( String, Ctx.Context )
+localFnSymbol ctx legacy stable =
+    if ctx.ecoConfig.names.stable then
+        if String.isEmpty ctx.currentFuncName then
+            crash "localFnSymbol: a local function minted outside any enclosing function (NAME_001)"
+
+        else
+            ( stable ctx.localFnOrdinal (enclosingSymbol ctx.currentFuncName)
+            , { ctx | localFnOrdinal = ctx.localFnOrdinal + 1 }
+            )
+
+    else
+        ( legacy, ctx )
+
+
+{-| Returns the symbol of the function being generated, given its
+`currentFuncName`: the name up to its first `/`. Bytes encoder fusion appends
+`/bf-enc` to `currentFuncName` for crash messages
+(`Compiler.GenerateMlir.BytesFusion.Emit.emitFusedEncoder`), and the context it
+returns keeps the tag for the rest of the body; a symbol never holds a `/`
+(`StableNames.sanitizeName`), so dropping from the first `/` on gives the
+enclosing symbol back, and a local function minted after an encoder is named
+like one minted before it.
+-}
+enclosingSymbol : String -> String
+enclosingSymbol currentFuncName =
+    case String.indexes "/" currentFuncName of
+        i :: _ ->
+            String.left i currentFuncName
+
+        [] ->
+            currentFuncName
+
+
+{-| Generates a saturated `VirtualDom.lazyN f a1 … an` as a call of
+`Elm_Kernel_VirtualDom_lazyThunk` on a thunk: a partial application with one `()`
+parameter left, whose captures are `f, a1, …, an` in that order. Applying the
+thunk to `()` makes the call `f a1 … an`.
+
+`argOps` and `argsWithTypes` are the already generated `f` and arguments, in
+that order. The thunk's code is a pending lambda named after the enclosing
+function (`localFnSymbol`), and its body applies the captured `f` through the
+generic apply that handles any staging (`CallSegmentationUnknown`). An Int,
+Float or Char argument is captured unboxed, and a Bool as its embedded constant
+(`boxArgsForClosureBoundary`).
+
 -}
 generateLazyThunk : Ctx.Context -> List MlirOp -> Region -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> ExprResult
 generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
@@ -5062,7 +5248,8 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
         captureNames =
             "_lz_f" :: List.indexedMap (\i _ -> "_lz_a" ++ String.fromInt (i + 1)) (List.drop 1 args)
 
-        -- The argument's own type when its ABI is the captured operand's type, else the type that ABI implies.
+        -- The argument's own type when its ABI is the captured operand's type,
+        -- else the type that ABI implies.
         captureTypes : List ( String, Mono.MonoType )
         captureTypes =
             List.map3
@@ -5102,9 +5289,10 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
             in
             { info | callKind = Mono.CallSegmentationUnknown }
 
-        thunkName : String
-        thunkName =
-            "_lazy" ++ String.fromInt (List.length args - 1) ++ "_" ++ ctx2.currentFuncName ++ "_" ++ String.fromInt ctx2.nextOpId
+        ( thunkName, ctx2Named ) =
+            localFnSymbol ctx2
+                (StableNames.legacyLazySymbol (List.length args - 1) ctx2.currentFuncName ctx2.nextOpId)
+                (StableNames.lazySymbol (List.length args - 1))
 
         functionName : String
         functionName =
@@ -5140,7 +5328,7 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
                 )
 
         ( thunkVar, ctx3 ) =
-            Ctx.freshVar { ctx2 | pendingLambdas = pendingLambda :: ctx2.pendingLambdas }
+            Ctx.freshVar { ctx2Named | pendingLambdas = pendingLambda :: ctx2Named.pendingLambdas }
 
         ( ctx4, papOp ) =
             Ops.mlirOp ctx3 "eco.papCreate"
@@ -5172,8 +5360,8 @@ generateLazyThunk ctx1 argOps region args argsWithTypes resultType =
     }
 
 
-{-| Returns a Mono type whose ABI type is `mlirType`, for a capture of which
-only the MLIR type is known: Int for `i64`, Float for `f64`, Char for `i32`,
+{-| Returns a Mono type to stand for that of a capture whose SSA type is
+`mlirType`: Int for `i64`, Float for `f64`, Char for `i32`,
 Bool for `i1` (whose ABI type is `!eco.value`, as a captured Bool is boxed),
 and Unit for anything else. `Types.monoTypeToAbi` of the result gives back
 `mlirType` for `i64`, `f64`, `i32` and `!eco.value`.
@@ -5222,8 +5410,8 @@ collectLetBoundNames expr =
 {-| Returns the context with a _placeholder_ for each of `names`: a fresh SSA
 name of type `!eco.value`, mapped to the name before anything defines it, so
 that a closure in a let chain can capture a binding that comes later in the
-chain. The placeholder is not counted as defined here; it is defined only if
-the binding's value is later renamed onto it.
+chain. The placeholder is defined only if the binding's value is later given
+that SSA name.
 
 A name that already has an entry in `currentLetSiblings`, because an enclosing
 call made placeholders for the whole chain, keeps that entry and gets no new
@@ -5302,10 +5490,9 @@ generateLet ctx def body =
 continues through `body` which are referred to by an earlier binding of the
 same chain.
 
-Such a reference can only be made from inside a closure, which captures the
-later name; a promoted aggregate cannot be captured, so a name in this set is
-never promoted. The scan is skipped, giving the empty set, when the chain has
-fewer than two bindings or no binding that could be promoted: a tuple literal
+An earlier closure can capture the placeholder of the later name, so a name in this
+set is not promoted. The scan is skipped, giving the empty set, when the chain has
+fewer than two bindings, or when none of them is a tuple literal
 or a call to a constructor's global.
 
 -}
@@ -5422,7 +5609,8 @@ result spine; the body is generated with the caller's spine flag, and
 For a plain definition, a `$sret` binding is tried first (`trySretLetBinding`).
 Otherwise a tuple literal or constructor call may be built as a value
 aggregate, when the `aggPromote` flag is on, the name is not forward-referenced
-and every use of it in the body only projects fields (`tupleBinderPromotable`,
+and the escape walk admits the uses of the name in the body
+(`tupleBinderPromotable`,
 `promotableCtorCall`). When the binding's own ops define its value, the value
 is renamed onto the placeholder (`forceResultVar`), after a capture of the
 placeholder by the binding's own closure is replaced by a Unit constant
@@ -5433,7 +5621,7 @@ the same name was bound twice on the chain, crashes the compiler. Names bound
 only inside the bound expression are dropped from the context afterwards.
 
 A tail-recursive definition is queued as a tail-recursive `PendingLambda`
-named `_tail_<name>_<n>`, and its value is an `eco.papCreate` defining the
+named by `localFnSymbol`, and its value is an `eco.papCreate` defining the
 placeholder. Its captures are the free locals of its body that are not
 siblings; one held as scalar slots is rebuilt as a value first, a Bool is
 boxed, and a free local with no mapping is left out.
@@ -5574,8 +5762,7 @@ generateLetSingle ctx def body =
                             else
                                 ( forceResultVar placeholderVar fixedResult, placeholderVar )
 
-                        -- Names bound inside the bound expression go out of scope,
-                        -- and so do the SSA values only they named.
+                        -- Names bound only inside the bound expression go out of scope.
                         scopedCtx : Ctx.Context
                         scopedCtx =
                             let
@@ -5697,8 +5884,10 @@ generateLetSingle ctx def body =
                 captureMlirTypes =
                     List.map Tuple.second boxedCaptures
 
-                tailFuncName =
-                    "_tail_" ++ name ++ "_" ++ String.fromInt ctxWithPlaceholders.nextOpId
+                ( tailFuncName, ctxNamed ) =
+                    localFnSymbol ctxBoxed
+                        (StableNames.legacyTailSymbol name ctxWithPlaceholders.nextOpId)
+                        (StableNames.tailSymbol name)
 
                 pendingLambda : Ctx.PendingLambda
                 pendingLambda =
@@ -5712,8 +5901,8 @@ generateLetSingle ctx def body =
                     }
 
                 ctx1 =
-                    { ctxBoxed
-                        | pendingLambdas = pendingLambda :: ctxBoxed.pendingLambdas
+                    { ctxNamed
+                        | pendingLambdas = pendingLambda :: ctxNamed.pendingLambdas
                     }
 
                 hasCaptures =
@@ -5822,7 +6011,7 @@ hold its other captures first, which may be unboxed, then its captures of
 members, which are boxed; each capture of a member is a _cross edge_
 (producer, consumer, slot). That is the order of its `captures`, which
 `Compiler.MonoOpt.LetGroup.orderGroupCaptures` set before the calls to it were
-stamped, so it is checked here and not changed (MONO_036). Each member is
+stamped, so it is checked here and not changed. Each member is
 created under the name of its `$cap` clone, defines its own placeholder, and
 is queued as a `PendingLambda` whose captures follow the same order.
 
@@ -5940,7 +6129,7 @@ generateLetGroup ctx members body =
                     captureTypes ++ List.repeat (List.length siblingCaptures) Types.ecoValue
 
                 baseFuncName =
-                    lambdaIdToString closureInfo.lambdaId
+                    lambdaSymbolOf ctx closureInfo.lambdaId
 
                 bodyAbi =
                     Types.monoTypeToAbi (Mono.typeOf member.lambdaBody)
@@ -6013,7 +6202,7 @@ generateLetGroup ctx members body =
                         capturesOrdered =
                             List.map (\( name, captureExpr, _ ) -> ( name, Mono.typeOf captureExpr )) closureInfo.captures
                     in
-                    { name = lambdaIdToString closureInfo.lambdaId
+                    { name = lambdaSymbolOf ctx closureInfo.lambdaId
                     , captures = capturesOrdered
                     , params = closureInfo.params
                     , body = member.lambdaBody
@@ -6029,7 +6218,7 @@ generateLetGroup ctx members body =
                 | pendingLambdas = pendingLambdas ++ ctxWithGroupOp.pendingLambdas
             }
 
-        -- Mapping each name again marks its placeholder as defined.
+        -- Each member's value is its closure, under its placeholder.
         ctxReady =
             List.foldl
                 (\member c ->
@@ -6060,7 +6249,7 @@ generateLetGroup ctx members body =
 
 {-| Returns the member's closure information when its captures of `memberNames`
 come last, as `Compiler.MonoOpt.LetGroup.orderGroupCaptures` put them, and
-crashes otherwise: a pass after it changed the group (MONO_036).
+crashes otherwise, since a later pass must then have changed the group.
 -}
 checkSiblingCapturesLast : Set.Set Name.Name -> ClosureBinding -> Mono.ClosureInfo
 checkSiblingCapturesLast memberNames member =
@@ -6178,8 +6367,8 @@ type DeciderResult
     | Valued ExprResult
 
 
-{-| Generates a case's decision tree, whose leaves each end in an `eco.yield`
-of a `resultTy` value. A leaf that jumps to a shared branch gets its own copy
+{-| Generates a case's decision tree, whose leaves each yield their value,
+coerced to `resultTy` (`emitSpineYield`). A leaf that jumps to a shared branch gets its own copy
 of that branch's body, looked up in `jumpLookup`, so no `eco.joinpoint` is
 emitted and every alternative is a single block. A `Leaf` emits no test; a
 `Chain` and a `FanOut` emit `eco.case` ops.
@@ -6382,11 +6571,12 @@ extractStringPatternStrict test =
 {-| Generates a fan-out as one `eco.case` with an alternative per edge and a
 last one for `fallback`.
 
-The case kind and the scrutinee's type come from the first edge's test
-(`Patterns.caseKindFromTest`). A string
+A fan-out on a tagged union is an `int` case on the constructor index its word
+carries. For any other, the case kind and the scrutinee's type come from the
+first edge's test (`Patterns.caseKindFromTest`). A string
 fan-out is an `eco.case` carrying the edges' strings, with alternatives
-numbered from 0; any other carries each edge's tag and a fallback tag from
-`Patterns.computeFallbackTag`. Each alternative starts from the context after
+numbered from 0; any other carries each edge's tag and a fallback tag that no
+edge uses. Each alternative starts from the context after
 the scrutinee, so no alternative sees names bound in another.
 
 -}
@@ -6399,9 +6589,9 @@ generateFanOutWithJumps ctx path ((NE.Nonempty ( firstTest, _ ) _) as nonemptyEd
         edgeTests =
             List.map Tuple.first edges
 
-        -- A tagged union (HEAP_086) is dispatched on the index its word carries, as an Int case.
+        -- A tagged union is dispatched on the index its word carries, as an Int case.
         tagged =
-            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged ctx (Mono.dtPathType path)
+            Patterns.caseKindFromTest firstTest == "ctor" && Ctx.isTagged "Expr.generateFanOutWithJumps" ctx (Mono.dtPathType path)
 
         caseKind =
             if tagged then
@@ -6539,10 +6729,11 @@ mkCaseRegionFromDecider deciderRes resultTy =
             ( Ops.mkRegion [] (caseRes.ops ++ coerceOps ++ yieldPreOps) yieldOp, ctx2 )
 
 
-{-| Returns the result type a `case` or `if` declares for a value of
-`resultMonoType`. On the result spine, for a tuple whose slot types match the
+{-| Returns the result type that a `case`, or an `if` on the result spine, declares for a
+value of `resultMonoType`. On the result spine, for a tuple whose slot types match the
 spine's layout exactly, it is the value-aggregate tuple type, so every branch
-is coerced to that aggregate; otherwise it is the ABI type. `generateCase` and
+is coerced to that aggregate. Otherwise it is the ABI type, also on the spine of a
+worker that returns a constructor's fields. `generateCase` and
 `generateIf` both use it, so that a spine mixing the two declares one type.
 -}
 spineResultMlirType : Ctx.Context -> Mono.MonoType -> MlirType
@@ -6601,10 +6792,10 @@ generateCase ctx decider jumps resultMonoType =
 
 {-| Generates a record from `fields`, which are already in layout order. A
 record with no fields is the embedded empty-record constant; any other is an
-`eco.construct.record`, with each field the layout stores boxed is boxed first.
+`eco.construct.record`, and a field the layout stores boxed is boxed for it.
 A field the layout stores unboxed is coerced to its slot's ABI type, which
-unboxes a field expression that yields `!eco.value` (a `Debug.log` call, for
-one). The record type is registered in the type table either way.
+unboxes a field expression that yields `!eco.value`.
+The record type is registered in the type table either way.
 -}
 generateRecordCreate : Ctx.Context -> List Mono.MonoExpr -> Types.RecordLayout -> Mono.MonoType -> ExprResult
 generateRecordCreate ctx fields layout recordType =
@@ -6689,11 +6880,10 @@ generateRecordCreate ctx fields layout recordType =
 
 {-| Generates a read of the field at layout position `index` of `record`,
 whose value is of the ABI type of `fieldType`; `kinds` is the record's slot
-kinds, the projection's `layout` (`Ops.projectionLayout`, JVM\_CGEN\_009). The layout stores a field
-unboxed exactly when its type is Int, Float or Char, the types whose ABI is a
-primitive, so a field stored boxed is read as `!eco.value`; one whose
-`fieldType` has a primitive ABI is a layout disagreement (MONO\_029) and
-crashes the compile.
+kinds, for the projection's `layout` attribute. The layout stores a field
+unboxed exactly when its type is Int, Float or Char. A field stored boxed is
+read as `!eco.value`; one whose `fieldType` has a primitive ABI crashes the
+compiler.
 -}
 generateRecordAccess : Ctx.Context -> Mono.MonoExpr -> Int -> List Int -> Bool -> Mono.MonoType -> ExprResult
 generateRecordAccess ctx record index kinds isUnboxed fieldType =
@@ -6750,7 +6940,7 @@ generateRecordUpdate ctx record updates layout =
         updateArr =
             pairsToSparseArray updates
 
-        -- The layout of the old record, on each projection of a field kept (JVM_CGEN_009).
+        -- The slot kinds of the old record, for the projection of each field kept.
         kinds =
             Ops.projectionLayout ctx (\_ -> Types.recordSlotKinds layout)
 
@@ -6876,7 +7066,7 @@ tupleLiteralLayout elements tupleType =
 {-| Generates the elements of a tuple literal of type `tupleType` in order,
 then prepares each for its slot: an element the layout stores unboxed is
 coerced to its slot's ABI type, which unboxes an element expression that
-yields `!eco.value` (a `Debug.log` call, for one), and any other element is
+yields `!eco.value`, and any other element is
 boxed. Returns the layout, and the ops with each slot's value and MLIR type.
 -}
 prepareTupleSlots : Ctx.Context -> Mono.TupleShape Mono.MonoExpr -> Mono.MonoType -> ( Types.TupleLayout, ( List MlirOp, Mono.TupleShape ( String, MlirType ), Ctx.Context ) )
@@ -6930,36 +7120,40 @@ prepareTupleSlots ctx elements tupleType =
 -- ====== VALUE-AGGREGATE PROMOTION ======
 
 
-{-| Tells whether the tuple bound to `name`, a two- or three-tuple as `kind`
-says, can be held as a value aggregate while `body` runs: whether every use of
-`name` in `body` only reads one of its elements.
+{-| Decides whether the value bound to `name`, a container of `kind`, can be
+held as fields and not on the heap while `body` runs: whether an escape walk
+over `body` admits every use of `name`.
 
-The check is an escape walk over `body`. A use is admitted when it is a
-destructuring that projects an element of the tuple; a case whose decision
-tree only reaches the tuple through such projections; an alias `let a = name`,
-whose uses are then checked too, unless an earlier binding of the chain refers
-to the alias (`fwdRefd`); the tuple passed whole at a tail call position whose
+Only these uses can be admitted: a
+destructuring that projects a field of the value; a case whose decision
+tree only reaches the value through such projections; an alias `let a = name`,
+whose uses are then checked too, unless the alias is in `fwdRefd`;
+the value passed whole at a tail call position whose
 loop parameter is held as slots of the same shape (`splitParams`); or the
-tuple passed whole to a `$psplit` worker at a position split the same way
-(`psplitTable`). Any other use, such as passing it to a function, capturing it,
-returning it or binding the name again, makes the answer `False`.
+value passed whole to a `$psplit` worker at a position split the same way
+(`psplitTable`). Any other use, such as passing it to another function, capturing it in a
+closure expression, returning it or binding the name again, makes the answer `False`.
 
 -}
 tupleBinderPromotable : Dict.Dict Name.Name Ctx.SplitParamInfo -> Dict.Dict Int Ctx.PsplitInfo -> Set.Set Name.Name -> Name.Name -> Mono.ContainerKind -> Mono.MonoExpr -> Bool
 tupleBinderPromotable splitParams psplitTable fwdRefd name kind body =
-    walkPromo kind fwdRefd (tailSplitAllowSet kind splitParams) (psplitAllowPositions kind psplitTable) (Set.singleton name) body /= Nothing
+    walkPromo { kind = kind, fwdRefd = fwdRefd, tailSplitOk = tailSplitAllowSet kind splitParams, callSplits = True }
+        (Set.singleton name)
+        body
+        Set.empty
+        |> splitNeedsMet kind psplitTable
 
 
-{-| Returns the constructor's shape when the call bound to `name` can be built
+{-| Returns the constructor's shape when the call bound to `name` is to be built
 as a value aggregate (`eco.make.custom`), and `Nothing` otherwise.
 
-It can when the `aggPromote` flag is on, the call is a saturated direct call to
+It is when the `aggPromote` flag is on, the call is a saturated direct call to
 a constructor's global with at least one field and one argument per field, and
-every use of `name` in `body` only reads a field, by the same escape walk as
-`tupleBinderPromotable`, where reading the single field of a one-field
-constructor also counts. A use that tests the constructor's tag reads the
-value whole and is refused; nothing else checks how many constructors the
-type has.
+the escape walk of `tupleBinderPromotable` admits every use of `name` in `body`,
+where reading the single field of a one-field
+constructor also counts. A constructor of a nullable type or of a tagged union is
+refused, since its value is not an object with fields. A use that tests the
+constructor's tag reads the value whole and is refused too.
 
 -}
 promotableCtorCall : Ctx.Context -> Name.Name -> Int -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.MonoExpr -> Maybe Mono.CtorShape
@@ -6983,12 +7177,12 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
     else if not saturatedDirect then
         Nothing
 
-    else if Ctx.nullableInfo ctx resultType /= Nothing then
-        -- A nullable value is its field, never an aggregate (REP_CONSTANT_003).
+    else if Ctx.nullableInfo "Expr.promotableCtorCall" ctx resultType /= Nothing then
+        -- A nullable value is its field, never an aggregate.
         Nothing
 
-    else if Ctx.isTagged ctx resultType then
-        -- A tagged union's value is a tagged word, never an aggregate (HEAP_086).
+    else if Ctx.isTagged "Expr.promotableCtorCall" ctx resultType then
+        -- A tagged union's value is a tagged word, never an aggregate.
         Nothing
 
     else
@@ -6997,7 +7191,7 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
                 if
                     (List.length cargs == List.length shape.fieldTypes)
                         && not (List.isEmpty cargs)
-                        && (walkPromo (Mono.CustomContainer shape.name) ctx.fwdRefdLetNames (tailSplitAllowSet (Mono.CustomContainer shape.name) ctx.splitAggParams) (psplitAllowPositions (Mono.CustomContainer shape.name) ctx.psplitPromoted) (Set.singleton name) body /= Nothing)
+                        && tupleBinderPromotable ctx.splitAggParams ctx.psplitPromoted ctx.fwdRefdLetNames name (Mono.CustomContainer shape.name) body
                 then
                     Just shape
 
@@ -7029,7 +7223,6 @@ emitSpineYield ctx finalVar resultTy =
                     slotTys =
                         Mono.tupleToList (Types.tupleSlotTypes layout)
 
-                    -- JVM_CGEN_009
                     kinds =
                         Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind slotTys)
 
@@ -7152,9 +7345,10 @@ finishSpineCase ctx resultTy buildSingle buildMany =
 
 
 {-| Generates a call on the result spine to a global that has a `$sret` worker
-returning exactly the spine's slot types, as a multi-result call to the
-worker and an `eco.make.tuple2` or `eco.make.tuple3` that rebuilds the tuple as
-a value aggregate. Returns `Nothing` for any other call, or off the spine.
+returning exactly the spine's slot types, and the same constructor if the spine's
+result is one, as a multi-result call to the worker and an `eco.make.tuple2` or
+`eco.make.tuple3` that rebuilds the result as a value aggregate. Returns
+`Nothing` for any other call, or off the spine.
 -}
 trySretFreshLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ExprResult
 trySretFreshLeaf ctx0 func args =
@@ -7195,10 +7389,9 @@ trySretFreshLeaf ctx0 func args =
             Nothing
 
 
-{-| Generates, on the result spine of a `$sret` worker whose result is a custom
-type (`sretTailCtor`, plans/constructor-representation-levels.md S1), a call
-of that constructor as a value tuple of its fields, which the worker returns
-as separate results; no `Custom` is allocated. `Nothing` for any other call.
+{-| Generates a call of a constructor on the result spine of a `$sret` worker that
+returns that constructor's fields (`sretTailCtor`), as a value tuple of the
+fields. Returns `Nothing` for any other call.
 -}
 trySretCtorLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ExprResult
 trySretCtorLeaf ctx0 func args =
@@ -7276,11 +7469,11 @@ emitSretCallMulti ctx specId cargs info =
 {-| Generates the let binding of `name` to `expr`, and its body, through a
 `$sret` worker when that is possible, and returns `Nothing` otherwise.
 
-A `$sret` worker returns each element of its function's tuple result as a
-separate result (see `Context.SretInfo`). The binding uses it when `expr` is a
-saturated direct call to a global that has one, `name` is not
-forward-referenced, and every use of `name` only reads an element, as
-`tupleBinderPromotable` decides. A Unit body stands for a loop body held in
+A `$sret` worker returns each field of its function's result, a tuple or a
+constructor, as a separate result (see `Context.SretInfo`). The binding uses it
+when `expr` is a saturated direct call to a global that has one, `name` is not
+in `fwdRefdLetNames`, and `tupleBinderPromotable` admits the uses of `name`.
+A Unit body stands for a loop body held in
 `tailRecLetBody`, and without one the binding is refused.
 
 -}
@@ -7339,9 +7532,9 @@ trySretLetBinding ctx ctxWithPlaceholders name expr body =
                 Nothing
 
 
-{-| The container kind through which the uses of a `$sret` call's let-bound
-result read its fields: the tuple's, or the constructor's for a custom result
-(S1).
+{-| Returns the container kind through which the uses of a `$sret` call's
+let-bound result read its fields: the tuple's, or the constructor's when the
+result is one.
 -}
 sretContainerKind : Ctx.SretInfo -> Mono.ContainerKind
 sretContainerKind info =
@@ -7415,20 +7608,64 @@ emitSretLetBinding ctx ctxWithPlaceholders name specId cargs info body =
 
 
 {-| Tells whether the loop parameter `name` of a tail-recursive function, a
-container of `kind`, can be held as scalar slots: whether every use of it in
-`body` only reads an element or field, or passes it whole to the same
-parameter in a tail call, or to a `$psplit` worker at a position split the same
-way. A use of the whole value would have to rebuild it, allocating inside the
+container of `kind`, can be held as scalar slots: whether the escape walk of
+`tupleBinderPromotable` admits every use of it in `body`, where it may be passed whole
+to the same parameter in a tail call, or to a `$psplit` worker at a position split the
+same way. A use of the whole value would have to rebuild it, allocating inside the
 loop.
 -}
 paramSplitAdmissible : Dict.Dict Int Ctx.PsplitInfo -> Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Bool
 paramSplitAdmissible psplitTable kind name body =
-    walkPromo kind Set.empty (Set.singleton name) (psplitAllowPositions kind psplitTable) (Set.singleton name) body /= Nothing
+    splitNeedsMet kind psplitTable (paramSplitNeeds kind name body)
+
+
+{-| What the uses of a value ask of other functions if the value is to be held as
+slots: each callee it is passed to whole, with the position. The callee must have a
+`$psplit` worker that splits that position the same way.
+-}
+type alias SplitNeeds =
+    Set.Set ( Int, Int )
+
+
+{-| Returns what must hold of other functions for the parameter `name`, a container of
+`kind`, to be held as scalar slots in `body`, or `Nothing` when a use rules it out
+whatever they do. It is `paramSplitAdmissible` without the table, and depends on
+`body` alone.
+-}
+paramSplitNeeds : Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Maybe SplitNeeds
+paramSplitNeeds kind name body =
+    walkPromo { kind = kind, fwdRefd = Set.empty, tailSplitOk = Set.singleton name, callSplits = True }
+        (Set.singleton name)
+        body
+        Set.empty
+
+
+{-| Tells whether there are needs, and `psplitTable` meets them all: every position is
+one that a worker splits as a container of `kind`.
+-}
+splitNeedsMet : Mono.ContainerKind -> Dict.Dict Int Ctx.PsplitInfo -> Maybe SplitNeeds -> Bool
+splitNeedsMet kind psplitTable maybeNeeds =
+    let
+        met : ( Int, Int ) -> Bool
+        met ( specId, position ) =
+            case Dict.get specId psplitTable |> Maybe.andThen (\info -> List.head (List.drop position info.paramPlans)) of
+                Just (Just plan) ->
+                    specMatchesKind kind plan.spec
+
+                _ ->
+                    False
+    in
+    case maybeNeeds of
+        Just needs ->
+            Set.foldl (\need ok -> ok && met need) True needs
+
+        Nothing ->
+            False
 
 
 {-| Returns the names, among the values held as scalar slots, whose split is of
-the shape `kind`: the loop parameters a tracked value may be passed to whole
-in a tail call without escaping.
+the shape `kind`. A tail call may pass a tracked value whole to a loop parameter
+of such a name without the value escaping.
 -}
 tailSplitAllowSet : Mono.ContainerKind -> Dict.Dict Name.Name Ctx.SplitParamInfo -> Set.Set Name.Name
 tailSplitAllowSet kind splitParams =
@@ -7470,42 +7707,6 @@ specMatchesKind kind spec =
             False
 
 
-{-| Returns, for each global with a `$psplit` worker, the argument positions
-split as a container of `kind`: the positions a tracked value may be passed to
-whole without escaping. Globals with no such position are left out.
--}
-psplitAllowPositions : Mono.ContainerKind -> Dict.Dict Int Ctx.PsplitInfo -> Dict.Dict Int (Set.Set Int)
-psplitAllowPositions kind table =
-    Dict.foldl
-        (\sid info acc ->
-            let
-                positions =
-                    List.indexedMap Tuple.pair info.paramPlans
-                        |> List.filterMap
-                            (\( i, mPlan ) ->
-                                case mPlan of
-                                    Just plan ->
-                                        if specMatchesKind kind plan.spec then
-                                            Just i
-
-                                        else
-                                            Nothing
-
-                                    Nothing ->
-                                        Nothing
-                            )
-                        |> Set.fromList
-            in
-            if Set.isEmpty positions then
-                acc
-
-            else
-                Dict.insert sid positions acc
-        )
-        Dict.empty
-        table
-
-
 {-| Tells whether the type is a function type.
 -}
 isFunctionMonoType : Mono.MonoType -> Bool
@@ -7518,87 +7719,90 @@ isFunctionMonoType ty =
             False
 
 
-{-| Checks that `expr` uses the tracked names `s` only in admitted ways, for the
-escape walk of `tupleBinderPromotable`: `Nothing` when some use lets the value
-escape, and `Just` the tracked set otherwise.
+{-| Which whole uses of a value the escape walk (`walkPromo`) lets pass, besides an alias.
 
-The set grows only by an alias `let a = x` of a tracked `x`, and only the let's
-body sees the grown set. `tailSplitOk` and `callSplitOk` are the loop
-parameters and `$psplit` positions at which a tracked name may be passed
-whole. Inside a closure or a nested tail-recursive definition neither applies,
-because tail calls there belong to another loop; and a tracked name among a
-closure's parameters or capture names refuses the value.
+`kind` is the container the value is. An alias in `fwdRefd` is refused. `tailSplitOk`
+are the loop parameters, and with `callSplits` any argument position of a global may be,
+where the value is passed on whole. A position is not judged by the walk but returned,
+as one of the `SplitNeeds`.
 
 -}
-walkPromo : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> Mono.MonoExpr -> Maybe (Set.Set Name.Name)
-walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
+type alias EscapeRules =
+    { kind : Mono.ContainerKind
+    , fwdRefd : Set.Set Name.Name
+    , tailSplitOk : Set.Set Name.Name
+    , callSplits : Bool
+    }
+
+
+{-| Walks `expr` for the uses of the tracked names `s`, for the
+escape walk of `tupleBinderPromotable`: `Nothing` when it meets a use that is not
+admitted, and otherwise `needs` with what the uses ask of other functions added.
+
+An alias `let a = x` of a tracked `x` is tracked too, in the body of its let.
+Inside a closure or a nested tail-recursive definition a tracked name may not be
+passed whole at all, because tail calls there belong to another loop; and a tracked
+name among a closure's parameters or capture names refuses the value.
+
+-}
+walkPromo : EscapeRules -> Set.Set Name.Name -> Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromo rules s expr needs =
     case expr of
         Mono.MonoLiteral _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoUnit ->
-            Just s
+            Just needs
 
         Mono.MonoVarLocal x _ ->
             if Set.member x s then
                 Nothing
 
             else
-                Just s
+                Just needs
 
         Mono.MonoVarGlobal _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoVarKernel _ _ _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoAccessorValue _ _ _ ->
-            Just s
+            Just needs
 
         Mono.MonoList _ es _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s es
+            walkPromoAll rules s es needs
 
         Mono.MonoTupleCreate _ es _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (Mono.tupleToList es)
+            walkPromoAll rules s (Mono.tupleToList es) needs
 
         Mono.MonoRecordCreate fes _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second fes)
+            walkPromoAll rules s (List.map Tuple.second fes) needs
 
         Mono.MonoRecordAccess e _ _ ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s e
+            walkPromo rules s e needs
 
         Mono.MonoRecordUpdate base fes _ ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s base
-                |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second fes))
+            walkPromo rules s base needs
+                |> Maybe.andThen (walkPromoAll rules s (List.map Tuple.second fes))
 
         Mono.MonoDestruct (Mono.MonoDestructor bound path _) inner _ ->
-            if Set.member bound s then
-                Nothing
-
-            else if promoPathOk kind s path then
-                walkPromo kind fwdRefd tailSplitOk callSplitOk s inner
+            if not (Set.member bound s) && promoPathOk rules.kind s path then
+                walkPromo rules s inner needs
 
             else
                 Nothing
 
         Mono.MonoCase s1 s2 decider jumps _ ->
-            if Set.member s1 s then
+            if Set.member s1 s || (Set.member s2 s && not (deciderScrutineeOk rules.kind s decider)) then
                 Nothing
 
-            else if Set.member s2 s then
-                if deciderScrutineeOk kind s decider then
-                    walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider
-                        |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second jumps))
-
-                else
-                    Nothing
-
             else
-                walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider
-                    |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map Tuple.second jumps))
+                walkPromoDecider rules s decider needs
+                    |> Maybe.andThen (walkPromoAll rules s (List.map Tuple.second jumps))
 
         Mono.MonoIf branches final _ ->
-            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (final :: List.concatMap (\( c, b ) -> [ c, b ]) branches)
+            walkPromoAll rules s (final :: List.concatMap (\( c, b ) -> [ c, b ]) branches) needs
 
         Mono.MonoLet (Mono.MonoDef x rhs) inner _ ->
             if Set.member x s then
@@ -7608,71 +7812,49 @@ walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
                 case rhs of
                     Mono.MonoVarLocal y _ ->
                         if Set.member y s then
-                            if Set.member x fwdRefd then
+                            if Set.member x rules.fwdRefd then
                                 Nothing
 
                             else
-                                walkPromo kind fwdRefd tailSplitOk callSplitOk (Set.insert x s) inner
+                                walkPromo rules (Set.insert x s) inner needs
 
                         else
-                            walkPromo kind fwdRefd tailSplitOk callSplitOk s inner
+                            walkPromo rules s inner needs
 
                     _ ->
-                        walkPromo kind fwdRefd tailSplitOk callSplitOk s rhs
-                            |> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s inner)
+                        walkPromo rules s rhs needs
+                            |> Maybe.andThen (walkPromo rules s inner)
 
         Mono.MonoLet (Mono.MonoTailDef x params rhs) inner _ ->
             if Set.member x s || List.any (\( p, _ ) -> Set.member p s) params then
                 Nothing
 
             else
-                walkPromo kind fwdRefd Set.empty Dict.empty s rhs
-                    |> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s inner)
+                walkPromo { rules | tailSplitOk = Set.empty, callSplits = False } s rhs needs
+                    |> Maybe.andThen (walkPromo rules s inner)
 
         Mono.MonoCall _ f args _ _ ->
             -- If the call is not redirected to the worker after all, the
             -- aggregate is put on the heap at the call (eco.to_heap).
-            case f of
-                Mono.MonoVarGlobal _ calleeSid _ ->
-                    case Dict.get calleeSid callSplitOk of
-                        Just okPositions ->
-                            let
-                                argOk ( i, argE ) =
-                                    case argE of
-                                        Mono.MonoVarLocal v _ ->
-                                            not (Set.member v s) || Set.member i okPositions
-
-                                        _ ->
-                                            walkPromo kind fwdRefd tailSplitOk callSplitOk s argE /= Nothing
-                            in
-                            if List.all argOk (List.indexedMap Tuple.pair args) then
-                                Just s
-
-                            else
-                                Nothing
-
-                        Nothing ->
-                            walkPromoAll kind fwdRefd tailSplitOk callSplitOk s args
+            case ( f, rules.callSplits ) of
+                ( Mono.MonoVarGlobal _ calleeSid _, True ) ->
+                    walkPromoArgs rules s calleeSid 0 args needs
 
                 _ ->
-                    walkPromo kind fwdRefd tailSplitOk callSplitOk s f
-                        |> Maybe.andThen (\_ -> walkPromoAll kind fwdRefd tailSplitOk callSplitOk s args)
+                    walkPromo rules s f needs
+                        |> Maybe.andThen (walkPromoAll rules s args)
 
         Mono.MonoTailCall _ args _ ->
             let
-                argOk ( pName, argE ) =
-                    case argE of
-                        Mono.MonoVarLocal v _ ->
-                            not (Set.member v s) || Set.member pName tailSplitOk
+                step : ( Name.Name, Mono.MonoExpr ) -> Maybe SplitNeeds -> Maybe SplitNeeds
+                step ( pName, argE ) acc =
+                    if Set.member pName rules.tailSplitOk && isTracked s argE then
+                        acc
 
-                        _ ->
-                            walkPromo kind fwdRefd tailSplitOk callSplitOk s argE /= Nothing
+                    else
+                        Maybe.andThen (walkPromo rules s argE) acc
             in
-            if List.all argOk args then
-                Just s
-
-            else
-                Nothing
+            List.foldl step (Just needs) args
 
         Mono.MonoClosure info inner _ ->
             if
@@ -7682,19 +7864,60 @@ walkPromo kind fwdRefd tailSplitOk callSplitOk s expr =
                 Nothing
 
             else
-                walkPromoAll kind fwdRefd tailSplitOk callSplitOk s (List.map (\( _, e, _ ) -> e) info.captures)
-                    |> Maybe.andThen (\_ -> walkPromo kind fwdRefd Set.empty Dict.empty s inner)
+                walkPromoAll rules s (List.map (\( _, e, _ ) -> e) info.captures) needs
+                    |> Maybe.andThen (walkPromo { rules | tailSplitOk = Set.empty, callSplits = False } s inner)
+
+
+{-| Tells whether an expression is one of the tracked names `s`.
+-}
+isTracked : Set.Set Name.Name -> Mono.MonoExpr -> Bool
+isTracked s expr =
+    case expr of
+        Mono.MonoVarLocal v _ ->
+            Set.member v s
+
+        _ ->
+            False
 
 
 {-| Runs `walkPromo` on each of `es` with the same tracked set, stopping at the
 first that refuses.
 -}
-walkPromoAll : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> List Mono.MonoExpr -> Maybe (Set.Set Name.Name)
-walkPromoAll kind fwdRefd tailSplitOk callSplitOk s es =
-    List.foldl
-        (\e acc -> Maybe.andThen (\_ -> walkPromo kind fwdRefd tailSplitOk callSplitOk s e) acc)
-        (Just s)
-        es
+walkPromoAll : EscapeRules -> Set.Set Name.Name -> List Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromoAll rules s es needs =
+    case es of
+        [] ->
+            Just needs
+
+        e :: rest ->
+            case walkPromo rules s e needs of
+                Just needs1 ->
+                    walkPromoAll rules s rest needs1
+
+                Nothing ->
+                    Nothing
+
+
+{-| Runs `walkPromo` on the arguments of a call of the global `callee`, `position` being
+that of the first of them. A tracked name passed whole is a need, not a refusal.
+-}
+walkPromoArgs : EscapeRules -> Set.Set Name.Name -> Int -> Int -> List Mono.MonoExpr -> SplitNeeds -> Maybe SplitNeeds
+walkPromoArgs rules s callee position args needs =
+    case args of
+        [] ->
+            Just needs
+
+        arg :: rest ->
+            if isTracked s arg then
+                walkPromoArgs rules s callee (position + 1) rest (Set.insert ( callee, position ) needs)
+
+            else
+                case walkPromo rules s arg needs of
+                    Just needs1 ->
+                        walkPromoArgs rules s callee (position + 1) rest needs1
+
+                    Nothing ->
+                        Nothing
 
 
 {-| Tells whether a decision tree reaches the tracked names `s` only through
@@ -7749,25 +7972,25 @@ dtProjectingPathOk kind s path =
 {-| Runs `walkPromo` on every inline leaf of a decision tree. A leaf that jumps
 to a shared branch is checked with the case's branches instead.
 -}
-walkPromoDecider : Mono.ContainerKind -> Set.Set Name.Name -> Set.Set Name.Name -> Dict.Dict Int (Set.Set Int) -> Set.Set Name.Name -> Mono.Decider Mono.MonoChoice -> Maybe (Set.Set Name.Name)
-walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s decider =
+walkPromoDecider : EscapeRules -> Set.Set Name.Name -> Mono.Decider Mono.MonoChoice -> SplitNeeds -> Maybe SplitNeeds
+walkPromoDecider rules s decider needs =
     case decider of
         Mono.Leaf (Mono.Inline e) ->
-            walkPromo kind fwdRefd tailSplitOk callSplitOk s e
+            walkPromo rules s e needs
 
         Mono.Leaf (Mono.Jump _) ->
-            Just s
+            Just needs
 
         Mono.Chain _ success failure ->
-            walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s success
-                |> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s failure)
+            walkPromoDecider rules s success needs
+                |> Maybe.andThen (walkPromoDecider rules s failure)
 
         Mono.FanOut _ edges fallback ->
             List.foldl
-                (\( _, d ) acc -> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s d) acc)
-                (Just s)
+                (\( _, d ) acc -> Maybe.andThen (walkPromoDecider rules s d) acc)
+                (Just needs)
                 (NE.toList edges)
-                |> Maybe.andThen (\_ -> walkPromoDecider kind fwdRefd tailSplitOk callSplitOk s fallback)
+                |> Maybe.andThen (walkPromoDecider rules s fallback)
 
 
 {-| Tells whether a destructuring path reaches a tracked root only through a
@@ -7910,9 +8133,9 @@ generateCustomCreateHeap ctx shape args =
 
 
 {-| Generates a call of the constructor `shape`, of declaration index `index`,
-of a tagged union (HEAP_086): a `Bare` constructor's one field, tagged with
-`eco.tag_word`, allocating nothing; a `Boxed` one's `eco.construct.custom`,
-tagged when `index` is not 0.
+of a tagged union. A `Bare` constructor's value is its one field, and allocates no
+object of its own. A `Boxed` one's is an `eco.construct.custom`. Either is tagged with
+`eco.tag_word` when `index` is not 0.
 -}
 generateTaggedCreate : Ctx.Context -> Mono.CtorShape -> List Mono.MonoExpr -> Int -> Mono.TagForm -> ExprResult
 generateTaggedCreate ctx shape args index form =
@@ -8047,8 +8270,7 @@ decodeCharLiteral value =
 
 
 {-| Returns a record type's fields by name. Record creation, access and
-update are typed by an `MRecord` (MONO\_001), so any other type crashes the
-compile.
+update should be typed by an `MRecord`, so any other type crashes the compiler.
 -}
 getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
@@ -8073,14 +8295,12 @@ pairsToSparseArray pairs =
     List.foldl (\( i, v ) arr -> Array.set i (Just v) arr) (Array.repeat (maxIdx + 1) Nothing) pairs
 
 
-{-| A call of a Dynamic kernel that takes its use type's id (`from`, `witnessFor`;
-plans/dynamic.md): the one Elm argument `valueVar`, then the id of `printType`,
-which `Compiler.Monomorphize.DynamicTypes` always sets (CGEN row on Dynamic type
-ids), calling `symbol`. An Int, Float or Char value given to `from` is passed raw
-to its `_Int`, `_Float` or `_Char` variant, which keeps it raw in the Dynamic
-(plans/primitive-boxing-elimination.md step 6e, CGEN\_100); any other value is
-boxed if it isn't already. The type is registered in `ctx1`'s type table, and
-the returned context carries it.
+{-| Generates a call of a Dynamic kernel that takes the id of a type (`from`,
+`witnessFor`), calling `symbol` with the one Elm argument `valueVar` and then the
+id of `printType`, which `Compiler.Monomorphize.DynamicTypes` records on the
+call. For `from`, an Int, Float or Char is passed unboxed to the variant of `symbol` with
+the suffix `_Int`, `_Float` or `_Char`; any other value is boxed if it isn't already.
+The type is registered in the type table of the returned context.
 -}
 generateDynamicTypedCall : Ctx.Context -> List MlirOp -> String -> Maybe Mono.MonoType -> String -> MlirType -> ExprResult
 generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
@@ -8121,7 +8341,7 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
             Ctx.freshVar ctx1c
 
         ( ctx2b, typeIdOp ) =
-            Ops.arithConstantInt ctx2a typeIdVar typeId
+            Ops.arithConstantTypeId ctx2a typeIdVar typeId
 
         ( resultVar, ctx2c ) =
             Ctx.freshVar ctx2b
@@ -8142,8 +8362,9 @@ generateDynamicTypedCall ctx1 argOps symbol printType valueVar valueType =
     }
 
 
-{-| Returns the variant suffix for a value of MLIR type `t` passed raw: `"_Int"` for `i64`, `"_Float"` for
-`f64`, `"_Char"` for `i32`, and `Nothing` for any other type (a Bool's `i1` is boxed, a constant word).
+{-| Returns the variant suffix for a value of MLIR type `t` passed unboxed:
+`"_Int"` for `i64`, `"_Float"` for `f64`, `"_Char"` for `i32`, and `Nothing` for
+any other type, `i1` included.
 -}
 rawPrimitiveSuffix : MlirType -> Maybe String
 rawPrimitiveSuffix t =
@@ -8161,8 +8382,8 @@ rawPrimitiveSuffix t =
             Nothing
 
 
-{-| Boxes `valueVar` of MLIR type `valueType` with `eco.box` unless it is already an `!eco.value`; returns the
-ops, the boxed variable and the context.
+{-| Boxes `valueVar` of MLIR type `valueType` with `eco.box` unless it is already
+an `!eco.value`. Returns the ops, the boxed variable and the context.
 -}
 boxIfUnboxed : Ctx.Context -> String -> MlirType -> ( List MlirOp, String, Ctx.Context )
 boxIfUnboxed ctx valueVar valueType =
@@ -8187,10 +8408,10 @@ boxIfUnboxed ctx valueVar valueType =
         ( [ boxOp ], boxVar, ctx__ )
 
 
-{-| Emits `eco.hash` of `valueVar` (SSA type `valueType`, Elm value `valueExpr`), after `argOps`. The
-`kind` says how the operand is held: `int`, `float`, `char` and `bool` for an unboxed primitive,
-`string` for a String, and `value` for anything else, boxed first if it is an SSA aggregate. A tuple or
-record is hashed by a typed chain instead (`generateTypedHash`).
+{-| Generates the value hash of `valueVar` (SSA type `valueType`, Elm value
+`valueExpr`), after `argOps`. A tuple, or a record with fields, is hashed field by
+field (`generateTypedHash`) when its `HashPlan` has at most 64 nodes. Any other
+value, or a bigger one, is hashed by one `eco.hash` op (`generateHashOpWhole`).
 -}
 generateHashOp : Ctx.Context -> List MlirOp -> Mono.MonoExpr -> String -> MlirType -> ExprResult
 generateHashOp ctx argOps valueExpr valueVar valueType =
@@ -8209,7 +8430,7 @@ generateHashOp ctx argOps valueExpr valueVar valueType =
                 _ ->
                     False
     in
-    -- an unboxed primitive, or a plan too big to unroll, is hashed whole
+    -- An unboxed primitive, or a plan too big to unroll, is hashed whole.
     if unrolled && not (List.member valueType [ I64, F64, I32, I1 ]) && hashPlanSize plan <= 64 then
         generateTypedHash ctx argOps valueExpr valueVar valueType plan
 
@@ -8217,11 +8438,15 @@ generateHashOp ctx argOps valueExpr valueVar valueType =
         generateHashOpWhole ctx argOps valueExpr valueVar valueType
 
 
-{-| `Hash.hashed (Ctor ...)` when `argOps` end in the `eco.construct.custom` that builds `valueVar`
-(possibly tagged by an `eco.tag_word`, HEAP_086): the construct gets `hash_slot` (HEAP_090), and an
-`eco.hashed.view` of the constructed word follows it (HEAP_091, CGEN_097), storing 0, so the slot is
-filled the first time the hash is read. Nothing allocates between the construct and the view.
-`Nothing` when `argOps` end otherwise.
+{-| Generates `Hash.hashed (Ctor ...)` when `argOps` end in the
+`eco.construct.custom` that builds `valueVar`, possibly tagged by an
+`eco.tag_word`, and returns `Nothing` when they end otherwise.
+
+The construct is given a slot for its own hash (`hash_slot`), and an
+`eco.hashed.view` of the constructed word follows it. The view is the `Hashed`,
+so no wrapper is allocated. It stores 0 in the slot, which is filled the first
+time the hash is read. Nothing allocates between the construct and the view.
+
 -}
 generateHashedConstruct : Ctx.Context -> List MlirOp -> String -> Maybe ExprResult
 generateHashedConstruct ctx argOps valueVar =
@@ -8295,18 +8520,24 @@ generateHashedConstruct ctx argOps valueVar =
             Nothing
 
 
-{-| How a typed chain hashes a value of a given type, in the order the runtime walker visits it
-(plans/seq-data-structures-performance.md D2, design_docs/theory/runtime/value-hash.md):
+{-| How a typed chain hashes a value of a given type. A chain does what the
+runtime's walker (ValueHash.cpp) does for the value, in the same order.
 
-  - `HashPrim kind mlirType`: an Int, Float or Char (by its ABI type), a Bool (`boolword`, its True or
-    False constant word) or a String, mixed by one `eco.hash.mix` of that kind;
-  - `HashTuple` / `HashRecord`: the fields, each with its path from the value, a record's in heap slot
-    order; unrolled inline;
-  - `HashHashed`: an eco/system `Hash.Hashed` (HEAP_089), its stored hash loaded inline: on its own
-    the hash itself, in a chain the walker's `kHashed` marker and then the hash (`eco.hash.mix` of kind
-    `hashed`);
-  - `HashWalk`: anything else (a list, a custom type in any representation, unit, a function), read as
-    its boxed word and handed to the walker resumed from the chain's state (`eco.hash.walk`).
+`HashPrim kind mlirType` is an Int, Float or Char, a Bool (kind `boolword`, its
+True or False constant word) or a String, mixed in by one `eco.hash.mix` of that
+kind.
+
+`HashTuple` is a tuple, with a way to get from the path of the tuple to that of
+each element, and the element's plan. Its elements are hashed inline.
+
+`HashRecord` is a record with fields, as `HashTuple`, in heap slot order.
+
+`HashHashed` is a `Hash.Hashed` of eco/system. Its stored hash is mixed in, and
+the value it holds is not walked.
+
+`HashWalk` is a value of any other type, such as a list or a custom type. It is
+read as a boxed word and handed to the walker, which goes on from the chain's
+state (`eco.hash.walk`).
 
 -}
 type HashPlan
@@ -8317,7 +8548,7 @@ type HashPlan
     | HashWalk
 
 
-{-| The `HashPlan` of a value of type `monoType`.
+{-| Returns the `HashPlan` of a value of type `monoType`.
 -}
 hashPlanFor : Mono.MonoType -> HashPlan
 hashPlanFor monoType =
@@ -8378,14 +8609,15 @@ hashPlanFor monoType =
                     HashWalk
 
 
-{-| eco/system's `Hash`, the home of `Hashed`.
+{-| The module `Hash` of eco/system, the home of `Hashed`.
 -}
 hashModule : ModuleName.Canonical
 hashModule =
     ModuleName.Canonical Pkg.ecoSystem "Hash"
 
 
-{-| The number of nodes of a plan, which bounds the code a typed chain emits.
+{-| Returns the number of nodes of a plan, which bounds the code a typed chain
+emits.
 -}
 hashPlanSize : HashPlan -> Int
 hashPlanSize plan =
@@ -8400,21 +8632,28 @@ hashPlanSize plan =
             1
 
 
-{-| The runtime walker's bounds (`kMaxDepth`, `kMaxItems` in ValueHash.cpp).
+{-| The nesting depth at which the value hash stops looking into tuples and
+records. It must equal `kMaxDepth` in ValueHash.cpp, so that a typed chain gives
+the number the runtime's walker gives.
 -}
 hashMaxDepth : Int
 hashMaxDepth =
     16
 
 
+{-| The item budget a value hash starts with: how many record fields, list
+elements and the like it looks at before it stops. It must equal `kMaxItems` in
+ValueHash.cpp, for the same reason as `hashMaxDepth`.
+-}
 hashMaxItems : Int
 hashMaxItems =
     256
 
 
-{-| Emits the hash of a tuple or record per its `HashPlan`: from the FNV offset basis and the walker's
-item budget, the chain of `hashNodeOps`, then `eco.hash.finish`. It gives the number the runtime walker
-gives for the value, bounds included (D2's identity tests check it).
+{-| Generates the hash of a tuple or record by its `HashPlan`: from the walker's
+start state and item budget, the chain of `hashNodeOps`, then `eco.hash.finish`.
+It is meant to give the number the runtime's walker gives for the value, bounds
+included.
 -}
 generateTypedHash : Ctx.Context -> List MlirOp -> Mono.MonoExpr -> String -> MlirType -> HashPlan -> ExprResult
 generateTypedHash ctx argOps valueExpr valueVar valueType plan =
@@ -8460,13 +8699,17 @@ generateTypedHash ctx argOps valueExpr valueVar valueType plan =
     }
 
 
-{-| Emits the walker's step for the value at `path` (read with the pattern-matching path code) at
-nesting `depth`, from the state `( h, items )` (both `i64`), and returns the ops and the new state.
-As in the walker: an Int, Float, Char, Bool or String is mixed whatever the bounds; a tuple or record
-is skipped at `hashMaxDepth` or deeper (statically) and when no items are left (an `arith.select`
-keeps the old state); its marker comes first, a record's fields each need an item left and use one
-up, a tuple's fields use none, and every field is one level deeper; anything else is
-`eco.hash.walk`.
+{-| Generates the walker's step for the value at `path` (read with the
+pattern-matching path code) at nesting `depth`, from the state `( h, items )`
+(both `i64`), and returns the ops and the new state.
+
+As in the walker, an Int, Float, Char, Bool, String or `Hashed` is mixed in
+whatever the bounds. A tuple or record is skipped at `hashMaxDepth` or deeper,
+which is known here, and when no items are left, for which an `arith.select`
+keeps the old state. Its marker comes first. A record's fields each need an item
+left and use one up, a tuple's use none, and the fields are one level deeper.
+Anything else is an `eco.hash.walk`.
+
 -}
 hashNodeOps : Ctx.Context -> Mono.MonoPath -> HashPlan -> Int -> ( String, String ) -> ( List MlirOp, ( String, String ), Ctx.Context )
 hashNodeOps ctx path plan depth ( h, items ) =
@@ -8523,7 +8766,8 @@ hashNodeOps ctx path plan depth ( h, items ) =
             hashAggregateOps ctx path 11 True fields depth ( h, items )
 
 
-{-| The step for a tuple (`marker` 7, `counted` False) or a record (11, True); see `hashNodeOps`.
+{-| Generates the step for a tuple (`marker` 7, `counted` False) or a record
+(`marker` 11, `counted` True), as `hashNodeOps` describes.
 -}
 hashAggregateOps : Ctx.Context -> Mono.MonoPath -> Int -> Bool -> List ( Mono.MonoPath -> Mono.MonoPath, HashPlan ) -> Int -> ( String, String ) -> ( List MlirOp, ( String, String ), Ctx.Context )
 hashAggregateOps ctx path marker counted fields depth ( h, items ) =
@@ -8561,8 +8805,8 @@ hashAggregateOps ctx path marker counted fields depth ( h, items ) =
         ( fieldOps ++ outerOps, out, ctx3 )
 
 
-{-| Selects, by `itemsBefore > 0`, the state `( hNew, itemsNew )` (with one item used up when `consume`)
-or the state `( hOld, itemsOld )`.
+{-| Selects, by `itemsBefore > 0`, the state `( hNew, itemsNew )` (with one item
+used up when `consume`) or the state `( hOld, itemsOld )`.
 -}
 hashGateOps : Ctx.Context -> String -> ( String, String, Bool ) -> ( String, String ) -> ( List MlirOp, ( String, String ), Ctx.Context )
 hashGateOps ctx itemsBefore ( hNew, itemsNew, consume ) ( hOld, itemsOld ) =
@@ -8626,7 +8870,9 @@ hashGateOps ctx itemsBefore ( hNew, itemsNew, consume ) ( hOld, itemsOld ) =
     ( [ zeroOp, condOp ] ++ usedOps ++ [ hSel, itSel ], ( hVar, itVar ), ctx7 )
 
 
-{-| An `eco.hash.mix` of `operand` (of type `operandType`) of kind `kind` into the state `state`.
+{-| Builds an `eco.hash.mix` of `operand` (of type `operandType`) of kind `kind`
+into the state `state`. Returns the op, the variable of the new state and the
+context.
 -}
 hashMixOp : Ctx.Context -> String -> String -> MlirType -> String -> List ( String, MlirAttr ) -> ( MlirOp, String, Ctx.Context )
 hashMixOp ctx state operand operandType kind extraAttrs =
@@ -8651,8 +8897,10 @@ hashMixOp ctx state operand operandType kind extraAttrs =
     ( op, resVar, ctxB )
 
 
-{-| `eco.hash` of the whole value: inline for an Int, Float, Char or Bool and a `Hash.Hashed`, the
-runtime otherwise.
+{-| Generates one `eco.hash` of the whole value, after `argOps`. Its `kind` says
+how the operand is held: `int`, `float`, `char` or `bool` for an unboxed
+primitive, `string` for a String, `hashed` for a `Hash.Hashed`, and `value` for
+anything else.
 -}
 generateHashOpWhole : Ctx.Context -> List MlirOp -> Mono.MonoExpr -> String -> MlirType -> ExprResult
 generateHashOpWhole ctx argOps valueExpr valueVar valueType =
@@ -8740,28 +8988,29 @@ generateHashOpWhole ctx argOps valueExpr valueVar valueType =
 -- ====== JSARRAY SPAN TEMPLATES ======
 
 
-{-| The template for a saturated call of a kernel `name` (module `home`) that
-calls back into Elm, or `Nothing` to call the kernel: one of the callback ops,
-which `EcoSpanTemplate` expands into a loop over the array or String. JsArray's
-`map`, `indexedMap`, `initialize`, `foldl` and `foldr` (plans/eco-span-03-jsarray.md,
-under `arrayTemplates`); String's `foldl`, `foldr`, `any`, `all`, `map` and
-`filter`, and elm/parser's `isSubChar` (plans/eco-span-04-string.md P4). `args`
-are the call's arguments in the
-kernel's order, already generated as `argsWithTypes` after `argOps`. The op is
-the kernel's own: `eco.array.map`, `indexed_map`, `initialize`, `foldl` or `foldr`.
+{-| Generates a saturated call of the function `home.name` as one op that stands for the
+whole call, the callback's calls included. Returns `Nothing` when the call is to be
+generated in another way. `args` are the call's arguments
+in the kernel's order, already generated as `argsWithTypes` after `argOps`.
 
-The op takes the closure, then its other operands (the array for `map`; the
-offset and the array for `indexedMap`; the size and the offset for
-`initialize`; the accumulator and the array for `foldl` and `foldr`), then the
-callee's captures. With a `callbackStamp`, the callee is named in `callee` and
-its captures are projected out of the closure here, once; without one the
-expansion applies the closure. `elem_kind` and `result_kind` are the slot kinds
-of the element read and of the callback's result, those of their ABI types.
+These kernels have such an op, while the setting named is on:
 
-Nothing is emitted for JsArray while `arrayTemplates` is off, for String and
-elm/parser while `Config.stringTemplatesOn` is off (by default it follows
-`spanIntrinsics`), or when the callback's type
-does not take the kernel's number of arguments in its stages.
+  - `map`, `indexedMap`, `initialize`, `foldl` and `foldr` of JsArray, under
+    `arrayTemplates`.
+  - `foldl`, `foldr`, `any`, `all`, `map` and `filter` of String, and `isSubChar`
+    of elm/parser's Parser, under `Config.stringTemplatesOn`.
+  - `map2` to `map5` and `sortWith` of List, under `list.chunks`.
+
+The op takes the closure, then the kernel's other operands, then what the closure
+holds: its captures, or the arguments of a partial application. Those are
+projected out of the closure here, once, when the call has a `callbackStamp`,
+which also names the function in the attribute `callee`. Without a stamp the
+closure is applied.
+
+The result is also `Nothing` when a container operand's type has a type variable in
+it, or when the callback's type does not take the number of arguments the kernel
+passes in whole stages.
+
 -}
 generateArrayTemplate : Ctx.Context -> List MlirOp -> String -> String -> List Mono.MonoExpr -> List ( String, MlirType ) -> Mono.MonoType -> Mono.CallInfo -> Maybe ExprResult
 generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInfo =
@@ -8795,7 +9044,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                 , result = result
                 }
 
-        -- List.map2-map5 (plans/eco-span-05): the lists, each element's kind in `in_kinds`.
+        -- List.map2-map5: the lists, each element's kind in `in_kinds`.
         list opName cb lists =
             Just
                 { opName = opName
@@ -8872,7 +9121,7 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
                     ( "map5", cb :: ((_ :: _ :: _ :: _ :: _ :: []) as lists) ) ->
                         list "eco.list.map5" cb lists
 
-                    -- plans/eco-span-06 D3: the comparator takes two elements of the one list, so
+                    -- The comparator takes two elements of the one list, so
                     -- in_kinds (from its parameters) holds the element kind twice.
                     ( "sortWith", [ cb, xs ] ) ->
                         Just
@@ -8917,8 +9166,9 @@ generateArrayTemplate ctx argOps home name args argsWithTypes resultType callInf
             )
 
 
-{-| The parameter types and the result of a callback of type `t` applied to `n`
-arguments across its stages, or `Nothing` when its stages take fewer.
+{-| Returns the parameter types and the result of a callback of type `t` applied
+to `n` arguments across its stages, or `Nothing` when no stage ends at exactly
+`n` arguments.
 -}
 peelCallbackParams : Int -> Mono.MonoType -> Maybe ( List Mono.MonoType, Mono.MonoType )
 peelCallbackParams n t =
@@ -8943,9 +9193,15 @@ peelCallbackParams n t =
                 Nothing
 
 
-{-| The result of a callback op: the callback's own result type (a fold, whose
-result is its accumulator), an `!eco.value` (an array, a String or a boxed Bool),
-or an `i64` (`parser.is_sub_char`).
+{-| What a callback op returns.
+
+`FromCallback` is a value of the callback's own result type, for a fold, whose
+result is its accumulator.
+
+`Boxed` is an `!eco.value`: an array, a list, a String or a boxed Bool.
+
+`RawInt` is an `i64`, for `eco.parser.is_sub_char`.
+
 -}
 type TemplateResult
     = FromCallback
@@ -8953,8 +9209,8 @@ type TemplateResult
     | RawInt
 
 
-{-| Emits the callback op for `generateArrayTemplate` (JsArray, String, Parser),
-given the callback's parameter types `params` and result `ret`.
+{-| Generates the callback op `sh` describes, for `generateArrayTemplate`, given
+the callback's parameter types `params` and result `ret`.
 -}
 generateArrayTemplateOp :
     Ctx.Context
@@ -8978,8 +9234,8 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
         ( callbackVar, _ ) =
             Tuple.second sh.callback
 
-        -- Each other operand in the ABI type of its Elm type (an Int as i64, an
-        -- accumulator as monoTypeToAbi of its type); the array is an !eco.value.
+        -- An Int operand or an accumulator is passed in its ABI type, and a
+        -- container as an !eco.value.
         ( coerceOpsRev, operandsRev, ctx1 ) =
             List.foldl
                 (\( ( _, ( var, ty ) ), wanted ) ( accOps, accVars, c ) ->

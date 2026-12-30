@@ -1,9 +1,15 @@
 port module ElmBench exposing (main)
 
-{-| The workloads for the official Elm compiler, which cannot build `Bench.elm` (an eco/system
-program). `run.mjs` sends `{ name, size }` on `toBench`; the worker runs that workload's `bench`
-and sends back on `fromBench` whether its check passed (`null` for an unknown name). The names
-are those of `Bench.elm`.
+{-| Runs benchmark workloads as compiled by the official Elm compiler. That compiler cannot build
+`Bench`, the program that runs them for eco, because `Bench` uses eco/system.
+
+A workload is a function that does its work at a given size and returns whether its check passed.
+This program is a worker without a user interface: a request names a workload and a size, and the
+answer is the result of that one run. It does no timing.
+
+The names used here name the same workloads in `Bench`, which also has workloads that are not here.
+
+Build it from this file's directory with
 
     elm make ElmBench.elm --optimize --output=../build/elm-bench.js
 
@@ -86,12 +92,19 @@ import Utf8Bytes
 import WordFreq
 
 
+{-| Creates a subscription to the requests to run a workload.
+-}
 port toBench : ({ name : String, size : Int } -> msg) -> Sub msg
 
 
+{-| Sends the answer to a request: whether the check of the workload passed, or `Nothing`, which
+arrives as `null`, for an unknown name.
+-}
 port fromBench : Maybe Bool -> Cmd msg
 
 
+{-| Returns the workload called `name`, if there is one.
+-}
 bench : String -> Maybe (Int -> Bool)
 bench name =
     case name of
@@ -516,6 +529,9 @@ bench name =
             Nothing
 
 
+{-| The worker. It keeps no state, and it runs the workload in the same update that receives the
+request.
+-}
 main : Program () () { name : String, size : Int }
 main =
     Platform.worker

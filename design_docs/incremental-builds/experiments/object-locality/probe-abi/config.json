@@ -1,0 +1,1 @@
+{ "inline": { "whitelist": ["Lib.runAll", "Lib.sumAll"] } }

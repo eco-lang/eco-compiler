@@ -1,12 +1,17 @@
 module CharCaseGcLeafTest exposing (main)
 
-{-| `Char.toUpper` and `Char.toLower` on a Char that is not a literal compile to an inline ASCII case and a call of
-the kernel for other code points. That kernel maps one scalar to another through a static table and never
-allocates, so its declaration is a gc-leaf (`eco.gc_leaf`), and the wrapper around the call needs no statepoint
-(plans/native-perf-gaps-from-jvm-study.md P2.1). Before, the call was registered without reading the kernel facts
-table, so the declaration was never a gc-leaf.
+{-| `Char.toUpper` and `Char.toLower` map ASCII, Latin-1 and Greek letters, and a letter outside the
+Basic Multilingual Plane, to their simple case mappings.
 
-The results check the case mappings themselves, on ASCII, Latin-1, Greek and an astral code point.
+The final sigma `ς` becomes `Σ` in upper case, and lower-casing that gives `σ`, not `ς`.
+
+
+## eco
+
+An ASCII Char is mapped inline, and the kernel is called for any other. That kernel function looks
+the Char up in a static table and does not allocate, so no garbage collection can happen during the
+call. The CHECK-MLIR lines assert that both kernel declarations say so with `eco.gc_leaf`, which
+spares the call the bookkeeping that a possible collection needs.
 
 -}
 

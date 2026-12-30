@@ -21,8 +21,8 @@ using JsonTape::Type;
 
 namespace {
 
-// Reads the object at `index` as a map from names to strings into `out`. Returns false when it is not an
-// object of strings.
+/// Adds the members of the object at `index` to `out`, which maps their names to their text. Returns false if `index`
+/// is `kNone` or not an object, or if a member is not a string. The members that are strings are added even then.
 bool readStringMap(const Document& doc, uint32_t index, std::map<std::string, std::string>& out) {
     if (index == kNone || doc.at(index).type != Type::Object) {
         return false;
@@ -38,8 +38,8 @@ bool readStringMap(const Document& doc, uint32_t index, std::map<std::string, st
     return ok;
 }
 
-// Reads the string member `name` of the object `obj` into `out`. Returns false when it is missing or not a
-// string.
+/// Sets `out` to the text of the member `name` of the object `obj`. Returns false, leaving `out` unchanged, if there is
+/// no such member or it is not a string.
 bool readString(const Document& doc, const Node& obj, const char* name, std::string& out) {
     const uint32_t index = doc.member(obj, name);
     if (index == kNone || doc.at(index).type != Type::String) {
@@ -49,7 +49,7 @@ bool readString(const Document& doc, const Node& obj, const char* name, std::str
     return true;
 }
 
-// Writes `pins` as the members of an object under `key`.
+/// Writes the member `key`, whose value is an object that maps each package in `pins` to its version.
 void writePins(JsonWriter& w, const char* key, const std::map<std::string, std::string>& pins) {
     w.key(key).beginObject();
     for (const auto& [name, version] : pins) {
@@ -58,7 +58,8 @@ void writePins(JsonWriter& w, const char* key, const std::map<std::string, std::
     w.end();
 }
 
-// Writes a whole application `elm.json` with the given source directories and dependency sets.
+/// Returns the text of an application's `elm.json` with the given source directories, Elm version and ordinary
+/// dependencies, and no test dependencies. It is indented by four spaces and ends in a newline.
 std::string writeAppElmJson(const std::vector<std::string>& sourceDirectories, const std::string& elmVersion,
                             const std::map<std::string, std::string>& direct,
                             const std::map<std::string, std::string>& indirect) {
@@ -85,7 +86,8 @@ std::string writeAppElmJson(const std::vector<std::string>& sourceDirectories, c
     return text;
 }
 
-// Returns `path` with `.` and `..` removed and in generic form.
+/// Returns `path` with `.` and `..` resolved in its text, as far as that is possible. The file system is not consulted.
+/// The result can end in a slash.
 fs::path normal(const fs::path& path) {
     return path.lexically_normal();
 }
@@ -335,9 +337,6 @@ std::string generatedAppElmJson(const ElmJson& project, const std::vector<std::s
 }
 
 std::string scratchElmJson() {
-    // eco refuses an application without elm/json ("It helps me handle flags and ports"), so the scratch
-    // application starts with elm/core and elm/json at versions every package range written for Elm 0.19
-    // accepts in practice; `checkPins` catches a package whose range does not.
     return writeAppElmJson({"src"}, "0.19.1", {{"elm/core", "1.0.5"}, {"elm/json", "1.1.3"}}, {});
 }
 

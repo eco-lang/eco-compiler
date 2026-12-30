@@ -106,6 +106,15 @@ goes the other way. In an embedded program the graph is known from load time, so
 and the type functions work before `eco_app_start`. Type ids belong to one build of the program,
 so an owned value means something only in the process that made it.
 
+The library carries its type information in `__eco_program_info`, which has one of two versions.
+Version 1 points at a packed type graph, for a program built with the default type table.
+Version 2 is `{ 2, root count, roots, flags descriptor }`, for a program built with
+`names.typeDescs` on, where each type is a descriptor named by its key. The library tells the two
+apart by the first word. For version 2 it registers the descriptors when it is loaded. That
+numbers them in key order and gives the same graph and the same `eco_type_*` answers as version 1
+for the same program. Nothing a host sees changes: type ids are still dense, still per build and
+per process, and a host should name types by `eco_type_print`, never by a remembered id.
+
 ## Reading outgoing values
 
 A subscriber gets a cursor at the payload. In C, the read functions return the value, or 0, NULL

@@ -1,0 +1,12 @@
+diff -ruN a/Compiler/Monomorphize/Prune.elm b/Compiler/Monomorphize/Prune.elm
+--- a/Compiler/Monomorphize/Prune.elm	2026-12-22 00:22:05.512475331 +0000
++++ b/Compiler/Monomorphize/Prune.elm	2026-12-22 00:22:05.528476376 +0000
+@@ -285,7 +285,7 @@
+             else
+                 node
+     in
+-    pruneUnreachableWith record.callEdges
++    pruneUnreachableWith (Array.map (\edges -> edges) record.callEdges)
+         { node = closeNode
+         , tipe = closeType
+         , hasResidual = hasResidualType

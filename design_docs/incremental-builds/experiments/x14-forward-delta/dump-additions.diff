@@ -1,0 +1,341 @@
+diff -ru project/src/Builder/Generate.elm cc/src/Builder/Generate.elm
+--- project/src/Builder/Generate.elm	2026-12-27 09:52:20.391286703 +0000
++++ cc/src/Builder/Generate.elm	2026-12-27 09:46:38.219872281 +0000
+@@ -2246,6 +2246,7 @@
+         FEStats.PhaseGlobalOpt
+         (\() ->
+             stageRows mapTemplateCfg ".results" (\() -> StageDump.results simplifiedGraph)
++                |> Task.andThen (\_ -> stageRows mapTemplateCfg ".results2" (\() -> StageDump.results2 simplifiedGraph))
+                 |> Task.map (\_ -> Steps.globalOptCore mapTemplateCfg simplifiedGraph)
+                 |> Task.andThen (globalOptCseStep cfg)
+                 |> Task.andThen (globalOptDedupeStep cfg)
+diff -ru project/src/Compiler/GenerateMlir/Backend.elm cc/src/Compiler/GenerateMlir/Backend.elm
+--- project/src/Compiler/GenerateMlir/Backend.elm	2026-12-27 09:52:20.399287251 +0000
++++ cc/src/Compiler/GenerateMlir/Backend.elm	2026-12-27 09:20:45.971148930 +0000
+@@ -1297,7 +1297,7 @@
+                 unitLoop ecoConfig
+                     writer
+                     { ctx =
+-                        if cache == Nothing then
++                        if cache == Nothing && not (slicesOn ecoConfig) then
+                             prepared.ctx
+ 
+                         else
+@@ -1506,7 +1506,15 @@
+                                                 (\( out, emitMs ) ->
+                                                     unitOpHashStep ecoConfig st.slices unit maybeKey uo.out.ops
+                                                         |> Task.andThen
+-                                                            (\slices ->
++                                                            (\slices0 ->
++                                                                let
++                                                                    slices =
++                                                                        if slicesOn ecoConfig then
++                                                                            Maybe.map (\ss -> { ss | rows = String.join "\t" [ "utypes", Units.unitLabel unit, String.join "," (List.map (Ctx.typeDescSymbolOf lam.ctx) (Dict.keys (Maybe.withDefault Dict.empty lam.ctx.typeRegistry.used))) ] :: ss.rows }) slices0
++
++                                                                        else
++                                                                            slices0
++                                                                in
+                                                                 writer.last out
+                                                                     |> Maybe.map (\fragment -> ( unitRecordOf unit chunks lam uo fragment, fragment ))
+                                                                     |> cacheStoreStep st.cache unit maybeKey maybeLookup
+diff -ru project/src/Compiler/GenerateMlir/Slices.elm cc/src/Compiler/GenerateMlir/Slices.elm
+--- project/src/Compiler/GenerateMlir/Slices.elm	2026-12-27 09:52:20.399287251 +0000
++++ cc/src/Compiler/GenerateMlir/Slices.elm	2026-12-27 09:46:38.219872281 +0000
+@@ -4,6 +4,7 @@
+     , UnitSlices, unitSlices, descPoolKey, contentUnitKey
+     , opHash, hashBytes
+     , nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
++    , reprDigest, preciseDigest
+     )
+ 
+ {-| The MLIR generated for a part of the program can be taken from an earlier build
+@@ -71,6 +72,7 @@
+ @docs UnitSlices, unitSlices, descPoolKey, contentUnitKey
+ @docs opHash, hashBytes
+ @docs nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
++@docs reprDigest, preciseDigest
+ 
+ -}
+ 
+@@ -226,6 +228,7 @@
+     { types : Kv Mono.MonoType String
+     , shapes : Kv Mono.MonoType String
+     , nested : Kv Mono.MonoType String
++    , reprs : Kv Mono.MonoType String
+     , shallow : Dict Int Shallow
+     , inline : Dict Int Shallow
+     }
+@@ -235,7 +238,7 @@
+ -}
+ emptyMemo : Memo
+ emptyMemo =
+-    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
++    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, reprs = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
+ 
+ 
+ {-| What a spec contributes to the slice of a spec that refers to it.
+@@ -853,6 +856,43 @@
+     digestWith (NestedLayouts ctx) t memo
+ 
+ 
++{-| Like `nestedDigest`, with only how the values of each type are represented, not its constructors.
++-}
++reprDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
++reprDigest ctx t memo =
++    digestWith (NestedReprs ctx) t memo
++
++
++{-| `typeDigest` and `reprDigest` together.
++-}
++preciseDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
++preciseDigest ctx t memo =
++    let
++        ( a, m1 ) =
++            typeDigest ctx t memo
++
++        ( b, m2 ) =
++            reprDigest ctx t m1
++    in
++    ( a ++ b, m2 )
++
++
++reprHash : Ctx.Context -> Mono.MonoType -> String
++reprHash ctx t =
++    let
++        entry : Layouts.Entry
++        entry =
++            Layouts.entryOf t ctx.layouts
++
++        laid =
++            emptyAcc emptyMemo
++                |> boolE entry.erased
++                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> nullWordE n.nullWord) entry.nullable
++                |> maybeE (listE (\( n, form ) a -> a |> strE n |> tagFormE form)) entry.tagged
++    in
++    hashEncoders (List.reverse laid.enc)
++
++
+ {-| Returns the digest of `t` without layouts, and the memo with it. It is for the types
+ inside another type, and for the fields of a constructor. A recursive type has itself in a
+ field, so a layout made from layouts would never end.
+@@ -869,6 +909,7 @@
+     = NoLayout
+     | OwnLayout Ctx.Context
+     | NestedLayouts Ctx.Context
++    | NestedReprs Ctx.Context
+ 
+ 
+ {-| Returns the digest of `t` with the layouts that `cover` says, and the memo with it.
+@@ -888,6 +929,9 @@
+                 NestedLayouts _ ->
+                     m.nested
+ 
++                NestedReprs _ ->
++                    m.reprs
++
+         -- What the types inside a list, tuple, record or custom type are digested with.
+         inside : Cover
+         inside =
+@@ -950,6 +994,9 @@
+ 
+                                                 NestedLayouts ctx ->
+                                                     layoutHash ctx t m1
++
++                                                NestedReprs ctx ->
++                                                    ( reprHash ctx t, m1 )
+                                     in
+                                     ( BE.unsignedInt8 10 :: str author :: str project :: str moduleName :: str name :: str lay :: ds, m2 )
+ 
+@@ -972,6 +1019,9 @@
+                         NestedLayouts _ ->
+                             ( digest, { memo1 | nested = Kv.insert t digest memo1.nested } )
+ 
++                        NestedReprs _ ->
++                            ( digest, { memo1 | reprs = Kv.insert t digest memo1.reprs } )
++
+ 
+ {-| Adds the name of a module, with its package.
+ -}
+diff -ru project/src/Compiler/GenerateMlir/SpecFacts.elm cc/src/Compiler/GenerateMlir/SpecFacts.elm
+--- project/src/Compiler/GenerateMlir/SpecFacts.elm	2026-12-27 09:52:20.399287251 +0000
++++ cc/src/Compiler/GenerateMlir/SpecFacts.elm	2026-12-27 09:07:52.341992852 +0000
+@@ -143,6 +143,9 @@
+                 , one facts.thunk
+                 , one facts.listTemplate
+                 ]
++            ++ [ String.join "," (List.map String.fromInt facts.structReturn.letCalls)
++               , String.join "," (List.map (\s -> String.fromInt s.callee) facts.paramSplit.sites)
++               ]
+         )
+ 
+ 
+diff -ru project/src/Compiler/Pipeline/StageDump.elm cc/src/Compiler/Pipeline/StageDump.elm
+--- project/src/Compiler/Pipeline/StageDump.elm	2026-12-27 09:52:20.403287525 +0000
++++ cc/src/Compiler/Pipeline/StageDump.elm	2026-12-27 09:46:38.219872281 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Pipeline.StageDump exposing (isOn, Mentioned, items, unions, types, summaries, results)
++module Compiler.Pipeline.StageDump exposing (isOn, Mentioned, items, unions, types, summaries, results, results2)
+ 
+ {-| Writes what the passes after monomorphization read of the program besides the node
+ they rewrite, so that a script can check a rule about it.
+@@ -13,7 +13,7 @@
+ `test.loopDump`. Their columns are separated by tabs. Specs, types and members are written
+ as numbers of the build, and rows of their own say what a number stands for in every build.
+ 
+-@docs isOn, Mentioned, items, unions, types, summaries, results
++@docs isOn, Mentioned, items, unions, types, summaries, results, results2
+ 
+ -}
+ 
+@@ -126,6 +126,9 @@
+                 ( numbers, types1 ) =
+                     List.foldl numberOf ( [], acc0.types ) customs
+ 
++                ( ownNumbers, types2 ) =
++                    List.foldl numberOf ( [], types1 ) (Mono.layoutMapFoldl (\t _ acc -> t :: acc) [] (Tuple.second (Traverse.mapNodeTypesMaybe (\t acc -> ( Nothing, ownCustoms t acc )) Mono.layoutMapEmpty node)))
++
+                 ( inTypes, flows ) =
+                     Tuple.second (Traverse.mapNodeTypesMaybe visit ( Set.empty, acc0.flows ) node)
+ 
+@@ -133,7 +136,7 @@
+                 members =
+                     List.foldl (\c acc -> Set.insert ( c.member, -1 ) acc) inTypes part.closures
+             in
+-            { types = types1
++            { types = types2
+             , flows = flows
+             , members = Set.foldl (\( m, _ ) acc -> Set.insert m acc) acc0.members members
+             , rows =
+@@ -143,6 +146,7 @@
+                     , ints (Set.toList (Set.fromList part.refs))
+                     , ints (List.sort numbers)
+                     , String.join "," (List.map (\( m, arrow ) -> String.fromInt m ++ ":" ++ String.fromInt arrow) (Set.toList members))
++                    , ints (List.sort ownNumbers)
+                     ]
+                     :: row [ "sym", String.fromInt specId, StableNames.symbolOf g.registry specId ]
+                     :: acc0.rows
+@@ -266,7 +270,7 @@
+                 added =
+                     addedBy specId node
+             in
+-            ( row [ "adds", String.fromInt specId, digest (List.map (\( kind, k ) -> kind ++ k) (Set.toList added)) ] :: rows
++            ( row [ "adds", String.fromInt specId, digest (List.map (\( kind, k ) -> kind ++ k) (Set.toList added)), String.join "," (List.map (\( kind, k ) -> String.left 2 kind ++ String.left 16 k) (Set.toList added)) ] :: rows
+             , Set.foldl (\k -> Dict.update k (\n -> Just (1 + Maybe.withDefault 0 n))) counts added
+             )
+ 
+@@ -312,6 +316,21 @@
+     }
+ 
+ 
++{-| Adds the custom types that code can take apart where `t` is mentioned: itself, and the parts of a function type.
++-}
++ownCustoms : Mono.MonoType -> Mono.LayoutMap () -> Mono.LayoutMap ()
++ownCustoms t acc =
++    case t of
++        Mono.MCustom _ _ _ ->
++            Mono.layoutMapInsert t () acc
++
++        Mono.MFunction _ args result ->
++            List.foldl (\c a -> ownCustoms (Hash.value c) a) acc (result :: args)
++
++        _ ->
++            acc
++
++
+ {-| Conses the number of a type, a new one if it has none.
+ -}
+ numberOf : Mono.MonoType -> ( List Int, Numbers ) -> ( List Int, Numbers )
+@@ -466,13 +485,19 @@
+                 ( decided, memo1 ) =
+                     Slices.nestedDigest ctx (erase t) memo
+ 
++                ( repr, memo2 ) =
++                    Slices.reprDigest ctx (erase t) memo1
++
++                ( own, memo3 ) =
++                    Slices.typeDigest ctx (erase t) memo2
++
+                 shapes : List String
+                 shapes =
+                     Mono.layoutMapGet t before.ctorShapes |> Maybe.map (List.map shape) |> Maybe.withDefault [ "none" ]
+             in
+             ( n + 1
+-            , row [ "type", String.fromInt n, digest [ Mono.toComparableLayoutType t ], digest (decided :: shapes) ] :: rows
+-            , memo1
++            , row [ "type", String.fromInt n, digest [ Mono.toComparableLayoutType t ], digest (decided :: shapes), digest [ Mono.toComparableLayoutType (erase t), repr ], digest (own :: shapes) ] :: rows
++            , memo3
+             )
+     in
+     case List.foldl step ( 0, [], Slices.emptyMemo ) mentioned.customs of
+@@ -548,7 +573,19 @@
+ 
+ -}
+ results : Mono.MonoGraph -> List String
+-results ((Mono.MonoGraph g) as graph) =
++results =
++    resultsWith Slices.nestedDigest
++
++
++{-| `results` with a type's constructors counted only where the type is mentioned itself.
++-}
++results2 : Mono.MonoGraph -> List String
++results2 =
++    resultsWith Slices.preciseDigest
++
++
++resultsWith : (Ctx.Context -> Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )) -> Mono.MonoGraph -> List String
++resultsWith digestOf ((Mono.MonoGraph g) as graph) =
+     let
+         ctx : Ctx.Context
+         ctx =
+@@ -560,7 +597,7 @@
+ 
+         typesText : List Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )
+         typesText ts memo =
+-            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.nestedDigest ctx t m)) ( [], memo ) ts
++            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (digestOf ctx t m)) ( [], memo ) ts
+                 |> Tuple.mapFirst (String.join " ")
+ 
+         closureText : AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
+@@ -647,7 +684,32 @@
+                         ( acc.closures, memo1 )
+                         (AbiCloning.rowsOfNode names symbol specId node)
+             in
+-            { rows = row [ "callee", String.fromInt specId, own ] :: acc.rows
++            { rows =
++                row
++                    [ "feeds"
++                    , String.fromInt specId
++                    , String.join "," (List.map (\r -> String.fromInt r.member) (AbiCloning.rowsOfNode names symbol specId node))
++                    , String.join "," (List.map (\( m, n ) -> String.fromInt m ++ ":" ++ String.fromInt n) facts.closures)
++                    , (case Array.get specId g.registry.reverseMapping |> Maybe.andThen identity of
++                        Just ( Mono.Global home name, _ ) ->
++                            globalText home name
++
++                        Just ( Mono.Accessor field, _ ) ->
++                            "." ++ field
++
++                        Nothing ->
++                            "-"
++                      )
++                    , Maybe.withDefault "-" (Maybe.map (\f -> kernelText f.kernel) forwards)
++                    , case signature of
++                        Just ( params, result ) ->
++                            String.join "," (List.map (\held -> flatKey (List.drop held params) result) (List.range 0 (min 8 (List.length params))))
++
++                        Nothing ->
++                            ""
++                    ]
++                    :: row [ "callee", String.fromInt specId, own ]
++                    :: acc.rows
+             , closures = closures
+             , arities = List.foldl (\( m, n ) -> add m (String.fromInt n)) acc.arities facts.closures
+             , origins =
+@@ -754,6 +816,7 @@
+                            ]
+                     )
+                 , originName ( name, held )
++                , Dict.get m g.lssMemberHashes |> Maybe.map String.fromInt |> Maybe.withDefault "-"
+                 ]
+ 
+         refsRows : List String

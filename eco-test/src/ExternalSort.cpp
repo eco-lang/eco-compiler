@@ -1,4 +1,11 @@
 //===- ExternalSort.cpp - The console's `-v` listing, sorted on disk --------===//
+//
+// The sort is an external merge sort. Entries are collected until their estimated size reaches the cap or the records
+// end, sorted in memory, and written to a file of their own, called a *run*. The runs are then merged: each is read
+// from the front, and the smallest of their first entries is printed and replaced by the next one of the same run,
+// until all are used up. If the cap is never reached, no run is written and the sorted entries are printed directly.
+//
+//===----------------------------------------------------------------------===//
 
 #include "ExternalSort.hpp"
 
@@ -22,14 +29,14 @@ int compareListing(const ListingEntry& a, const ListingEntry& b) {
         const bool leafA = i + 1 == a.path.size();
         const bool leafB = i + 1 == b.path.size();
         if (leafA != leafB) {
-            return leafA ? -1 : 1;  // A test before the groups of its level.
+            return leafA ? -1 : 1;  // A path that ends here is a test of this level, the other is in a group.
         }
         const int c = compareUtf16(a.path[i], b.path[i]);
         if (c != 0) {
             return c;
         }
         if (leafA) {
-            return 0;  // The same test name twice at one level (only with duplicate names): either order.
+            return 0;
         }
     }
     return 0;
@@ -65,7 +72,8 @@ std::string formatListing(const std::vector<ListingEntry>& entries, std::vector<
 
 namespace {
 
-// The memory an entry is charged for while a chunk is sorted.
+/// Estimates the bytes of memory that `e` takes while it waits to be sorted. The capacity that vectors and strings have
+/// beyond their size is not counted.
 std::size_t entryCost(const ListingEntry& e) {
     std::size_t bytes = sizeof(ListingEntry) + 16;
     for (const std::string& s : e.path) {
@@ -74,7 +82,11 @@ std::size_t entryCost(const ListingEntry& e) {
     return bytes;
 }
 
-// Appends `e` to a run file.
+/// Appends `e` to the run file `f`, which must be open for writing. Returns false if that fails. The file is buffered,
+/// so a failure may also show only when it is closed.
+///
+/// An entry is a byte for `passed`, the number of labels, and each label as its length and its bytes. The numbers have
+/// 32 bits and the machine's own byte order, because `writeListing` reads its runs back itself.
 bool writeEntry(std::FILE* f, const ListingEntry& e) {
     const unsigned char passed = e.passed ? 1 : 0;
     const uint32_t n = static_cast<uint32_t>(e.path.size());
@@ -86,7 +98,8 @@ bool writeEntry(std::FILE* f, const ListingEntry& e) {
     return ok;
 }
 
-// Reads the next entry of a run file; false at its end.
+/// Reads the next entry of the run file `f`, which must be open for reading, into `e`. Returns false at the end of the
+/// file, and also if the entry is cut short or cannot be read. `e` may then hold part of an entry.
 bool readEntry(std::FILE* f, ListingEntry& e) {
     unsigned char passed = 0;
     uint32_t n = 0;
@@ -108,7 +121,11 @@ bool readEntry(std::FILE* f, ListingEntry& e) {
     return true;
 }
 
-// Parses one records.jsonl line into an entry. Returns false when the line is not a record.
+/// Parses `line`, a line of the records file, into `e`, with the labels turned round to be outermost first.
+///
+/// Returns false, and leaves `e` alone, if the line is not a JSON object with an array `labels`. `error` then says
+/// why, except that it is left as it was if the line is valid JSON but not an object. A `status` that is missing
+/// counts as not passed, and a label that is not a string as empty.
 bool parseRecordLine(const std::string& line, ListingEntry& e, std::string& error) {
     JsonTape::Document doc;
     if (!doc.parse(line.data(), line.size(), error) || doc.root().type != JsonTape::Type::Object) {
@@ -124,17 +141,16 @@ bool parseRecordLine(const std::string& line, ListingEntry& e, std::string& erro
     for (uint32_t c = doc.at(labels).first; c != JsonTape::kNone; c = doc.at(c).next) {
         e.path.push_back(doc.at(c).text);
     }
-    std::reverse(e.path.begin(), e.path.end());  // Innermost first in the record; outermost first here.
+    std::reverse(e.path.begin(), e.path.end());
     e.passed = status != JsonTape::kNone && doc.at(status).text == "pass";
     return true;
 }
 
-/**
- * A run file being merged.
- */
+/// A run that is being merged, and the place reached in it.
 struct RunCursor {
-    std::FILE* file = nullptr;  // The run.
-    ListingEntry head;          // Its next entry.
+    /// The run, open for reading, or null if it has not been opened. `writeListing` opens and closes it.
+    std::FILE* file = nullptr;
+    ListingEntry head;  ///< The next entry to print. It means nothing once the run is used up.
 };
 
 } // namespace
@@ -149,6 +165,7 @@ bool writeListing(const fs::path& recordsFile, const fs::path& tmpDir, bool colo
         std::stable_sort(chunk.begin(), chunk.end(),
                          [](const ListingEntry& a, const ListingEntry& b) { return compareListing(a, b) < 0; });
     };
+    // Writes the chunk to a new run and empties it. Returns false with `error` set if that fails.
     auto spill = [&]() -> bool {
         sortChunk();
         const fs::path path = tmpDir / ("listing-run-" + std::to_string(runs.size()));
@@ -172,7 +189,6 @@ bool writeListing(const fs::path& recordsFile, const fs::path& tmpDir, bool colo
         return true;
     };
 
-    // A missing records file means no record was written: an empty listing.
     std::string line;
     while (in && std::getline(in, line)) {
         if (line.empty()) {
@@ -201,7 +217,8 @@ bool writeListing(const fs::path& recordsFile, const fs::path& tmpDir, bool colo
         return false;
     }
 
-    // The k-way merge: the smallest head first; ties go to the earlier run, which keeps the sort stable.
+    // A priority queue gives its greatest element first, so the comparison is reversed to get the smallest head. Ties
+    // go to the earlier run, which keeps records with the same labels in the order of the file.
     std::vector<RunCursor> cursors(runs.size());
     auto greater = [&](std::size_t x, std::size_t y) {
         const int c = compareListing(cursors[x].head, cursors[y].head);

@@ -23,8 +23,8 @@ returns `x`, or `borrowingBody`, which ignores `x` and returns a string
 literal.
 
   - A borrowing instance alone: the one definition is analysed, and no member
-    takes the meet. This shows the fixture is analysed at all, so the zero
-    counts below are not zero by default.
+    takes the meet. The count of one definition shows that the graph was
+    analysed, so that the zero is not that of a run which did nothing.
   - An owning instance followed by a borrowing one: one member takes the meet.
   - A borrowing instance followed by an owning one: one member takes the meet,
     whichever instance comes first.
@@ -164,6 +164,9 @@ graphOf exprs =
             , mapping = Mono.specKeyMapEmpty
             , reverseMapping = Array.empty
             , countByGlobal = Kv.empty
+            , lambdaPlaces = Dict.empty
+            , unitModules = Dict.empty
+            , symbols = Array.empty
             }
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = 100
@@ -176,6 +179,10 @@ graphOf exprs =
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty
+        , lssMemberHashes = Dict.empty
+        , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }

@@ -1,0 +1,157 @@
+
+===== alias: B.f only names C.g1; the edit makes it name C.g2. A calls B.f.
+edited modules: B
+output: warm == clean True, edit == base False
+.ecot changed: B.ecot
+  translated again (static): A.results :: (Int -{m22:author.project.A.results}-> List(String))
+  translated again (new key): C.g2 :: (Int -{m22:author.project.C.g2}-> (Int -{m25:author.project.C.g2}-> Int))
+  spec gone: C.g1 :: (Int -{m22:author.project.C.g1}-> (Int -{m25:author.project.C.g1}-> Int))
+  definitions of A: artefact same, foreign facts CHANGED, defs changed: results(static)
+  definitions of B: artefact CHANGED, foreign facts CHANGED, defs changed: f(iface/static)
+  slice changed: A_results_$_4416834975089704 in author/project:A#0: c1,c4
+  slice new: C_g2_$_2207000407708112 in author/project:C#0
+  slice gone: C_g1_$_598164814782807 in author/project:C#0
+  units generated again: author/project:A#0, author/project:C#0
+
+===== eta: the body of C.mk grows past the eta threshold; B.g calls C.mk and is not edited.
+edited modules: C
+output: warm == clean True, edit == base False
+.ecot changed: C.ecot
+  translated again (static): A.results :: (Int -{m22:author.project.A.results}-> List(String))
+  translated again (new key): B.g :: (Int -{m22:author.project.B.g}-> (Int -{m27:author/project/C.big#:1,m27:author/project/C.big#:0}-> Int))
+  translated again (static): C.mk :: (Int -{m22:author.project.C.mk}-> (Int -{m25:author.project.C.mk}-> (Int -{m27:author/project/C.big#:1,m27:author/project/C.big#:0}-> Int)))
+  spec gone: B.g :: (Int -{m22:author.project.B.g}-> (Int -{m25:author.project.B.g}-> Int))
+  definitions of A: artefact same, foreign facts CHANGED, defs changed: results(static)
+  definitions of B: artefact same, foreign facts CHANGED, defs changed: g(iface/sig/static)
+  definitions of C: artefact CHANGED, foreign facts same, defs changed: mk(iface/static)
+  slice changed: A_results_$_4416834975089704 in author/project:A#0: c1,c4
+  slice new: C_mk_$_3618760033643812 in author/project:C#0
+  slice gone: B_g_$_2632972678396280 in author/project:B#0
+  units generated again: author/project:A#0, author/project:C#0
+
+===== sig: the lambda-set signature of C.pick changes; B.wrap passes it on; A calls B.wrap. Only C is edited.
+edited modules: C
+output: warm == clean True, edit == base False
+.ecot changed: C.ecot
+  translated again (static): A.results :: (Int -{m22:author.project.A.results}-> List(String))
+  translated again (new key): B.wrap :: ((Int -{T}-> Int) -{m22:author.project.B.wrap}-> ((Int -{T}-> Int) -{m25:author.project.B.wrap}-> (List(Int) -{m25:author.project.B.wrap}-> Maybe.Maybe((Int -{T}-> Int)))))
+  translated again (new key): C.pick :: ((Int -{T}-> Int) -{m22:author.project.C.pick}-> ((Int -{T}-> Int) -{m25:author.project.C.pick}-> (List(Int) -{m25:author.project.C.pick}-> Maybe.Maybe((Int -{T}-> Int)))))
+  spec gone: B.wrap :: ((Int -{T}-> Int) -{m22:author.project.B.wrap}-> ((Int -{lam:}-> Int) -{m25:author.project.B.wrap}-> (List(Int) -{m25:author.project.B.wrap}-> Maybe.Maybe((Int -{T}-> Int)))))
+  spec gone: C.pick :: ((Int -{T}-> Int) -{m22:author.project.C.pick}-> ((Int -{lam:}-> Int) -{m25:author.project.C.pick}-> (List(Int) -{m25:author.project.C.pick}-> Maybe.Maybe((Int -{T}-> Int)))))
+  definitions of A: artefact same, foreign facts CHANGED, defs changed: results(static)
+  definitions of B: artefact same, foreign facts CHANGED, defs changed: _M$wrap(static), wrap(sig/static)
+  definitions of C: artefact CHANGED, foreign facts same, defs changed: _M$pick(static), pick(sig/static)
+  slice changed: A_results_$_4416834975089704 in author/project:A#0: c1,c4
+  slice new: B_wrap_$_4128646814862064 in author/project:B#0
+  slice new: C_pick_$_4328834599620887 in author/project:C#0
+  slice gone: B_wrap_$_2332060803902452 in author/project:B#0
+  slice gone: C_pick_$_326485398380250 in author/project:C#0
+  units generated again: author/project:A#0, author/project:B#0, author/project:C#0
+
+===== forwarder: the body of AaUp.up becomes a bare call of Char.toUpper, so it is a second forwarder of that kernel function, with a smaller symbol. Mid.conv is not edited and does not name AaUp.
+edited modules: AaUp
+output: warm == clean True, edit == base False
+.ecot changed: AaUp.ecot
+  translated again (static): AaUp.up :: (Char -{m22:author.project.AaUp.up}-> Char)
+  definitions of A: artefact same, foreign facts CHANGED, defs changed: none
+  definitions of AaUp: artefact CHANGED, foreign facts CHANGED, defs changed: up(iface/static)
+  slice changed: AaUp_up_$_4081722405245236 in author/project:AaUp#0: c1
+  slice changed: Mid_conv_$_4237801211263820 in author/project:Mid#0: c1,c4
+  slice changed: List_map_$_1583832697537366 in elm/core:List#0: c1
+  units generated again: author/project:AaUp#0, author/project:Mid#0, elm/core:List#0
+
+===== mark2: A stops using B.bump partially applied and calls it with all arguments. B.bump is still referred to before inlining, and by nothing after it.
+edited modules: A
+output: warm == clean True, edit == base False
+.ecot changed: A.ecot
+  translated again (static): A.results :: (Int -{m22:author.project.A.results}-> List(String))
+  translated again (new key): List.foldl :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldl}-> (List(Int) -{m25:elm.core.List.foldl}-> (List(Int) -{m25:elm.core.List.foldl}-> List(Int))))
+  translated again (new key): List.foldr :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldr}-> (List(Int) -{m25:elm.core.List.foldr}-> (List(Int) -{m25:elm.core.List.foldr}-> List(Int))))
+  translated again (new key): List.foldrHelper :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldrHelper}-> (List(Int) -{m25:elm.core.List.foldrHelper}-> (Int -{m25:elm.core.List.foldrHelper}-> (List(Int) -{m25:elm.core.List.foldrHelper}-> List(Int)))))
+  translated again (new key): List.map :: ((Int -{lam:}-> Int) -{m22:elm.core.List.map}-> (List(Int) -{m25:elm.core.List.map}-> List(Int)))
+  spec gone: List.foldl :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldl}-> (List(Int) -{m25:elm.core.List.foldl}-> (List(Int) -{m25:elm.core.List.foldl}-> List(Int))))
+  spec gone: List.foldr :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldr}-> (List(Int) -{m25:elm.core.List.foldr}-> (List(Int) -{m25:elm.core.List.foldr}-> List(Int))))
+  spec gone: List.foldrHelper :: ((Int -{lam:f}-> (List(Int) -{lam:f}-> List(Int))) -{m22:elm.core.List.foldrHelper}-> (List(Int) -{m25:elm.core.List.foldrHelper}-> (Int -{m25:elm.core.List.foldrHelper}-> (List(Int) -{m25:elm.core.List.foldrHelper}-> List(Int)))))
+  spec gone: List.map :: ((Int -{m25:author.project.B.bump}-> Int) -{m22:elm.core.List.map}-> (List(Int) -{m25:elm.core.List.map}-> List(Int)))
+  definitions of A: artefact CHANGED, foreign facts same, defs changed: results(static)
+  slice changed: A_results_$_4416834975089704 in author/project:A#0: c1,c4,c5b
+  slice new: List_foldl_$_4402371555379455 in elm/core:List#0
+  slice new: List_foldrHelper_$_604238538878164 in elm/core:List#0
+  slice new: List_foldr_$_3793241774717772 in elm/core:List#0
+  slice new: List_map_$_2071506853734486 in elm/core:List#0
+  slice gone: B_bump_$_3011273651762060 in author/project:B#0
+  slice gone: List_foldl_$_1784082544190242 in elm/core:List#0
+  slice gone: List_foldrHelper_$_1102326253571854 in elm/core:List#0
+  slice gone: List_foldr_$_3596300056198491 in elm/core:List#0
+  slice gone: List_map_$_88069305480291 in elm/core:List#0
+  units generated again: author/project:A#0, author/project:B#0, elm/core:List#0
+
+===== hoist: Aaa gets a function with the same constant data as Zed, at a type with an open variable. Zed is not edited.
+edited modules: Aaa
+output: warm == clean True, edit == base False
+.ecot changed: Aaa.ecot
+  translated again (static): Aaa.a :: (Int -{m22:author.project.Aaa.a}-> Int)
+  definitions of Aaa: artefact CHANGED, foreign facts same, defs changed: _M$a(static), a(static)
+  slice changed: Aaa_a_$_4204692551037239 in author/project:Aaa#0: c1,c4
+  slice changed: Zed_z_$_755418100121776 in author/project:Zed#0: c1,c4
+  slice new: CafHoist_hoist_$_266586840006899_1 in hoisted#0
+  slice new: CafHoist_hoist_$_266586840006899_0 in hoisted#1
+  slice gone: CafHoist_hoist_$_695005244956219 in hoisted#1
+  slice gone: CafHoist_hoist_$_266586840006899 in hoisted#3
+  units generated again: author/project:Aaa#0, author/project:Zed#0, hoisted#0, hoisted#1
+
+===== ctor: B.mk was the constructor C.Box and becomes a function. Mid.total is not edited and does not name B.mk.
+edited modules: B
+output: warm == clean True, edit == base False
+.ecot changed: B.ecot
+  translated again (static): A.results :: (Int -{m22:author.project.A.results}-> List(String))
+  translated again (static): B.mk :: (Int -{m22:author.project.B.mk}-> C.Box)
+  translated again (logged): Mid.total :: ((Int -{m22:author.project.B.mk}-> C.Box) -{m22:author.project.Mid.total}-> (List(Int) -{m25:author.project.Mid.total}-> (Int -{m25:author.project.Mid.total}-> Int)))
+  definitions of A: artefact same, foreign facts CHANGED, defs changed: results(static)
+  definitions of B: artefact CHANGED, foreign facts CHANGED, defs changed: mk(iface/sig/static)
+  slice changed: A_results_$_4416834975089704 in author/project:A#0: c1,c4
+  slice new: B_mk_$_2045756332912068 in author/project:B#0
+  slice changed: Mid_total_$_3814869217401064 in author/project:Mid#0: c1
+  slice gone: B_mk_$_1638379457883077 in author/project:B#0
+  slice gone: C_Box_$_4336889956529514 in author/project:C#0
+  units generated again: author/project:A#0, author/project:B#0, author/project:Mid#0
+
+===== debug: a function that nothing uses gets a Debug.log.
+edited modules: B
+exit codes: warm 1, clean 1
+          :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 133, surv n/a)
+  LargeByteHeader   :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 2, surv n/a)
+  StringUtf8View    :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 34, surv n/a)
+  StringUtf8Leaf    :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 10788, surv n/a)
+  ConsChunk         :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 1171, surv n/a)
+  ListBacking       :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 1171, surv n/a)
+  Hashed            :  0 (0.0% of promo, 0 B, 0.0 B avg, copied 28, surv n/a)
+
+UTF-8 -> UTF-16 widen events:
+  Widen calls:                        23
+  Widened code units:               3557
+    trim/trimLeft/trimRight               23 calls           3557 units
+
+
+[caf-permanent] promoted=310 constant=6 declined=0 objects=4177 KB=139 abandonedKB=0 slotsRooted=0 interned=2253 internKB=79
+[gc-roots] longLived=0 jit=0 stackRanges=2
+
+Starting dependency check...
+Starting parse / check / build...
+Starting typed graph load...
+Starting id assignment...
+-- DEBUG REMNANTS --------------------------------------------------------------
+
+There are uses of the `Debug` module in the following modules:
+
+    B
+
+But an --optimize build does not allow `Debug` functions, so that a release
+build cannot keep a stray `Debug.log` or `Debug.todo` by accident.
+
+Hint: Remove them, build without --optimize for a dev build, or add --debug next
+to --optimize to build optimized code that keeps them.
+
+
+[gc-stats] normal exit — printing GC statistics
+

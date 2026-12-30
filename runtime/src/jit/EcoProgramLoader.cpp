@@ -1,6 +1,22 @@
 //===- EcoProgramLoader.cpp - Load a whole program into the lazy JIT ------===//
+//
+// Besides the engine's own threads, two others can use the program while the loading thread creates and starts the
+// engine, and most of the care taken below is about them.
+//
+// The external-name check, `ExternCheckJob`, looks up the names that `externalDeclarationNames` lists, while the
+// loading thread creates and starts the engine. It uses the object engine and, unless the names came from the program
+// cache, the module and its context, so it is joined before any of these is destroyed. When the engine cannot be
+// created, `LazyEngine::create` would destroy them, so it calls `beforeCreateFails` first, which joins the check.
+//
+// The background load of a cached module, `ProgramModuleLoad`, creates the module in a context that others use at the
+// same time. Loading a dialect into a context is not safe beside other users of it. Every dialect is therefore loaded
+// before either thread starts.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoProgramLoader.h"
+
+#include "../codegen/Passes/EcoSymbolScan.h"
 
 #include "EcoJITLink.h"
 #include "EcoProgramItems.h"
@@ -9,6 +25,9 @@
 
 #include "EcoBackend.h"
 #include "EcoPipeline.h"
+#include "EcoProgramCompare.h"
+#include "EcoProgramModule.h"
+#include "EcoProgramParts.h"
 #include "EcoSpeculation.h"
 #include "EcoSplit.h"
 #include "EcoUnitPlan.h"
@@ -19,6 +38,8 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 
@@ -28,31 +49,33 @@
 #include <mutex>
 #include <thread>
 
+// `linkEcoGCStrategy` registers eco's garbage collection strategy with LLVM.
 namespace eco { void linkEcoGCStrategy(); }
 
 namespace eco::jit {
 
 namespace {
 
+/// Returns a `LoweringError` of `stage` with the message `text`.
 llvm::Error loadError(LoweringStage stage, std::string text) {
     return llvm::make_error<LoweringError>(stage, std::move(text));
 }
 
-// Initialises LLVM's native target, its assembly printer, eco's codegen
-// defaults and the eco GC strategy, once per process.
+/// Prepares LLVM for generating code for this machine: the native target with its assembly printer and parser, eco's
+/// code generation defaults, and eco's garbage collection strategy. Only the first call in a process has an effect.
 void initialiseLlvmOnce() {
     static std::once_flag once;
     std::call_once(once, [] {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
-        // Inline assembly is parsed when a unit is emitted.
+        // Emitting a unit parses the inline assembly in it.
         llvm::InitializeNativeTargetAsmParser();
         eco::setDefaultCodegenOptions();
         eco::linkEcoGCStrategy();
     });
 }
 
-// Whether ECO_JIT_EAGER is set to exactly 1.
+/// Returns whether `ECO_JIT_EAGER` is set to exactly `1`.
 bool eagerFromEnvironment() {
     const char *e = std::getenv("ECO_JIT_EAGER");
     return e && e[0] == '1' && e[1] == '\0';
@@ -77,8 +100,6 @@ llvm::Expected<ObjectLoweringOptions> objectLoweringOptionsFor(const LoadOptions
         return cap.takeError();
     o.unitMaxOps = *cap;
     o.verbose = options.verbose;
-    // Under JITLink the data unit is linked as slices (step 0's configuration
-    // B, plans/eco-run-jit-11-jitlink.md): this changes the data objects.
     auto linker = selectJITLinker(options.engine.linker);
     if (!linker)
         return linker.takeError();
@@ -88,8 +109,7 @@ llvm::Expected<ObjectLoweringOptions> objectLoweringOptionsFor(const LoadOptions
         return llvm::createStringError("LoadOptions::dataSliceGlobals must be at least 1");
     if (*linker == JITLinkerKind::JITLink)
         o.dataSliceGlobals = options.dataSliceGlobals.value_or(kJITLinkDataSliceGlobals);
-    // Inline TLS in every unit where the engine can bind it (CGEN_104): one
-    // value per run, the one `loadProgram` gives the engine as offsets.
+    // `loadProgram` makes the same call to give the engine the offsets, and checks that the two agree.
     o.jitInlineTls = decideHostTls(options.engine, nullptr).has_value();
     return o;
 }
@@ -101,7 +121,7 @@ llvm::Expected<EngineKeyFacts> engineKeyFacts(const LoadOptions &options) {
         return linker.takeError();
     f.linker = jitLinkerName(*linker);
     EcoJITOptions engine = options.engine;
-    engine.linker = *linker;   // as loadProgram resolves it
+    engine.linker = *linker;   // as `loadProgram` does before it asks
     if (auto off = decideHostTls(engine, nullptr)) {
         f.inlineTls = true;
         f.tlsBumpState = off->bumpState;
@@ -150,31 +170,39 @@ bool applyLoadFlags(llvm::StringRef flags, LoadOptions &options, std::string &er
 
 namespace {
 
-/**
- * The up-front external-name check on a thread of its own (tiering 12, B4; U12): it walks the
- * module for its external declarations and looks each up in the JIT's symbol table while the
- * engine is created and started, and `join` waits for it before main. It reads only: the frozen
- * module, the session's symbol pool and the table, complete before it starts. Started like a
- * compile thread for the crash reporter (SYS_011); a fatal error on it ends the run with 125, as
- * on the main thread before (SYS_009 unchanged).
- */
-// The top-level operations from which the check job walks the module in parallel (R-B39).
+/// The number of top-level operations from which `ExternCheckJob` walks a module in parallel.
+///
+/// It is meant to keep a small module off the thread pool of its context.
 constexpr size_t kParallelWalkMinOps = 4096;
 
+/// The check that the JIT's symbol table defines every external name of a program, on a thread of its own.
+///
+/// An external name is a symbol that the program uses but does not define, as `externalDeclarationNames` has it. The
+/// check finds a missing one before `main` runs, although most of the program's code is linked later.
+///
+/// An object makes at most one check, which `start` begins and `join` waits for. The destructor waits for it too, and
+/// drops its result. The job only reads the module and the symbol table. An LLVM fatal error on its thread is handled
+/// as on the loading thread, and so normally ends the process.
 class ExternCheckJob {
 public:
     ~ExternCheckJob() { joinThread(); }
 
-    // Starts the check of `module` against `jit`. With `hold` (test hosts,
-    // ECO_RUN_TIER_TEST_HOLD=extern-check) the job waits until `join` is called, so every other
-    // start-up stage has finished or failed before it looks.
-    // `known`: the names from the program cache's `externs` item (tiering 12); without it the job
-    // walks the module for them.
+    /// Starts checking the external names of a program against the symbol table of `jit`. May be called once.
+    ///
+    /// `known` is the list of names. If it has no value, the job walks `module` for them; otherwise `module` is not
+    /// used and may be null. `jit`, `module` and its context must last until the job is joined, the module must not
+    /// change meanwhile, and `registerSymbols` must already have been called on `jit`.
+    ///
+    /// `scan` is the scan of `module`, or null.
+    ///
+    /// Of `hooks`, the two for threads are called on the job's thread. With `hold`, which is for test hosts, the job
+    /// looks nothing up until `join` or the destructor is called.
     void start(EcoJIT &jit, mlir::ModuleOp module, const CompileThreadHooks &hooks, bool hold,
-               std::optional<std::vector<std::string>> known) {
+               std::optional<std::vector<std::string>> known, std::shared_ptr<const eco::symscan::ProgramScan> scan) {
         started_ = true;
         const bool parallel = !known && module && module.getBody()->getOperations().size() >= kParallelWalkMinOps;
-        thread_ = std::thread([this, &jit, module, hooks, hold, parallel, known = std::move(known)] {
+        thread_ = std::thread([this, &jit, module, hooks, hold, parallel, known = std::move(known),
+                               scan = std::move(scan)] {
             if (hooks.threadStarted)
                 hooks.threadStarted();
             if (hold) {
@@ -182,9 +210,7 @@ public:
                 cv_.wait(lock, [this] { return joining_; });
             }
             const auto t0 = std::chrono::steady_clock::now();
-            // R-B39: in parts on the context's pool for a large module only; a small one is
-            // walked faster than the pool's threads start.
-            names_ = known ? *known : eco::externalDeclarationNames(module, parallel);
+            names_ = known ? *known : eco::externalDeclarationNames(module, parallel, scan.get());
             if (llvm::Error err = jit.expectExternalNames(names_)) {
                 failed_ = true;
                 message_ = llvm::toString(std::move(err));
@@ -195,8 +221,8 @@ public:
         });
     }
 
-    // Waits for the job (at most once); returns its error, the run's stage-Symbols error of
-    // before, or success. Idempotent.
+    /// Waits for the job and returns its result: success, or a `LoweringError` of stage `Symbols` that lists the
+    /// missing names. Further calls return the same result, and before `start` it is success.
     llvm::Error join() {
         joinThread();
         if (!failed_)
@@ -204,12 +230,15 @@ public:
         return loadError(LoweringStage::Symbols, message_);
     }
 
+    /// Returns whether `start` has been called.
     bool started() const { return started_; }
+    /// Returns how long the check itself took, a hold not counted. Valid after `join`.
     std::chrono::steady_clock::duration ran() const { return ran_; }
-    // The names checked; valid after `join`.
+    /// Returns the names that were checked, sorted. Valid after `join`, until this object is destroyed.
     const std::vector<std::string> &names() const { return names_; }
 
 private:
+    /// Releases a held job and waits for the thread to end. Does nothing if no thread is running.
     void joinThread() {
         if (!thread_.joinable())
             return;
@@ -224,43 +253,155 @@ private:
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    bool joining_ = false;
+    bool joining_ = false;   ///< Guarded by `mu_`. Ends a hold.
     bool started_ = false;
-    bool failed_ = false;   // written by the job, read after the join
+    // The job writes these without a lock, so they are read only after the join.
+    bool failed_ = false;
     std::string message_;
-    std::vector<std::string> names_;   // written by the job, read after the join
+    std::vector<std::string> names_;
     std::chrono::steady_clock::duration ran_{};
 };
 
-/**
- * What the program cache gave this run (tiering 12, A3): the module (or nothing: a miss of the
- * whole set) and each item it could decode.
- */
+/// Begins the module item of a program that was lowered in parts. MLIR bytecode, the other form of the item, begins
+/// otherwise.
+constexpr llvm::StringLiteral kRecipeMagic("ECO-PROGRAM-PARTS 1\n");
+
+/// Takes the results for fragments from a `PartCache` and holds back the new ones, so that they are stored only once the
+/// program made from them has been shown to start.
+class HeldPartStore final : public eco::PartStore {
+public:
+    /// `cache` may be null, and must otherwise last as long as this object.
+    explicit HeldPartStore(PartCache *cache) : cache_(cache) {}
+
+    std::unique_ptr<llvm::MemoryBuffer> load(eco::PartEntry kind, const eco::PartKey &key) override {
+        return cache_ ? cache_->loadPart(cachedKind(kind), key) : nullptr;
+    }
+    void store(eco::PartEntry kind, const eco::PartKey &key, std::string bytes) override {
+        if (!cache_)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_.push_back({cachedKind(kind), key, std::move(bytes)});
+    }
+    /// Hands over to the cache what `store` was given.
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (Held &h : held_)
+            cache_->storePart(h.kind, h.key, std::move(h.bytes));
+        held_.clear();
+    }
+
+private:
+    struct Held {
+        CachedKind kind;
+        Digest key;
+        std::string bytes;
+    };
+    static CachedKind cachedKind(eco::PartEntry kind) {
+        switch (kind) {
+        case eco::PartEntry::Symbols: return CachedKind::PartSymbols;
+        case eco::PartEntry::Facts: return CachedKind::PartFacts;
+        case eco::PartEntry::Lowered: return CachedKind::PartLowered;
+        }
+        return CachedKind::PartSymbols;
+    }
+    PartCache *cache_;
+    std::mutex mutex_;
+    std::vector<Held> held_;   ///< Guarded by `mutex_`.
+};
+
+/// Lowers `bytes` fragment by fragment. Returns null if that is not possible, and the program must then be lowered whole.
+mlir::OwningOpRef<mlir::ModuleOp> prepareInParts(llvm::StringRef bytes, mlir::MLIRContext &ctx,
+                                                 const LoadOptions &options, LoweringStats *stats) {
+    if (!options.closedWorld || !eco::isProgramBundle(bytes))
+        return nullptr;
+    std::unique_ptr<LoweringStats::Scope> s;
+    if (stats)
+        s = std::make_unique<LoweringStats::Scope>(*stats, "MLIR lowering in parts");
+    eco::PartsStats st;
+    auto parts = eco::lowerProgramInParts(bytes, ctx, options.partStore, &st, options.scan);
+    if (!parts) {
+        // Lowering it whole also reports what is wrong with a program that is not valid.
+        const std::string why = llvm::toString(parts.takeError());
+        if (options.scan)
+            *options.scan = {};
+        if (options.verbose)
+            llvm::errs() << options.fatalPrefix << "not lowered in parts: " << why << "\n";
+        return nullptr;
+    }
+    if (options.verbose) {
+        // Written at once, because another thread may be writing a line of its own.
+        std::string line;
+        llvm::raw_string_ostream(line)
+            << options.fatalPrefix << "lowered in parts: " << st.parts << ", " << st.loweredHits
+            << " of them from the cache; seconds: "
+            << llvm::format("parse %.2f, early %.2f, exchange %.2f, late %.2f, splice %.2f, link %.2f, "
+                            "program %.2f\n",
+                            st.parse, st.early, st.exchange, st.late, st.splice, st.link, st.program);
+        llvm::errs() << line;
+    }
+    eco::prepareSplitSource(**parts, options.scan.get());
+    if (options.recipe)
+        *options.recipe = (kRecipeMagic + llvm::toHex(st.loweredKeys, /*LowerCase=*/true) + "\n").str();
+    return std::move(*parts);
+}
+
+/// Makes the module that a recipe stands for from the program's input `bytes`, with the results for fragments from
+/// `options.partCache`, and sets `scan` to its scan. Returns null if the program cannot be lowered in parts.
+mlir::OwningOpRef<mlir::ModuleOp> makeFromRecipe(llvm::StringRef bytes, mlir::MLIRContext &ctx, const LoadOptions &options,
+                                                 std::shared_ptr<eco::symscan::ProgramScan> &scan) {
+    HeldPartStore store(options.partCache);
+    LoadOptions inParts = options;
+    inParts.partStore = &store;
+    inParts.scan = std::make_shared<eco::symscan::ProgramScan>();
+    auto module = prepareInParts(bytes, ctx, inParts, nullptr);
+    if (!module)
+        return nullptr;
+    store.release();   // Results that had gone from the cache.
+    scan = std::move(inParts.scan);
+    return module;
+}
+
+/// What the program cache gave this run.
+///
+/// Without a module, now or to come, the whole set is a miss. Every other member then has its default value, which
+/// `loadProgram` relies on. With a module, each other item is there or missing on its own. The `Hit` members remember
+/// what was found after the items have been moved out. `context` is declared before what lives in it, so that it is
+/// destroyed last.
 struct CachedProgramSet {
     std::unique_ptr<mlir::MLIRContext> context;
-    mlir::OwningOpRef<mlir::ModuleOp> module;
+    mlir::OwningOpRef<mlir::ModuleOp> module;   ///< Null after a miss, and while `moduleLoad` loads it.
     ObjectLoweringOptions lowering;
-    Digest setId{};
+    Digest setId{};                             ///< Identifies the set that the items belong to.
     bool moduleHit = false, planHit = false, factsHit = false, externsHit = false;
     std::optional<UnitPlan> plan;
-    std::unique_ptr<SplitFacts> facts;
-    std::optional<std::vector<std::string>> externs;
-    // The set's unit manifest (A4): loaded with the module, else empty (a new set, C12).
+    std::unique_ptr<SplitFacts> facts;          ///< Bound to `module`. If `moduleLoad` is set, that load binds them.
+    std::optional<std::vector<std::string>> externs;   ///< The external names.
+    /// The manifest, which holds the object keys that earlier runs recorded. Never null; empty if the set had none.
     std::shared_ptr<ProgramManifest> manifest = std::make_shared<ProgramManifest>();
-    uint64_t manifestLoaded = 0;
+    uint64_t manifestLoaded = 0;                ///< The manifest's generation as loaded, to tell later changes.
     bool manifestHit = false;
-    // A5: when plan, facts and externs all loaded, the module is parsed on a loader thread
-    // (`module` stays null; the facts are bound by the loader).
+    /// The load that reads the module on another thread, or null. It uses `context` and `facts`.
     std::shared_ptr<ProgramModuleLoad> moduleLoad;
+    /// Returns whether there is a module, or a load that will give one.
     bool hasModule() const { return module || moduleLoad; }
-    // A5 (S9): the set's `tierfacts` item, undecoded (decoded by `prepareTier` on a tier thread,
-    // only when a unit is hot in this run), or null.
+    /// The scan of `module` if that was lowered in parts, or null. A background load keeps its own.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
+    /// The split facts for tier 1, still encoded, or null. They are decoded only when tier 1 needs them.
     std::unique_ptr<llvm::MemoryBuffer> tierFacts;
 };
 
-// Loads the set of `key` in A3's order: the module (its bytes give the set id), then the plan, the
-// base facts and the external names of that set. A file that does not decode is reported to the
-// cache, which removes it; a missing module is a miss of the whole set. Never fails the run.
+/// Loads the program set of `key` from `cache`.
+///
+/// The module item is read first, because it gives the set id by which the others are found. If the plan, the facts and
+/// the external names are all there, the engine can start without the module, which is then parsed on another thread,
+/// unless `options.startupEager` is set. That load takes `source`, the program's input, for its fallback. In every
+/// other case `source` is left alone.
+///
+/// This function returns no error: an item that it finds unusable is reported to the cache and counts as missing, and
+/// if the module is parsed here and cannot be used, the whole set is a miss. The set is also a miss if `options` cannot
+/// be turned into lowering options, and the reason is not reported here.
+///
+/// `cache` must outlive a background load, and so must `options.stats` and `options.partCache`.
 CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key,
                                       const LoadOptions &options,
                                       std::unique_ptr<llvm::MemoryBuffer> &source) {
@@ -270,7 +411,7 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
     };
     CachedProgramSet set;
     auto lowering = objectLoweringOptionsFor(options);
-    if (!lowering) {   // the cold path reports it
+    if (!lowering) {
         llvm::consumeError(lowering.takeError());
         return set;
     }
@@ -282,14 +423,22 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
     }
     if (!loaded)
         return set;
+    // Lowered in parts, a program has its functions in another order, and the other items of the set go by the order. So
+    // the module has to be made in the way that the item says.
+    const bool recipe = loaded->bytes->getBuffer().starts_with(kRecipeMagic);
+    if (recipe) {
+        ProgramLinkMode link;
+        std::string linkError;
+        if (!programLinkModeFromEnvironment(link, linkError) || link != ProgramLinkMode::Parts)
+            return set;
+    }
     mlir::DialectRegistry registry;
     eco::registerRequiredDialects(registry);
     set.context = std::make_unique<mlir::MLIRContext>(registry);
     eco::loadRequiredDialects(*set.context);
     set.context->allowUnregisteredDialects();
     eco::registerSplitTranslations(*set.context);
-    // Every dialect is loaded before a loader thread parses in this context (loading one is not
-    // thread-safe; the engine's `create` would load the rest later).
+    // Not left to `LazyEngine::create`, because a load may be running in this context by then.
     set.context->loadAllAvailableDialects();
     set.lowering = *lowering;
     set.setId = loaded->setId;
@@ -332,7 +481,7 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
         }
     }
     s.reset();
-    // A5: the module on a loader thread when start-up needs it only for misses, else here.
+    // Everything that the engine needs in order to start is there, so the module can come later.
     if (set.planHit && set.factsHit && set.externsHit && !options.startupEager) {
         ProgramModuleLoad::Options lo;
         lo.bytes = std::move(loaded->bytes);
@@ -344,9 +493,23 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
         lo.onFailure = [&cache, key](const std::string &why) {
             cache.loadFailed(key, ProgramItem::Module, why);
         };
-        // R-B38: the input, kept until the latch opens, and today's cold path on it.
+        // If the cached module is bad, the load prepares the program from its input, without a cache.
         lo.source = std::move(source);
-        lo.coldPath = [ctx = set.context.get(), opts = options](std::unique_ptr<llvm::MemoryBuffer> in) {
+        LoadOptions again = options;
+        again.link = recipe ? ProgramLinkMode::Parts : ProgramLinkMode::Whole;
+        if (recipe) {
+            lo.make = [ctx = set.context.get(), opts = options](
+                          llvm::StringRef in, std::shared_ptr<const eco::symscan::ProgramScan> &scan)
+                -> llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> {
+                std::shared_ptr<eco::symscan::ProgramScan> made;
+                auto module = makeFromRecipe(in, *ctx, opts, made);
+                if (!module)
+                    return llvm::createStringError("the program cannot be lowered in parts");
+                scan = std::move(made);
+                return std::move(module);
+            };
+        }
+        lo.coldPath = [ctx = set.context.get(), opts = std::move(again)](std::unique_ptr<llvm::MemoryBuffer> in) {
             return parseAndPrepareSource(std::move(in), *ctx, opts, nullptr);
         };
         lo.failParseForTest = options.moduleLoadFailParse;
@@ -354,7 +517,14 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
         set.moduleHit = true;
         return set;
     }
-    {
+    if (recipe) {
+        auto p = scope("  start: program module from fragments");
+        set.module = makeFromRecipe(source->getBuffer(), *set.context, options, set.scan);
+        if (!set.module) {
+            cache.loadFailed(key, ProgramItem::Module, "the program cannot be lowered in parts");
+            return CachedProgramSet();
+        }
+    } else {
         auto p = scope("  start: program module parse");
         auto module = readProgramModule(loaded->bytes->getMemBufferRef(), *set.context);
         if (!module) {
@@ -365,7 +535,7 @@ CachedProgramSet loadCachedProgramSet(ProgramCache &cache, const ProgramKey &key
     }
     set.moduleHit = true;
     if (set.facts) {
-        if (llvm::Error err = bindSplitFacts(*set.facts, *set.module)) {
+        if (llvm::Error err = bindSplitFacts(*set.facts, *set.module, set.scan.get())) {
             cache.loadFailed(key, ProgramItem::Facts, llvm::toString(std::move(err)));
             set.facts.reset();
             set.factsHit = false;
@@ -385,27 +555,28 @@ llvm::Expected<PreparedLowering> prepareLoweringModule(std::unique_ptr<llvm::Mem
     };
     PreparedLowering prepared;
 
-    // 1. Parse and verify. The context runs MLIR's passes and the units'
-    // extraction on several threads.
     mlir::DialectRegistry registry;
     eco::registerRequiredDialects(registry);
     prepared.context = std::make_unique<mlir::MLIRContext>(registry);
     mlir::MLIRContext *context = prepared.context.get();
     eco::loadRequiredDialects(*context);
     context->allowUnregisteredDialects();
-    auto module = parseAndPrepareSource(std::move(mlir), *context, options, options.stats);
+    prepared.scan = std::make_shared<eco::symscan::ProgramScan>();
+    LoadOptions withScan = options;
+    withScan.scan = prepared.scan;
+    withScan.recipe = &prepared.recipe;
+    auto module = parseAndPrepareSource(std::move(mlir), *context, withScan, options.stats);
     if (!module)
         return module.takeError();
     prepared.module = std::move(*module);
 
-    // 4. The plan.
     auto lowering = objectLoweringOptionsFor(options);
     if (!lowering)
         return loadError(LoweringStage::Plan, llvm::toString(lowering.takeError()));
     prepared.lowering = *lowering;
     {
         auto s = scope("JIT unit plan");
-        auto p = eco::buildUnitPlan(*prepared.module, lowering->unitMaxOps);
+        auto p = eco::buildUnitPlan(*prepared.module, lowering->unitMaxOps, prepared.scan.get());
         if (!p)
             return loadError(LoweringStage::Plan, llvm::toString(p.takeError()));
         prepared.plan = std::move(*p);
@@ -414,6 +585,45 @@ llvm::Expected<PreparedLowering> prepareLoweringModule(std::unique_ptr<llvm::Mem
         return loadError(LoweringStage::Plan, "the program has no main");
     return std::move(prepared);
 }
+
+bool programLinkModeFromEnvironment(ProgramLinkMode &mode, std::string &error) {
+    mode = ProgramLinkMode::Parts;
+    const char *e = std::getenv("ECO_RUN_LINK");
+    const llvm::StringRef v(e ? e : "");
+    if (v.empty() || v == "parts")
+        return true;
+    if (v == "whole" || v == "verify") {
+        mode = v == "whole" ? ProgramLinkMode::Whole : ProgramLinkMode::Verify;
+        return true;
+    }
+    error = "ECO_RUN_LINK expects parts, whole or verify, not '" + v.str() + "'";
+    return false;
+}
+
+namespace {
+
+/// Returns an error if `parts` and `whole`, both prepared from the same input, do not give the same machine code.
+llvm::Error checkSameProgram(mlir::ModuleOp whole, mlir::ModuleOp parts, const LoadOptions &options) {
+    auto lowering = objectLoweringOptionsFor(options);
+    if (!lowering)
+        return loadError(LoweringStage::Pipeline, llvm::toString(lowering.takeError()));
+    std::string text;
+    auto result = eco::comparePrograms(
+        whole, parts, lowering->unitMaxOps,
+        {eco::splitFactsParamsForLevel(lowering->optLevel), eco::splitFactsParamsForLevel(kTierUpLevel)},
+        kJITLinkDataSliceGlobals, [&](const std::string &what) { text += "\n" + what; }, nullptr, options.scan.get());
+    if (!result)
+        return loadError(LoweringStage::Pipeline, llvm::toString(result.takeError()));
+    if (result->differences)
+        return loadError(LoweringStage::Pipeline, "ECO_RUN_LINK=verify: lowered in parts, the program differs in " +
+                                                      std::to_string(result->differences) + " places" + text);
+    if (options.verbose)
+        llvm::errs() << options.fatalPrefix << "verified: lowered in parts and whole, " << result->units
+                     << " units are the same\n";
+    return llvm::Error::success();
+}
+
+} // namespace
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
 parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContext &ctx,
@@ -424,13 +634,25 @@ parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContex
     };
     mlir::MLIRContext *context = &ctx;
     mlir::OwningOpRef<mlir::ModuleOp> module;
+    ProgramLinkMode link;
+    std::string linkError;
+    if (options.link)
+        link = *options.link;
+    else if (!programLinkModeFromEnvironment(link, linkError))
+        return loadError(LoweringStage::Pipeline, linkError);
+    mlir::OwningOpRef<mlir::ModuleOp> parts;
+    if (link != ProgramLinkMode::Whole)
+        parts = prepareInParts(mlir->getBuffer(), ctx, options, stats);
+    if (parts && link == ProgramLinkMode::Parts)
+        return std::move(parts);
     {
         auto s = scope("MLIR parse + verify");
         llvm::SourceMgr sm;
         sm.AddNewSourceBuffer(std::move(mlir), llvm::SMLoc());
         {
+            // Not verified here, so that the time for that is recorded apart.
             auto p = scope("  start: parse");
-            module = mlir::parseSourceFile<mlir::ModuleOp>(sm, context);
+            module = eco::loadProgramModule(sm, mlir::ParserConfig(context, /*verifyAfterParse=*/false));
         }
         bool verified = false;
         if (module) {
@@ -441,20 +663,25 @@ parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContex
             return loadError(LoweringStage::Parse, "Failed to parse or verify MLIR source");
     }
 
-    // 2. The executable's closed-world pipeline (CGEN_081).
     if (!options.closedWorld)
         return loadError(LoweringStage::Pipeline, "open world is not supported");
     {
         auto s = scope("MLIR lowering pipeline");
-        if (mlir::failed(eco::runEcoToLLVMPipeline(*module, eco::closedWorldPipelineOptions(),
-                                                   stats)))
+        eco::EcoPipelineOptions pipeline = eco::closedWorldPipelineOptions();
+        if (!parts)   // Otherwise the scan is of the program that was lowered in parts.
+            pipeline.scan = options.scan;
+        if (mlir::failed(eco::runEcoToLLVMPipeline(*module, pipeline, stats)))
             return loadError(LoweringStage::Pipeline, "Lowering pipeline failed");
     }
 
-    // 3. Compact calls (the module is frozen from here on).
     {
         auto s = scope("JIT unit plan");
         eco::prepareSplitSource(*module);
+    }
+    if (parts) {
+        if (llvm::Error err = checkSameProgram(*module, *parts, options))
+            return std::move(err);
+        return std::move(parts);
     }
     return std::move(module);
 }
@@ -462,8 +689,7 @@ parseAndPrepareSource(std::unique_ptr<llvm::MemoryBuffer> mlir, mlir::MLIRContex
 llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> mlir,
                                           const LoadOptions &options) {
     initialiseLlvmOnce();
-    // The mode, the compile threads and the speculation policy (06 Design 6
-    // and 11), first: a bad ECO_RUN_SPECULATE fails before any work.
+    // The policies and the linker come first, so that a bad value for one of them fails before the program is parsed.
     const bool eager = options.eager || eagerFromEnvironment() || !lazyUnsupportedReason().empty();
     const unsigned threads = effectiveJitThreads(options.jitThreads, availableCpuCount());
     std::string speculateError;
@@ -471,11 +697,6 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
         resolveSpeculatePolicy(options.speculate, !eager, threads, speculateError);
     if (!speculateError.empty())
         return loadError(LoweringStage::Pipeline, speculateError);
-    // Tiering (plans/eco-run-tiering-05-hot-sampler.md, Design 7): the policy
-    // and theta, resolved before any work for the same reason. The default
-    // detector counts (CGEN_108) and asks nothing of the system; a sampling
-    // detector (test hosts) also asks for the sample signal, the sample timer
-    // and that no tracer is attached (SYS_014).
     std::string tierError;
     TierOff tierOff = TierOff::Default;
     const TierProbes probes = tierProbesFor(options.tierDetect, processTierProbes());
@@ -490,38 +711,37 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     const uint64_t tierHotNs = resolveTierHotNs(options.tierHotNs, tierError);
     if (!tierError.empty())
         return loadError(LoweringStage::Pipeline, tierError);
-    // A test host's sync mode tiers each unit inside its first call's pause,
-    // so nothing is lowered ahead.
+    // Sync mode tiers a unit while its first call waits, so nothing is lowered ahead.
     if (tier == TierPolicy::On && options.tierSync)
         speculate = SpeculatePolicy::Off;
-    // The linker, once (ECO_JIT_LINKER, plans/eco-run-jit-11-jitlink.md): a
-    // bad value fails before any work.
     auto linker = selectJITLinker(options.engine.linker);
     if (!linker)
         return loadError(LoweringStage::Pipeline, llvm::toString(linker.takeError()));
     LoadOptions withLinker = options;
     withLinker.engine.linker = *linker;
 
-    // 1-4. Parse, the pipeline, the plan; or the prepared set from the program cache (tiering
-    // 12, A3), whose module stands for steps 1-3 and whose items stand for the plan, the base
-    // facts and the external names. A bad or missing item is computed as without the cache.
+    // Steps 1 to 4, or what the program cache has of their results. What is missing of a set is computed.
     CachedProgramSet cached;
     if (options.programCache && options.programKey)
         cached = loadCachedProgramSet(*options.programCache, *options.programKey, withLinker, mlir);
+    HeldPartStore partStore(options.partCache);
     std::unique_ptr<mlir::MLIRContext> context;
     mlir::OwningOpRef<mlir::ModuleOp> module;
     UnitPlan plan;
     ObjectLoweringOptions lowering;
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
+    std::string recipe;
     if (cached.hasModule()) {
         context = std::move(cached.context);
-        module = std::move(cached.module);   // null under a background load (A5)
+        module = std::move(cached.module);   // null under a background load
+        scan = std::move(cached.scan);
         lowering = cached.lowering;
         if (cached.plan) {
             plan = std::move(*cached.plan);
         } else {
             auto s = options.stats ? std::make_unique<LoweringStats::Scope>(*options.stats, "JIT unit plan")
                                    : nullptr;
-            auto p = eco::buildUnitPlan(*module, lowering.unitMaxOps);
+            auto p = eco::buildUnitPlan(*module, lowering.unitMaxOps, scan.get());
             if (!p)
                 return loadError(LoweringStage::Plan, llvm::toString(p.takeError()));
             plan = std::move(*p);
@@ -529,20 +749,21 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
         if (plan.index.byName.find("eco_main") == plan.index.byName.end())
             return loadError(LoweringStage::Plan, "the program has no main");
     } else {
+        withLinker.partStore = &partStore;
         auto prepared = prepareLoweringModule(std::move(mlir), withLinker);
+        withLinker.partStore = nullptr;
         if (!prepared)
             return prepared.takeError();
         context = std::move(prepared->context);
         module = std::move(prepared->module);
         plan = std::move(prepared->plan);
         lowering = prepared->lowering;
+        scan = std::move(prepared->scan);
+        recipe = std::move(prepared->recipe);
     }
 
-    // 5. The object engine with the symbol table, and the up-front check of
-    // every external declaration (a missing kernel is named before main).
-    // The TLS offsets come from the decision the lowering options took
-    // (CGEN_104); a caller's own `hostTls` is overwritten. The two must agree:
-    // on RuntimeDyld an inline-TLS unit would link silently wrong.
+    // Step 5. The lowering options were made with the same decision about thread-local words. The check makes sure of
+    // it here, because an engine without the offsets refuses every object that reads the words inline.
     withLinker.engine.hostTls = decideHostTls(withLinker.engine, nullptr);
     if (llvm::Error err = checkInlineTlsAgreement(lowering.jitInlineTls, withLinker.engine.hostTls))
         return loadError(LoweringStage::Symbols, llvm::toString(std::move(err)));
@@ -553,30 +774,26 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     auto jitScope = scope("start: JIT create");
     auto jit = EcoJIT::create(withLinker.engine);
     jitScope.reset();
-    if (!jit)   // the slab, the linker or a link plugin (15's jitdump), not the symbol table
+    if (!jit)   // The symbol table is not involved yet, so this is not a failure of stage `Symbols`.
         return loadError(LoweringStage::Link, llvm::toString(jit.takeError()));
     {
         auto s = scope("start: runtime symbols");
         if (llvm::Error err = eco::registerRuntimeSymbols(**jit))
             return loadError(LoweringStage::Symbols, llvm::toString(std::move(err)));
     }
-    // The external-name check: on its own thread (B4), joined before main; inline under the
-    // start-up of before step 12 (ECO_RUN_TIER_TEST_STARTUP=eager).
     ExternCheckJob check;
     if (options.startupEager) {
         auto s = scope("start: external-name check");
-        if (llvm::Error err = (*jit)->expectExternalNames(eco::externalDeclarationNames(*module)))
+        if (llvm::Error err = (*jit)->expectExternalNames(eco::externalDeclarationNames(*module, false, scan.get())))
             return loadError(LoweringStage::Symbols, llvm::toString(std::move(err)));
     } else {
-        // Every dialect loaded before the job reads the module: `LazyEngine::create` loads them
-        // too, and loading one is not thread-safe beside a reader.
+        // Not left to `LazyEngine::create`, because the job may be reading the module by then.
         context->loadAllAvailableDialects();
         check.start(**jit, module ? *module : mlir::ModuleOp(), options.compileThreadHooks,
-                    options.externCheckHold, std::move(cached.externs));
+                    options.externCheckHold, std::move(cached.externs), scan);
     }
-    // Joins the check (its wait is the `start: external-name check` row) and, when it found
-    // missing names, returns its error in place of `other`: the user sees the message of before
-    // whichever stage failed first (B4, error precedence).
+    // Joins the check. If it found missing names, that error is returned in place of `other`, because a missing name
+    // can be what made the other step fail. Which one the user sees then does not depend on which came first.
     auto joinCheck = [&](llvm::Error other) -> llvm::Error {
         if (!check.started())
             return other;
@@ -594,7 +811,7 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
         return other;
     };
 
-    // 6-8. The engine: stubs, data unit, start-up and pinned units (or all).
+    // Step 6.
     LazyEngineOptions eo;
     eo.threads = threads;
     eo.eager = eager;
@@ -603,7 +820,7 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     eo.tier = tier;
     eo.tierOff = tierOff;
     eo.tierHotNs = tierHotNs;
-    eo.coreSync = tier == TierPolicy::On;   // HEAP_105: the barrier is registered in start()
+    eo.coreSync = tier == TierPolicy::On;   // `start` then registers the process for the cross-core barrier
     eo.tierSelect = options.tierSelect;
     eo.tierDrainLimit = options.tierDrainLimit;
     eo.tierSync = options.tierSync;
@@ -631,18 +848,19 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     eo.epochMonotonicNs = options.epochMonotonicNs;
     eo.beforeCreateFails = [&check] { (void)llvm::consumeError(check.join()); };
     eo.prebuiltFacts = std::move(cached.facts);
+    eo.scan = scan;
     if (options.programCache && options.programKey)
         eo.manifest = cached.manifest;
     eo.manifestVerifyKeys = options.manifestVerifyKeys;
     eo.moduleLoad = cached.moduleLoad;
-    if (options.programCache && options.programKey && cached.hasModule()) {   // A5 (S9)
+    if (options.programCache && options.programKey && cached.hasModule()) {
         eo.cachedTierFacts = std::move(cached.tierFacts);
         eo.storeTierFacts = !eo.cachedTierFacts;
         ProgramCache *pc = options.programCache;
         const ProgramKey pk = *options.programKey;
         eo.tierFactsBad = [pc, pk](const std::string &why) { pc->loadFailed(pk, ProgramItem::TierFacts, why); };
     } else if (options.programCache && options.programKey) {
-        eo.storeTierFacts = true;   // a new set: stored once its module is
+        eo.storeTierFacts = true;   // The store waits with them until the new set has its id.
     }
     auto createScope = scope("start: engine create");
     auto engine = LazyEngine::create(std::move(context), std::move(module), std::move(plan),
@@ -669,13 +887,14 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
     linked.tierOff = linked.engine->tierOff();
     linked.tierThreads = linked.engine->tierThreads();
 
-    // Tiering 12, A3: the items this run computed go to the program cache, off the critical path,
-    // now that they made a working start.
+    // What this run computed is stored only now, when it has been shown to give an engine that starts.
+    partStore.release();
     if (options.programCache && options.programKey) {
         ProgramStoreJob job;
         job.cache = options.programCache;
         job.key = *options.programKey;
-        job.module = linked.engine->frozenModule();   // null under a background load (A5)
+        job.module = linked.engine->frozenModule();   // null under a background load, which stores no module
+        job.recipe = std::move(recipe);
         job.plan = &linked.engine->plan();
         job.facts = &linked.engine->baseFacts();
         job.storeModule = !cached.moduleHit;
@@ -687,7 +906,7 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
             if (check.started())
                 job.externs = check.names();
             else
-                job.externs = eco::externalDeclarationNames(job.module);
+                job.externs = eco::externalDeclarationNames(job.module, false, scan.get());
         }
         job.hooks = options.compileThreadHooks;
         job.hold = options.programStoreHold;
@@ -695,7 +914,8 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
         job.manifestLoaded = cached.manifestLoaded;
         linked.manifest = cached.manifest;
         linked.programStore = ProgramStore::start(std::move(job));
-        if (linked.programStore) {   // A5 (S9): the tier facts, when a tier thread builds them
+        if (linked.programStore) {
+            // A weak pointer, because the store must be destroyed before the engine, which keeps this callback.
             std::weak_ptr<ProgramStore> store = linked.programStore;
             linked.engine->setTierFactsSink([store](std::string bytes) {
                 if (auto s = store.lock())
@@ -722,7 +942,7 @@ llvm::Expected<LinkedProgram> loadProgram(std::unique_ptr<llvm::MemoryBuffer> ml
                 if (!missed.empty())
                     line += "; missed:" + missed + " (stored after start)";
             }
-            llvm::errs() << line << "\n";
+            llvm::errs() << line + "\n";
         }
     }
     return std::move(linked);

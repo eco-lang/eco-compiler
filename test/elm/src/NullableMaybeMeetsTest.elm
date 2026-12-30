@@ -1,10 +1,15 @@
 module NullableMaybeMeetsTest exposing (main)
 
-{-| `Maybe` values in an `Array` that is sliced (`Array.slice` reaches elm/core's
-`sliceLeft`, whose let-bound helper keeps a type variable nothing fixes), pushed
-and appended, and in `Dict` values, `Set`-built lists and `List.sortWith`.
+{-| `Maybe` values keep their meaning in containers whose own code handles them at a type variable.
 
-Expected output from elm make + node.
+The representation of `Maybe` is chosen by type, and a value may be seen both as a `Maybe String`
+and as a bare type variable. `Array.slice` is here for elm/core's `sliceLeft`, whose let-bound
+helper keeps a type variable that nothing fixes. These arrays are too short for that helper to run,
+so it only takes part in the compilation. The program also pushes to and appends arrays of `Maybe`s,
+reads them from `Dict` values, makes them from the elements of a `Set`, and sorts them with
+`List.sortWith`.
+
+The expected output is that of `elm make` and node.
 
 -}
 
@@ -22,10 +27,14 @@ import Html exposing (text)
 import Set
 
 
+{-| A payload that is a record, beside the `String` of the other `Maybe`s.
+-}
 type alias Rec =
     { n : Int }
 
 
+{-| Returns `"N"` for `Nothing`, and `"J"` followed by the String for a `Just`.
+-}
 describe : Maybe String -> String
 describe m =
     case m of
@@ -36,6 +45,8 @@ describe m =
             "J" ++ s
 
 
+{-| Returns `"N"` for `Nothing`, and `"J"` followed by the number for a `Just`.
+-}
 describeR : Maybe Rec -> String
 describeR m =
     case m of

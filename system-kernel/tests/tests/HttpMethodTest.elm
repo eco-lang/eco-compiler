@@ -1,13 +1,15 @@
 module HttpMethodTest exposing (suite)
 
-{-| Tests `Http.Method.fromString` and `Http.Method.toString` (plans/eco-system-typed-api.md A1).
+{-| Tests `Http.Method.fromString` and `Http.Method.toString`. The compiler cannot see that a method
+is paired with the wrong name, so such a mistake would go unnoticed without them.
 
 What the tests establish:
 
-  - Every listed method, `OPTIONS` included, round-trips: `fromString (toString m) == m`, and its
-    name is the constructor's.
-  - `fromString` matches exactly: a name in another case, or an unlisted one, is `UNKNOWN` with
-    the name as given, and `toString (UNKNOWN name)` gives the name back.
+  - Each of the nine methods with a constructor, `OPTIONS` included, has the constructor's name, and
+    that name reads back as the method.
+  - `fromString` matches exactly: `get`, in the wrong case, and `PROPFIND`, which has no
+    constructor, give `UNKNOWN` with the name as given.
+  - `toString` of an `UNKNOWN` gives its name back.
 
 -}
 
@@ -16,6 +18,8 @@ import Http.Method as Method exposing (Method(..))
 import Test exposing (Test, describe, test)
 
 
+{-| The nine methods that have a constructor of their own, each with its name.
+-}
 listed : List ( Method, String )
 listed =
     [ ( GET, "GET" )
@@ -30,6 +34,9 @@ listed =
     ]
 
 
+{-| One test for each listed method, then the ones for `OPTIONS` alone and for names without a
+constructor.
+-}
 suite : Test
 suite =
     describe "Http.Method"

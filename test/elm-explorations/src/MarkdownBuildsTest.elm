@@ -1,10 +1,12 @@
 module MarkdownBuildsTest exposing (main)
 
-{-| `Markdown.toHtml` and `toHtmlWith` link and run on every runner
-(plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, test 7): the program builds markdown nodes with
-each option set inside a `Platform.worker` and logs how many it built. Nothing is serialised, because the
-node is a widget on JavaScript and a tree natively and on the JVM (M8); the output is recorded from stock
-Elm.
+{-| `Markdown.toHtml` and `Markdown.toHtmlWith` link and run on every runner.
+
+The program builds six markdown nodes inside a `Platform.worker`, over four option sets and an
+empty source, and logs how many it built. The nodes themselves are not checked: a node is a widget
+on JavaScript and an ordinary tree natively and on the JVM, so there is no common text to compare.
+The expected output is stock Elm's.
+
 -}
 
 -- CHECK: built: 6
@@ -15,11 +17,16 @@ import Html.Attributes exposing (class)
 import Markdown
 
 
+{-| A document with a heading, emphasis, code, a link, quotes and dashes, a table, a list and a
+strikethrough.
+-}
 source : String
 source =
     "# Title\n\nSome *text* with `code`, a [link](http://example.com) and \"quotes\" -- here...\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- one\n- ~~two~~\n"
 
 
+{-| The default options and three others, which between them give each option more than one value.
+-}
 optionSets : List Markdown.Options
 optionSets =
     [ Markdown.defaultOptions
@@ -29,6 +36,8 @@ optionSets =
     ]
 
 
+{-| Six nodes: `toHtml` on `source` and on an empty String, then `source` under each option set.
+-}
 nodes : List (Html msg)
 nodes =
     Markdown.toHtml [ class "md" ] source
@@ -45,6 +54,8 @@ main =
         }
 
 
+{-| Logs the number of nodes built.
+-}
 report : ()
 report =
     let

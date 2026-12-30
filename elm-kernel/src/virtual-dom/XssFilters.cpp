@@ -1,21 +1,21 @@
-//===- XssFilters.cpp - elm/virtual-dom 1.0.5 XSS filters -------------------===//
-//===----------------------------------------------------------------------===//
-
 #include "XssFilters.hpp"
 
 namespace Elm::Kernel::Xss {
 
 namespace {
 
+/// Returns the lowercase form of `c` if it is an ASCII capital letter, and `c` itself otherwise.
 char16_t asciiLower(char16_t c) {
     return (c >= u'A' && c <= u'Z') ? static_cast<char16_t>(c + 32) : c;
 }
 
+/// Returns whether `c` is an ASCII letter, in either case.
 bool isAsciiLetter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-// Tests whether `s` equals the ASCII string `word`, ASCII-case-insensitively.
+/// Returns whether `s` equals `word` when ASCII letters are compared without regard to case. `word` must be a
+/// null-terminated ASCII string and must not be null.
 bool equalsIgnoreCase(const std::u16string& s, const char* word) {
     size_t i = 0;
     for (; word[i] != '\0'; ++i) {

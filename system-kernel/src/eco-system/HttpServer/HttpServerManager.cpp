@@ -1,8 +1,9 @@
 //===- HttpServerManager.cpp - The C++ effect manager of Http.Server ------===//
 //
-// The manager's state, the router and every server's taggers, is one entry of a `Registry`, so the collector keeps
-// those values alive and updates their encoded words when it moves them. Each function decodes the words it needs,
-// or writes new ones, with no allocation in between, so the decoded pointers are current until they are rooted.
+// What the manager remembers between calls, the router and every server's taggers, is one entry of a `Registry`. The
+// collector therefore keeps those values alive, and updates their encoded words when it moves them. A word copied out
+// of the entry is not updated, so a function that copies one roots the copy before anything allocates on the Elm heap,
+// and a function that stores new words does so before anything has allocated there since it read them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,11 +26,11 @@ namespace {
 using namespace HttpServerManager;
 using HttpSrv::RequestData;
 
-/// The manager's state: the router of the last `onEffects`, and the taggers of the current subscriptions grouped by
-/// server id, in subscription order. All are encoded HPointer words; `routerEnc` is 0 until the first `onEffects`.
+/// What the manager was given by the last `onEffects`: its router, and the taggers of the program's subscriptions. Both
+/// are held as encoded HPointer words.
 struct ManagerState {
-    uint64_t routerEnc = 0;
-    std::map<int64_t, std::vector<uint64_t>> taggers;
+    uint64_t routerEnc = 0;  ///< 0 until the first `onEffects`.
+    std::map<int64_t, std::vector<uint64_t>> taggers;  ///< By server id, each list in subscription order.
 
     /// Calls `f` on every encoded word the state holds, as `Registry` requires.
     template <typename F>
@@ -40,15 +41,15 @@ struct ManagerState {
     }
 };
 
-/// Returns the registry that holds the manager's state. It is created on the first call and never deleted, as
-/// `Registry` requires.
+/// Returns the registry that holds the manager's state, creating it on the first call. It is never deleted, as
+/// `Registry` requires, so the reference stays valid.
 Registry<ManagerState>& registry() {
     static auto* r = new Registry<ManagerState>("eco-system-http-server-manager");
     return *r;
 }
 
-/// Returns the manager's single state entry, creating an empty one on the first call and after a heap reset has
-/// discarded the registry's entries. The reference is invalidated when a heap reset discards the entry.
+/// Returns the manager's one state entry, creating an empty one if there is none: on the first call, and on the first
+/// after a heap reset. The reference is valid until the registry is next used after a heap reset.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -57,8 +58,8 @@ ManagerState& state() {
     return *r.find(id);
 }
 
-/// Returns whether any current `OnRequest` subscription names `serverId`; false before the first `onEffects`.
-/// Installed as `HttpManagerHooks::hasSubscriber`.
+/// Returns whether an `OnRequest` subscription among those of the last `onEffects` names `serverId`; false before the
+/// first `onEffects`. Installed as `HttpManagerHooks::hasSubscriber`.
 bool hasSubscriber(int64_t serverId) {
     ManagerState& st = state();
     if (st.routerEnc == 0) return false;
@@ -68,7 +69,7 @@ bool hasSubscriber(int64_t serverId) {
 
 // --- Delivery -------------------------------------------------------------------
 
-/// Returns a new `Bytes` value holding a copy of `b`, or the shared empty `Bytes` constant when `b` is empty. A GC
+/// Returns a `Bytes` value holding a copy of `b`: a new object, or the embedded empty constant when `b` is empty. A GC
 /// point when `b` is not empty.
 HPointer makeBytes(const std::string& b) {
     if (b.empty()) return alloc::emptyBytes();
@@ -77,12 +78,14 @@ HPointer makeBytes(const std::string& b) {
     return bb.hp;
 }
 
-/// Builds the tagger argument for request `key` of `serverId` from `ev`, then, for each tagger of `serverId` as the
-/// subscriptions stood on entry, calls it on that argument, sends the result to the program and drains the
-/// scheduler once. Calls nothing when the server has no taggers. Installed as
-/// `HttpManagerHooks::deliver`; runs Elm code, which may change the subscriptions.
+/// Delivers request `key` of `serverId`, described by `ev`, to the program. Installed as `HttpManagerHooks::deliver`.
+///
+/// Every tagger the server has on entry is called, in subscription order, on one tagger argument built from `ev`. After
+/// each call the result is sent to the program and the scheduler is drained, before the next tagger is called. This
+/// runs Elm code, which may change the subscriptions; the taggers that are called stay those of entry. Does nothing
+/// when the server has no tagger.
 void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
-    {   // `find`, not `[]`: no empty entry is left behind for a server nobody subscribes to
+    {   // `find`, not `[]`, which would leave an empty entry for a server nobody subscribes to.
         ManagerState& st = state();
         auto it = st.taggers.find(serverId);
         if (it == st.taggers.end() || it->second.empty()) return;
@@ -100,7 +103,6 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
     Elm::StackRootGuard g({&router, &arg, &hdrs, &body, &mu, &hb, &name, &value, &values, &kfu});
     auto& rs = Allocator::instance().getRootSet();
 
-    // The header pairs are collected in a rooted range and turned into a list in one call.
     {
         std::vector<HPointer> ptrs(ev.headers.size(), alloc::listNil());
         size_t saved = rs.stackRangePoint();
@@ -124,9 +126,9 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
                         TAGGER_KEY_MASK);
     arg = alloc::tuple3(alloc::boxed(mu), alloc::boxed(hb), alloc::boxed(kfu), TAGGER_ARG_MASK);
 
-    // Snapshot the taggers, since a tagger or the drain may run onEffects and replace them. Nothing allocates
-    // between the decodes and the range push, so the decoded pointers are current when they become roots.
-    // Building the argument runs no Elm code, so the entry checked on entry is still there.
+    // The taggers are copied, since the Elm code run below may lead to an `onEffects` that replaces them. Nothing
+    // allocates on the Elm heap between the decodes and the range push, so the copies are current when they become
+    // roots. Building the argument ran no Elm code, so the taggers found on entry are still there.
     ManagerState& st = state();
     const std::vector<uint64_t>& words = st.taggers.find(serverId)->second;
     std::vector<HPointer> taggers;
@@ -137,7 +139,8 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message goes on in the kind the tagger returns it in, as `sendToApp` requires: one that is an Int,
+            // Float or Char stays raw.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -149,22 +152,26 @@ void deliver(int64_t serverId, int64_t key, const RequestData& ev) {
 
 // --- Manager closures -----------------------------------------------------------
 
-/// Evaluates `init`: returns a task that succeeds with `()`, the manager's unused Elm state.
+/// Evaluates `init`: returns a task that succeeds with `()`. That is the manager's state as `PlatformRuntime` sees it,
+/// a placeholder, since the real state is `ManagerState`.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Evaluates `onEffects router cmds subs ()`. Replaces the stored router and taggers with those of `subs` and tells
-/// `HttpTables` the subscriptions changed. Then spawns the task of every `Respond` in `cmds` and, if there was
-/// any, drains the scheduler. Returns a task that succeeds with `()`. On Windows, any `OnRequest` subscription is
-/// a fatal error.
+/// Evaluates `onEffects router cmds subs state`: makes `subs` the current subscriptions and starts the responses in
+/// `cmds`. Returns a task that succeeds with `()`; `state` is not read.
+///
+/// It stores `router` and the taggers of `subs` in place of the earlier ones, and tells `HttpTables` that the
+/// subscriptions have changed. Then it spawns a process for the task of each command, in order, and drains the
+/// scheduler if there was one. On Windows an `OnRequest` in `subs` is a fatal error.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer cmds = dec(args[1]);
     HPointer subs = dec(args[2]);
     Elm::StackRootGuard g(&router, &cmds, &subs);
 
-    // Nothing allocates in this walk, so `subs` and the resolved objects stay current.
+    // Nothing allocates on the Elm heap from here until the taggers are stored, so the words in `wanted`, which are not
+    // rooted, stay current.
     std::map<int64_t, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
         void* obj = Allocator::resolveFast(c.current().p);
@@ -175,7 +182,7 @@ void* onEffectsEval(void* args[]) {
     }
 
 #if defined(_WIN32)
-    // A subscription has no way to report failure.
+    // Fatal, because a subscription has no way to report a failure to the program.
     if (!wanted.empty())
         ::Eco::Kernel::reportFatal("eco/system: Http.Server.onRequest is not supported on Windows yet");
 #endif
@@ -194,12 +201,13 @@ void* onEffectsEval(void* args[]) {
         Unboxable head;
         u8 kind;
         while (c.read(head, kind)) {
+            // `task` needs no root: nothing allocates on the Elm heap before `rawSpawn`, which keeps it current itself.
             HPointer task;
             {
                 Custom* cmd = static_cast<Custom*>(Allocator::resolveFast(head.p));
-                task = cmd->values[RESPOND_TASK_FIELD].p;   // no allocation in scope
+                task = cmd->values[RESPOND_TASK_FIELD].p;
             }
-            Scheduler::instance().rawSpawn(task);           // allocProcess roots `task`
+            Scheduler::instance().rawSpawn(task);
             spawned = true;
             c.advance();
         }
@@ -209,20 +217,20 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-/// Evaluates `onSelfMsg router msg state`: returns a task that succeeds with `state`. The manager sends itself
-/// no messages.
+/// Evaluates `onSelfMsg router msg state`: returns a task that succeeds with `state`, ignoring `msg`. The manager sends
+/// itself no messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-/// Evaluates `cmdMap f cmd`: returns `cmd` unchanged, since `Respond` produces no message.
+/// Evaluates `cmdMap f cmd`: returns `cmd` unchanged, since a `Respond` produces no message for `f` to change.
 void* cmdMapEval(void* args[]) {
     return args[1];
 }
 
 
-/// Evaluates `subMap f sub`: returns an `OnRequest` with the same server id whose tagger applies the old tagger and
-/// then `f`. Returns `sub` unchanged if it is not an `OnRequest`, or `resolve` returns null for it.
+/// Evaluates `subMap f sub`: returns an `OnRequest` with the server id of `sub`, whose tagger applies the tagger of
+/// `sub` and then `f`. A `sub` with another constructor is returned unchanged.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -231,12 +239,12 @@ void* subMapEval(void* args[]) {
     int64_t serverId = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));
         if (s->ctor != CTOR_ON_REQUEST) return reinterpret_cast<void*>(enc(sub));
         serverId = s->values[ON_REQUEST_SERVER_FIELD].i;
         old = s->values[ON_REQUEST_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, old);
     std::vector<Unboxable> fields{alloc::unboxedInt(serverId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_REQUEST, fields, ON_REQUEST_MASK)));
 }
@@ -250,8 +258,7 @@ using namespace Eco::System;
 
 namespace {
 
-/// Allocates the five manager closures, registers them under "Http.Server", and installs `hasSubscriber` and
-/// `deliver` as the `HttpTables` hooks.
+/// Does the work of `Eco_System_registerManager_Http_Server`, without its guard against exceptions. A GC point.
 void registerHttpServerManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();

@@ -1,9 +1,18 @@
-// The libc and libm functions LLVM's code generator may call on its own from JIT code, for an
-// intrinsic such as llvm.sin or llvm.memcpy (plans/eco-run-jit-03-symbol-table.md, "Libcalls").
-// Not generated: they are LLVM's choice, not eco's, and taking their addresses needs the real
-// prototypes. eco-jit-libcall-probe checks at build time that this list covers what LLVM emits.
+// `kLibcSymbols`, declared in `JitSymbolTable.h`, lists the functions and variables of the platform's libraries that
+// code compiled by the JIT may refer to. The list is written by hand. The build generates `kArchiveSymbols` from the
+// runtime and kernel archives, but these names belong to other libraries. Each entry takes the address of a function
+// or variable that a library header declares or, for two Windows names, that this file declares.
+//
+// LLVM decides which library functions it calls to carry out an intrinsic, an operation built into it such as
+// `llvm.sin` or `llvm.memcpy`, or in place of code such as a copying loop. The choice can depend on the platform, the
+// processor and the optimisation level. The build therefore runs `eco-jit-libcall-probe`, which compiles a sample
+// that uses many, but not all, of the intrinsics Eco's lowering creates, in a range of configurations, and fails if
+// the resulting code refers to a name that is not listed here. The remedy is to add the name. The sample leaves out
+// the functions in this list that the lowering calls by name: `asin`, `acos`, `atan` and `atan2`.
 #if !defined(_GNU_SOURCE) && !defined(_WIN32)
-#define _GNU_SOURCE 1   // sincos, exp10 (glibc and musl declare them only with it)
+/// The request to the C library's headers for their extensions. Without it, glibc and musl need not declare `sincos`
+/// and `exp10`. It must be defined before the first C library header is included.
+#define _GNU_SOURCE 1
 #endif
 #include "JitSymbolTable.h"
 
@@ -14,17 +23,25 @@
 #endif
 
 #if defined(_WIN32)
-extern "C" void __chkstk();   // the stack probe of frames over 4 KiB
-extern "C" int _fltused;      // data, not a function: MSVC's "uses floating point" marker (CRT-defined)
+/// Probes the stack for a function with a large frame. It is declared here only so that its address can be taken.
+extern "C" void __chkstk();
+/// The marker that an object file refers to when it uses floating point, under Microsoft's conventions. It is a
+/// variable, not a function, and one of the libraries that the program is linked with must define it.
+extern "C" int _fltused;
 #endif
 
 namespace {
+/// A pointer to a function of one `double`, such as `sin`. A cast to this type picks the `double` version of a
+/// function that C++ also overloads for `float` and `long double`.
 using D1 = double (*)(double);
+/// A pointer to a function of two `double`s, such as `pow`, used in casts as `D1` is.
 using D2 = double (*)(double, double);
 } // namespace
 
 namespace eco::jit {
 
+/// Expands to the initialiser of a `SymbolEntry` for `name`, whose address is `ptr`. It is a macro so that the name can
+/// be turned into a string.
 #define ECO_LIBCALL(name, ptr) {#name, reinterpret_cast<const void *>(ptr)}
 
 const SymbolEntry kLibcSymbols[] = {

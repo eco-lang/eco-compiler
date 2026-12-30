@@ -1,10 +1,16 @@
 //===- ZlibFeed.hpp - Feeding zlib input of any size in slices ------------===//
 //
-// zlib's `avail_in` is a 32-bit `uInt`, so an input of 4 GiB or more cannot be handed to it in one go: a plain
-// `static_cast<uInt>(n)` would silently drop all but `n` modulo 2^32 bytes. Every zlib loop of eco/system (the
-// WebSocket permessage-deflate engine and the Codec streams) therefore gives zlib its input in slices of at most
-// `kZlibMaxSlice` bytes, through `zlibRefill`, and treats the input as consumed only when zlib has consumed its
-// slice and no slice is left.
+// An input buffer can be larger than zlib can be told about, and this header lets a caller feed all of one to zlib,
+// piece by piece.
+//
+// A zlib stream (`z_stream`) is given input as a pointer, `next_in`, and a byte count, `avail_in`. The count is a
+// `uInt`, which is 32 bits wide, while a buffer's size is a `size_t`. Casting a size of 4 GiB or more to `uInt`
+// keeps only the size modulo 2^32, so zlib would silently miss the rest of the input.
+//
+// The input is therefore handed over in slices: consecutive pieces, each small enough for `avail_in`. `zlibRefill`
+// hands over the next slice once zlib has consumed the one before, and is called in the loop that calls `deflate`
+// or `inflate`. A caller that keeps track of its position in the input itself can instead limit each piece to
+// `zlibSlice()` bytes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,29 +27,45 @@
 
 namespace Eco::System {
 
-/// The most input bytes zlib is given at once: 1 GiB, well inside `uInt`.
+/// The largest number of input bytes in one slice, unless a test has set another. It is well below the 4 GiB at which
+/// a 32-bit `uInt` overflows.
 inline constexpr size_t kZlibMaxSlice = size_t{1} << 30;
 
 #if ECO_TEST_HOOKS
-/// Test-only (ZLIB-01): the slice size `zlibSlice` returns instead of `kZlibMaxSlice`, or 0 for the default. A
-/// unit test sets a tiny slice so that ordinary inputs take the many-slice paths.
+/// Returns the slice size that a test has set, in bytes, for the test to read or change. 0, the initial value, means
+/// that `kZlibMaxSlice` is used.
+///
+/// A tiny size makes ordinary inputs take the paths for many slices. A size must fit in a `uInt`; nothing checks
+/// this. The setting is shared by the whole process and lasts until it is changed, so a test must set it back to 0.
+/// The reference stays valid until the process ends.
 inline std::atomic<size_t>& zlibSliceForTest() {
     static std::atomic<size_t> v{0};
     return v;
 }
-/// Returns the slice size in use: `kZlibMaxSlice`, unless a test has set another.
+/// Returns the largest number of input bytes to give zlib at once: `kZlibMaxSlice`, unless a test has set another
+/// size.
 inline size_t zlibSlice() {
     const size_t v = zlibSliceForTest().load(std::memory_order_relaxed);
     return v != 0 ? v : kZlibMaxSlice;
 }
 #else
-/// Returns the slice size in use: `kZlibMaxSlice`.
+/// Returns the largest number of input bytes to give zlib at once.
 inline constexpr size_t zlibSlice() { return kZlibMaxSlice; }
 #endif
 
-/// Hands `s` its next input slice: when zlib has consumed all it was given (`avail_in == 0`) and `left` bytes
-/// remain at `p`, points `next_in` at up to `zlibSlice()` of them and advances `p` and `left` past them.
-/// Otherwise it does nothing. The input is all consumed once `s.avail_in == 0 && left == 0`.
+/// Gives `s` its next slice of input, if it has consumed the one before.
+///
+/// `p` and `left` are the part of the input not yet handed over. `p` may be null if `left` is 0. When `s.avail_in` is
+/// 0 and `left` is not, this points `s.next_in` at the first `zlibSlice()` bytes at `p`, or at all `left` bytes if
+/// there are fewer, and sets `s.avail_in` to their number. It then moves `p` past them and takes their number from
+/// `left`. Otherwise it changes nothing. `s.avail_in` must therefore be 0 before the first call for a new input.
+///
+/// The bytes are not copied, so they must stay valid until zlib has consumed them. `left == 0` means only that
+/// nothing remains to be handed over. zlib has consumed the whole input once `s.avail_in` is 0 as well, and it may
+/// still have output to write then.
+///
+/// When compressing, pass `Z_FINISH` to `deflate` only if `left` is 0 after this call. Finishing on an earlier slice
+/// would end the compressed stream before the rest of the input.
 inline void zlibRefill(z_stream& s, const char*& p, size_t& left) {
     if (s.avail_in != 0 || left == 0) return;
     const size_t n = std::min(left, zlibSlice());

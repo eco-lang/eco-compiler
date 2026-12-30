@@ -1,11 +1,13 @@
 module TopLevelIntComputedOnceTest exposing (main)
 
-{-| A top-level `Int` computed by a call is evaluated once, however often it
-is used (CGEN_068 scalar CAFs, plans/eco-0.3.0-elm-exp-issue-fixes.md F6).
-`count` calls `tally`, which logs, so it is neither a literal nor a constant that
-CGEN_082 folds. Each use depends on the one before, so the uses log in order on
-every backend, and the first one forces `count`. A second "computing count"
-line means the thunk ran again. Expected output from elm make + node.
+{-| A top-level `Int` computed by a call is evaluated once, however often it is used. Evaluating it
+again at each use would give the same results, so only the time taken, or a log line, would show it.
+
+`count` calls `tally`, which logs, so it is neither a literal nor a constant that the compiler folds
+into its uses. Each use depends on the one before, so the uses log in order on every backend, and
+the first one forces `count`. The check lines follow each other directly: a second "computing count"
+line between two uses means that the value was computed again. The expected output is meant to be
+that of the program built with `elm make` and run in node.
 
 -}
 
@@ -17,6 +19,8 @@ line means the thunk ran again. Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| Logs `n` and returns three times it.
+-}
 tally : Int -> Int
 tally n =
     let
@@ -26,6 +30,8 @@ tally n =
     n * 3
 
 
+{-| The value under test, 21.
+-}
 count : Int
 count =
     tally 7

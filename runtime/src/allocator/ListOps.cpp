@@ -7,15 +7,15 @@ namespace ListOps {
 
 namespace {
 
-// The element count of a list and whether every element has the same slot kind. `kind` is that kind,
-// meaningful only when `uniform` is true and `n` is not 0.
+/// What `chunkEligible` needs to know about the elements of a list: how many there are, and whether they all have one
+/// slot kind.
 struct SpineShape {
     u32 n = 0;
     bool uniform = true;
-    u8 kind = 0;
+    u8 kind = 0;  ///< The first element's slot kind; 0 if there are no elements.
 };
 
-// Returns the shape of `list`, in one walk that does not allocate.
+/// Returns the shape of the elements of `list`. Visits every element, and never collects.
 SpineShape probeShape(HPointer list) {
     SpineShape s;
     bool first = true;
@@ -32,15 +32,14 @@ SpineShape probeShape(HPointer list) {
     return s;
 }
 
-// Returns whether a result of shape `s` is built as a chunk chain: chunked lists are enabled, the
-// elements share one kind, there are at least LIST_CHUNK_MIN_ELEMS of them, and `alloc::chunkChainFits` allows. This is the
-// rule `alloc::listFromUnboxables` applies.
+/// Returns whether a list of elements of shape `s` is to be built as a chunk chain and not from list cells. The rule
+/// is the one that `alloc::listFromUnboxables` applies.
 bool chunkEligible(const SpineShape& s) {
     return eco_g_list_chunks && s.uniform && s.n >= LIST_CHUNK_MIN_ELEMS && alloc::chunkChainFits(s.n);
 }
 
-// Returns the backing of the chunk view `view`, resolved now. A raw backing pointer taken before the view
-// was allocated may be stale. Nothing in this file calls it.
+/// Returns the address of the backing of the chunk view `view`, which must refer to a `ConsChunk`. The address is stale
+/// after a GC point. Nothing calls this function.
 ListBacking* resolveViewBacking(HPointer view) {
     return static_cast<ListBacking*>(Allocator::resolveFast(
         static_cast<ConsChunk*>(Allocator::resolveFast(view))->backing));
@@ -96,8 +95,7 @@ HPointer last(HPointer list) {
 HPointer map(MapperWithBoxed mapper, HPointer list) {
     if (alloc::isNil(list)) return alloc::listNil();
 
-    // The spine, the current element and the results collected so far all cross later mapper calls, which
-    // may collect. `mapped` roots its boxed results with one shadow-stack record however long the list.
+    // `mapper` may collect. The cursor roots its place in the list, and `mapped` the boxed results so far.
     alloc::RootedElems mapped(static_cast<size_t>(length(list)));
     alloc::RootedListCursor cursor(list);
     Unboxable head;
@@ -147,7 +145,7 @@ HPointer indexedMap(IndexedMapper mapper, HPointer list) {
 HPointer filter(Predicate pred, HPointer list) {
     if (alloc::isNil(list)) return alloc::listNil();
 
-    // Rooted as in `map`.
+    // Rooted as in `map`. `head` is rooted too while `pred` runs, because it is read again afterwards.
     alloc::RootedElems passing(static_cast<size_t>(length(list)));
     alloc::RootedListCursor cursor(list);
     Unboxable head;
@@ -189,7 +187,7 @@ HPointer filterMap(FilterMapper mapper, HPointer list) {
             maybeResult = mapper(head, is_boxed);
         }
 
-        // `maybeResult` is fresh from `mapper`, and nothing below allocates before its value is copied out.
+        // `maybeResult` needs no root: nothing below allocates before its value is copied out.
         if (!alloc::isConstant(maybeResult)) {
             void* justCell = Allocator::resolveFast(maybeResult);
             Custom* just = static_cast<Custom*>(justCell);
@@ -209,12 +207,11 @@ HPointer append(HPointer a, HPointer b) {
     if (alloc::isNil(a)) return b;
     if (alloc::isNil(b)) return a;
 
-    // The shape probe is an extra walk of `a`, made only when chunked lists are enabled.
+    // The test spares the walk that `probeShape` makes; `chunkEligible` would be false without chunked lists.
     if (eco_g_list_chunks) {
         SpineShape s = probeShape(a);
         if (chunkEligible(s)) {
-            // Allocate the whole chain first, then fill it without allocating, as in `reverse`.
-            // `listChunkChain` walks `b` to give each view its length to the end of the list.
+            // The whole chain is allocated first, because the writer and the cursor do not survive a GC point.
             StackRootGuard guard(&a, &b);
             HPointer head = alloc::listChunkChain(s.n, s.kind, b);
             alloc::ListChainWriter w(head);
@@ -226,7 +223,6 @@ HPointer append(HPointer a, HPointer b) {
         }
     }
 
-    // Otherwise copy `a`'s elements out and build cons cells back to front onto `b`.
     std::vector<std::pair<Unboxable, u8>> elements;
     for (alloc::ListCursor c(a); !c.done(); c.next()) {
         elements.emplace_back(c.current(), c.currentKind());
@@ -238,8 +234,7 @@ HPointer append(HPointer a, HPointer b) {
 HPointer concat(HPointer listOfLists) {
     if (alloc::isNil(listOfLists)) return alloc::listNil();
 
-    // With chunked lists enabled, probe every inner list without allocating, then allocate the whole
-    // chain and fill it straight from the inner lists.
+    // Filling the chain straight from the inner lists avoids collecting the elements in a vector first.
     if (eco_g_list_chunks) {
         SpineShape s;
         bool first = true;
@@ -344,8 +339,7 @@ HPointer drop(i64 n, HPointer list) {
                 current = cv->next;
             } else {
                 u32 k = static_cast<u32>(remaining);
-                // The fields are passed by value, read before the allocation, and `consChunkView` roots
-                // its HPointer arguments.
+                // `cv` is stale once `consChunkView` allocates, but its fields are copied into the arguments first.
                 return alloc::consChunkView(cv->backing, cv->offset + k,
                                             cv->len - k, cv->next,
                                             static_cast<u8>(hdr->unboxed & 0x3));
@@ -364,7 +358,7 @@ HPointer partition(Predicate pred, HPointer list) {
                              alloc::boxed(alloc::listNil()), 0);
     }
 
-    // Rooted as in `map`, with one record per buffer.
+    // Rooted as in `filter`.
     const size_t listLen = static_cast<size_t>(length(list));
     alloc::RootedElems passing(listLen);
     alloc::RootedElems failing(listLen);
@@ -400,8 +394,6 @@ HPointer partition(Predicate pred, HPointer list) {
 
 Unboxable foldl(Folder fold, Unboxable acc, HPointer list) {
     Unboxable result = acc;
-    // The accumulator is not rooted: as an `Unboxable` with no kind, nothing here says whether it is a
-    // pointer.
     alloc::RootedListCursor cursor(list);
     Unboxable head;
     u8 head_kind;
@@ -420,9 +412,8 @@ Unboxable foldl(Folder fold, Unboxable acc, HPointer list) {
 }
 
 Unboxable foldr(Folder fold, Unboxable acc, HPointer list) {
-    // The cursor records the spine nodes, one per cons cell or chunk view, and they are rooted as one range,
-    // so `fold` may allocate. Each element is read again just before its call. Unlike `foldl`, the element
-    // itself is not rooted while `fold` runs. The accumulator is not rooted, as in `foldl`.
+    // Rooting the nodes is enough for `fold` to allocate. `prev` reads each element from its node just before the call,
+    // and the copy in `v` is not used after it, so `v` is not rooted.
     alloc::ListBackwardCursor c(list);
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
@@ -446,8 +437,7 @@ HPointer reverse(HPointer list) {
     if (s.n <= 1) return list;
 
     if (chunkEligible(s)) {
-        // Allocate the whole chain, then fill it from a forward walk of `list`, last slot first. Nothing
-        // allocates during the fill, so the writer's raw pointers stay valid.
+        // The whole chain is allocated first, because the writer and the cursor do not survive a GC point.
         StackRootGuard guard(&list);
         HPointer head = alloc::listChunkChain(s.n, s.kind, alloc::listNil());
         alloc::ListChainReverseWriter w(head, s.n);
@@ -458,7 +448,6 @@ HPointer reverse(HPointer list) {
         return head;
     }
 
-    // Otherwise cons each element onto the result, which reverses the order.
     HPointer result = alloc::listNil();
     StackRootGuard guard(&result);
     alloc::RootedListCursor c(list);
@@ -484,9 +473,8 @@ HPointer sort(HPointer list) {
 HPointer sortBy(KeyExtractor keyFn, HPointer list) {
     if (alloc::isNil(list)) return alloc::listNil();
 
-    // `keyFn` may collect, so the elements are held rooted in `elements` and the sort permutes indices
-    // into it. Sorting the values themselves would leave boxed values in std::sort's temporaries, which
-    // the collector cannot see. Each comparison reads the rooted slots afresh.
+    // `keyFn` may collect, and `std::sort` keeps values in temporaries that the collector cannot see. So the sort is of
+    // indices into `elements`, which is rooted.
     alloc::RootedElems elements;
     for (const auto& [val, kind] : toVector(list)) elements.push(val, kind);
 
@@ -495,8 +483,7 @@ HPointer sortBy(KeyExtractor keyFn, HPointer list) {
     std::sort(indices.begin(), indices.end(),
               [&](size_t ia, size_t ib) {
                   i64 ka = keyFn(elements.get(ia), elements.kind(ia) == 0);
-                  // `ib`'s element is read after `ka` is computed, so it is current even if that call
-                  // collected.
+                  // Read only now, because the call above may have collected.
                   i64 kb = keyFn(elements.get(ib), elements.kind(ib) == 0);
                   return ka < kb;
               });
@@ -557,7 +544,6 @@ HPointer minimum(HPointer list) {
 HPointer map2(HPointer listA, HPointer listB) {
     if (alloc::isNil(listA) || alloc::isNil(listB)) return alloc::listNil();
 
-    // Copy the elements and their slot kinds out without allocating.
     struct RawPair { Unboxable a; u8 a_kind; Unboxable b; u8 b_kind; };
     std::vector<RawPair> raw;
     {
@@ -573,7 +559,7 @@ HPointer map2(HPointer listA, HPointer listB) {
 
     if (raw.empty()) return alloc::listNil();
 
-    // Root each column with one record, and read each value back after the allocations before it.
+    // The loop below allocates, so each value is read from its rooted column only when its turn comes.
     alloc::RootedElems as(raw.size());
     alloc::RootedElems bs(raw.size());
     for (const auto& r : raw) {
@@ -598,7 +584,6 @@ HPointer map3(HPointer listA, HPointer listB, HPointer listC) {
         return alloc::listNil();
     }
 
-    // Copy the elements and their slot kinds out without allocating.
     struct RawTriple {
         Unboxable a; u8 a_kind;
         Unboxable b; u8 b_kind;
@@ -621,7 +606,7 @@ HPointer map3(HPointer listA, HPointer listB, HPointer listC) {
 
     if (raw.empty()) return alloc::listNil();
 
-    // Rooted as in `map2`.
+    // As in `map2`, each value is read from its rooted column only when its turn comes.
     alloc::RootedElems as(raw.size());
     alloc::RootedElems bs(raw.size());
     alloc::RootedElems cs(raw.size());
@@ -650,7 +635,7 @@ HPointer unzip(HPointer listOfPairs) {
                              alloc::boxed(alloc::listNil()), 0);
     }
 
-    // Both columns are rooted before either list is built, because building the first allocates.
+    // Both columns are rooted, because building the first list allocates before the second column is read.
     alloc::RootedElems firsts;
     alloc::RootedElems seconds;
 

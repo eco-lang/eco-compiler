@@ -1,33 +1,32 @@
 //===- EcoGcFreePropagation.cpp - GC-free leaf stamps on the MLIR side ----===//
 //
-// RS4GC places a statepoint at every call that is not to a gc-leaf function,
-// so a generated function that can never reach a collection should carry the
-// gc-leaf mark, and its callers then need no statepoint for it. This pass
-// decides which generated functions qualify, on the final llvm-dialect
-// module, and stamps them (CGEN_072).
+// A call that may start a garbage collection has to be prepared, so that the collector can find and update the
+// caller's heap pointers. A prepared call is called a statepoint, and LLVM's RewriteStatepointsForGC pass, RS4GC for
+// short, makes them. A call to a function marked `gc-leaf-function` gets none. Declarations of runtime and kernel
+// functions can already have that mark. This pass gives it to the generated functions that it finds to be GC-free.
 //
-// A function is GC-free when nothing it can call, directly or through other
-// defined functions, can start a collection, as far as the pass can tell.
-// The opposite is "poisoned". The pass decides this as the module will look
-// after the backend has expanded every `__eco_*` marker, which it cannot see
-// yet; how each marker counts after expansion is read from
-// `eco::markers::finalView`, which owns that table. One fact comes from
-// capacity hoisting: a function stamped `eco-cap-covered` has its allocation
-// markers expanded as unchecked bumps, while a function that is not covered
-// keeps a check that can collect, and so does a function that is not covered
-// when it calls one that is.
+// A function is GC-free when nothing it does, itself or through the functions it calls, can start a collection. A
+// function that the pass must assume may collect is "poisoned", which has nothing to do with LLVM's poison values. The
+// pass does not look at `llvm.call_intrinsic` ops, so one of them does not poison the function it is in.
 //
-// The product is the passthrough `"gc-leaf-function"` on each GC-free
-// definition, and the module flag `eco-gcfree-plan`, an encoded
-// `eco::gcfree::Stamp` recording whether a capacity-hoisting plan was taken
-// into account and whether `Elm_Kernel_Utils_equal` counted as gc-leaf. A
-// stamp must stay true, so this has to be the last pass that changes
-// llvm-dialect bodies.
+// Two facts shape how a call is judged:
 //
-// The work is in two parts. Each defined function is scanned on its own, in
-// parallel, for calls that poison it and for the defined functions it calls.
-// Poison then flows from callee to caller over that call graph, serially,
-// until nothing changes.
+//   - The module still holds markers, which are calls to `__eco_*` functions that stand for inline code. The backend
+//     puts the code in later, so a marker is judged by what the code will do, as `eco::markers::finalView` tells.
+//   - Capacity hoisting may have been planned. The `__eco_alloc_inline` markers of a function that the plan covers,
+//     which has the passthrough attribute `eco-cap-covered`, will allocate without checking for room, because its
+//     callers make sure that there is enough. So such a marker cannot collect in a covered function. In any other
+//     function the room has to be checked for, both for its own markers and before it calls a covered function, and
+//     that check can collect.
+//
+// The work has two parts. Each function with a body is first scanned on its own, in parallel, for something that
+// poisons it and for the functions with bodies that it calls. Poison then spreads from callee to caller until nothing
+// changes, on one thread. Functions that call each other in a cycle stay GC-free if nothing in or below the cycle is
+// poisoned.
+//
+// The module flag `eco-gcfree-plan` records, as an `eco::gcfree::Stamp`, what the marks were based on: whether there
+// was a hoisting plan, and whether `Elm_Kernel_Utils_equal`, which the marker `__eco_value_eq` turns into a call of,
+// counted as gc-leaf.
 //
 //===----------------------------------------------------------------------===//
 #include "EcoGcFreeFixpoint.h"
@@ -35,6 +34,7 @@
 #include "EcoCapHoistCore.h"
 #include "EcoMarkerFacts.h"
 #include "EcoParallel.h"
+#include "EcoSymbolScan.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -55,8 +55,8 @@ using namespace mlir;
 
 namespace {
 
-// Returns whether `op` has a `passthrough` entry named `key`, either as a
-// bare string or as the key of a key-value pair.
+/// Returns whether `op` has a `passthrough` entry named `key`, either as a bare string or as the first element of a
+/// key-value pair.
 bool hasPassthrough(Operation *op, llvm::StringRef key) {
     auto pt = op->getAttrOfType<ArrayAttr>("passthrough");
     if (!pt)
@@ -74,19 +74,22 @@ bool hasPassthrough(Operation *op, llvm::StringRef key) {
     }
     return false;
 }
-// Returns whether `op` carries the passthrough `"gc-leaf-function"`.
+/// Returns whether `op` carries the passthrough attribute `gc-leaf-function`.
 bool isGcLeaf(Operation *op) { return hasPassthrough(op, "gc-leaf-function"); }
 
-// Returns whether the environment variable `n` is set to anything other than
-// an empty string or `"0"`. It is read on every call.
+/// Returns whether the environment variable `n` is set to anything other than an empty string or `0`. It is read on
+/// every call.
 bool envOn(const char *n) {
     const char *e = ::getenv(n);
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-// Returns whether `name` is an LLVM intrinsic that LLVM's RS4GC treats as
-// gc-leaf: any intrinsic LLVM recognises, except the four that can take a
-// safepoint. An `llvm.` name LLVM does not recognise is not leaf.
+/// Returns whether `name` is the name of an LLVM intrinsic that counts as gc-leaf: any that LLVM recognises, except
+/// the four listed here, which are taken to be able to reach a safepoint. An `llvm.` name that LLVM does not recognise
+/// is not leaf.
+///
+/// The backend checks the functions marked here with `llvm::callsGCLeafFunction`, so this must not accept an intrinsic
+/// that `llvm::callsGCLeafFunction` rejects.
 bool isLeafIntrinsic(llvm::StringRef name) {
     if (!name.starts_with("llvm."))
         return false;
@@ -98,10 +101,10 @@ bool isLeafIntrinsic(llvm::StringRef name) {
            id != llvm::Intrinsic::memmove_element_unordered_atomic;
 }
 
-// Returns the value of the module flag `key`, or `std::nullopt` if no
-// `llvm.module_flags` op in `module` has it. A flag whose value is not a
-// string gives an empty string. The returned reference points into the
-// context's attribute storage.
+/// Returns the value of the module flag `key`, or `std::nullopt` if no `llvm.module_flags` op in `module` has it. A
+/// flag whose value is not a string gives an empty string. If the flag occurs more than once, the first one counts.
+///
+/// The text belongs to an attribute of the MLIR context, so it stays valid as long as the context does.
 std::optional<llvm::StringRef> moduleFlag(ModuleOp module, llvm::StringRef key) {
     for (auto mf : module.getOps<LLVM::ModuleFlagsOp>())
         for (Attribute a : mf.getFlags())
@@ -114,41 +117,42 @@ std::optional<llvm::StringRef> moduleFlag(ModuleOp module, llvm::StringRef key) 
     return std::nullopt;
 }
 
-/**
- * What the pass needs to know about one top-level symbol of the module.
- * Fields other than `op` are set only for an `llvm.func`.
- */
+/// One named top-level op of the module, with what the scan needs to know about it. The members other than `op` keep
+/// their defaults unless it is an `llvm.func`.
 struct SymNode {
-    Operation *op = nullptr; // The symbol op; it belongs to the module.
-    // `interposable` means weak, linkonce, extern-weak or common linkage,
-    // where the definition seen here may not be the one called at run time.
-    // `covered` means the function has the `eco-cap-covered` passthrough.
+    /// It is never null once the symbol is indexed. The module owns it, and this pass erases no op.
+    Operation *op = nullptr;
+    /// `defined` means that the function has a body. `interposable` means that its linkage is weak, linkonce,
+    /// extern-weak or common, so that the body seen here may not be the one called at run time. A defined function with
+    /// such linkage is poisoned, and so is a function that calls it. `covered` means that it has the passthrough
+    /// attribute `eco-cap-covered`.
     bool isFunc = false, defined = false, interposable = false,
          covered = false;
 };
 
-/**
- * The pass that stamps GC-free definitions and records the plan flag.
- *
- * It does nothing unless `eco::gcFreeLeafMode()` is `Stamp` and
- * `eco::gcFreeMlirEnabled()` holds, and it leaves a module that already has
- * an `eco-gcfree-plan` flag unchanged. It fails on a gc-leaf definition
- * whose name `eco::markers::isTrustedLeafDecl` does not accept, on
- * `eco-cap-covered` with no capacity-hoisting plan flag, on a malformed
- * capacity-hoisting plan, on a value-eq setting that differs from the one
- * the capacity-hoisting plan recorded, and on an `__eco_` call with no
- * `finalView` row when that call is the first poisoning call its function's
- * scan reaches. With `ECO_GCFREE_PLAN_STATS` non-empty and not "0" it prints
- * counts and the time taken to stderr.
- */
+/// The pass that `createEcoGcFreePropagationPass` creates. The comment there says what it does, when it does nothing,
+/// and where in the pipeline it must run.
+///
+/// Besides the failures named there, it fails when the hoisting plan and this pass disagree on whether
+/// `Elm_Kernel_Utils_equal` is gc-leaf. It can also fail on a direct call to a declared `__eco_*` function that
+/// `eco::markers::finalView` does not classify. Not every such call is found, because the scan of a function ends at
+/// the first thing in its body that poisons it. A run that fails leaves the module unchanged.
+///
+/// With `ECO_GCFREE_PLAN_STATS` set to anything but an empty string or `0`, a run that marks the module prints counts
+/// and the time taken to stderr.
 struct EcoGcFreePropagationPass
     : public PassWrapper<EcoGcFreePropagationPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoGcFreePropagationPass)
+
+    explicit EcoGcFreePropagationPass(std::shared_ptr<eco::symscan::ProgramScan> scan) : scan(std::move(scan)) {}
 
     StringRef getArgument() const final { return "eco-gcfree-propagation"; }
     StringRef getDescription() const final {
         return "GC-free leaf propagation on llvm-dialect MLIR (CGEN_072)";
     }
+
+    /// The scan shared with other passes, or null.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
 
     void runOnOperation() override;
 };
@@ -162,18 +166,19 @@ void EcoGcFreePropagationPass::runOnOperation() {
     if (gcFreeLeafMode() != GcFreeMode::Stamp || !gcFreeMlirEnabled())
         return;
 
-    // A module that already has a plan keeps it.
     if (moduleFlag(module, gcfree::kPlanFlag))
         return;
+    symscan::ProgramScan own;
+    const symscan::ProgramScan &scans = symscan::scanOnce(module, scan.get(), own);
     for (auto f : module.getOps<LLVM::LLVMFuncOp>())
-        if (!f.isExternal() && isGcLeaf(f) &&
+        if (scans.defines(f.getSymNameAttr()) && isGcLeaf(f) &&
             !markers::isTrustedLeafDecl(f.getSymName())) {
             f.emitError("gc-leaf definition without a gc-free plan");
             return signalPassFailure();
         }
 
-    // Only a capacity-hoisting plan makes a covered function's markers
-    // unchecked, so `eco-cap-covered` without one is an error.
+    // Only a hoisting plan makes the allocations of a covered function unchecked, so the attribute means nothing
+    // without one.
     std::optional<llvm::StringRef> capFlag =
         moduleFlag(module, caphoist::kPlanFlag);
     const bool cov = capFlag.has_value();
@@ -184,7 +189,6 @@ void EcoGcFreePropagationPass::runOnOperation() {
                 return signalPassFailure();
             }
 
-    // Index every top-level symbol by name.
     std::vector<SymNode> nodes;
     llvm::DenseMap<StringAttr, int> index;
     for (Operation &op : *module.getBody()) {
@@ -196,7 +200,7 @@ void EcoGcFreePropagationPass::runOnOperation() {
         n.op = &op;
         if (auto f = dyn_cast<LLVM::LLVMFuncOp>(op)) {
             n.isFunc = true;
-            n.defined = !f.isExternal();
+            n.defined = scans.defines(nameAttr);
             auto l = f.getLinkage();
             n.interposable = l == LLVM::Linkage::Weak ||
                              l == LLVM::Linkage::Linkonce ||
@@ -212,14 +216,8 @@ void EcoGcFreePropagationPass::runOnOperation() {
         return it == index.end() ? -1 : it->second;
     };
 
-    // Whether `__eco_value_eq` counts as leaf. It must agree with the value
-    // the capacity-hoisting plan recorded.
-    bool veq = valueEqGcLeafEnv();
-    {
-        int ue = lookup(StringAttr::get(ctx, "Elm_Kernel_Utils_equal"));
-        if (ue >= 0 && isGcLeaf(nodes[ue].op))
-            veq = true;
-    }
+    // Whether `__eco_value_eq` counts as leaf. The capacity-hoisting plan must have been made with the same answer.
+    const bool veq = valueEqGcLeaf();
     if (cov) {
         auto capStamp = caphoist::parsePlanStamp(*capFlag);
         if (!capStamp) {
@@ -233,9 +231,9 @@ void EcoGcFreePropagationPass::runOnOperation() {
         }
     }
 
-    // Per-function scan, in parallel. A worker writes only the entries of
-    // `poison`, `callees` and `noRow` at the index it scans. The walk stops
-    // at the first call that poisons the function.
+    // A worker writes only the entries of `poison`, `callees` and `noRow` for the function it scans, and `nodes` does
+    // not change during the scan. The walk stops at the first thing in the body that poisons the function, so the
+    // `callees` of a poisoned function can be incomplete. `propagatePoison` allows that.
     std::vector<int> defs;
     for (size_t i = 0; i < nodes.size(); ++i)
         if (nodes[i].isFunc && nodes[i].defined)
@@ -245,101 +243,52 @@ void EcoGcFreePropagationPass::runOnOperation() {
     std::vector<std::string> noRow(nodes.size());
 
     auto scanFn = [&](int self) {
-        SymNode &sn = nodes[self];
-        auto fn = cast<LLVM::LLVMFuncOp>(sn.op);
-        bool p = sn.interposable;
+        const SymNode &sn = nodes[self];
+        const symscan::SymbolScan &scan = *scans.find(SymbolTable::getSymbolName(sn.op));
+        // Whether the call `c` may collect, or its callee was put in `callees` for the propagation to decide.
         llvm::DenseSet<int> seen;
-        fn.walk([&](Operation *op) -> WalkResult {
-            if (isa<LLVM::InvokeOp, LLVM::LandingpadOp, LLVM::InlineAsmOp>(op) ||
-                (isa<CallOpInterface>(op) && !isa<LLVM::CallOp>(op))) {
-                p = true;
-                return WalkResult::interrupt();
-            }
-            auto call = dyn_cast<LLVM::CallOp>(op);
-            if (!call)
-                return WalkResult::advance();
-
-            // Resolve as llvm::CallBase::getCalledFunction would: a direct
-            // callee, or the address of a function whose type matches the
-            // call's.
-            int ci = -1;
-            bool direct = false, viaOperand = false;
-            if (auto c = call.getCalleeAttr()) {
-                ci = lookup(c.getAttr());
-                direct = true;
-            } else if (auto ao = call->getOperand(0)
-                                     .getDefiningOp<LLVM::AddressOfOp>()) {
-                ci = lookup(ao.getGlobalNameAttr().getAttr());
-                auto gf = ci >= 0 ? dyn_cast<LLVM::LLVMFuncOp>(nodes[ci].op)
-                                  : LLVM::LLVMFuncOp();
-                if (gf && call.getCalleeFunctionType() == gf.getFunctionType())
-                    direct = true;
-                else
-                    viaOperand = true;
-            }
-
-            if (!direct) {
-                // LLVM's callsGCLeafFunction reads the called operand's
-                // attributes with no type check, so a call through the
-                // address of a gc-leaf declaration stays leaf.
-                if (viaOperand && ci >= 0 && nodes[ci].isFunc &&
-                    !nodes[ci].defined && isGcLeaf(nodes[ci].op))
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
-            }
-            if (ci < 0 || !nodes[ci].isFunc) {
-                p = true; // An unresolved symbol, or one that is not a function.
-                return WalkResult::interrupt();
-            }
+        auto poisons = [&](const symscan::Call &c) {
+            const int ci = c.name == symscan::kNoName ? -1 : lookup(scan.names[c.name]);
+            if (ci < 0 || !nodes[ci].isFunc)
+                return true; // An unknown function, or a symbol that is unresolved or is not a function.
             const SymNode &g = nodes[ci];
-            // A caller that is not covered keeps a capacity check before a
-            // covered callee, and the check can collect.
-            if (g.covered && !sn.covered) {
-                p = true;
-                return WalkResult::interrupt();
-            }
+            // A call through the address of a gc-leaf function without a body stays leaf although the types differ. The
+            // backend checks marked functions with `llvm::callsGCLeafFunction`. This relies on that function reading the
+            // attribute from the called operand without comparing types.
+            if (!(c.bits & symscan::CallDirect))
+                return g.defined || !isGcLeaf(g.op);
+            // This comes before the test for a body, because a covered callee poisons a caller that is not covered
+            // even if the callee itself turns out to be GC-free.
+            if (g.covered && !sn.covered)
+                return true;
             if (g.defined) {
-                if (g.interposable) {
-                    p = true;
-                    return WalkResult::interrupt();
-                }
+                if (g.interposable)
+                    return true;
                 if (seen.insert(ci).second)
                     callees[self].push_back(ci);
-                return WalkResult::advance();
+                return false;
             }
-            llvm::StringRef name = cast<LLVM::LLVMFuncOp>(g.op).getSymName();
+            llvm::StringRef name = scan.names[c.name].getValue();
             switch (markers::finalView(name)) {
             case markers::Final::Leaf:
-                return WalkResult::advance();
+                return false;
             case markers::Final::Poison:
-                p = true;
-                return WalkResult::interrupt();
+                return true;
             case markers::Final::UnlessCovered:
-                if (sn.covered)
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
+                return !sn.covered;
             case markers::Final::ValueEq:
-                if (veq)
-                    return WalkResult::advance();
-                p = true;
-                return WalkResult::interrupt();
+                return !veq;
             case markers::Final::FromDecl:
                 break;
             }
             if (markers::isMarkerName(name)) {
                 noRow[self] = name.str();
-                p = true;
-                return WalkResult::interrupt();
+                return true;
             }
-            if (isGcLeaf(g.op) || markers::isLibmLeaf(name) ||
-                isLeafIntrinsic(name))
-                return WalkResult::advance();
-            p = true;
-            return WalkResult::interrupt();
-        });
-        poison[self] = p;
+            return !isGcLeaf(g.op) && !markers::isLibmLeaf(name) && !isLeafIntrinsic(name);
+        };
+        // The pass does not analyse inline assembly and calls of other kinds, so it assumes that they may collect.
+        poison[self] = sn.interposable || scan.inlineAsm || scan.otherCalls || llvm::any_of(scan.calls, poisons);
     };
     eco::forEachChunk(ctx, defs.size(), [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k)
@@ -353,11 +302,10 @@ void EcoGcFreePropagationPass::runOnOperation() {
             return signalPassFailure();
         }
 
-    // Poison flows from callee to caller until nothing changes.
     gcfree::propagatePoison(callees, poison);
 
-    // Stamp. A definition that already carries gc-leaf keeps it, poisoned
-    // or not; only a trusted name can reach here with one.
+    // A poisoned definition that was gc-leaf on entry keeps the mark. Its name is one that `isTrustedLeafDecl` accepts,
+    // or the pass would have failed above.
     unsigned nFree = 0;
     for (int i : defs) {
         if (poison[i])
@@ -373,7 +321,6 @@ void EcoGcFreePropagationPass::runOnOperation() {
         op->setAttr("passthrough", ArrayAttr::get(ctx, pt));
     }
 
-    // Append the plan flag to the last module-flags op, or create one.
     gcfree::Stamp stamp;
     stamp.valueEqLeaf = veq;
     stamp.covered = cov;
@@ -408,7 +355,7 @@ void EcoGcFreePropagationPass::runOnOperation() {
 } // namespace
 
 namespace eco {
-std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass() {
-    return std::make_unique<EcoGcFreePropagationPass>();
+std::unique_ptr<mlir::Pass> createEcoGcFreePropagationPass(std::shared_ptr<symscan::ProgramScan> scan) {
+    return std::make_unique<EcoGcFreePropagationPass>(std::move(scan));
 }
 } // namespace eco

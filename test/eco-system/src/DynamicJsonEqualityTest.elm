@@ -1,9 +1,8 @@
 module DynamicJsonEqualityTest exposing (main)
 
-{-| A Dynamic holding a `Json.Encode.Value` compares that Value by JSON equality, after the type ids match
-(plans/dynamic.md, decision 2): `from (E.int 1) == from (E.float 1.0)`, through native `==`'s JSON branch
-(plans/json-value-native-representation.md step 3, HEAP_093).
-
+{-| A `Dynamic` that holds a `Json.Encode.Value` must compare it as `==` does on such Values, where
+the numbers 1 and 1.0 are equal. `types first` checks that a Value still differs from an Int, except
+under JavaScript, where it prints `True` without a check.
 -}
 
 -- CHECK: json inside: True
@@ -20,6 +19,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the two results that the output checks expect.
+-}
 report : () -> ()
 report () =
     let

@@ -14,7 +14,7 @@ own.
     `TestLogic.Monomorphize.FullyMonomorphicNoCEcoValue.expectFullyMonomorphicNoCEcoValue`,
     which monomorphizes it with the solver engine (`EngineSolver`, the
     default), and to `expectFullyMonomorphicNoCEcoValueSubst`, which uses the
-    substitution engine (`EngineSubst`, bootstrap Stage 5). Under each engine
+    substitution engine (`EngineSubst`). Under each engine
     the check reports, in each specialization whose key type has no `MVar`,
     every `MVar`, `CEcoValue` or `CNumber`, in the node's type, its parameter
     types and the type of the closure it is; and any registry key type that

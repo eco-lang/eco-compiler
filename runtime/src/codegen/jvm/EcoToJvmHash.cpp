@@ -1,27 +1,32 @@
 //===- EcoToJvmHash.cpp - The value-hash ops -------------------------------------===//
 //
-// eco.hash, eco.hash.mix, eco.hash.finish, eco.hash.walk, eco.hashed.value and eco.hashed.view
-// (EcoArithOps.td; JVM phase 5 H10, research RC §4). Natively they lower inline
-// (Passes/EcoToLLVMArith.cpp: HashOpLowering 1090-1143, HashMixOpLowering 1151-1208,
-// HashWalkOpLowering 1214-1240, HashedValueOpLowering 1247-1281, HashedViewOpLowering 1287-1314,
-// HashFinishOpLowering 1319-1330); on the JVM each is one invokestatic of a small typed helper
-// that HotSpot inlines: the kernel class eco.runtime.HashOps, or eco.runtime.ValueHash for
-// the kinds that were already its entry points. Each helper is the walker's step (CGEN_095), so a
-// typed chain, the walker and a hash slot give the same number.
+// A program can compute the hash of an Elm value in several ways, and compares hashes that were computed in different
+// ways, so they must all give the same number for a value. On the JVM that number is the one that the walker gives,
+// except that the hash of a `Hashed`, a value paired with its hash, is the hash it holds. The walker is the Java code
+// in `eco.runtime.ValueHash` that visits a value of any type and mixes what it finds into a 32-bit running state.
 //
-//   * A running state is an i64 holding a u32 (every helper's result is zero-extended).
-//   * eco.hash.walk has two results: the helper returns them packed as eco_hash_walk does (items
-//     in bits 32-63, signed; state in bits 0-31), unpacked here with a mask and an arithmetic
-//     shift.
-//   * eco.hashed.view returns the Hash.Hashed of a fresh hash_slot construct (a generated
-//     <Layout>$H object, EcoToJvmShapes.cpp): HashOps.view fills the object's slot from one walk
-//     and wraps it; the slot stays with the object, so a later Hash.hashed of it (FNV.hashed) or a
-//     top-level hash reads it. The hash operand (always 0 from the compiler: "not computed yet")
-//     is not stored; the slot is filled with the real hash at once instead.
-//   * ECO_HASH_INLINE=0 in the environment at lowering time (as natively, valuehash::
-//     inlineEnabled) sends eco.hash of a Bool or a Hashed, and eco.hash.mix of a Hashed, through
-//     the walker (ValueHash.hash / HashOps.walk) instead of the typed step: the reference that the
-//     HashedIdentity tests compare the inline steps with.
+// Where the type of a value is known, the front end can often ask for less than a full walk. This file lowers the ops
+// with which it asks for hashes, and those that make and read a `Hashed`:
+//
+//   `eco.hash`          the hash of one value, whose `kind` says what it is
+//   `eco.hash.mix`      the walker's step for one field of a known kind, or for a bare marker, a small number that the
+//                       walker mixes in to tell one sort of value from another
+//   `eco.hash.walk`     the walker itself, resumed for one field of any type
+//   `eco.hash.finish`   the last step, which turns the running state into the hash
+//   `eco.hashed.view`   the `Hashed` of an object that has just been built
+//   `eco.hashed.value`  the value inside a `Hashed`
+//
+// For a tuple, or a record with fields, the front end normally writes a chain of `mix` and `walk` ops with a `finish`
+// at the end. If the type has too many parts, it writes one `eco.hash` of kind `value` instead, which is a full walk.
+// A `Hashed` is always a separate object on the JVM.
+//
+// The arithmetic of the hash is not in this file. Each op becomes one call of a static Java method, with the
+// conversions of its operands and results. For `eco.hash` the method gives a whole hash, for the other `eco.hash.*`
+// ops it does one part of the walk or the last step, and for the `eco.hashed.*` ops it makes or reads a `Hashed`. The
+// methods are in `eco.runtime.HashOps`, in `ValueHash`, and, for reading an Int, Float or Char out of a `Hashed`, in
+// `eco.kernel.system.FNV`.
+//
+// A running state is held in a long. The state that an op returns has zeros in its high 32 bits.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,12 +41,24 @@ namespace eco::jvm {
 
 namespace {
 
+/// The Java class, by internal name, with the methods for `eco.hash.mix`, `eco.hash.walk` and `eco.hash.finish`, for
+/// `eco.hash` of a Bool, String or `Hashed`, for `eco.hashed.view`, and for `eco.hashed.value` with an object as its
+/// result.
 constexpr const char *HashOpsC = "eco/runtime/HashOps";
+/// The Java class of the walker, which also hashes a single Int, Float or Char, by internal name.
 constexpr const char *ValueHashC = "eco/runtime/ValueHash";
+/// The Java class whose `value$O_*` methods read a `Hashed` Int, Float or Char without boxing it, by internal name.
 constexpr const char *FnvC = "eco/kernel/system/FNV";
+/// The descriptor of a method that takes an object and returns a long.
 constexpr const char *ObjToJ = "(Ljava/lang/Object;)J";
 
-// valuehash::inlineEnabled (EcoToLLVMArith.cpp:1071): false when ECO_HASH_INLINE is "0".
+/// Returns whether `eco.hash` of a Bool or a `Hashed`, and `eco.hash.mix` of a `Hashed`, call the typed helpers in
+/// `HashOps`. It is true unless the environment variable `ECO_HASH_INLINE` is exactly `0` at the first call in the
+/// process.
+///
+/// If it is false, those ops call `ValueHash.hash` or `HashOps.walk` instead, which give the same numbers. The other
+/// kinds do not depend on it. The native back end reads the same variable, but there it also makes `eco.hash` of an
+/// Int, Float or Char call the runtime.
 bool hashInlineEnabled() {
     static const bool enabled = [] {
         const char *v = std::getenv("ECO_HASH_INLINE");
@@ -61,10 +78,8 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
     };
 
     if (n == "eco.hash") {
-        // HashOpLowering: Int, Float, Char: ValueHash.hashInt/hashFloat/hashChar (eco_hash_i64 & co.,
-        // bit-exact with the inline code); Bool: HashOps.hashBool; String: HashOps.hashString
-        // (eco_hash_string); a Hashed: its stored hash; anything else ValueHash.hash (eco_hash_value,
-        // which answers a top-level hash slot). Result in [1, 2^32).
+        // Each kind gives a number in [1, 2^32). For a `Hashed` it is the stored hash, and `ValueHash.hash` too
+        // answers from a stored hash if the object has one.
         llvm::StringRef k = kindAttr();
         mlir::Value v = op->getOperand(0);
         SsaKind vk = kindOf(v, op);
@@ -97,7 +112,6 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.hash.mix") {
-        // HashMixOpLowering: the walker's step for one field, from the running state (operand 0).
         if (op->getNumOperands() != 2) {
             return fail(op, "eco.hash.mix without a state and a value");
         }
@@ -138,7 +152,8 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
             pushBoxed(v);
             cb.invokeStatic(HashOpsC, "mixHashed", "(JLjava/lang/Object;)J");
         } else if (k == "hashed") {
-            // The walker's own step (eco_hash_walk with items 1, depth 0), its state half.
+            // The walker's step for a `Hashed` looks at neither the items left nor the nesting depth, the two things
+            // that limit a walk, so any numbers would do here. Only the state, the low half of the result, is wanted.
             cb.lconst(1);
             pushBoxed(v);
             cb.iconst(0);
@@ -159,8 +174,11 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.hash.walk") {
-        // HashWalkOpLowering: eco_hash_walk(state, items, value, depth), packed; state = & 0xFFFFFFFF,
-        // items = >> 32 (arithmetic: items may be negative).
+        // A Java method returns one value, so `walk` packs two into a long: the state in the low half, and in the
+        // high half what is left of the walker's budget of items. An item is an element of a list or array, a field
+        // of a record or constructor, an entry of a Dict or SeqDict, or a member of a JSON object. That number can
+        // fall below zero, because a record or constructor uses one up after a field that may have taken the last, so
+        // its shift is arithmetic.
         auto depth = op->getAttrOfType<mlir::IntegerAttr>("depth");
         if (op->getNumOperands() != 3 || op->getNumResults() != 2 || !depth) {
             return fail(op, "eco.hash.walk without (state, items, value), a depth and two results");
@@ -185,8 +203,6 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.hashed.value") {
-        // HashedValueOpLowering: the value, boxed for an !eco.value result (Hashed.value), raw for a
-        // Hashed Int, Float or Char (the FNV.value twins, which read the raw slot).
         mlir::Value r = op->getResult(0);
         push(op->getOperand(0));
         switch (kindOf(r, op)) {
@@ -209,7 +225,12 @@ bool FunctionConverter::lowerHashOp(mlir::Operation *op, bool &handled) {
         return true;
     }
     if (n == "eco.hashed.view") {
-        // HashedViewOpLowering: the Hash.Hashed of the fresh hash-slotted object (operand 0).
+        // The object normally has a hash slot, a field that keeps its own hash. The op's second operand is what
+        // native code stores in the slot, where 0 means "not computed yet". It is not used here: `HashOps.view`
+        // computes the hash at once, stores it in the slot, and returns a `Hashed` of the object. The slot stays with
+        // the object, so hashing that object again needs no walk, but a walk of a value that contains it still visits
+        // its fields. An object without a slot, such as a constructor with more than `shapes::MaxTypedArity` fields,
+        // is walked and wrapped.
         pushBoxed(op->getOperand(0));
         cb.invokeStatic(HashOpsC, "view", "(Ljava/lang/Object;)Ljava/lang/Object;");
         pop(op->getResult(0));

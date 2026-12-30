@@ -1,8 +1,14 @@
 module FlatArrayTest exposing (main)
 
-{-| eco/system's `FlatArray`: every function on Int (unboxed slots), String and record elements,
-`slice`'s negative and out-of-range indexes as `Array.slice` takes them, and `==` comparing lengths
-before elements.
+{-| Checks eco/system's `FlatArray`, calling each function it exposes at least once. Most calls are
+on Int elements, which are stored raw, and a few are on Float, String and record elements.
+
+`slice` is given negative, out-of-range and crossed indexes, which it takes as `Array.slice` does.
+`foldl` and `foldr` run over digits that give a different number from each end.
+
+`equality` compares arrays of which one is a prefix of the other, in both orders: elm/core's own
+JavaScript `==` would find `[1]` equal to `[1, 2]`, so arrays of different lengths have to be told
+apart first. It also compares a slice with an array built directly, and arrays nested in tuples.
 
 -}
 
@@ -34,11 +40,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| The array of five Ints that most of the lines read.
+-}
 a : FlatArray Int
 a =
     FlatArray.fromList [ 10, 20, 30, 40, 50 ]
 
 
+{-| Logs the result of each group of calls.
+-}
 report : () -> ()
 report () =
     let

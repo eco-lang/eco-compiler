@@ -18,12 +18,13 @@ module Builder.Reporting.Exit exposing
     , Generate(..)
     )
 
-{-| Every way a command of the build tool can fail is a value of one of the
-types in this module, and this module turns each of those values into the
-`Builder.Reporting.Exit.Help.Report` that is shown to the user.
+{-| When a command of the build tool fails, the user needs to be told why and
+what to do next. This module has a type for each family of failures, and turns
+each failure into the `Builder.Reporting.Exit.Help.Report` that is shown to the
+user.
 
-There is one error type per command that reports through it (`Init`, `Install`,
-`Uninstall`, `Make`, `Diff`, `Bump`), each with its `...ToReport` function. Many
+Some of the error types belong to commands (`Init`, `Install`, `Uninstall`,
+`Make`, `Diff`, `Bump`), and each of these has its `...ToReport` function. Many
 failures are shared between commands: a bad elm.json (`Outline`), a problem
 verifying or building the dependencies (`Details`), a problem reaching the
 package registry (`RegistryProblem`), a failed compile (`BuildProblem`). Each
@@ -31,9 +32,9 @@ shared failure has its own type and a private renderer, and a command's error
 type wraps it in a constructor reported by that renderer; the registry and docs
 wrappers pass it a title or a sentence saying what the command needed.
 
-Most of the file is the text of those reports. Some failures are produced in one
-task and read in another, so `BuildProblem`, `BuildProjectProblem`,
-`RegistryProblem` and `DetailsBadDep` also have binary encoders and decoders.
+Most of the file is the text of those reports. `BuildProblem`,
+`BuildProjectProblem`, `RegistryProblem` and `DetailsBadDep` also have binary
+encoders and decoders, used in the codecs of values that pass through an MVar.
 
 Several distinct failures end in the same report. `GenerateCannotLoadArtifacts`,
 `BP_CannotLoadDependencies` and `BuildCorruptCache` all say that the cache in
@@ -174,10 +175,10 @@ toJson report =
 
 `InitNoSolution` and `InitNoOfflineSolution` carry the default direct
 dependencies, or the default test dependencies, for which no compatible set of
-versions was found; the offline form is used when the package server could not be
-reached. `InitSolverProblem` and `InitRegistryProblem` are failures of the
-dependency solver and of loading the package list. `InitAlreadyExists` means an
-elm.json is already present.
+versions was found; the offline form is used when the cached package list could
+not be refreshed. `InitSolverProblem` and `InitRegistryProblem` are failures of
+the dependency solver and of loading the package list. `InitAlreadyExists` means
+an elm.json is already present.
 
 -}
 type Init
@@ -249,7 +250,7 @@ initToReport exit =
 `DiffNoOutline` means there is no elm.json, and `DiffApplication` that the
 elm.json describes an application, which has no published versions to compare.
 `DiffNoExposed` means the package exposes no modules, and `DiffUnpublished`
-that it has no published version.
+that the registry does not list it.
 
 `DiffUnknownPackage` carries the name asked for and similar names to suggest.
 `DiffUnknownVersion` carries the version asked for and every published version,
@@ -618,14 +619,16 @@ toDocsProblemReport problem context =
 {-| A reason `install` could not add a package to elm.json.
 
 `InstallNoOutline` means there is no elm.json, and its report suggests
-`eco init`. `InstallNoArgs` carries the directory where packages are cached,
-which its report names. The four `InstallNo...Solution` constructors carry the package
-that could not be fitted in: `App` and `Pkg` say whether the project is an
-application or a package, and `Online` and `Offline` whether the package server
-could be reached. `InstallUnknownPackageOnline` and
-`InstallUnknownPackageOffline` carry the name asked for and similar names to
-suggest, drawn from the server's list or, offline, from the cached list. The
-other constructors wrap a shared failure.
+`eco init`. `InstallNoArgs` means no package was named. It carries the eco home
+directory, which its report names as the place where packages are cached.
+
+The four `InstallNo...Solution` constructors carry the package that could not be
+fitted in: `App` and `Pkg` say whether the project is an application or a
+package, and `Offline` that the cached package list could not be refreshed.
+
+`InstallUnknownPackageOnline` and `InstallUnknownPackageOffline` carry the name
+asked for and similar names to suggest. Offline, those names come from the
+cached list of packages. The other constructors wrap a shared failure.
 
 -}
 type Install
@@ -872,9 +875,9 @@ installToReport exit =
 package was named.
 
 `UninstallNoOnlineAppSolution` and `UninstallNoOfflineAppSolution` carry the
-package being removed when the remaining dependencies have no compatible set of
-versions, the offline form when the package server could not be reached. The
-other constructors wrap a shared failure.
+package being removed when no compatible set of versions was found for the
+remaining dependencies, the offline form when the cached package list could not
+be refreshed. The other constructors wrap a shared failure.
 
 -}
 type Uninstall
@@ -967,9 +970,10 @@ dependency constraints.
 `SolverBadCacheData` means the cached copy was corrupt; its report tells the
 user that the copy has been deleted. `SolverBadHttpData` carries the URL whose
 response could not be read, and `SolverBadHttp` a failed request.
-`SolverBadLocalOutline` is a `--local-package` whose own `elm.json` (at the
-path given) is not a package outline: the decoding error, or `Nothing` for an
-application outline. That file is the user's and is never deleted.
+
+`SolverBadLocalOutline` means the elm.json of a local package does not describe
+a package. It carries the path of that file and the decoding error, or `Nothing`
+when the file describes an application.
 
 -}
 type Solver
@@ -1049,10 +1053,12 @@ toSolverReport problem =
 `OutlineHasBadStructure` is a JSON decoding failure, whose specific problems
 are `OutlineProblem`s. `OutlineHasMissingSrcDirs` carries the first missing
 source directory and any others. `OutlineHasDuplicateSrcDirs` carries one
-directory and two entries that both refer to it; the entries may be equal or
-two spellings of the same path. `OutlineNoPkgCore` and `OutlineNoAppCore` mean
-elm/core is not a dependency of a package or an application, and
-`OutlineNoAppJson` that elm/json is not a dependency of an application.
+directory and two entries that both refer to it, which may be equal.
+
+`OutlineNoPkgCore` means elm/core is not among the dependencies of a package, and
+`OutlineNoAppCore` that it is not among the direct dependencies of an
+application. `OutlineNoAppJson` means elm/json is neither a direct nor an
+indirect dependency of an application.
 
 -}
 type Outline
@@ -1066,7 +1072,7 @@ type Outline
 
 {-| A problem with one value in elm.json, found while decoding it.
 
-The constructors that carry a `Row` and `Col` know the position of the bad
+The constructors that carry a `Row` and `Col` know the position where reading failed in the
 value, and their reports highlight it. `OP_BadLicense` carries licence names
 close to the one written, to suggest. `OP_BadType` is an unknown "type",
 `OP_BadConstraint` a version constraint that could not be read,
@@ -1597,24 +1603,26 @@ toOutlineProblemReport path source _ region problem =
 
 {-| A reason the project's dependencies could not be verified or built.
 
-`DetailsNoSolution` means elm.json's dependencies have no compatible set of
-versions, and `DetailsNoOfflineSolution` that they could not be verified from
-the cache when the package server could not be reached.
-`DetailsHandEditedDependencies` means the dependencies in elm.json are not a
-consistent set. `DetailsSolverProblem`, `DetailsBadOutline` and
-`DetailsCannotGetRegistry` wrap a shared failure.
+`DetailsNoSolution` means no compatible set of versions was found for elm.json's
+dependencies, and `DetailsNoOfflineSolution` that they could not be verified from
+the cache when the cached package list could not be refreshed.
+`DetailsHandEditedDependencies` means elm.json lists a package twice where it may
+not, or that an application's dependencies need a package it does not list.
+`DetailsSolverProblem`, `DetailsBadOutline` and `DetailsCannotGetRegistry` wrap a
+shared failure.
 
 `DetailsBundledKernelMissing` carries a package that is shipped with eco rather
-than fetched from the registry, and the path where it was looked for, or an
+than fetched from the registry, and the path where it was expected, or an
 empty string when no such path is known.
+
 `DetailsBadElmInPkg` carries the elm-version constraint of a package's
 elm.json and `DetailsBadElmInAppOutline` the exact Elm version of an
 application's, when eco cannot build it.
 
-`DetailsBadDeps` carries the package cache directory and the dependencies that
-failed. Its report describes only one of them: a failed download or a missing
-local package comes before a failed build, and an empty list gets a general
-report suggesting the caches be deleted.
+`DetailsBadDeps` carries the eco home directory, which holds the package cache,
+and the dependencies that failed. Its report describes only one of them: a
+failed download or a missing local package comes before a failed build, and an
+empty list gets a general report suggesting the caches be deleted.
 
 -}
 type Details
@@ -1634,9 +1642,11 @@ type Details
 
 `BD_BadDownload` carries the package, version and why its download failed.
 
-`BD_BadBuild` carries, besides the package and version, the versions of every
-package it was built against, which its report lists for the package author.
-`BD_LocalPackageNotFound` concerns a package given with `--local-package`.
+`BD_BadBuild` carries, besides the package and version, the versions chosen for
+its direct dependencies, which its report lists for the package author.
+
+`BD_LocalPackageNotFound` means the source of a local package has no `src/`
+directory.
 
 -}
 type DetailsBadDep
@@ -1875,8 +1885,9 @@ toBadDepRank badDep =
 
 The endpoint is the address that gives the archive's download link and hash.
 `PP_BadEndpointRequest` is an HTTP failure fetching the endpoint.
-`PP_BadEndpointContent` and `PP_BadArchiveContent` carry the URL whose response
-could not be read. `PP_BadArchiveHash` carries the archive's URL, the expected
+`PP_BadEndpointContent` carries the endpoint, whose response could not be read.
+`PP_BadArchiveContent` carries the URL of an archive that could not be
+downloaded or could not be unpacked. `PP_BadArchiveHash` carries the archive's URL, the expected
 hash and the hash of what was downloaded.
 
 -}
@@ -2029,25 +2040,29 @@ toHttpErrorReport title (Http.BadHttp url code message) context =
 -- ====== MAKE ======
 
 
-{-| A reason `make` could not produce its output.
+{-| A reason a build failed or, for `eco run`, the built program could not be started.
 
 `MakeNoOutline` means there is no elm.json. `MakeCannotOptimizeAndDebug` means
-both `--optimize` and `--debug` were given, and `MakeDocsWithFileNames` that
+both `--optimize` and `--debug` were given for an output that does not allow the
+pair: native, MLIR and jar output and `eco run` do. `MakeDocsWithFileNames` means
 `--docs` was given with files named. `MakeAppNeedsFileNames` and
 `MakePkgNeedsExposing` mean there were no files to compile, in an application
-and in a package with no exposed modules. `MakeMultipleFilesIntoHtml` means
-several files were given for HTML output, and `MakeNoMain` that the file given
-for HTML output has no `main`.
+and in a package with no exposed modules.
 
+`MakeMultipleFilesIntoHtml` means several files were given for HTML output, and
+`MakeNoMain` that the one file given for it has no `main`.
 `MakeNonMainFilesIntoJavaScript` carries the modules lacking a `main`, the first
-one separately. `MakeConfigNotFound` carries the configuration path that does
-not exist, and `MakeBadConfig` the path of a configuration file that could not
-be decoded. `MakeFileIO` is a file system failure, reported under the title
-`FILE ERROR` except where its kind has a title of its own.
+one separately. It is also the failure for MLIR, native and jar output, though
+its report speaks of a JS file.
+
+`MakeConfigNotFound` carries the configuration path that does not exist, and
+`MakeBadConfig` the path of a configuration file that could not be decoded.
+`MakeFileIO` is a file system failure, reported under the title `FILE ERROR`
+except where its kind has a title of its own.
 
 `MakeRunNoMain` carries the module given to `eco run` that has no `main`.
 `MakeCannotRun` carries the kept MLIR file of a program `eco run` compiled and
-could not hand to eco-run, and the reason (plans/eco-run-jit-09-cli.md).
+could not hand to eco-run, and the reason.
 
 The other constructors wrap a shared failure.
 
@@ -2071,7 +2086,7 @@ type Make
     | MakeCannotRun FilePath String
 
 
-{-| Builds the report shown when the `make` command fails with the given failure.
+{-| Builds the report for a `Make` failure.
 -}
 makeToReport : Make -> Help.Report
 makeToReport make =
@@ -2410,10 +2425,10 @@ ioErrorToReport title ioError =
 {-| A reason the project could not be compiled.
 
 `BuildBadModules` carries the project root and the modules with compile errors,
-at least one. `BuildProjectProblem` is a problem with the set of files rather
-than with any module's code. `BuildCorruptCache` is a cached module interface
-in `eco-stuff/` that is missing or cannot be decoded, which leaves the modules
-that import it uncompiled; it is reported as a corrupt cache.
+at least one. `BuildProjectProblem` wraps a problem that is reported apart from
+the errors of modules. `BuildCorruptCache` is a cached module interface in
+`eco-stuff/` that is missing or cannot be decoded, which leaves the modules that
+import it uncompiled; it is reported as a corrupt cache.
 
 -}
 type BuildProblem
@@ -2422,26 +2437,25 @@ type BuildProblem
     | BuildCorruptCache
 
 
-{-| A problem with which files make up the project, found before or instead of
-compiling them.
+{-| A reason a compile failed that is reported apart from the errors of modules.
 
 `BP_PathUnknown` carries a file that does not exist, and `BP_WithBadExtension`
 one without a `.elm` extension. `BP_Cycle` carries the modules of an import
 cycle. `BP_WithAmbiguousSrcDir` carries a file and two source directories that
-both contain it. `BP_MainPathDuplicate` carries two paths given on the command line
-that name the same file. `BP_RootNameDuplicate` carries a module name and two
-files that declare it. `BP_RootNameInvalid` carries a file, the source
-directory it is in, and the path segments that do not form a module name; the
-report does not show the segments. `BP_CannotLoadDependencies` is reported as a
-corrupt cache in `eco-stuff/`.
+both contain it. `BP_MainPathDuplicate` carries two of the paths to compile that
+name the same file. `BP_RootNameDuplicate` carries a module name and two files
+that claim it. `BP_RootNameInvalid` carries a file, the source directory it is
+in, and the segments of its path below that directory, which do not form a
+module name; the report does not show the segments. `BP_CannotLoadDependencies`
+is reported as a corrupt cache in `eco-stuff/`.
 
 `BP_MissingExposed` carries the entries of elm.json's "exposed-modules" that
 resolve to no module or to several, as an `Import.Problem` each. Only the first
 is reported; an `AmbiguousForeign` problem is reported as a missing module.
 
-`BP_RootNameAmbiguous` carries the module name of a file given on the command
-line, that file, and a direct dependency that exposes a module of the same
-name, so that no import of that name could tell the two apart.
+`BP_RootNameAmbiguous` carries the module name of a file to compile, that file,
+and a direct dependency that exposes a module of the same name, so that no import
+of that name could tell the two apart.
 
 -}
 type BuildProjectProblem
@@ -2472,7 +2486,7 @@ toBuildProblemReport problem =
             corruptCacheReport
 
 
-{-| Builds the report for a problem with the project's set of files.
+{-| Builds the report for a `BuildProjectProblem`.
 -}
 toProjectProblemReport : BuildProjectProblem -> Help.Report
 toProjectProblemReport projectProblem =
@@ -2697,12 +2711,14 @@ toModuleNameConventionTable srcDir names =
 `GenerateCannotLoadArtifacts` is reported as a corrupt cache in `eco-stuff/`.
 `GenerateCannotLoadPackageArtifacts` carries the cached dependency artifact
 files that could not be read. `GenerateCannotOptimizeDebugValues` carries the
-modules that use `Debug`, which `--optimize` forbids. `GenerateNativeOptimizeDebugValues` is
-the same for native or MLIR output, where `--optimize --debug` allows them.
+modules that use `Debug`, which `--optimize` forbids.
+`GenerateNativeOptimizeDebugValues` is the same for native, MLIR and jar output
+and `eco run`, where `--optimize --debug` allows them.
 
-`GenerateMonomorphizationError`, `GenerateNativeDriverError` and
-`GenerateJvmDriverError` carry an error message from the monomorphizer, from
-lowering the MLIR to a native binary and from lowering it to a jar.
+`GenerateMonomorphizationError` carries an error message from the monomorphizer
+or from a check of the program made before or after it.
+`GenerateNativeDriverError` and `GenerateJvmDriverError` carry one from lowering
+the MLIR to a native binary and from lowering it to a jar.
 
 -}
 type Generate
@@ -2715,11 +2731,13 @@ type Generate
     | GenerateJvmDriverError String
 
 
-{-| Whether a monomorphization error message, by its prefix, describes a
-condition of the program rather than a fault of the compiler: the specialization
-limit (`"specialization "`) and polymorphic recursion, which cannot be
-monomorphized (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionMessage`).
-The stage arity limit is handled before this is asked.
+{-| Tells whether a monomorphization error message, by its prefix, describes
+polymorphic recursion or a program that exceeds a limit on specialization. Both
+are conditions of the program rather than faults of the compiler.
+
+`False` does not mean the compiler is at fault: messages about stage arity,
+Dynamic types and port types are not recognized here.
+
 -}
 isProgramCondition : String -> Bool
 isProgramCondition errorMessage =
@@ -2731,14 +2749,13 @@ isProgramCondition errorMessage =
 
 {-| Builds the report for a code generation failure.
 
-A monomorphization error is reported as a likely compiler bug, except when it
-is a condition of the program rather than a fault of the compiler, which
-`isProgramCondition` recognizes by the message's prefix: the specialization
-limit, the closure stage arity limit (`HEAP_078`) and polymorphic recursion. A
-stage arity error gets a report of its own, with advice on staying under the
-limit, and so do a Dynamic witness of a type that cannot have one
-(`DYNAMIC TYPE`) and a port or flags type native code cannot carry
-(`PORT TYPE`).
+The report for a monomorphization error is chosen by the message's prefix. Three
+prefixes have a report of their own, with advice: `STAGE ARITY LIMIT` for a
+closure with too many parameters and captured variables, `DYNAMIC TYPE` for a
+Dynamic witness of a type that cannot have one, and `PORT TYPE` for a port or
+flags type that native code cannot carry. Any other message is shown as it is,
+followed by a request to report a likely compiler bug unless
+`isProgramCondition` recognizes it.
 
 -}
 toGenerateReport : Generate -> Help.Report

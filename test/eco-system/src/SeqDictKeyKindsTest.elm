@@ -1,15 +1,19 @@
 module SeqDictKeyKindsTest exposing (main)
 
-{-| SeqDict keys of every kind find their entries whatever form an equal key takes, because `FNV.hash`
-(src/eco-system/FNV/FNVExports.cpp) hashes content, not representation, so it agrees with `==`.
+{-| A SeqDict finds a key by its hash first, so two keys that are equal by `==` must have one hash,
+however each is represented or was built. If they did not, a lookup would miss an entry that is
+there. The hash under test is `FNV.hash`; natively it is the value hash of
+runtime/src/allocator/ValueHash.cpp.
 
-  - Floats: 0 and -0 are one key; 1, 1.25 and 1.5 are three.
-  - Strings built by `++`, `String.slice` and `String.fromList` find a literal's entry.
-  - Records with their fields written in another order, custom types, tuples and lists.
-  - Dicts built in another order, as keys.
-  - Long Strings that differ only in their last unit, past 4,096 units (the String hash reads every
-    unit), and keys that differ only beyond the hash's bounds (256 list items, 16 levels of nesting),
-    which hash alike, so the trie must tell them apart with `==`.
+  - `floats`, `floatSize`: 0 and -0 are one key; 1, 1.25 and 1.5 are three.
+  - `strings`: Strings built by `++`, `String.slice` and `String.fromList` find a literal's entry.
+  - `records`, `customs`, `tuplesLists`, `chars`: equal keys built another way are found, records
+    with their fields written in another order included, and a key that differs is not.
+  - `dictKey`: a Dict finds the entry of an equal Dict that was built in another order.
+  - `longStrings`: Strings that differ only in their last character, after 5,000 others, are two
+    keys. The hash reads the whole of a String.
+  - `longLists`, `deepNesting`: keys that differ only beyond the bounds of the hash (256 items, 16
+    levels of nesting) hash alike, and `==` must tell them apart.
 
 A SeqDict used as a key is in SeqDictEqualityTest, with the other checks of `==` on SeqDicts.
 
@@ -34,6 +38,9 @@ import System
 import Task
 
 
+{-| A custom type used as a key, with an Int, a String and a Float, a nested key, or nothing in its
+constructors.
+-}
 type Key
     = Num Int
     | Pair String Float
@@ -41,11 +48,15 @@ type Key
     | Empty
 
 
+{-| A tower of `Node`s over an Int, for two keys that differ only at the bottom.
+-}
 type Nest
     = Leaf Int
     | Node Nest
 
 
+{-| Returns `leaf` under `depth` nodes.
+-}
 nest : Int -> Int -> Nest
 nest depth leaf =
     if depth <= 0 then
@@ -60,6 +71,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let
@@ -118,15 +131,14 @@ report () =
                 , SeqDict.get (List.range 1 11) lists
                 ]
 
-        -- Equal Dicts built in different orders have different trees.
+        -- Dicts filled in different orders can differ in their trees. These two, of three keys, do
+        -- not.
         _ =
             Debug.log "dictKey"
                 (SeqDict.get (Dict.fromList [ ( 3, "z" ), ( 1, "x" ), ( 2, "y" ) ])
                     (SeqDict.singleton (Dict.fromList [ ( 1, "x" ), ( 2, "y" ), ( 3, "z" ) ]) "d")
                 )
 
-        -- Long Strings differing only at the end; past the hash's bounds lists and nesting collide,
-        -- and `==` must separate them.
         longA =
             String.repeat 5000 "a" ++ "1"
 

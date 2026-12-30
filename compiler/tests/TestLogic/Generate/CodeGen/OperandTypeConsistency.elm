@@ -19,10 +19,10 @@ results of its ops, in any of its blocks), and those in scope at the op that
 holds the region, and so on outwards. A name defined inside a region is not in
 scope outside it, nor in a sibling region of the same op, so two sibling
 alternatives of an `eco.case` may each define a value of the same name, with
-different types; the MLIR parser, `Mlir.Pretty` and the bytecode writer
-(`Mlir.Bytecode.IrSection.encodeOp`) all scope names the same way. Types are
-compared with `TestLogic.Generate.CodeGen.Invariants.typesMatch`, which is
-plain equality.
+different types. The MLIR parser, `Mlir.Pretty` and the bytecode writer
+(`Mlir.Bytecode.IrSection.encodeOp`) keep the names of sibling regions apart in
+the same way. Types are compared with
+`TestLogic.Generate.CodeGen.Invariants.typesMatch`, which is plain equality.
 
 Among what is not checked:
 
@@ -63,7 +63,7 @@ that passes when every checked op's declared types agree with its operands.
 
 It fails with `"Compilation failed: "` followed by the pipeline's message when
 `runToMlir` returns an error. Otherwise, when there are violations, it fails
-with the message of the first one only, as `violationsToExpectation` describes.
+with one line for each, as `violationsToExpectation` describes.
 
 -}
 expectOperandTypeConsistency : Src.Module -> Expectation

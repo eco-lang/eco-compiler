@@ -1,9 +1,3 @@
-//===- EcoLoadLatch.cpp - A load on its own thread, behind a latch --------===//
-//
-// See EcoLoadLatch.h. No LLVM here (the ThreadSanitizer driver builds this file alone).
-//
-//===----------------------------------------------------------------------===//
-
 #include "EcoLoadLatch.h"
 
 namespace eco::jit {
@@ -19,7 +13,7 @@ LoadLatch::~LoadLatch() {
         isParked = state_ == State::Parked;
     }
     if (isParked)
-        thread_.detach();   // asleep for ever; it touches nothing of this object again
+        thread_.detach();   // A join would block for ever. Once asleep, the thread uses nothing of this object.
     else
         thread_.join();
 }
@@ -42,7 +36,7 @@ void LoadLatch::body() {
         run = !exiting_;
         if (run) {
             state_ = State::Running;
-        } else {   // not started: it never runs during exit
+        } else {
             state_ = State::Failed;
             stoppedBeforeRun_ = true;
             error_ = "the run is exiting";
@@ -113,8 +107,7 @@ void LoadLatch::stopForExit() {
     exiting_ = true;
     cv_.notify_all();
     if (!thread_.joinable())
-        return;   // never started
-    // A held load ends at once (Failed); work in progress is waited for; a parked thread is not.
+        return;   // Never started, so no thread would end the wait below.
     cv_.wait(lock, [&] { return ended(); });
 }
 

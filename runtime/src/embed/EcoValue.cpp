@@ -1,10 +1,10 @@
-// The runtime side of the host's value API: reading values through cursors, deliveries, and type introspection
-// (EcoValue.hpp, eco_embed.h, plans/native-port-values.md steps 2 and 3).
+// How cursors are read. A `Rep` has a fixed 64 bytes, too few for a `json::Node`, so a JSON cursor keeps only the parts
+// of its node that `nodeOf` reads. `repOfNode` takes a node apart, and `nodeOf` makes one from the parts for each read.
+// A typed cursor holds a whole slot instead.
 //
-// A cursor (`eco_value`, laid out as `Rep`) is either a typed value, read with the type-graph walker
-// (TypeGraph.hpp), or a node of a `Json.Value`, read with JsonMapping.hpp. A JSON node is never stored: the cursor
-// keeps its source (a Value word, a typed value, or the parts of a synthetic node) and rebuilds the node on each
-// read, so a cursor is 64 bytes whatever it points at.
+// The reads work on raw addresses into the heap. That is sound because nothing here allocates on the Elm heap, so once
+// `readable` has accepted a cursor nothing moves until the read is done. `valueStringSegments` calls the host in the
+// middle of a read, and has direct-builder calls, which could collect, refused there.
 
 #include "EcoValue.hpp"
 #include "../allocator/DynamicBuilder.hpp"
@@ -32,8 +32,11 @@ namespace Elm::embedapi {
 // ===================================================================================================
 
 namespace {
+/// The id of the delivery the thread is in, or 0.
 thread_local uint64_t t_delivery = 0;
+/// The thread's last value status, a `Status`.
 thread_local int t_status = 0;
+/// The last delivery id given out, on any thread.
 std::atomic<uint64_t> g_deliverySeq{0};
 }  // namespace
 
@@ -46,6 +49,7 @@ DeliveryScope::DeliveryScope() : saved_(t_delivery) {
 DeliveryScope::~DeliveryScope() { t_delivery = saved_; }
 
 namespace {
+/// The thread's innermost delivery frame, or null. Not owned.
 thread_local DeliveryFrame* t_frame = nullptr;
 }  // namespace
 
@@ -113,6 +117,7 @@ Status validity(const Rep& r) {
 
 namespace {
 
+/// Returns the error text for the failure `s`, a string literal, or null for `Ok`, `Nothing` and any other value.
 const char* statusText(Status s) {
     switch (s) {
         case Expired: return "eco: the value's delivery has ended, or this is not the eco thread";
@@ -126,7 +131,7 @@ const char* statusText(Status s) {
     }
 }
 
-// Sets the status and returns false unless `r` may be read.
+/// Returns whether `r` may be read now. If not, sets the last status and error text to say why.
 bool readable(const Rep& r) {
     const Status s = validity(r);
     if (s != Ok) {
@@ -136,13 +141,17 @@ bool readable(const Rep& r) {
     return true;
 }
 
+/// Sets the last status to `s`, with its error text, and returns false.
 bool fail(Status s) {
     setStatus(s, statusText(s));
     return false;
 }
 
+/// Returns the slot a cursor is at. Only a typed cursor, or a JSON one of a source that has a slot, has a real one.
 tg::Slot slotOf(const Rep& r) { return tg::Slot{r.bits, r.kind, r.type}; }
 
+/// Returns a typed cursor at `s`, a part of the value at `parent`. It takes its owner, epoch and delivery from
+/// `parent`, so the two are valid for equally long.
 Rep child(const Rep& parent, tg::Slot s) {
     Rep r = parent;
     r.bits = s.bits;
@@ -156,6 +165,9 @@ Rep child(const Rep& parent, tg::Slot s) {
     return r;
 }
 
+/// Returns the object the heap word `bits` refers to, or null for an embedded constant or the null word. The word may
+/// carry a constructor index or the view bit. The pointer is stale after the next collection, unless the object is in
+/// a snapshot or another space that does not move.
 void* objOf(uint64_t bits) {
     HPointer hp = hpFromBits(bits);
     if (hp.ptr_ind != 0 || hp.ptr == 0) return nullptr;
@@ -164,10 +176,16 @@ void* objOf(uint64_t bits) {
 
 // ---- JSON nodes ----
 
+/// Returns whether `r` is read as JSON: a JSON cursor, or a typed one whose type is `Json.Value`.
 bool isJson(const Rep& r) {
     return r.mode == JsonNode || (tg::valid(r.type) && tg::builtinOf(r.type) == EcoBuiltin::JsonValue);
 }
 
+/// Returns the node that `r` stands for, made from what the cursor keeps. `isJson(r)` must hold. The node is stale
+/// after the next collection.
+///
+/// For a cursor that `repOfNode` made, it stands for the same JSON as the node given there, with one exception. A Maybe
+/// that was inside a `Hash.Hashed` is read as a plain Maybe, not as the object with a `"tag"` that the first node was.
 json::Node nodeOf(const Rep& r) {
     using Src = json::Node::Src;
     if (r.mode == Typed) return json::nodeOfWord(r.bits);
@@ -205,6 +223,11 @@ json::Node nodeOf(const Rep& r) {
     }
 }
 
+/// Returns a JSON cursor at the node `n`, a part of the value at `parent`, with the parts of `n` that `nodeOf` reads.
+/// The two cursors are valid for equally long.
+///
+/// A UTF-8 string is kept by its address alone, so its text must end with a NUL, and the cursor is good only while the
+/// text is.
 Rep repOfNode(const json::Node& n, const Rep& parent) {
     using Src = json::Node::Src;
     Rep r = parent;
@@ -256,7 +279,7 @@ Rep repOfNode(const json::Node& n, const Rep& parent) {
     return r;
 }
 
-// A JSON key as a String cursor.
+/// Returns a cursor at the key `key` of a member of the JSON object at `parent`, which reads as a JSON string.
 Rep repOfKey(const json::Str& key, const Rep& parent) {
     json::Node n;
     n.src = json::Node::Src::Scalar;
@@ -266,6 +289,7 @@ Rep repOfKey(const json::Str& key, const Rep& parent) {
     return repOfNode(n, parent);
 }
 
+/// Returns the `ECO_JSON_*` kind for `k`, or 0 for `Other`.
 int jsonKindOf(json::NodeKind k) {
     switch (k) {
         case json::NodeKind::Null: return ECO_JSON_NULL;
@@ -281,6 +305,7 @@ int jsonKindOf(json::NodeKind k) {
 
 // ---- Typed values ----
 
+/// Returns the `ECO_*` kind of `type`, which must be a valid Primitive type.
 int primKind(uint32_t type) {
     switch (tg::info(type).data.primitive.prim_kind) {
         case EcoPrimKind::Int: return ECO_INT;
@@ -295,7 +320,6 @@ int primKind(uint32_t type) {
 
 }  // namespace
 
-// The kind of a type, as `eco_type_kind` gives it.
 int typeKind(uint32_t t) {
     if (!tg::valid(t)) return 0;
     const EcoTypeInfo& ti = tg::info(t);
@@ -326,11 +350,14 @@ int typeKind(uint32_t t) {
 
 namespace {
 
+/// Returns the `ECO_*` kind of the value at `r`, which is `ECO_JSON` for every JSON cursor.
 int kindOf(const Rep& r) {
     if (r.mode == JsonNode) return ECO_JSON;
     return typeKind(r.type);
 }
 
+/// Sets `out` to the Int or JSON integer at `r` and returns true, or fails with `WrongKind`. The Int may be raw or in a
+/// box. `r` must be readable.
 bool readInt(const Rep& r, int64_t& out) {
     if (isJson(r)) {
         json::Node n = nodeOf(r);
@@ -349,6 +376,8 @@ bool readInt(const Rep& r, int64_t& out) {
     return true;
 }
 
+/// Sets `out` to the Float or JSON number at `r` and returns true, or fails with `WrongKind`. The Float may be raw or
+/// in a box, and a JSON integer is converted. `r` must be readable.
 bool readFloat(const Rep& r, double& out) {
     if (isJson(r)) {
         json::Node n = nodeOf(r);
@@ -372,7 +401,12 @@ bool readFloat(const Rep& r, double& out) {
     return true;
 }
 
-// Calls `cb(units, n, encoding)` with the segments of the String the Str `s` names; false stops.
+/// Calls `cb(units, n, encoding)` for each run of the string `s`, in order, until it returns false. An empty string
+/// gives no calls.
+///
+/// `encoding` is an `ECO_ENC_*` value, and `n` counts units of it. `units` is valid only during the call. `cb` must not
+/// collect, because the rest of the walk goes through raw addresses. After a false the remaining runs are still walked,
+/// but not passed on.
 template <class F>
 void forEachStrSegment(const json::Str& s, F&& cb) {
     if (s.form == json::Str::Form::Utf8) {
@@ -405,7 +439,7 @@ void forEachStrSegment(const json::Str& s, F&& cb) {
         });
 }
 
-// The String a cursor names, as a Str; false (status set) if it is not a String.
+/// Sets `out` to the String or JSON string at `r` and returns true, or fails with `WrongKind`. `r` must be readable.
 bool strOf(const Rep& r, json::Str& out) {
     if (isJson(r)) {
         json::Node n = nodeOf(r);
@@ -418,7 +452,7 @@ bool strOf(const Rep& r, json::Str& out) {
     return true;
 }
 
-// Appends the UTF-8 encoding of the code point `cp` to `w(char)`.
+/// Calls `w(char)` with each byte of the UTF-8 encoding of the code point `cp`, in order.
 template <class W>
 void putUtf8(uint32_t cp, W&& w) {
     if (cp < 0x80) {
@@ -440,7 +474,12 @@ void putUtf8(uint32_t cp, W&& w) {
 
 // ---- Children ----
 
-// The element at `i` of the elm/core Array `container` (Array_elm_builtin length startShift tree tail).
+/// Sets `out` to element `i` of the elm/core Array whose word is `container`, with the type `elemType`, and returns
+/// true. Returns false, setting no status, if `i` is past the end or the objects do not have the shape of an Array.
+///
+/// An Array is a constructor of four fields: length, shift, tree and tail. The last elements are in the tail. The
+/// others are in a tree of up to 32-way nodes, and each level is indexed by five bits of `i`, the top one by those from
+/// bit `shift` up. A node has one field, the array of its children.
 bool arrayAt(uint64_t container, uint32_t elemType, uint32_t i, tg::Slot& out) {
     const auto* c = static_cast<const Custom*>(objOf(container));
     if (!c || c->header.size != 4) return false;
@@ -464,12 +503,12 @@ bool arrayAt(uint64_t container, uint32_t elemType, uint32_t i, tg::Slot& out) {
             const auto* n = static_cast<const Custom*>(objOf(static_cast<uint64_t>(node->elements[idx].i)));
             if (!n || n->header.size != 1) return false;
             const auto* inner = static_cast<const ElmArray*>(objOf(static_cast<uint64_t>(n->values[0].i)));
-            if (n->ctor != 0) {   // Leaf
+            if (n->ctor != 0) {   // `Leaf`: `inner` holds elements
                 arr = inner;
                 at = i & 31;
                 break;
             }
-            node = inner;   // SubTree
+            node = inner;   // `SubTree`: `inner` holds nodes
             shift -= 5;
         }
     }
@@ -559,7 +598,7 @@ int valueStringSegments(const Rep& r, eco_segment_fn seg, void* user) {
     json::Str s;
     if (!readable(r) || !strOf(r, s)) return lastStatus();
     setStatus(Ok);
-    // A host's callback reading the string in place: no direct-builder call from inside it may collect.
+    // The host reads the string in place, so a direct-builder call from inside `seg`, which could collect, is refused.
     HostFillScope reading;
     forEachStrSegment(s, [&](const void* p, size_t n, int enc) { return seg(p, n, enc, user) == 0; });
     return Ok;
@@ -770,7 +809,7 @@ int valueField(const Rep& r, const char* name, size_t len, Rep& out) {
     }
     tg::View v = tg::view(slotOf(r));
     if (v.form != tg::Form::Record) return fail(WrongKind), WrongKind;
-    // The children are in field-name order: a binary search.
+    // A record's children are in the order of their names, so a binary search finds one.
     uint32_t lo = 0, hi = v.count;
     while (lo < hi) {
         const uint32_t mid = (lo + hi) / 2;
@@ -826,7 +865,8 @@ int valueDynamic(const Rep& r, Rep& out) {
     if (r.mode == JsonNode || typeKind(r.type) != ECO_DYNAMIC) return fail(WrongKind), WrongKind;
     const auto* c = static_cast<const Custom*>(objOf(r.bits));
     if (!c || !dyn::isDynamic(c)) return fail(WrongKind), WrongKind;
-    // The payload in its own kind: a raw Int, Float or Char (HEAP_092) is read as one.
+    // Field 0 is the payload's type id. Field 1 is the payload, which a Dynamic keeps in its own kind, so an Int, Float
+    // or Char is raw.
     out = child(r, tg::Slot{static_cast<uint64_t>(c->values[1].i), customSlotKind(c, 1),
                             static_cast<uint32_t>(c->values[0].i)});
     setStatus(Ok);
@@ -837,14 +877,19 @@ int valueDynamic(const Rep& r, Rep& out) {
 
 }  // namespace Elm::embedapi
 
+/// A walk over the children of one value, which `iterNew` makes and `iterNext` moves.
+///
+/// Exactly one of the four cursors is set. They hold raw heap addresses that nothing roots. That is safe because
+/// `iterNext` first checks that `parent` is still valid, which for a borrowed one means that no collection has begun
+/// since. For an owned parent, the snapshot must outlive the walk.
 struct eco_iter {
-    Elm::embedapi::Rep parent;
-    Elm::tg::View view;
+    Elm::embedapi::Rep parent;                  ///< The cursor the walk was made from.
+    Elm::tg::View view;                         ///< What `parent` is, if it is not read as JSON.
     std::optional<Elm::tg::ListCursor> list;
     std::optional<Elm::tg::ArrayCursor> array;
-    std::optional<Elm::tg::DictCursor> dict;
+    std::optional<Elm::tg::DictCursor> dict;    ///< For a Dict or a Set.
     std::optional<Elm::json::Cursor> json;
-    bool set = false;
+    bool set = false;                           ///< Whether `dict` walks a Set, which has no values to give.
 };
 
 namespace Elm::embedapi {
@@ -955,18 +1000,10 @@ Rep rootOf(const snapshot::Snapshot* s) {
 
 namespace {
 
+/// A count of constructors. Nothing uses it.
 struct Ctors {
     uint32_t count = 0;
 };
-
-// The constructors of `t` in declaration order: a Custom, Wrapper or Tagged type's own; a Nullable type's two,
-// ordered by the null word's index when it records one (a null-cons word), else Maybe's order (Just, Nothing).
-bool nullableOrder(const EcoTypeInfo& ti, bool& nullFirst) {
-    const uint32_t nn = ti.data.nullable.null_name;
-    nullFirst = false;
-    if (nn & (1u << 20)) nullFirst = ((nn >> 21) & 0x3FF) == 0;
-    return true;
-}
 
 }  // namespace
 
@@ -986,8 +1023,7 @@ const char* typeCtorName(uint32_t t, uint32_t c) {
     if (c >= typeCtorCount(t)) return nullptr;
     const EcoTypeInfo& ti = tg::info(t);
     if (ti.kind == EcoTypeKind::Nullable) {
-        bool nullFirst;
-        nullableOrder(ti, nullFirst);
+        const bool nullFirst = nullableNullFirst(ti.data.nullable.null_name);
         const bool isNull = (c == 0) == nullFirst;
         return isNull ? tg::string(ti.data.nullable.null_name & 0xFFFFFu) : tg::string(ti.data.nullable.value_name);
     }
@@ -998,8 +1034,7 @@ uint32_t typeCtorArity(uint32_t t, uint32_t c) {
     if (c >= typeCtorCount(t)) return 0;
     const EcoTypeInfo& ti = tg::info(t);
     if (ti.kind == EcoTypeKind::Nullable) {
-        bool nullFirst;
-        nullableOrder(ti, nullFirst);
+        const bool nullFirst = nullableNullFirst(ti.data.nullable.null_name);
         return ((c == 0) == nullFirst) ? 0 : 1;
     }
     return tg::ctorFieldCount(tg::ctorAt(ti, c));
@@ -1069,6 +1104,7 @@ std::string typePrint(uint32_t t) {
 }
 
 uint32_t typeLookup(const char* printed, size_t len) {
+    // `mu` guards the other two. `emplace` keeps the first of several types that print the same.
     static std::mutex mu;
     static const EcoTypeGraph* cachedFor = nullptr;
     static std::unordered_map<std::string, uint32_t> byName;
@@ -1096,11 +1132,11 @@ void withBorrowedForTest(tg::Slot s, void (*fn)(const eco_value*, void*), void* 
 }
 
 // ===================================================================================================
-// Inside a delivery: the payload and pins (step 8.5)
+// Inside a delivery: the payload and pins
 // ===================================================================================================
 
 namespace {
-// A fresh borrowed cursor at entry `i` of the current frame's handle table.
+/// Returns a fresh borrowed, typed cursor at entry `i` of the handle table of `f`, which must have one.
 Rep tableCursor(const DeliveryFrame& f, size_t i) {
     const Unboxable u = f.table.get(i);
     uint64_t bits;
@@ -1136,7 +1172,8 @@ int pin(const Rep& v, uint32_t* handle) {
     uint64_t bits = v.bits;
     uint32_t kind = v.kind, type = v.type;
     if (v.mode == JsonNode) {
-        // Only a node with a word of its own (a Json.Value object, array or boxed scalar) can be kept.
+        // Only a node that is a word can be rooted: a plain array or object, or a word that is no JSON. The node of a
+        // number or string holds the value itself, even if it was read from a box.
         if (static_cast<json::Node::Src>(v.src) != json::Node::Src::Word) {
             setStatus(NotPinnable, "eco: a synthetic Json.Value node cannot be kept on its own");
             return NotPinnable;
@@ -1164,7 +1201,7 @@ int handleValue(uint32_t handle, Rep* out) {
     }
     *out = tableCursor(*t_frame, handle);
     if (t_frame->types[handle] == dyn::kJsonAny) {
-        // A pinned Json.Value node is read again as the node at its word.
+        // The word was pinned from a JSON cursor, so the caller gets a JSON cursor back.
         *out = repOfNode(json::nodeOfWord(out->bits), *out);
     }
     setStatus(Ok);
@@ -1173,7 +1210,8 @@ int handleValue(uint32_t handle, Rep* out) {
 
 }  // namespace Elm::embedapi
 
-// The C functions, weak here: the embedding library (eco_embed.cpp) defines them again, strong.
+/// The linkage of the C functions defined by `eco_value_api.inc`. It is weak here because the embedding library
+/// (eco_embed.cpp) defines them again, strong. On Windows these are the only definitions.
 #if defined(_WIN32)
 #define ECO_API_LINKAGE
 #else

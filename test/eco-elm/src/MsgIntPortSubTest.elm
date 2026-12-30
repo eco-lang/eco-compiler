@@ -1,8 +1,11 @@
 port module MsgIntPortSubTest exposing (main)
 
-{-| An incoming port's tagger makes a raw Int message (plans/primitive-boxing-zero.md §3, PLAT_MSG_001):
-the program's message type is `Int` itself (`echoIn identity`), so the message the tagger returns reaches
-`update` raw, through `deliverToApp`, with no box. The model counts 3 at a time from 10 to 19.
+{-| An Int that arrives on a port and is itself the message reaches `update` without being boxed.
+
+The program's message type is `Int`, and it subscribes with `echoIn identity`. It sends 3 on
+`echoOut` and relies on the host to send the value back on `echoIn`. The model starts at 10, and
+the CHECK lines expect 13, 16 and 19, where it stops. The `BOXES` line allows no boxed Int, Float
+or Char in the run.
 
 -}
 
@@ -14,9 +17,13 @@ the program's message type is `Int` itself (`echoIn identity`), so the message t
 import Platform
 
 
+{-| Sends an Int to the host.
+-}
 port echoOut : Int -> Cmd msg
 
 
+{-| Subscribes to the Ints that the host sends.
+-}
 port echoIn : (Int -> msg) -> Sub msg
 
 

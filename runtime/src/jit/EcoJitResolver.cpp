@@ -1,22 +1,30 @@
 //===- EcoJitResolver.cpp - The lazy JIT's resolver entry -----------------===//
 //
-// See EcoJitResolver.h. The frame rule (HEAP_102; 08 and 15 rely on it): the
-// stub and the lazy entry only jump, so on entry to the resolver the caller's
-// return address is where a call leaves it (x86-64: at the stack pointer;
-// arm64: in x30). The resolver's first instructions build a standard frame
-// record, and its CFI describes exactly that record at every instruction
-// until it is popped just before the final indirect jump. Nothing else may
-// come between the caller's call and that record.
+// The resolver's frame has to be one that a stack walk can step through, because
+// a crash report, a debugger or a check of the collector's stack walk may start
+// below it. Two rules make it so.
 //
-// Nothing on this path allocates on the Elm heap, polls a safepoint or takes
-// an allocator lock (M33e): `eco_jit_resolve` only hands the request to the
-// target and waits.
+// The stub and the lazy entry jump and never call, so on entry to the resolver
+// the caller's return address is where the call left it: at the stack pointer on
+// x86-64, in `x30` on arm64. Nothing may be added between the call and the
+// resolver that moves it.
+//
+// The resolver's first instructions build a standard frame record, the saved
+// frame pointer with the return address above it, and point the frame pointer at
+// it. The CFI directives, from which the assembler makes the unwind data, say
+// where the caller is found at every instruction, the final jump included. Code
+// added at either end that moves the stack pointer needs its own directive.
+//
+// A collection must never start under this frame, since the registers saved in it
+// may hold references that the collector would not find. `eco_jit_resolve` itself
+// allocates nothing on the Elm heap, reaches no safepoint and takes none of the
+// `Allocator`'s locks. `ResolveTarget` states what a target must keep to.
 //
 //===----------------------------------------------------------------------===//
 
 #include "EcoJitResolver.h"
 
-#include "allocator/ThreadLocalHeap.hpp"   // Elm::checkStackWalkHereIfMutator (HEAP_101)
+#include "allocator/ThreadLocalHeap.hpp"   // Elm::checkStackWalkHereIfMutator
 
 #include <atomic>
 #include <cstdio>
@@ -27,12 +35,16 @@
 #include <intrin.h>
 #endif
 
-// x86-64 SysV (Linux, the verified target). Saves every register a C call
-// can receive arguments in (rdi rsi rdx rcx r8 r9, xmm0-xmm7), and rax (the
-// vector-register count of a variadic call) and r10 (the static chain), which
-// eco never uses but which cost nothing to keep. r11 holds the index from the
-// lazy entry. %rsp is 8 mod 16 at entry; after the frame record, eight
-// pushes and 128 bytes of xmm saves it is 0 mod 16 at the call.
+// The x86-64 form, for the System V calling convention. It saves the registers
+// that can carry arguments (rdi, rsi, rdx, rcx, r8, r9 and xmm0-xmm7, which are
+// the low 128 bits of the vector registers), and also rax, whose low byte is an
+// upper bound on the number of vector registers used by a variadic call, and r10,
+// the static chain. r11 brings the index in, and carries the body's address to
+// the final jump.
+//
+// The convention wants rsp to be a multiple of 16 at a call, so it is 8 more than
+// one at entry. Pushing rbp makes it a multiple again, and the 64 bytes of pushes
+// and 128 bytes of vector registers that follow keep it one.
 #if defined(__x86_64__) && defined(__ELF__)
 __asm__(R"(
     .pushsection .text
@@ -96,9 +108,12 @@ __eco_jit_resolver_end:
     .popsection
 )");
 #elif defined(__aarch64__) && defined(__APPLE__)
-// arm64 Mach-O (UNVERIFIED: used on macOS only after a Mac run, M33c). The
-// lazy entry leaves the index in w17 and the caller's return address in x30.
-// Saves x0-x8 (x8 is the indirect result register) and q0-q7.
+// The arm64 Mach-O form, which is UNVERIFIED. The index comes in w17 and the
+// caller's return address in x30. It saves x0-x7 and q0-q7, which can carry
+// arguments, and x8, which holds the address for an indirect result. They take
+// 200 bytes, and 8 more are left unused so that sp stays a multiple of 16. The
+// body's address leaves in x16. C names have one more leading underscore in
+// Mach-O.
 __asm__(R"(
     .text
     .globl  ___eco_jit_resolver
@@ -146,8 +161,8 @@ ___eco_jit_resolver:
 ___eco_jit_resolver_end:
 )");
 #else
-// No resolver on this target (Windows x86-64 has no Win64 resolver; M33c):
-// the engine runs eager there, so a lazy entry is never reached.
+// Any other target, Windows among them, has no resolver. A program can still run
+// if every function's slot points at its body before the function is called.
 extern "C" void __eco_jit_resolver() {
     std::fputs("eco JIT: a function was called before it was lowered, on a platform without "
                "lazy lowering\n",
@@ -162,11 +177,16 @@ namespace eco::jit {
 
 namespace {
 
+/// The process's resolve target, or null if none is set. Not owned:
+/// `setResolveTarget` says how long it must live.
 std::atomic<ResolveTarget *> gTarget{nullptr};
+/// Whether the current thread is marked as a compile thread.
 thread_local bool tlOnCompileThread = false;
 
-// No engine runs: a stub was reached after the engine was torn down, or
-// without one. The process cannot continue.
+/// Ends the process with status 125, after a message on stderr that function `i`
+/// was called while no resolve target was set. Flushes `std::cout` and the C
+/// streams first, because `_Exit` does not, so that output the program has already
+/// written is not lost.
 [[noreturn]] void fatalNoEngine(uint32_t i) {
     std::cout.flush();
     std::fflush(nullptr);
@@ -214,8 +234,8 @@ extern "C" void *eco_jit_resolve(uint32_t index) {
         eco::jit::fatalNoEngine(index);
     if (eco::jit::onCompileThread())
         t->failFromInitialiser(index);
-    // HEAP_101: in check mode, step the resolver's frame with both unwinders and compare (M33e: no slot is read,
-    // nothing is allocated on the Elm heap).
+    // Does nothing outside check mode. A collection never meets the resolver's frame, so check mode has to test here
+    // that a walk can step through it.
     Elm::checkStackWalkHereIfMutator("eco_jit_resolve");
     return t->resolve(index);
 }

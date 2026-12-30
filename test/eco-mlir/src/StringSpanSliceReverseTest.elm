@@ -1,10 +1,11 @@
 module StringSpanSliceReverseTest exposing (main)
 
-{-| `String.slice` and `String.reverse` compile to `eco.span` sequences (plans/eco-span-04 P3),
-not kernel calls: a slice is `eco.span.extract` (a copy, at most 128 units) or `eco.span.view` (a
-shared range) after inline index normalisation, and a reverse is `eco.string.reverse`,
-which the back end expands over the String's leaves (`read_char_back`, `write_char`).
-
+{-| `String.slice` and `String.reverse` should compile to inline ops and not to kernel calls, which
+would give the same results. The MLIR lines check that neither kernel is named, and that the ops are
+there: `eco.span.extract`, which copies a short range, `eco.span.view`, for a long range of a String
+that is not flat, and `eco.string.reverse`. The other lines check a slice of 3 units, the length of
+a slice of 200 units, which is longer than the ranges that are copied, and the reversal of a String
+with an astral Char.
 -}
 
 -- CHECK: short: "cde"

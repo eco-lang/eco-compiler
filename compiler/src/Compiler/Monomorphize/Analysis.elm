@@ -1,35 +1,39 @@
 module Compiler.Monomorphize.Analysis exposing
-    ( computeCtorShapesForGraph, ctorShapesOf
+    ( CustomTypes, noCustomTypes, collectCustomTypesFromMonoType, customTypesOfNode
+    , computeCtorShapes, ctorShapesOf
     , lookupUnion
     , convertCanTypeNameToMVarId, instantiateCtorField
     )
 
-{-| The code generator lays out every value of a custom type by its constructor,
-so it needs to know every constructor of every custom type the program uses,
-including constructors the program never builds. This module computes that
-table from a monomorphized graph.
+{-| How a value of a custom type is laid out depends on the concrete types of its
+constructors' fields. A `MonoType` names a custom type and its arguments but not
+its constructors, so this module works them out from the type's declaration, and
+makes a table of them for a whole monomorphized graph.
 
 A _ctor shape_ is one constructor of one instantiation of a custom type: its
 name, its runtime tag, and the `MonoType` of each of its fields. The tag is the
 one `Compiler.IR.Runtime.CtorTag.effective` gives.
 
-`computeCtorShapesForGraph` works in two steps. It first walks every node of the
-graph, its types, expressions (with the `printType` of their calls), closure
-captures and parameters, destructuring paths and decision-tree paths, and
-collects each distinct `MCustom` type it finds, together with those in the root
-types it is given. Then for each one it looks up the union declaration and
-instantiates every constructor's field types with the type's arguments, and
-does the same for every custom type those field types hold, transitively. A
-type reached only through a constructor field, such as `Point` in a port
-payload `Shape = Circle Point` that the program never takes apart, gets its
-shapes too, so that whatever reads a value of the root type (the runtime's type
-table, a check for functions inside it) sees every constructor below it. Most
-of the file is the first step.
+The table is made in two steps. First the distinct custom types are collected:
+`customTypesOfNode` gives those of one node, and `collectCustomTypesFromMonoType`
+puts them together with those of other nodes and of types that no node need
+mention in full, such as the payload types of ports.
+Then for each one `computeCtorShapes` looks up
+the union declaration and instantiates the constructors' field types with the
+type's arguments, and does the same for the custom types those field types hold,
+transitively. So a type reached only through a constructor field, such as
+`Point` in a port payload `Shape = Circle Point` that the program never takes
+apart, gets its shapes too, and so does a constructor the program never builds.
+Much of the file is the first step.
 
-`lookupUnion` and `convertCanTypeNameToMVarId` are the two pieces of the second
-step that other modules use as well.
+The other exposed functions serve single types. `ctorShapesOf` gives the shapes
+of one custom type, `lookupUnion` finds a declaration, `instantiateCtorField`
+instantiates one field type, and `convertCanTypeNameToMVarId` prepares a declared
+type for substitution.
 
-@docs computeCtorShapesForGraph, ctorShapesOf
+@docs CustomTypes, noCustomTypes, collectCustomTypesFromMonoType, customTypesOfNode
+
+@docs computeCtorShapes, ctorShapesOf
 
 @docs lookupUnion
 
@@ -37,7 +41,6 @@ step that other modules use as well.
 
 -}
 
-import Array exposing (Array)
 import Compiler.Core.Id as Id
 import Compiler.Core.Index as Index
 import Compiler.Core.Name as Name exposing (Name)
@@ -60,11 +63,25 @@ import System.Crash
 -- ========== CUSTOM TYPE COLLECTION ==========
 
 
-{-| A collected `MCustom` type's home module, type name and type arguments,
-kept as the value of its layout-map entry.
+{-| A custom type's home module, type name and type arguments. In a collected one,
+the lambda sets in the arguments are widened (`Mono.widenSets`).
 -}
 type alias CustomType =
     ( ModuleName.Canonical, Name, List Mono.MonoType )
+
+
+{-| Custom types gathered to have their ctor shapes computed (`computeCtorShapes`),
+one for each layout.
+-}
+type alias CustomTypes =
+    Mono.LayoutMap CustomType
+
+
+{-| No custom types.
+-}
+noCustomTypes : CustomTypes
+noCustomTypes =
+    Mono.layoutMapEmpty
 
 
 {-| Returns `acc` with every `MCustom` type found in `monoType` added, including
@@ -84,7 +101,7 @@ collectCustomTypesFromMonoType monoType acc =
 
             else
                 List.foldl (\t a -> collectCustomTypesFromMonoType (Hash.value t) a)
-                    (Mono.layoutMapInsert monoType ( home, name, List.map Hash.value args ) acc)
+                    (Mono.layoutMapInsert monoType ( home, name, List.map (\a -> Mono.widenSets (Hash.value a)) args ) acc)
                     args
 
         Mono.MList elem ->
@@ -127,12 +144,13 @@ collectCustomTypesFromPath path acc =
                 (collectCustomTypesFromMonoType resultType acc)
 
 
-{-| Returns `acc` with every `MCustom` type found in `expr` and its
+{-| Returns `acc` with the `MCustom` types found in `expr` and its
 sub-expressions added.
 
-Besides each expression's own type, this takes in closure parameter types,
-destructuring paths and decision-tree paths. A record or tuple construction's
-or record update's own type already holds its field or element types.
+Besides each expression's own type, this takes in the parameter types of
+closures, and the types in destructurings and decision trees. The declared
+parameter types of a local tail-recursive function are not read, nor is the
+`printType` of calls.
 
 -}
 collectCustomTypesFromExpr : Mono.MonoExpr -> Mono.LayoutMap CustomType -> Mono.LayoutMap CustomType
@@ -196,17 +214,9 @@ collectCustomTypesFromExpr expr acc =
             in
             collectCustomTypesFromExpr body accWithParams
 
-        Mono.MonoCall _ func args _ callInfo ->
+        Mono.MonoCall _ func args _ _ ->
             List.foldl collectCustomTypesFromExpr
-                (collectCustomTypesFromExpr func
-                    (case callInfo.printType of
-                        Just printType ->
-                            collectCustomTypesFromMonoType printType accWithType
-
-                        Nothing ->
-                            accWithType
-                    )
-                )
+                (collectCustomTypesFromExpr func accWithType)
                 args
 
         Mono.MonoTailCall _ namedExprs _ ->
@@ -321,55 +331,47 @@ collectCustomTypesFromDtPath dtPath acc =
                 (collectCustomTypesFromMonoType resultType acc)
 
 
-{-| Returns every distinct `MCustom` type found in `nodes`, in their declared
-types and, for nodes that have one, in their bodies. Empty slots are skipped.
+{-| Returns the `MCustom` types found in `node`, no two with the same layout: in
+its own type, in the parameter types of a tail function and the field types of a
+constructor, and in its body if it has one. The `printType` of calls is not read
+(`Compiler.Monomorphize.Contribution.Part` holds those types apart).
 -}
-collectAllCustomTypes : Array (Maybe Mono.MonoNode) -> Mono.LayoutMap CustomType
-collectAllCustomTypes nodes =
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Nothing ->
-                    acc
+customTypesOfNode : Mono.MonoNode -> List Mono.MonoType
+customTypesOfNode node =
+    let
+        ofType : Mono.MonoType -> CustomTypes
+        ofType monoType =
+            collectCustomTypesFromMonoType monoType noCustomTypes
 
-                Just node ->
-                    case node of
-                        Mono.MonoDefine expr monoType ->
-                            collectCustomTypesFromExpr expr
-                                (collectCustomTypesFromMonoType monoType acc)
+        found : CustomTypes
+        found =
+            case node of
+                Mono.MonoDefine expr monoType ->
+                    collectCustomTypesFromExpr expr (ofType monoType)
 
-                        Mono.MonoTailFunc params expr monoType ->
-                            let
-                                accWithParams =
-                                    List.foldl (\( _, ty ) a -> collectCustomTypesFromMonoType ty a) acc params
-                            in
-                            collectCustomTypesFromExpr expr
-                                (collectCustomTypesFromMonoType monoType accWithParams)
+                Mono.MonoTailFunc params expr monoType ->
+                    collectCustomTypesFromExpr expr
+                        (List.foldl (\( _, ty ) a -> collectCustomTypesFromMonoType ty a) (ofType monoType) params)
 
-                        Mono.MonoCtor _ shape monoType ->
-                            List.foldl collectCustomTypesFromMonoType
-                                (collectCustomTypesFromMonoType monoType acc)
-                                shape.fieldTypes
+                Mono.MonoCtor _ shape monoType ->
+                    List.foldl collectCustomTypesFromMonoType (ofType monoType) shape.fieldTypes
 
-                        Mono.MonoEnum _ _ _ monoType ->
-                            collectCustomTypesFromMonoType monoType acc
+                Mono.MonoEnum _ _ _ monoType ->
+                    ofType monoType
 
-                        Mono.MonoExtern monoType ->
-                            collectCustomTypesFromMonoType monoType acc
+                Mono.MonoExtern monoType ->
+                    ofType monoType
 
-                        Mono.MonoManagerLeaf _ monoType ->
-                            collectCustomTypesFromMonoType monoType acc
+                Mono.MonoManagerLeaf _ monoType ->
+                    ofType monoType
 
-                        Mono.MonoPortIncoming expr monoType ->
-                            collectCustomTypesFromExpr expr
-                                (collectCustomTypesFromMonoType monoType acc)
+                Mono.MonoPortIncoming expr monoType ->
+                    collectCustomTypesFromExpr expr (ofType monoType)
 
-                        Mono.MonoPortOutgoing expr monoType ->
-                            collectCustomTypesFromExpr expr
-                                (collectCustomTypesFromMonoType monoType acc)
-        )
-        Mono.layoutMapEmpty
-        nodes
+                Mono.MonoPortOutgoing expr monoType ->
+                    collectCustomTypesFromExpr expr (ofType monoType)
+    in
+    Mono.layoutMapFoldl (\monoType _ acc -> monoType :: acc) [] found
 
 
 
@@ -379,15 +381,13 @@ collectAllCustomTypes nodes =
 {-| Returns the declaration of the custom type `typeName` from module
 `canonical`, or `Nothing` if the module or the type is not in `typeEnv`.
 
-The exceptions are the types the type checker gives a `[glsl| |]` literal
-whether or not the program depends on their packages: `WebGL.Shader`, and the
-types of its inputs, `Math.Vector2.Vec2`, `Math.Vector3.Vec3`,
-`Math.Vector4.Vec4`, `Math.Matrix4.Mat4` and `WebGL.Texture.Texture`
-(`Compiler.Type.Constrain.Common.glToType`). When `typeEnv` does not hold one
-of them, its declaration in elm-explorations/webgl 1.1.3 or linear-algebra
-1.0.3 is returned (`shaderTypeUnion`), so a shader in a program without those
-dependencies still has its ctor shapes
-(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md).
+The exceptions are types the type checker can give a `[glsl| |]` literal whether
+or not the program depends on their packages: `WebGL.Shader`, and among the
+types of its inputs `Math.Vector2.Vec2`, `Math.Vector3.Vec3`,
+`Math.Vector4.Vec4`, `Math.Matrix4.Mat4` and `WebGL.Texture.Texture`. When
+`typeEnv` does not hold one of them, the result is a declaration written in this
+module, with one constructor that is named like the type and has no arguments.
+So a shader in a program without those dependencies still has its ctor shapes.
 
 -}
 lookupUnion : TypeEnv.GlobalTypeEnv -> ModuleName.Canonical -> Name -> Maybe Can.Union
@@ -403,10 +403,9 @@ lookupUnion typeEnv canonical typeName =
             shaderTypeUnion canonical typeName
 
 
-{-| The package declaration of a type the type checker gives a shader, each a
-single constructor with no arguments, named like the type: `type Shader
-attributes uniforms varyings = Shader` (webgl), `type Vec2 = Vec2`, `Vec3`,
-`Vec4`, `Mat4` (linear-algebra) and `type Texture = Texture` (webgl).
+{-| Returns the declaration `lookupUnion` falls back on for a type the type
+checker can give a shader, or `Nothing` for any other type. `WebGL.Shader` has
+three type parameters and the others have none.
 -}
 shaderTypeUnion : ModuleName.Canonical -> Name -> Maybe Can.Union
 shaderTypeUnion canonical typeName =
@@ -471,6 +470,17 @@ buildCompleteCtorShapes home env vars monoArgs alts =
     ( List.reverse revShapes, finalEnv )
 
 
+{-| The environment the parameters of a union are numbered from. Its ids start at
+`TypeIds.paramMVarId`, in a range apart from the program's type variables. The
+type arguments may hold such variables, and `TypeSubst.applySubstPure` resolves
+a binding under the whole substitution, so if a parameter had the id of a
+variable in an argument, that variable would be replaced too.
+-}
+paramEnv : MVarEnv
+paramEnv =
+    State.initMVarEnv TypeIds.paramMVarId Dict.empty
+
+
 {-| Gives each of a custom type's parameters `vars` a fresh variable from `env`,
 in order, and returns the name-to-id map, the substitution binding each
 parameter's id to its argument in `monoArgs`, and the advanced `env`. When
@@ -530,17 +540,18 @@ buildCtorShapeFromUnion home env subst nameToId (Can.Ctor ctorData) =
 `nameToId`.
 
 A type variable missing from `nameToId` crashes the compiler. A record
-extension variable missing from it is dropped, leaving a closed record. Inside
-an alias, the alias's own parameters are not looked up in `nameToId`: each
-formal gets its own id by position (`TypeIds.firstMVarId`, then the next ...),
-used both as its parameter id in the argument list and in the body. These ids
-may coincide with ids in `nameToId`; that is safe because an alias body
-mentions only its own formals and the arguments are converted with the outer
-`nameToId`.
+extension variable missing from it is dropped, leaving a closed record.
+
+An alias's own parameters are not looked up in `nameToId`. Each gets an id by
+position, counting from `TypeIds.paramMVarId`, which is used in the alias's
+argument list and in its body. These ids may coincide with ids in `nameToId`.
+That does no harm in a `Holey` body, which mentions only the alias's own
+parameters, and the arguments are converted with `nameToId`.
 
 Arrows are built with `Can.tLambda`, so they carry no arrow identity. A type
-from here must not be loaded into a `Compiler.Monomorphize.Solver.Store`; the store
-treats an unstamped arrow as always new and shares nothing for it.
+from here should not be loaded into the store of
+`Compiler.Monomorphize.Solver.Store`: when lambda sets are tracked, each arrow
+without an identity gets a lambda-set slot shared with no other arrow.
 
 -}
 convertCanTypeNameToMVarId : Dict.Dict Name TypeIds.MVarId -> Can.Type Name -> Can.Type TypeIds.MVarId
@@ -577,12 +588,11 @@ convertCanTypeNameToMVarId nameToId canType =
         Can.TAlias canonical name args aliasType ->
             let
                 -- The alias's formal parameters are bound by the alias, not the union.
-                -- One id per formal, by position; the body mentions only the formals.
                 formalIds : List ( Name, TypeIds.MVarId )
                 formalIds =
                     List.foldl
                         (\( n, _ ) ( acc, nextId ) -> ( ( n, nextId ) :: acc, Id.succ nextId ))
-                        ( [], TypeIds.firstMVarId )
+                        ( [], TypeIds.paramMVarId )
                         args
                         |> Tuple.first
                         |> List.reverse
@@ -609,35 +619,27 @@ convertCanTypeNameToMVarId nameToId canType =
                 )
 
 
-{-| Returns, for every distinct custom type found anywhere in `nodes` or in
-`roots`, and every custom type their constructors' fields hold, transitively,
-the ctor shapes of all its constructors, including ones the program never
-builds, in declaration order. The table is keyed by layout, as
-`Mono.LayoutMap` describes.
+{-| Returns the ctor shapes of `customTypes` and
+of the custom types their constructors' fields hold, transitively. Each type has the shapes
+of all its constructors, in declaration order, including ones the program never
+builds. The table is keyed by layout, as `Mono.LayoutMap` describes.
 
-`roots` are types the program hands to the runtime that no node need mention in
-full: the payload types of its ports and the type of its host flags.
+The lambda sets in a collected type's arguments are widened (`Mono.widenSets`)
+before they go into its field types.
 
-A custom type found in `nodes` or `roots` whose declaration is not in
-`globalTypeEnv` crashes the compiler. One reached only through a constructor
-field is left out instead.
+One of `customTypes` whose declaration `lookupUnion` does not find crashes the
+compiler. One reached only through a constructor field is
+left out instead.
 
 -}
-computeCtorShapesForGraph :
-    TypeEnv.GlobalTypeEnv
-    -> List Mono.MonoType
-    -> Array (Maybe Mono.MonoNode)
-    -> Mono.LayoutMap (List Mono.CtorShape)
-computeCtorShapesForGraph globalTypeEnv roots nodes =
+computeCtorShapes : TypeEnv.GlobalTypeEnv -> CustomTypes -> Mono.LayoutMap (List Mono.CtorShape)
+computeCtorShapes globalTypeEnv customTypes =
     let
-        customTypes =
-            List.foldl collectCustomTypesFromMonoType (collectAllCustomTypes nodes) roots
-
         shapesFor ( canonical, typeName, monoArgs ) =
             lookupUnion globalTypeEnv canonical typeName
                 |> Maybe.map
                     (\(Can.Union unionData) ->
-                        Tuple.first (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars monoArgs unionData.alts)
+                        Tuple.first (buildCompleteCtorShapes canonical paramEnv unionData.vars monoArgs unionData.alts)
                     )
 
         processCustomType monoType customType ( acc, fieldTypes ) =
@@ -665,9 +667,9 @@ computeCtorShapesForGraph globalTypeEnv roots nodes =
     closeOverFields shapesFor directFieldTypes direct
 
 
-{-| Returns `acc` with the shapes of every custom type held by the types in
-`pending`, and by those types' constructor fields, transitively, that `acc`
-does not hold yet. `shapesFor` gives a type's shapes, and a type it has none
+{-| Returns `acc` with the shapes added of the custom types that `acc` does not
+hold yet and that are found in `pending` or, transitively, in the constructor
+fields of a type added. `shapesFor` gives a type's shapes, and a type it has none
 for is left out.
 -}
 closeOverFields : (CustomType -> Maybe (List Mono.CtorShape)) -> List Mono.MonoType -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
@@ -703,12 +705,13 @@ closeOverFields shapesFor pending acc =
             closeOverFields shapesFor (newFieldTypes ++ rest) acc1
 
 
-{-| Returns the ctor shapes of the custom type `monoType` computed from its
-union declaration, as `computeCtorShapesForGraph` computes them for the types
-it collects, or `Nothing` for a type that is not a custom type or whose
-declaration `globalTypeEnv` does not hold. For a type the graph's table may
-not list, such as an effect manager's command type, which only a
-`MonoManagerLeaf` node's type mentions.
+{-| Returns the ctor shapes of the custom type `monoType`, in declaration order,
+or `Nothing` for a type that is not a custom type or whose declaration
+`lookupUnion` does not find.
+
+They are the shapes `computeCtorShapes` gives, except that the lambda
+sets in the type's arguments are kept as they are, not widened.
+
 -}
 ctorShapesOf : TypeEnv.GlobalTypeEnv -> Mono.MonoType -> Maybe (List Mono.CtorShape)
 ctorShapesOf globalTypeEnv monoType =
@@ -718,7 +721,7 @@ ctorShapesOf globalTypeEnv monoType =
                 Just (Can.Union unionData) ->
                     Just
                         (Tuple.first
-                            (buildCompleteCtorShapes canonical (State.initMVarEnv TypeIds.firstMVarId Dict.empty) unionData.vars (List.map Hash.value monoArgs) unionData.alts)
+                            (buildCompleteCtorShapes canonical paramEnv unionData.vars (List.map Hash.value monoArgs) unionData.alts)
                         )
 
                 Nothing ->
@@ -735,6 +738,6 @@ instantiateCtorField : List Name -> List Mono.MonoType -> Can.Type Name -> Mono.
 instantiateCtorField vars typeArgs fieldType =
     let
         ( nameToId, subst, env ) =
-            bindTypeParams (State.initMVarEnv TypeIds.firstMVarId Dict.empty) vars typeArgs
+            bindTypeParams paramEnv vars typeArgs
     in
     TypeSubst.applySubstPure env subst (convertCanTypeNameToMVarId nameToId fieldType)

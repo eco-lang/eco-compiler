@@ -1,9 +1,37 @@
-/**
- * LargeObjectSpace (plans/large-object-space.md D2): the free-space manager
- * inside LOS blocks, tested on plain memory (no heap): coalescing, best fit,
- * page alignment, pool separation, empty detection, and a seeded random churn
- * checked against validate() and a shadow model after every operation.
- */
+// Several large objects can lie in one fixed-size block, so a fault in deciding where one goes, or in taking its space
+// back, could put two live objects in the same memory, or keep dead space from being used again. These tests check that
+// placement, first in `LargeObjectSpace` alone and then through a heap whose old generation uses one.
+//
+// `LargeObjectSpace` allocates in *granules*, the unit in which it divides a block. It keeps its blocks in two *pools*:
+// raw blocks and object blocks. A heap uses the raw pool for *split bodies*, which are the contents of a large String
+// or Bytes, stored without a header and apart from the small object that refers to them. The object pool holds large
+// objects that have a header. One kind of those is the *YLOS*, a young large object, which may hold pointers, is placed
+// outside the nursery, and is aged where it lies.
+//
+// The first six tests use no heap. Their blocks are plain memory of 512 KiB, aligned to their size. A block of that
+// size has granules of 1 KiB. The page size is 4 KiB. The last four use the heap that `losHeapConfig` describes. The
+// tests check:
+//
+// - Coalescing: freeing three neighbouring objects one by one leaves the block one free run, and only the last free
+//   reports the block empty.
+// - Choice of hole: an object goes into the smaller of two holes that could hold it, which is also the first in the
+//   block, and an object of that hole's exact size gets it too. A first-fit search would pass as well.
+// - Page alignment: a 64 KiB object placed after a 9 KiB one starts at the next page boundary, not at the next granule.
+// - Pools: a request in one pool is refused while only the other has a block, objects of the two pools get different
+//   blocks, and a request larger than a block is refused.
+// - Empty blocks: `emptyBlocks` lists the blocks that hold nothing, and those can be removed.
+// - Random operations: over 20,000 steps from a fixed seed, no new object overlaps a live one, each is in a block of
+//   its pool, and freeing everything leaves every block empty. `validate` is run about every 97th step.
+// - Placement in a heap: a split Bytes body, a split String body, a YLOS and a pinned `Tag_ByteBuffer` object are all
+//   in blocks of the large-object space. The Bytes body and the YLOS are checked again after collections.
+// - Freeing in a heap: allocating 1 GiB of 64 KiB Bytes, keeping none, leaves at most 64 blocks.
+// - Header-less bodies: a String and a Bytes whose first body byte looks like the tag of a forwarded object read back
+//   unchanged after each of three rounds of collections.
+// - Exact size: a 64 KiB body occupies 64 KiB of granules, and the next one takes its place once it is dead.
+//
+// Among what is not tested: a block size that gives a granule other than 1 KiB, how a heap places an object larger than
+// a block, Strings and Bytes whose contents are memory the heap does not own, and the return of empty blocks to the
+// allocator.
 #include "LargeObjectSpaceTest.hpp"
 
 #include <cstdlib>
@@ -27,19 +55,25 @@ using namespace Elm;
 
 namespace {
 
+/// The size, in bytes, of each block the tests without a heap use, and its alignment.
 constexpr size_t kBlock = 512 * 1024;
+/// The page size, in bytes, that the tests without a heap give to `LargeObjectSpace::init`.
 constexpr size_t kPage = 4096;
+/// The number of bytes in a kibibyte.
 constexpr size_t KiB = 1024;
 
-// The MSVC CRT has no std::aligned_alloc.
+/// Returns `kBlock` bytes of uninitialised memory aligned to `kBlock`, or null if there is none. The caller must give
+/// it to `freeBlock`.
 char* alignedBlock() {
 #if defined(_WIN32)
+    // The C runtime there has no `std::aligned_alloc`.
     return static_cast<char*>(_aligned_malloc(kBlock, kBlock));
 #else
     return static_cast<char*>(std::aligned_alloc(kBlock, kBlock));
 #endif
 }
 
+/// Frees `b`, which must come from `alignedBlock` or be null.
 void freeBlock(char* b) {
 #if defined(_WIN32)
     _aligned_free(b);
@@ -48,15 +82,21 @@ void freeBlock(char* b) {
 #endif
 }
 
-// Plain, block-aligned memory standing in for LOS blocks.
+/// The memory of several blocks for a `LargeObjectSpace` that no heap owns.
+///
+/// The constructor allocates the blocks and the destructor frees them, so an `Arena` must outlive every use of an
+/// address inside them. It must not be copied, although the compiler allows it: both copies would free the same blocks.
 struct Arena {
     std::vector<char*> blocks;
+    /// Allocates `n` blocks. A failed allocation is not reported, and leaves a null pointer in `blocks`.
     explicit Arena(size_t n) {
         for (size_t i = 0; i < n; ++i) blocks.push_back(alignedBlock());
     }
     ~Arena() { for (char* b : blocks) freeBlock(b); }
 };
 
+/// Fails the test if `los` finds its own records inconsistent (`LargeObjectSpace::validate`), after printing the reason
+/// to stderr.
 void assertValid(const LargeObjectSpace& los) {
     const char* why = nullptr;
     if (!los.validate(&why)) {
@@ -67,6 +107,11 @@ void assertValid(const LargeObjectSpace& los) {
 
 }  // namespace
 
+/// Frees the middle one of three 64 KiB neighbours, then the first, then the last.
+///
+/// The last free has free space on both sides, and the whole block must then be one run. That is the only check in this
+/// test that runs were joined: until then the longest run is the 320 KiB after the three objects, whether or not the
+/// first two frees were joined.
 Testing::TestCase testLosCoalescesBothNeighbours(
     "LOS: freeing coalesces with both neighbours", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
@@ -82,14 +127,17 @@ Testing::TestCase testLosCoalescesBothNeighbours(
     TEST_ASSERT(los.largestFree(0) == 512 - 192);
     TEST_ASSERT(!los.free(0, y, 64 * KiB));
     assertValid(los);
-    TEST_ASSERT(!los.free(0, x, 64 * KiB));   // merges with y's run: 128 KiB at the front
+    TEST_ASSERT(!los.free(0, x, 64 * KiB));
     TEST_ASSERT(los.largestFree(0) == 512 - 192);
-    TEST_ASSERT(los.free(0, z, 64 * KiB));    // everything free again
+    TEST_ASSERT(los.free(0, z, 64 * KiB));
     TEST_ASSERT(los.largestFree(0) == 512);
     TEST_ASSERT(los.usedGranules(0) == 0);
     assertValid(los);
 });
 
+/// Fills a block with eight 64 KiB objects, checks that a further 1 KiB is refused, and opens a hole of 64 KiB and one
+/// of 128 KiB. A 60 KiB object must go into the smaller hole. Once that is freed, so must a 64 KiB object. The smaller
+/// hole is also the first in the block, so a first-fit search would pass too.
 Testing::TestCase testLosBestFitAndExactReuse(
     "LOS: best fit picks the smallest hole; a freed chunk is reused exactly", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
@@ -100,18 +148,21 @@ Testing::TestCase testLosBestFitAndExactReuse(
     std::vector<void*> v;
     for (int i = 0; i < 8; ++i) v.push_back(los.tryAllocate(64 * KiB, true, &id));
     TEST_ASSERT(los.largestFree(0) == 0);
-    TEST_ASSERT(los.tryAllocate(KiB, true, &id) == nullptr);   // full
-    los.free(0, v[1], 64 * KiB);                                // 64 KiB hole
+    TEST_ASSERT(los.tryAllocate(KiB, true, &id) == nullptr);
+    los.free(0, v[1], 64 * KiB);
     los.free(0, v[4], 64 * KiB);
-    los.free(0, v[5], 64 * KiB);                                // 128 KiB hole
+    los.free(0, v[5], 64 * KiB);   // Joins the hole at `v[4]`: 128 KiB.
     void* p = los.tryAllocate(60 * KiB, true, &id);
-    TEST_ASSERT(p == v[1]);                                     // the 64 KiB hole, not the 128
+    TEST_ASSERT(p == v[1]);
     los.free(0, p, 60 * KiB);
-    void* q = los.tryAllocate(64 * KiB, true, &id);             // an exact 64 KiB chunk
+    void* q = los.tryAllocate(64 * KiB, true, &id);
     TEST_ASSERT(q == v[1]);
     assertValid(los);
 });
 
+/// Allocates 9 KiB, which is not a multiple of the page size, and then 64 KiB, which is. The first goes at the start of
+/// the block and the second at 12 KiB, the first page boundary after it. Only the second counts as an aligned
+/// allocation.
 Testing::TestCase testLosPageAlignsPageMultiples(
     "LOS: page-multiple sizes are placed page-aligned", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(1);
@@ -119,7 +170,7 @@ Testing::TestCase testLosPageAlignsPageMultiples(
     los.init(kBlock, kPage);
     los.addBlock(0, a.blocks[0], true);
     uint32_t id;
-    void* odd = los.tryAllocate(9 * KiB, true, &id);             // 9 granules: not page-aligned after it
+    void* odd = los.tryAllocate(9 * KiB, true, &id);
     TEST_ASSERT(odd == a.blocks[0]);
     void* aligned = los.tryAllocate(64 * KiB, true, &id);
     TEST_ASSERT(aligned != nullptr);
@@ -129,6 +180,8 @@ Testing::TestCase testLosPageAlignsPageMultiples(
     assertValid(los);
 });
 
+/// Checks that an object request is refused while only a raw block is registered. With one block of each pool, a
+/// request in each must get the block of its own pool. A request for 1 KiB more than a block is refused.
 Testing::TestCase testLosPoolsNeverShareABlock(
     "LOS: raw and object pools never share a block", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(2);
@@ -136,16 +189,18 @@ Testing::TestCase testLosPoolsNeverShareABlock(
     los.init(kBlock, kPage);
     los.addBlock(0, a.blocks[0], true);
     uint32_t id = 99;
-    TEST_ASSERT(los.tryAllocate(16 * KiB, false, &id) == nullptr);   // no object block yet
+    TEST_ASSERT(los.tryAllocate(16 * KiB, false, &id) == nullptr);
     los.addBlock(1, a.blocks[1], false);
     void* o = los.tryAllocate(16 * KiB, false, &id);
     TEST_ASSERT(o == a.blocks[1] && id == 1 && !los.isRaw(1));
     void* r = los.tryAllocate(16 * KiB, true, &id);
     TEST_ASSERT(r == a.blocks[0] && id == 0 && los.isRaw(0));
-    TEST_ASSERT(los.tryAllocate(kBlock + KiB, true, &id) == nullptr);   // over one block
+    TEST_ASSERT(los.tryAllocate(kBlock + KiB, true, &id) == nullptr);
     assertValid(los);
 });
 
+/// Allocates one object with three blocks registered. `emptyBlocks` must then list two blocks, neither of them the one
+/// in use. Both are removed, and freeing the object must report the remaining block empty.
 Testing::TestCase testLosEmptyBlocksAndRemoval(
     "LOS: empty blocks are reported and can be removed", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(3);
@@ -153,7 +208,6 @@ Testing::TestCase testLosEmptyBlocksAndRemoval(
     los.init(kBlock, kPage);
     for (uint32_t i = 0; i < 3; ++i) los.addBlock(i, a.blocks[i], false);
     uint32_t id;
-    // Fill block choice: a request goes to one block; the others stay empty.
     void* p = los.tryAllocate(300 * KiB, false, &id);
     TEST_ASSERT(p != nullptr);
     const uint32_t used = id;
@@ -168,6 +222,14 @@ Testing::TestCase testLosEmptyBlocksAndRemoval(
     assertValid(los);
 });
 
+/// Runs 20,000 random allocations and frees, from a fixed seed, over three blocks of each pool.
+///
+/// A step allocates with probability 55%, or always when nothing is live, and otherwise frees a random live object. An
+/// allocation is in a random pool and has one of eight sizes, from 8 KiB plus 8 bytes to 256 KiB. Each new object must
+/// be in a block of the pool asked for, and its granules must not overlap those of a live object, which a map kept by
+/// the test records. A refused allocation is skipped, and nothing checks that there was no room for it. `validate` runs
+/// after the first step and every 97th from there, unless that step's allocation was refused, and again before and
+/// after the last objects are freed. After everything is freed, all six blocks must be empty.
 Testing::TestCase testLosRandomChurnMatchesShadow(
     "LOS: random churn keeps bitmap, bins and a shadow model in agreement", []() { G1SyntheticHeapScope g1Synthetic;
     Arena a(6);
@@ -177,7 +239,7 @@ Testing::TestCase testLosRandomChurnMatchesShadow(
     std::mt19937_64 rng(20261009);
     struct Obj { void* p; size_t bytes; uint32_t id; bool raw; };
     std::vector<Obj> live;
-    std::map<char*, char*> shadow;   // [start, end) of every live object, by start
+    std::map<char*, char*> shadow;   // The end of each live object's granules, by its start.
     for (int op = 0; op < 20000; ++op) {
         const bool doAlloc = live.empty() || (rng() % 100) < 55;
         if (doAlloc) {
@@ -191,7 +253,6 @@ Testing::TestCase testLosRandomChurnMatchesShadow(
             TEST_ASSERT(los.isRaw(id) == raw);
             char* s = static_cast<char*>(p);
             char* e = s + los.granulesFor(bytes) * los.granuleBytes();
-            // No overlap with any live object.
             auto it = shadow.lower_bound(s);
             if (it != shadow.end()) TEST_ASSERT(it->first >= e);
             if (it != shadow.begin()) TEST_ASSERT(std::prev(it)->second <= s);
@@ -213,29 +274,29 @@ Testing::TestCase testLosRandomChurnMatchesShadow(
     assertValid(los);
 });
 
-// ----------------------------------------------------------------------------
-// Heap level (plans/large-object-space.md D3): every large kind lands in an
-// LOS block, and 64 KiB chunk churn reuses LOS blocks instead of growing.
-// ----------------------------------------------------------------------------
-
 namespace {
 
+/// Returns the configuration of the heap the last four tests use: blocks of 512 KiB, a nursery that cannot grow, and a
+/// setting that makes `Allocator::allocate` place a large object that may hold pointers as a YLOS, whatever its size.
 HeapConfig losHeapConfig() {
     HeapConfig cfg;
     cfg.alloc_buffer_size = 512 * 1024;
     cfg.nursery_block_count = 4;
-    // plans/region-nursery-everywhere.md Phase 3: a fixed nursery, so the region
-    // layout's heap slot (extents x the max nursery side) fits this small heap.
+    // The address space each heap's nursery needs grows with this limit. With the default limit it would not fit in the
+    // nursery's share of 256 MiB, and the configuration would be rejected.
     cfg.nursery_max_block_count = 4;
     cfg.initial_old_gen_size = 2 * 1024 * 1024;
     cfg.max_heap_size = 256ULL * 1024 * 1024;
-    cfg.large_ptr_nursery_divisor = 0;   // every pointer-bearing object >= LOT is a YLOS
+    cfg.large_ptr_nursery_divisor = 0;
     cfg.validate();
     return cfg;
 }
 
+/// Returns the old generation of the calling thread's heap in `a`, which must have one. The reference is valid until
+/// that heap is destroyed, for example by `Allocator::reset` or `Allocator::cleanupThread`.
 OldGenSpace& losOldGen(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a)->getOldGen(); }
 
+/// Returns whether `p` lies in a block of the large-object space of the calling thread's heap in `a`.
 bool inLos(Allocator& a, const void* p) {
     OldGenSpace& og = losOldGen(a);
     const BlockId b = OldGenSpaceTestAccess::blockIdFor(og, p);
@@ -244,6 +305,11 @@ bool inLos(Allocator& a, const void* p) {
 
 }  // namespace
 
+/// Allocates a large object of each of four kinds and checks that it lies in a block of the large-object space.
+///
+/// After a minor and a major collection, the Bytes body and the YLOS are checked again, and the space's own `validate`
+/// must pass. The String body is not checked again. The pinned object is not rooted, and so is not looked at again. The
+/// pool each one is in is not checked.
 Testing::TestCase testLosPlacementOfEveryLargeKind(
     "LOS: split bodies, YLOS and pinned large objects all live in LOS blocks", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
@@ -260,17 +326,15 @@ Testing::TestCase testLosPlacementOfEveryLargeKind(
     auto* sh = static_cast<LargeStringHeader*>(a.resolve(str));
     TEST_ASSERT(sh->header.tag == Tag_LargeStringHeader);
     TEST_ASSERT(inLos(a, largeBodyAddr(sh)));
-    // A YLOS (pointer-bearing, over the nursery placement cap).
+    // A YLOS: an array of 3,000 boxed elements.
     HPointer arr = alloc::arrayFromPointers(std::vector<HPointer>(3000, alloc::listNil()));
     a.getRootSet().addRoot(&arr);
     void* ylos = a.resolve(arr);
     TEST_ASSERT(og.isYoungLarge(ylos));
     TEST_ASSERT(inLos(a, ylos));
-    // A pinned pointer-free large object (an unsplit ByteBuffer-tagged cell).
+    // A Bytes object that is not split: `allocate` keeps the header and the contents together, pinned.
     void* pinned = a.allocate(40 * KiB, Tag_ByteBuffer);
     TEST_ASSERT(pinned != nullptr && inLos(a, pinned));
-    // Raw and object pools are not mixed yet (bodies keep headers until Phase 5),
-    // and no LOS object sits in an ordinary block.
     a.minorGC();
     a.majorGC();
     TEST_ASSERT(inLos(a, largeBodyAddr(static_cast<LargeByteHeader*>(a.resolve(bytes)))));
@@ -282,22 +346,26 @@ Testing::TestCase testLosPlacementOfEveryLargeKind(
     a.getRootSet().removeRoot(&bytes);
 });
 
+/// Allocates 16,384 Bytes of 64 KiB, 1 GiB in all, and keeps none of them.
+///
+/// At most 64 blocks, 32 MiB, may remain in the large-object space, so most of the dead bodies must have been freed.
+/// Every body must have been allocated in that space, and those not yet freed must be no more than the remaining blocks
+/// can hold. The block count and the granule size are printed to stderr.
 Testing::TestCase testLosChunkChurnReusesBlocks(
     "LOS: 1 GiB of dropped 64 KiB chunks stays within a few LOS blocks", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
     OldGenSpace& og = losOldGen(a);
-    for (size_t i = 0; i < 16384; ++i) {   // 1 GiB of 64 KiB Bytes, none kept
+    for (size_t i = 0; i < 16384; ++i) {
         alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(64 * KiB);
         bb.bytes[0] = static_cast<u8>(i);
     }
-    // Minors (HEAP_079's debt) free the dead bodies; a mark cycle may defer
-    // frees for its 33 minors, so allow a generous bound.
+    // Bodies allocated outside the nursery make minor collections due, and those free the dead bodies. While a mark
+    // cycle runs, the frees are put off until it ends, so the bound is generous.
     const size_t blocks = og.largeObjectSpace().blockCount();
     std::fprintf(stderr, "  LOS blocks after 1 GiB of churn: %zu (granule %zu B)\n", blocks,
                  og.largeObjectSpace().granuleBytes());
     TEST_ASSERT(blocks <= 64);
-    // Every chunk not yet freed (a running cycle defers frees) still fits in
-    // the remaining blocks: 8 header-less 64 KiB bodies per 512 KiB block.
+    // A body has no header, so eight of 64 KiB fill a block of 512 KiB.
     const auto& st = og.largeObjectSpace().stats();
     TEST_ASSERT(st.allocs >= 16384);
     TEST_ASSERT(st.allocs - st.frees <= blocks * 8);
@@ -305,15 +373,16 @@ Testing::TestCase testLosChunkChurnReusesBlocks(
     TEST_ASSERT(og.largeObjectSpace().validate(&why));
 });
 
-// ----------------------------------------------------------------------------
-// Header-less bodies (plans/large-object-space.md D4, HEAP_081).
-// ----------------------------------------------------------------------------
-
+/// Checks that a split String and a split Bytes survive collections when their first body byte looks like the tag of a
+/// forwarded object.
+///
+/// A body has no header, so code that resolved one as an object would read its contents as a header, and here would
+/// take them for a forwarding pointer and follow it. After each of three rounds of a minor and a major collection, both
+/// values must still be split and must have the same contents. Reading through a slice of the Bytes and upper-casing
+/// the String are also tried, of which the slice's length and first two bytes and the result's second unit are checked.
 Testing::TestCase testLosHeaderlessForwardingHazard(
     "LOS: header-less bodies whose first byte reads as Tag_Forward survive minors and majors", []() { G1SyntheticHeapScope g1Synthetic;
-    // '\\' = 0x5C and 0x1C: low 5 bits 28 = Tag_Forward. Allocator::resolve on
-    // such a body would follow a bogus forwarding pointer; every reader must
-    // go through the raw accessors.
+    // A header's tag is the low 5 bits of its first byte. They are 28 in both 0x5C, the backslash, and 0x1C.
     static_assert(Tag_Forward == 28, "the hazard needs Tag_Forward == 28");
     auto& a = initAllocator(losHeapConfig());
     std::u16string zs(20000, u'y');
@@ -338,7 +407,6 @@ Testing::TestCase testLosHeaderlessForwardingHazard(
         const alloc::ByteBufferView v = alloc::byteBufferView(bo);
         TEST_ASSERT(v.length == zb.size());
         TEST_ASSERT(std::memcmp(v.data, zb.data(), zb.size()) == 0);
-        // A slice over the large Bytes and a String slice/upper-case read through it.
         HPointer sl = alloc::makeByteBufferSlice(b, 0, 64);
         const alloc::ByteBufferView sv = alloc::byteBufferView(a.resolve(sl));
         TEST_ASSERT(sv.length == 64 && sv.data[0] == 0x1C && sv.data[1] == 0x3C);
@@ -349,6 +417,9 @@ Testing::TestCase testLosHeaderlessForwardingHazard(
     a.getRootSet().removeRoot(&s);
 });
 
+/// Checks that a 64 KiB Bytes body is in the raw pool, starts at a multiple of 4 KiB, and occupies exactly 64 KiB of
+/// granules in its block. After a minor collection the unrooted body must have been freed, and the next 64 KiB body
+/// must get the same address.
 Testing::TestCase testLosHeaderless64KiBChunkIsExact(
     "LOS: a 64 KiB Bytes body occupies exactly 64 page-aligned granules and is reused exactly", []() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(losHeapConfig());
@@ -359,7 +430,6 @@ Testing::TestCase testLosHeaderless64KiBChunkIsExact(
     TEST_ASSERT(reinterpret_cast<uintptr_t>(body) % 4096 == 0);
     const BlockId bid = OldGenSpaceTestAccess::blockIdFor(og, body);
     TEST_ASSERT(og.largeObjectSpace().usedGranules(bid.v) == 64 * KiB / og.largeObjectSpace().granuleBytes());
-    // Dead after the next minor; the next 64 KiB body takes exactly its granules.
     x = alloc::listNil();
     a.minorGC();
     TEST_ASSERT(og.largeObjectSpace().usedGranules(bid.v) == 0);

@@ -1,5 +1,3 @@
-// External bodies' buffers and their release queue (ExternalBody.hpp, HEAP_097).
-
 #include "ExternalBody.hpp"
 
 #include "Allocator.hpp"
@@ -14,25 +12,29 @@ namespace ext {
 
 namespace {
 
+/// The number of buffers made and not yet freed.
 std::atomic<size_t> g_live{0};
+/// The number of buffers released since the process started.
 std::atomic<size_t> g_released{0};
 
-// The releases waiting for the event loop.
+/// The buffers with no reference left whose release waits for `runQueued`.
 struct Queue {
     std::mutex mutex;
-    std::vector<Buffer*> items;
-    std::atomic<size_t> count{0};
+    std::vector<Buffer*> items;     ///< Guarded by `mutex`. The queue owns these buffers.
+    std::atomic<size_t> count{0};   ///< The size of `items`: written under `mutex`, read without it.
 };
 
+/// Returns the process's one queue, which is valid until the process ends.
 Queue& queue() {
-    // Leaked on purpose: a release may be queued by a thread's teardown after static destructors have begun.
+    // Never freed: the teardown of a heap may queue a release after static destructors have begun.
     static Queue* q = new Queue();
     return *q;
 }
 
-// -1: not yet read from the environment; else whether ECO_CHECK_LENT=1 hashes lent memory at lend and release.
+/// Whether host-lent memory is checked: 1 if so, 0 if not, -1 while that is not settled.
 std::atomic<int> g_checkLent{-1};
 
+/// Returns whether host-lent memory is to be checked, reading `ECO_CHECK_LENT` if nothing has settled it yet.
 bool checkLent() {
     int on = g_checkLent.load(std::memory_order_relaxed);
     if (on < 0) {
@@ -43,7 +45,7 @@ bool checkLent() {
     return on != 0;
 }
 
-// FNV-1a over the bytes.
+/// Returns the 64-bit FNV-1a hash of the `n` bytes at `data`, which may be null when `n` is 0.
 uint64_t hashBytes(const void* data, size_t n) {
     const unsigned char* p = static_cast<const unsigned char*>(data);
     uint64_t h = 0xcbf29ce484222325ull;
@@ -51,7 +53,8 @@ uint64_t hashBytes(const void* data, size_t n) {
     return h;
 }
 
-// Calls `b`'s release, if it has one, after the ECO_CHECK_LENT check, and frees `b`.
+/// Calls the release function of `b`, if it has one, and frees `b`, which must have no reference left. Aborts the
+/// process first if `b` is checked and its bytes have changed.
 void runRelease(Buffer* b) {
     if (b->checked && hashBytes(b->data, b->length) != b->checksum) {
         std::fprintf(stderr,
@@ -67,6 +70,7 @@ void runRelease(Buffer* b) {
     g_released.fetch_add(1, std::memory_order_relaxed);
 }
 
+/// Hands `b`, which must have no reference left, to the queue. May be called from any thread.
 void enqueue(Buffer* b) {
     Queue& q = queue();
     std::lock_guard<std::mutex> lock(q.mutex);

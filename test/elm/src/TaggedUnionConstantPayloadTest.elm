@@ -1,11 +1,21 @@
 module TaggedUnionConstantPayloadTest exposing (main)
 
-{-| Tagged unions (`TaggedUnions`, HEAP_086) whose bare constructor's field can be a
-constant word: `""`, `[]`, `True`/`False`, `()`, and a record holding `""`, with
-the bare constructor declared first or between two nullary ones. Each value is
-printed and matched with `case`.
+{-| A constructor whose field is an empty value stays different from the constructors without
+fields.
 
-Expected output from elm make + node.
+The field is `""`, `[]`, `True` or `False`, `()`, or a record that holds `""`. Each value is printed
+and matched with `case`. The constructor with the field is declared first, except in `T2`, where it
+is between the two others.
+
+The expected output is that of `elm make` and node.
+
+
+## eco
+
+These types can be tagged unions (`Compiler.MonoOpt.TaggedUnions`), in which a constructor with one
+field can be _bare_: its value is the field's word with the constructor's index added. The values
+above other than the record are constant words, and so are the constructors without fields. The
+index in the word says which constructor a value was built with.
 
 -}
 
@@ -19,42 +29,56 @@ Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| A String field, in the first constructor.
+-}
 type T1
     = J1 String
     | N1
     | O1
 
 
+{-| A String field, in the second constructor.
+-}
 type T2
     = N2
     | J2 String
     | O2
 
 
+{-| A List field, which can be `[]`.
+-}
 type T3
     = J3 (List Int)
     | N3
     | O3
 
 
+{-| A Bool field, whose two values are both constant words.
+-}
 type T4
     = J4 Bool
     | N4
     | O4
 
 
+{-| A `()` field.
+-}
 type T5
     = J5 ()
     | N5
     | O5
 
 
+{-| A field that is a record, and so not a constant word.
+-}
 type T6
     = J6 { a : String }
     | N6
     | O6
 
 
+{-| Returns the constructor's name, followed by the String of `J1`.
+-}
 s1 : T1 -> String
 s1 t =
     case t of
@@ -68,6 +92,8 @@ s1 t =
             "O1"
 
 
+{-| Returns the constructor's name, followed by the String of `J2`.
+-}
 s2 : T2 -> String
 s2 t =
     case t of
@@ -81,6 +107,8 @@ s2 t =
             "O2"
 
 
+{-| Returns the constructor's name, followed by the length of the list of `J3`.
+-}
 s3 : T3 -> String
 s3 t =
     case t of
@@ -94,6 +122,8 @@ s3 t =
             "O3"
 
 
+{-| Returns the constructor's name, followed by a letter for the Bool of `J4`.
+-}
 s4 : T4 -> String
 s4 t =
     case t of
@@ -111,6 +141,8 @@ s4 t =
             "O4"
 
 
+{-| Returns the constructor's name.
+-}
 s5 : T5 -> String
 s5 t =
     case t of
@@ -124,6 +156,8 @@ s5 t =
             "O5"
 
 
+{-| Returns the constructor's name, followed by the String in the record of `J6`.
+-}
 s6 : T6 -> String
 s6 t =
     case t of

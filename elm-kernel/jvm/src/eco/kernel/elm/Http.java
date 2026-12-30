@@ -10,7 +10,7 @@ import eco.runtime.Shapes;
 /**
  * The elm/http kernel ({@code Elm_Kernel_Http_*}), a port of elm-kernel/src/http/HttpExports.cpp,
  * with its effect manager ({@link HttpManager}, HttpEffectManager.cpp) declared from this class's
- * static initialiser so that it takes the native place in the dispatch order (Time, Http, Task).
+ * static initialiser so that it takes the native place in the dispatch order (Time, Http, Task, Random).
  *
  * <h2>How the client is implemented</h2>
  *

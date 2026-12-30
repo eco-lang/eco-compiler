@@ -1,5 +1,3 @@
-// See StackWalkCheckTest.hpp.
-
 #include "StackWalkCheckTest.hpp"
 
 #include "TestHelpers.hpp"
@@ -12,6 +10,7 @@ using Elm::StackUnwind::WalkEnd;
 
 namespace {
 
+/// Returns a made-up trace of five record frames and four slots that ended at the floor. All calls return equal ones.
 Trace sample() {
     Trace t;
     for (uintptr_t i = 0; i < 5; ++i) t.recordFrames.push_back(Frame{0x1000 + i, 0x7000 + 16 * i, 0x7008 + 16 * i});
@@ -21,24 +20,26 @@ Trace sample() {
     return t;
 }
 
+/// Returns whether `firstDifference` finds a difference between `a` and `b` and its description contains `what`.
 bool reports(const Trace& a, const Trace& b, const std::string& what) {
     const auto d = firstDifference(a, b);
     return d.has_value() && d->find(what) != std::string::npos;
 }
 
-// C1: equal traces give no difference.
+/// Checks that two equal traces have no difference.
 void test_equal_traces() {
     TEST_ASSERT(!firstDifference(sample(), sample()).has_value());
 }
 
-// C2: a different sp at frame 3 is reported as record frame 3.
+/// Checks that a changed `sp` in the frame at index 3 is reported as "record frame 3".
 void test_different_sp() {
     Trace b = sample();
     b.recordFrames[3].sp += 16;
     TEST_ASSERT(reports(sample(), b, "record frame 3"));
 }
 
-// C3: an extra frame, a missing slot and a different slot are each reported.
+/// Checks that an extra frame, a missing slot and a changed slot, each in a trace of its own, are reported as a frame
+/// count, a slot count and "slot 2".
 void test_extra_frame_and_slots() {
     Trace extra = sample();
     extra.recordFrames.push_back(Frame{0x3000, 0x8000, 0x8008});
@@ -51,7 +52,8 @@ void test_extra_frame_and_slots() {
     TEST_ASSERT(reports(sample(), other, "slot 2"));
 }
 
-// C4: Floor against Outermost is equal; NoInfo against Outermost is a difference.
+/// Checks that, at the same `endIp`, `Floor` agrees with `Outermost` and `NoInfo` does not, and that two `NoInfo` ends
+/// agree at the same `endIp` and differ at another.
 void test_ends() {
     Trace a = sample(), b = sample();
     a.end = WalkEnd::Floor;
@@ -65,24 +67,28 @@ void test_ends() {
     TEST_ASSERT(reports(a, b, "end"));
 }
 
-// C5: classifyWalkEnd.
+/// Checks the verdict of `classifyWalkEnd` on eleven combinations of an end and its flags. The flags are, in order,
+/// whether a floor was set, whether the walk was a Fast one, which can leave a frame by its saved frame pointer and
+/// return address, and whether it was made in check mode, in which a stack is walked twice so that the two walks can be
+/// compared.
 void test_classify() {
     TEST_ASSERT(classifyWalkEnd(WalkEnd::NoInfo, true, true, false) == EndVerdict::FatalEarly);
     TEST_ASSERT(classifyWalkEnd(WalkEnd::NoInfo, false, true, false) == EndVerdict::Accept);
-    TEST_ASSERT(classifyWalkEnd(WalkEnd::NoInfo, true, false, false) == EndVerdict::Accept);   // production unwinder
+    TEST_ASSERT(classifyWalkEnd(WalkEnd::NoInfo, true, false, false) == EndVerdict::Accept);   // unwinder, unchecked
     TEST_ASSERT(classifyWalkEnd(WalkEnd::NoInfo, true, false, true) == EndVerdict::FatalEarly);
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Corrupt, false, true, false) == EndVerdict::FatalCorrupt);
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Floor, true, true, false) == EndVerdict::Accept);
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, false, false, false) == EndVerdict::Accept);
-    // 08 review W1: with the floor set, the frames above it exist and none has a return address of 0, so a walk
-    // that leaves an outermost frame below it ended early, like NoInfo.
+    // A floor must be set in a frame that still has a caller, so a walk that finds an outermost frame before it
+    // reaches the floor stopped early, just as one that ended as `NoInfo` did.
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, true, true, false) == EndVerdict::FatalEarly);
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, true, false, true) == EndVerdict::FatalEarly);
-    TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, true, false, false) == EndVerdict::Accept);   // production unwinder
+    TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, true, false, false) == EndVerdict::Accept);   // unwinder, unchecked
     TEST_ASSERT(classifyWalkEnd(WalkEnd::Outermost, false, true, false) == EndVerdict::Accept);
 }
 
-// C6: Forbidden is fatal for every walk.
+/// Checks that a `Forbidden` end is fatal under all eight combinations of the flags, and that two otherwise equal
+/// traces that both ended that way are reported as different.
 void test_forbidden() {
     for (int f = 0; f < 8; ++f)
         TEST_ASSERT(classifyWalkEnd(WalkEnd::Forbidden, f & 1, (f & 2) != 0, (f & 4) != 0) ==

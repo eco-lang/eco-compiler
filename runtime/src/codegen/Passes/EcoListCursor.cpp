@@ -1,65 +1,67 @@
 //===- EcoListCursor.cpp - Mixed-spine (node, idx) cursors for while walks ===//
 //
-// Walking a chunked list one element at a time allocates, and this pass removes that allocation from compiled
-// loops.
+// Walking a chunked list one element at a time allocates, and this pass removes that allocation from the `scf.while`
+// loops whose uses of the list it can rewrite.
 //
-// A chunked list mixes two kinds of spine node: ordinary cons cells, and chunks, which hold a run of elements in
-// one object. As a single list value, a position inside a chunk can only be a chunk view, so taking the tail of a
-// chunk with `__eco_list_tail_inline` makes a new view for every element (through `eco_list_tail_hybrid`). This
-// pass rewrites an `scf.while` loop that walks a list so that it carries a cursor instead: a pair (node, idx) of
-// the spine node and an i64 index into it. The loop's list argument becomes the node, and one i64 loop argument is
-// added for each walked list, starting at 0, and one for each escape slot (below).
+// The spine of a chunked list mixes two kinds of node: cons cells, and chunk views, each of which stands for a run of
+// consecutive elements stored in one array. As a list value, a position inside a run can only be a chunk view of its
+// own, so taking the tail with `__eco_list_tail_inline` makes a new view for every element of a run but the last. This
+// pass rewrites an `scf.while` loop that walks a list so that it carries a cursor instead: a pair (node, idx) of the
+// spine node and an i64 index into its run. The loop's list argument becomes the node. One i64 loop argument, starting
+// at 0, is added for each walked list and for each escape slot (below).
+//
+// `__eco_*_inline` names are markers: calls that stand for inline code, which EcoBackend puts in their place. The
+// rewrite works as follows.
 //
 // - An element read (`__eco_list_head_inline` or `eco_cons_head_{i64,f64,char}`) on the walked argument becomes the
 //   matching `__eco_list_cur*_inline(node, idx)` marker.
-// - Each tail call in the step tree (defined below) becomes a `__eco_list_step_node_inline` /
-//   `__eco_list_step_idx_inline` pair.
-// - A tag test (`__eco_get_tag_inline` or `eco_get_tag`) on the node becomes `__eco_list_cur_tag_inline(node)`,
-//   which EcoBackend expands to a test of the embedded-constant bit with no load (plans/native-vs-js-gaps.md
-//   N2): a walked node is the Nil constant or a cell or chunk. That this still tests emptiness rests on the
-//   markers keeping positions normalized, as `expandListCursorMarker` in EcoBackend.cpp states: idx is non-zero
-//   only inside a chunk, before the end of its run.
-// - Where the loop's result for a walked list is used, one `eco_list_pos_view(node, idx)` call after the loop
-//   turns the final position back into a list value. That function allocates a view only when idx is non-zero,
-//   so it can collect: it is not gc-leaf, and the gc-free and capacity-hoisting planners treat it as a GC point.
-// - A walked argument may also be yielded into an escape slot: another pointer argument that only carries a
-//   value out of the loop. This is how the front end returns the rest of a list (`dropWhile`), since its
-//   tail-call loops return through a separate result argument. The escape slot carries an index too: the
-//   walked argument yields its own index, any other value yields 0, and the slot's result, if used, gets an
-//   `eco_list_pos_view` after the loop. A walk the slot ends at therefore costs one view, not one per element.
+// - Each tail call on the walked argument, where a tail call is a call of `__eco_list_tail_inline`, becomes a pair
+//   of markers at the same place, `__eco_list_step_node_inline` and `__eco_list_step_idx_inline`, which give the
+//   next position. Tag tests and element reads of the tail become tests and reads at that position.
+// - A tag test (`__eco_get_tag_inline` or `eco_get_tag`) on the node becomes `__eco_list_cur_tag_inline(node)`, which
+//   needs no load: a walked node is the Nil constant, a cons cell or a chunk view, and one bit of the word tells Nil
+//   from the others. This is still a test for the empty list because the step markers keep positions normalized: idx
+//   is non-zero only inside a run, before its end, so the node is Nil exactly when no element is left.
+// - Where the loop's result for a walked list is used, one call `eco_list_pos_view(node, idx)` after the loop turns
+//   the final position back into a list value. That function allocates a view when idx is non-zero, so it can collect,
+//   and it is not declared gc-leaf (a function that never collects).
+// - A walked argument may also be yielded into an escape slot, which is another pointer argument that only carries a
+//   value out of the loop. A loop that returns the rest of a list, as `dropWhile` does, has this form when its result
+//   travels in an argument of its own. The slot carries an index too. A walked argument yields its own index
+//   into it, the slot's own argument keeps the slot's index, and any other value yields 0. The slot's result, if used,
+//   gets an `eco_list_pos_view` after the loop, so carrying a walk out through a slot costs at most one view.
 //
-// The markers are not functions. EcoBackend's `expandListCursorMarkers` expands them before RS4GC into loads and
-// gc-leaf helper calls, so stepping allocates nothing and adds no statepoint.
+// EcoBackend expands the cursor markers before RS4GC, the LLVM pass that adds the collector's safepoints, into loads,
+// arithmetic and calls that never collect. Stepping therefore allocates nothing and adds no safepoint.
 //
-// A loop is rewritten only for the walks the analysis accepts, and the analysis is most of this file. A walk is a
-// loop argument of type `ptr addrspace(1)` that the condition forwards at its own position and that the yield
-// steps along a step tree. The step tree is the expression the yield passes at that position: its leaves are the
-// argument itself (no step on that path) or a `__eco_list_tail_inline` call on it, and its interior nodes are
-// results of `scf.if` / `scf.index_switch`, each with one use, whose every region yields a valid subtree at the same
-// result index. A tail call's result may also be tag-tested and its head read (a lookahead, `[ x ] -> ...;
-// x :: rest -> ...`), and may be a leaf at more than one place; any other use of it rejects the walk. Every other use
-// of the argument, in either region, must be an element read, a tag test, the condition operand, a leaf of the tree,
-// a leaf of an escape tree, or a lookahead tail: a tail call whose result is only tag-tested and read.
+// An analysis decides which arguments may be rewritten. A walk is a loop argument of type
+// `ptr addrspace(1)` that the condition forwards at its own position and that the yield steps along a step tree.
 //
-// A tail call becomes one step pair at its own position. Its tag tests become `__eco_list_cur_tag_inline` of the
-// step node and its head reads cursor reads at the stepped position (plans/native-perf-gaps-from-jvm-study.md
-// P3.4): the step markers keep the position normalized, so the step node is Nil exactly when the tail is empty.
+// The step tree is the expression the yield passes at that position. Each leaf is the argument itself (no step on that
+// path) or a `__eco_list_tail_inline` call on it, and at least one is a call. Each interior node is a result of an
+// `scf.if` or `scf.index_switch` that has one use, and every region of that operation yields a valid subtree at the
+// same result index. A tail call may be a leaf at more than one place. Its result may also be tag-tested and its head
+// read, which is called a lookahead (`[ x ] -> ...; x :: rest -> ...`). Any other use of it rejects the walk.
+//
+// Every other use of the argument, in either region, must be an element read, a tag test, the condition's operand at
+// the argument's own position, a leaf of an escape tree or, in the after region only, a tail call used only for
+// lookahead.
 //
 // An escape slot is a pointer argument that is not a walk, whose before-region argument is used only by the
-// condition at its own position, and whose after-region argument is used only as a leaf of its escape tree. Its
-// escape tree is the expression the yield passes at its position, read through `scf.if` / `scf.index_switch` results
-// with one use in the after region whose regions are single blocks ending in `scf.yield`; anything else is a leaf.
-// A slot is rewritten only when an accepted walk is one of its leaves.
+// condition at its own position, and whose after-region argument is used only as a leaf of its escape tree. The
+// escape tree is the expression the yield passes at the slot's position, read through the results of `scf.if` and
+// `scf.index_switch` operations in the after region that have one use and whose regions are single blocks ending in
+// `scf.yield`. Anything else is a leaf. A slot is rewritten only when an accepted walk is one of its leaves.
 //
-// Step trees and escape trees may run through the same `scf.if` / `scf.index_switch`, through different results.
+// Step trees and escape trees may run through the same `scf.if` or `scf.index_switch`, through different results.
 // The rewrite rebuilds each such operation once, with one added i64 result for each of its results that a tree uses.
 //
-// It runs after the pass from `createEcoToLLVMPass`, whose output it reads as marker calls, and before the one
-// from `createEcoTailConversionsPass`, which lowers `scf`. It does nothing unless the module declares
-// `__eco_list_tail_inline`. With `ECO_LIST_CURSOR_DEBUG` set to any value it prints counts of loops seen, rewritten
-// and rejected for most reasons, and a histogram of the operations behind rejected uses, to stderr. With
-// `ECO_LIST_CURSOR_TRACE` set to a substring of function names, it prints each list argument's verdict for every
-// loop in the functions that match, with the operation behind a rejection.
+// Two environment variables print diagnostics to stderr. With `ECO_LIST_CURSOR_DEBUG` set to any value, the pass
+// prints, for a module that declares `__eco_list_tail_inline`, the number of loops seen and rewritten, of heap-pointer
+// arguments seen and rejected by reason, and of escape slots and view calls, and then a histogram of the operations
+// behind most rejected uses of the arguments themselves; rejected uses of a tail are not in it. With
+// `ECO_LIST_CURSOR_TRACE` set to a non-empty substring of function names, it prints, for each loop in a function that
+// matches, which heap-pointer arguments were accepted and why most of the others were not.
 //
 //===----------------------------------------------------------------------===//
 
@@ -84,21 +86,23 @@ using namespace mlir;
 
 namespace {
 
-// The tail-projection marker. A call to it is a step, and its declaration in a module is what turns the pass on.
+/// The marker that returns a list's tail. A call to it can be a step of a walk, and its declaration in a module turns
+/// the pass on.
 constexpr const char *kTailMarker = "__eco_list_tail_inline";
-// The boxed head-projection marker, an element read that becomes `__eco_list_cur_inline`.
+/// The marker that returns a list's head as a heap word. On a walk it is an element read, and becomes
+/// `__eco_list_cur_inline`.
 constexpr const char *kHeadMarker = "__eco_list_head_inline";
-// The tag test on a walked list, expanded by EcoBackend to the embedded-constant bit test.
+/// The marker that returns the tag of a walked node, found without a load.
 constexpr const char *kCurTag = "__eco_list_cur_tag_inline";
-// The marker that returns the node of the position after (node, idx).
+/// The marker that returns the node of the position after (node, idx).
 constexpr const char *kStepNode = "__eco_list_step_node_inline";
-// The marker that returns the index of the position after (node, idx).
+/// The marker that returns the index of the position after (node, idx).
 constexpr const char *kStepIdx = "__eco_list_step_idx_inline";
-// The runtime function that returns the list value at position (node, idx), allocating when idx is non-zero.
+/// The runtime function that returns the list value at position (node, idx), allocating when idx is non-zero.
 constexpr const char *kPosView = "eco_list_pos_view";
 
-// Returns the cursor-read marker that replaces a head read through `callee`, or null if `callee` is not a head
-// read. The returned string is a literal.
+/// Returns the name of the cursor-read marker that replaces a head read through `callee`, or null if `callee` is not
+/// one of the four head reads. The name is a string literal, so it stays valid.
 const char *curMarkerFor(StringRef callee) {
     if (callee == kHeadMarker) return "__eco_list_cur_inline";
     if (callee == "eco_cons_head_i64") return "__eco_list_cur_i64_inline";
@@ -107,54 +111,47 @@ const char *curMarkerFor(StringRef callee) {
     return nullptr;
 }
 
-// Returns whether `callee` reads a value's tag; such a read of a walked argument is left unchanged.
+/// Returns whether `callee` is one of the two functions that read a value's tag.
 bool isGetTagCallee(StringRef callee) {
     return callee == "__eco_get_tag_inline" || callee == "eco_get_tag";
 }
 
-/**
- * One walk the analysis accepted in a loop: a list argument of the `scf.while`, with the operations on it that
- * the rewrite replaces.
- *
- * The pointers refer into the loop being analysed and are used only until that loop has been rewritten.
- */
+/// One walk in a loop: a list argument of the `scf.while`, with the operations on it that the rewrite replaces,
+/// apart from the tag tests, which the rewrite finds itself.
+///
+/// The analysis fills one in for an argument that may be a walk and keeps those it accepts. The pointers refer into
+/// that loop and must not be used once it has been rewritten.
 struct WalkArg {
-    unsigned pos;                              // Position of the argument among the loop's inits.
-    SmallVector<LLVM::CallOp, 4> tailCalls;    // Leaf tail calls of the step tree, each once.
-    // The yield operands at which a tail call is the step tree's leaf.
+    unsigned pos;                              ///< Position of the argument among the loop's inits.
+    SmallVector<LLVM::CallOp, 4> tailCalls;    ///< Leaf tail calls of the step tree, each once.
+    /// The yield operands at which a tail call is the step tree's leaf.
     SmallPtrSet<OpOperand *, 8> tailSlots;
-    // Lookahead tail calls: tail calls of the argument whose results are only tag-tested and read.
+    /// Tail calls of the argument outside the step tree, whose results are only tag-tested and read.
     SmallVector<LLVM::CallOp, 2> lookTails;
-    SmallVector<LLVM::CallOp, 4> headCalls;    // Element reads, in either region.
-    // The yield operands at which the step tree's leaf is the argument itself.
+    SmallVector<LLVM::CallOp, 4> headCalls;    ///< Element reads of the argument, in either region.
+    /// The yield operands at which the step tree's leaf is the argument itself.
     SmallPtrSet<OpOperand *, 8> identSlots;
-    // Every operation on the step tree: tail calls and interior `scf.if` / `scf.index_switch`.
+    /// Every operation on the step tree: tail calls and interior `scf.if` / `scf.index_switch`.
     SmallPtrSet<Operation *, 8> treeOps;
-    // The escape candidates (indices into `analyze`'s candidate list) that have this argument as a leaf.
+    /// The escape candidates that have this argument as a leaf, as indices into the local list `cands` of `analyze`,
+    /// not into the list of escape slots it returns. An index appears once for each such leaf.
     SmallVector<unsigned, 2> escapeSlots;
-    // Whether the step tree has at least one tail call. A walk with none never steps and is not rewritten.
+    /// Whether the step tree has at least one tail call. A walk with none never steps and is not rewritten.
     bool anyStep = false;
 };
 
-/**
- * One escape slot of a loop, as the file comment defines it: a pointer argument that carries a value, possibly a
- * walked position, out of the loop.
- *
- * The pointers refer into the loop being analysed and are used only until that loop has been rewritten.
- */
+/// One escape slot of a loop, as the file comment defines it: a pointer argument that carries a value, possibly a
+/// walked position, out of the loop.
+///
+/// The pointers refer into the loop being analysed and must not be used once that loop has been rewritten.
 struct EscapeSlot {
-    unsigned pos;                              // Position of the argument among the loop's inits.
-    SmallPtrSet<OpOperand *, 8> leaves;        // The yield operands that are leaves of the escape tree.
-    SmallPtrSet<Operation *, 8> interior;      // The tree's interior `scf.if` / `scf.index_switch` operations.
+    unsigned pos;                              ///< Position of the argument among the loop's inits.
+    SmallPtrSet<OpOperand *, 8> leaves;        ///< The yield operands that are leaves of the escape tree.
+    SmallPtrSet<Operation *, 8> interior;      ///< The tree's interior `scf.if` / `scf.index_switch` operations.
 };
 
-/**
- * The module pass that rewrites list-walking `scf.while` loops to carry (node, idx) cursors, as the file comment
- * describes.
- *
- * The counters and lists below are statistics for `ECO_LIST_CURSOR_DEBUG`. They are not reset between runs, so a
- * pass object run twice reports totals.
- */
+/// The module pass that rewrites list-walking `scf.while` loops to carry (node, idx) cursors, as the file comment
+/// describes.
 struct EcoListCursorPass
     : public PassWrapper<EcoListCursorPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoListCursorPass)
@@ -170,10 +167,10 @@ struct EcoListCursorPass
                         scf::SCFDialect>();
     }
 
-    // Returns the `llvm.func` named `name` in `m`, first declaring it at the end of the module with result `res`
-    // and arguments `args` if there is none. An existing function is returned whatever its type.
-    //
-    // A declaration made here has no attributes, so it is not marked `gc-leaf-function`.
+    /// Returns the `llvm.func` named `name` in `m`, first declaring it at the end of the module with result `res`
+    /// and arguments `args` if there is none. An existing function is returned whatever its type.
+    ///
+    /// A declaration made here is not marked `gc-leaf-function`.
     LLVM::LLVMFuncOp ensureFn(ModuleOp m, StringRef name, Type res,
                               ArrayRef<Type> args) {
         if (auto f = m.lookupSymbol<LLVM::LLVMFuncOp>(name))
@@ -184,7 +181,8 @@ struct EcoListCursorPass
         return LLVM::LLVMFuncOp::create(b, m.getLoc(), name, ft);
     }
 
-    // Rewrites every accepted loop in the module, in module order, inner loops before the loops that contain them.
+    /// Rewrites each loop in the module that has an accepted walk, in module order, inner loops before the loops that
+    /// contain them.
     void runOnOperation() override {
         ModuleOp m = getOperation();
         if (!m.lookupSymbol<LLVM::LLVMFuncOp>(kTailMarker))
@@ -198,8 +196,8 @@ struct EcoListCursorPass
             traceFn = nullptr;
         declsMade = false;
 
-        // Only the search for loops runs in parallel, one chunk of top-level ops at a time; concatenating the
-        // per-op lists keeps module order and post-order. Analysis and rewriting are serial.
+        // Only the search for loops runs in parallel. Each top-level op has a list of its own, so joining the lists
+        // gives module order whatever the threads did. Analysis and rewriting are serial.
         SmallVector<Operation *> tops;
         for (Operation &op : *m.getBody())
             if (op.getNumRegions() && !op.getRegion(0).empty())
@@ -242,21 +240,30 @@ struct EcoListCursorPass
         }
     }
 
-    bool dbg = false;       // Whether `ECO_LIST_CURSOR_DEBUG` is set, so rejected uses are recorded.
-    // `ECO_LIST_CURSOR_TRACE`: a substring of function names. For each loop in a matching function, every list
-    // argument's verdict is printed to stderr, with the operation behind a rejection (diagnosis only).
+    bool dbg = false;       ///< Whether `ECO_LIST_CURSOR_DEBUG` is set, so that rejected uses are recorded.
+    /// The value of `ECO_LIST_CURSOR_TRACE`, a substring of the names of the functions to trace, or null for no trace.
+    /// `runOnOperation` sets it. It points into the process's environment.
     const char *traceFn = nullptr;
-    // Whether this run has declared the cursor markers and `eco_list_pos_view`. They are declared once, at the first
-    // rewrite, because each symbol lookup scans the module.
+    /// Whether this run has declared the cursor markers and `eco_list_pos_view`. They are declared once, at the first
+    /// rewrite, so that the module is not searched for them again at every loop.
     bool declsMade = false;
+
+    // Counts for `ECO_LIST_CURSOR_DEBUG`. They are not reset between runs of one pass object. The first five count
+    // heap-pointer loop arguments: all of them, then those rejected because the condition does not forward them, for a
+    // use of another kind, for having no step, and for an invalid step tree or tail use. The last two count the escape
+    // slots carried by rewritten loops and the calls of `eco_list_pos_view` inserted.
     unsigned cPtrArgs = 0, cCondFwd = 0, cBadUse = 0, cNoStep = 0,
              cTreeFail = 0, cEscapes = 0, cPosViews = 0;
-    SmallVector<Operation *, 16> badUseOps;   // Owners of rejected uses, recorded only when `dbg` is set.
-    std::map<std::string, unsigned> badCallees;   // Never written or read.
+    /// For most of the arguments counted by `cBadUse`, the operation whose use of the argument was rejected, recorded
+    /// only when `dbg` is set. The module owns these operations, and a later rewrite may erase one, which leaves its
+    /// pointer dangling.
+    SmallVector<Operation *, 16> badUseOps;
+    std::map<std::string, unsigned> badCallees;   ///< Never written or read.
 
-    // Returns whether `v`, the value passed at `slot`, is a valid step tree for the walked argument `argP`, as the
-    // file comment defines one. Records the tree's leaves and operations in `wa`; on failure `wa` may hold part of
-    // the tree.
+    /// Returns whether `v`, the value passed at the yield operand `slot`, is a valid step tree for the after-region
+    /// argument `argP`, except that the other uses of its tail calls and the presence of a step are not checked. Adds
+    /// the tree's leaves and operations to `wa`, which keeps the address of `slot` if `v` is a leaf. On failure `wa`
+    /// may hold part of the tree.
     bool walkStep(Value v, Value argP, OpOperand &slot, WalkArg &wa) {
         if (v == argP) {
             wa.identSlots.insert(&slot);
@@ -269,7 +276,7 @@ struct EcoListCursorPass
             if (call.getCallee() && *call.getCallee() == kTailMarker &&
                 call.getArgOperands().size() == 1 &&
                 call.getArgOperands()[0] == argP) {
-                // Its other uses are checked once the whole tree is known (`tailUsesOk`).
+                // Its other uses can be judged only once the whole tree is known (`tailUsesOk`).
                 if (!llvm::is_contained(wa.tailCalls, call))
                     wa.tailCalls.push_back(call);
                 wa.tailSlots.insert(&slot);
@@ -300,7 +307,7 @@ struct EcoListCursorPass
         return false;
     }
 
-    // Returns whether `use`, of a tail call's result, is a tag test or a head read of it: a lookahead.
+    /// Returns whether `use`, of a tail call's result, is a lookahead: a tag test or a head read.
     static bool isLookaheadUse(OpOperand &use) {
         auto c = dyn_cast<LLVM::CallOp>(use.getOwner());
         if (!c || !c.getCallee() || use.getOperandNumber() != 0 || c.getArgOperands().size() != 1 ||
@@ -310,7 +317,7 @@ struct EcoListCursorPass
         return isGetTagCallee(callee) || curMarkerFor(callee) != nullptr;
     }
 
-    // Returns whether every use of each tail call of `wa`'s step tree is one of its leaf slots or a lookahead.
+    /// Returns whether every use of each tail call in `wa`'s step tree is a leaf of that tree or a lookahead.
     static bool tailUsesOk(const WalkArg &wa) {
         for (LLVM::CallOp tc : wa.tailCalls)
             for (OpOperand &u : tc->getResult(0).getUses())
@@ -319,9 +326,9 @@ struct EcoListCursorPass
         return true;
     }
 
-    // Records in `es` the escape tree below `v`, the value passed at `slot`, as the file comment defines it: a
-    // result of an `scf.if` / `scf.index_switch` in `after` that has one use and whose regions are single blocks
-    // ending in an `scf.yield` is an interior node, and anything else is a leaf.
+    /// Adds to `es` the leaves and interior operations of the escape tree below `v`, the value passed at the yield
+    /// operand `slot`, as the file comment defines it. `after` is the loop's after region. `es` keeps the address of
+    /// `slot` if `v` is a leaf.
     void walkEscape(Value v, OpOperand &slot, Region &after, EscapeSlot &es) {
         Operation *def = v.getDefiningOp();
         if (def && isa<scf::IfOp, scf::IndexSwitchOp>(def) && v.hasOneUse() &&
@@ -343,8 +350,9 @@ struct EcoListCursorPass
         es.leaves.insert(&slot);
     }
 
-    // Appends to `walks` each list argument of `w` that can be walked with a cursor, and to `escapes` each escape
-    // slot that one of them ends at, both in argument order, and adds to the debug counters.
+    /// Appends to `walks` each argument of `w` that can be walked with a cursor, and to `escapes` each escape slot that
+    /// has one of them as a leaf, both in argument order. Also updates the debug counters and prints the trace. `w` is
+    /// not changed. It must have at least as many results as inits.
     void analyze(scf::WhileOp w, SmallVectorImpl<WalkArg> &walks, SmallVectorImpl<EscapeSlot> &escapes) {
         auto condOp = w.getConditionOp();
         auto yieldOp = w.getYieldOp();
@@ -437,8 +445,6 @@ struct EcoListCursorPass
                 continue;
             }
 
-            // Every other use, in either region, must be the condition operand, a leaf of the step tree, a leaf of
-            // an escape tree, a tag test or an element read.
             bool ok = true;
             auto classify = [&](Value arg) {
                 for (OpOperand &u : arg.getUses()) {
@@ -459,7 +465,7 @@ struct EcoListCursorPass
                     auto call = dyn_cast<LLVM::CallOp>(own);
                     if (call && llvm::is_contained(wa.tailCalls, call))
                         continue;
-                    // A lookahead tail is stepped from the after region's index, so only there.
+                    // Only in the after region, because `makeStep` steps from that region's index.
                     if (call && arg == afterArg && call.getCallee() && *call.getCallee() == kTailMarker &&
                         call.getArgOperands().size() == 1 && u.getOperandNumber() == 0 &&
                         llvm::all_of(call->getResult(0).getUses(),
@@ -500,7 +506,6 @@ struct EcoListCursorPass
             walks.push_back(wa);
         }
 
-        // The escape slots some accepted walk ends at, in argument order.
         SmallVector<bool, 4> active(cands.size(), false);
         for (const WalkArg &wa : walks)
             for (unsigned c : wa.escapeSlots)
@@ -512,9 +517,14 @@ struct EcoListCursorPass
             }
     }
 
-    // Replaces `w` with a loop that carries one i64 index per walk in `walks` and per escape slot in `escapes`, all
-    // starting at 0, and rewrites each walk's element reads, step tree and escape-tree leaves to use them. A used
-    // result at a carried position is replaced by an `eco_list_pos_view` call after the loop. `w` is erased.
+    /// Replaces `w` with a loop that carries one i64 index per walk in `walks` and per escape slot in `escapes`, all
+    /// starting at 0. Each walk's element reads, tag tests, tail calls and step tree, and the escape trees, are
+    /// rewritten to use the cursor. A used result at a carried position is replaced by an `eco_list_pos_view` call
+    /// after the loop. `w` is erased.
+    ///
+    /// `walks` and `escapes` must come from `analyze` on `w`, with `w` unchanged since. `w` must have as many results
+    /// as inits, because the first index result is looked up at the position given by the number of inits, and uses of
+    /// any further result would not be replaced.
     void rewrite(ModuleOp m, scf::WhileOp w, ArrayRef<WalkArg> walks,
                  ArrayRef<EscapeSlot> escapes) {
         MLIRContext *ctx = m.getContext();
@@ -523,7 +533,6 @@ struct EcoListCursorPass
         Type i64 = b.getI64Type();
         auto as1 = LLVM::LLVMPointerType::get(ctx, 1);
 
-        // Once per run: each lookup scans the module, and the declarations sit at its end.
         if (!declsMade) {
             declsMade = true;
             ensureFn(m, kStepNode, as1, {as1, i64});
@@ -539,7 +548,7 @@ struct EcoListCursorPass
         }
 
         unsigned n = w.getInits().size();
-        // The carried positions, walks first: index argument i belongs to position carried[i].
+        // The positions that get an index, walks first: index argument i belongs to position carried[i].
         SmallVector<unsigned, 4> carried;
         for (const WalkArg &wa : walks)
             carried.push_back(wa.pos);
@@ -578,7 +587,7 @@ struct EcoListCursorPass
             condOp.erase();
         }
 
-        // Element reads first: they read the position before the step.
+        // Element reads, each with the index argument of the region it is in.
         for (unsigned i = 0; i < walks.size(); ++i) {
             const WalkArg &wa = walks[i];
             Value beforeArg = nw.getBefore().getArgument(wa.pos);
@@ -599,7 +608,6 @@ struct EcoListCursorPass
             }
         }
 
-        // Tag tests on a walked list read the embedded-constant bit (`__eco_list_cur_tag_inline`).
         for (const WalkArg &wa : walks)
             for (Value arg : {nw.getBefore().getArgument(wa.pos), nw.getAfterArguments()[wa.pos]})
                 for (OpOperand &use : llvm::make_early_inc_range(arg.getUses())) {
@@ -613,13 +621,13 @@ struct EcoListCursorPass
                     tc->erase();
                 }
 
-        // The index of a carried position's after-region argument; the tail calls; the trees' interior ops.
+        // The index argument that goes with each carried after-region argument.
         DenseMap<Value, Value> argIdx;
         for (unsigned i = 0; i < k; ++i)
             argIdx[nw.getAfterArguments()[carried[i]]] = afterIdx[i];
 
-        // Every tail call, of a tree or a lookahead, becomes one step pair at its own position. Its tag tests read
-        // the step node's constant bit, its head reads the stepped position; its leaf uses are rewritten below.
+        // The step pair of each tail call. `makeStep` creates it at the call's place and rewrites the call's lookahead
+        // uses. The leaf uses are rewritten with the trees below, and only then is the call erased.
         DenseMap<Operation *, std::pair<Value, Value>> stepOf;
         auto makeStep = [&](LLVM::CallOp call) {
             Value node = call.getArgOperands()[0];
@@ -665,7 +673,8 @@ struct EcoListCursorPass
         for (const EscapeSlot &es : escapes)
             interior.insert(es.interior.begin(), es.interior.end());
 
-        // Which results of each interior op a tree runs through: each needs an index result beside it.
+        // The results of each interior op that a tree uses, as an interior node or as a leaf. Each gets an index result
+        // as well.
         auto yieldOp = nw.getYieldOp();
         DenseMap<Operation *, SmallVector<unsigned, 2>> needed;
         std::function<void(Value)> collect = [&](Value v) {
@@ -701,10 +710,11 @@ struct EcoListCursorPass
             if (Operation *d = yieldOp->getOperand(pos).getDefiningOp(); d && needed.count(d))
                 post(d);
 
-        // Returns the (node, index) that replace `o`, an operand of the terminator `term` on a tree: a carried
-        // argument gives its own index, a tail call becomes a step pair, a rebuilt op's result gives the index
-        // result beside it, and anything else is a list value at index 0.
+        // The index result of each result in `needed`, keyed by the rebuilt op and the result number.
         DenseMap<std::pair<Operation *, unsigned>, Value> idxOf;
+        // Returns the (node, index) that replace `o`, an operand of the terminator `term` on a tree. A carried argument
+        // has its own index, a tail call its step pair, and a rebuilt op's result its index result. Anything else is an
+        // ordinary list value, at index 0.
         auto resolve = [&](Value o, Operation *term) -> std::pair<Value, Value> {
             if (Value idx = argIdx.lookup(o))
                 return {o, idx};
@@ -718,7 +728,7 @@ struct EcoListCursorPass
             return {o, arith::ConstantOp::create(zb, term->getLoc(), zb.getI64IntegerAttr(0))};
         };
 
-        // Each interior op is replaced once, by a copy with one more i64 result per needed result.
+        // Each interior op is replaced by one with an added i64 result per needed result, in the order of `rs`.
         for (Operation *def : order) {
             SmallVector<unsigned, 2> rs = needed.find(def)->second;
             llvm::sort(rs);
@@ -777,7 +787,7 @@ struct EcoListCursorPass
             scf::YieldOp::create(yb, yieldOp.getLoc(), yields);
             yieldOp.erase();
         }
-        // Every use of a tail call was a leaf, now the step node, or a lookahead, now rewritten.
+        // The leaf uses were in the terminators replaced above, and `makeStep` rewrote the lookahead uses.
         for (auto &kv : stepOf) {
             kv.first->getResult(0).replaceAllUsesWith(kv.second.first);
             kv.first->erase();

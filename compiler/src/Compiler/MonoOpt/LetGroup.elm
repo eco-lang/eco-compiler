@@ -4,17 +4,25 @@ module Compiler.MonoOpt.LetGroup exposing
     , orderGroupCaptures
     )
 
-{-| Groups of mutually recursive closures bound by one `let` chain, and the
-order of their captures.
+{-| Closures that capture one another cannot be built one after another, because
+the first would capture a value that does not exist yet. They have to be found
+and built together. This module finds such groups, and puts their captures in
+the order that building them together needs.
 
-A group is built at once by `eco.papCreateGroup`, whose layout puts each
-member's other captures first and its slots for sibling closures after them.
-A closure's `ClosureInfo.captures` lists its capture slots in slot order
-(MONO_036), so a member's sibling captures must come last there.
-`orderGroupCaptures` puts them there, before `Compiler.MonoOpt.AbiCloning`
-records capture types, and code generation, which finds the groups again with
-`detectMutualRecGroup`, checks it with `siblingCapturesLast`
-(plans/let-group-capture-order.md).
+A _group_ is two or more closures, bound next to each other in a chain of
+`let`s, that capture one another directly or through other members. A _sibling
+capture_ is a member's capture of a member of the group.
+
+Code generation builds a group with the op `eco.papCreateGroup`, which lays out
+each closure with its sibling captures after all its other captures. The list
+`ClosureInfo.captures` gives a closure's captures in the order of their slots,
+so a member's sibling captures must come last in it. `orderGroupCaptures`
+arranges that. It has to run before `Compiler.MonoOpt.AbiCloning`, which
+records the types of captures in that order. `siblingCapturesLast` is the check
+that the order still holds.
+
+The groups are not recorded in the graph. `detectMutualRecGroup` is the one
+definition of what a group is, for ordering captures and for generating code.
 
 
 # Groups
@@ -37,8 +45,8 @@ import Dict
 import Set
 
 
-{-| A let binding whose value is a closure literal, taken apart: the bound
-name, the closure's information and body, and the closure's type.
+{-| A let binding whose value is a closure literal, taken apart. `monoType` is
+the type of the closure.
 -}
 type alias ClosureBinding =
     { name : Name.Name
@@ -94,8 +102,7 @@ closureSiblingRefs boundSet selfName info =
 
 {-| Returns the strongly connected component of `forwardGraph` that contains
 `startName`: the names reachable from it that can also reach it, moving only
-through names in `closureNames`. Both reachabilities are found by an iterative
-breadth-first search. The result always contains `startName`.
+through names in `closureNames`. The result always contains `startName`.
 -}
 computeSCC :
     Set.Set Name.Name
@@ -167,16 +174,16 @@ computeSCC closureNames forwardGraph startName =
     Set.intersect forward backward
 
 
-{-| Finds a group of mutually recursive closures that starts at `def`: two or
-more closure bindings at the head of the let chain that capture one another.
-Returns the members in chain order with the rest of the chain rebuilt as the
-body after them.
+{-| Finds the group of mutually recursive closures that starts at `def`, in the
+let chain of `def` and the lets at the head of `body`. Returns the members in
+chain order, and the rest of the chain as the expression that follows them.
 
 Only the run of closure bindings at the head of the chain is considered, and
 the group is the strongly connected component of their capture graph that
 contains `def`. Returns `Nothing` when `def` is not a closure binding, when
 that component has one member, or when it is not exactly the first bindings
-of the run.
+of the run. So closures that capture one another with some other binding between
+them are not a group.
 
 -}
 detectMutualRecGroup :
@@ -267,13 +274,11 @@ detectMutualRecGroup def body =
 
 {-| Splits off a group of mutually recursive closures at the head of the let
 chain `def` / `body`, as `detectMutualRecGroup` finds it: returns the group
-alone, as a let chain ending in unit, and the rest of the chain. `Nothing`
-when the chain does not start with such a group.
+alone, as a let chain ending in unit, and the rest of the chain. Returns
+`Nothing` when the chain does not start with such a group.
 
-A caller that generates a chain one definition at a time (a tail loop's let
-step, `Compiler.GenerateMlir.TailRec`) uses it to generate the group's closures
-together, so that each one captures its siblings' values rather than their
-placeholders.
+It lets a chain that is otherwise taken one definition at a time keep the
+members of a group together.
 
 -}
 splitMutualRecGroup : Mono.MonoDef -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
@@ -287,7 +292,7 @@ splitMutualRecGroup def body =
             )
 
 
-{-| Returns the closure binding as the let definition it came from.
+{-| Returns the let definition that binds the closure.
 -}
 closureBindingToDef : ClosureBinding -> Mono.MonoDef
 closureBindingToDef cb =
@@ -358,8 +363,8 @@ splitLetChain expr =
             ( [], expr )
 
 
-{-| Whether the capture is a member of the group `memberNames`: a plain
-reference to one of them.
+{-| Tells whether the capture is a plain reference to a member of the group
+`memberNames`.
 -}
 isSiblingCapture : Set.Set Name.Name -> ( Name.Name, Mono.MonoExpr, Bool ) -> Bool
 isSiblingCapture memberNames ( _, captureExpr, _ ) =
@@ -371,8 +376,8 @@ isSiblingCapture memberNames ( _, captureExpr, _ ) =
             False
 
 
-{-| Whether no capture other than a sibling of the group `memberNames` comes
-after one, so that the sibling captures form the end of the list (MONO_036).
+{-| Tells whether the captures of members of the group `memberNames` form the
+end of the list. This holds for a list without any.
 -}
 siblingCapturesLast : Set.Set Name.Name -> List ( Name.Name, Mono.MonoExpr, Bool ) -> Bool
 siblingCapturesLast memberNames captures =
@@ -389,13 +394,14 @@ siblingCapturesLast memberNames captures =
         |> Tuple.second
 
 
-{-| Returns the graph with each member of every group of mutually recursive
-closures capturing its siblings last, keeping the order of the other captures
-and of the siblings among themselves (MONO_036).
+{-| Returns the graph with the sibling captures of each group member moved to the
+end of its captures. The other captures keep their order, and so do the sibling
+captures among themselves.
 
-Every `let` is asked for a group, as code generation does. A member that is
-also found in a smaller group further down its chain is reordered for both,
-which keeps the siblings of the larger group last.
+A group is looked for at each `let`, so one that starts further down a chain is
+found too. A closure can be in a group and also in a smaller one that starts
+further down. The smaller is ordered first, and ordering the larger afterwards
+leaves both in order.
 
 -}
 orderGroupCaptures : Mono.MonoGraph -> Mono.MonoGraph
@@ -403,8 +409,8 @@ orderGroupCaptures (Mono.MonoGraph mono0) =
     Mono.MonoGraph { mono0 | nodes = Array.map (Maybe.map orderNode) mono0.nodes }
 
 
-{-| Returns the node with its group members' captures ordered, for each kind
-of node that holds an expression.
+{-| Returns the node with its group members' captures ordered. A node that holds
+no expression is returned as it is.
 -}
 orderNode : Mono.MonoNode -> Mono.MonoNode
 orderNode node =
@@ -425,7 +431,8 @@ orderNode node =
             node
 
 
-{-| Returns `expr` with the captures of every group member in it ordered.
+{-| Returns `expr` with the captures of the group members in it ordered, inner
+expressions first.
 -}
 orderExpr : Mono.MonoExpr -> Mono.MonoExpr
 orderExpr =

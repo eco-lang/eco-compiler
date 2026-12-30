@@ -1,27 +1,55 @@
 #pragma once
 
-// Driver for the codegen .mlir suite (test/codegen/*.mlir), run in-process from test/test. The
-// span-codegen suite (test/span-codegen/SpanCodegenTest.hpp) uses the same fixture runner.
+// The fixtures of `test/codegen/` are small MLIR programs. Most state in their own comments how to run the compiler
+// driver `ecoc` on them and what the output must contain. LLVM projects run such files with the tools lit and
+// FileCheck, which this repository does not use. Without this harness, a fixture whose output had gone wrong would go
+// unnoticed.
 //
-// There is no lit config: this driver interprets the fixtures' `// RUN:` lines itself, and runs
-// EVERY one of them. A RUN line has the form
+// A fixture is a `.mlir` file. A line of it that starts with `// RUN:`, after any spaces or tabs, asks for one run, and
+// a fixture can have several. A RUN line has this form, written on one line:
 //
 //   // RUN: [not [--crash | --status=N]] [env NAME=VALUE...] %ecoc %s [-emit=MODE] [ARGS...] [2>&1]
 //   //        | %FileCheck %s [--check-prefix=P | --check-prefixes=P,Q]
 //
-// and anything else is a hard error, so a RUN line cannot silently assert less than it says.
-// ARGS are passed to ecoc verbatim. The exit status is checked as lit does (SD-21): without
-// `not` ecoc must exit 0; `not` needs a non-zero exit (a crash does not count); `not --crash`
-// needs a crash (a fatal signal, e.g. the SIGABRT of LLVM's report_fatal_error); `not --status=N`
-// needs a normal exit with status N (the lazy JIT's late failure exits 125). The output
-// (stdout + stderr) must satisfy the directives of the line's FileCheck prefixes (default CHECK),
-// matched by test/CheckPatterns.hpp in FileCheck order, not by FileCheck itself; a prefix with no
-// directive in the file is an error, as in FileCheck.
+// `parseRunLines` rejects most lines that start with `// RUN:` and do not have this form, so that such a line does not
+// silently check less than it says. It does not look for shell syntax such as `;` or `&&` among the arguments. For each
+// run, two things are checked:
 //
-// `-emit=jit` lines with no `not`, env or ARGS, in a fixture without `eco.crash`, run in-process
-// (EcoRunner, on the region nursery); all other lines run ecoc as a subprocess. A fixture without
-// any RUN line (the llvm_statepoint_struct_return_* probes, which their own script drives) is
-// still parsed and lowered here: `%ecoc %s` must exit 0.
+// - How ecoc ended. Without `not` it must exit with status 0. With `not` it must exit with another status, and a crash
+//   does not count. With `not --crash` it must crash, that is, end by a signal, such as the SIGABRT of LLVM's
+//   `report_fatal_error`. With `not --status=N` it must exit with status N. For example, status 125 is how the lazy JIT
+//   normally ends a program for which it cannot lower a function that is needed.
+// - What was printed. The directives of the line's prefixes, by default `CHECK`, must hold. `test/CheckPatterns.hpp`
+//   matches them, in FileCheck's order, not FileCheck itself. A line none of whose prefixes has a directive in the
+//   fixture fails.
+//
+// Two more markers apply to a whole fixture: `// UNSETENV:`, which `unsetEnvNames` describes, and `// XFAIL:`, for
+// which see `runFixture`.
+//
+// A plain `-emit=jit` run, as `runsInProcess` defines it, uses `eco::EcoRunner` in the calling process, unless
+// `runFixture` is judging the fixture as an expected failure. Any other run starts ecoc as a subprocess, and its stdout
+// and stderr together are the output. The output of an in-process run is only what `main` sent to the runtime's print
+// functions, and the run must succeed as `eco::RunResult` defines it.
+//
+// The suite runs each fixture in a spawned process of its own, so a crash or a hang fails that fixture alone.
+// `IsolatedTestRunner` sets the time limit of a fixture, and `eco_test::kMaxParallelChildren` is the largest number
+// that run at once. The span-codegen suite, `test/span-codegen/SpanCodegenTest.hpp`, runs its fixtures with
+// `runFixture` too.
+//
+// Among what is not tested:
+//
+// - The output of a fixture without a RUN line. Such a fixture passes if `%ecoc %s` exits with status 0. The
+//   `llvm_statepoint_struct_return_*` fixtures are of this kind. What they are for is checked by a script of their own,
+//   `test/codegen/run_llvm_statepoint_probes.sh`, which nothing here runs.
+// - The exit code that a program run by the JIT records with the runtime. ecoc exits with status 0 whatever it is, and
+//   the in-process path ignores it.
+// - A prefix that has no directive in the fixture, when another prefix of the same RUN line has one.
+// - The fixtures on Windows or macOS, where `test/main.cpp` leaves them out.
+//
+// The self-test of `test/scripts/run-jvm-fixtures.js` copies the parsing code out of this file, to compare it with a
+// port in JavaScript. It finds the code by the first words of the comments on `RunLine`, the `using` declarations,
+// `unsetEnvNames`, `checkRunOutput`, `runsInProcess` and `runJITTest`, delimiters included. Those words must not
+// change.
 
 #include "../CheckPatterns.hpp"
 #include "../IsolatedTestRunner.hpp"
@@ -48,21 +76,27 @@ namespace CodegenIsolatedTest {
 // Helper Functions
 // ============================================================================
 
-/// How a subprocess ended.
+/// How a subprocess ended, and what it printed.
 struct CommandResult {
-    int exitCode = 0;   ///< exit status of a normal exit
-    int signal = 0;     ///< the fatal signal, or 0 for a normal exit
-    std::string output; ///< stdout + stderr
+    int exitCode = 0;   ///< The exit status; 0 if `signal` is set, and -1 if the status could not be determined.
+    int signal = 0;     ///< The signal that ended the process, or 0 if none did. Always 0 on Windows.
+    std::string output; ///< Stdout and stderr together.
 };
 
-/**
- * Execute a command and capture its output (stdout and stderr).
- * Used for the RUN lines that run ecoc as a subprocess.
- */
+/// Runs `cmd` in a shell, waits for it to end, and returns how it ended and what it printed.
+///
+/// `cmd` is given to the shell as it is, so quoting is up to the caller. It should be a single command: in a list or
+/// pipeline of several, only the last has its stderr captured. Except on Windows, an exit status from 129 to 159 is
+/// taken as death by the signal numbered 128 less, because that is how a shell reports the fatal signal of a command. A
+/// command that itself exits with such a status is therefore reported as killed.
+///
+/// Throws `std::runtime_error` if `popen` fails. A command that the shell cannot find is not such an error: the result
+/// then has the shell's own exit status.
 inline CommandResult executeCommand(const std::string& cmd) {
     std::array<char, 4096> buffer;
     std::string result;
 
+    // The names that this platform has for `popen` and `pclose`.
 #if defined(_WIN32)
 #  define _eco_popen  ::_popen
 #  define _eco_pclose ::_pclose
@@ -71,7 +105,6 @@ inline CommandResult executeCommand(const std::string& cmd) {
 #  define _eco_pclose ::pclose
 #endif
 
-    // Use popen to run command and capture output
     std::string fullCmd = cmd + " 2>&1";
     std::unique_ptr<FILE, decltype(&_eco_pclose)> pipe(_eco_popen(fullCmd.c_str(), "r"), _eco_pclose);
 
@@ -83,23 +116,21 @@ inline CommandResult executeCommand(const std::string& cmd) {
         result += buffer.data();
     }
 
-    // Get exit status
     int status = _eco_pclose(pipe.release());
 #undef _eco_popen
 #undef _eco_pclose
     CommandResult r;
     r.output = std::move(result);
 #if defined(_WIN32)
-    // _pclose returns the child's raw exit code on Windows (or -1 on
-    // wait failure) — no WIFEXITED wrapper.
+    // `_pclose` returns the exit code itself, or -1 on failure, not a status to be decoded.
     r.exitCode = status;
 #else
     if (WIFSIGNALED(status)) {
         r.signal = WTERMSIG(status);
     } else if (WIFEXITED(status)) {
         r.exitCode = WEXITSTATUS(status);
-        // A shell that did not exec its last command reports a fatal
-        // signal as 128 + signal.
+        // Only a shell that replaced itself with the command passes the signal on. Any other shell waits for the
+        // command and exits with 128 + signal.
         if (r.exitCode > 128 && r.exitCode < 128 + 32) {
             r.signal = r.exitCode - 128;
             r.exitCode = 0;
@@ -111,9 +142,7 @@ inline CommandResult executeCommand(const std::string& cmd) {
     return r;
 }
 
-/**
- * Read entire file contents.
- */
+/// Returns the contents of the file at `path`. Throws `std::runtime_error` if it cannot be opened.
 inline std::string readFile(const std::string& path) {
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -124,26 +153,36 @@ inline std::string readFile(const std::string& path) {
     return buffer.str();
 }
 
-/// One `// RUN:` line (see the header comment).
+/// One `// RUN:` line, taken apart. The file comment gives its form.
+///
+/// `parseRunLines` sets `expectCrash` or `expectStatus` only together with `expectFail`, and never both.
 struct RunLine {
-    std::string text;                   ///< the line as written, for diagnostics
-    bool expectFail = false;            ///< `not`: ecoc must exit non-zero (no crash)
-    bool expectCrash = false;           ///< `not --crash`: ecoc must die from a signal
-    int expectStatus = -1;              ///< `not --status=N`: ecoc must exit with status N
-    std::vector<std::string> env;       ///< NAME=VALUE pairs of a leading `env`
-    std::string emitMode;               ///< the `-emit=` mode
-    std::vector<std::string> ecocArgs;  ///< further ecoc arguments, verbatim
-    std::vector<std::string> prefixes;  ///< FileCheck prefixes
+    std::string text;                   ///< For messages: the line without leading blanks, or a note if there is none.
+    bool expectFail = false;            ///< Whether the line has `not`, in any of its forms.
+    bool expectCrash = false;           ///< Whether the line has `not --crash`.
+    int expectStatus = -1;              ///< The N of `not --status=N`, from 1 to 255, or -1.
+    std::vector<std::string> env;       ///< The `NAME=VALUE` words after `env`.
+    std::string emitMode;               ///< The value of `-emit=`, or `kEcocDefaultEmit` if the line has none.
+    std::vector<std::string> ecocArgs;  ///< The other arguments for ecoc, in order.
+    std::vector<std::string> prefixes;  ///< The check prefixes. Empty only if the fixture has no RUN line.
 };
 
-/// ecoc's -emit mode when the command line names none (ecoc.cpp).
+/// The `-emit` mode that ecoc uses when its command line names none. It must agree with the default of the `-emit`
+/// option in `runtime/src/codegen/ecoc.cpp`.
 inline constexpr const char* kEcocDefaultEmit = "mlir-llvm";
 
-/**
- * Parse every `// RUN:` line of a fixture. Throws on anything the harness
- * cannot honour. A fixture without RUN lines yields `%ecoc %s` with no
- * FileCheck (prefixes empty).
- */
+/// Returns the RUN lines in `content`, the text of a fixture, in the order written.
+///
+/// If there are none, returns one element that stands for `%ecoc %s` with no check of the output. Its `prefixes` is
+/// empty.
+///
+/// Throws `std::runtime_error` for most RUN lines that do not have the form given in the file comment, such as one with
+/// no `| %FileCheck %s`, with a redirection such as `> out.txt`, or with another FileCheck option. An N that is too
+/// large for an `int` gives `std::out_of_range` instead. Shell syntax such as `;` after `%ecoc` is taken as an argument
+/// for ecoc, and a `--check-prefix=` without a name is ignored. A comment that only resembles a RUN line, such as
+/// `//RUN:`, is not noticed.
+///
+/// Words are split at white space, and quotes have no meaning. If `-emit=` is repeated, the last one counts.
 inline std::vector<RunLine> parseRunLines(const std::string& content) {
     std::vector<RunLine> runs;
     std::istringstream stream(content);
@@ -232,37 +271,35 @@ inline std::vector<RunLine> parseRunLines(const std::string& content) {
     return runs;
 }
 
-/**
- * Check if the test is expected to fail (has an `// XFAIL: <reason>` line): a fixture that pins an
- * open defect by asserting the CORRECT behaviour, so it fails until the defect is fixed (see
- * runFixture).
- */
+/// Returns whether `content` has the text `// XFAIL:` anywhere, which marks a fixture that is expected to fail.
+///
+/// Such a fixture asserts the correct behaviour where the present behaviour is known to be wrong. `runFixture` says how
+/// it is judged.
 inline bool isExpectedFail(const std::string& content) {
     return content.find("// XFAIL:") != std::string::npos;
 }
 
-/// Whether ECO_TEST_XFAIL=strict is set: XFAIL fixtures then run as ordinary fixtures.
+/// Returns whether the environment variable `ECO_TEST_XFAIL` is `strict`, which makes `runFixture` ignore `// XFAIL:`.
 inline bool xfailStrict() {
     const char* e = std::getenv("ECO_TEST_XFAIL");
     return e != nullptr && std::string(e) == "strict";
 }
 
-// CheckPattern / extractCheckPatterns / verifyPatterns / patternMatches
-// live in /work/test/CheckPatterns.hpp now. Re-export the names into
-// this namespace so existing call sites keep compiling unchanged.
+// CheckPattern / extractCheckPatterns and the other names below belong to `test/CheckPatterns.hpp`. They are declared
+// here so that they can also be used as names of this namespace.
 using eco_test::CheckPattern;
 using eco_test::trimCheckPattern;
 using eco_test::extractCheckPatterns;
 using eco_test::patternMatches;
 using eco_test::verifyPatterns;
 
-/**
- * Get path to ecoc binary relative to test directory.
- * Used for non-JIT tests that need subprocess execution.
- */
+/// Returns the path of the ecoc binary to run.
+///
+/// That is the one in the build tree of this test binary, if `BUILD_DIR` was defined and the file exists, so that a
+/// test binary built in another directory does not use the ecoc of `build/`. Otherwise it is the first one found in a
+/// `build/` directory in the current directory, its parent or its grandparent. The path is then absolute. If there is
+/// none, returns a relative path to a file that does not exist, and running it fails.
 inline std::string getEcocPath() {
-    // This runner's own build tree first, so a runner built in another directory (another LLVM, say)
-    // never picks up the `build/` preset's ecoc; then common locations.
     std::vector<std::string> candidates = {
 #ifdef BUILD_DIR
         std::string(BUILD_DIR) + "/runtime/src/codegen/ecoc",
@@ -278,13 +315,13 @@ inline std::string getEcocPath() {
         }
     }
 
-    // Fallback: assume it's in PATH or use relative path
     return "build/runtime/src/codegen/ecoc";
 }
 
-/**
- * Get the codegen test directory path.
- */
+/// Returns the path of the directory `test/codegen`, looked for in the current directory, its parent and its
+/// grandparent.
+///
+/// If none of them has it, returns `/work/test/codegen`, which may not exist.
 inline std::string getCodegenTestDir() {
     std::vector<std::string> candidates = {
         "test/codegen",
@@ -305,18 +342,22 @@ inline std::string getCodegenTestDir() {
 // EcoRunner-based Test Execution
 // ============================================================================
 
-/**
- * Shared EcoRunner instance for all tests.
- * Thread-local to support parallel test execution.
- */
+/// Returns the calling thread's `eco::EcoRunner`, creating it with the default options on the first call.
+///
+/// The reference is valid until the thread ends. The heap under the runner belongs to the process, so runs on two
+/// threads must still not overlap.
 inline eco::EcoRunner& getRunner() {
     static thread_local eco::EcoRunner runner;
     return runner;
 }
 
-/// The `// UNSETENV: NAME...` names: ecoc runs without them, for fixtures
-/// that must not inherit a gate-wide setting (e.g. forged cap-hoist plans,
-/// which ECO_CAPHOIST_VALIDATE=1 would reject by design).
+/// The `// UNSETENV: NAME...` names: returns the names of the environment variables that ecoc must run without, from
+/// each line of `content` that has the marker anywhere in it.
+///
+/// They are for a fixture that must not inherit a setting made for a whole test run. For example, a fixture with a
+/// forged cap-hoist plan would be rejected under `ECO_CAPHOIST_VALIDATE=1`.
+///
+/// All words after the marker are taken as names.
 inline std::vector<std::string> unsetEnvNames(const std::string& content) {
     std::vector<std::string> out;
     std::istringstream lines(content);
@@ -333,10 +374,14 @@ inline std::vector<std::string> unsetEnvNames(const std::string& content) {
     return out;
 }
 
-/// Check `output` against the RUN line's FileCheck directives; throws on failure.
+/// Check `output` against the directives in `content` for the prefixes of `run`. Throws `std::runtime_error` if one
+/// does not hold, if there is none, or if one is of a kind that `test/CheckPatterns.hpp` does not support.
+///
+/// Does nothing for the run that `parseRunLines` makes up for a fixture without RUN lines. `status` is text about how
+/// the run ended, which is added to the message for a failed check; it may be empty.
 inline void checkRunOutput(const RunLine& run, const std::string& content,
                            const std::string& output, const std::string& status) {
-    if (run.prefixes.empty()) return;  // the implicit no-RUN-line run
+    if (run.prefixes.empty()) return;
     auto patterns = eco_test::extractCheckPatternsForPrefixes(content, run.prefixes);
     std::string error;
     if (patterns.empty()) {
@@ -356,23 +401,32 @@ inline void checkRunOutput(const RunLine& run, const std::string& content,
     }
 }
 
-/// Should this RUN line run in-process (EcoRunner) rather than as an ecoc subprocess?
+/// Should this RUN line run in-process, with `EcoRunner`, and not as an ecoc subprocess?
+///
+/// Returns true if the line has `-emit=jit` and has no `not`, no `env` settings and no other arguments for ecoc, and if
+/// `content`, the fixture, has neither an `// UNSETENV:` name nor the text `eco.crash`. The last condition is there
+/// because a program that crashes on purpose ends the process that runs it.
 inline bool runsInProcess(const RunLine& run, const std::string& content) {
-    // eco.crash and `not` fixtures exit the process: never in-process.
     return run.emitMode == "jit" && !run.expectFail && run.env.empty() &&
            run.ecocArgs.empty() && unsetEnvNames(content).empty() &&
            content.find("eco.crash") == std::string::npos;
 }
 
 /**
- * Run a JIT RUN line using EcoRunner (in-process).
- * This provides faster execution and direct output capture.
+ * Run a JIT RUN line in this process with `EcoRunner`, and check the output and then that the run succeeded.
+ *
+ * `run` must be a line for which `runsInProcess` holds. `content` is the text of the fixture at `testPath`. The heap is
+ * reset first, for all threads of the process. The run must use the region nursery, the default kind, unless the
+ * environment asks for the legacy one, as `eco_test::requireRegionNursery` checks.
+ *
+ * Throws `std::runtime_error` if a check fails. Because the output is checked first, a program that could not be loaded
+ * is usually reported as a missing pattern, without the reason. A run that ends the process, as `EcoRunner::run` does
+ * when a function that is needed cannot be lowered, ends the caller too.
  */
 inline void runJITTest(const std::string& testPath, const std::string& content,
                        const RunLine& run) {
     auto& runner = getRunner();
 
-    // Reset heap for test isolation
     runner.reset();
     eco_test::requireRegionNursery();
 
@@ -389,9 +443,18 @@ inline void runJITTest(const std::string& testPath, const std::string& content,
     }
 }
 
-/**
- * Run a RUN line as an ecoc subprocess and check its exit status (SD-21) and output.
- */
+/// Runs `run` as an ecoc subprocess and checks how ecoc ended, as the file comment sets out, and then its output.
+///
+/// `content` is the text of the fixture at `testPath`. The arguments and `env` settings of the line are put into a
+/// shell command without quoting, the arguments after the file and `-emit`. A variable that the line sets with `env` is
+/// set even if the fixture lists it under `// UNSETENV:`.
+///
+/// Throws `std::runtime_error` if a check fails. If ecoc cannot be found, the shell's non-zero exit status is taken for
+/// that of ecoc, so a plain `not` is satisfied.
+///
+/// `executeCommand` decides what is a signal and what is a status, so except on Windows `not --status=N` cannot be met
+/// for an N from 129 to 159. On Windows no crash is recognised, a line with `env` throws and `// UNSETENV:` has no
+/// effect.
 inline void runSubprocessTest(const std::string& testPath, const std::string& content,
                               const RunLine& run) {
     std::string cmd = getEcocPath() + " \"" + testPath + "\" -emit=" + run.emitMode;
@@ -445,16 +508,16 @@ inline void runSubprocessTest(const std::string& testPath, const std::string& co
     checkRunOutput(run, content, r.output, status);
 }
 
-/**
- * Run every RUN line of one fixture (codegen and span-codegen suites).
- * Throws std::runtime_error on the first failing line.
- *
- * An XFAIL fixture (isExpectedFail) asserts the correct behaviour of an open defect, the
- * convention of the E2E suites' `-- XFAIL-NATIVE:`: it passes when a RUN line fails (the defect
- * reproduces) and fails as XPASS when every line passes (the defect looks fixed: remove the
- * `// XFAIL:` line). Its lines always run ecoc as a subprocess, so a defect that crashes the
- * compiler cannot take this process down. ECO_TEST_XFAIL=strict runs it as an ordinary fixture.
- */
+/// Runs the RUN lines of the fixture at `testPath`. If the fixture fails, throws an exception, usually a
+/// `std::runtime_error` that says why, unless a run in this process has ended the process.
+///
+/// An ordinary fixture stops at its first line that fails.
+///
+/// A fixture with `// XFAIL:` is judged the other way round, unless `xfailStrict` returns true. It passes if at least
+/// one RUN line fails, for whatever reason, and the reason is printed. It fails, as `XPASS`, if every line passes,
+/// because the defect it records then seems to be fixed. All its lines are run, and each as a subprocess, so that a
+/// defect that crashes the compiler does not end this process. A RUN line that cannot be parsed, or a file that cannot
+/// be read, fails such a fixture too.
 inline void runFixture(const std::string& testPath) {
     std::string content = readFile(testPath);
     const bool xfail = isExpectedFail(content) && !xfailStrict();
@@ -487,9 +550,7 @@ inline void runFixture(const std::string& testPath) {
     }
 }
 
-/**
- * Run a single codegen test. Throws std::runtime_error on failure.
- */
+/// Runs the codegen fixture at `testPath` in this process, as `runFixture` does.
 inline void runCodegenTest(const std::string& testPath) {
     runFixture(testPath);
 }
@@ -499,9 +560,7 @@ inline void runCodegenTest(const std::string& testPath) {
 // Test Discovery
 // ============================================================================
 
-/**
- * Discover all .mlir test files in the codegen test directory.
- */
+/// Returns the paths of the `.mlir` files directly in `testDir`, sorted. Returns none if it is not a directory.
 inline std::vector<std::string> discoverTests(const std::string& testDir) {
     std::vector<std::string> tests;
 
@@ -515,7 +574,7 @@ inline std::vector<std::string> discoverTests(const std::string& testDir) {
         }
     }
 
-    // Sort for consistent ordering
+    // The order in which a directory is listed is unspecified.
     std::sort(tests.begin(), tests.end());
     return tests;
 }
@@ -524,25 +583,25 @@ inline std::vector<std::string> discoverTests(const std::string& testDir) {
 // Test Entry for Listing
 // ============================================================================
 
-/**
- * A simple Test wrapper for listing purposes.
- * This is only used for collectTests() to support --list and --filter.
- */
+/// The name and path of one fixture, as a `Testing::Test`, so that the framework can list and filter fixtures.
+///
+/// It does not run the fixture: `run` does nothing and `runWithResult` returns true. `CodegenParallelTestSuite` runs
+/// it.
 class CodegenTestEntry : public Testing::Test {
 public:
+    /// Creates the entry for the fixture at `path`, listed as `name`.
     CodegenTestEntry(std::string name, std::string path)
         : name_(std::move(name)), path_(std::move(path)) {}
 
     void run() const override {
-        // Should not be called directly - parallel suite handles execution
     }
 
     bool runWithResult() const override {
-        // Should not be called directly - parallel suite handles execution
         return true;
     }
 
     const std::string& getName() const override { return name_; }
+    /// Returns the path of the fixture. The reference is valid while the entry exists.
     const std::string& getPath() const { return path_; }
     size_t countTests() const override { return 1; }
 
@@ -562,24 +621,18 @@ private:
 // Parallel Test Suite
 // ============================================================================
 
-/**
- * Parallel test suite for codegen tests.
- *
- * This suite runs all .mlir codegen tests in parallel (up to MAX_PARALLEL_TESTS
- * at a time) and prints results immediately as each test completes.
- *
- * Key features:
- * - Parallel execution with configurable worker count
- * - 60 second timeout per test
- * - Clean shutdown on SIGINT (Ctrl+C)
- * - Immediate output as tests complete (completion order)
- * - Supports filtering via --filter
- * - Process isolation protects against crashes
- */
+/// The fixtures of one directory as a single test, which runs several of them at once.
+///
+/// Each fixture is a test of its own in listings, filters and counts, named `codegen/<file>`. It runs in a spawned
+/// process, as the file comment describes, and its result is printed when it ends, so the results are not in order.
+/// Interrupting the run with SIGINT (Ctrl+C) kills the fixtures that are running, and counts these and the ones not
+/// started as failed.
+///
+/// `run` and `runWithResult` take the filter from `Testing::CurrentFilter`.
 class CodegenParallelTestSuite : public Testing::Test {
 public:
+    /// Creates a suite of the `.mlir` files directly in `testDir`. It is empty if that is not a directory.
     explicit CodegenParallelTestSuite(const std::string& testDir) : name_("Codegen") {
-        // Discover all test files
         auto testPaths = discoverTests(testDir);
 
         for (const auto& path : testPaths) {
@@ -594,7 +647,6 @@ public:
     }
 
     bool runWithResult() const override {
-        // Use the thread-local filter set by TestSuite
         return runFiltered(Testing::CurrentFilter::get());
     }
 
@@ -613,12 +665,11 @@ public:
         }
     }
 
-    /**
-     * Run tests matching the filter pattern.
-     * This is the main execution entry point.
-     */
+    /// Runs the fixtures whose names contain `filter`, or all if it is empty, and returns whether none failed.
+    ///
+    /// Blocks until they have ended. Returns true also if no name matches. The results that `getLastPassCount` and its
+    /// neighbours return are replaced.
     bool runFiltered(const std::string& filter) const {
-        // Collect tests matching the filter
         std::vector<std::string> pathsToRun;
         std::vector<std::string> namesToRun;
 
@@ -632,21 +683,18 @@ public:
         }
 
         if (pathsToRun.empty()) {
-            // Clear previous results
             lastPassCount_ = 0;
             lastFailCount_ = 0;
             lastFailedTests_.clear();
-            return true;  // No tests to run
+            return true;
         }
 
-        // Run tests in parallel using the generic runner
         auto summary = IsolatedTestRunner::runTestsParallel(
             pathsToRun,
             namesToRun,
-            "codegen"   // the child runs runCodegenTest(path) (main's runIsolatedChild)
+            "codegen"   // `runIsolatedChild` in test/main.cpp maps this word to `runCodegenTest`
         );
 
-        // Store results for TestSuite integration
         lastPassCount_ = summary.passCount;
         lastFailCount_ = summary.failCount;
         lastFailedTests_ = summary.failedTests;
@@ -654,14 +702,11 @@ public:
         return summary.failCount == 0;
     }
 
-    /**
-     * Get the test entries for external use (e.g., filtering).
-     */
+    /// Returns the entries of all fixtures, sorted by path. The reference is valid while the suite exists.
     const std::vector<std::unique_ptr<CodegenTestEntry>>& getEntries() const {
         return testEntries_;
     }
 
-    // Override Test methods for detailed result tracking
     bool hasDetailedResults() const override { return true; }
     size_t getLastPassCount() const override { return lastPassCount_; }
     size_t getLastFailCount() const override { return lastFailCount_; }
@@ -671,16 +716,15 @@ private:
     std::string name_;
     std::vector<std::unique_ptr<CodegenTestEntry>> testEntries_;
 
-    // Results from last run (mutable since runFiltered is const)
+    // The results of the last run. They are mutable because the framework's functions that run a test are const.
     mutable size_t lastPassCount_ = 0;
     mutable size_t lastFailCount_ = 0;
     mutable std::vector<std::string> lastFailedTests_;
 };
 
-/**
- * Build the complete codegen test suite with parallel execution.
- * Call this from main.cpp to integrate with the test framework.
- */
+/// Creates the suite of the fixtures in `getCodegenTestDir()`.
+///
+/// If that directory does not exist, prints a warning on stderr and returns an empty suite, which passes.
 inline std::unique_ptr<CodegenParallelTestSuite> buildCodegenTestSuite() {
     std::string testDir = getCodegenTestDir();
 

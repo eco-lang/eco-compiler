@@ -43,8 +43,8 @@ passes when every `eco.case` in the result whose `case_kind` is `int`, `chr`,
 `i32`, `i1`, or `!eco.value` for the last two. An `eco.case` without recorded
 operand types is skipped.
 
-It fails with the compilation error when `runToMlir` fails. Otherwise it fails
-with the first violation only, as `violationsToExpectation` describes.
+It fails with the compilation error when `runToMlir` fails, and otherwise with
+the violations, as `violationsToExpectation` describes.
 
 -}
 expectCaseScrutineeType : Src.Module -> Expectation

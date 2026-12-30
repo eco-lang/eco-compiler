@@ -1,21 +1,22 @@
 module Compiler.Canonicalize.EffectsTest exposing (suite)
 
 {-| Tests for `Compiler.Canonicalize.Effects.checkPayload`, which decides the
-types a port, or a program's flags, may carry, for a `PortTarget`.
+types a port, or a program's flags, may carry, for a `PortTarget`. Without them
+JavaScript output could accept a type it has no codec for, or native output
+could refuse a type it can carry.
 
-JavaScript (`JsPorts`) takes the types Elm takes, with today's errors. Native
-code (`NativePorts`) carries Elm values, so it also takes `Char` and any other
-named type whose arguments it takes, as a `Can.PayloadNative` holding the type;
+JavaScript (`JsPorts`) takes a fixed set of types. The typed path
+(`NativePorts`) carries Elm values, so it also takes `Char` and other named
+types whose arguments it takes, as a `Can.PayloadNative` holding the type;
 whether such a type can really cross is checked after monomorphization
-(`Compiler.Monomorphize.PortTypes`). Neither takes a type variable, a function
-or an extensible record.
+(`Compiler.Monomorphize.PortTypes`).
 
-The types are built by hand: the mock interfaces (`Basic.testIfaces`) have no
-`Dict`, `Set`, `Regex` or `Task`, so no program could name them.
+The types are built by hand: the mock interfaces that test programs compile
+against (`Compiler.Elm.Interface.Basic.testIfaces`) have no `Dict` or `Dynamic`
+module, so no test program could name those types.
 
   - `JsPorts` rejects `Char`, a `Dict`, a custom type and `Dynamic` with
-    `UnsupportedType` naming the type, and still accepts `Int` and a
-    `List Int`.
+    `UnsupportedType` naming the type, and accepts `Int` and a `List Int`.
   - `NativePorts` accepts `Char`, a `Dict`, a custom type and `Dynamic` as
     `PayloadNative`, a `List Char` as a list of a `PayloadNative`, and a record
     holding a custom type.
@@ -23,7 +24,8 @@ The types are built by hand: the mock interfaces (`Basic.testIfaces`) have no
     and a `Dict` whose value type is a function, with the reason and the
     offending part.
 
-Among what is not tested: aliases, tuples and the error reports built from
+Among what is not tested: aliases, tuples, what `JsPorts` does with a type
+variable, a function or an extensible record, and the error reports built from
 these results.
 
 -}
@@ -38,6 +40,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The payload tests, grouped by target.
+-}
 suite : Test
 suite =
     Test.describe "Effects.checkPayload"
@@ -95,7 +99,7 @@ suite =
         ]
 
 
-{-| A test that `target` rejects `tipe`, a named type called `name`, as an
+{-| Makes a test that `target` rejects `tipe`, a named type called `name`, as an
 unsupported type.
 -}
 rejectsUnsupported : Effects.PortTarget -> String -> Can.Type String -> Test
@@ -106,7 +110,7 @@ rejectsUnsupported target name tipe =
                 (Effects.checkPayload target tipe)
 
 
-{-| A test that `NativePorts` accepts `tipe`, called `name`, as a
+{-| Makes a test that `NativePorts` accepts `tipe`, called `name`, as a
 `PayloadNative` of itself.
 -}
 acceptsNative : String -> Can.Type String -> Test
@@ -121,26 +125,36 @@ acceptsNative name tipe =
 -- ====== TYPES ======
 
 
+{-| The type `Int`.
+-}
 intType : Can.Type String
 intType =
     Can.TType ModuleName.basics "Int" []
 
 
+{-| The type `String`.
+-}
 stringType : Can.Type String
 stringType =
     Can.TType ModuleName.string "String" []
 
 
+{-| The type `Char`.
+-}
 charType : Can.Type String
 charType =
     Can.TType ModuleName.char "Char" []
 
 
+{-| Returns the type of lists of `element`.
+-}
 listOf : Can.Type String -> Can.Type String
 listOf element =
     Can.TType ModuleName.list "List" [ element ]
 
 
+{-| The type `Dict String Int`.
+-}
 dictType : Can.Type String
 dictType =
     Can.TType ModuleName.dict "Dict" [ stringType, intType ]
@@ -153,11 +167,15 @@ shapeType =
     Can.TType (ModuleName.Canonical ( "author", "project" ) "Main") "Shape" []
 
 
+{-| The type `Dynamic` of eco/experimental.
+-}
 dynamicType : Can.Type String
 dynamicType =
     Can.TType (ModuleName.Canonical Pkg.ecoExperimental "Dynamic") "Dynamic" []
 
 
+{-| The type `Int -> Int`, which no port can carry.
+-}
 functionType : Can.Type String
 functionType =
     Can.tLambda intType intType

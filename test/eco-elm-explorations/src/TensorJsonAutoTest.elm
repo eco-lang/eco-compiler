@@ -1,8 +1,8 @@
 module TensorJsonAutoTest exposing (main)
 
-{-| `Json.Auto` and a `Tensor` (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md): a tensor is
-an opaque type (`Visibility.opaqueTypes`), so `Json.Auto.encode` writes the sentinel object in its place
-and `decoder` at a type holding one always fails.
+{-| The declaration of `Tensor` does not describe its values, so `Json.Auto` must not build or
+read one by following it. The tests check that `Json.Auto.encode` writes an object naming the type
+in place of a tensor inside a record, and that decoding JSON text at that record type fails.
 -}
 
 -- SKIP-JS: Json.Auto is native only (isSupported is False on JavaScript)
@@ -16,10 +16,14 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (run)
 
 
+{-| A record with one field that `Json.Auto` can convert and one that it cannot.
+-}
 type alias Holder =
     { n : Int, t : Tensor }
 
 
+{-| The `Json.Auto` decoder at `Holder`, which fails on any JSON text.
+-}
 holderDecoder : Json.Decode.Decoder Holder
 holderDecoder =
     Json.Auto.decoder

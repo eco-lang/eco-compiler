@@ -154,7 +154,7 @@ Code:
 - `compiler/src/Data/Graph.elm`: stack-safe strongly connected components.
 - `compiler/review/src/ReviewConfig.elm`, `compiler/review/src/EnforceBoundaries.elm`: the layer order and its enforcement.
 - `test/scripts/check-test-pipeline-production.sh`: the guard that keeps the harnesses (`tests/TestLogic/TestPipeline.elm`, `tests/Compiler/PackageCompilation.elm`) on the shared step list.
-- `compiler/CMakeLists.txt`: the self-compilation stage that pins `ECO_MONO_ENGINE=subst`.
+- `compiler/CMakeLists.txt`: the self-compilation stage that turns lambda sets off (`ECO_MONO_LSS=0`).
 - `compiler/libraries/test`, `compiler/examples`, `compiler/ess.py`, `compiler/find_single_constructors.py`, `compiler/STYLE.md`: a vendored copy of node-test-runner, sample programs, two analysis scripts, and the Elm style guide. `compiler/recomment-bugs.txt` lists suspected bugs that nobody has verified.
 
 Documents:

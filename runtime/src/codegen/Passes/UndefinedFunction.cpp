@@ -1,22 +1,19 @@
-//===- UndefinedFunction.cpp - Validate no undefined function references ===//
+// Stops the lowering, with an error at the call, when a direct `eco.call` names a function that the module neither
+// defines nor declares. The code that generates the MLIR must declare each function it calls and does not define,
+// kernel functions included, and a pass that runs before this one and adds a call must leave its callee declared too.
 //
-// A direct `eco.call` names its callee by symbol, and a name that the module
-// neither defines nor declares would reach LLVM as an undefined symbol. This
-// pass is the check for that: invariant CGEN_011 says no such name may leave
-// MLIR codegen.
+// MLIR's verifier, through `CallOp::verifySymbolUses`, also rejects a callee that names no symbol, and compares the
+// signatures, which this pass does not. But it runs only when the module is verified, and in an ordinary build
+// `runEcoToLLVMPipeline` and `eco-boot` do not verify after each pass. There, this pass catches a call that an
+// earlier pass has left undeclared, if no verification before it has. In any case it also reports a callee that names
+// a symbol of another kind than `func.func`, which the verifier accepts.
 //
-// A function counts as defined or declared only if it is a `func.func` directly
-// in the module body. A `func.func` inside a nested op, and an `llvm.func` at
-// any level, do not count. Every `eco.call` in the module, at any depth, is
-// checked. An `eco.call` with no `callee` attribute is an indirect call through
-// a closure and is skipped, and no other op that names a function is looked
-// at.
+// Only a `func.func` directly in the module body counts, with or without a body of its own. A `func.func` inside a
+// nested op does not count, and neither does an `llvm.func`, so the pass has to run while functions are still
+// `func.func`s. Calls are looked for at every depth.
 //
-// The check is on names only. Whether a call matches the callee's signature is
-// checked by `CallOp::verifySymbolUses`, not here, and the pass adds no
-// declarations.
-//
-//===----------------------------------------------------------------------===//
+// An `eco.call` without a `callee` attribute is an indirect call through a closure and is skipped. No other op that
+// names a function is looked at, such as those that create closures.
 
 #include "mlir/Pass/Pass.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -35,10 +32,7 @@ using namespace ::eco;
 
 namespace {
 
-/**
- * The module pass that reports direct `eco.call` callees missing from the
- * module.
- */
+/// The module pass that `eco::createUndefinedFunctionPass` returns.
 struct UndefinedFunctionPass
     : public PassWrapper<UndefinedFunctionPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UndefinedFunctionPass)
@@ -49,19 +43,16 @@ struct UndefinedFunctionPass
         return "Validate all called functions are defined or declared (CGEN_011)";
     }
 
-    // Emits one error per callee name that is not a top-level `func.func`,
-    // at the first call to it, and fails the pass if there was any. The module
-    // is not changed.
+    /// Emits one error for each missing callee name, at the first call to it in the module, and fails the pass if there
+    /// was any. Later calls to the same name are not reported. The module is not changed.
     void runOnOperation() override {
         ModuleOp module = getOperation();
 
-        // Only the module body's own ops are scanned, not a recursive walk.
-        // Names are uniqued StringAttrs, so the set compares them by pointer.
         llvm::DenseSet<StringAttr> definedFunctions;
         for (auto funcOp : module.getBody()->getOps<func::FuncOp>())
             definedFunctions.insert(funcOp.getSymNameAttr());
 
-        // A missing callee and the location of the first call to it found.
+        // A missing callee, with the location of the first call to it.
         struct UndefinedCall {
             StringAttr name;
             Location loc;
@@ -76,8 +67,6 @@ struct UndefinedFunctionPass
 
             StringAttr calleeName = calleeAttr.getAttr();
             if (!definedFunctions.contains(calleeName)) {
-                // Each missing name is reported once, at the first call the
-                // walk reaches; later calls to it are not recorded.
                 if (reportedFunctions.insert(calleeName).second)
                     undefinedCalls.push_back({calleeName, callOp.getLoc()});
             }

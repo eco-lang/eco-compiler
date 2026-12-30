@@ -1,11 +1,11 @@
 module Terminal.MakeSettingFlagsTest exposing (suite)
 
-{-| Checks the compiler-setting flags of `eco make` (plans/native-options-tidy-up.md
-step 5): `Terminal.Make.settingsChomper`, the flags `Terminal.Make.addSettingFlags`
+{-| Checks the flags of `eco make` that change compiler settings:
+`Terminal.Make.settingsChomper`, the flags `Terminal.Make.addSettingFlags`
 declares, and the `-O` alias that `Chomp.expandShortFlags` rewrites with
 `Terminal.Make.shortFlags`. Without these tests a flag could be declared but
-never read, read with another meaning than its environment variable, or `-O`
-could stop reaching `--opt-level`, with nothing else failing.
+never read, change another setting than the one meant, or `-O` could stop
+reaching `--opt-level`, with nothing else failing.
 
 There is no fixture: each test chomps a literal command line, as `eco make`
 does, after `expandShortFlags` and followed by `checkForUnknownFlags` over the
@@ -16,14 +16,16 @@ What the tests establish:
   - `--opt-level=1`, `-O1`, `-O=1` and `-O 1` all set `native.optLevel` to 1,
     and `-O` at the end with no value fails as a flag with no value.
   - `--split-codegen`, `--parallel-opt`, `--mono-engine`, `--mono-lss`,
-    `--inline-threshold` and `--borrow=rc` each set their settings.
+    `--inline-threshold` and `--borrow`, each with one value, set their settings.
+    `--inline-threshold` sets three, and `--borrow=rc` two.
   - The switches `--inline-report` and `--mono-lss-report` turn their reports on.
   - A value out of range (`--opt-level=4`) or not a word the setting knows
     (`--parallel-opt=fast`) fails as a bad value.
   - An unknown short flag (`-Z`) is still refused as unknown.
-  - No setting flag given changes nothing.
+  - With no setting flag given, `native.optLevel` keeps its default.
 
-Among what is not tested: the help text and the order of the declared flags.
+Among what is not tested: the help text, the order of the declared flags, and
+that a flag means the same as the environment variable of its setting.
 
 -}
 
@@ -81,7 +83,8 @@ suite =
         ]
 
 
-{-| The `native.optLevel` that `settingsOf strings` gives.
+{-| Returns the `native.optLevel` that `settingsOf strings` gives, or its
+failure.
 -}
 optLevelOf : List String -> Result String Int
 optLevelOf strings =
@@ -109,7 +112,8 @@ settingsOf strings =
 
 
 {-| Renders a chomp error as its kind followed by the flag name (and the bad
-value, for a bad value), or, for an unknown flag, the unknown string.
+value, for a bad value), or, for an unknown flag, the unknown string; `BadArgs`
+gives only its kind.
 -}
 describeError : Error -> String
 describeError error =

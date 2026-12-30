@@ -1,10 +1,20 @@
 module ListScratchSegmentsTest exposing (main)
 
-{-| A list the scratch-stack templates build that is too long for one chunk chain (`chunkChainFits`, a quarter of
-the nursery) is built as several chains, linked from the tail end (plans/native-perf-gaps-from-jvm-study.md
-P4.1). Twelve million Ints need at least two chains under the default nursery ceiling. The length, the sum, both
-ends and stretches around every place a chain boundary may fall are checked, so the elements are in order across
-the boundaries.
+{-| A very long list keeps all its elements, in order.
+
+
+## eco
+
+Native code collects the elements a loop builds on the list scratch stack, and makes a chain of
+chunks from them at the end. One chain may take at most a quarter of the nursery (`chunkChainFits`),
+so a longer list is built as several chains, linked from the tail end. A fault there would lose,
+repeat or misplace elements where two chains meet.
+
+Twelve million Ints need more than one chain under the default limit on the nursery's size. With the
+nursery at that limit the chains hold three million elements each, and the `around` line reads the
+elements on both sides of each place where two of them meet. A smaller nursery gives more chains,
+and then only some of those places are read. The other lines check the length, the sum, both ends,
+and the largest element as found by `List.foldr`.
 
 -}
 

@@ -1,28 +1,34 @@
 //===- JsonExports.cpp - C-linkage exports for Json module -----------------===//
 //
-// The native implementation of elm/json: the kernel functions behind Json.Decode and Json.Encode.
-// plans/json-value-native-representation.md describes the design; HEAP_093 the Value forms.
+// The kernel functions behind elm/json's Json.Decode and Json.Encode, for the compiler's native code. KernelExports.h
+// says what each one does. This file also runs the decoders that Json.Auto makes.
 //
-// A `Json.Value` has one representation, whoever built it (allocator/JsonValue.hpp): null is a null-cons
-// word, booleans the Bool constants, a string the Elm String itself, a number a one-field `json::kInt` or
-// `json::kFloat` Custom, an array an ElmArray of values in a `json::kArray` Custom (chunked above the
-// large-object threshold), an object a `json::kObject` Custom over a keys array and a values array with
-// its members in JavaScript's order (array-index keys first, ascending, then insertion order; a repeated key
-// keeps its first position and takes its last value). The parser (JsonLex.hpp, with the heap sink here)
-// builds those forms directly; Json.Encode's builders make short-lived cells that `Json.wrap` finishes into
-// them; the writer (JsonWrite.cpp) prints them as `JSON.stringify` does.
+// Two decisions shape the file.
 //
-// A `Decoder` is a heap value too: a `DEC_*` Custom (ctors 0-22) whose fields are its arguments, or,
-// for a decoder with no arguments, a null-cons constant. `runDecoder` interprets one against a Value and
-// returns an Elm `Result`.
+// The first is that a `Json.Value` has one set of heap forms, whoever made it. JsonValue.hpp defines them. Decoding
+// can then start from any Value, and three producers here make them:
+//   - the *heap sink*, `HeapSink`, which builds Values from the events of the parser in JsonLex.hpp;
+//   - the Json.Encode functions. An array or object starts as a chain of short-lived *builder cells*, one for each
+//     element or member, newest first, and `Json.wrap` finishes the chain into a Value;
+//   - a Json.Auto decoder. It reads a *tape*, a JSON document in C++ memory (JsonTape.hpp), and makes Values of the
+//     parts of it that it must return as JSON.
+// JsonWrite.cpp writes a Value as text.
 //
-// Most of the decoder is rooting. Any allocation and any call to an Elm closure may move heap objects
-// (the rule `elm-kernel/ExportHelpers` states), and decoding allocates at almost every step, so
-// each function roots the handles it still needs after an allocation and re-derives raw pointers
-// from them afterwards.
+// The second is that a `Decoder` is data: a Custom whose constructor index, one of the `DEC_*` constants, says what it
+// decodes, and whose fields are its arguments. `json::kDecAuto` is one more such index, for a Json.Auto decoder. A
+// decoder without arguments is the null-cons constant of its index. `runDecoder` interprets a decoder against a Value
+// and returns an Elm `Result`.
 //
-// The *escape points* are `Json.run` and `Json.runOnString`, where a `Result` leaves this file for
-// compiled Elm code; `rewrapEscapingResult` checks there that a primitive `Ok` payload is unboxed.
+// A *JSON view* is a Value that holds a typed Elm value in place of its JSON (JsonMapping.hpp). A decoder that looks
+// inside an array or object reads a view through *nodes*, without converting it first. `runDecoderNode` is the
+// interpreter for nodes. It repeats much of `runDecoder`, and the two must give the same results and errors, so a
+// change to one usually needs the same change in the other.
+//
+// Much of the code is about rooting. A call that may run a collection is a *GC point* (HeapHelpers.hpp), and that
+// includes every allocation on the Elm heap and every call of an Elm closure. Decoding does one or the other at almost
+// every step, so each function roots the words that it needs afterwards, and takes raw pointers from them again.
+// An Int, Float or Char is held *raw*, as its own bits, with a slot kind that says which it is: 1, 2 or 3. Kind 0 is
+// a word, which is what the collector follows.
 //
 // This file is listed in the kernel licence manifest (`kernel-license-files.csv`), and any change to its
 // bytes, comments included, fails the `kernel-license-check` build target until it is re-audited.
@@ -61,55 +67,53 @@ using namespace Elm;
 using namespace Elm::Kernel;
 using namespace Elm::alloc;
 
-// Applies an Elm closure to `num_args` encoded words. A GC point.
+// Declared in RuntimeExports.h, which has its contract.
 extern "C" HPtr eco_apply_closure(HPtr closure, uint64_t* args, uint32_t num_args);
 
-// The ctors of a `Decoder`, one per kernel constructor function below. A decoder with no arguments
-// (`DEC_STRING`, `DEC_BOOL`, `DEC_INT`, `DEC_FLOAT`, `DEC_VALUE`) is the null-cons constant for its
-// ctor; every other is a heap Custom whose fields are its arguments in the order the export takes
-// them.
-static constexpr u16 DEC_STRING = 0;
-static constexpr u16 DEC_BOOL = 1;
-static constexpr u16 DEC_INT = 2;
-static constexpr u16 DEC_FLOAT = 3;
-static constexpr u16 DEC_NULL = 4;
-static constexpr u16 DEC_LIST = 5;
-static constexpr u16 DEC_ARRAY = 6;
-static constexpr u16 DEC_FIELD = 7;
-static constexpr u16 DEC_INDEX = 8;
-static constexpr u16 DEC_KEYVALUE = 9;
-static constexpr u16 DEC_VALUE = 10;
-static constexpr u16 DEC_SUCCEED = 11;
-static constexpr u16 DEC_FAIL = 12;
-static constexpr u16 DEC_ANDTHEN = 13;
-static constexpr u16 DEC_ONEOF = 14;
-static constexpr u16 DEC_MAP1 = 15;
-static constexpr u16 DEC_MAP2 = 16;
-static constexpr u16 DEC_MAP3 = 17;
-static constexpr u16 DEC_MAP4 = 18;
-static constexpr u16 DEC_MAP5 = 19;
-static constexpr u16 DEC_MAP6 = 20;
-static constexpr u16 DEC_MAP7 = 21;
-static constexpr u16 DEC_MAP8 = 22;
+// The constructor indexes of a `Decoder`. The notes give the fields, in order. The decoders without fields are
+// null-cons constants, and the others are Customs. All fields are words, except where a note says otherwise.
+// `json::kDecAuto` continues the numbering, so a new index must differ from it.
+static constexpr u16 DEC_STRING = 0;  ///< No fields.
+static constexpr u16 DEC_BOOL = 1;  ///< No fields.
+static constexpr u16 DEC_INT = 2;  ///< No fields.
+static constexpr u16 DEC_FLOAT = 3;  ///< No fields.
+static constexpr u16 DEC_NULL = 4;  ///< The value to give for null, which may be raw.
+static constexpr u16 DEC_LIST = 5;  ///< The decoder of the elements.
+static constexpr u16 DEC_ARRAY = 6;  ///< The decoder of the elements.
+static constexpr u16 DEC_FIELD = 7;  ///< The name of the field, and the decoder of its value.
+static constexpr u16 DEC_INDEX = 8;  ///< The index as a raw Int, and the decoder of that element.
+static constexpr u16 DEC_KEYVALUE = 9;  ///< The decoder of the values.
+static constexpr u16 DEC_VALUE = 10;  ///< No fields.
+static constexpr u16 DEC_SUCCEED = 11;  ///< The value to give, which may be raw.
+static constexpr u16 DEC_FAIL = 12;  ///< The message, a String.
+static constexpr u16 DEC_ANDTHEN = 13;  ///< The callback, and the decoder to run first.
+static constexpr u16 DEC_ONEOF = 14;  ///< The list of decoders to try.
+static constexpr u16 DEC_MAP1 = 15;  ///< The callback, and one decoder.
+static constexpr u16 DEC_MAP2 = 16;  ///< The callback, and two decoders.
+static constexpr u16 DEC_MAP3 = 17;  ///< The callback, and three decoders.
+static constexpr u16 DEC_MAP4 = 18;  ///< The callback, and four decoders.
+static constexpr u16 DEC_MAP5 = 19;  ///< The callback, and five decoders.
+static constexpr u16 DEC_MAP6 = 20;  ///< The callback, and six decoders.
+static constexpr u16 DEC_MAP7 = 21;  ///< The callback, and seven decoders.
+static constexpr u16 DEC_MAP8 = 22;  ///< The callback, and eight decoders.
 
 //===----------------------------------------------------------------------===//
 // Helper Functions
 //===----------------------------------------------------------------------===//
 
-// Allocates an Elm String holding the UTF-8 text `str`. A GC point.
+/// Returns an Elm String of the UTF-8 text `str`. A GC point.
 static HPointer allocElmString(const std::string& str) {
     return allocStringFromUTF8(str);
 }
 
-// Returns the text of the Elm String word `strEnc`, of any string form, as UTF-8. Does not allocate on the
-// GC heap.
+/// Returns the text of the Elm String whose word is `strEnc` as UTF-8, a lone surrogate being written as the three
+/// bytes of its unit value. Not a GC point.
 static std::string elmStringToStd(uint64_t strEnc) {
     void* p = json::stringObj(strEnc);
     return p ? StringOps::toStdString(p) : std::string();
 }
 
-// Allocates `Ok value`, with `value` in a boxed slot. `value` is rooted across the allocation, so a
-// caller may pass a handle it has not rooted itself.
+/// Returns `Ok value`, with `value` boxed. A GC point. `value` must be current, and is kept so by the function itself.
 static uint64_t makeOk(HPointer value) {
     size_t size = sizeof(Custom) + sizeof(Unboxable);
     size = (size + 7) & ~7;
@@ -127,33 +131,25 @@ static uint64_t makeOk(HPointer value) {
 }
 
 
-// The constructor tags of elm/json's `Json.Decode.Error`, in declaration order:
-//
-//     type Error
-//         = Field String Error      -- tag 0
-//         | Index Int Error         -- tag 1, the Int stored unboxed
-//         | OneOf (List Error)      -- tag 2
-//         | Failure String Value    -- tag 3
-//
-// The fields keep their declared order. The errors below are built as elm/json's JavaScript kernel
-// builds them (`_Json_runHelp`), so `errorToString` gives the same text.
-static constexpr u16 ERR_FIELD = 0;
-static constexpr u16 ERR_INDEX = 1;
-static constexpr u16 ERR_ONE_OF = 2;
-static constexpr u16 ERR_FAILURE = 3;
+// The constructor indexes of elm/json's `Json.Decode.Error`, in the order it declares them. The "Expecting ..."
+// messages of elm/json's own decoders are those of its JavaScript kernel, because `Json.Decode.errorToString` shows
+// them.
+static constexpr u16 ERR_FIELD = 0;  ///< A String, the name of the field, and the Error inside it.
+static constexpr u16 ERR_INDEX = 1;  ///< A raw Int, the index of the element, and the Error inside it.
+static constexpr u16 ERR_ONE_OF = 2;  ///< The list of the Errors of the alternatives.
+static constexpr u16 ERR_FAILURE = 3;  ///< A String, the message, and the Value that was refused.
 
-// Allocates `Err error`, rooting `error` across the allocation.
+/// Returns `Err error`. A GC point.
 static uint64_t makeErrResult(HPointer error) {
     return Export::encode(err(boxed(error), true));
 }
 
-// Returns the `Error` inside the `Err` result `result`. Does not allocate; the handle is unrooted.
+/// Returns the `Error` in `result`, which must be the word of an `Err`. The result is not rooted. Not a GC point.
 static HPointer getErrValue(uint64_t result) {
     return static_cast<Custom*>(Export::toPtr(result))->values[0].p;
 }
 
-// Allocates `Err (Failure message value)`, where `value` is the decoder-family value, a heap
-// Custom or the null constant, that the decoder failed on.
+/// Returns `Err (Failure message value)`, where `value` is the Value that was refused. A GC point.
 static uint64_t makeFailure(const std::string& message, HPointer value) {
     StackRootGuard valueRoot(&value);
     HPointer msgStr = allocElmString(message);
@@ -162,19 +158,19 @@ static uint64_t makeFailure(const std::string& message, HPointer value) {
     return makeErrResult(failure);
 }
 
-// Allocates `Err (Failure ("Expecting " ++ type) value)`, as elm/json's `_Json_expecting` does.
+/// Returns `Err (Failure ("Expecting " ++ type) value)`. A GC point.
 static uint64_t expecting(const std::string& type, HPointer value) {
     return makeFailure("Expecting " + type, value);
 }
 
-// Allocates `Err (Field key inner)`, where `innerResult` is `Err inner`.
+/// Returns `Err (Field key inner)`, where `innerResult` is the word of `Err inner`. A GC point.
 static uint64_t wrapField(HPointer key, uint64_t innerResult) {
     HPointer inner = getErrValue(innerResult);
     StackRootGuard roots(&key, &inner);
     return makeErrResult(custom(ERR_FIELD, { boxed(key), boxed(inner) }, 0));
 }
 
-// Allocates `Err (Index index inner)`, where `innerResult` is `Err inner`.
+/// Returns `Err (Index index inner)`, where `innerResult` is the word of `Err inner`. A GC point.
 static uint64_t wrapIndex(int64_t index, uint64_t innerResult) {
     HPointer inner = getErrValue(innerResult);
     StackRootGuard roots(&inner);
@@ -182,7 +178,7 @@ static uint64_t wrapIndex(int64_t index, uint64_t innerResult) {
 }
 
 
-// Returns whether the `Result` word `result` is an `Ok`.
+/// Returns whether `result`, the word of a `Result`, is an `Ok`.
 static bool isOk(uint64_t result) {
     void* ptr = Export::toPtr(result);
     if (!ptr) return false;
@@ -190,39 +186,33 @@ static bool isOk(uint64_t result) {
     return c->ctor == 0;
 }
 
-// Allocates `Ok v`, `v` in a slot of kind `kind`: 0 boxed, 1 to 3 a raw Int, Float or Char. This is the
-// layout compiled code reads for `Result Error Int` and the like (HEAP_046), so a result can leave the
-// decoder as it is (G3, plans/eco-span-02-canonical-kinds.md). A boxed `v` is rooted across the allocation.
+/// Returns `Ok v`, with `v` in a slot of kind `kind`. A GC point.
+///
+/// Compiled code reads the payload of a `Result Error Int`, for example, as a raw Int without looking at the kind, so
+/// an Int, Float or Char must be given raw, with its own kind.
 static uint64_t makeOkKinded(Unboxable v, u8 kind) {
     return Export::encode(alloc::custom1(0, v, static_cast<u8>(kind & 0x3)));
 }
 
-// Writes the payload of `result`, which must be an `Ok` as built by `makeOk` or `makeOkKinded`, to `v`,
-// and returns its slot kind. A boxed payload is an unrooted handle.
+/// Writes the payload of `result`, which must be the word of an `Ok`, to `v`, and returns its slot kind. The copy of a
+/// boxed payload is not rooted.
 static u8 getOkSlot(uint64_t result, Unboxable& v) {
     Custom* c = static_cast<Custom*>(Export::toPtr(result));
     v = c->values[0];
     return static_cast<u8>(c->unboxed & 0x3);
 }
 
-// Roots every element of `v` with one range record on the range stack of `rs`, whatever its length,
-// since an all-ones mask makes every slot of a range a root (`stackRangeSlotIsRoot`).
-//
-// The record points into `v`'s buffer, so `v` must not be resized or destroyed until the caller has
-// restored the range stack to a point saved before this call. An empty `v` pushes nothing.
+/// Makes every element of `v` a root, with one record on the range stack of `rs` whatever the length of `v`.
+///
+/// The record refers to the buffer of `v`. The caller must save the range stack's point beforehand and restore it
+/// afterwards, and must not resize or destroy `v` in between. The elements may be assigned. Pushes nothing if `v` is
+/// empty.
 static void rootBuffer(RootSet& rs, std::vector<HPointer>& v) {
     if (!v.empty()) rs.pushStackRootRange(v.data(), v.size(), ~0ULL);
 }
 
-// Allocates a JsArray holding elems[start, start+count), with slot kind `kind` (0 boxed, 1 Int, 2
-// Float). For kind 1 or 2 each element must be a boxed Int or Float, whose number is stored
-// unboxed; for kind 0 the handles are stored as they are.
-//
-// `elems` must be rooted by the caller; it is read only after the one allocation. Every caller
-// passes `count` of at most 32.
-// Allocates a JsArray of the `count` values of `elems` from `start`, all of slot kind `kind` (G1: an Int,
-// Float or Char raw). The boxed values are read after the allocation, from `elems`, which roots them. A GC
-// point.
+/// Returns a JsArray of the `count` values of `elems` from `start` on, which must all be of slot kind `kind`
+/// (asserted). A GC point.
 static HPointer jsArrayFromValues(const alloc::RootedElems& elems, size_t start, size_t count, u8 kind) {
     HPointer jsArr = alloc::allocArray(count);
     void* arrObj = Allocator::resolveFast(jsArr);
@@ -237,6 +227,10 @@ static HPointer jsArrayFromValues(const alloc::RootedElems& elems, size_t start,
     return jsArr;
 }
 
+/// Returns a JsArray of the `count` elements of `elems` from `start` on, stored with slot kind `kind`. A GC point.
+///
+/// For kind 0 the words are stored as they are. For kind 1, 2 or 3 each must refer to a boxed Int, Float or Char, whose
+/// value is stored raw. The caller must have rooted `elems`, because it is read after the allocation.
 static HPointer jsArrayFromSlice(std::vector<HPointer>& elems, size_t start, size_t count,
                                  u8 kind) {
     HPointer jsArr = alloc::allocArray(count);
@@ -261,8 +255,9 @@ static HPointer jsArrayFromSlice(std::vector<HPointer>& elems, size_t start, siz
     return jsArr;
 }
 
-// Allocates an elm/core Array `Node` with ctor `ctor` around the JsArray `child`, which is rooted
-// across the allocation. Ctor 0 is `SubTree` and 1 is `Leaf`, their order in elm/core's Array.elm.
+/// Returns a node of an elm/core `Array`'s tree, with the JsArray `child`. A GC point.
+///
+/// `ctor` is 0 for a `SubTree` and 1 for a `Leaf`, their order in elm/core's Array.elm.
 static HPointer makeArrayNode(u16 ctor, HPointer child) {
     size_t sz = (sizeof(Custom) + 1 * sizeof(Unboxable) + 7) & ~size_t{7};
     uint64_t roots[1];
@@ -275,18 +270,14 @@ static HPointer makeArrayNode(u16 ctor, HPointer child) {
     return Allocator::instance().wrap(node);
 }
 
-// Allocates an elm/core `Array` holding `elements` in order, with slot kind `elemKind` for its
-// leaves (as `jsArrayFromSlice` takes it).
-//
-// The result has the shape elm/core's `Array.fromList` gives the same elements, because elm/core's
-// Array functions read that shape: `Array_elm_builtin length startShift tree tail`. The tail holds the
-// last `len % 32` elements, and is empty when `len` is a multiple of 32. Every full run of 32
-// elements before it is a `Leaf`. While more than 32 nodes remain at a level they are grouped, 32 at
-// a time, into `SubTree` nodes, and the top level is a JsArray of at most 32 nodes. `startShift` is
-// `max 5 (5 * floor (log32 (treeLen - 1)))`, where treeLen is the number of elements in leaves.
-// Every JsArray built here holds at most 32 elements.
-//
-// `elements` must be rooted by the caller (with `rootBuffer`) and is not resized.
+/// Returns an elm/core `Array` of `elements`, in order, which must all be of slot kind `elemKind`. A GC point.
+///
+/// elm/core's Array functions expect the shape that `Array.fromList` gives, so this builds the same one. The Array is
+/// `Array_elm_builtin length startShift tree tail`. The tail holds the last `length % 32` elements. The others are in
+/// `Leaf` nodes of 32 elements each. While a level of the tree has more than 32 nodes, they are grouped into `SubTree`
+/// nodes, 32 to a node, and the last node may have fewer. `tree` is the JsArray of the nodes of the top level.
+/// `startShift` is the larger of 5 and `5 * floor (log32 (n - 1))`, where `n` is the number of elements in leaves,
+/// or 5 if there are none.
 static HPointer buildElmArrayFromElements(const alloc::RootedElems& elements, u8 elemKind) {
     constexpr size_t kBranch = 32;
     auto& allocator = Allocator::instance();
@@ -300,9 +291,8 @@ static HPointer buildElmArrayFromElements(const alloc::RootedElems& elements, u8
     HPointer tailJsArr = jsArrayFromValues(elements, tailStart, tailLen, elemKind);
     rs.pushStackRootRange(&tailJsArr, 1, 1);
 
-    // Each level's vector is rooted by a range record that points into its buffer, so it must stay in
-    // place until the function returns. Growing a std::deque at its end never moves the vectors
-    // already in it, as growing a std::vector of vectors could.
+    // Each level's vector is rooted by a record that points into its buffer, so it must stay where it is until the
+    // function returns. Adding a vector at the end of a std::deque does not move those already in it.
     std::deque<std::vector<HPointer>> levels;
 
     // Level 0: the Leaf nodes, in index order.
@@ -358,18 +348,17 @@ static HPointer buildElmArrayFromElements(const alloc::RootedElems& elements, u8
 // Value forms - construction
 //===----------------------------------------------------------------------===//
 
-// Returns JSON null, the null-cons word of `json::kNull`. Does not allocate.
+/// Returns JSON null. Not a GC point.
 static HPointer makeJsonNull() {
     return hpFromBits(json::nullWord());
 }
 
-// The number `val` as an Int Value. A GC point.
+/// Returns the Value of the Int `val`. A GC point.
 static HPointer makeJsonInt(i64 val) {
     return json::makeInt(val);
 }
 
-// The number `val` as a Float Value, or null for NaN, which JSON cannot hold (every Float-to-Value path goes
-// through `json::makeFloat`). A GC point.
+/// Returns the Value of the Float `val`, which is null if `val` is NaN. A GC point unless `val` is NaN.
 static HPointer jsonFloat(f64 val) {
     return json::makeFloat(val);
 }
@@ -377,8 +366,8 @@ static HPointer jsonFloat(f64 val) {
 using json::buildArrayForm;
 using json::buildObjectForm;
 
-// Allocates a Custom of ctor `ctor` with the `N` boxed fields `f`, rooted across the allocation: what
-// `alloc::custom` gives, without its vectors. A GC point.
+/// Returns a Custom with constructor index `ctor` and the boxed fields `f`. It is what `alloc::custom` gives, made
+/// without a `std::vector`. A GC point. `N` must be less than 64.
 template <size_t N>
 static HPointer customBoxed(u16 ctor, const HPointer (&f)[N]) {
     uint64_t roots[N];
@@ -397,24 +386,42 @@ static HPointer customBoxed(u16 ctor, const HPointer (&f)[N]) {
 
 namespace {
 
-// Builds Values from the lexer's events (JsonLex.hpp). Every value made so far sits on `vals`, one rooted
-// buffer; a container is allocated once, at its closing bracket, from the top of it. Object keys are
-// interned for the parse: each distinct key text is one String, and repeats are found by intern id.
+/// A `JsonLex` sink that builds the `Json.Value` it is told of on the Elm heap.
+///
+/// The calls must describe one value, in the order `JsonLex::Parser` sets out; nothing checks it. When they are done,
+/// `vals[0]` is the Value. The functions that return `bool` always return true, since this sink never refuses. Any
+/// `on` call but `onNull` and `onBool`, and any `end` call, may be a GC point.
+///
+/// Within one sink, keys with the same text are one String, and objects with the same keys in the same order usually
+/// share the array of their keys. A field lookup is then often a comparison of two words.
+///
+/// A sink holds roots, so it must be used and destroyed as `RootedSlots` describes.
 class HeapSink {
 public:
+    /// The values made so far that no finished container holds: for each open container, its children up to now.
     RootedSlots vals;
 
+    /// Creates a sink that has been told nothing.
     HeapSink() : vals(64), keyStrs(16) {}
 
+    /// Adds a null.
     bool onNull() { vals.push(makeJsonNull()); return true; }
+    /// Adds a Bool.
     bool onBool(bool b) { vals.push(b ? elmTrue() : elmFalse()); return true; }
+    /// Adds an Int.
     bool onInt(int64_t v) { vals.push(makeJsonInt(v)); return true; }
+    /// Adds a Float, or a null for NaN.
     bool onFloat(double v) { vals.push(jsonFloat(v)); return true; }
+    /// Adds a String with a copy of the text of `s`.
     bool onString(const JsonLex::Str& s) { vals.push(makeString(s)); return true; }
+    /// Sets the key of the member whose value comes next, copying the text of `s` if the key is new.
     bool onKey(const JsonLex::Str& s) { memberKeys.push_back(intern(s)); return true; }
+    /// Opens an array. The values that follow become its elements.
     bool beginArray() { open.push_back(Open{vals.size(), memberKeys.size()}); return true; }
+    /// Opens an object. The keys and values that follow become its members.
     bool beginObject() { open.push_back(Open{vals.size(), memberKeys.size()}); return true; }
 
+    /// Closes the innermost open container, which must be an array, and adds the array's Value.
     bool endArray() {
         const Open o = open.back();
         open.pop_back();
@@ -425,6 +432,10 @@ public:
         return true;
     }
 
+    /// Closes the innermost open container, which must be an object, and adds the object's Value.
+    ///
+    /// The members are put in JavaScript's order, and a repeated key keeps its last value (`json::jsMemberOrder`). A
+    /// `__proto__` key is kept like any other, as `JSON.parse` keeps it.
     bool endObject() {
         const Open o = open.back();
         open.pop_back();
@@ -434,7 +445,7 @@ public:
         for (size_t i = 0; i < n; ++i) indexBuf[i] = keyIndex[ids[i]];
         size_t m = n;
         idBuf.assign(ids, ids + n);
-        // A key seen twice in this object, or an array-index key, needs JavaScript's member order.
+        // Only a repeated key or an array-index key can make the order differ from that of the text.
         ++stamp;
         bool reorder = false;
         for (size_t i = 0; i < n && !reorder; ++i) {
@@ -450,8 +461,8 @@ public:
             vals.truncate(o.vals + m);
             for (size_t j = 0; j < m; ++j) idBuf[j] = ids[keyFrom[j]];
         }
-        // Objects of one parse with the same final keys share one keys array form (step 7.1.1), which nothing
-        // writes after it is made; a candidate is accepted on its id sequence, never on a word.
+        // A keys array can be shared because nothing writes to it once it is made. The hash only finds candidates:
+        // `findShape` compares the ids.
         const uint64_t h = hashIds(idBuf.data(), m);
         const int32_t shape = findShape(h, m);
         HPointer obj;
@@ -475,30 +486,38 @@ public:
     }
 
 private:
+    /// An array or object that has begun and not ended.
     struct Open {
-        size_t vals;
-        size_t keys;
+        size_t vals;  ///< The size of `vals` when it began.
+        size_t keys;  ///< The size of `memberKeys` when it began.
     };
-    std::vector<Open> open;
-    std::vector<uint32_t> memberKeys;  // the intern id of each member of the open objects
-    RootedSlots keyStrs;               // intern id -> its String
-    std::vector<uint64_t> keyIndex;    // intern id -> its array index, or json::kNoIndex
-    std::vector<uint64_t> keySeen;     // intern id -> the `stamp` of the last object that held it
-    uint64_t stamp = 0;
-    // Shapes (step 7.1.1): each recorded keys array form, its intern-id sequence, and the shapes by the
-    // sequence's hash. At most `kMaxShapes` are recorded, so a document of all-distinct objects costs no more.
-    static constexpr size_t kMaxShapes = 4096;
-    RootedSlots shapeKeys_{16};
-    std::vector<std::vector<uint32_t>> shapeIds_;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> shapeByHash_;
+    std::vector<Open> open;            // Innermost last.
 
+    // The keys. Each distinct text has an *intern id*, counted from 0, which is its index in `keyStrs`, `keyIndex`,
+    // `keySeen` and `spans`.
+    std::vector<uint32_t> memberKeys;  // The intern ids of the members of the open objects, outermost first.
+    RootedSlots keyStrs;               // The key's String.
+    std::vector<uint64_t> keyIndex;    // The key's array index, or `json::kNoIndex`.
+    std::vector<uint64_t> keySeen;     // The `stamp` of the last object found to have the key, or 0.
+    uint64_t stamp = 0;                // The number of objects ended so far.
+
+    // The shapes. A *shape* is the sequence of an object's keys, after ordering, as intern ids.
+    /// The most shapes that are recorded. An object whose shape is not recorded gets a keys array of its own, so a text
+    /// whose objects all differ does not make the record grow without limit.
+    static constexpr size_t kMaxShapes = 4096;
+    RootedSlots shapeKeys_{16};                                        // The array form of each shape's keys.
+    std::vector<std::vector<uint32_t>> shapeIds_;                      // Each shape's intern ids.
+    std::unordered_map<uint64_t, std::vector<uint32_t>> shapeByHash_;  // From `hashIds` to positions in the two above.
+
+    /// Returns a hash of the `m` intern ids at `ids`.
     static uint64_t hashIds(const uint32_t* ids, size_t m) {
         uint64_t h = 1469598103934665603ull;
         for (size_t i = 0; i < m; ++i) h = (h ^ ids[i]) * 1099511628211ull;
         return h ^ m;
     }
 
-    // The shape whose id sequence is `idBuf[0, m)`, or -1.
+    /// Returns the position of the recorded shape whose ids are the first `m` in `idBuf`, or -1 if there is none. `h`
+    /// must be their `hashIds`.
     int32_t findShape(uint64_t h, size_t m) const {
         auto it = shapeByHash_.find(h);
         if (it == shapeByHash_.end()) return -1;
@@ -508,19 +527,26 @@ private:
         }
         return -1;
     }
-    // The intern table: open addressing over (hash, id); each id's units are in `arena`.
+
+    // The intern table, which finds the id of a text. It is a hash table with open addressing. Its size is a power of
+    // 2, and it is at most half full between calls.
+    /// One entry of the intern table: a key's intern id with the hash of its text. The entry is free if `id` is
+    /// `UINT32_MAX`.
     struct Entry {
         uint64_t hash;
         uint32_t id;
     };
     std::vector<Entry> table = std::vector<Entry>(64, Entry{0, UINT32_MAX});
-    std::vector<uint16_t> arena;
-    std::vector<std::pair<uint32_t, uint32_t>> spans;  // id -> (offset, length) in `arena`
-    // Scratch for `endObject`.
+    std::vector<uint16_t> arena;                       // The UTF-16 units of all the keys, one after another.
+    std::vector<std::pair<uint32_t, uint32_t>> spans;  // Each key's offset in `arena`, and its length.
+
+    // Working storage for `endObject`, kept to save allocations. `tmp` is not rooted.
     std::vector<uint64_t> indexBuf;
     std::vector<uint32_t> idBuf, keyFrom, valueFrom;
     std::vector<HPointer> tmp;
 
+    /// Returns a hash of the `n` units at `u`. It depends only on their values, so a text gives the same hash as ASCII
+    /// bytes and as UTF-16 units.
     template <class Unit>
     static uint64_t hashUnits(const Unit* u, size_t n) {
         uint64_t h = 1469598103934665603ull;
@@ -528,6 +554,7 @@ private:
         return h ^ n;
     }
 
+    /// Returns whether the key with intern id `id` is the `n` units at `u`.
     template <class Unit>
     bool sameUnits(uint32_t id, const Unit* u, size_t n) const {
         const auto [off, len] = spans[id];
@@ -537,7 +564,8 @@ private:
         return true;
     }
 
-    // Finds the units `u` in the intern table: their id, or UINT32_MAX with `*slot` the free entry for them.
+    /// Returns the intern id of the `n` units at `u`, whose `hashUnits` is `h`. If they have none, returns `UINT32_MAX`
+    /// and sets `*slot` to the position in `table` of the free entry for them.
     template <class Unit>
     uint32_t probe(const Unit* u, size_t n, uint64_t h, size_t* slot) const {
         const size_t mask = table.size() - 1;
@@ -550,7 +578,9 @@ private:
         return UINT32_MAX;
     }
 
-    // Records the units `u` as a new key at the free entry `at`, its String still to be pushed on `keyStrs`.
+    /// Gives the `n` units at `u` the next intern id, which it returns. `h` is their hash and `at` the free entry that
+    /// `probe` found. The caller must then push the key's String on `keyStrs`, and call `rehash` if the table is more
+    /// than half full.
     template <class Unit>
     uint32_t insert(const Unit* u, size_t n, uint64_t h, size_t at) {
         const uint32_t id = static_cast<uint32_t>(spans.size());
@@ -563,6 +593,8 @@ private:
         return id;
     }
 
+    /// Returns the intern id of the key `s`, whose `n` units are at `u`. A new key gets an id and a String, which makes
+    /// the call a GC point.
     template <class Unit>
     uint32_t internUnits(const Unit* u, size_t n, const JsonLex::Str& s) {
         const uint64_t h = hashUnits(u, n);
@@ -576,9 +608,11 @@ private:
     }
 
 public:
-    // Interns the String `name` (any form) as the key String of its text, so that a key of the same text is that
-    // very object (step 7.1.2: a decoder's field names, so `field` matches by its `a == b` test). A name already
-    // interned is skipped. Allocates nothing on the Elm heap: `name` must be current.
+    /// Makes `name`, a String in any form, the String of every key with its text, unless that text has a String
+    /// already. Not a GC point. `name` must be current.
+    ///
+    /// It is meant for the names of the fields that a decoder will look up, given before the parse. A key is then the
+    /// same word as the name, and comparing the two is quick.
     void seed(HPointer name) {
         std::u16string u;
         if (void* p = json::stringObj(hpBits(name))) {
@@ -599,6 +633,7 @@ public:
 
 private:
 
+    /// Doubles the size of the intern table.
     void rehash() {
         std::vector<Entry> old;
         old.swap(table);
@@ -612,11 +647,14 @@ private:
         }
     }
 
+    /// Returns the intern id of the key `s`, giving it one if it is new. A GC point if it is.
     uint32_t intern(const JsonLex::Str& s) {
         return s.isBytes ? internUnits(s.bytes, s.len, s) : internUnits(s.units, s.len, s);
     }
 
-    // A String of the lexer's string: a UTF-8 leaf for ASCII bytes, UTF-16 otherwise; "" is Empty.
+    /// Returns an Elm String of the text of `s`: the Empty constant for no text, what
+    /// `StringOps::makeUtf8LeafFromBytes` gives for bytes, and otherwise a String of UTF-16 units. A GC point unless
+    /// the text is empty.
     static HPointer makeString(const JsonLex::Str& s) {
         if (s.len == 0) return emptyString();
         if (s.isBytes) return StringOps::makeUtf8LeafFromBytes(s.bytes, static_cast<u32>(s.len));
@@ -626,13 +664,18 @@ private:
     }
 };
 
-// The input of one parse, copied out of the Elm heap so that the lexer's pointers survive the parse's
-// allocations: bytes when every segment of the String is in a UTF-8 (ASCII) form, else UTF-16 units.
+/// The text of an Elm String, copied into C++ memory.
+///
+/// The parser keeps a pointer to its input, and a parse that builds Values may move the String, so the parser is given
+/// this copy. If `wide`, the text is the UTF-16 units in `units`; otherwise it is the ASCII bytes in `bytes`. The other
+/// vector is empty.
 struct ParseInput {
     std::vector<u8> bytes;
     std::vector<u16> units;
     bool wide = false;
 
+    /// Replaces the text with that of the String whose word is `strBits`. It is held as bytes if every segment of the
+    /// String is in a UTF-8 form. Not a GC point.
     void load(uint64_t strBits) {
         bytes.clear();
         units.clear();
@@ -652,23 +695,28 @@ struct ParseInput {
         }
     }
 
+    /// Frees each buffer that has room for more than 64 MiB. A smaller one is kept for the next text.
     void release() {
         if (bytes.capacity() > (size_t{64} << 20)) std::vector<u8>().swap(bytes);
         if (units.capacity() > (size_t{32} << 20)) std::vector<u16>().swap(units);
     }
 };
 
-// The JSON kernels' scratch, kept per thread, on the heap behind one thread_local pointer: a program loaded as a
-// shared library has little static TLS (test/scripts/check-static-tls.sh), and these objects take hundreds of bytes.
+/// The buffers and the cache that the functions of this file keep between calls, one set for each thread.
+///
+/// Only a pointer to the set is thread-local, because a program that is loaded as a shared library has little room for
+/// thread-local storage. The comments name the function that uses each group. Heap words left in these buffers are not
+/// roots.
 struct JsonScratch {
-    ParseInput parseInput;   // parseElmString
-    ParseInput tapeInput;    // tapeOfElmString
-    std::vector<uint64_t> keys, values, index;                 // finishObjectBuilder
-    std::vector<uint32_t> ids, idFirst, keyFrom, valueFrom;    // finishObjectBuilder
-    std::unordered_map<uint32_t, std::string> unencodable;     // unencodablePart
-    std::string encodeOut;                                     // Elm_Kernel_Json_encode
+    ParseInput parseInput;                                     // `parseElmString`
+    ParseInput tapeInput;                                      // `tapeOfElmString`
+    std::vector<uint64_t> keys, values, index;                 // `finishObjectBuilder`
+    std::vector<uint32_t> ids, idFirst, keyFrom, valueFrom;    // `finishObjectBuilder`
+    std::unordered_map<uint32_t, std::string> unencodable;     // `unencodablePart`: its result, by type id.
+    std::string encodeOut;                                     // The text that `Json.encode` writes.
 };
 
+/// Returns the calling thread's `JsonScratch`, made at the first call. The reference is valid until the thread ends.
 JsonScratch& scratch() {
     static thread_local std::unique_ptr<JsonScratch> s;
     if (!s) s = std::make_unique<JsonScratch>();
@@ -677,11 +725,12 @@ JsonScratch& scratch() {
 
 }  // namespace
 
-// Appends to `names` the words of the field names the decoder `decoder` reads, through its static tree
-// (step 7.1.2): `field` nodes and the decoders under `index`, `list`, `array`, `keyValuePairs`, `oneOf`,
-// `map1`-`map8` and `andThen` (its inner decoder; a callback's decoders are not known). `null`'s argument is a
-// value, not a decoder, and a Json.Auto node has none. At most 4,096 nodes and 1,024 names. Allocates nothing, so
-// the words stay current until the caller next allocates.
+/// Appends to `names` the words of the field names that `decoder` is known to look up. Not a GC point, so the words are
+/// current until the caller's next one.
+///
+/// It follows the decoders that `decoder` is made of. The decoder that an `andThen` callback will return is not known,
+/// and a Json.Auto decoder has no names here. The search stops at 4,096 decoders or 1,024 names, so names may be
+/// missing, and a name may be there more than once.
 static void collectFieldNames(HPointer decoder, std::vector<uint64_t>& names) {
     std::vector<uint64_t> todo{hpBits(decoder)}, seen;
     while (!todo.empty() && seen.size() < 4096 && names.size() < 1024) {
@@ -718,9 +767,10 @@ static void collectFieldNames(HPointer decoder, std::vector<uint64_t>& names) {
     }
 }
 
-// Parses the Elm String word `strBits` into a Value, its keys seeded with the String words `seeds` (current:
-// read with no allocation since). Returns true with the Value in `out`, or false with the parser's message in
-// `error`. A GC point.
+/// Parses the text of the String whose word is `strBits` and returns whether it is valid JSON. If so, sets `out` to its
+/// Value, which is not rooted; otherwise sets `error` to the parser's message. A GC point.
+///
+/// `seeds` are the words of Strings to use for the keys with the same text (`HeapSink::seed`). They must be current.
 static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error,
                            const std::vector<uint64_t>& seeds = {}) {
     ParseInput& input = scratch().parseInput;
@@ -736,7 +786,7 @@ static bool parseElmString(uint64_t strBits, HPointer& out, std::string& error,
     return true;
 }
 
-// Parses `n` bytes of host UTF-8 into a Value, as `parseElmString` does. A GC point.
+/// Parses the `n` bytes of UTF-8 at `text` as `parseElmString` parses a String. A GC point.
 static bool parseUtf8(const char* text, size_t n, HPointer& out, std::string& error,
                       const std::vector<uint64_t>& seeds = {}) {
     HeapSink sink;
@@ -751,11 +801,10 @@ static bool parseUtf8(const char* text, size_t n, HPointer& out, std::string& er
 // Json.Encode builders
 //===----------------------------------------------------------------------===//
 
-// Finishes the array builder `b` (a chain of `json::kEncArrayCell`s, newest first, ending in
-// `json::kEncArrayEnd`) into an array Value. A GC point.
+/// Returns the array Value for `b`, the newest of a chain of array builder cells (JsonValue.hpp). A GC point.
 static HPointer finishArrayBuilder(HPointer b) {
     RootedSlots s;
-    // Nothing allocates on the Elm heap while the cells are read.
+    // Not a GC point until every cell has been read, so the raw pointers stay good.
     for (const Custom* c = static_cast<const Custom*>(Allocator::resolveFast(b)); c->ctor == json::kEncArrayCell;
          c = static_cast<const Custom*>(Allocator::resolveFast(c->values[1].p))) {
         s.push(c->values[0].p);
@@ -765,7 +814,7 @@ static HPointer finishArrayBuilder(HPointer b) {
     return buildArrayForm(s, 0, n);
 }
 
-// Returns whether the String word `bits` is "__proto__". Does not allocate.
+/// Returns whether the String whose word is `bits` is "__proto__". Not a GC point.
 static bool isProtoKey(uint64_t bits) {
     static constexpr char kProto[] = "__proto__";
     void* p = json::stringObj(bits);
@@ -783,12 +832,13 @@ static bool isProtoKey(uint64_t bits) {
     return same;
 }
 
-// Finishes the object builder `b` (a chain of `json::kEncObjectCell`s, newest first, ending in
-// `json::kEncObjectEnd`) into an object Value in JavaScript's member order. A `__proto__` field is dropped,
-// as elm/json's `object[key] = value` assigns it to the object's prototype in JavaScript (the parser keeps
-// one, as JSON.parse does). A GC point.
+/// Returns the object Value for `b`, the newest of a chain of object builder cells (JsonValue.hpp). A GC point.
+///
+/// The members are in JavaScript's order, and a repeated key has its last value. A member named `__proto__` is dropped,
+/// because elm/json's JavaScript assigns each member with `object[key] = value`, which for that key does not make a
+/// member. The parser keeps such a member.
 static HPointer finishObjectBuilder(HPointer b) {
-    // Scratch kept per thread (this never re-enters itself: it calls no Elm code).
+    // This calls no Elm code, so no second call can use the buffers before it is done with them.
     JsonScratch& sc = scratch();
     std::vector<uint64_t>& keys = sc.keys;
     std::vector<uint64_t>& values = sc.values;
@@ -808,11 +858,11 @@ static HPointer finishObjectBuilder(HPointer b) {
     std::reverse(keys.begin(), keys.end());
     std::reverse(values.begin(), values.end());
     const size_t n = keys.size();
-    // Key ids by content (equal keys, equal ids) and array indices; nothing allocates on the Elm heap. A small
-    // object compares its keys pairwise; a large one groups them by a content hash first.
+    // Give equal keys equal ids. A small object compares its keys with each other; a larger one first groups them by
+    // hash. Nothing up to the filling of `s` is a GC point, so the words in `keys` and `values` stay current.
     ids.resize(n);
     index.resize(n);
-    idFirst.clear();  // id -> a pair holding that key
+    idFirst.clear();  // The pair where each id's key was first seen.
     bool repeat = false, anyIndex = false;
     uint32_t nextId = 0;
     std::unordered_map<uint64_t, std::vector<uint32_t>> byHash;
@@ -844,7 +894,6 @@ static HPointer finishObjectBuilder(HPointer b) {
     RootedSlots s(2 * m + 2);
     for (size_t j = 0; j < m; ++j) s.push(hpFromBits(values[reordered ? valueFrom[j] : j]));
     for (size_t j = 0; j < m; ++j) s.push(hpFromBits(keys[reordered ? keyFrom[j] : j]));
-    // `s` holds the words now; the scratch keeps none past the call.
     keys.clear();
     values.clear();
     return buildObjectForm(s, 0, m);
@@ -854,19 +903,17 @@ static HPointer finishObjectBuilder(HPointer b) {
 // Decoder Creation Helpers
 //===----------------------------------------------------------------------===//
 
-// Returns the decoder with no arguments for `ctor`, the null-cons constant for that ctor. Does not
-// allocate.
+/// Returns the decoder without fields whose index is `ctor`, a null-cons constant. Not a GC point.
 static uint64_t makeDecoder0(u16 ctor) {
     return nullConsWordFor(ctor);
 }
 
-// Writes to `slot` the form the decoded value `v` takes in a heap field, and returns that slot's kind
-// (0 boxed, 1 Int, 2 Float, 3 Char). A boxed Int, Float or Char gives its number and kind; anything
-// else gives `v` itself and kind 0. Does not allocate.
-//
-// Compiled code reads a list head or tuple field of type Int, Float or Char as an unboxed number. A
-// decoded value carries its kind (`getOkSlot`); this is the fallback for one that still arrives boxed,
-// such as the result of a callback applied past its stage arity, whose kind is read off the value.
+/// Writes to `slot` the value `v` as a heap field must hold it, and returns the slot kind. A boxed Int, Float or Char
+/// gives its raw value and kind 1, 2 or 3. Anything else gives `v` and kind 0. Not a GC point.
+///
+/// Compiled code reads a field, list head or tuple member of type Int, Float or Char as raw bits. A decoded value
+/// normally has its kind already, and this is for one that arrives boxed. Such boxes exist only where BoxPolicy.hpp
+/// permits them.
 static u8 decodedSlot(Allocator& allocator, HPointer v, Unboxable& slot) {
     slot.p = v;
     if (isEmbeddedConstant(v)) return 0;
@@ -886,7 +933,7 @@ static u8 decodedSlot(Allocator& allocator, HPointer v, Unboxable& slot) {
     }
 }
 
-// Allocates a decoder with ctor `ctor` and the one boxed argument `arg`, rooted across the allocation.
+/// Returns a decoder with index `ctor` and the one field `arg`, a word. A GC point.
 static uint64_t makeDecoder1(u16 ctor, uint64_t arg) {
     HPointer payload = Export::decode(arg);
     size_t size = sizeof(Custom) + sizeof(Unboxable);
@@ -903,14 +950,12 @@ static uint64_t makeDecoder1(u16 ctor, uint64_t arg) {
     return Export::encode(Allocator::instance().wrap(dec));
 }
 
-// Allocates a decoder with ctor `ctor` and the one argument `arg`, of slot kind `kind` (1 to 3: a raw Int,
-// Float or Char; G3). Nothing needs rooting.
+/// Returns a decoder with index `ctor` and the one field `arg`, of slot kind `kind`. A GC point.
 static uint64_t makeDecoder1Kinded(u16 ctor, Unboxable arg, u8 kind) {
     return Export::encode(alloc::custom1(ctor, arg, static_cast<u8>(kind & 0x3)));
 }
 
-// Allocates a decoder with ctor `ctor` and the two boxed arguments `arg1` and `arg2`, in that order,
-// both rooted across the allocation.
+/// Returns a decoder with index `ctor` and the fields `arg1` and `arg2`, both words. A GC point.
 static uint64_t makeDecoder2(u16 ctor, uint64_t arg1, uint64_t arg2) {
     HPointer p0 = Export::decode(arg1);
     HPointer p1 = Export::decode(arg2);
@@ -931,8 +976,8 @@ static uint64_t makeDecoder2(u16 ctor, uint64_t arg1, uint64_t arg2) {
     return Export::encode(Allocator::instance().wrap(dec));
 }
 
-// Allocates a decoder with ctor `ctor`, the unboxed Int `arg1` in slot 0 and the boxed `arg2` in slot
-// 1, which is rooted across the allocation.
+/// Returns a decoder with index `ctor`, whose first field is the raw Int `arg1` and whose second is the word `arg2`. A
+/// GC point.
 static uint64_t makeDecoder2ip(u16 ctor, int64_t arg1, uint64_t arg2) {
     HPointer p1 = Export::decode(arg2);
     size_t size = sizeof(Custom) + 2 * sizeof(Unboxable);
@@ -951,17 +996,15 @@ static uint64_t makeDecoder2ip(u16 ctor, int64_t arg1, uint64_t arg2) {
     return Export::encode(Allocator::instance().wrap(dec));
 }
 
-// Writes the payload of the `Ok` word `result` to `v` and returns its slot kind; a boxed Int, Float or Char
-// payload is given its primitive kind (`decodedSlot`), so every decoded value is canonical (G1, G3). A
-// boxed `v` is an unrooted handle. Does not allocate.
+/// Writes the payload of `result`, which must be the word of an `Ok`, to `v` as a heap field must hold it, and returns
+/// its slot kind: a boxed Int, Float or Char is made raw (`decodedSlot`). A boxed `v` is not rooted. Not a GC point.
 static u8 okSlotCanonical(Allocator& allocator, uint64_t result, Unboxable& v) {
     u8 kind = getOkSlot(result, v);
     if (kind == 0) kind = decodedSlot(allocator, v.p, v);
     return kind;
 }
 
-// Returns `Ok` of the one argument of the decoder `decoder` (`succeed`'s value, `null`'s fallback), with
-// the kind its slot was built with (`makeDecoder1Kinded`), or a boxed one's primitive kind. A GC point.
+/// Returns `Ok` of the first field of `decoder`, which must be a `DEC_SUCCEED` or `DEC_NULL`. A GC point.
 static uint64_t okFromDecoderSlot(Allocator& allocator, Custom* decoder) {
     Unboxable v = decoder->values[0];
     u8 kind = static_cast<u8>(decoder->unboxed & 0x3);
@@ -969,12 +1012,15 @@ static uint64_t okFromDecoderSlot(Allocator& allocator, Custom* decoder) {
     return makeOkKinded(v, kind);
 }
 
-// Applies the decoder callback `callbackHP` to the values in `vals`, each passed in its own kind (an Int,
-// Float or Char raw), writes the result to `out` and returns its slot kind (G3). A callback the call
-// saturates is asked for its result in the kind its closure returns, which is its Elm type's (G2); any
-// other result, and every result when `boxedResult` is set (an `andThen` callback returns a decoder), is
-// taken boxed, and a boxed Int, Float or Char is then given its primitive kind. `callbackHP` must be rooted
-// by the caller. A GC point.
+/// Calls the Elm function `callbackHP` with the arguments `vals`, at most 8, each passed in its own slot kind. Writes
+/// the result to `out` and returns its slot kind. A GC point, and a boxed `out` is not rooted. `callbackHP` must be
+/// current.
+///
+/// If `boxedResult`, the result must be of a type that is always boxed, as a decoder is, and the kind is 0. Otherwise
+/// the result is asked for in the kind that the closure returns, if `vals` are exactly the arguments it still needs. If
+/// they are fewer, the result is a closure, which is boxed. If they are more, the closure does not say what the last
+/// call will return, so the result is asked for boxed. If it is an Int, Float or Char, making the box aborts the
+/// process unless boxes are permitted (BoxPolicy.hpp), and a permitted box is then made raw (`decodedSlot`).
 static u8 applyDecoderCallback(HPointer callbackHP, const alloc::RootedElems& vals, bool boxedResult,
                                Unboxable& out) {
     auto& allocator = Allocator::instance();
@@ -1031,18 +1077,22 @@ static u8 applyDecoderCallback(HPointer callbackHP, const alloc::RootedElems& va
 }
 
 //===----------------------------------------------------------------------===//
-// Json.Auto decoding (eco/system's Json.Auto.decoder, a `json::kDecAuto` node)
+// Json.Auto decoding (eco/experimental's Json.Auto.decoder, a `json::kDecAuto` node)
 //===----------------------------------------------------------------------===//
 //
-// A decoder at type T (plans/json-value-native-representation.md steps 5-6). A JSON view of T itself gives
-// its value back at once. Any other Value (parsed, built, a view of another type) is read through the
-// Json.Auto mapping (runtime JsonMapping.hpp) into an off-heap tape, and T is built from the tape with the
-// Dynamic builder (runtime DynamicBuilder.hpp) by the mapping's inverse; the tape holds no heap words, so the
-// builder's allocations move nothing it reads. Errors are Json.Decode errors with their field and index path.
+// A Json.Auto decoder decodes JSON to a value of a type that it knows by its type id. If the Value is a JSON view of
+// that very type, the typed value in it is the answer. If the type is Json.Value, the Value is. For any other type that
+// can be decoded, the JSON is first put on a tape, and the typed value is then built from the tape with the builder in
+// DynamicBuilder.hpp. The tape holds no heap words, so the builder can allocate while the tape is read.
+//
+// The mapping between types and JSON is the one JsonMapping.hpp defines, here in the other direction, except for a
+// `Hash.Hashed` (`AutoDecode`). The two must be kept in agreement by hand. An error is a `Json.Decode.Error`, with the
+// path to the part that failed.
 
 namespace {
 
-// The UTF-8 text (WTF-8 for a lone surrogate) of a mapping string.
+/// Returns the text of `s` as UTF-8, a lone surrogate being written as the three bytes of its unit value (WTF-8). Not a
+/// GC point.
 std::string utf8OfStr(const json::Str& s) {
     if (s.form == json::Str::Form::Word) return elmStringToStd(s.word);
     if (s.form == json::Str::Form::Utf8) return std::string(s.utf8, s.len);
@@ -1062,7 +1112,7 @@ std::string utf8OfStr(const json::Str& s) {
             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
     }
-    // A surrogate pair was written as two three-byte sequences; join it.
+    // Each unit was written by itself, so a surrogate pair is now two sequences of three bytes. Join them into one.
     std::string joined;
     for (size_t i = 0; i < out.size();) {
         const auto b = [&](size_t k) { return static_cast<unsigned char>(out[k]); };
@@ -1084,7 +1134,7 @@ std::string utf8OfStr(const json::Str& s) {
     return joined;
 }
 
-// The UTF-16 units of WTF-8 text.
+/// Returns the UTF-16 units of `s`, which must be UTF-8 or WTF-8; nothing checks it.
 std::u16string unitsOfUtf8(const std::string& s) {
     std::u16string u;
     const auto* p = reinterpret_cast<const unsigned char*>(s.data());
@@ -1112,17 +1162,20 @@ std::u16string unitsOfUtf8(const std::string& s) {
     return u;
 }
 
-// A String of WTF-8 text (a tape's string, which keeps a lone surrogate as its three bytes). A GC point.
+/// Returns an Elm String of `text`, which is UTF-8 or WTF-8, as the strings of a tape are. A GC point unless `text` is
+/// empty.
 HPointer stringOfWtf8(const std::string& text) {
     for (unsigned char c : text)
         if (c >= 0x80) return allocString(unitsOfUtf8(text));
     return allocElmString(text);
 }
 
-// Fills the tape builder `b` with the JSON of the node `root`, read through the mapping. Allocates nothing on
-// the Elm heap.
+/// Fills the document of `b` with the JSON of `root`, as `json::Cursor` reads it. A word that is no Value becomes a
+/// null. Not a GC point. `root` must be current, and the document empty.
 void emitTape(const json::Node& root, JsonTape::Document::Builder& b) {
+    /// An array or object being written, with the position among its children.
     struct Frame {
+        /// Starts at the first child of `n`, which must be an array or object.
         explicit Frame(const json::Node& n) : cursor(n), obj(n.kind == json::NodeKind::Object) {}
         json::Cursor cursor;
         bool obj;
@@ -1164,14 +1217,16 @@ void emitTape(const json::Node& root, JsonTape::Document::Builder& b) {
     }
 }
 
-// The Value of tape node `root`, built with the parser's heap sink. A GC point.
+/// Returns the Value of the node `root` of `d`, which must not be a member node. A GC point.
 HPointer valueOfTape(const JsonTape::Document& d, uint32_t root) {
     HeapSink sink;
+    /// An array or object being read. `next` is its next child, or `JsonTape::kNone`.
     struct Frame {
         uint32_t next;
         bool obj;
     };
     std::vector<Frame> stack;
+    // The result points into `u`, which must outlive it.
     auto str = [](const std::u16string& u) {
         JsonLex::Str s;
         s.isBytes = false;
@@ -1225,14 +1280,20 @@ HPointer valueOfTape(const JsonTape::Document& d, uint32_t root) {
     }
 }
 
+/// Returns whether `type` is the id of the primitive type `k`.
 bool isPrimType(uint32_t type, EcoPrimKind k) {
     if (!tg::valid(type)) return false;
     const EcoTypeInfo& t = tg::info(type);
     return t.kind == EcoTypeKind::Primitive && t.data.primitive.prim_kind == k;
 }
 
-// The text of the first part of the type `type` that has no JSON (a function, a kernel type, Dynamic,
-// Witness, Type, Bytes), or "" when every part has one (decision O4). Kept per thread.
+/// Returns the name of a part of the type `type` that is of a kind without JSON, or "" if it finds none. The parts are
+/// the type itself and the types that its values can contain.
+///
+/// Functions, Bytes, Dynamic, Witness, Type, type variables and the types that `tg::isOpaque` gives have none. Any
+/// other custom type that the type graph lists no constructors for is not found, though the mapping has no JSON for it
+/// either. A Json.Value is taken to have JSON, whatever it holds and wherever it is. Results are kept for the life of
+/// the thread, by type id, and registering another type graph does not discard them.
 std::string unencodablePart(uint32_t type) {
     std::unordered_map<uint32_t, std::string>& cache = scratch().unencodable;
     if (auto it = cache.find(type); it != cache.end()) return it->second;
@@ -1293,14 +1354,28 @@ std::string unencodablePart(uint32_t type) {
     return found;
 }
 
-// Builds a value of a type from a tape, by the inverse of the Json.Auto mapping.
+/// One decoding of a tape to a value of a given type, by the inverse of the mapping in JsonMapping.hpp.
+///
+/// A `Hash.Hashed` is an exception. It is decoded as an ordinary custom type, from an object with a "tag", and not from
+/// the JSON that the mapping writes for it.
+///
+/// It keeps a reference to the document, which must outlive it and not change. It is for one call of `run`. It holds
+/// roots, so it must be used and destroyed as `RootedSlots` describes.
+///
+/// It accepts more JSON than the mapping writes. A record may lack a field whose type is a Maybe, which is then
+/// `Nothing`. Members that the type does not call for, and elements beyond those of a tuple, of a constructor's fields
+/// or of a Dict's pair, are ignored. An Int may be written as a whole number with a fraction or exponent.
+///
+/// Decoding works through a stack of steps instead of recursing.
 class AutoDecode {
 public:
+    /// Prepares to decode parts of `d`, to which it keeps a reference.
     explicit AutoDecode(const JsonTape::Document& d) : d_(d) {}
 
-    // Builds the type `type` from tape node `root`. Returns true with the value in `*out` in its own kind (an Int,
-    // Float or Char root raw, never boxed: plans/primitive-boxing-elimination.md step 8), or false with
-    // `expecting`, `failNode` and `path` set.
+    /// Decodes node `root` to the type `type` and returns whether it could. A GC point.
+    ///
+    /// On success the value is in `*out`, which is not rooted, and an Int, Float or Char is raw. On failure `*out`
+    /// means nothing, and `path`, `expecting` and `failNode` describe the failure.
     bool run(uint32_t root, uint32_t type, tg::Slot* out) {
         ops_.push_back(Op{OpKind::Decode, root, type, {}, 0});
         while (!ops_.empty()) {
@@ -1325,21 +1400,28 @@ public:
         return true;
     }
 
-    // One level of the path to a failure. `name` points into the tape, the type table or a literal, all of
-    // which outlive the decode.
+    /// One level of the path to a failure: the member `name` of an object if `field`, and otherwise element `index` of
+    /// an array. `name` refers to text of the tape, the type graph or a string literal.
     struct Step {
         bool field;
         std::string_view name;
         int64_t index;
     };
-    std::vector<Step> path;
-    std::string expecting;
+    std::vector<Step> path;  ///< Where `failNode` is, from the outermost level in.
+    std::string expecting;   ///< What the failing node should have been, to follow "Expecting ".
     uint32_t failNode = 0;
 
 private:
+    /// The kinds of step.
+    ///
+    /// `Decode` decodes `node` to `type`. `End` ends the builder's innermost container. `Select` chooses the record
+    /// field in slot `index` for the value that comes next. `Nothing` gives `Nothing` of the Maybe type `type`.
+    /// `PutKey` gives the String `text` as the key of a Dict. The others keep `path` at the node being decoded: `Field`
+    /// adds the member `text`, `Index` adds the element `index`, and `Pop` removes the last level.
     enum class OpKind : uint8_t { Decode, End, Select, Nothing, PutKey, Field, Index, Pop };
-    // `text` (a key or field name) points into the tape or the type table, which outlive the decode; `index` is
-    // an element index, or for `Select` the field's slot.
+    /// A step to be done. `node` is also the node to blame if the builder refuses the step. The other members mean
+    /// something only for the kinds that name them. `text` refers to text of the tape, the type graph or a string
+    /// literal.
     struct Op {
         OpKind kind;
         uint32_t node;
@@ -1348,33 +1430,43 @@ private:
         int64_t index;
     };
 
-    const JsonTape::Document& d_;
+    const JsonTape::Document& d_;  // The caller's. It must outlive this object.
     dyn::Builder b_;
-    std::vector<Op> ops_;
+    std::vector<Op> ops_;          // The steps still to be done. The last is done next.
 
+    /// Records that `node` should have been `what`, and returns false.
     bool fail(uint32_t node, std::string what) {
         expecting = std::move(what);
         failNode = node;
         return false;
     }
+    /// Records at `node` that the builder refused a call, with its reason, and returns false.
     bool builderFailed(uint32_t node) { return fail(node, "a value Json.Auto can build: " + b_.error()); }
 
+    /// Adds a step, to be done before all those already waiting.
     void push(OpKind k, uint32_t node = 0, uint32_t type = 0, std::string_view text = {}, int64_t index = 0) {
         ops_.push_back(Op{k, node, type, text, index});
     }
-    // Queues the decoding of `node` at `type` as element `i`, to run after the ops queued before it.
+    /// Adds the steps that decode `node` to `type` as element `i` of an array. They are done before all those already
+    /// waiting.
     void element(uint32_t node, uint32_t type, int64_t i) {
         push(OpKind::Pop);
         push(OpKind::Decode, node, type);
         push(OpKind::Index, 0, 0, {}, i);
     }
-    // Queues the elements of the array node `arr` at `elem`, in order.
+    /// Adds the steps that decode the first `count` elements of `arr` to `elem`, or all if it has fewer, first to last.
+    /// They are done before all those already waiting.
     void elements(const JsonTape::Node& arr, uint32_t elem, uint32_t count) {
         std::vector<uint32_t> kids;
         for (uint32_t c = arr.first; c != JsonTape::kNone && kids.size() < count; c = d_.at(c).next) kids.push_back(c);
         for (size_t i = kids.size(); i-- > 0;) element(kids[i], elem, static_cast<int64_t>(i));
     }
 
+    /// Decodes `node` to `type`, and returns false if it has recorded a failure. A GC point.
+    ///
+    /// A Json.Value, a value of a primitive type, a `Nothing` and a constructor without fields are given to the builder
+    /// at once. For any other value, this begins it in the builder and adds the steps for its parts, so a true result
+    /// does not mean that the parts are good.
     bool decode(uint32_t node, uint32_t type) {
         const JsonTape::Node& n = d_.at(node);
         if (!tg::valid(type)) return fail(node, "a value of a known type");
@@ -1455,9 +1547,9 @@ private:
                 const char* name = tg::fieldName(t.data.record.first_field + slot);
                 fields[k] = F{name ? name : "", slot, tg::fieldType(t.data.record.first_field + slot), JsonTape::kNone};
             }
-            // The members in field-name order, one after the other (as Json.Auto.encode writes them), are matched
-            // with one compare each (step 7.1.4). The probe is trusted only when it matches every field and the
-            // object has no other member, so a repeated key (whose last value counts) cannot be missed.
+            // Json.Auto writes the members in field-name order, so first compare them with the fields one to one. That
+            // is used only if all match and there is no other member: a repeated key, of which the last value counts,
+            // would otherwise be missed.
             bool probed = n.count == nf;
             uint32_t m = n.first;
             for (uint32_t k = 0; probed && k < nf; ++k) {
@@ -1500,6 +1592,8 @@ private:
         return fail(node, "a value of a type Json.Auto can decode");
     }
 
+    /// Does what `decode` does for a type of the kinds `Custom`, `Wrapper`, `Nullable` and `Tagged`, which include
+    /// Maybe, Dict, Set and Array. `n`, `t` and `bi` must be the node, the type's description and its builtin.
     bool decodeCustom(uint32_t node, const JsonTape::Node& n, uint32_t type, const EcoTypeInfo& t, EcoBuiltin bi) {
         if (bi == EcoBuiltin::Maybe) {
             const uint32_t payload = json::maybePayloadType(type);
@@ -1567,7 +1661,7 @@ private:
             elements(n, tg::arrayElemType(type), n.count);
             return true;
         }
-        // Any other custom type: {"tag": name} and its "contents" (decision O1).
+        // Any other custom type is {"tag": name}, with a member "contents" if the constructor has fields.
         if (n.type != JsonTape::Type::Object) return fail(node, "an OBJECT with a field named `tag`");
         const uint32_t tagNode = d_.member(n, "tag");
         if (tagNode == JsonTape::kNone || d_.at(tagNode).type != JsonTape::Type::String)
@@ -1616,7 +1710,9 @@ private:
 
 }  // namespace
 
-// Builds the type `typeId` from the tape `doc` (node 0) and returns the `Result`. A GC point.
+/// Decodes the whole of `doc` to the type `typeId` and returns the `Result`. A GC point.
+///
+/// An error is a `Failure` holding the part that failed, inside a `Field` or `Index` for each level of the path to it.
 static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
     AutoDecode ad(doc);
     tg::Slot out{};
@@ -1627,7 +1723,6 @@ static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
                                       : decodedSlot(Allocator::instance(), slot.p, slot);
         return makeOkKinded(slot, kind);
     }
-    // Failure at the failing node, wrapped in its path from the inside out.
     HPointer failed = valueOfTape(doc, ad.failNode);
     HPointer result = hpFromBits(makeFailure("Expecting " + ad.expecting, failed));
     StackRootGuard resultRoot(&result);
@@ -1643,11 +1738,13 @@ static uint64_t decodeAutoTape(uint32_t typeId, const JsonTape::Document& doc) {
     return hpBits(result);
 }
 
-// Runs the Json.Auto decoder at the type `typeId` on the Value `valueHP`. A GC point.
+/// Returns the `Result` of the Json.Auto decoder for the type `typeId` on the Value `valueHP`. A GC point. If
+/// `unencodablePart` finds a part of the type, the result is an `Err` that names it, unless `valueHP` is a view of the
+/// type itself.
 static uint64_t decodeAuto(uint32_t typeId, HPointer valueHP) {
     StackRootGuard valueRoot(&valueHP);
     const Custom* c = nullptr;
-    // A view of the type itself: its value, at once (plans/json-value-native-representation.md step 5.6).
+    // A view of the type itself holds the answer.
     if (json::classify(hpBits(valueHP), &c) == json::Kind::View && static_cast<uint32_t>(c->values[0].i) == typeId)
         return makeOk(c->values[1].p);
     const std::string part = unencodablePart(typeId);
@@ -1669,46 +1766,59 @@ static uint64_t decodeAuto(uint32_t typeId, HPointer valueHP) {
 // Decoder Execution
 //===----------------------------------------------------------------------===//
 
-// The field cache of one call of the interpreter (step 7.1.3): for a `field` decoder node, the keys array form it
-// last searched and the index it found there. Objects of one parse with the same keys share their keys array
-// (step 7.1.1), so a list of rows looks each field up once. Owned by `Json.run` and `Json.runOnString` on their
-// stacks, so it is C++ memory dropped when they return (no heap object is ever
-// written); a callback that runs a decoder again installs its own. Its words are rooted in one record, so a
-// collection moves them together with the objects; a hit needs both words equal, which means the same objects
-// (FORBID_HEAP_005: unequal words prove nothing, so a miss falls back to the search).
+/// The field cache of one call of `Json.run` or `Json.runOnString`: where its `field` decoders last found their names.
+///
+/// Objects of one parse with the same keys in the same order usually share the array of their keys, and records of one
+/// type have the same fields. A decoder that is run on many of them therefore often needs to search only once. An entry
+/// says at which index a decoder found its name in an array of keys, or in the fields of a record type.
+///
+/// Decoders and arrays of keys are compared as words. Equal words are the same object. Different words may be equal
+/// values, so a miss means only that the caller must search.
+///
+/// An object makes itself `current` for the thread and puts the previous one back when destroyed, so a run started by
+/// an Elm callback does not use the outer run's cache. It holds roots, so it must be used and destroyed as
+/// `RootedSlots` describes. It cannot be copied.
 struct DecodeCtx {
+    /// The number of entries of each of the two kinds. When all are used, the oldest is replaced.
     static constexpr uint32_t kEntries = 32;
+    /// The thread's innermost cache, or null if there is none. It is on the stack of the call that made it.
     static thread_local DecodeCtx* current;
 
-    RootedSlots words;  // reserves nothing until a field is cached: a call that reads no field costs no malloc
+    // Entries for plain objects
+    RootedSlots words;  ///< Two for each entry: the decoder, and the array form of the keys. No C++ memory until used.
     uint32_t index[kEntries] = {};
-    uint32_t count = 0, next = 0;
-    DecodeCtx* saved;
+    uint32_t count = 0, next = 0;  ///< The entries in use, and the one to replace next once all are.
+    DecodeCtx* saved;  ///< The `current` to put back, which outlives this object, or null.
 
+    /// Creates an empty cache and makes it `current`.
     DecodeCtx() : saved(current) { current = this; }
     ~DecodeCtx() { current = saved; }
     DecodeCtx(const DecodeCtx&) = delete;
     DecodeCtx& operator=(const DecodeCtx&) = delete;
 
-    // The index the node `node` found in the keys array `keys`, or UINT32_MAX.
+    /// Returns the index at which the decoder `node` found its name in the keys `keys`, an array form, or `UINT32_MAX`
+    /// if the cache has no entry for the two words.
     uint32_t find(uint64_t node, uint64_t keys) const {
         for (uint32_t e = 0; e < count; ++e)
             if (hpBits(words[2 * e]) == node && hpBits(words[2 * e + 1]) == keys) return index[e];
         return UINT32_MAX;
     }
 
-    // The same for a JSON view's record (step 7.3): the slot, in field-name order, that the `field` node `node`
-    // found in a record of the type `type`. Type ids are not heap words, so they are kept apart from `words`.
-    RootedSlots typedWords;
+    // Entries for records in JSON views. Type ids are not heap words, so they are kept apart from the roots.
+    RootedSlots typedWords;  ///< The decoder of each entry.
     uint32_t typedType[kEntries] = {}, typedIndex[kEntries] = {};
-    uint32_t typedCount = 0, typedNext = 0;
+    uint32_t typedCount = 0, typedNext = 0;  ///< As `count` and `next`.
 
+    /// Returns the position, in field-name order, at which the decoder `node` found its name among the fields of the
+    /// record type `type`, or `UINT32_MAX` if the cache has no entry for the two.
     uint32_t findTyped(uint64_t node, uint32_t type) const {
         for (uint32_t e = 0; e < typedCount; ++e)
             if (typedType[e] == type && hpBits(typedWords[e]) == node) return typedIndex[e];
         return UINT32_MAX;
     }
 
+    /// Records that the decoder `node` found its name at position `k`, in field-name order, of the record type `type`.
+    /// Not a GC point.
     void storeTyped(uint64_t node, uint32_t type, uint32_t k) {
         uint32_t e;
         if (typedCount < kEntries) {
@@ -1723,7 +1833,7 @@ struct DecodeCtx {
         typedIndex[e] = k;
     }
 
-    // Records that `node` found its key at `i` in `keys`, replacing the oldest entry once all are used.
+    /// Records that the decoder `node` found its name at index `i` of the keys `keys`, an array form. Not a GC point.
     void store(uint64_t node, uint64_t keys, uint32_t i) {
         uint32_t e;
         if (count < kEntries) {
@@ -1742,15 +1852,19 @@ struct DecodeCtx {
 
 thread_local DecodeCtx* DecodeCtx::current = nullptr;
 
+// Defined below, with its comment. It and the functions before it call each other.
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
 
-// elm/json decodes a list, an array or an object's values from the first to the last and reports
-// the first that fails, wrapped in `Index` or `Field`. The list and key-value decoders below decode
-// from the last, so on a failure they decode again from the front with these two, which return that
-// error. Decoders are pure, so the same element fails again; only the error path pays for the rescan.
+// elm/json decodes the elements of an array and the members of an object from the first to the last, and reports the
+// first failure. For plain arrays and objects, `list` and `keyValuePairs` below decode from the last, which suits
+// building a list. After a failure they call one of the next two functions, which decode again from the front to find
+// the error to report. That relies on the decoder failing again on the same Value.
 
-// Allocates `Err (Index i e)` for the first element `i` of the array Value `arrayHP`, of `len`
-// elements, that `elemDecHP` fails on with `e`. A GC point.
+/// Returns `Err (Index i e)` for the first element `i` of `arrayHP` on which the decoder `elemDecHP` fails, where `e`
+/// is its error. A GC point.
+///
+/// `arrayHP` must be an array form of `len` elements, and the decoder must fail on one of them (asserted). In a build
+/// without assertions the error is otherwise a general one.
 static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 len) {
     StackRootGuard roots(&elemDecHP, &arrayHP);
     for (u32 i = 0; i < len; i++) {
@@ -1762,8 +1876,11 @@ static uint64_t firstFailingElement(HPointer elemDecHP, HPointer arrayHP, u32 le
     return makeFailure("Expecting a LIST", arrayHP);
 }
 
-// Allocates `Err (Field key e)` for the first member `key` of the object Value `objectHP` whose value
-// `valDecHP` fails on with `e`. A GC point.
+/// Returns `Err (Field key e)` for the first member of `objectHP` on whose value the decoder `valDecHP` fails, where
+/// `key` is the member's key and `e` the decoder's error. A GC point.
+///
+/// `objectHP` must be a `json::kObject`, and the decoder must fail on one of its values (asserted). In a build without
+/// assertions the error is otherwise a general one.
 static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
     StackRootGuard roots(&valDecHP, &objectHP);
     const u32 n = json::objectSize(static_cast<const Custom*>(Allocator::resolveFast(objectHP)));
@@ -1779,18 +1896,22 @@ static uint64_t firstFailingField(HPointer valDecHP, HPointer objectHP) {
     return makeFailure("Expecting an OBJECT", objectHP);
 }
 
-// ---- Decoding JSON views in place (step 7.3) ---------------------------------------------------------------
+// ---- Decoding JSON views in place -------------------------------------------------------------------------
 //
-// A decoder that takes a JSON view (Json.Auto) apart reads the view's children where they are, through the
-// mapping's nodes (runtime JsonMapping.hpp), instead of making a Value per child. A node holds raw heap words; each
-// function below roots the boxed ones (a node's `word`, and its slot words of kind 0) and re-reads them after every
-// GC point. Unboxed slot bits (kinds 1-3) are kept as they are and never rooted: an unboxed Int must not be traced.
+// A decoder that looks inside a JSON view reads its children as nodes (JsonMapping.hpp), so that no Value has to be
+// made for each child. A node holds heap words that are not rooted. The two classes below keep nodes across GC points:
+// they root the words, and give the nodes back with the words brought up to date. The bits of a slot of a kind other
+// than 0 are raw. The collector must never see them, so they are kept as they are.
 
 namespace {
 
-// The boxed words of one node, rooted for the life of the object, and the node brought up to date from them.
+/// A node that stays usable across GC points.
+///
+/// It holds roots until it is destroyed, so it nests with other guards as `StackRootGuard` describes. It cannot be
+/// copied or moved.
 class RootedNode {
 public:
+    /// Keeps a copy of `n`, which must be current.
     explicit RootedNode(const json::Node& n)
         : n_(n),
           w_(hpFromBits(n.word != 0 ? n.word : hpBits(listNil()))),
@@ -1798,6 +1919,7 @@ public:
           b_(hpFromBits(n.slot2.kind == 0 && n.slot2.bits != 0 ? n.slot2.bits : hpBits(listNil()))),
           guard_(&w_, &a_, &b_) {}
 
+    /// Returns the node with its words brought up to date. They are stale again after the next GC point.
     json::Node get() const {
         json::Node n = n_;
         if (n_.word != 0) n.word = hpBits(w_);
@@ -1808,15 +1930,17 @@ public:
     }
 
 private:
-    json::Node n_;
-    HPointer w_, a_, b_;
+    json::Node n_;           // As given. Its heap words may be stale.
+    HPointer w_, a_, b_;     // The words of `word`, `slot` and `slot2`, or `[]` for one that has none.
     StackRootGuard guard_;
 };
 
-// The children of a node, copied out of its cursor (whose raw addresses a collection would leave stale) with their
-// boxed words rooted in one buffer. Filling it allocates nothing on the Elm heap.
+/// The children of a node, which stay usable across GC points. A `json::Cursor` does not.
+///
+/// It holds roots, so it must be used and destroyed as `RootedSlots` describes.
 class NodeChildren {
 public:
+    /// Copies the children of `n`, and the keys if `n` is an object. `n` must be current. Not a GC point.
     explicit NodeChildren(const json::Node& n) : roots_(16) {
         json::Cursor c(n);
         json::Str k;
@@ -1835,9 +1959,10 @@ public:
         }
     }
 
+    /// Returns the number of children.
     size_t size() const { return entries_.size(); }
 
-    // Child `i` and its key, brought up to date.
+    /// Returns child `i`, which must be less than `size()`. Its heap words are stale after the next GC point.
     json::Node node(size_t i) const {
         const Entry& e = entries_[i];
         json::Node n = e.node;
@@ -1849,6 +1974,8 @@ public:
         if (e.rSlot2 != SIZE_MAX) n.slot2.bits = hpBits(roots_[e.rSlot2]);
         return n;
     }
+    /// Returns the key of child `i`, which must be less than `size()`, if the children are those of an object. A heap
+    /// word in it is stale after the next GC point.
     json::Str key(size_t i) const {
         json::Str k = entries_[i].key;
         if (entries_[i].rKey != SIZE_MAX) k.word = hpBits(roots_[entries_[i].rKey]);
@@ -1856,6 +1983,7 @@ public:
     }
 
 private:
+    /// One child as the cursor gave it, and the positions in `roots_` of its heap words, `SIZE_MAX` for one it lacks.
     struct Entry {
         json::Str key;
         json::Node node;
@@ -1864,13 +1992,15 @@ private:
     std::vector<Entry> entries_;
     RootedSlots roots_;
 
+    /// Roots `w` and returns its position in `roots_`.
     size_t root(uint64_t w) {
         roots_.push(hpFromBits(w));
         return roots_.size() - 1;
     }
 };
 
-// A String of a mapping string (a key or a scalar): the word itself, or a new String. A GC point.
+/// Returns an Elm String of the text of `s`: the String itself if `s` refers to one, and otherwise a new one. A GC
+/// point.
 HPointer stringOfStr(const json::Str& s) {
     json::Node n;
     n.kind = json::NodeKind::String;
@@ -1881,10 +2011,15 @@ HPointer stringOfStr(const json::Str& s) {
 
 }  // namespace
 
+// Defined below, with its comment.
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn);
 
-// The `Ok` of a scalar decoder (`string`, `int`, `float`, `bool`) on a scalar node it accepts, or 0 for any other
-// pair, which the caller runs in full (errors included). A GC point when it answers.
+/// Returns the `Ok` of the decoder `decoderHP` on the node `n`, or 0 if this function does not handle the two. A GC
+/// point if the result is not 0. `n` must be current.
+///
+/// It is a shortcut past `runDecoderNode` for the decoders `string`, `int`, `float` and `bool`. It gives 0 for any
+/// other decoder, for a node that the decoder would refuse, and for some that it would accept, such as a whole Float
+/// for `int`.
 static uint64_t decodeScalarNode(HPointer decoderHP, const json::Node& n) {
     if (decoderHP.ptr_ind == 0 || !isNullConsBits(hpBits(decoderHP)) || n.src != json::Node::Src::Scalar) return 0;
     Unboxable u;
@@ -1909,15 +2044,17 @@ static uint64_t decodeScalarNode(HPointer decoderHP, const json::Node& n) {
     }
 }
 
-// Runs the decoder `decoderHP` on the node `nodeIn` (a JSON view's contents or anything it reaches), as
-// `runDecoder` runs it on the node's Value, with the same results and errors. A GC point.
+/// Returns the `Result` of the decoder `decoderHP` on the node `nodeIn`, which must be current. A GC point.
+///
+/// Except for a Maybe in a `Hash.Hashed`, which `json::valueOf` describes, it is what `runDecoder` gives for the node's
+/// Value.
 static uint64_t runDecoderNode(HPointer decoderHP, const json::Node& nodeIn) {
     auto& allocator = Allocator::instance();
     if (nodeIn.src == json::Node::Src::Word) return runDecoder(decoderHP, nodeIn.word);
     StackRootGuard decRoot(&decoderHP);
     RootedNode in(nodeIn);
     const json::Node n0 = in.get();
-    // The node's Value, for `value`, failures and the decoders that pass their input on. A GC point.
+    // The node's Value, for the decoders and errors that need one. A GC point.
     auto value = [&]() -> HPointer { return json::valueOf(in.get()); };
     const u16 dctor = decoderHP.ptr_ind != 0 ? static_cast<u16>(isNullConsBits(hpBits(decoderHP)) ? nullConsTagBits(hpBits(decoderHP)) : 0)
                                              : static_cast<Custom*>(Allocator::resolveFast(decoderHP))->ctor;
@@ -1960,8 +2097,8 @@ static uint64_t runDecoderNode(HPointer decoderHP, const json::Node& nodeIn) {
                 return "an OBJECT with a field named `" + elmStringToStd(hpBits(nameHP)) + "`";
             };
             if (n0.kind != json::NodeKind::Object) return expecting(missing(), value());
-            // The member, found without allocating; then only it is decoded. A record's fields are matched by
-            // name before their nodes are made.
+            // Finding the member is not a GC point. The fields of a record are compared by name before any node is made
+            // for them.
             json::Node child;
             bool found = false;
             if (n0.src == json::Node::Src::Typed) {
@@ -2063,7 +2200,6 @@ static uint64_t runDecoderNode(HPointer decoderHP, const json::Node& nodeIn) {
         case DEC_MAP6:
         case DEC_MAP7:
         case DEC_MAP8: {
-            // As runDecoder's `mapN`, each argument decoder on the node itself.
             const Custom* d = static_cast<Custom*>(Allocator::resolveFast(decoderHP));
             const int n = d->ctor - DEC_MAP1 + 1;
             HPointer held[9];
@@ -2082,44 +2218,41 @@ static uint64_t runDecoderNode(HPointer decoderHP, const json::Node& nodeIn) {
             return makeOkKinded(out, outKind);
         }
         default: {
-            // Everything else passes its input on whole (succeed, fail, andThen, oneOf, Json.Auto): it gets the
-            // node's Value, a view for an array or object (O(1)).
+            // The other decoders take their input whole, so they get the node's Value.
             HPointer v = value();
             return runDecoder(decoderHP, hpBits(v));
         }
     }
 }
 
-// Runs the decoder `decoderHP` on the Value `jvalEncIn` and returns the `Result`. A GC point: it allocates
-// and may call Elm closures.
-//
-// The errors are elm/json's. A list, array or key-value decoder fails with the first element, in
-// JSON order, that fails, wrapped in `Index` or `Field`; `mapN` decoders run in argument order and
-// return the first failure. `oneOf` returns the first success, and if none succeeds, `OneOf` of every
-// alternative's error in order.
-//
-// Implementation: both arguments are rooted (as `decoderHP` and `jvalHP`) for the whole body, and the
-// raw `decoder` and `jval` pointers are valid only until the first GC point; after one, re-derive
-// them through `resolveDecoder` and `resolveJval`. A recursive call must be passed
-// `hpBits(jvalHP)`, not `jvalEncIn`, which is an unrooted copy.
+/// Returns the `Result` of the decoder `decoderHP` on the Value whose word is `jvalEncIn`. A GC point: it allocates,
+/// and it may call Elm functions.
+///
+/// The errors have the form that elm/json gives them. For a list, an array or key-value pairs, the error is that of the
+/// first element or member that fails, inside an `Index` or `Field`. The decoders of a `mapN` run in the order of the
+/// arguments, and the first error is returned as it is. `oneOf` gives the first success, or a `OneOf` with the errors
+/// of all its decoders in order.
+///
+/// Within the function, `decoderHP` and `jvalHP` are rooted throughout. The raw pointers `decoder` and `jval` are good
+/// only until the first GC point. `jvalEncIn` is a copy that is not rooted, so it must not be used after one either.
 static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     auto& allocator = Allocator::instance();
 
     HPointer jvalHP = Export::decode(jvalEncIn);
     StackRootGuard topRoots(&decoderHP, &jvalHP);
 
-    // Null for a constant: a decoder with no arguments.
+    // Gives null for a constant, which is a decoder without fields.
     auto resolveDecoder = [&]() -> Custom* {
         if (decoderHP.ptr_ind != 0) return nullptr;
         return static_cast<Custom*>(Allocator::resolveFast(decoderHP));
     };
-    // The Value's Custom (an array or object form), re-read after a GC point.
+    // To be used only when the Value is an array or object.
     auto resolveJval = [&]() -> const Custom* {
         return static_cast<const Custom*>(Allocator::resolveFast(jvalHP));
     };
 
     Custom* decoder = resolveDecoder();
-    // A constant that is not null-cons gives ctor 0.
+    // A constant that is not null-cons, which no decoder is, is taken for index 0.
     const u16 dctor = decoder ? decoder->ctor
                               : static_cast<u16>(isNullConsBits(hpBits(decoderHP))
                                                      ? nullConsTagBits(hpBits(decoderHP))
@@ -2127,8 +2260,8 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
     const Custom* jval = nullptr;
     json::Kind jkind = json::classify(hpBits(jvalHP), &jval);
 
-    // A JSON view (Json.Auto) read by a decoder that takes it apart is read in place, through the mapping's nodes
-    // (step 7.3, `runDecoderNode`); every other decoder gets the view word itself.
+    // These five decoders read a view's children as nodes. The others, a Json.Auto decoder included, get the view
+    // itself.
     if (jkind == json::Kind::View && (dctor == DEC_LIST || dctor == DEC_ARRAY || dctor == DEC_FIELD ||
                                       dctor == DEC_INDEX || dctor == DEC_KEYVALUE)) {
         return runDecoderNode(decoderHP, json::nodeOfWord(hpBits(jvalHP)));
@@ -2150,9 +2283,9 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_INT: {
-            // Elm accepts any number for which `Number.isInteger` holds, so an integral float such
-            // as 1.0 or 1e3 decodes too (-0.0 as 0). One outside the i64 range fails, a documented
-            // divergence: Elm would answer with a double that eco's 64-bit Int cannot hold.
+            // elm/json accepts any number that JavaScript's `Number.isInteger` does, so 1.0 and 1e3 decode, and -0.0
+            // decodes to 0. A number outside the 64-bit range is refused, unlike in JavaScript, because an Int here
+            // cannot hold it.
             i64 n;
             if (jkind == json::Kind::Int) {
                 n = json::intOf(hpBits(jvalHP));
@@ -2201,17 +2334,15 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 return expecting("a LIST", jvalHP);
             }
 
-            // Each head takes the kind its decoded value carries (okSlotCanonical). Every element has the
-            // list's element type, so the kinds agree, and the chunk path takes the first one's.
+            // Every element has the list's element type, so all the decoded values have one slot kind.
             HPointer elemDecHP = decoder->values[0].p;
             u8 elemConsKind = 0;  // 0 = boxed
 
             const u32 len = json::arrayLength(jval);
 
-            // When the runtime builds lists from chunks, the heads go on its rooted scratch stack and
-            // `eco_scratch_finish` builds one chunked list from them, instead of `len` cons cells. It
-            // decodes in the same order as the cell path below, so both report the same failure, and
-            // `eco_scratch_finish` reverses what was pushed, so both give the same list.
+            // When lists are built in chunks, the values are pushed on the runtime's scratch stack, which roots them,
+            // and `eco_scratch_finish` makes one list of them. It puts the last one pushed first, so decoding runs from
+            // the last element to the first, as it does below.
             if (eco_g_list_chunks) {
                 StackRootGuard decRoots(&elemDecHP);
                 int64_t mark = eco_scratch_mark();
@@ -2246,7 +2377,6 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 }
                 Unboxable headSlot;
                 elemConsKind = okSlotCanonical(allocator, elemResult, headSlot);
-                // A boxed head is a handle and must be rooted across `cons`; an unboxed one is a number.
                 if (elemConsKind == 0) {
                     StackRootGuard headRoot(&headSlot.p);
                     result = cons(headSlot, result, /*head_kind=*/(u8)0);
@@ -2266,7 +2396,6 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
 
             const u32 len = json::arrayLength(jval);
 
-            // Each element keeps the kind its decoded value carries; `elements` roots the boxed ones.
             StackRootGuard decRoot(&elemDecHP);
             alloc::RootedElems elements(len);
 
@@ -2280,8 +2409,6 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 elements.push(slot, kind);
             }
 
-            // As for a list, `array (field "v" int)` gives an Array Int too. Every element has the one
-            // element type, so the first decides.
             const u8 elemKind = len > 0 ? elements.kind(0) : u8{0};
             HPointer resultArr = buildElmArrayFromElements(elements, elemKind);
             return makeOk(resultArr);
@@ -2292,8 +2419,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
             if (jkind != json::Kind::Object) {
                 return expecting("an OBJECT with a field named `" + elmStringToStd(nameBits) + "`", jvalHP);
             }
-            // Keys are compared as Strings, in place; nothing allocates until the match is decoded. The call's
-            // field cache (step 7.1.3) answers first for an object whose keys array this node searched before.
+            // Finding the member is not a GC point, so the raw pointers stay good until `runDecoder` is called.
             const Custom* keys = json::objectKeys(jval);
             const uint64_t keysBits = hpBits(jval->values[0].p);
             const u32 n = json::arrayLength(keys);
@@ -2335,8 +2461,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
                 return expecting("an OBJECT", jvalHP);
             }
 
-            // Each tuple's value slot takes the kind its decoded value carries (okSlotCanonical). The list is
-            // built by prepending from the last member.
+            // The list is built by prepending, so it starts from the last member.
             HPointer valDecHP = decoder->values[0].p;
             HPointer result = listNil();
             HPointer keyStr = listNil();
@@ -2400,9 +2525,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         }
 
         case DEC_ONEOF: {
-            // A rooted cursor, because each recursive call is a GC point. Every alternative's error is
-            // kept, in order, for `OneOf`; they cross later decodes, so `RootedSlots` roots them all
-            // with one record.
+            // `RootedSlots` uses one root record for all the errors, however many decoders there are.
             alloc::RootedListCursor decs(decoder->values[0].p);
             Unboxable decHead;
             u8 decKind;
@@ -2432,8 +2555,7 @@ static uint64_t runDecoder(HPointer decoderHP, uint64_t jvalEncIn) {
         case DEC_MAP8: {
             const int n = decoder->ctor - DEC_MAP1 + 1;
 
-            // The callback and the sub-decoders, rooted in one fixed buffer; every decoded value stays current
-            // across the later sub-decoders and the closure call in `vals`, with its kind.
+            // The callback, then the decoders.
             HPointer held[9];
             for (int i = 0; i <= n; i++) held[i] = decoder->values[i].p;
             StackRootRangeGuard heldRoots(held, static_cast<size_t>(n + 1), ~uint64_t{0});
@@ -2484,8 +2606,6 @@ HPtr Elm_Kernel_Json_decodeNull(HPtr fallback) {
     return HPtr::fromBits(makeDecoder1(DEC_NULL, fallback.toBits()));
 }
 
-// The Int, Float and Char variants of `null` and `succeed` (G3): the value arrives raw, and the decoder
-// holds it raw with its kind, which the result it gives keeps.
 HPtr Elm_Kernel_Json_decodeNull_Int(int64_t fallback) {
     return HPtr::fromBits(makeDecoder1Kinded(DEC_NULL, alloc::unboxedInt(fallback), 1));
 }
@@ -2562,9 +2682,8 @@ HPtr Elm_Kernel_Json_map1(HPtr closure, HPtr d1) {
     return HPtr::fromBits(makeDecoder2(DEC_MAP1, closure.toBits(), d1.toBits()));
 }
 
-// Allocates a `mapN` decoder with ctor `ctor` and `nFields` boxed fields, the closure followed by the
-// decoders, from `args` in that order. Every argument is rooted across the allocation. `args` must
-// hold exactly `nFields` words.
+/// Returns a decoder with index `ctor`, whose `nFields` fields are the words `args`: the callback, then the decoders. A
+/// GC point. `args` must have exactly `nFields` entries.
 static uint64_t buildMapDecoder(u16 ctor, u32 nFields, std::initializer_list<uint64_t> args) {
     std::vector<uint64_t> roots;
     roots.reserve(args.size());
@@ -2626,11 +2745,10 @@ HPtr Elm_Kernel_Json_map8(HPtr closure, HPtr d1, HPtr d2, HPtr d3, HPtr d4, HPtr
         { closure.toBits(), d1.toBits(), d2.toBits(), d3.toBits(), d4.toBits(), d5.toBits(), d6.toBits(), d7.toBits(), d8.toBits() }));
 }
 
-// Checks, in ECO_HEAP_VALIDATE builds, that a `Result` leaving the decoder at an escape point has the
-// layout compiled code reads: compiled code decides a heap field's layout from the field's type alone, and
-// reads the `Ok` payload of a `Result Error Int` as an unboxed Int without looking at the header's kind
-// bits. Every decoded value carries its kind (`makeOkKinded`, `okSlotCanonical`; G3), so an `Ok` whose
-// boxed payload is an Int, Float or Char is a defect and aborts. Returns `result` unchanged.
+/// Returns `result`, the word of a `Result` that is about to be given to compiled code. Not a GC point.
+///
+/// In an `ECO_HEAP_VALIDATE` build it aborts if `result` is an `Ok` with a boxed Int, Float or Char. Compiled code goes
+/// by the type alone, so it would read the word of the box as the number. Other builds check nothing.
 static uint64_t rewrapEscapingResult(uint64_t result) {
 #if ECO_HEAP_VALIDATE
     void* ptr = Export::toPtr(result);
@@ -2650,8 +2768,8 @@ static uint64_t rewrapEscapingResult(uint64_t result) {
     return result;
 }
 
-// Parses the Elm String word `strBits` into the tape `doc`, as `parseElmString` parses it into a Value. Returns
-// false with the parser's message in `error`. Does not allocate on the Elm heap.
+/// Parses the text of the String whose word is `strBits` into `doc`, replacing what it held, and returns whether it is
+/// valid JSON. If not, `doc` is empty and `error` is the parser's message. Not a GC point.
 static bool tapeOfElmString(uint64_t strBits, JsonTape::Document& doc, std::string& error) {
     ParseInput& input = scratch().tapeInput;
     input.load(strBits);
@@ -2665,10 +2783,10 @@ static bool tapeOfElmString(uint64_t strBits, JsonTape::Document& doc, std::stri
     return ok;
 }
 
-// Implementation: a decoder must be a null-cons constant or a heap object; anything else gives
-// `Err` "Invalid decoder". The Value is decoded as it is: every Value has the one representation.
+// Only a null-cons constant or a heap object is run as a decoder. Any other constant gives `Err` with the message
+// "Invalid decoder".
 HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
-    // A Json.Auto decoder reads no field, so it needs no field cache (whose setup would cost an O(1) round trip).
+    // A constant or a Json.Auto decoder looks up no field, so it needs no cache.
     std::optional<DecodeCtx> ctx;
     if (!isConstantBits(decoder.toBits()) &&
         static_cast<const Custom*>(Export::toPtr(decoder.toBits()))->ctor != json::kDecAuto)
@@ -2682,14 +2800,12 @@ HPtr Elm_Kernel_Json_run(HPtr decoder, HPtr value) {
     return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, value.toBits())));
 }
 
-// Implementation: text that does not parse gives `Err (Failure ("This is not valid JSON! " ++ message)
-// string)`, as elm/json does, where `message` is the parser's own and `string` is the text itself, a String
-// Value.
 HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
     DecodeCtx ctx;
     HPointer decoderHP = Export::decode(decoder.toBits());
     HPointer strHP = Export::decode(jsonString.toBits());
-    // A Json.Auto decoder reads the text straight into its tape, without building the Value first.
+    // A Json.Auto decoder can read the text straight into a tape, without a Value being made of it. `id` is a type id
+    // only if `dc` is such a decoder.
     if (decoderHP.ptr_ind == 0 && !isConstantBits(hpBits(decoderHP))) {
         const Custom* dc = static_cast<const Custom*>(Allocator::resolveFast(decoderHP));
         const uint32_t id = static_cast<uint32_t>(dc->values[0].i);
@@ -2714,11 +2830,8 @@ HPtr Elm_Kernel_Json_runOnString(HPtr decoder, HPtr jsonString) {
     return HPtr::fromBits(rewrapEscapingResult(runDecoder(decoderHP, hpBits(value))));
 }
 
-// Implementation: the text is what `JSON.stringify(value, null, indent)` gives (JsonWrite.cpp). An
-// `indent` above 0 prints one element or field per line, indented by `indent` spaces per level, at
-// most 10 as in JavaScript; 0 or less prints on one line with no whitespace between tokens. No C++
-// exception leaves this export: one that would, such as `std::bad_alloc`, ends the process with a
-// message instead of unwinding through compiled code.
+// A C++ exception must not unwind through compiled code, so one that the writer throws, such as `std::bad_alloc`, ends
+// the process with a message.
 HPtr Elm_Kernel_Json_encode(int64_t indent, HPtr value) {
     std::string& out = scratch().encodeOut;
     out.clear();
@@ -2733,11 +2846,8 @@ HPtr Elm_Kernel_Json_encode(int64_t indent, HPtr value) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// Implementation: `value` arrives boxed. A String (any form, Empty included) or Bool is already a Value and
-// returns as it is; a heap Int becomes an Int Value and a heap Float a Float Value (NaN null, `jsonFloat`); a
-// heap Char a one-character String. A Json.Encode builder (`list`, `array`, `set`, `object` and `dict` all
-// end in `wrap`) is finished into an array or object. Anything else, a Value or a user value the Debugger
-// passes through, returns unchanged.
+// The encoders `list`, `array`, `set`, `object` and `dict` all end with a call of this function, so it is where a chain
+// of builder cells is finished.
 HPtr Elm_Kernel_Json_wrap(HPtr value) {
     uint64_t valueEnc = value.toBits();
     if (isConstantBits(valueEnc)) return value;
@@ -2764,7 +2874,6 @@ HPtr Elm_Kernel_Json_wrap(HPtr value) {
     }
 }
 
-// The `_Int`, `_Float` and `_Char` variants of `Json.wrap` take the value unboxed.
 HPtr Elm_Kernel_Json_wrap_Int(int64_t value) {
     return HPtr::fromBits(hpBits(makeJsonInt(value)));
 }
@@ -2773,19 +2882,15 @@ HPtr Elm_Kernel_Json_wrap_Float(double value) {
     return HPtr::fromBits(hpBits(jsonFloat(value)));
 }
 
-// Implementation: the code point is the low 32 bits of `value_raw`, as for every Char crossing the
-// kernel ABI (`elm-kernel/KernelExports`); the Value is the one-character String, as JavaScript gives.
 HPtr Elm_Kernel_Json_wrap_Char(uint64_t value_raw) {
     return HPtr::fromBits(hpBits(StringOps::fromChar(static_cast<uint32_t>(value_raw & 0xFFFFFFFFu))));
 }
 
-// Implementation: JSON null, the null-cons word of `json::kNull`; nothing is allocated.
 HPtr Elm_Kernel_Json_encodeNull() {
     return HPtr::fromBits(json::nullWord());
 }
 
-// Implementation: the end of an array builder, a one-field Custom (HEAP_044 forbids zero-field Customs);
-// `wrap` finishes the builder.
+// The end of a chain of array cells. The unit is there only because a Custom without fields must not be allocated.
 HPtr Elm_Kernel_Json_emptyArray() {
     return HPtr::fromBits(hpBits(custom1(json::kEncArrayEnd, boxed(unit()), 0)));
 }
@@ -2794,8 +2899,7 @@ HPtr Elm_Kernel_Json_emptyObject() {
     return HPtr::fromBits(hpBits(custom1(json::kEncObjectEnd, boxed(unit()), 0)));
 }
 
-// Implementation: returns a new array cell `{ func entry, array }`, newest first; `wrap` reverses the chain.
-// `array` itself is not changed.
+// The new cell goes in front of `array`, so the chain is newest first. `Json.wrap` reverses it.
 HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array) {
     HPointer arrayHP = Export::decode(array.toBits());
     HPointer encodedHP;
@@ -2807,9 +2911,8 @@ HPtr Elm_Kernel_Json_addEntry(HPtr func, HPtr entry, HPtr array) {
     return HPtr::fromBits(hpBits(customBoxed(json::kEncArrayCell, {encodedHP, arrayHP})));
 }
 
-// `addEntry` at an Int (Float, Char) entry, which the compiler passes raw (plans/primitive-boxing-elimination.md
-// step 7): the encoder is applied to the entry in its own kind (a slot that is boxed boxes it, the callee's ABI),
-// so nothing is boxed to carry the entry through this kernel.
+/// Does what `Json.addEntry` does, for an entry of slot kind `kind` whose raw bits are `bits`. `func` is given the
+/// entry in that kind, so no box is made for it, unless the closure's own parameter is boxed. A GC point.
 static HPtr addEntryRaw(HPtr func, uint64_t bits, u8 kind, HPtr array) {
     HPointer arrayHP = Export::decode(array.toBits());
     HPointer encodedHP;
@@ -2836,13 +2939,11 @@ HPtr Elm_Kernel_Json_addEntry_Float(HPtr func, double entry, HPtr array) {
     return addEntryRaw(func, bits, 2, array);
 }
 
-// The Char (a code point) arrives as uint64_t, and only its low 32 bits are used.
 HPtr Elm_Kernel_Json_addEntry_Char(HPtr func, uint64_t entry_raw, HPtr array) {
     return addEntryRaw(func, entry_raw & 0xFFFFFFFFull, 3, array);
 }
 
-// Implementation: returns a new object cell `{ key, value, object }`, newest first. `object` itself is not
-// changed.
+// The new cell goes in front of `object`, so the chain is newest first. `Json.wrap` reverses it.
 HPtr Elm_Kernel_Json_addField(HPtr key, HPtr value, HPtr object) {
     return HPtr::fromBits(hpBits(customBoxed(json::kEncObjectCell, {Export::decode(key.toBits()),
                                                                     Export::decode(value.toBits()),

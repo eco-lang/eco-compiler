@@ -1,0 +1,9 @@
+# Documented locality gaps of the stable names (plans/incremental-front-end-01-stable-names.md,
+# "Known limits"). A row the locality script would report as MOVED is reported as a gap instead
+# when it matches a line here:
+#
+#   fixture-glob <TAB> kind <TAB> owner-regex <TAB> reason
+#
+# Every line must name the plan item that owns the gap. Keep the regexes narrow: a gap that
+# matches everything hides regressions.
+e6-*	spec	^eco/compiler/Compiler\.Monomorphize\.Prune\.(pruneUnreachableWith|rebuild)$	plans/incremental-front-end-01-stable-names.md N9 residual: a lambda added BEFORE a sibling in the same named scope (here the holder body of pruneUnreachableSpecs) shifts the sibling #:1 -> #:2, renaming the specs that take it

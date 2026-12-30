@@ -1,9 +1,25 @@
-// The guest argv override of the runtime (`eco_set_guest_argv`, runtime/src/allocator/RuntimeExports.h) as the
-// System kernel sees it: `systemEnvironmentNow`'s `argv` is the override when one is set and the process's command
-// line otherwise (plans/eco-run-jit-02-program-start.md, SA-1 to SA-5).
+// An Elm program run inside a tool's own process must be given its own arguments, not the tool's. The tool hands them
+// over with `eco_set_guest_argv`, which sets the *guest argv*, a command line that the System kernel reports in place
+// of the process's own. If the kernel ignored it, kept it after it was cleared, or lost an argument, the program would
+// silently get the wrong arguments. These tests are the "system-args" area of `eco-system-core-test`
+// (EcoSystemCoreTest.hpp). They read the arguments back from the Elm value that `systemEnvironmentNow` builds.
 //
-// The full gate runs every area in one process, so each case clears the override on the way out, also when a
-// check fails.
+// The guest argv is one setting for the whole process, and all areas may run in one process. So each test holds a
+// `ClearGuestArgv`, which clears the setting when the test ends. The process's own command line is taken from
+// `g_coreMainArgv`.
+//
+// What the tests establish:
+//
+//   * `testNoOverride`: with no guest argv set, the arguments are those `main` received, program name included.
+//   * `testOverride`: a guest argv of four strings, one with a space and one empty, comes back unchanged and in order.
+//   * `testCopy`: the same four strings come back after the caller has overwritten its own.
+//   * `testEmpty`: a guest argv with a count of 0 gives an empty list, not the process's arguments.
+//   * `testClear`: after a guest argv is set and then cleared, the arguments are those `main` received.
+//
+// Among what is not tested: arguments that are not ASCII; a null pointer in the guest argv, or a null array with a
+// count above 0; replacing one guest argv with another; setting it from another thread; the other fields of the
+// environment value; and the tools that set a guest argv. The binary is not built on Windows, so the way the process's
+// own arguments are read there is not tested either.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -19,18 +35,19 @@ using namespace Eco::System;
 
 namespace {
 
-// Clears the guest argv override when it goes out of scope.
+/// A scope that ends with the guest argv cleared, whether or not one was set in it.
 struct ClearGuestArgv {
     ~ClearGuestArgv() { eco_set_guest_argv(-1, nullptr); }
 };
 
-// Returns the `argv` of the environment the System kernel builds, `( ( .. ), ( argv, startMillis ), ( .. ) )`.
+/// Returns the program arguments that the System kernel reports now: `argv` in the value of `systemEnvironmentNow`,
+/// which is `( ( .. ), ( argv, startMillis ), ( .. ) )`. Allocates on the Elm heap, so it must run on the eco thread.
 std::vector<std::string> kernelArgs() {
     HPointer env = systemEnvironmentNow();
     HPointer argsTime = asTuple3(env)->b.p;
     HPointer list = asTuple2(argsTime)->a.p;
     std::vector<std::string> out;
-    // toStdString does not allocate on the Elm heap, so the cursor's node stays current.
+    // The cursor roots its own node but not `head`, which is safe to use because `toStdString` cannot collect.
     alloc::RootedListCursor cur(list);
     Unboxable head;
     u8 kind = 0;
@@ -41,14 +58,15 @@ std::vector<std::string> kernelArgs() {
     return out;
 }
 
-// Prints `args` as a bracketed, quoted list, for a failure message.
+/// Returns `args` as a bracketed list of quoted strings, for a failure message. Quotes inside a string are not escaped.
 std::string show(const std::vector<std::string>& args) {
     std::string s = "[";
     for (size_t i = 0; i < args.size(); ++i) s += (i ? ", \"" : "\"") + args[i] + "\"";
     return s + "]";
 }
 
-// SA-1: without an override the kernel returns the process's own argv, the one main received.
+/// Checks that with no guest argv set the arguments equal `g_coreMainArgv`. It relies on no earlier test having left
+/// one set.
 void testNoOverride() {
     std::printf("system-args/SA-1 no override\n");
     initCoreRuntime();
@@ -57,7 +75,7 @@ void testNoOverride() {
     CHECK_MSG(got == g_coreMainArgv, show(got) + " != " + show(g_coreMainArgv));
 }
 
-// SA-2: an override is returned exactly, empty strings and spaces kept.
+/// Checks that a guest argv comes back unchanged, including an argument with a space and an empty one.
 void testOverride() {
     std::printf("system-args/SA-2 override\n");
     initCoreRuntime();
@@ -69,7 +87,8 @@ void testOverride() {
     CHECK_MSG(got == want, show(got));
 }
 
-// SA-3: the override is a copy; the caller's buffers can change after the call.
+/// Checks that the guest argv is a copy: the caller's strings are overwritten after the call, and the arguments are
+/// still the original ones.
 void testCopy() {
     std::printf("system-args/SA-3 copy\n");
     initCoreRuntime();
@@ -80,13 +99,14 @@ void testCopy() {
     for (auto& b : bufs) {
         for (auto& c : b) c = '#';
     }
-    bufs[0].assign(64, '#');   // also moves the first buffer
+    bufs[0].assign(64, '#');   // too long for its old buffer, so the string also moves to a new one
     const auto got = kernelArgs();
     const std::vector<std::string> want{"guest", "a b", "", "--x"};
     CHECK_MSG(got == want, show(got));
 }
 
-// SA-4: an override with no arguments gives an empty list.
+/// Checks that a guest argv with a count of 0 gives an empty list. It is still an override, so the process's own
+/// arguments do not show through.
 void testEmpty() {
     std::printf("system-args/SA-4 empty\n");
     initCoreRuntime();
@@ -96,7 +116,7 @@ void testEmpty() {
     CHECK_MSG(got.empty(), show(got));
 }
 
-// SA-5: clearing an override gives the process's own argv again.
+/// Checks that a count of -1 clears a guest argv, so that the arguments equal `g_coreMainArgv` again.
 void testClear() {
     std::printf("system-args/SA-5 clear\n");
     initCoreRuntime();
@@ -118,4 +138,5 @@ void runSystemArgsTests() {
     testClear();
 }
 
+// Empty because the area has no child scenarios.
 void registerSystemArgsScenarios() {}

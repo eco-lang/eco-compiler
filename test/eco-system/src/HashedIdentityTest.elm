@@ -1,11 +1,12 @@
 module HashedIdentityTest exposing (main)
 
-{-| `TestHash.hash` of `Hash.Hashed` values, on their own and as tuple and record fields,
-with the stored hash read inline (plans/hashed-values-and-hash-consing.md F4: `eco.hash` and
-`eco.hash.mix` of kind `hashed`). HashedIdentityGenericTest.elm is the same program run with
-ECO_HASH_INLINE=0, so that every `Hashed` is hashed by the runtime walker (`eco_hash_value`,
-`eco_hash_walk`); the two must print the same numbers. The numbers are native ones (JavaScript has its
-own hash), so both files skip JavaScript.
+{-| Pins the native hashes of `Hash.Hashed` values, alone and as fields of tuples and records.
+Compiled code reads the stored hash of a `Hashed` inline, and the runtime has code of its own for
+it. If the two gave different numbers, a key with a `Hashed` in it could be missing from a
+`SeqDict` that holds it.
+
+HashedIdentityGenericTest is the same program with the inline code turned off, and must print the
+same numbers. JavaScript has a hash of its own, so both files skip it.
 
 -}
 
@@ -24,6 +25,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the hashes of `Hashed` values alone and as fields, and one value read back.
+-}
 report : () -> ()
 report () =
     let

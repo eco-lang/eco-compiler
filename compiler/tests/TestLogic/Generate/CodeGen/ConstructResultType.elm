@@ -33,7 +33,7 @@ import TestLogic.TestPipeline exposing (runToMlir)
 result has exactly one result, of type `!eco.value`.
 
 It fails with the pipeline's error if compilation fails, and otherwise with the
-first violation found.
+violations found.
 
 -}
 expectConstructResultType : Src.Module -> Expectation

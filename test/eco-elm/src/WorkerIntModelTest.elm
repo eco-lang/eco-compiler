@@ -1,9 +1,12 @@
 port module WorkerIntModelTest exposing (main)
 
-{-| A `Platform.worker` whose flags and model are Ints (plans/primitive-boxing-elimination.md
-steps 5 and 6a): the flags reach `init` raw, the model is kept as a raw slot
-(HEAP_045) and passed to `update` and `subscriptions` raw, and an incoming port's
-Int tagger is given its payload raw. Nothing is boxed.
+{-| A `Platform.worker` whose flags and model are both Ints. The native runtime holds the model
+between messages, so it must know that the word is a raw Int and not a pointer, and it must pass it
+to `update` and `subscriptions` raw.
+
+The flags are 10, and the test host sends each payload of `echoOut` back through `echoIn`. Three
+payloads of 3 arrive, and the CHECK lines give the model after each. The `BOXES` line allows no
+boxed Int, Float or Char, the flags and the port payloads included.
 
 -}
 
@@ -17,14 +20,17 @@ Int tagger is given its payload raw. Nothing is boxed.
 import Platform
 
 
+{-| Sends an Int to the host, which sends it back through `echoIn`.
+-}
 port echoOut : Int -> Cmd msg
 
 
+{-| Subscribes to the Ints the host sends back.
+-}
 port echoIn : (Int -> msg) -> Sub msg
 
 
-{-| A message of a custom type: a primitive message (`Program Int Int Int` with `echoIn identity`) is boxed for
-the platform's `sendToApp`, whose contract is an HPointer (REP_BOX_001's listed boxes).
+{-| The message for a payload that came back through `echoIn`.
 -}
 type Msg
     = Got Int

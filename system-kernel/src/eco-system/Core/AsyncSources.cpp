@@ -12,21 +12,22 @@ namespace Eco::System {
 
 namespace {
 
-// One drain source: a drain and its ready predicate.
+/// One drain source: a drain and its ready predicate.
 struct Source {
     DrainFn drain;
     ReadyFn ready;
 };
 
-// Returns the drain source list, in the order added. It is allocated on first use and never freed, so it
-// outlives static destruction.
+/// Returns the drain source list, in the order added. The list is created on first use and never destroyed, so the
+/// reference stays valid even during static destruction. Adding a source may move the elements.
 std::vector<Source>& sources() {
     static auto* v = new std::vector<Source>();   // eco thread only
     return *v;
 }
 
-// Returns whether any drain source's predicate is true. This is the ready predicate of the source
-// `ensureAsyncSource` registers.
+/// Returns whether any drain source's predicate is true, asking them in order and stopping at the first that is.
+/// This is the ready predicate of the source `ensureAsyncSource` registers, so it runs with the Scheduler's lock
+/// held.
 bool anyReady() {
     auto& v = sources();
     for (size_t i = 0; i < v.size(); ++i) {
@@ -39,7 +40,7 @@ bool anyReady() {
 
 void runDrainSources() {
     auto& v = sources();
-    // By index: a drain may add a source (the vector may reallocate).
+    // By index: a drain may add a source, and the vector may then reallocate.
     for (size_t i = 0; i < v.size(); ++i) {
         DrainFn d = v[i].drain;
         d();

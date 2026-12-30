@@ -59,7 +59,7 @@ const char* gaiCode(int, int) { return "EAI_FAIL"; }
 int SockAddr::family() const { return len == 0 ? AF_UNSPEC : ss.ss_family; }
 
 // ---------------------------------------------------------------------------
-// fd flags
+// Sockets and their flags
 // ---------------------------------------------------------------------------
 
 int setCloexec(int fd) {
@@ -83,14 +83,14 @@ int setNoSigPipe(int fd) {
     int one = 1;
     if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) return errno;
 #else
-    (void)fd;   // callers pass kSendFlags (MSG_NOSIGNAL where defined) to send instead
+    (void)fd;   // no such option here, so there is nothing to set
 #endif
     return 0;
 }
 
 namespace {
 
-// Closes `fd`, retrying on EINTR, and leaves errno as it was.
+/// Closes `fd`, retrying on EINTR, and leaves errno as it was. Any other error is ignored.
 [[maybe_unused]] void closeQuietly(int fd) {
     int saved = errno;
     while (::close(fd) < 0 && errno == EINTR) {

@@ -1,26 +1,38 @@
 //===- EcoToJvmArray.cpp - The eco.array.* callback templates ------------------------===//
 //
-// eco.array.map, indexed_map, initialize, foldl and foldr (EcoArrayOps.td; SPAN_008), the JsArray
-// kernels that call back into Elm, which the compiler emits under `arrayTemplates` (JVM phase 5
-// H11; research RD §2-§4). Natively EcoSpanTemplate expands them into span loops; on the JVM they
-// follow the phase-3 list recipe (EcoToJvmList.cpp):
+// The kernel functions of JsArray that call back into Elm (map, indexedMap, initialize, foldl and foldr) apply a
+// closure once for each element. This file avoids that where the callback's function can be called directly, by
+// making the kernel function's loop part of the calling method.
 //
-//   * With a `callee` the op can call directly (directCallee: a known, not wide, not CAF function of
-//     one result taking the op's captures and then the callback's arguments), the op becomes a
-//     counted loop at the call site over the array in its element class (`elem_kind`: long[],
-//     double[], int[] or Object[], read through JsArrays.longsOf/doublesOf/charsOf/objectsOf, which
-//     give the empty array of the class for the shared empty JsArray and throw on a real kind
-//     mismatch). Each element goes to `invokestatic` of the callee, captures first, every value at
-//     its JVM type (no Closure, no argument array, no box where the kinds agree). A map's results are
-//     stored at `result_kind` into a new typed array that JsArrays.ofLongs/... adopts (the shared
-//     empty array for none; -Deco.arrays.check verifies it). The callback closure is then not built
-//     (directCallbackUse).
-//   * Without one, the op is the kernel call the switch-off MLIR makes: eco.kernel.elm.JsArray's
-//     map / map_Int / ..., indexedMap_Int[_K], initialize_Int[_K], or foldl / foldr and their typed
-//     twins foldl$OJO_J ... by the accumulator's kind (closures-and-calls.md §14), which apply the closure.
+// If its setting `arrayTemplates` is on, the compiler can emit an array template, one of the ops `eco.array.map`,
+// `indexed_map`, `initialize`, `foldl` and `foldr`, in place of a call of the kernel function with all its arguments.
+// It keeps the call if the array's type contains a type variable, or if the stages of the callback's type do not take
+// exactly the arguments that the template gives. An array here is a JsArray, not an `Array` of elm/core, which is
+// built from JsArrays.
 //
-// Callback order is native's (SPAN_014): first to last, except foldr, last to first. A fold over no
-// elements is its accumulator; a map over none, and initialize of a size at most 0, call nothing.
+// On the JVM a JsArray is a plain Java array whose class says what the elements are: `long[]` for Int, `double[]` for
+// Float, `int[]` for Char, as code points, and `Object[]` for anything else. The exception is a JsArray without
+// elements, which is normally one shared `Object[]` whatever the element type. So a loop can neither cast the array it
+// reads to the class it expects nor return a new array as it is. It uses two kinds of function of
+// `eco.runtime.JsArrays` instead:
+//
+//   * A view, such as `longsOf`, gives the array in the class asked for. For an empty array of another class it gives
+//     an empty one of the class asked for, and for a non-empty one of another class it throws.
+//   * An adopter, such as `ofLongs`, makes a new Java array a JsArray without copying it, so the array must not be
+//     written afterwards. For an empty one it gives the shared empty JsArray. If the program runs with
+//     `-Deco.arrays.check=true`, it also checks that an `Object[]` holds no Int, Float or Char.
+//
+// If `directCallee` gives a function, the template becomes a counted loop. The loop goes over the view of the array,
+// or for `initialize`, which reads no array, over the indexes below the size. For the ops that read an array the op's
+// `elem_kind` decides which view, and for the ops that make one its `result_kind` decides the class of the new one.
+// Each round calls the function with the captures first, and boxes or unboxes a value only where its kind differs
+// from the one wanted. The loop does not read the callback, so a closure that has no other use need not be created.
+// If `directCallee` gives none, the template becomes a call of the kernel function in `eco.kernel.elm.JsArray`, in
+// the variant for the kind of the callback's results or of the accumulator, which applies the closure.
+//
+// Either way the callback is called for the elements first to last, except by `foldr`, which goes last to first. It is
+// not called for an empty array or for a size of 0 or less: a fold then gives its initial accumulator and the others
+// the empty array.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,18 +45,22 @@ namespace eco::jvm {
 
 namespace {
 
+/// The class with the views and adopters of JsArrays.
 constexpr const char *JsArraysC = "eco/runtime/JsArrays";
+/// The class of the JsArray kernel functions. Those called from this file apply the callback's closure.
 constexpr const char *JsArrayK = "eco/kernel/elm/JsArray";
 
-// The JVM array of a slot letter: descriptor, element load and store, JsArrays view and adopter.
+/// The class of Java array that holds the elements of one slot letter (EcoToJvmShapes.h), and how to work with it.
+/// The strings are literals.
 struct ArrayKind {
-    const char *desc;   // "[J"
-    Op load;            // laload
-    Op store;           // lastore
-    const char *view;   // JsArrays.longsOf
-    const char *adopt;  // JsArrays.ofLongs
+    const char *desc;   ///< The descriptor of the array class.
+    Op load;
+    Op store;
+    const char *view;   ///< The name of the view in `JsArrays`.
+    const char *adopt;  ///< The name of the adopter in `JsArrays`.
 };
 
+/// Returns the array class for elements of the slot letter `l`: `J`, `D` or `C`. Any other letter gives `Object[]`.
 ArrayKind arrayKindOf(char l) {
     switch (l) {
     case 'J':
@@ -58,7 +74,9 @@ ArrayKind arrayKindOf(char l) {
     }
 }
 
-// The kernel variant suffix of a slot kind: _Int, _Float, _Char; "" for boxed.
+/// Returns the end of the name of the variant of the kernel functions `map`, `indexedMap_Int` and `initialize_Int`
+/// for callback results of the slot kind `k`: `_Int` for 1, `_Float` for 2, `_Char` for 3, and an empty string for 0,
+/// which is boxed, and any other number. The string is a literal.
 const char *kindSuffix(int64_t k) {
     switch (k) {
     case 1:
@@ -100,11 +118,14 @@ bool FunctionConverter::lowerArrayOp(mlir::Operation *op, bool &handled) {
     if (!elem_kind || !result_kind || op->getNumOperands() < 1 + nk || op->getNumResults() != 1) {
         return fail(op, "array template without elem_kind, result_kind, its operands or its result");
     }
+    // Where `directCallbackUse` returns true, the closure may not have been created, so the conditions there must
+    // imply that `directCallee` gives a function here.
     if (const FuncSym *f = directCallee(op, nk, nargs)) {
         return lowerArrayDirect(op, *f, nk);
     }
-    // Fallback: the kernel (or its typed twin) applies the closure.
     mlir::Value r = op->getResult(0);
+    // `sfx` is for the kind of the results. The `_Int` that `indexedMap_Int` and `initialize_Int` always have means
+    // that their Int parameters are raw.
     std::string sfx = kindSuffix(result_kind.getInt());
     if (n == "eco.array.map") {
         push(op->getOperand(0));
@@ -121,7 +142,8 @@ bool FunctionConverter::lowerArrayOp(mlir::Operation *op, bool &handled) {
         push(op->getOperand(0));
         cb.invokeStatic(JsArrayK, "initialize_Int" + sfx, "(JJLjava/lang/Object;)Ljava/lang/Object;");
     } else {
-        // foldl / foldr: an Int, Float or Char accumulator (and result) through the twin of its kind.
+        // Each fold has twins, variants that take and return an Int, Float or Char accumulator raw. The letters in a
+        // twin's name are those of its parameters and, after the underscore, of its result.
         std::string base = n == "eco.array.foldl" ? "foldl" : "foldr";
         SsaKind ak = kindOf(op->getOperand(1), op);
         SsaKind rk = kindOf(r, op);
@@ -154,7 +176,7 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
     ArrayKind ik = arrayKindOf(in), ok = arrayKindOf(out);
     using Arg = std::pair<std::function<void()>, SsaKind>;
 
-    // arr = JsArrays.<view>(array); len = arr.length.
+    // Emits code that sets the new locals `arr` and `len` to the view of `array` and its length.
     auto viewOf = [&](mlir::Value array, Local &arr, Local &len) {
         arr = cb.newLocal(JType::Ref, ik.desc);
         len = cb.newLocal(JType::Int);
@@ -165,7 +187,7 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
         cb.op(Op::ArrayLength);
         cb.store(len);
     };
-    // arr[i], read in the element class.
+    // Returns the callback argument `arr[i]`.
     auto element = [&](Local arr, Local i) {
         return Arg{[this, arr, i, ik]() {
                        cb.load(arr);
@@ -174,7 +196,8 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
                    },
                    shapes::kindOfLetter(in)};
     };
-    // for (i = 0; i < len; i++) body(i), first to last; or from len - 1 down to 0.
+    // Emits a loop around the code that `body(i)` emits, with `i` going from 0 to `len - 1`, or back from there to 0
+    // if `down`.
     auto loop = [&](Local len, bool down, auto body) {
         Local i = cb.newLocal(JType::Int);
         Label head = cb.newLabel(), end = cb.newLabel();
@@ -202,7 +225,9 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
         cb.goTo(head);
         cb.bind(end);
     };
-    // result = new <out>[len]; loop storing value(i) at `out`; result adopted by JsArrays.of<...>.
+    // Emits code that sets the op's result to a new array of `len` elements. `value(i)` must emit the code that
+    // leaves element `i` on the stack, and return its kind. That code must contain no label or branch, because the
+    // array and the index are on the stack below it.
     auto build = [&](Local len, auto value) {
         Local res = cb.newLocal(JType::Ref, ok.desc);
         cb.load(len);
@@ -236,6 +261,8 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
 
     if (n == "eco.array.foldl" || n == "eco.array.foldr") {
         mlir::Value acc0 = op->getOperand(1);
+        // The accumulator is the last argument of the callback. It is kept in the kind that `f` takes, so that it is
+        // converted at most once a round, when `f` returns another kind.
         SsaKind ak = f.params.back();
         Local acc = cb.newLocal(jtypeOf(ak));
         push(acc0);
@@ -277,7 +304,8 @@ bool FunctionConverter::lowerArrayDirect(mlir::Operation *op, const FuncSym &f, 
         });
         return true;
     }
-    // eco.array.initialize: len = JsArrays.templateSize(size) (0 for size <= 0); f (offset + i).
+    // What is left is eco.array.initialize. `templateSize` gives 0 for a size of 0 or less, and throws if the size is
+    // greater than an int can hold.
     Local offset = cb.newLocal(JType::Long);
     Local len = cb.newLocal(JType::Int);
     pushAs(op->getOperand(2), SsaKind::I64, op);

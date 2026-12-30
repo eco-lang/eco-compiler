@@ -20,9 +20,9 @@
 
 namespace Elm {
 
-// Returns the bucket of `bytes` in a size histogram of `num_buckets` buckets, laid out as the
-// allocation size histogram comment in GCStats.hpp describes: sizes under 16 go to bucket 0, and
-// sizes past the last bucket's lower bound to the last bucket.
+/// Returns the bucket of `bytes` in a size histogram of `num_buckets` buckets, laid out as the
+/// allocation size histogram comment in GCStats.hpp describes: sizes under 16 go to bucket 0, and
+/// sizes past the last bucket's lower bound to the last bucket.
 static inline size_t allocSizeBucketIndex(size_t bytes, size_t num_buckets) {
     if (bytes < GCStats::ALLOC_HISTOGRAM_BASE) return 0;
     // floor(log2(bytes)); bit_width(x) returns 1 + floor(log2(x)) for x > 0.
@@ -33,7 +33,7 @@ static inline size_t allocSizeBucketIndex(size_t bytes, size_t num_buckets) {
     return idx;
 }
 
-// Returns `bytes` as text: in bytes below 1 KiB, else in whole KiB below 1 MiB, else in whole MiB.
+/// Returns `bytes` as text: in bytes below 1 KiB, else in whole KiB below 1 MiB, else in whole MiB.
 static std::string formatBytes(size_t bytes) {
     std::ostringstream oss;
     oss << std::fixed;
@@ -47,8 +47,9 @@ static std::string formatBytes(size_t bytes) {
     return oss.str();
 }
 
-// Returns the short name of tag `t`, or "<unknown>" for a value this table does not list; this is
-// `gcTagName`. A tag added to `Tag` needs a case here, or it prints as "<unknown>".
+/// Returns the short name of tag `t`, or "<unknown>" for a value this table does not list; this is
+/// `gcTagName`. The string is a literal. A tag added to `Tag` needs a case here, or it prints as
+/// "<unknown>".
 static const char* tagName(int t) {
     switch (t) {
         case Tag_Int:               return "Int";
@@ -84,8 +85,8 @@ static const char* tagName(int t) {
     }
 }
 
-// Returns `ns` as text in the largest unit that keeps the number at least 1, such as "123 ns",
-// "1.23 µs", "45.67 ms" or "1.23 s": whole nanoseconds, otherwise two decimal places.
+/// Returns `ns` as text in the largest unit that keeps the number at least 1, such as "123 ns",
+/// "1.23 µs", "45.67 ms" or "1.23 s": whole nanoseconds, otherwise two decimal places. 0 gives "0 ns".
 static std::string formatTime(uint64_t ns) {
     std::ostringstream oss;
     oss << std::fixed;
@@ -108,9 +109,9 @@ static std::string formatTime(uint64_t ns) {
 //
 // Each takes the arrays to print, so the same code prints the cumulative and the latest snapshot.
 
-// Prints one residency histogram titled with `header_label`: a row per non-empty bucket, a total
-// row, a row for the pinned blocks if any, and, when `include_per_major_avg`, the averages per
-// snapshot. Prints nothing when `residency_snapshots` is 0.
+/// Prints one residency histogram titled with `header_label`: a row per non-empty bucket, a total
+/// row, a row for the pinned blocks if any, and, when `include_per_major_avg`, the averages per
+/// snapshot. Prints nothing when `residency_snapshots` is 0.
 static void printResidencyHistogramBlock(
     const char* header_label,
     const uint64_t residency_pages[GCStats::RESIDENCY_BUCKETS],
@@ -272,9 +273,9 @@ static void printResidencyHistogramBlock(
     }
 }
 
-// Prints one free-list histogram titled with `header_label`: a row per non-empty size class with
-// its cell size, a row for free whole blocks if any, a total row, and, when
-// `include_per_major_avg`, the averages per snapshot. Prints nothing when `freelist_snapshots` is 0.
+/// Prints one free-list histogram titled with `header_label`: a row per non-empty size class with
+/// its cell size, a row for free whole blocks if any, a total row, and, when
+/// `include_per_major_avg`, the averages per snapshot. Prints nothing when `freelist_snapshots` is 0.
 static void printFreelistHistogramBlock(
     const char* header_label,
     const uint64_t freelist_cells_by_class[GCStats::FREELIST_CLASS_BUCKETS],
@@ -468,8 +469,8 @@ void GCStats::recordMinorGCEnd(uint64_t elapsed_ns, size_t freed) {
     minor_time_histogram[bucket]++;
 }
 
-// Returns the residency bucket of a block whose live fraction is `live_frac`, in the layout
-// `GCStats::RESIDENCY_BUCKETS` describes.
+/// Returns the residency bucket of a block whose live fraction is `live_frac`, in the layout
+/// `GCStats::RESIDENCY_BUCKETS` describes.
 static inline int residencyBucket(double live_frac) {
     if (live_frac <= 0.0)  return 0;   // Fully empty.
     if (live_frac <= 0.01) return 1;
@@ -592,10 +593,10 @@ void GCStats::recordFreeListSnapshot() {
     latest_freelist_snapshots = 1;
 }
 
-// The origin of process-relative time: a steady-clock reading taken during the static
-// initialisation of this file. Static initialisation runs before `main`, but its order across files
-// is unspecified, so code that runs during another file's static initialisation may still see it
-// as zero.
+/// The origin of process-relative time: a steady-clock reading taken during the static
+/// initialisation of this file. Static initialisation runs before `main`, but its order across files
+/// is unspecified, so code that runs during another file's static initialisation may still see it
+/// as zero.
 static const std::chrono::steady_clock::time_point g_process_start =
     std::chrono::steady_clock::now();
 
@@ -669,7 +670,7 @@ void GCStats::recordMajorGCEvent(uint64_t total_ns,
 }
 
 namespace {
-// Returns the name `gcMajorReasonName` documents for `r`.
+/// Returns the name `gcMajorReasonName` documents for `r`, a string literal.
 const char* majorReasonName(GCStats::MajorReason r) {
     switch (r) {
         case GCStats::MajorReason::Occupancy:       return "occupancy";
@@ -1113,7 +1114,7 @@ void GCStats::print() const {
 
     printMajorGCEventLog();
 
-    // The old-gen walls (HEAP_043), each shown against the old generation's current cap.
+    // The old-gen walls, each shown against the old generation's current cap.
     {
         const size_t cap = Allocator::instance().getOldGenMaxBytes();
         const double mb = 1024.0 * 1024.0;
@@ -1448,8 +1449,9 @@ void GCStats::print() const {
     // ========== Per-Kind Retention Histogram ==========
     //
     // One row per tag with promoted or surviving objects, most promoted first. The "surv" ratio
-    // divides by the per-tag allocation count, which misses inline allocations (HEAP_034), so it is
-    // marked with "!" when it comes out above 100%.
+    // divides by the per-tag allocation count. That count misses the inline allocations of compiled code
+    // and is 0 while the allocation census is off, so the ratio is marked with "!" when it comes out above
+    // 100%.
     {
         struct Row {
             int tag;
@@ -1651,7 +1653,10 @@ void GCStats::print() const {
             /*include_per_major_avg=*/false);
     }
 
-    // ========== CAF Permanent Space (default-on; ECO_CAF_PERMANENT=0) ====
+    // ========== Permanent Space ==========
+    //
+    // Permanent space can hold, among other things, the values of top-level constants (CAFs). An
+    // `ECO_CAF_PERMANENT` that starts with `0` turns their promotion to it off.
     {
         const PermanentSpace::Stats &ps = PermanentSpace::instance().stats;
         const uint64_t promoted = ps.values_promoted.load();
@@ -2080,22 +2085,22 @@ double GCPhaseTotals::mmu(const std::vector<PauseEvent>& sorted_in, uint64_t wal
 
 namespace {
 
-// Returns `ns` as milliseconds with three decimals, such as "1.250 ms".
+/// Returns `ns` as milliseconds with three decimals, such as "1.250 ms".
 std::string fmtMs(uint64_t ns) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.3f ms", ns / 1.0e6);
     return buf;
 }
 
-// Returns `ns` as seconds with three decimals, such as "0.042 s".
+/// Returns `ns` as seconds with three decimals, such as "0.042 s".
 std::string fmtS(uint64_t ns) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.3f s", ns / 1.0e9);
     return buf;
 }
 
-// Prints one line for the pause durations `d` under `label`: count, total, the 50th, 90th, 99th and
-// 99.9th percentiles and the maximum, or "none" when `d` is empty. Sorts its own copy of `d`.
+/// Prints one line for the pause durations `d` under `label`: count, total, the 50th, 90th, 99th and
+/// 99.9th percentiles and the maximum, or "none" when `d` is empty. Sorts its own copy of `d`.
 void printPauseLine(const char* label, std::vector<uint64_t> d) {
     std::sort(d.begin(), d.end());
     if (d.empty()) {
@@ -2137,6 +2142,7 @@ void GCStats::printThreadedGcBlocks() const {
             else if (e.kind == 3) k_t0.push_back(e.dur_ns);
             else if (e.kind == 4) k_slice.push_back(e.dur_ns);
             else if (e.kind == 5) k_handoff.push_back(e.dur_ns);
+            // Kinds 1 and 2, and any kind that is not one of the six.
             else with_major.push_back(e.dur_ns);
         }
         char buf[256];
@@ -2223,6 +2229,8 @@ void GCStats::printThreadedGcBlocks() const {
         std::cout << "\nMinor GC Phase Breakdown (threaded-gc-00):" << std::endl;
         const double n = static_cast<double>(t.minor_records);
         const uint64_t denom = t.minor_pause_ns ? t.minor_pause_ns : 1;
+        // The record fields of a parallel or region-nursery minor (`par_*`, `rg_*`) are not totalled in
+        // `tg`, so the time they hold shows as "unaccounted" unless another phase includes it.
         const uint64_t accounted = t.stack_walk_ns + t.roots_longlived_jit_ns +
             t.roots_stackmap_ns + t.roots_ranges_ns + t.roots_external_ns +
             t.drain_tospace_ns + t.drain_promoted_ns + t.tail_ns + t.large_body_sweep_ns;
@@ -2305,32 +2313,31 @@ void GCStats::printThreadedGcBlocks() const {
 }
 
 // ---------------------------------------------------------------------------
-// Per-collection event log (ECO_GC_EVENT_LOG=<path>), tab-separated.
+// Event log (ECO_GC_EVENT_LOG=<path>), tab-separated.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-// The process's one event-log writer, behind the `gcEventLog*` functions.
-//
-// It is created on first use and lives until static destruction at exit. It holds the path from
-// the environment and, once the first row is written, the open file and the external-scanner
-// column names. Every write takes `mu_`. A row is the minor row's layout: kind, tid, seq,
-// `kMinorNumericCols` numbers, a pair per scanner column and the `ext:late` pair, the four major
-// times and the reason, `kParCols` parallel-minor columns and `kRegionCols` region columns. Each
-// write fills the columns it has and writes "-" in the rest, so the counts below must match the
-// header that `open` writes.
+/// The process's one event-log writer, behind the `gcEventLog*` functions.
+///
+/// It is created on first use and lives until static destruction at exit. Several threads may write at
+/// once. A row of any kind has the minor row's layout: kind, tid, seq, the numbers of a minor, a pair per
+/// scanner column and the `ext:late` pair, the four major times and the reason, the parallel-minor columns
+/// and the region columns. Each write fills the columns it has and writes "-" in the rest.
 class GCEventLogImpl {
 public:
-    // Returns the writer, creating it on the first call.
+    /// Returns the writer, creating it on the first call.
     static GCEventLogImpl& instance() {
         static GCEventLogImpl inst;
         return inst;
     }
-    // Returns whether a path was given.
+    /// Returns whether a path was given.
     bool enabled() const { return path_ != nullptr; }
 
-    // The writers below implement the `gcEventLog*` functions of the same names; their column use
-    // is documented there.
+    // The write functions below each write the row that the `gcEventLog*` function of the same name
+    // documents. Each takes `mu_`, and does nothing if the file is not open and cannot be opened.
+
+    /// Writes the row of `gcEventLogMinor`.
     void writeMinor(const MinorGCRecord& r, uint64_t seq, const char* const* names,
                     size_t n_names) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -2377,6 +2384,7 @@ public:
         finish(line);
     }
 
+    /// Writes the row of `gcEventLogMajor`.
     void writeMajor(uint64_t seq, uint64_t start_ns, uint64_t total_ns, uint64_t mark_ns,
                     uint64_t sweep_ns, uint64_t roots_ns, const char* reason) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -2393,6 +2401,7 @@ public:
         finish(line);
     }
 
+    /// Writes the row of `gcEventLogPause`.
     void writePause(uint64_t seq, uint64_t start_ns, uint64_t dur_ns, uint8_t kind) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!open(nullptr, 0)) return;
@@ -2411,6 +2420,7 @@ public:
         finish(line);
     }
 
+    /// Writes the row of `gcEventLogStall`.
     void writeStall(uint64_t start_ns, uint64_t dur_ns, const char* client, bool in_pause) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!open(nullptr, 0)) return;
@@ -2427,6 +2437,7 @@ public:
         finish(line);
     }
 
+    /// Writes the row of `gcEventLogJob`.
     void writeJob(uint64_t post_ns, uint64_t start_ns, uint64_t end_ns, uint64_t bytes,
                   const char* client) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -2447,6 +2458,7 @@ public:
         finish(line);
     }
 
+    /// Writes the row of `gcEventLogCycle`.
     void writeCycle(uint64_t seq, uint64_t t0_ns, uint64_t span_ns, uint32_t span_minors,
                     uint64_t units, const char* finish_reason) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -2465,35 +2477,38 @@ public:
         finish(line);
     }
 
-    // Flushes the file if it is open.
+    /// Flushes the file if it is open.
     void flush() {
         std::lock_guard<std::mutex> lock(mu_);
         if (file_) std::fflush(file_);
     }
 
 private:
-    // The number of numeric columns of a minor row after kind, tid and seq: start_ns to majflt.
+    // The three column counts below must match the header that `open` writes.
+
+    /// The number of numeric columns of a minor row after kind, tid and seq: start_ns to majflt.
     static constexpr int kMinorNumericCols = 27;
-    // The number of parallel-minor columns, which follow major_reason.
+    /// The number of parallel-minor columns, which follow major_reason.
     static constexpr int kParCols = 8;
-    // The number of region-nursery columns, which come last.
+    /// The number of region-nursery columns, which come last.
     static constexpr int kRegionCols = 23;
 
-    // Reads `ECO_GC_EVENT_LOG`; an unset or empty value leaves the log disabled.
+    /// Reads `ECO_GC_EVENT_LOG`; an unset or empty value leaves the log disabled.
     GCEventLogImpl() {
         const char* p = std::getenv("ECO_GC_EVENT_LOG");
         if (p && *p) path_ = p;
     }
 
-    // Returns whether the file is open, opening it and writing the header on the first call that
-    // finds it closed. The scanner columns are taken from `names` at that call and never change. A
-    // failed open is not retried. The caller must hold `mu_`.
+    /// Returns whether the file is open, opening it and writing the header on the first call that
+    /// finds it closed. The scanner columns are taken from `names` at that call and never change. A
+    /// failed open is not retried. The caller must hold `mu_`.
     bool open(const char* const* names, size_t n_names) {
         if (!path_) return false;
         if (file_) return true;
         if (failed_) return false;
-        // Close-on-exec, so the log does not leak into eco-run when `eco run` replaces the process
-        // (invariant ExecHandOver). glibc and musl take the `e` mode; macOS does not.
+        // Close-on-exec, so the log does not stay open in eco-run when `eco run` replaces the process.
+        // glibc and musl take the `e` mode; macOS does not, so it sets the flag after opening. On any
+        // other platform the file is not close-on-exec.
 #if defined(__linux__)
         file_ = std::fopen(path_, "we");
 #else
@@ -2527,37 +2542,37 @@ private:
         return true;
     }
 
-    // Returns the calling thread's row id, given out in order of each thread's first row.
+    /// Returns the calling thread's row id, given out in order of each thread's first row.
     static uint64_t tid() {
         static std::atomic<uint64_t> next{0};
         thread_local uint64_t id = next++;
         return id;
     }
-    // Appends `v` to the row `l` as a new column.
+    /// Appends `v` to the row `l` as a new column.
     static void addField(std::string& l, const char* v) {
         if (!l.empty()) l += '\t';
         l += v;
     }
-    // Appends `v` in decimal to the row `l` as a new column.
+    /// Appends `v` in decimal to the row `l` as a new column.
     static void addNum(std::string& l, uint64_t v) {
         if (!l.empty()) l += '\t';
         l += std::to_string(v);
     }
-    // Appends `n` empty ("-") columns to the row `l`.
+    /// Appends `n` empty ("-") columns to the row `l`.
     static void dashes(std::string& l, size_t n) {
         for (size_t i = 0; i < n; ++i) addField(l, "-");
     }
-    // Ends the row `l` and writes it to the open file. The caller must hold `mu_`.
+    /// Ends the row `l` and writes it to the open file. The caller must hold `mu_`.
     void finish(std::string& l) {
         l += '\n';
         std::fputs(l.c_str(), file_);
     }
 
-    const char* path_ = nullptr;   // As `getenv` returned it; null when the log is off. Not copied.
-    FILE* file_ = nullptr;         // Guarded by `mu_`. Never closed; flushed at exit.
-    bool failed_ = false;          // Guarded by `mu_`.
-    std::mutex mu_;
-    std::vector<std::string> ext_cols_;   // Guarded by `mu_`. Fixed when the file is opened.
+    const char* path_ = nullptr;   ///< Null when the log is off. `getenv`'s own pointer, not a copy.
+    FILE* file_ = nullptr;         ///< Guarded by `mu_`. Never closed; flushed at exit.
+    bool failed_ = false;          ///< Guarded by `mu_`.
+    std::mutex mu_;                ///< Guards `file_`, its contents, `failed_` and `ext_cols_`.
+    std::vector<std::string> ext_cols_;   ///< Guarded by `mu_`. Fixed when the file is opened.
 };
 
 }  // namespace
@@ -2649,13 +2664,13 @@ void HelperStatsSnapshot::mergeMax(const HelperStatsSnapshot& o) {
 }
 
 namespace {
-// Returns `b` bytes as mebibytes with two decimals, such as "1.50 MB".
+/// Returns `b` bytes as mebibytes with two decimals, such as "1.50 MB".
 std::string fmtMB3(uint64_t b) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.2f MB", b / (1024.0 * 1024.0));
     return buf;
 }
-// Returns `ns` as milliseconds with three decimals; the same as `fmtMs`.
+/// Returns `ns` as milliseconds with three decimals; the same as `fmtMs`.
 std::string fmtMs3(uint64_t ns) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.3f ms", ns / 1.0e6);
@@ -2707,7 +2722,7 @@ void GCStats::printStackWalkBlock() const {
     std::cout << buf << std::endl;
     std::snprintf(buf, sizeof buf, "  host unwinder re-seeds:  %llu", (unsigned long long)w.reseeds);
     std::cout << buf << std::endl;
-    std::snprintf(buf, sizeof buf, "  public unwinder lookups: %llu (failed %llu)",
+    std::snprintf(buf, sizeof buf, "  public unwinder lookups: %llu (%llu without unwind information)",
                   (unsigned long long)w.public_lookups, (unsigned long long)w.public_failures);
     std::cout << buf << std::endl;
     if (w.resolver_checks > 0) {
@@ -2800,6 +2815,7 @@ void GCStats::printRegionBlock() const {
     std::cout << buf << std::endl;
     std::vector<uint32_t> u = r.util_ppm;
     std::sort(u.begin(), u.end());
+    // The `q` quantile of `u`, taking the index rounded down; `GCPhaseTotals::percentile` rounds up instead.
     auto pct = [&](double q) -> double {
         if (u.empty()) return 0.0;
         size_t i = static_cast<size_t>(q * static_cast<double>(u.size() - 1));
@@ -2989,6 +3005,7 @@ void GCStats::printHelperBlock() const {
                   (h.commit_ahead_bytes > 0 && !h.populate_supported)
                       ? " (unsupported: no MADV_POPULATE_WRITE)" : "");
     std::cout << buf << std::endl;
+    // Indexed by `gc::HelperClient`.
     static const char* kNames[] = {"decommit", "populate", "test"};
     uint64_t helper_cpu = 0;
     for (int c = 0; c < HelperStatsSnapshot::kClients; ++c) {

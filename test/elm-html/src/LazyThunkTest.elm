@@ -1,14 +1,17 @@
 module LazyThunkTest exposing (main)
 
-{-| `Html.Lazy` passes its arguments to the view function in their own kinds, with no box
-(plans/primitive-boxing-zero.md §4): a saturated `lazyN f a1 … an` reaches the kernel as one thunk, the
-partial application `lazyApplyN f a1 … an` with only its `()` parameter left, whose captures hold an Int,
-Float or Char raw.
+{-| `Html.Lazy` passes an Int, Float or Char to the view function without boxing it. The view would
+show the same result if it were boxed, so the output alone cannot tell.
 
-The program calls `lazy` at an Int, a Float, a Char and a Bool; `lazy3` at an Int, a Float and a Char
-together; `lazy8` at eight Ints; `lazy` with a top-level view function and with a closure that captures a
-local; and `lazy` as a function value (`List.map2 Lazy.lazy`). Each view logs what it was given. No
-`Elm_Kernel_VirtualDom_lazy` … `lazy8` call is left in the program, and nothing is boxed.
+The compiler turns a call of `lazyN` with all its arguments into a call of the kernel `lazyThunk` on
+one closure, which captures the view function and the arguments, each in its own representation, and
+takes only a `()`.
+
+The program calls `lazy` at an Int, a Float, a Char and a Bool; `lazy3` at an Int, a Float and a
+Char together; `lazy8` at eight Ints; `lazy` with a top-level view function and with a closure that
+captures a local; and `lazy` as a function value (`List.map2 Lazy.lazy`). Each view logs what it was
+given. The checks are that nothing is boxed, that `lazyThunk` is called, and that no call of the
+`lazy` or the `lazy8` kernel is left.
 
 -}
 

@@ -1,11 +1,15 @@
 module WebGLValuesTest exposing (main)
 
-{-| elm-explorations/webgl's values build and the program runs on every runner
-(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, test 4): meshes of every kind, settings of every
-kind, two shaders written as `[glsl| |]` literals, entities over each mesh, and a `toHtmlWith` node, all
-inside a `Platform.worker`. It logs how many it built and `Debug.toString` of three settings, whose
-printing does not depend on a kernel; it never prints a Shader, an Entity, a Mesh (its `Vec3`s) or the
-node, whose printing differs between JavaScript objects and native values. Recorded from stock Elm.
+{-| A program can build elm-explorations/webgl values without drawing them, and must then compile
+and run where there is no browser. This one builds, inside a `Platform.worker`, a mesh of each kind,
+a list of settings, two shaders written as `[glsl| |]` literals, an entity for each mesh and a
+`toHtmlWith` node.
+
+It logs how many it built, and three settings, whose printing does not depend on a kernel. The
+expected lines are meant to be those of stock Elm. The program never prints a Shader, an Entity, a
+Mesh (because of its `Vec3`s) or the node, whose printing differs between JavaScript objects and
+native values.
+
 -}
 
 -- CHECK: meshes: 9
@@ -27,19 +31,27 @@ import WebGL.Settings.DepthTest as DepthTest
 import WebGL.Settings.StencilTest as StencilTest
 
 
+{-| The attributes of one vertex, as `vertexShader` declares them.
+-}
 type alias Vertex =
     { position : Vec3, color : Vec3 }
 
 
+{-| The uniforms of an entity, as `vertexShader` declares them.
+-}
 type alias Uniforms =
     { perspective : Mat4 }
 
 
+{-| Returns a vertex at `x`, `y` in the plane z = 0.
+-}
 v : Float -> Float -> Vertex
 v x y =
     Vertex (vec3 x y 0) (vec3 1 x y)
 
 
+{-| One mesh from each function that makes one, and an empty one.
+-}
 meshes : List (Mesh Vertex)
 meshes =
     [ WebGL.triangles [ ( v 0 0, v 1 1, v 1 -1 ) ]
@@ -54,6 +66,8 @@ meshes =
     ]
 
 
+{-| A vertex shader that uses both attributes, the uniform and the varying.
+-}
 vertexShader : Shader Vertex Uniforms { vcolor : Vec3 }
 vertexShader =
     [glsl|
@@ -68,6 +82,8 @@ vertexShader =
     |]
 
 
+{-| A fragment shader that paints the varying colour.
+-}
 fragmentShader : Shader {} Uniforms { vcolor : Vec3 }
 fragmentShader =
     [glsl|
@@ -79,6 +95,8 @@ fragmentShader =
     |]
 
 
+{-| Settings of nine kinds, all given to each entity.
+-}
 settings : List Setting
 settings =
     [ DepthTest.default
@@ -101,16 +119,22 @@ settings =
     ]
 
 
+{-| The uniforms given to each entity.
+-}
 uniforms : Uniforms
 uniforms =
     { perspective = Mat4.makePerspective 45 (4 / 3) 0.01 100 }
 
 
+{-| One entity for each mesh.
+-}
 entities : List WebGL.Entity
 entities =
     List.map (\mesh -> WebGL.entityWith settings vertexShader fragmentShader mesh uniforms) meshes
 
 
+{-| A WebGL node that holds the entities. It is built and counted but never rendered.
+-}
 html : Html msg
 html =
     WebGL.toHtmlWith [ WebGL.alpha True, WebGL.depth 1, WebGL.clearColor 0 0 0 1, WebGL.antialias ]
@@ -127,6 +151,8 @@ main =
         }
 
 
+{-| Logs the counts and the three settings, then `done`.
+-}
 report : ()
 report =
     let

@@ -4,14 +4,10 @@ module System.IOError exposing
     , toString
     )
 
-{-| The compiler's own type for a failed IO operation, and the one place that
-says how a failure of eco/system or of eco/kernel becomes one.
-
-The constructors and their rendering are those of `Eco.IO.Error`, which the
-compiler used before its file and console IO moved to eco/system
-(plans/compiler-io-on-eco-system.md D8), so every report and crash message
-built from an `IOError` reads as it did. A failure always names the path the
-compiler gave the operation, never a path eco/system parsed from it.
+{-| Failures of IO operations reach the compiler in several types: eco/system
+has one for files and one for streams, and eco/kernel has its own. This module
+gives the compiler a single type for them, `IOError`, with a conversion from
+each and one short wording for messages.
 
 @docs IOError
 @docs fromFileSystem, fromStream, fromKernel
@@ -24,11 +20,40 @@ import FileSystem
 import Stream
 
 
-{-| A failed IO operation, classified by what went wrong. The `String` or
-`Maybe String` a constructor carries is the path concerned, when there is one.
-`OtherIOError` is every other failure: `tag` is the classification number the
-eco/kernel kernels gave it (0 for one that came from eco/system), and `message`
-describes it.
+{-| A failed IO operation, classified by what went wrong. Its paths are plain
+text, not eco/system's `Path`.
+
+`FileNotFound` means that nothing exists at the path. With the path `""` it
+means that an empty path was refused, or that the program could not find out a
+path it needed, such as the current directory.
+
+`PermissionDenied` covers both access permissions and a privilege the program
+does not have.
+
+`NotADirectory` means that the path, or an entry on it, had to be a directory
+and is something else.
+
+`IsADirectory` means that a directory was found where a file was needed.
+
+`AlreadyExists` means that something is already at the path.
+
+`NoSpaceLeft` means that the storage device is full or a quota is used up. Its
+path is `Nothing` when none is known.
+
+`TooManyOpenFiles` means that the program, or the whole system, has reached its
+limit of open files.
+
+`BrokenPipe` means that the other end of a pipe was closed. Of the conversions
+here only `fromKernel` gives it. Its path is `Nothing` when none is known.
+
+`BadFileDescriptor` means that an operation used a file handle that is not open.
+
+`OtherIOError` is any failure that the conversion used did not classify.
+`fromStream` classifies none. `message` describes it, and `path` is `Nothing`
+when none is known. `tag` is the number eco/kernel gave the kind of failure, and
+is 0 for a failure from eco/system. An eco/kernel failure can have the number 0
+too.
+
 -}
 type IOError
     = FileNotFound String
@@ -43,12 +68,13 @@ type IOError
     | OtherIOError { tag : Int, path : Maybe String, message : String }
 
 
-{-| Classifies a failure of eco/system's `FileSystem` or `FileSystem.Handle`
-about `path`, as the eco/kernel kernels classified the same errno: a missing
-entity is `FileNotFound`, a refused permission or privilege `PermissionDenied`,
-a directory where a file was needed (including a non-recursive remove of a
-directory) `IsADirectory`, and so on. A kind with no counterpart is an
-`OtherIOError` with the message eco/system gave.
+{-| Classifies a failure of an eco/system file operation on `path`.
+
+Where the result carries a path it is `path`, not the one in `err`. A
+non-recursive remove of a directory gives `IsADirectory`, and use of a closed
+handle gives `BadFileDescriptor`. A kind of failure not told apart here, such as
+a broken pipe, gives an `OtherIOError` with eco/system's message.
+
 -}
 fromFileSystem : String -> FileSystem.Error -> IOError
 fromFileSystem path err =
@@ -87,16 +113,16 @@ fromFileSystem path err =
             OtherIOError { tag = 0, path = nonEmpty path, message = FileSystem.errorToString err }
 
 
-{-| Classifies a failure of a standard stream, as `Stream.errorToString`
-describes it.
+{-| Converts a stream failure to an `OtherIOError` without a path, whose message
+is what `Stream.errorToString` gives.
 -}
 fromStream : Stream.Error -> IOError
 fromStream err =
     OtherIOError { tag = 0, path = Nothing, message = Stream.errorToString err }
 
 
-{-| Gives the same failure for an `Eco.IO.Error.IOError`, which the kernels the
-compiler still uses from eco/kernel fail with (`Eco.MVar`, `Eco.FileLock`).
+{-| Converts a failure of an eco/kernel operation, such as those of `Eco.MVar`,
+to the constructor of the same name.
 -}
 fromKernel : Eco.IO.Error.IOError -> IOError
 fromKernel err =
@@ -132,7 +158,7 @@ fromKernel err =
             OtherIOError r
 
 
-{-| A short human-readable description, for embedding in larger messages.
+{-| Returns a short description of the failure, for embedding in larger messages.
 -}
 toString : IOError -> String
 toString err =
@@ -168,7 +194,7 @@ toString err =
             r.message ++ pathSuffix r.path
 
 
-{-| ` (path)` for a path, and nothing for none.
+{-| Returns the path in parentheses after a space, or `""` when there is none.
 -}
 pathSuffix : Maybe String -> String
 pathSuffix maybePath =
@@ -180,7 +206,7 @@ pathSuffix maybePath =
             ""
 
 
-{-| The path, or `Nothing` for the empty one.
+{-| Returns the string, or `Nothing` when it is empty.
 -}
 nonEmpty : String -> Maybe String
 nonEmpty s =

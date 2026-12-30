@@ -1,17 +1,32 @@
-// mlir-equivalence — bootstrap-stage MLIR equivalence test runner.
+// eco's compiler is an Elm program that exists both as JavaScript run by node and as a native executable, and the two
+// must behave alike. This program compiles Elm test programs with both and compares the MLIR they write. If both were
+// built from the same sources, a difference points to a fault in one of them, for example in the back end that built
+// the native one, in the runtime, or in a C++ kernel function that differs from its JavaScript twin.
 //
-// For each Elm E2E test source under test/<package>/src/*Test.elm:
-//   1. Compile with Stage 2 compiler (eco-boot.js via node) to binary MLIR.
-//   2. Compile with Stage 6 compiler (eco-compiler native ELF) to binary MLIR.
-//   3. Compare the two binary MLIRs byte-for-byte.
+// The two compilers are named after the bootstrap stages that produce them. Stage 2 is `eco-boot.js`, run by node
+// through `eco-boot-runner.js`. Stage 6 is `eco-compiler`, the native executable. All three files must exist, or the
+// program exits with status 2.
 //
-// Each compile uses an isolated --builddir so caches never collide.
+// The sources are the files named `*Test.elm` or `*Stress.elm` directly inside the `src` directory of each package that
+// `test_package_dirs` lists. For each source:
+//   1. Stage 2 compiles it to MLIR, written in binary form.
+//   2. Stage 6 does the same, unless step 1 failed.
+//   3. The test passes if both compiles succeeded and the two files are equal byte for byte.
 //
-// Concurrency capped at 4 by default (override with MLIR_EQUIV_JOBS=<N>).
+// The two compiles use separate project caches, but they share the compiled packages in the eco home, the directory
+// where eco keeps packages for all projects. A package that Stage 2 has compiled is normally reused by Stage 6.
 //
-// Prerequisites: Stages 1..6 of guides/bootstrap.md must have been run; the
-// runner checks for the existence of eco-boot.js + eco-boot-runner.js and
-// eco-compiler and aborts with a clear diagnostic if either is missing.
+// Before compiling, the program deletes the project caches of each selected package, including those that other test
+// runners left there. The exit status is 0 if every test passed, 1 if one failed or none was selected, and 2 if a
+// compiler is missing.
+//
+// Among what is not tested: whether the MLIR is correct, since both compilers may be wrong in the same way; whether it
+// can be lowered or run; the test packages that `test_package_dirs` leaves out; the text form of MLIR and the other
+// output formats; and a difference in how the two compile a package, when either finds it already compiled in the eco
+// home.
+//
+// Directives in a source, such as `-- CONFIG:` and `-- COMPILE-ERROR:`, are not read. A test fails if a compiler
+// refuses its source, even where the source says that it should.
 
 #include <algorithm>
 #include <atomic>
@@ -42,69 +57,88 @@
 
 namespace fs = std::filesystem;
 
+/// The root of the source tree, which the build defines. The fallback is used only when it does not.
 #ifndef REPO_ROOT
 #define REPO_ROOT "/work"
 #endif
 
-// BUILD_DIR locates the per-package shadow directories materialized by
-// test/CMakeLists.txt (elm.json + src symlink under ${CMAKE_BINARY_DIR}/test/<pkg>/).
-// Test discovery walks <BUILD_DIR>/test/<pkg>/src for *.elm sources; per-test
-// --builddir scratch and any eco-stuff/elm-stuff caches then land alongside.
+/// The CMake build directory, which the build defines. The fallback is used only when it does not.
+///
+/// `<BUILD_DIR>/test/<package>` is a shadow of the package's directory in the source tree, made when CMake configures:
+/// a copy of `elm.json` and a link to `src`. The compilers run in the shadow, so their caches stay out of the source
+/// tree.
 #ifndef BUILD_DIR
 #define BUILD_DIR "/work/build"
 #endif
 
 namespace {
 
-// ANSI colors (only if stdout is a tty).
+/// The terminal escape sequences for coloured output. Each function returns its sequence, or an empty string when
+/// `enabled` is false. The returned strings are literals, valid for the whole run.
 struct Color {
     bool enabled;
+    /// Returns the sequence that starts red text.
     const char* red() const     { return enabled ? "\033[31m" : ""; }
+    /// Returns the sequence that starts green text.
     const char* green() const   { return enabled ? "\033[32m" : ""; }
+    /// Returns the sequence that starts yellow text.
     const char* yellow() const  { return enabled ? "\033[33m" : ""; }
+    /// Returns the sequence that starts cyan text.
     const char* cyan() const    { return enabled ? "\033[36m" : ""; }
+    /// Returns the sequence that starts grey text.
     const char* dim() const     { return enabled ? "\033[90m" : ""; }
+    /// Returns the sequence that starts bold text.
     const char* bold() const    { return enabled ? "\033[1m"  : ""; }
+    /// Returns the sequence that ends any colour or bold.
     const char* reset() const   { return enabled ? "\033[0m"  : ""; }
 };
 
+/// The colours of all output, enabled when standard output is a terminal. Messages on standard error follow it too.
 Color g_color{ static_cast<bool>(isatty(fileno(stdout))) };
 
+/// One Elm source to compile with both compilers.
 struct TestCase {
-    std::string package_dir;   // absolute path to test package (cwd for compiler)
-    std::string elm_file;      // absolute path to *.elm source
-    std::string display_name;  // "<package>/<TestName>"
+    std::string package_dir;   ///< The package's shadow directory, in which the compilers run.
+    std::string elm_file;      ///< Absolute path of the source.
+    std::string display_name;  ///< `<package>/<file name without .elm>`. The filter matches against it.
 };
 
+/// Which of the two compilers a compile uses.
 enum class Side { Stage2, Stage6 };
+/// Returns the name of `s`, as a literal valid for the whole run.
 const char* side_name(Side s) { return s == Side::Stage2 ? "Stage2" : "Stage6"; }
 
+/// How a finished child process ended, and the end of what it printed.
 struct ProcResult {
-    int exit_code = -1;
-    int term_signal = 0;
-    std::string stderr_tail;
+    int exit_code = -1;       ///< 128 plus the signal number if a signal ended it, 127 if it could not be started.
+    int term_signal = 0;      ///< The signal that ended it, or 0.
+    std::string stderr_tail;  ///< The end of its standard output and error together, or why it could not be started.
 };
 
+/// The outcome of one `TestCase`.
 struct TestResult {
     std::string display_name;
     bool passed = false;
-    std::string failure_reason;     // short one-line summary
-    std::string failure_detail;     // multi-line diff or stderr excerpt
-    std::string stage2_bin_path;    // binary MLIR (the compared artefact)
-    std::string stage6_bin_path;
+    std::string failure_reason;     ///< One line. Empty if the test passed.
+    std::string failure_detail;     ///< The failed compiler's output, or where the files differ. May be empty.
+    std::string stage2_bin_path;    ///< Where Stage 2 was told to write. The file may not exist after a failure.
+    std::string stage6_bin_path;    ///< Where Stage 6 writes, if it is run. The file may not exist after a failure.
 };
 
 // ----------------------------------------------------------------------------
-// Subprocess spawn with stderr capture.
+// Running a child process and capturing its output.
 // ----------------------------------------------------------------------------
 
-// Spawn argv[0..n-1] with env (or current env if env_inherit), cwd, and write
-// stdout+stderr to a single capture buffer (capped). Returns exit code.
+/// Runs the program `argv[0]` with the arguments that follow it, waits for it to end, and returns how it ended.
+///
+/// The child runs in `cwd`, with this process's environment plus the `KEY=VALUE` strings of `extra_env`. If its
+/// standard output and standard error together exceed `stderr_cap` bytes, only the last `stderr_cap` bytes are
+/// returned, after a line saying that the rest was cut. There is no time limit: a child that hangs blocks the caller
+/// for good.
 ProcResult spawn_capture(const std::vector<std::string>& argv,
                           const std::vector<std::string>& extra_env,
                           const std::string& cwd,
                           std::size_t stderr_cap = 8192) {
-    // plans/spawn-not-fork.md: spawned (posix_spawn / CreateProcessW), never forked.
     eco_test::CapturedRun run = eco_test::runCaptured(argv, extra_env, cwd);
     ProcResult r;
     r.exit_code = run.exitCode;
@@ -121,6 +155,9 @@ ProcResult spawn_capture(const std::vector<std::string>& argv,
 // Test case discovery.
 // ----------------------------------------------------------------------------
 
+/// Returns the shadow directories of the packages whose tests are compiled. The reference is valid for the whole run.
+///
+/// The list is kept by hand, separately from `ELM_TEST_PACKAGES` in `test/CMakeLists.txt`, which names more packages.
 const std::vector<std::string>& test_package_dirs() {
     static const std::vector<std::string> dirs = {
         BUILD_DIR "/test/elm",
@@ -129,6 +166,7 @@ const std::vector<std::string>& test_package_dirs() {
         BUILD_DIR "/test/elm-http",
         BUILD_DIR "/test/elm-json",
         BUILD_DIR "/test/elm-parser",
+        BUILD_DIR "/test/elm-random",
         BUILD_DIR "/test/elm-regex",
         BUILD_DIR "/test/elm-time",
         BUILD_DIR "/test/elm-url",
@@ -145,6 +183,9 @@ const std::vector<std::string>& test_package_dirs() {
     return dirs;
 }
 
+/// Returns the test sources of every package in `test_package_dirs`, sorted by display name.
+///
+/// Subdirectories of `src` are not searched, and a package without a `src` directory is skipped without a message.
 std::vector<TestCase> discover_tests() {
     std::vector<TestCase> cases;
     for (const auto& pkg : test_package_dirs()) {
@@ -155,7 +196,6 @@ std::vector<TestCase> discover_tests() {
             const fs::path& p = ent.path();
             if (p.extension() != ".elm") continue;
             std::string stem = p.stem().string();
-            // stress-elm uses `*Stress.elm`, others use `*Test.elm`. Accept both.
             if (stem.size() < 4) continue;
             const bool is_test   = stem.rfind("Test")   == stem.size() - 4;
             const bool is_stress = stem.size() >= 6 && stem.rfind("Stress") == stem.size() - 6;
@@ -178,11 +218,17 @@ std::vector<TestCase> discover_tests() {
 // Per-test driver.
 // ----------------------------------------------------------------------------
 
+/// The Stage 2 compiler. The program checks that it exists, and `ECO_BOOT_RUNNER` loads it.
 const char* ECO_BOOT_JS     = BUILD_DIR  "/compiler/build-kernel/bin/eco-boot.js";
+/// The script node is given to run the Stage 2 compiler.
 const char* ECO_BOOT_RUNNER = BUILD_DIR  "/compiler/build-kernel/bin/eco-boot-runner.js";
+/// The Stage 6 compiler, a native executable.
 const char* ECO_COMPILER    = BUILD_DIR  "/compiler/build-kernel/bin/eco-compiler";
+/// The source of the `eco/kernel` package, which both compilers are told to use.
 const char* ECO_KERNEL_DIR  = REPO_ROOT "/eco-kernel";
 
+/// Returns whether the files of both compilers exist, naming each missing one on standard error. It does not check for
+/// node, nor whether the files are up to date.
 bool preflight() {
     bool ok = true;
     auto check = [&](const char* path) {
@@ -200,16 +246,18 @@ bool preflight() {
     return ok;
 }
 
-// builddir_name returns a single-component directory name (no slashes) that
-// the eco compiler accepts for the --builddir flag. The compiler creates
-// `<cwd>/eco-stuff/<version>/<name>/` for cache storage (d.dat/i.dat and the
-// per-module .eci/.ecot); we keep one name per (test, stage) pair so
-// concurrent compiles, and the JS and native compilers, don't share caches.
+/// Returns the `--builddir` name for compiling the test `test_stem` with the compiler `side`.
+///
+/// The compiler keeps its project caches in `<package_dir>/eco-stuff/<version>/<name>`. A name for each test and
+/// compiler keeps concurrent compiles apart, and stops one compiler from reading what the other compiled from the
+/// project. The compiler refuses a name that contains a slash.
 std::string builddir_name(const std::string& test_stem, Side side) {
     return "mlir_eq_" + test_stem + (side == Side::Stage2 ? "_s2" : "_s6");
 }
 
-// Run one compile invocation. Output is MLIR bytecode (binary).
+/// Compiles `tc` with the compiler `side` to binary MLIR in the file `mlir_out`, and returns how the compiler ended.
+///
+/// `builddir` is the name from `builddir_name`, and `mlir_out` must end in `.mlir`, which is what selects MLIR output.
 ProcResult run_stage(Side side,
                      const TestCase& tc,
                      const std::string& builddir,
@@ -217,8 +265,7 @@ ProcResult run_stage(Side side,
     std::vector<std::string> argv;
     auto push_common = [&](std::vector<std::string>& a) {
         a.emplace_back("make");
-        // Optimized mode, with Debug allowed: the test programs print through Debug.log
-        // (plans/dev-and-optimized-modes.md).
+        // Optimized mode refuses `Debug.*` unless `--debug` is given, and the test programs print through `Debug.log`.
         a.emplace_back("--optimize");
         a.emplace_back("--debug");
         a.emplace_back(std::string("--builddir=") + builddir);
@@ -230,8 +277,7 @@ ProcResult run_stage(Side side,
     };
 
     if (side == Side::Stage2) {
-        // Big stack (NodeBigStack.hpp), as in the E2E and AOT runners: the widest pins
-        // (arity 2047) overflow node's default stack.
+        // The compiler recurses deeply on very wide programs and can overflow node's default stack.
         argv = {"sh", "-c", kNodeBigStackScript, "sh", ECO_BOOT_RUNNER};
     } else {
         argv = {ECO_COMPILER};
@@ -244,7 +290,7 @@ ProcResult run_stage(Side side,
     return spawn_capture(argv, env, tc.package_dir);
 }
 
-// Read a file into a string; returns std::nullopt on error.
+/// Returns the contents of the file `path`, or nothing if it cannot be opened. A read error after that is not reported.
 std::optional<std::string> slurp(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return std::nullopt;
@@ -253,8 +299,8 @@ std::optional<std::string> slurp(const std::string& path) {
     return ss.str();
 }
 
-// Short summary of a binary-mode mismatch — bytecode is opaque, so we just
-// report sizes and the first differing offset.
+/// Returns a description of how `a`, the Stage 2 output, differs from `b`, the Stage 6 output: their sizes, and the
+/// first differing byte, or that one is a prefix of the other.
 std::string short_binary_diff(const std::string& a, const std::string& b) {
     std::ostringstream os;
     os << "stage2 bytes: " << a.size() << ", stage6 bytes: " << b.size() << "\n";
@@ -273,6 +319,12 @@ std::string short_binary_diff(const std::string& a, const std::string& b) {
     return os.str();
 }
 
+/// Compiles `tc` with both compilers and compares the results.
+///
+/// The test fails if a compiler exits with a status other than 0 or writes no file, or if the files differ. After a
+/// Stage 2 failure Stage 6 is not run. The outputs are left in `<out_root>/<package>/<test>` for inspection, and those
+/// of an earlier run are removed first. Tests may run on several threads at once, provided that no two are the
+/// same test.
 TestResult run_one(const TestCase& tc, const std::string& out_root) {
     TestResult r;
     r.display_name = tc.display_name;
@@ -282,12 +334,11 @@ TestResult run_one(const TestCase& tc, const std::string& out_root) {
     fs::path test_root = fs::path(out_root) / pkg_name / stem.string();
     fs::create_directories(test_root);
 
-    // Binary (bytecode) outputs use the `.mlir` extension — the compiler's
-    // parseOutput accepts only that suffix and emits bytecode by default.
+    // The files hold binary MLIR, but the compiler writes MLIR only to a name that ends in `.mlir`.
     r.stage2_bin_path = (test_root / "stage2.bin.mlir").string();
     r.stage6_bin_path = (test_root / "stage6.bin.mlir").string();
 
-    // Wipe any prior outputs.
+    // A file left from an earlier run would hide a compiler that exits with 0 and writes nothing.
     std::error_code ignore;
     fs::remove(r.stage2_bin_path, ignore);
     fs::remove(r.stage6_bin_path, ignore);
@@ -295,7 +346,6 @@ TestResult run_one(const TestCase& tc, const std::string& out_root) {
     const std::string s2_bd = builddir_name(stem.string(), Side::Stage2);
     const std::string s6_bd = builddir_name(stem.string(), Side::Stage6);
 
-    // ---- Stage 2 ----
     ProcResult p2 = run_stage(Side::Stage2, tc, s2_bd, r.stage2_bin_path);
     if (p2.exit_code != 0 || !fs::is_regular_file(r.stage2_bin_path)) {
         r.passed = false;
@@ -304,7 +354,6 @@ TestResult run_one(const TestCase& tc, const std::string& out_root) {
         return r;
     }
 
-    // ---- Stage 6 ----
     ProcResult p6 = run_stage(Side::Stage6, tc, s6_bd, r.stage6_bin_path);
     if (p6.exit_code != 0 || !fs::is_regular_file(r.stage6_bin_path)) {
         r.passed = false;
@@ -313,7 +362,6 @@ TestResult run_one(const TestCase& tc, const std::string& out_root) {
         return r;
     }
 
-    // ---- Binary equivalence check ----
     auto a = slurp(r.stage2_bin_path);
     auto b = slurp(r.stage6_bin_path);
     if (!a || !b) {
@@ -335,13 +383,19 @@ TestResult run_one(const TestCase& tc, const std::string& out_root) {
 // Driver.
 // ----------------------------------------------------------------------------
 
+/// The command line, as `parse_args` reads it.
 struct Args {
-    std::string filter;
-    int jobs = 4;
+    std::string filter;  ///< A test runs if its display name contains this. Empty selects every test.
+    int jobs = 4;        ///< Tests run at once after the warm-up.
     bool help = false;
-    bool list = false;
+    bool list = false;   ///< Print the selected tests instead of running them.
 };
 
+/// Returns the options given on the command line.
+///
+/// A positive `MLIR_EQUIV_JOBS` in the environment replaces the value of `--jobs`, and the result is brought into the
+/// range 1 to 16. The argument after `--filter` or `--jobs` is its value, whatever it looks like. An unknown argument,
+/// or either of these two with no argument after it, is reported on standard error and sets `help`.
 Args parse_args(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -372,6 +426,7 @@ Args parse_args(int argc, char** argv) {
     return a;
 }
 
+/// Prints the usage text to standard output, with `prog` as the program's name.
 void print_help(const char* prog) {
     std::cout
         << "Usage: " << prog << " [--filter <pat>] [--jobs <N>] [--list]\n"
@@ -387,6 +442,10 @@ void print_help(const char* prog) {
 
 }  // namespace
 
+/// Runs the selected tests and returns the exit status that the file comment describes.
+///
+/// `--help`, and any argument that `parse_args` reports, print the usage text and return 0. `--list` returns 0 as well,
+/// but it needs the compilers to exist.
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
     if (args.help) { print_help(argv[0]); return 0; }
@@ -418,11 +477,9 @@ int main(int argc, char** argv) {
     fs::path out_root = fs::path(REPO_ROOT) / "build" / "test" / "mlir-equivalence-out";
     fs::create_directories(out_root);
 
-    // Pre-cleanup: wipe every compiler-version dir `<pkg>/eco-stuff/<version>/`
-    // (it holds the per-test builddirs `<version>/mlir_eq_*`). Leftovers from a
-    // previous run can be incompatible with the current compilers (stale .ecot)
-    // or partially written, and surface as `CORRUPT CACHE`. The old check named
-    // `1.0.0` and `eco-stuff/mlir_eq_*`, neither of which exists.
+    // Delete the project caches of the selected packages, which are the directories `eco-stuff/<version>`. Caches left
+    // by other builds of the compilers, or only partly written, can make a compile fail with `CORRUPT CACHE`. The
+    // directory `mlir` is no cache: the JIT end-to-end tests keep their compiled programs there.
     {
         std::unordered_set<std::string> seen;
         for (const auto& c : cases) {
@@ -441,12 +498,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Split the test set into a warm-up batch (one test per package, runs
-    // serially) and the remainder (runs in parallel). The warm-up primes the
-    // shared `~/.eco` package caches (elm/core etc. and the local eco/kernel
-    // typed artifacts), so the parallel phase only reads them; per-module
-    // artifacts live in each test's own builddir. This mirrors
-    // `ElmE2ETestBase.hpp::compileAllElmTests`.
+    // One test of each package runs first, on its own. It compiles those packages its project depends on that the
+    // shared eco home does not hold compiled, so that the tests that then run in parallel normally find them there and
+    // do not all build them.
     std::vector<std::size_t> warmup_indices;
     std::vector<std::size_t> rest_indices;
     {
@@ -483,14 +537,12 @@ int main(int argc, char** argv) {
         std::cout << "\n" << std::flush;
     };
 
-    // Phase 1: warm-up (serial, one test per package).
     for (std::size_t idx : warmup_indices) {
         TestResult r = run_one(cases[idx], out_root.string());
         report(r);
         results.push_back(std::move(r));
     }
 
-    // Phase 2: parallel over the remainder.
     std::size_t next_idx = 0;
     auto worker = [&]() {
         while (true) {

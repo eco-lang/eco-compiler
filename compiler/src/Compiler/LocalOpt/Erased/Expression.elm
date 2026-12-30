@@ -8,14 +8,14 @@ module Compiler.LocalOpt.Erased.Expression exposing
 produces, and this module lowers one canonical expression into the type-erased
 optimized AST of `Compiler.IR.Optimized`.
 
-Four things happen during the lowering. Every global, kernel module, constructor
-and record field the expression refers to is recorded in the `Names.Tracker` the
-result is built in, which is how the caller learns what a definition depends on.
-The variables a pattern binds (in function arguments, `let` destructuring and
-`case` branches) are bound by _destructors_: each names one variable and the
-_path_ (a chain of tuple, constructor, record-field and unbox steps from a root
-variable) that reads its value. For a `case`, which branch matches is decided
-by `Compiler.LocalOpt.Erased.Case`, which builds the decision tree.
+Four things happen during the lowering. Dependencies on globals and kernel
+modules, and uses of record fields, are registered in the `Names.Tracker` the
+result is built in, from which the caller reads them. Variables that a pattern
+binds to parts of a value are bound by _destructors_: each names
+one variable and the _path_, a chain of steps from a root variable into the
+parts of its value, that reads what the variable stands for. For a `case`, the
+decision tree that finds the matching branch comes from
+`Compiler.LocalOpt.Erased.Case`.
 
 The fourth job is tail calls. `optimizePotentialTailCall` lowers a named
 function and, where the function calls itself in tail position with exactly as
@@ -23,8 +23,8 @@ many arguments as it has parameters, emits a `TailCall` instead of a `Call`, so
 that the definition becomes a `TailDef` that can be compiled as a loop.
 
 A _cycle_ is the set of top-level names whose references are emitted as
-`VarCycle` instead of as global references; which names it holds is up to the
-caller.
+`VarCycle` instead of as global references. A `VarCycle` is not recorded as a
+dependency. Which names the cycle holds is up to the caller.
 
 
 # Core Types
@@ -69,15 +69,20 @@ type alias Cycle =
     EverySet String Name.Name
 
 
-{-| Lowers a canonical expression, recording in the tracker every dependency
-and record field it uses.
+{-| Lowers a canonical expression, registering dependencies and uses of record
+fields in the tracker.
 
-A top-level name in `cycle` becomes a `VarCycle`; any other top-level or foreign
-name, and every operator, becomes a registered `VarGlobal`. Negation and binary
-operators become calls of their functions. A `case` whose scrutinee lowers to a
-local variable matches on that variable; otherwise the scrutinee is bound to a
-fresh name by a `Let` around the case. Characters, lists, tuples and unit add a
-dependency on a kernel module (`Utils`, or `List` for lists).
+A top-level name in `cycle` becomes a `VarCycle`, which is not recorded as a
+dependency; any other `Can.VarTopLevel`, a `Can.VarForeign` and an operator become
+a registered `VarGlobal`. Negation and binary operators become calls of their
+functions. A `case` whose scrutinee lowers to a local variable matches on that
+variable; otherwise the scrutinee is bound to a fresh name by a `Let` around the
+case. Characters, lists, tuples and unit add a dependency on a kernel module
+(`Utils`, or `List` for lists).
+
+An integer literal becomes an `Int`, except that one with a `Can.WideInt`
+becomes a `Float`, the value that `WideInt` gives, unless `Names.isWideIntAtInt`
+says that it is used at `Int`.
 
 Tail calls are not looked for here, except in the definition of a `let rec`
 of one definition, which goes through `optimizePotentialTailCall`.
@@ -121,9 +126,7 @@ optimize cycle (A.At region exprInfo) =
             Names.pure (Opt.Int region int)
 
         Can.Int int (Just wide) ->
-            -- A literal whose value at Float is not toFloat of its Int (Can.WideInt): its Int only
-            -- where the type checker found it used at Int, else (Float, or a number variable that
-            -- one JavaScript value must serve at every use) its exact value.
+            -- A literal of an open number type takes the Float too: one value serves its every use.
             Names.isWideIntAtInt exprInfo.id
                 |> Names.map
                     (\atInt ->
@@ -443,12 +446,13 @@ destruct ((A.At region patternInfo) as pattern) =
 {-| Adds to `revDs`, which is in reverse order, the destructors for every
 variable bound by a pattern whose value is at `path`.
 
-Literal, wildcard and unit patterns bind nothing. A record pattern also counts
-each of its fields as used. A constructor with one argument reads it by index
-0, or through `Unbox` when its type's options are `Unbox`. A record's fields are
-read directly from `path`. A tuple, list or cons pattern, or a constructor with
-several arguments, whose value is nested below the root is first bound to a
-fresh name and its parts are read from that.
+Literal, wildcard, unit and empty list patterns bind nothing. A record pattern
+also counts each of its fields as used. A constructor with one argument reads it
+by index 0, or through `Unbox` when its type's options are `Unbox`. A record's
+fields are read directly from `path`. When `path` is not a root, the value of a
+tuple, non-empty list or cons pattern, or of a constructor pattern with no
+arguments or several, is first bound to a fresh name, and its parts are read
+from that.
 
 -}
 destructHelp : Opt.Path -> Can.Pattern -> List Opt.Destructor -> Names.Tracker (List Opt.Destructor)
@@ -601,15 +605,15 @@ optimizePotentialTailCallDef cycle def =
             optimizePotentialTailCall cycle region name (List.map Tuple.first typedArgs) expr
 
 
-{-| Lowers the definition of the function `name`, as a `TailDef` if it calls
-itself in tail position and as a `Def` of a function otherwise.
+{-| Lowers the definition of the function `name`, as a `TailDef` if it makes a
+tail self-call and as a `Def` of a function otherwise.
 
 A call is a tail self-call when its callee is `name` itself (as a local or a
 top-level name) and it passes exactly as many arguments as there are `args`; it
 becomes a `TailCall`. Tail position is followed through `if` branches, `case`
-branches, `let`, `let` destructuring and a `let rec` of one definition, but not
-into the body of a `let rec` of several definitions. A zero-argument definition
-still comes back as a function of no parameters.
+branches and the body of a `let`, a `let` destructuring or a `let rec`. The
+operands of a binary operator, `&&` and `||` included, are not in tail position.
+A zero-argument definition still comes back as a function of no parameters.
 
 -}
 optimizePotentialTailCall : Cycle -> A.Region -> Name.Name -> List Can.Pattern -> Can.Expr -> Names.Tracker Opt.Def
@@ -623,8 +627,8 @@ optimizePotentialTailCall cycle region name args expr =
 
 
 {-| Lowers `locExpr`, the body or a tail-position part of the body of the
-function `rootName` with parameters `argNames`, turning saturated self-calls in
-tail position into `TailCall`s.
+function `rootName` with parameters `argNames`, turning self-calls in tail
+position that pass as many arguments as there are `argNames` into `TailCall`s.
 -}
 optimizeTail : Cycle -> Name.Name -> List (A.Located Name.Name) -> Can.Expr -> Names.Tracker Opt.Expr
 optimizeTail cycle rootName argNames ((A.At region exprInfo) as locExpr) =
@@ -763,7 +767,7 @@ toTailDef region name argNames destructors body =
         Opt.Def region name (Opt.TrackedFunction argNames (List.foldr Opt.Destruct body destructors))
 
 
-{-| Reports whether an expression contains a `TailCall` in tail position,
+{-| Tells whether an expression contains a `TailCall` in tail position,
 looking through `if`, `let`, destructuring and every branch of a `case`, whether
 or not the branch is reachable.
 -}
@@ -789,8 +793,8 @@ hasTailCall expression =
             False
 
 
-{-| Reports whether any branch inlined into a decision tree contains a tail
-call.
+{-| Tells whether any branch inlined into a decision tree contains a `TailCall`
+in tail position.
 -}
 decidecHasTailCall : Opt.Decider Opt.Choice -> Bool
 decidecHasTailCall decider =

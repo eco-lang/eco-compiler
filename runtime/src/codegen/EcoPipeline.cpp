@@ -1,9 +1,14 @@
 //===- EcoPipeline.cpp - Shared Eco lowering pipeline ---------------------===//
 
 #include "EcoPipeline.h"
+#include "Passes/EcoSymbolScan.h"
 #include "Passes.h"
 
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#include "llvm/Support/raw_ostream.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
@@ -29,13 +34,10 @@
 using namespace mlir;
 
 namespace {
-/**
- * A pass that verifies the whole module and fails if verification fails.
- *
- * It is added right after `EcoPAPSimplify`, so that a driver that turns off
- * MLIR's verification after each pass still checks the closure rewrites
- * that pass makes.
- */
+/// A pass that verifies the whole module and fails if it is invalid.
+///
+/// It is meant to run right after `EcoPAPSimplify`, so that the closure rewrites of that pass are checked even when
+/// MLIR's verification after each pass is off.
 struct VerifyAfterPAPSimplifyPass
     : public PassWrapper<VerifyAfterPAPSimplifyPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyAfterPAPSimplifyPass)
@@ -49,9 +51,8 @@ struct VerifyAfterPAPSimplifyPass
     }
 };
 
-// Returns whether to add `VerifyAfterPAPSimplifyPass`: always in builds with
-// `ECO_HEAP_VALIDATE`, and otherwise when `ECO_VERIFY_AFTER_PAPSIMPLIFY` is
-// set to a non-empty value whose first character is not `0`.
+/// Returns whether to add `VerifyAfterPAPSimplifyPass`: always in builds with `ECO_HEAP_VALIDATE`, and otherwise when
+/// `ECO_VERIFY_AFTER_PAPSIMPLIFY` is set to a non-empty value whose first character is not `0`.
 bool verifyAfterPAPSimplifyEnabled() {
 #if ECO_HEAP_VALIDATE
     return true;
@@ -78,12 +79,44 @@ void loadRequiredDialects(MLIRContext &context) {
     context.getOrLoadDialect<LLVM::LLVMDialect>();
 }
 
+bool EcoPipelineOptions::typeDescsTableDefault() {
+    const char *e = ::getenv("ECO_TYPE_DESCS");
+    if (!e || !*e || std::strcmp(e, "native") == 0)
+        return false;
+    if (std::strcmp(e, "table") == 0)
+        return true;
+    static std::once_flag warned;
+    std::call_once(warned, [e] {
+        llvm::errs() << "warning: ECO_TYPE_DESCS=" << e
+                     << " is neither 'native' nor 'table'; using native\n";
+    });
+    return false;
+}
+
+bool applyTypeDescsFlag(const std::string &mode) {
+    if (mode.empty())
+        return true;
+    if (mode != "table" && mode != "native")
+        return false;
+#if defined(_WIN32)
+    _putenv_s("ECO_TYPE_DESCS", mode.c_str());
+#else
+    ::setenv("ECO_TYPE_DESCS", mode.c_str(), 1);
+#endif
+    return true;
+}
+
 void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    // Type ids come first: the later passes that read them expect table indices, and a fold could merge a constant
+    // marked as a stable key with an unmarked one of the same value. The table form has to exist before its keys can be
+    // replaced. Without `typeDescsTable`, EcoToLLVM lowers the descriptors itself.
+    if (opts.typeDescsTable)
+        pm.addPass(eco::createEcoTypeDescsToTablePass());
+    pm.addPass(eco::createEcoDensifyTypeIdsPass());
     pm.addPass(eco::createRCEliminationPass());
 
 #ifdef ECO_LOWERING_VALIDATION
-    // Checks closure captures (CGEN_CLOSURE_003). It must see the closure ops
-    // before EcoPAPSimplify rewrites them.
+    // Must see the closure ops before EcoPAPSimplify rewrites them.
     pm.addPass(eco::createCheckEcoClosureCapturesPass());
 #endif
 
@@ -91,76 +124,84 @@ void buildEcoToEcoPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     if (verifyAfterPAPSimplifyEnabled())
         pm.addPass(std::make_unique<VerifyAfterPAPSimplifyPass>());
 
-    // After EcoPAPSimplify, so compares made through closures are already
-    // direct calls; before UndefinedFunction, which checks the
-    // Elm_Kernel_Utils_cmp3 declaration this pass may insert.
+    // After EcoPAPSimplify, so that this pass also sees the compares that EcoPAPSimplify has turned from closure
+    // applications into direct calls, and before UndefinedFunction, which checks the declaration of
+    // Elm_Kernel_Utils_cmp3 that this pass may insert.
     pm.addPass(eco::createEcoCompareCaseRewritePass());
-    // Also declares the runtime functions it calls, so also before UndefinedFunction.
+    // Declares the runtime functions it calls, so it too runs before UndefinedFunction.
     pm.addPass(eco::createEcoUnconsFusionPass());
 
     pm.addPass(eco::createUndefinedFunctionPass());
 }
 
-// Returns the setting of the environment switch `name`: `defaultOn` when the
-// variable is unset or empty, off when it is exactly `0`, and on for any
-// other value.
+/// Returns the setting of the environment switch `name`: `defaultOn` when the variable is unset or empty, off when it
+/// is exactly `0`, and on for any other value.
 static bool envSwitch(const char *name, bool defaultOn) {
     const char *e = ::getenv(name);
     if (!e || !*e)
         return defaultOn;
     return !(e[0] == '0' && e[1] == '\0');
 }
-// Returns whether to run CSE in the M4 slot: only when `ECO_MLIR_CSE` is set
-// to a non-empty value other than `0`.
-//
-// CSE is off by default because it is unsound here. Elm can observe whether
-// two values are one object: CSE may merge two identical constructs holding
-// a NaN into one object, and the equality kernel answers True for the same
-// object without comparing contents, where comparing the two separate
-// objects answers False, since NaN is not equal to itself. The same holds
-// for `eco.box` of a float and for `eco.cse_safe` kernel calls that return
-// containers holding floats.
+/// Returns whether to run CSE in the M4 slot: only when `ECO_MLIR_CSE` is set to a non-empty value other than `0`.
+///
+/// CSE is off by default because it is unsound here: a native program can observe whether two values are one object.
+/// The equality kernel answers True for an object and itself without comparing contents, while two separate objects
+/// that each hold a raw NaN are unequal, since NaN is not equal to itself. Merging two such constructs therefore
+/// changes the result of `==`. The same holds for `eco.box` of a Float, and for `eco.cse_safe` kernel calls
+/// that return containers of Floats.
 static bool ecoMlirCseEnabled() { return envSwitch("ECO_MLIR_CSE", false); }
-// Returns whether to run `EcoFoldProject`; on unless `ECO_MLIR_FOLD` is `0`.
+/// Returns whether to run `EcoFoldProject`: yes, unless `ECO_MLIR_FOLD` is exactly `0`.
 static bool ecoFoldProjectEnabled() { return envSwitch("ECO_MLIR_FOLD", true); }
 
-void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, bool part, bool listChunks) {
     buildEcoToEcoPipeline(pm, opts);
 
-    // Stage 2. Only scf is produced here; cf appears in Stage 3.
+    // Stage 2. The control flow it creates is scf. No pass creates cf ops before Stage 3.
     pm.addPass(eco::createJoinpointNormalizationPass());
     pm.addPass(eco::createEcoControlFlowToSCFPass());
-    // After SCF conversion, because it matches scf.while and scf.if, and
-    // before EcoGCPrepare, so the runtime calls it inserts are grouped with
-    // the other allocations.
-    pm.addPass(eco::createEcoListTemplatePass());
-    // JsArray span templates (plans/eco-span-03): before EcoMarkGCLeafCalls, EcoGCPrepare
-    // and SpanToLLVM, which lower the span ops it emits.
-    // Measurement only, with ECO_GCFREE_CENSUS (plans/eco-span-03 P4): before the
-    // templates expand, as an early GC-freedom analysis would run.
-    pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
-    pm.addPass(eco::createEcoSpanTemplatePass());
+    // After the conversion to scf, because it matches scf.while loops, and before EcoMarkGCLeafCalls and EcoGCPrepare,
+    // which must see the runtime calls it inserts.
+    pm.addPass(eco::createEcoListTemplatePass(listChunks));
+    // While the list and array ops still name their callbacks. Fusion comes first, because it must find no object that is
+    // written in place between a list's maker and its consumer.
+    const MemoryPasses memory = part ? MemoryPasses{} : opts.memory;
+    if (memory.lists)
+        pm.addPass(eco::createEcoListFusionPass(memory.report));
+    if (memory.tokens)
+        pm.addPass(eco::createEcoOwnerTokensPass(memory.report));
+    // Measures how well GC freedom could be decided before the span templates expand, so it runs just before them. It
+    // looks at the calls of the whole program, so a part is not measured.
+    if (!part)
+        pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
+    // Before EcoMarkGCLeafCalls, EcoGCPrepare and SpanToLLVM, which process the calls and span ops it emits.
+    pm.addPass(eco::createEcoSpanTemplatePass(/*shortFoldr=*/memory.lists));
+}
 
-    // The M4 slot. No canonicalizer runs between Stage 2 and the slot: LLVM
-    // canonicalizes again later, and GC roots are found by RS4GC in the
-    // backend, not here.
-    //
-    // Passes that rely on eco.cse_safe may run anywhere before this point and
-    // in this slot, and nowhere after it, because EcoGCPrepare strips the
-    // attribute. EcoFoldProject is a module pass that folds functions in
-    // parallel chunks itself.
+/// Adds to `pm` the folds of the M4 slot.
+static void addFoldPasses(PassManager &pm) {
+    // The M4 slot. No canonicalizer pass is added before it or in it, so the folds of eco ops that are wanted here have
+    // a pass of their own. EcoFoldProject is a module pass, not one nested on functions, because it processes functions
+    // in parallel chunks itself.
     if (ecoFoldProjectEnabled())
         pm.addPass(eco::createEcoFoldProjectPass());
     if (ecoMlirCseEnabled())
         pm.addNestedPass<func::FuncOp>(createCSEPass());
 }
 
-void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
-    buildEcoToOptPipeline(pm, opts);
+void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    buildPartEarlyPipeline(pm, opts, /*part=*/false, /*listChunks=*/false);
+    addFoldPasses(pm);
+}
 
-    // Stage 2.5. EcoMarkGCLeafCalls comes after EcoCompareCaseRewrite (Stage
-    // 1), which can add calls to Elm_Kernel_Utils_cmp3, so those calls are
-    // marked too.
+void buildPartLatePipeline(PassManager &pm, PartProducts *part, const MemoryPasses &memory) {
+    addFoldPasses(pm);
+    // After the folds, which can remove the use that keeps an object from the stack.
+    if (memory.stack)
+        pm.addPass(eco::createEcoStackObjectsPass(memory.report));
+
+    // Stage 2.5. EcoMarkGCLeafCalls comes after every pass that adds an eco.call of a kernel function, so that it sees
+    // those calls too. It marks the ones whose callee is declared eco.gc_leaf, such as the calls to
+    // eco_string_uncons_char that EcoUnconsFusion adds.
     pm.addPass(eco::createEcoMarkGCLeafCallsPass());
     pm.addPass(eco::createEcoGCPreparePass());
 #ifdef ECO_LOWERING_VALIDATION
@@ -169,39 +210,68 @@ void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
 
     // Stage 3.
     pm.addPass(eco::createSpanToLLVMPass());
-    pm.addPass(eco::createEcoToLLVMPass());
-    // After EcoToLLVM, which has turned list projections into marker calls,
-    // and after EcoGCPrepare, so the per-step ops it adds are not grouped
-    // with allocations; before the SCF tail conversions, because it rewrites
-    // scf.while loops.
+    pm.addPass(eco::createEcoToLLVMPass(part));
+    if (memory.stack)
+        pm.addPass(eco::createEcoStackObjectsLowerPass());
+    // After EcoToLLVM, which has turned list projections into the marker and runtime calls it looks for,
+    // and before EcoTailConversions, because it rewrites scf.while loops.
     pm.addPass(eco::createEcoListCursorPass());
 #ifdef ECO_LOWERING_VALIDATION
-    // Reads the eco.boxed_slot attribute EcoToLLVM puts on boxed-slot
-    // stores, so it runs before any pass that might drop unknown attributes
-    // from those stores.
+    // Reads the eco.boxed_slot attribute that earlier lowerings put on stores, so it runs before a pass that might drop
+    // unknown attributes from them.
     pm.addPass(eco::createEcoBoxedStoreVerifyPass());
 #endif
-    // One module pass converts scf to cf, then arith and cf to llvm, and
-    // reconciles unrealized casts, per function in parallel chunks.
+    // One module pass does the work of MLIR's separate scf, arith, cf and cast-reconciliation passes, on functions in
+    // parallel.
     pm.addPass(eco::createEcoTailConversionsPass());
-    // Erasing dead functions before the planners does not change their
-    // answers for live functions, since nothing live refers to a dead symbol.
+}
+
+void buildProgramPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    std::shared_ptr<symscan::ProgramScan> scan = opts.scan ? opts.scan : std::make_shared<symscan::ProgramScan>();
+    // Before EcoCapHoistPlan and EcoGcFreePropagation, so that they see the module without the functions this pass
+    // erases and with the linkage it sets.
     if (opts.reachability && !opts.capRoots.empty()) {
         const char *e = ::getenv("ECO_REACH_MLIR");
         if (!(e && e[0] == '0' && e[1] == '\0'))
-            pm.addPass(eco::createEcoReachabilityPass(opts.capRoots));
+            pm.addPass(eco::createEcoReachabilityPass(opts.capRoots, scan));
     }
-    // Capacity hoisting plan (CGEN_074), stamped as eco-cap-* passthrough
-    // attributes and the eco-cap-plan module flag for the backend. After
-    // every pass that adds calls, so it sees them all.
+    // After every pass that adds calls, so that the plan accounts for them all.
     pm.addPass(eco::createEcoCapHoistPlanPass(opts.capClosedWorld,
-                                              opts.capRoots));
-    // GC-free leaf stamps (CGEN_072); reads eco-cap-covered. It must stay
-    // the last pass that changes llvm-dialect bodies: a later rewrite could
-    // invalidate a stamp.
-    pm.addPass(eco::createEcoGcFreePropagationPass());
+                                              opts.capRoots, scan));
+    // Reads the eco-cap-covered attribute of the plan. No pass that changes function bodies may come after it: a
+    // later rewrite could make a stamp false.
+    pm.addPass(eco::createEcoGcFreePropagationPass(scan));
     // Compares the early census with the stamps just made; changes no body.
     pm.addPass(eco::createEcoEarlyGcFreeCensusReportPass());
+}
+
+void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
+    buildPartEarlyPipeline(pm, opts, /*part=*/false, /*listChunks=*/false);
+    if (opts.memory.scopes)
+        pm.addPass(eco::createEcoScopesPass(opts.memory.report));
+    buildPartLatePipeline(pm, nullptr, opts.memory);
+    buildProgramPipeline(pm, opts);
+}
+
+MemoryPasses MemoryPasses::forExecutable() {
+    MemoryPasses m;
+    const char *report = ::getenv("ECO_MEMORY_REPORT");
+    m.report = report && StringRef(report) == "1";
+    const char *choice = ::getenv("ECO_MEMORY_PASSES");
+    if (!choice) {
+        m.lists = m.tokens = m.stack = m.scopes = true;
+        return m;
+    }
+    SmallVector<StringRef> names;
+    StringRef(choice).split(names, ',', -1, /*KeepEmpty=*/false);
+    for (StringRef name : names) {
+        if (name == "lists") m.lists = true;
+        else if (name == "tokens") m.tokens = true;
+        else if (name == "stack") m.stack = true;
+        else if (name == "scopes") m.scopes = true;
+        else if (name != "0") llvm::errs() << "Warning: ECO_MEMORY_PASSES: unknown pass '" << name << "'\n";
+    }
+    return m;
 }
 
 EcoPipelineOptions closedWorldPipelineOptions() {
@@ -219,8 +289,7 @@ LogicalResult runEcoToLLVMPipeline(ModuleOp module, const EcoPipelineOptions &op
         return failure();
 
 #ifndef ECO_LOWERING_VALIDATION
-    // Release: skip the after-each-pass full-module verifier (O(module) per
-    // pass; the parser already verified the input). Validation builds keep it.
+    // Each verification walks the whole module, and `module` is expected to be verified already.
     pm.enableVerifier(false);
 #endif
 

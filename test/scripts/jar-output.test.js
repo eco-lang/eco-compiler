@@ -123,10 +123,11 @@ test("a profile key set the other way in eco-config.json is a warning, not an er
 
 // The MLIR builds here are optimized (`--optimize --debug`, as every test build is; CLAUDE.md), so
 // they use the build dir itself, like the jar build's settings (Make.settingsMode); a dev-mode build
-// would keep its modules in eco-stuff/<v>/dev instead.
+// would keep its modules in eco-stuff/<v>/dev instead. An optimized build keeps modules only with
+// --incremental=on.
 test("a jar build has its own build dir and leaves the default one's cache alone", () => {
   const p = project("builddir");
-  const first = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--output=app.mlir"]);
+  const first = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--incremental=on", "--output=app.mlir"]);
   assert.strictEqual(first.status, 0, first.out + first.err);
   const stuff = stuffDir(p);
   const snapshot = () => Object.fromEntries(fs.readdirSync(stuff)
@@ -136,7 +137,7 @@ test("a jar build has its own build dir and leaves the default one's cache alone
   assert.ok(Object.keys(before).length > 0, "the default build wrote module artifacts");
   make(p, ["src/AddTest.elm", "--output=app.jar"], NO_JVMC, isolatedGuida());
   assert.ok(fs.existsSync(path.join(stuff, "jvm")), "the jar build used eco-stuff/<v>/jvm");
-  const again = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--output=app.mlir"]);
+  const again = make(p, ["src/AddTest.elm", "--optimize", "--debug", "--incremental=on", "--output=app.mlir"]);
   assert.strictEqual(again.status, 0, again.out + again.err);
   assert.deepStrictEqual(snapshot(), before, "the default build dir's modules were not rebuilt");
 });

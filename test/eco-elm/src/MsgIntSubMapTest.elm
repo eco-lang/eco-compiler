@@ -1,8 +1,11 @@
 port module MsgIntSubMapTest exposing (main)
 
-{-| `Sub.map` over an incoming port whose tagger makes a raw Int (plans/primitive-boxing-zero.md §3): the
-mapped tagger, `(\n -> n * 2) << identity`, takes and returns Ints raw, and the message reaches `update` raw.
-The port echoes 3, which arrives doubled, twice; nothing is boxed.
+{-| A program whose message type is `Int` can use `Sub.map` over an incoming port without boxing an
+Int. The runtime combines the function given to `Sub.map` with the port's own tagger, and an Int
+must cross from one to the other, and on to `update`, as a raw number.
+
+The test harness sends what goes out on `echoOut` back in on `echoIn`. The program sends 3 twice,
+and each arrives doubled. The `BOXES` line allows no boxed number.
 
 -}
 
@@ -13,9 +16,13 @@ The port echoes 3, which arrives doubled, twice; nothing is boxed.
 import Platform
 
 
+{-| Sends an Int to the harness, which returns it on `echoIn`.
+-}
 port echoOut : Int -> Cmd msg
 
 
+{-| Receives the Ints sent on `echoOut`.
+-}
 port echoIn : (Int -> msg) -> Sub msg
 
 

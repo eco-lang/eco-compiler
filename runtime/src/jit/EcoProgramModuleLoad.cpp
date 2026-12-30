@@ -1,10 +1,3 @@
-//===- EcoProgramModuleLoad.cpp - The program module loaded in the background -===//
-//
-// See EcoProgramModuleLoad.h. The thread, the hold, the exit rule and the park are the latch's
-// (EcoLoadLatch.h); this file is the work: the parse and the binding of the facts.
-//
-//===----------------------------------------------------------------------===//
-
 #include "EcoProgramModuleLoad.h"
 
 #include "EcoLazyEngine.h"
@@ -24,10 +17,14 @@ namespace eco::jit {
 
 namespace {
 
+/// The load whose thread this is, or null on any other thread. Nothing reads it.
 thread_local ProgramModuleLoad *tlLoad = nullptr;
+/// The latch of the load whose thread this is, or null on any other thread. It stays set on a parked thread, which
+/// must not use it, because the latch may have been destroyed.
 thread_local LoadLatch *tlLatch = nullptr;
 
-// As a compile thread (HEAP_106): no handler of the program's runs here.
+/// Blocks signals on the calling thread, so that the program's handlers for them do not run on it. The signals that
+/// report a crash are left as they are. Does nothing on Windows.
 void blockAsynchronousSignals() {
 #if !defined(_WIN32)
     sigset_t set;
@@ -67,7 +64,6 @@ std::shared_ptr<ProgramModuleLoad> ProgramModuleLoad::start(Options options) {
     return load;
 }
 
-// The latch's destructor stops and joins the thread first (it is the last member).
 ProgramModuleLoad::~ProgramModuleLoad() { latch_.stopForExit(); }
 
 std::string ProgramModuleLoad::load() {
@@ -77,22 +73,25 @@ std::string ProgramModuleLoad::load() {
         options_.failParseForTest
             ? llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>(
                   llvm::createStringError("the parse failed (test hook)"))
+        : options_.make
+            ? options_.make(options_.source->getBuffer(), scan_)
             : readProgramModule(options_.bytes->getMemBufferRef(), *options_.context);
     if (!module)
         why = "program module: " + llvm::toString(module.takeError());
     else if (options_.facts)
-        if (llvm::Error err = bindSplitFacts(*options_.facts, **module))
+        if (llvm::Error err = bindSplitFacts(*options_.facts, **module, scan_.get()))
             why = "program module: " + llvm::toString(std::move(err));
     if (!why.empty()) {
-        // The bad item goes; then R-B38's fallback, today's cold path on the input.
         if (options_.onFailure)
             options_.onFailure(why);
         if (module && *module)
             module->release()->erase();
+        scan_.reset();
         if (!options_.coldPath || !options_.source)
             return why;
         auto cold = options_.coldPath(std::move(options_.source));
         if (!cold) {
+            // This fatal error, like the next one, has to end the process, not park the thread.
             setThreadFatalPark(nullptr);
             llvm::report_fatal_error(llvm::Twine("internal error: the program cache's set was bad (") +
                                      why + ") and the program's own path failed: " +
@@ -110,8 +109,8 @@ std::string ProgramModuleLoad::load() {
         fellBack_.store(true);
     }
     module_ = std::move(*module);
-    options_.bytes.reset();    // the module no longer reads them
-    options_.source.reset();   // nor the input (R-B38)
+    options_.bytes.reset();
+    options_.source.reset();
     if (options_.stats)
         options_.stats->record(fellBack_.load() ? "  program: module load (background, fallback)"
                                                 : "  program: module load (background)",

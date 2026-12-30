@@ -11,19 +11,17 @@ copy, so that equal types can share one object.
 Each function arrow in a `MonoType` carries a lambda-set annotation, a
 `LambdaSetAnno`. Among its forms, `LSet` lists the functions a value of that
 arrow type may be, `LVar` is a variable standing for such a set, and `LTop`
-marks an arrow widened past any set.
+marks an arrow whose set is not known.
 
 A `MonoType` has two keys. Its _specialization key_ is the string
 `Mono.toComparableMonoType` builds, which writes each arrow's lambda-set
 annotation. Its _layout key_ is the same string with every arrow written `A(`,
 whatever its annotation. The rules of the encoding belong to
-`Compiler.IR.Mono`. That module builds only the specialization key as
-a string; `eqKeyLayout` works on the type directly. So this
-module carries its own encoder, `referenceKey`, written with an explicit work
-stack rather than the recursion `toComparableMonoType` uses: `referenceKey True`
-builds the specialization key and `referenceKey False` the layout key. The
-tests check `toComparableMonoType` against `referenceKey True`, and take every
-layout key from `referenceKey False`.
+`Compiler.IR.Mono`. This module carries its own encoder, `referenceKey`, written
+with an explicit work stack rather than the recursion `toComparableMonoType`
+uses: `referenceKey True` builds the specialization key and `referenceKey False`
+the layout key. The tests check `toComparableMonoType` against
+`referenceKey True`, and take every layout key from `referenceKey False`.
 
 The fixture is a _corpus_ of 438 types: the 24 types of `goldens`, 14 more
 `handwritten` types, and 400 `generated` from fixed seeds. The pair tests use
@@ -35,7 +33,7 @@ What the tests establish:
   - `toComparableMonoType` equals `referenceKey True` on every corpus type.
   - `toComparableMonoType` gives the literal string `goldens` lists for each of
     its 24 types, so a change made to both `toComparableMonoType` and
-    `referenceKey` that alters any of those 23 keys still fails.
+    `referenceKey` that alters any of those keys still fails.
   - For one function type annotated `LSet [ 2, 5 ]`, the specialization key is
     `A[2,5](I->S)` and `referenceKey False` gives `A(I->S)`.
   - For one type whose only arrow is `LTop`, `toComparableMonoType` equals
@@ -48,7 +46,7 @@ What the tests establish:
   - On every pair, `Mono.specKeyType` gives `==` representatives, and `==`
     `Mono.hashChild`s of them, exactly when the specialization keys are equal.
     On every corpus type, `specKeyType` keeps the specialization key, and
-    returns the type itself when it holds nothing the key merges.
+    returns a type `==` to the one given when that holds nothing the key merges.
   - On every corpus type, `Intern.widenSets` with an empty table gives a type
     `eqKeySpec`-equal to `Mono.widenSets`'s.
   - Each corpus type, hash-consed twice in turn through one table, comes back
@@ -64,14 +62,16 @@ What the tests establish:
     itself; `readOnly` applied twice to a populated table keeps its `size`.
   - The corpus holds, somewhere in its types, every constructor of
     `MonoType` (each primitive, a variable of each constraint, a list, tuples
-    of two and four elements, a record, a custom type and a function) and
+    of two and three elements, a record, a custom type and a function) and
     every form of arrow annotation (`LTop`, `LVar`, `LSet`, `LPartial`), so
     every arm of the encoder runs.
   - On every pair of composites, a live table files the two types as one
-    entry exactly when they are `==` (leaves are never filed), and on the record pairs of `recordProbeCases` it gives the
-    expected answer.
+    entry exactly when they are `==` (leaves are never filed). On the record
+    pairs of `recordProbeCases`, both the table and `==` give the expected
+    answer.
 
-Among what is not tested: `eqKeySpec` and `LPartial` beyond the soundness
+Among what is not tested: `Mono.toComparableLayoutType`, which builds the layout
+key as a string; `eqKeySpec` and `LPartial` beyond the soundness
 direction above; whether a hit returns
 the stored object rather than an equal one, which Elm cannot observe; a memo
 hit carried over from an earlier `Intern.widenSets` call, and
@@ -191,8 +191,8 @@ suite =
                     |> List.map Mono.monoTypeToDebugString
                     |> Expect.equalLists []
         , Test.test "K6: Intern.widenSets keys identically to Mono.widenSets over the corpus" <|
-            -- `Intern.widenSets` is a hand copy of `Mono.widenSets` (Intern
-            -- imports Monomorphized, so the copy cannot live there), and
+            -- `Intern.widenSets` is written separately from `Mono.widenSets`
+            -- (`Intern` imports `Mono`, so its version cannot live there), and
             -- `Mono.widenSets`'s docstring requires the two to compute the
             -- same type. The comparison is `eqKeySpec`, which is coarser than
             -- `==`.
@@ -346,10 +346,10 @@ suite =
 
 {-| Labelled pairs of record types, each with whether the two are equal.
 
-Two of them target a comparison that looks only at hashes or at how the field
-`Dict`s were built. Records with the same fields inserted in opposite orders
-are equal. The single-field records `ab` and `ba` are not equal but carry the
-same layout hash, because `mRecord` hashes a field name by its length only.
+Two of them target a comparison that looks at how the field `Dict`s were built
+or only at the shape of a record. Records with the same fields inserted in
+opposite orders are equal. The single-field records `ab` and `ba` are not,
+although their field names have one length and their field types are the same.
 
 -}
 recordProbeCases : List ( String, ( MonoType, MonoType ), Bool )
@@ -484,13 +484,13 @@ hasPartial monoType =
 
 {-| Returns whether a type holds something `Mono.specKeyType` replaces: an
 `MVar _ CNumber`, an `MVar _ CEcoValue` with an id other than
-`TypeIds.firstMVarId`, an `LTop` other than `Mono.topWiden`, or an `LPartial`.
+`TypeIds.boxedMVarId`, an `LTop` other than `Mono.topWiden`, or an `LPartial`.
 -}
 needsSpecKeyMerge : MonoType -> Bool
 needsSpecKeyMerge monoType =
     case monoType of
         MVar id CEcoValue ->
-            id /= TypeIds.firstMVarId
+            id /= TypeIds.boxedMVarId
 
         MVar _ CNumber ->
             True
@@ -859,10 +859,10 @@ to 7, `LSet []`, `LSet [ 7 ]`, `LSet [ 1, 2, 3 ]`, or `LVar` 0, 1 or 2. It never
 gives `LPartial`.
 
 The provenance code and the `LVar` number are taken from a different part of
-the seed than the choice of form, so generated `LTop` arrows can differ in
-their code (which the keys and hashes ignore) and every `LVar` number occurs. `LVar` is included so that
-generated types, and not only the handwritten ones, carry set variables into
-the key, equality and hash tests.
+the seed than the choice of form, so neither is fixed by that choice. The keys
+ignore the provenance code. `LVar` is included so that generated types, and not
+only the handwritten ones, carry set variables into the key, equality and hash
+tests.
 
 -}
 annoAt : Int -> LambdaSetAnno

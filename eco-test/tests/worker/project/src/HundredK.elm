@@ -1,6 +1,8 @@
 module HundredK exposing (main)
 
-{-| An indexed suite of 100000 cheap tests: the worker's memory must not grow with the count.
+{-| An indexed suite of 100000 cheap tests, the smaller half of a pair with `Million`. The worker's
+memory must not grow with the number of tests, so `run-worker-tests.py` compares the peak memory of
+the two.
 -}
 
 import Eco.Test.Worker

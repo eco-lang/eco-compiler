@@ -43,17 +43,17 @@ public final class NativeHashOrderTest {
 
     public static void main(String[] args) {
         eq("hash(Time)", "11539893726718517993", Long.toUnsignedString(NativeHashOrder.hash("Time")));
-        check("Time Http Task", "Task Http Time", "Time Http Task", "Time Http Task");
-        check("Time Http Task echoOut echoIn", "echoIn echoOut Task Http Time",
-                "Time Http Task echoOut echoIn", "Time Http Task echoOut echoIn");
-        check("Time Http Task System Terminal FileSystem ChildProcess Socket Socket.Udp Http.Server WebSocket",
-                "Socket Http.Server ChildProcess Socket.Udp FileSystem Terminal Task WebSocket System Http Time",
-                "Time Http System WebSocket Task Terminal FileSystem Socket.Udp ChildProcess Http.Server Socket",
-                "Time Http System WebSocket Task Terminal FileSystem Socket.Udp ChildProcess Http.Server Socket");
-        check("Time Http Task a b c d e f g h i j k l m n o p q r s t u v w x y z",
-                "y x z w t v s r q o m l Time a n k d Task Http b u p h c i f g e j",
-                "j e g f i c h p u b Http Task d k n a y r l x m z w s v t q o Time",
-                "j e g f i c h p u b Http Task d k n a Time l m o q r s v t w z x y");
+        check("Time Http Task Random", "Random Task Http Time", "Time Http Task Random", "Time Http Task Random");
+        check("Time Http Task Random echoOut echoIn", "echoIn echoOut Random Task Http Time",
+                "Time Http Task Random echoOut echoIn", "Time Http Task Random echoOut echoIn");
+        check("Time Http Task Random System Terminal FileSystem ChildProcess Socket Socket.Udp Http.Server WebSocket",
+                "Socket Http.Server ChildProcess Socket.Udp FileSystem Terminal Random Task WebSocket System Http Time",
+                "Time Http System WebSocket Task Random Terminal FileSystem Socket.Udp ChildProcess Http.Server Socket",
+                "Time Http System WebSocket Task Random Terminal FileSystem Socket.Udp ChildProcess Http.Server Socket");
+        check("Time Http Task Random a b c d e f g h i j k l m n o p q r s t u v w x y z",
+                "z i j c p u b Http Random y Task d k h n e a f Time g l m q r s o v t w x",
+                "x d k Random y Http b Task p u n h c j i z w e a f Time g l m q r s v o t",
+                "x w t v o s r q m l g Time f a e n h k d Task y Random Http b u p c j i z");
         // A duplicate insertion keeps the first place.
         NativeHashOrder d = new NativeHashOrder();
         for (String k : List.of("Time", "Http", "Task", "Time")) {

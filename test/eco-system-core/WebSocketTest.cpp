@@ -1,43 +1,45 @@
-// WebSocket unit tests of eco-system-core-test (system-kernel/src/eco-system/WebSocket/): the
-// role checks of the open / reject kernels, and WsCore and the open path on a fake port.
+// Unit tests of the native WebSocket kernels of eco/system: the check that `open` and `reject` make of a handshake's
+// role, the end of a WebSocket in the state machine `WsCore`, and opens that fail.
 //
-// DEAD-35 / WS-20: `WsHandshakeEntry::server` is never read. `wsOpenBody` takes the WebSocket's role from the Elm
-// payload (`role`, 0 = client, 1 = server) and `wsRejectBody` answers any handshake, so a client handshake (one
-// made by `dial`) can be opened as a server, a server handshake opened as a client, and a client handshake
-// "rejected" with an HTTP response written to the server it dialled. Well-typed Elm cannot get there (the wrapper
-// hard-codes the role), so the checks build the kernel payloads in C++. The fix (decision D13, fix package D3) fails
-// such a call with EINVAL at once, before anything is emplaced (the Never-typed reject completes at once); before it
-// the call was accepted: the task parked, the handshake consumed, and a WebSocket entry created.
+// They exist because an Elm program cannot reach these cases, or cannot reach them reliably. The Elm module always
+// passes the right role. Which write fails, and what arrives before a write has completed, are otherwise a matter of
+// timing. A fault here could, for example, leave a task waiting for ever, report a broken connection as closed in good
+// order, or leak a table entry.
 //
-// The checks run in a child process (scenario "websocket/role-mismatch"): an accepted open leaves a parked task, a
-// WebSocket entry and two stream pairs behind, which must not leak into the other in-process tests.
+// The tests run in two child processes, because they leave state that would affect the other tests of this binary. An
+// open that is wrongly accepted leaves a parked task, a table entry and two stream pairs, and the second scenario
+// replaces the process-wide functions that receive `WsEvent`s.
 //
-// The WsCore and open-path checks run in one child scenario ("websocket/core-and-open-path"), a fresh process:
-// the checks install their own WsEvent dispatch functions (and WS-21 the WebSocket tables' ones), which must not
-// leak into the other checks. The parent fails if the child's CHECKs failed. All of these bugs
-// are fixed (fix package D3); each former expected-failure guard is now a plain CHECK
-// (`expectFixed`), and the comments below say what each one used to see.
+// "websocket/role-mismatch" calls the kernel bodies with payloads built in C++, on handshakes that have no connection.
+// It prints how each call ended, and the parent process checks the printed lines.
 //
-// The WsCore checks run on a "fake port": `FakeWsPort` implements `WsPort` and records every write
-// (bytes plus its `done` callback, which is called only when the test says so), every deadline and
-// every close of the transport. The core is driven straight from the test thread; nothing is attached
-// to the real reactor, whose clock (`IoReactor::nowMs`) is the only part the core uses. Results are
-// popped from the channel-results queue (`tryPopChannelResult`) and the WebSocket event queue
-// (recorders installed with `setWsEventDispatch`, then a manual `wsEventsDrain`).
+// "websocket/core-and-open-path" makes its own checks, and the parent requires that it exits with status 0 and prints
+// eight results. Most of its tests drive a `WsCore` directly from the main thread over `FakeWsPort`, a port that
+// records what the core asks of it and completes a write only when the test says so. Of the reactor these use only the
+// clock. The two tests of the open path use a real `Conn` on a socket pair, and the reactor thread. Results are taken
+// from the queue of `ChannelResult`s with `tryPopChannelResult`, and from the queue of `WsEvent`s by functions that
+// record them. The last test uses instead the functions that `ensureWsTables` installs.
 //
-// Before the fixes:
-//   WS-11    `WsCore::checkPause` re-arms an outstanding heartbeat ping with `heartbeatTimeout`, which
-//            is 0 by default, instead of the 30 s default: after a pause the ping deadline is "now".
-//   WS-12    `WsCore::closeFrameWritten` ignores its `err`: a failed Close write completes `writeClose`
-//            with success and lets the close handshake count as clean.
-//   WS-13    `WsCore::ended` sets `closeWritten_` without a write, so a later `writeClose` succeeds.
-//   WS-16    `WsCore::failWith` writes a second Close frame when ours was handed to the port but its
-//            write has not completed (it tests `closeWritten_`, not "a Close was sent").
-//   WS-21    `onOpened` resumes a failed `open` but leaves the `WsEntry` and its two stream pairs,
-//            which Elm never received, in the tables.
-//   WS-NEW-1 `wsOpenOnConn` (h1 path) posts `Opened` success before installing the codec; when the
-//            101 response write fails, the watch-mode HoldProtocol aborts the Conn, `setProtocol`
-//            then never calls `WsProtocol::onOpen`, and the core is never attached or ended.
+// What the tests establish:
+//
+//   * Role: opening a client handshake as a server, or a server handshake as a client, fails at once with EINVAL. A
+//     `reject` of a client handshake completes at once. In all three cases no WebSocket entry is made, and the
+//     handshake stays in its table.
+//   * Heartbeat: when reading resumes after a pause, a heartbeat ping that is still unanswered gets a new deadline at
+//     least 29 seconds away, although `WsConfig::heartbeatTimeout` is 0.
+//   * Failed Close write: `writeClose` fails, a close that had received the peer's Close is reported as not clean, and
+//     `startClose` still completes with success, once.
+//   * Close after an abnormal end: `writeClose` fails with the same errno whether or not a Close was queued before the
+//     connection ended.
+//   * One Close: a protocol error or a heartbeat timeout after our Close was given to the port writes no second one.
+//   * Failed response write: when the 101 response of an `open` cannot be written, either the open fails or a later
+//     read is answered.
+//   * Failed open: an `open` on a connection that has gone fails, and leaves no more WebSocket entries and stream
+//     pairs than there were.
+//
+// Among what is not tested here: a `reject` of a server handshake, an open that succeeds and carries data, compression,
+// streamed messages, and opens over HTTP/2. Frame parsing, handshake heads and compression have tests in
+// EcoSystemCoreTest.cpp. Nothing here is built on Windows.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -76,11 +78,14 @@ using namespace Eco::System;
 
 namespace {
 
-// --- DEAD-35 / WS-20: role mismatch between the handshake and the open/reject call --------------------------------
+// --- A role that does not match the handshake -----------------------------------------------------------------------
 
-std::vector<std::string> g_resumed03;   // "ok" / "err:<code>:<message>"
+/// How each task resumed through `recordResume03` ended, in order: "ok", or "err:<code>:<message>".
+/// `callNow` clears the list.
+std::vector<std::string> g_resumed03;
 
-// The resume closure: records the task it is called with (a Task of an FErr `( code, message )` or of Never).
+/// Records in `g_resumed03` how the Task in `args[0]` ended, and returns unit. It is the code of a resume closure. A
+/// Task that failed must carry an FErr, the pair `( code, message )`.
 void* recordResume03(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -93,12 +98,13 @@ void* recordResume03(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// An identity fromWire/toWire closure; never called by these checks.
+/// Returns its argument. It stands in for the `fromWire` and `toWire` closures, which these checks should never call,
+/// because every open is refused.
 void* identity03(void* args[]) { return args[0]; }
 
-// The `captured` payload of `wsOpenBody` (WebSocket.cpp):
-//   ( ( id, ( status, headers ) ), ( ( role, mode, maxMsg ), ( hbInterval, hbTimeout, closeTimeout ),
-//     ( threshold, ( ourNoCtx, ourBits ), ( peerNoCtx, peerBits ) ) ), ( fromWire, toWire ) )
+/// Builds a payload for `wsOpenBody`, which describes its shape: handshake `hsId`, status 101 with no headers, and
+/// `role`, 0 for a client or 1 for a server. The other parameters are whole messages, 0 for the limit and the
+/// durations, and no compression. A GC point; the result is not rooted.
 HPointer openPayload(int64_t hsId, int64_t role) {
     HPointer rt = alloc::listNil(), first = alloc::listNil(), t1 = alloc::listNil(), t2 = alloc::listNil();
     HPointer ours = alloc::listNil(), peers = alloc::listNil(), t3 = alloc::listNil(), params = alloc::listNil();
@@ -118,7 +124,8 @@ HPointer openPayload(int64_t hsId, int64_t role) {
     return alloc::tuple3(alloc::boxed(first), alloc::boxed(params), alloc::boxed(fns), 0);
 }
 
-// The `captured` payload of `wsRejectBody`: ( id, ( status, headers, body ) ).
+/// Builds a payload for `wsRejectBody`: handshake `hsId`, answered with status 403, no headers and the body "no". A GC
+/// point; the result is not rooted.
 HPointer rejectPayload(int64_t hsId) {
     HPointer body = alloc::listNil(), r = alloc::listNil();
     Elm::StackRootGuard g({&body, &r});
@@ -127,7 +134,8 @@ HPointer rejectPayload(int64_t hsId) {
     return alloc::tuple2(alloc::unboxedInt(hsId), alloc::boxed(r), 0x1);
 }
 
-// Registers a client handshake, as `onDialed` does (WsTables.cpp), with no connection.
+/// Adds a client handshake with no connection to the table, as a finished `dial` adds one with a connection, and
+/// returns its id.
 int64_t addClientHandshake() {
     ensureWsTables();
     auto& t = wsTables();
@@ -136,7 +144,8 @@ int64_t addClientHandshake() {
     return id;
 }
 
-// Calls `body` with `captured` and the recording resume; returns how the call ended at once.
+/// Calls the kernel body `body` with `captured` and a resume closure that records, and returns how the Task had ended
+/// when `body` returned: "ok" or "err:<code>:<message>", or "parked" if it had not been resumed. A GC point.
 template <typename Body>
 std::string callNow(Body body, HPointer captured) {
     HPointer resume = alloc::listNil();
@@ -147,7 +156,9 @@ std::string callNow(Body body, HPointer captured) {
     return g_resumed03.empty() ? std::string("parked") : g_resumed03.back();
 }
 
-// Prints one line per case: "DEAD-35 <case>: <how it ended> sockets+<n> hsLeft=<0|1>". The parent decides.
+/// Runs the child scenario "websocket/role-mismatch", and returns 0. It checks nothing itself. For each case it prints
+/// a line "DEAD-35 <case>: <result of callNow> sockets+<n> hsLeft=<0|1>", which `testWsRoleMismatch` checks: `n` is the
+/// number of WebSocket entries added, and `hsLeft` is 1 if the handshake is still in the table.
 int scenarioRoleMismatch() {
     initCoreRuntime();
     ensureWsTables();
@@ -176,7 +187,8 @@ int scenarioRoleMismatch() {
     return 0;
 }
 
-// The line of case `name` in the child's stdout, or "" if missing.
+/// Returns what follows the label of case `name` on its line in `out`, the output of the child scenario, or "" if there
+/// is no such line.
 std::string caseLine(const std::string& out, const std::string& name) {
     std::string key = "DEAD-35 " + name + ": ";
     size_t p = out.find(key);
@@ -185,6 +197,10 @@ std::string caseLine(const std::string& out, const std::string& name) {
     return out.substr(p + key.size(), e == std::string::npos ? std::string::npos : e - p - key.size());
 }
 
+/// Runs "websocket/role-mismatch" and checks its three lines. Both opens must have failed at once with EINVAL. The
+/// `reject`, whose Task cannot fail, must have been resumed at once, and how it ended is not checked. No case may have
+/// added a WebSocket entry or removed the handshake. Without the check of the role, such a call would be accepted and
+/// the handshake consumed.
 void testWsRoleMismatch() {
     std::printf("websocket/open-or-reject-with-a-role-that-does-not-match-the-handshake\n");
     auto r = ChildScenario::runChildScenario("websocket/role-mismatch", {}, 20000);
@@ -194,8 +210,6 @@ void testWsRoleMismatch() {
         std::string line = caseLine(r.out, name);
         CHECK_MSG(!line.empty(), std::string("no result for ") + name + "; stdout: " + r.out);
         if (line.empty()) continue;
-        // The call fails (or, for the Never-typed reject, finishes) at once with no WebSocket created, and the
-        // handshake stays in place.
         bool rejectedNow = line.rfind("err:EINVAL", 0) == 0 && line.find("sockets+0") != std::string::npos;
         if (std::string(name) == "client-reject") {
             rejectedNow = line.rfind("parked", 0) != 0 && line.find("sockets+0") != std::string::npos;
@@ -211,18 +225,25 @@ using namespace Eco::System;
 
 namespace {
 
+/// Returns the time on the reactor's clock, in milliseconds. `WsCore` sets its deadlines on the same clock.
 int64_t nowMs() { return IoReactor::instance().nowMs(); }
 
+/// Blocks the calling thread for at least `ms` milliseconds.
 void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-// In the child: the check of a fixed bug, which was an expected-failure guard until its fix landed.
+/// Checks that a fault is absent: records a failed CHECK if `defect` is true. `id` is a label for the fault, and `how`
+/// says what was seen.
+///
+/// Also prints a line with " ok: " or " FAILED: ". `runWebSocketTests` counts these lines in the child's output, so
+/// each call adds one to the number it expects.
 void expectFixed(const char* id, bool defect, const std::string& how) {
     std::printf("  %s %s: %s\n", id, defect ? "FAILED" : "ok", how.c_str());
     std::fflush(stdout);
     CHECK_MSG(!defect, std::string(id) + " reproduces: " + how);
 }
 
-// Runs fn on the reactor thread and waits for it (as EcoSystemCoreTest.cpp's onReactor).
+/// Runs `fn` on the reactor thread and returns when it has finished, or aborts the process if that takes more than 10
+/// seconds. It must not be called on the reactor thread, which would then wait for itself.
 void onReactor(const std::function<void()>& fn) {
     std::mutex mu;
     std::condition_variable cv;
@@ -242,41 +263,49 @@ void onReactor(const std::function<void()>& fn) {
     }
 }
 
-// --- Result capture ------------------------------------------------------------------------
+// --- Recording results ---------------------------------------------------------------------
 
+/// The events that `recordWsEvent` has recorded, oldest first.
 std::vector<WsEvent> g_events;
 
+/// Moves `ev` to the end of `g_events`. It is a `WsEventDispatchFn`, and returns false because it resumes no task.
 bool recordWsEvent(WsEvent& ev) {
     g_events.push_back(std::move(ev));
     return false;
 }
 
+/// The kinds of event that the tests record: those that `wsOpenOnConn` and a core that receives whole messages post.
 constexpr WsEvent::Kind kRecordedKinds[] = {WsEvent::Kind::Opened, WsEvent::Kind::OpDone,
                                             WsEvent::Kind::PingDone, WsEvent::Kind::Closed};
 
-// Installs the recorders for the kinds a core (or the open path) posts and clears what was recorded.
+/// Makes `recordWsEvent` the dispatch function of each kind in `kRecordedKinds`, for the whole process, and clears
+/// `g_events`.
 void installRecorders() {
     for (WsEvent::Kind k : kRecordedKinds) setWsEventDispatch(k, &recordWsEvent);
     g_events.clear();
 }
 
+/// Leaves each kind in `kRecordedKinds` without a dispatch function, so that its events are dropped, and clears
+/// `g_events`. It does not put back functions that were installed before the recorders.
 void removeRecorders() {
     for (WsEvent::Kind k : kRecordedKinds) setWsEventDispatch(k, nullptr);
     g_events.clear();
 }
 
-// Moves every queued WsEvent of the current heap generation into g_events.
+/// Empties the queue of `WsEvent`s. With the recorders installed, events of the recorded kinds and the current heap
+/// generation go to `g_events`.
 void drainWsEvents() { wsEventsDrain(); }
 
+/// The channel results taken from the queue by `drainChannel`, oldest first.
 std::vector<ChannelResult> g_results;
 
-// Moves every queued ChannelResult into g_results.
+/// Moves every queued `ChannelResult` into `g_results`. The function that handles them in a program is not called.
 void drainChannel() {
     ChannelResult r;
     while (tryPopChannelResult(r)) g_results.push_back(std::move(r));
 }
 
-// Drops whatever earlier tests left on both queues.
+/// Empties both queues, and forgets the results and events recorded so far.
 void resetQueues() {
     drainChannel();
     g_results.clear();
@@ -284,6 +313,8 @@ void resetQueues() {
     g_events.clear();
 }
 
+/// Takes in the queued channel results and returns the first recorded one that carries `token`, or null if there is
+/// none. The pointer is valid until results are next taken in or cleared.
 const ChannelResult* resultFor(uint64_t token) {
     drainChannel();
     for (const ChannelResult& r : g_results) {
@@ -292,6 +323,8 @@ const ChannelResult* resultFor(uint64_t token) {
     return nullptr;
 }
 
+/// Takes in the queued events and returns the first recorded one of `kind` that carries `token`, or null if there is
+/// none. A `token` of 0 matches any event of the kind. The pointer is valid until events are next taken in or cleared.
 const WsEvent* eventOf(WsEvent::Kind kind, uint64_t token = 0) {
     drainWsEvents();
     for (const WsEvent& e : g_events) {
@@ -300,6 +333,7 @@ const WsEvent* eventOf(WsEvent::Kind kind, uint64_t token = 0) {
     return nullptr;
 }
 
+/// Takes in the queued events and returns how many of `kind` are recorded.
 int countEvents(WsEvent::Kind kind) {
     drainWsEvents();
     int n = 0;
@@ -307,6 +341,7 @@ int countEvents(WsEvent::Kind kind) {
     return n;
 }
 
+/// Returns the errno and reason of `r` as text for a message, or "no result" if `r` is null.
 std::string describeResult(const ChannelResult* r) {
     if (!r) return "no result";
     return "err " + std::to_string(r->err) + " (" + (r->err ? errnoName(r->err) : "0") + ") reason \"" +
@@ -315,16 +350,22 @@ std::string describeResult(const ChannelResult* r) {
 
 // --- The fake port -------------------------------------------------------------------------
 
+/// A `WsPort` with no transport behind it, which records what the core asks for.
+///
+/// It is not a complete port. A write stays pending until the test calls `complete`, and one that is never completed
+/// never has its `done` called. Deadlines never pass by themselves, and closing or aborting is only counted, so a test
+/// calls the core's `portTimer`, `portData`, `portError` and `portClosed` itself.
 struct FakeWsPort final : WsPort {
+    /// One call of `portWrite`.
     struct Write {
         std::string bytes;
-        std::function<void(int)> done;
+        std::function<void(int)> done;   ///< Null if the core gave none, and once `complete` has taken it.
     };
     std::vector<Write> writes;
-    std::vector<std::pair<int, int64_t>> deadlines;   // (timerId, monoMs) in call order
-    int graceful = 0;
-    int aborts = 0;
-    size_t outbound = 0;   // what portOutbound reports
+    std::vector<std::pair<int, int64_t>> deadlines;   ///< Each `(timerId, monoMs)`, in call order.
+    int graceful = 0;      ///< The number of calls of `portCloseGraceful`.
+    int aborts = 0;        ///< The number of calls of `portAbort`.
+    size_t outbound = 0;   ///< What `portOutbound` returns. The recorded writes do not change it.
 
     void portWrite(std::string bytes, std::function<void(int)> done) override {
         writes.push_back(Write{std::move(bytes), std::move(done)});
@@ -335,15 +376,15 @@ struct FakeWsPort final : WsPort {
     void portCloseGraceful(int64_t) override { ++graceful; }
     void portAbort() override { ++aborts; }
 
-    // The last deadline recorded for `timerId`, or -1 when none was.
+    /// Returns the last deadline recorded for `timerId`, where 0 means that it was cancelled, or -1 if there is none.
     int64_t lastDeadline(int timerId) const {
         for (auto it = deadlines.rbegin(); it != deadlines.rend(); ++it) {
             if (it->first == timerId) return it->second;
         }
         return -1;
     }
-    // The number of recorded writes that are Close frames (each portWrite of a control frame is
-    // one whole frame; the opcode is the low nibble of its first byte).
+    /// Returns the number of recorded writes that are Close frames. The core writes one frame with each `portWrite`,
+    /// and the opcode is in the low four bits of a frame's first byte.
     int closeFrames() const {
         int n = 0;
         for (const Write& w : writes) {
@@ -351,7 +392,7 @@ struct FakeWsPort final : WsPort {
         }
         return n;
     }
-    // The index of the first recorded Close write, or -1.
+    /// Returns the index in `writes` of the first Close frame, or -1 if there is none.
     int firstCloseWrite() const {
         for (size_t i = 0; i < writes.size(); ++i) {
             if (!writes[i].bytes.empty() && (static_cast<unsigned char>(writes[i].bytes[0]) & 0x0F) == ws::kOpClose) {
@@ -360,7 +401,8 @@ struct FakeWsPort final : WsPort {
         }
         return -1;
     }
-    // Completes write `i` with `err` (once).
+    /// Completes write `i` with `err`, 0 for success, by calling its `done` if it has one. `i` must be an index in
+    /// `writes`. A second call for the same write does nothing.
     void complete(size_t i, int err) {
         auto done = std::move(writes[i].done);
         writes[i].done = nullptr;
@@ -368,11 +410,17 @@ struct FakeWsPort final : WsPort {
     }
 };
 
-// A core with its fake port; detaches the port and drops the recorded callbacks (which hold the core)
-// when it goes out of scope.
+/// A `WsCore` attached to a `FakeWsPort` of its own.
+///
+/// The destructor detaches the port and drops the recorded writes, without calling their `done` functions, which share
+/// ownership of the core. A rig must not be copied, although the compiler allows it, because the core keeps a pointer
+/// to the port of the original.
 struct CoreRig {
     FakeWsPort port;
     std::shared_ptr<WsCore> core;
+    /// Makes the core from `cfg`, with the current heap generation and a fixed `wsId` put in, and attaches it.
+    /// `outbound` is the number of unsent bytes the port reports; from `WsCore::kWriteHighBytes` up, the core keeps
+    /// data, and a Close that `writeClose` or `startClose` asked for, in its own queue.
     explicit CoreRig(WsConfig cfg, size_t outbound = 0) {
         cfg.gen = currentHeapGeneration();
         cfg.wsId = 5000;
@@ -387,19 +435,25 @@ struct CoreRig {
     }
 };
 
-// An unmasked frame from the server (what a client core receives).
+/// Returns one frame with FIN set, `opcode` and `payload`, not masked, as a client receives it from a server. `opcode`
+/// may be one that the protocol reserves.
 std::string serverFrame(uint8_t opcode, const std::string& payload) {
     return ws::encodeFrame(true, opcode, payload.data(), payload.size(), nullptr);
 }
 
+/// Gives `bytes` to `core` as received data.
 void feed(WsCore& core, const std::string& bytes) { core.portData(bytes.data(), bytes.size()); }
 
+/// The channel id put in the requests to a core. The value is arbitrary: the tests find a result by its token.
 constexpr uint64_t kChan = 7;
 
-// --- WS-11 ---------------------------------------------------------------------------------
+// --- Heartbeat -----------------------------------------------------------------------------
 
-// A heartbeat ping is outstanding when reading pauses; resuming re-arms its deadline with
-// `heartbeatTimeout` (0) instead of the 30 s default, so the pong deadline becomes "now".
+/// Checks the deadline for the answer to a heartbeat ping when `heartbeatTimeout` is 0, which stands for 30 seconds.
+///
+/// After the ping is sent the deadline must be at least 29 seconds away. The pause in reading must cancel it, and when
+/// reads end the pause it must again be at least 29 seconds away. If the 0 were taken literally there, the deadline
+/// would have passed already, and the peer would have no time to answer.
 void testWsCoreHeartbeatResume() {
     std::printf("websocket/heartbeat-ping-deadline-after-a-read-pause\n");
     resetQueues();
@@ -414,7 +468,8 @@ void testWsCoreHeartbeatResume() {
     CHECK_MSG(rig.port.writes.size() == 1, "heartbeat ping not written: " + std::to_string(rig.port.writes.size()));
     CHECK_MSG(pingDeadline >= afterPing + 29000, "first ping deadline " + std::to_string(pingDeadline - afterPing));
 
-    // 1,100 small text frames: the readable queue passes kReadHighCount and reading pauses.
+    // The messages number more than `WsCore::kReadHighCount`, which pauses reading. The 200 reads below bring the queue
+    // under it again.
     std::string many;
     for (int i = 0; i < 1100; ++i) many += serverFrame(ws::kOpText, "x");
     rig.port.deadlines.clear();
@@ -433,11 +488,18 @@ void testWsCoreHeartbeatResume() {
                       "pong deadline after resume = now + " + std::to_string(after - resumed) + " ms");
 }
 
-// --- WS-12 ---------------------------------------------------------------------------------
+// --- Closing -------------------------------------------------------------------------------
 
+/// Checks what a failed write of our Close frame does, in three cases:
+///
+///   * (a) `writeClose` is still waiting while the write is pending. After the write and then the transport fail with
+///     EPIPE, it must have failed; the errno is not checked.
+///   * (b) The peer's Close arrives while ours is pending, and must not be answered with another. After our write fails
+///     and the transport goes, the `Closed` event must say that the end was not clean.
+///   * (c) `startClose` must post one `OpDone`, a success, although the write failed, because the Task of
+///     `wsCloseBody` cannot fail.
 void testWsCoreCloseWriteFails() {
     std::printf("websocket/failed-close-write-fails-write-close-and-handshake\n");
-    // (a) writeClose, its Close write fails EPIPE, then the transport error.
     resetQueues();
     installRecorders();
     bool defectA = false, defectB = false;
@@ -459,7 +521,6 @@ void testWsCoreCloseWriteFails() {
             }
         }
     }
-    // (b) the peer's Close arrives, then our Close write fails ECANCELED, then the transport goes.
     resetQueues();
     {
         CoreRig rig(WsConfig{});
@@ -483,8 +544,6 @@ void testWsCoreCloseWriteFails() {
     expectFixed("WS-12", defectA, howA);
     expectFixed("WS-12", defectB, howB);
 
-    // (c) regression pin: startClose's OpDone completes (success) however the Close write ends,
-    // because WebSocket.close is `Task.mapError never`.
     resetQueues();
     {
         CoreRig rig(WsConfig{});
@@ -502,8 +561,12 @@ void testWsCoreCloseWriteFails() {
     removeRecorders();
 }
 
-// --- WS-13 ---------------------------------------------------------------------------------
-
+/// Checks that `writeClose` after an abnormal end does not succeed merely because a Close had been queued before it.
+///
+/// In (a) the Close is still in the core's queue when the connection is reset. The `writeClose` that queued it must
+/// fail with ECANCELED, and a second one is made after the end. In (b) the connection is reset with no Close before it,
+/// and `writeClose` must fail with ECANCELED. The second `writeClose` of (a) must give the same errno as (b); the
+/// reasons are not compared.
 void testWsCoreLateCloseAfterAbnormalEnd() {
     std::printf("websocket/write-close-after-an-abnormal-end\n");
     resetQueues();
@@ -512,7 +575,7 @@ void testWsCoreLateCloseAfterAbnormalEnd() {
     ChannelResult late, control;
     bool haveLate = false, haveControl = false;
     {
-        // (a) the Close stays in outQ_ (the port reports 1 MiB unsent), then the connection resets.
+        // (a) With 1 MiB reported as unsent, the core does not give its Close to the port.
         CoreRig rig(WsConfig{}, 1024 * 1024);
         rig.core->writeClose(kChan, 1);
         CHECK_MSG(rig.port.closeFrames() == 0, "(a) Close frame handed to a full port");
@@ -527,7 +590,6 @@ void testWsCoreLateCloseAfterAbnormalEnd() {
         }
     }
     {
-        // (b) control: a fresh core ends the same way with no earlier close.
         CoreRig rig(WsConfig{}, 1024 * 1024);
         rig.core->portError(ECONNRESET, "read ECONNRESET");
         rig.core->writeClose(kChan, 3);
@@ -546,15 +608,17 @@ void testWsCoreLateCloseAfterAbnormalEnd() {
                       "late writeClose: " + describeResult(&late) + "; control: " + describeResult(&control));
 }
 
-// --- WS-16 ---------------------------------------------------------------------------------
-
+/// Checks that a connection that fails while our Close is with the port, its write not yet completed, writes no second
+/// Close frame.
+///
+/// In (a) a frame with a reserved opcode arrives, which must fail the connection with code 1002. In (b) the deadline of
+/// a heartbeat ping passes, which must end the WebSocket with code 1006.
 void testWsCoreSingleCloseFrame() {
     std::printf("websocket/fail-with-writes-no-second-close\n");
     resetQueues();
     installRecorders();
     int closesA = -1, closesB = -1;
     {
-        // (a) our Close handed over and pending; then a frame with reserved opcode 0x3.
         CoreRig rig(WsConfig{});
         rig.core->startClose(ws::kCloseNormal, "bye", 1);
         CHECK_MSG(rig.port.closeFrames() == 1, "(a) our Close frame not handed to the port");
@@ -566,7 +630,6 @@ void testWsCoreSingleCloseFrame() {
     }
     resetQueues();
     {
-        // (b) the heartbeat path: ping sent, our Close handed over, the ping deadline passes.
         WsConfig cfg;
         cfg.heartbeatInterval = 30;
         cfg.heartbeatTimeout = 30;
@@ -590,9 +653,10 @@ void testWsCoreSingleCloseFrame() {
                                                 " Close frames written");
 }
 
-// --- WS-NEW-1 ------------------------------------------------------------------------------
+// --- An open whose response cannot be written ----------------------------------------------
 
-// Reads would block; every write fails EPIPE.
+/// A transport whose reads always ask to be called again, and whose writes and shutdowns always fail, the writes with
+/// EPIPE. It does not use the socket.
 class FailingWriteTransport final : public Transport {
 public:
     ssize_t read(char*, size_t) override {
@@ -609,6 +673,10 @@ public:
     int shutdownWrite() override { return -1; }
 };
 
+/// Checks that an open whose 101 response cannot be written does not leave the WebSocket's reader waiting for ever.
+///
+/// `wsOpenOnConn` must post an `Opened` event. If that reports success, a read made afterwards must be answered within
+/// about half a second; the answer itself is not checked. If it reports failure, nothing more is required.
 void testWsOpenWriteFails() {
     std::printf("websocket/h1-open-whose-101-response-write-fails\n");
     resetQueues();
@@ -623,7 +691,7 @@ void testWsOpenWriteFails() {
         CHECK(IoReactor::instance().add(c, sv[0]) != 0);
         c->beginServer(0, [](Conn&, bool ok) { CHECK(ok); });
         open = c->phase() == Conn::Phase::Open;
-        // The handshake is held in watch mode, as a server upgrade request leaves it.
+        // With a `gone` callback the protocol is in watch mode, as for an HTTP/1.1 upgrade of `Http.Server`.
         c->setProtocol(std::make_unique<HoldProtocol>([] {}), std::string());
     });
     CHECK_MSG(open, "the test Conn did not open");
@@ -667,10 +735,13 @@ void testWsOpenWriteFails() {
                           (rr ? describeResult(rr) : "no answer within 500 ms") + ", " + connState);
 }
 
-// --- WS-21 ---------------------------------------------------------------------------------
+// --- An open that fails --------------------------------------------------------------------
 
-std::vector<std::string> g_resumed;   // "ok" / "err"
+/// How each task resumed through `recordResumeEval` ended, in order: "ok" or "err".
+std::vector<std::string> g_resumed;
 
+/// Records in `g_resumed` whether the Task in `args[0]` succeeded, and returns unit. It is the code of a resume
+/// closure.
 void* recordResumeEval(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -678,13 +749,19 @@ void* recordResumeEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// fromWire / toWire stand-ins: never called here (no data flows), the pairs only store them.
+/// Returns its argument. It stands in for the `fromWire` and `toWire` closures, which the stream pairs keep but should
+/// never call here, because no message is read or written.
 void* identityEval(void* args[]) { return args[0]; }
 
+/// Allocates a closure over `fn` that takes one boxed argument. A GC point; the result is not rooted.
 HPointer nativeClosure1(EvalFunction fn) { return alloc::allocClosureK(fn, 1, PK_Boxed); }
 
-// The `captured` of wsOpenBody for server handshake `hsId`: status 101, no headers, server role, whole
-// mode, maxMessage 1 MiB, no heartbeat, close timeout 30 s, no deflate.
+/// Builds a payload for `wsOpenBody`, which describes its shape, that opens server handshake `hsId`: status 101 with no
+/// headers, the server role, whole messages of up to 1 MiB, no heartbeat, a close timeout of 30 seconds and no
+/// compression.
+///
+/// A GC point; the result is not rooted. `fromWire` and `toWire` are rooted during the call, and updated if a
+/// collection moves the closures.
 HPointer openCaptured(int64_t hsId, HPointer& fromWire, HPointer& toWire) {
     HPointer resp = alloc::listNil(), first = alloc::listNil(), p1 = alloc::listNil(), p2 = alloc::listNil();
     HPointer ours = alloc::listNil(), peers = alloc::listNil(), p3 = alloc::listNil(), params = alloc::listNil();
@@ -702,12 +779,20 @@ HPointer openCaptured(int64_t hsId, HPointer& fromWire, HPointer& toWire) {
     return alloc::tuple3(alloc::boxed(first), alloc::boxed(params), alloc::boxed(fns), 0);
 }
 
-// An `open` on a server handshake whose connection has gone (the watch-mode HoldProtocol of an
-// Http.Server upgrade aborted it): the Task fails, and nothing of the WebSocket may stay behind.
+/// Checks that an `open` on a server handshake whose connection was aborted fails, and leaves no WebSocket entry or
+/// stream pair behind.
+///
+/// The Task must be resumed once, with a failure whose code is not checked. Within about two seconds more, the tables
+/// must hold no more WebSocket entries and stream pairs than before the call. Elm never receives the ids of what a
+/// failed open made, so the program could not release it itself.
+///
+/// The recorders must not be installed. `ensureWsTables` installs the real dispatch functions only on its first call in
+/// a process, so if that call comes before a test that uses the recorders, they are lost for the kinds in
+/// `kRecordedKinds`.
 void testWsFailedOpenLeavesEntry() {
     std::printf("websocket/failed-open-leaves-no-entry-or-stream-pairs\n");
     resetQueues();
-    ensureWsTables();   // the real dispatch functions (onOpened) from here on
+    ensureWsTables();
     int sv[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
     CHECK(setNonBlocking(sv[0]) == 0);
@@ -719,7 +804,6 @@ void testWsFailedOpenLeavesEntry() {
         c->setProtocol(std::make_unique<HoldProtocol>([] {}), std::string());
     });
     const int64_t hsId = wsTablesAddServerHandshake(c, kNoHold);
-    // The peer resets; watch mode aborts the connection before `open` runs.
     onReactor([&] { c->abort(false); });
     const size_t socketsBefore = wsTables().sockets.size();
     const size_t streamsBefore = streamTable().size();
@@ -740,8 +824,8 @@ void testWsFailedOpenLeavesEntry() {
     }
     CHECK_MSG(g_resumed.size() == 1 && g_resumed[0] == "err",
               "open on a gone connection did not fail: " + (g_resumed.empty() ? std::string("not resumed") : g_resumed[0]));
-    // The pairs are erased once their channels' requests in flight (the readable's first read) have been answered,
-    // which the channel drain dispatches; give that up to 2 s.
+    // The readable's pair is erased only when its first read, which was requested when the pair was made, has been
+    // answered and `channelDrain` has handled the answer.
     size_t socketsAfter = 0, streamsAfter = 0;
     for (int i = 0; i < 400; ++i) {
         channelDrain();
@@ -760,6 +844,8 @@ void testWsFailedOpenLeavesEntry() {
                std::to_string(streamsAfter - streamsBefore) + " stream pairs left");
 }
 
+/// Runs the child scenario "websocket/core-and-open-path", and returns 0 if no check has failed in this process, and 1
+/// otherwise.
 int scenarioWsCoreAndOpenPath() {
     initCoreRuntime();
     testWsCoreHeartbeatResume();
@@ -767,17 +853,19 @@ int scenarioWsCoreAndOpenPath() {
     testWsCoreLateCloseAfterAbnormalEnd();
     testWsCoreSingleCloseFrame();
     testWsOpenWriteFails();
-    testWsFailedOpenLeavesEntry();   // last: it installs the WebSocket tables' dispatch functions
+    testWsFailedOpenLeavesEntry();   // last, once the recorders are no longer needed
     return CoreTest::g_failures == 0 ? 0 : 1;
 }
 
 }  // namespace
 
+/// Runs both child scenarios and checks how they ended. The output of the second is copied to stdout, and must hold
+/// eight lines printed by `expectFixed`, so that a test that returns early is noticed.
 void runWebSocketTests() {
     testWsRoleMismatch();
     std::printf("websocket/core-and-open-path checks (child)\n");
     auto r = ChildScenario::runChildScenario("websocket/core-and-open-path", {}, 60000);
-    std::fputs(r.out.c_str(), stdout);   // the child's own output, one line per check of a fixed bug
+    std::fputs(r.out.c_str(), stdout);
     int checks = 0;
     for (const char* tag : {" ok: ", " FAILED: "}) {
         for (size_t p = r.out.find(tag); p != std::string::npos; p = r.out.find(tag, p + 1)) ++checks;
@@ -786,6 +874,7 @@ void runWebSocketTests() {
     CHECK_MSG(checks == 8, "expected 8 checks of fixed bugs in the child, got " + std::to_string(checks));
 }
 
+/// Registers the two child scenarios of this file.
 void registerWebSocketScenarios() {
     ChildScenario::add("websocket/role-mismatch", scenarioRoleMismatch);
     ChildScenario::add("websocket/core-and-open-path", scenarioWsCoreAndOpenPath);

@@ -19,9 +19,13 @@ step, and none of the tasks can fail. `isTerminal` tells whether any one of
 the three standard streams is a terminal, for instance to decide whether to
 colour what a program writes to stderr.
 
-On the native backend on Windows, running any of these tasks, or subscribing
-with `onResize`, stops the program with a fatal error saying it is not
-supported there yet.
+On the native backend on Windows, running `configuration`, `setStdinRawMode` or
+`setTitle`, or subscribing with `onResize`, stops the program with a fatal error
+saying it is not supported there yet. `isTerminal` works there.
+
+On the JVM backend, the size of the window and raw mode depend on the external
+program `stty`. Without it the size cannot be read and raw mode is not switched
+on.
 
 
 ## Configuration
@@ -66,10 +70,10 @@ applies:
   - a `TERM` ending in `256color` gives `8`;
   - otherwise it is `4`.
 
-The size is the one stdout reports or, when stdout reports a width of zero,
+The size is the one stdout reports or, when it reports none or a width of zero,
 the one another standard stream that is a terminal reports (stdin, then
-stderr, on the native backend; stderr on the JS backend). `columns` and `rows`
-are both `0` when none can be read.
+stderr, on the native and JVM backends; stderr on the JS backend). `columns` and
+`rows` are both `0` when none can be read.
 
 -}
 type alias Configuration =
@@ -90,8 +94,8 @@ type alias Size =
 {-| Gets the configuration of the terminal on stdout, or `Nothing` when stdout
 is not a terminal, as when the output is redirected to a file or a pipe.
 
-It reads the terminal again each time it is run, so a later run reports the
-current size.
+The size is looked up each time the task runs, so a later run can report a
+different one.
 
 -}
 configuration : Task x (Maybe Configuration)
@@ -115,12 +119,13 @@ type StandardStream
     | Stderr
 
 
-{-| Tells whether a standard stream is a terminal, rather than a file, a pipe or
-`/dev/null`.
+{-| Tells whether a standard stream is a terminal, rather than a file or a pipe.
 
 A program that colours its output can ask this of the stream it writes to: a
 program run as `prog 2> errors.log` has a terminal on stdout but not on stderr.
-It asks the operating system again each time it is run.
+
+On the JVM backend, a system without `/proc/self/fd`, such as macOS or Windows,
+gives one answer for all three streams.
 
 -}
 isTerminal : StandardStream -> Task x Bool
@@ -149,16 +154,20 @@ as input too, rather than raising a signal, so `System.onSignalInterrupt` does
 not see them.
 
 The original mode is the one stdin had just before raw mode was last switched
-on, so a change made while raw mode was off is kept. It is restored
-when the process exits, including when the native runtime stops the program
-with a fatal error, but on the native backend not when the process is aborted
-any other way. It is also restored when the program is ended by an interrupt
-(`SIGINT`) or terminate (`SIGTERM`) signal it does not subscribe to, unless,
-on the native backend, the program is embedded in a host application, which
-keeps its own signal handling; any other signal that ends the program leaves
-raw mode on. While the program subscribes to that signal
-with `System.onSignalInterrupt` or `System.onSignalTerminate`, the signal does
-not end it and raw mode stays on.
+on, so `False` keeps a change made while raw mode was off.
+
+The terminal is also taken out of raw mode when the process exits, including
+when the native runtime stops the program with a fatal error, and when an
+interrupt (`SIGINT`) or terminate (`SIGTERM`) signal that the program does not
+subscribe to ends it. In a native program embedded in a host application, which
+keeps its own signal handling, these signals do not restore it, and on the JS
+backend a signal does not once the program has subscribed to it, even if it no
+longer does. A process that is aborted in some other way, or ended by another
+signal, can leave raw mode on.
+
+Except in such an embedded program, while the program subscribes to one of the
+two signals, with `System.onSignalInterrupt` or `System.onSignalTerminate`, that
+signal does not end it and raw mode stays on.
 
 -}
 setStdinRawMode : Bool -> Task x ()
@@ -174,8 +183,8 @@ It writes the title escape sequence (OSC 2) to stdout when stdout is a
 terminal, and does nothing otherwise, so the sequence never ends up in a
 redirected file or pipe. ASCII control characters, DEL included, and the C1
 control characters U+0080 to U+009F are removed from `title` first, so that
-none of them (BEL, ESC or ST in particular) can end the sequence early. Whether the title changes is up to the terminal, and a
-failure to write is ignored.
+none of them (BEL, ESC or ST in particular) can end the sequence early. Whether
+the title changes is up to the terminal, and a failure to write is ignored.
 
 -}
 setTitle : String -> Task x ()
@@ -184,16 +193,18 @@ setTitle title =
         |> Task.mapError never
 
 
-{-| Creates a subscription to changes in the size of the terminal, with the new
-size.
+{-| Creates a subscription to changes in the size of the terminal, which sends
+the size.
 
-A size arrives each time the program receives `SIGWINCH`, the signal the
-operating system sends when a terminal's window is resized, and may equal the
-previous one. It is read as `configuration` reads its size, falling back to
-the other standard streams also when stdout is not a terminal, and nothing
-arrives when no standard stream reports one, or, on the native backend, when
-the program is embedded in a host application. The subscription does not keep
-the program running.
+On the JS backend the size sent can be the one from before the resize, if the
+program had not used the stream it is read from when it subscribed.
+
+A size arrives when the program receives `SIGWINCH`, the signal the operating
+system sends when a terminal's window is resized, and may equal the previous
+one. It is read as `configuration` reads its size, with the same fallback also
+when stdout is not a terminal, and nothing arrives when no size can be read, or,
+on the native backend, when the program is embedded in a host application. The
+subscription does not keep the program running.
 
 -}
 onResize : (Size -> msg) -> Sub msg
@@ -204,10 +215,11 @@ onResize toMsg =
 
 -- EFFECT MANAGER
 --
--- These definitions run only on the JS backend. The native backend runs the
--- C++ manager registered as "Terminal"
--- (src/eco-system/Terminal/TerminalManager.{hpp,cpp}) in their place, and that
--- manager mirrors the constructor layout of MySub: keep the two in sync. On JS,
+-- These definitions run only on the JS backend. In their place the native
+-- backend runs the C++ manager registered as "Terminal"
+-- (src/eco-system/Terminal/TerminalManager.{hpp,cpp}), and the JVM backend the
+-- Java one (jvm/src/eco/kernel/system/Terminal.java). Both read MySub by its
+-- constructor layout: keep the three in sync. On JS,
 -- one listener process (a kernel binding that never completes) runs while
 -- there is at least one OnResize subscription, and is killed when the last one
 -- goes away.
@@ -328,11 +340,12 @@ kSetTitle =
 
 
 
--- JS-only kernel, used by the effect manager above; it has no C++ counterpart.
+-- JS-only kernel, used by the effect manager above; it has no C++ or Java
+-- counterpart.
 
 
 {-| Produces a task that never completes and, until its process is killed, runs
-the task the given function makes from the new `( columns, rows )` on each
+the task the given function makes from the `( columns, rows )` it reads on each
 `SIGWINCH` for which a size can be read.
 -}
 kAttachResizeListener : (( Int, Int ) -> Task Never ()) -> Task Never ()

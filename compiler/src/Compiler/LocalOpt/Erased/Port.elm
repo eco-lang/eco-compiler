@@ -3,29 +3,28 @@ module Compiler.LocalOpt.Erased.Port exposing
     , toDecoder, toFlagsDecoder
     )
 
-{-| A port and a program's flags carry values between Elm and the host as JSON,
-so each needs a codec built from its type, and this module builds those codecs
-as expressions in the erased optimized AST.
+{-| In a program compiled to JavaScript, a value that crosses between Elm and the
+host through a port or as flags is converted by a codec built from its type.
+This module builds such codecs as expressions in the erased optimized AST.
 
 An outgoing port needs an _encoder_: a function from the Elm value to a
 `Json.Encode.Value`. An incoming port and the flags need a _decoder_: a
 `Json.Decode.Decoder` for the Elm value. Each is assembled by walking the
-payload type and combining the library functions of `Json.Encode` and
-`Json.Decode`, so the result is ordinary code that calls those modules.
+_payload_, the type of the value carried, mostly from functions of `Json.Encode`
+or `Json.Decode`.
 
-The payload types handled are those of `Can.Payload`: `Int`, `Float`, `Bool`,
-`String`, `Json.Encode.Value`, `Bytes`, unit, `Maybe`, `List` and `Array` of a
-payload type, tuples and closed records, as
-`Compiler.Canonicalize.Effects.checkPayload` validates them.
+A payload is a `Can.Payload`, as `Compiler.Canonicalize.Effects.checkPayload`
+makes it. A `PayloadNative` is only accepted for native ports, and crashes the
+compiler here.
 
 The JSON shapes are: a tuple is an array of its elements, a record is an
 object keyed by its field names, unit is `null`, and `Maybe` is `null` for
-`Nothing` and the value itself for `Just`. `Bytes` goes through the
-`encodeBytes` and `decodeBytes` functions of the `Json` kernel module.
+`Nothing` and the encoded value itself for `Just`. `Bytes` goes through
+`encodeBytes` and `decodeBytes` of the `Json` kernel module. Flags
+that are just unit are not read at all, as `toFlagsDecoder` describes.
 
-Everything here runs in a `Names.Tracker`, which records each global and
-kernel module a codec refers to, and the record fields it uses, as
-`Compiler.LocalOpt.Erased.Names` describes.
+The codecs are built in a `Names.Tracker`, where dependencies and uses of
+record fields are registered, as `Compiler.LocalOpt.Erased.Names` describes.
 
 
 # Encoders
@@ -55,8 +54,8 @@ import System.Crash exposing (crash)
 -- ====== ENCODE ======
 
 
-{-| Builds a function expression that encodes a value of the payload type
-`payload` as JSON.
+{-| Builds an expression for a function from a value of the payload type `payload`
+to a `Json.Encode.Value`.
 -}
 toEncoder : Can.Payload -> Names.Tracker Opt.Expr
 toEncoder payload =
@@ -250,7 +249,7 @@ encodeTuple a b maybeC =
 `payload`.
 
 When `payload` is unit, the decoder is `Json.Decode.succeed ()`, which accepts
-any JSON value; otherwise it is `toDecoder`.
+any JSON value; otherwise it is the one `toDecoder` builds.
 
 -}
 toFlagsDecoder : Can.Payload -> Names.Tracker Opt.Expr
@@ -477,9 +476,9 @@ by field name.
 
 Each field is decoded with `Json.Decode.field` and bound by
 `Json.Decode.andThen` to a local of the field's own name, and the record is
-built from those locals and passed to `Json.Decode.succeed`. The fields are
-nested in reverse alphabetical order, so the last field alphabetically is
-decoded first. Every field name is registered once in the field counts.
+built from those locals and passed to `Json.Decode.succeed`. The field whose
+name sorts last is decoded first, and the others follow in descending order. The
+record counts as one use of each of its fields.
 
 -}
 decodeRecord : Dict Name.Name ( Int, Can.Payload ) -> Names.Tracker Opt.Expr

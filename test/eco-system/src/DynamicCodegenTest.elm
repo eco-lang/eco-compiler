@@ -1,8 +1,9 @@
 module DynamicCodegenTest exposing (main)
 
-{-| The compiler passes the use type's id to eco/system's Dynamic kernels as a constant
-(plans/dynamic.md step 4): calls of the `_typed` symbols, never of the plain ones.
-
+{-| The kernels behind `Dynamic.from` and `Dynamic.witness` need the id of the type they are used
+at, which the compiler passes as an extra argument to their `_typed` symbols. The checks on the MLIR
+require both `_typed` symbols and no call of the plain `from`, which natively fails when it is
+called. The output check is one round trip of an Int.
 -}
 
 -- SKIP-JS: checks the MLIR the native compiler emits
@@ -21,6 +22,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs whether an Int comes back from a `Dynamic` unchanged.
+-}
 report : () -> ()
 report () =
     let

@@ -1,9 +1,41 @@
 //===- DiscoverTest.cpp - Test files, exposed.json and Runner.elm ------------===//
 //
-// Designs 5 and 6 (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md): module names from source
-// directories, duplicate modules, the file walk and globs (in a scratch directory under the system's temporary
-// directory), the classification of `exposed.json` values, its version check, and the rendering of
-// `Runner.elm`.
+// eco-test has to find a project's tests itself, and the Elm program that runs them, `Runner.elm`, has to name each
+// one. A mistake in either step can leave tests out of a run without an error. These tests check the two components
+// that take those steps, `Discover` and `Generate`.
+//
+// The tests that search for files make them in a `ScratchDir`, a directory of their own. The tests of `moduleNameFor`
+// and `checkDistinctModules` use paths that need not exist, because those functions only compare text. `kExposed` is
+// an `exposed.json`, the file in which the compiler lists the exposed values of each module with their types.
+//
+// What the tests establish:
+//
+//   - `discover/module-names`: a file is named by its path below the deepest source directory that holds it. A file
+//     outside all of them is refused, also in a directory whose name only begins like a source directory's. So is a
+//     file whose path below its source directory has a directory name that begins with a small letter.
+//   - `discover/duplicate-modules`: two files with one module name are refused, and the error names the module and the
+//     second file.
+//   - `discover/glob-components`: `*`, `?` and a range are each tried with a name that matches and a name that does
+//     not, a negated range with one that matches, and `*` and a plain letter with an empty name.
+//   - `discover/collect-files`: with no arguments, the `.elm` files under `tests` are found in path order, without
+//     those in `elm-stuff`, and a project with no `tests` directory gets an error that names `eco-test init`. A
+//     directory relative to the working directory, and globs with `*` and `**`, find the expected number of files. A
+//     file found twice is listed once. Patterns that find nothing, and a file that is not Elm, are errors. A linked
+//     directory is searched, both with no arguments and by `**`.
+//   - `discover/collect-duplicate-module`: `collectTestFiles` itself refuses two files with one module name.
+//   - `discover/classify-exposed`: the four tests in `kExposed` are found, sorted by module and then by name, and the
+//     other four values are left out. The kind is checked for the two tests in `Big.Suites` only.
+//   - `discover/exposed-version-and-shape`: version 2, a missing version, text that is not JSON and a module without
+//     values are refused. The error for version 2 names both versions. An empty list of modules is accepted.
+//   - `generate/runner`: the whole text of the runner for the tests in `kExposed`.
+//   - `generate/empty-lists`: with no tests, both lists are `[]` and no placeholder is left. With a template of the
+//     test's own, the imports are sorted and not repeated, and the plain tests are sorted.
+//   - `generate/initial-tests-module`: the example module's text begins with `module Tests exposing (suite)` and
+//     contains `suite : Test`.
+//
+// Among what is not tested: a path to an Elm file as the only argument, cycles of links, directories that cannot be
+// read, `[^a]` and a `[` that is not closed, a value whose `head` names both sorts of test, and whether the generated
+// Elm compiles.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,9 +51,13 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// A fresh scratch directory under the system's temporary directory, removed at the end of the test.
+/// A directory with a random name under the system's temporary directory, made by the constructor.
+///
+/// The destructor removes it with everything in it, and ignores a failure to do so. A copy would refer to the same
+/// directory and remove it too, so a `ScratchDir` must not be copied.
 struct ScratchDir {
     fs::path path;
+    /// Creates the directory. Throws `std::filesystem::filesystem_error` if that fails.
     ScratchDir() {
         std::random_device rd;
         path = fs::temp_directory_path() / ("eco-test-unit-" + std::to_string(rd()));
@@ -31,13 +67,21 @@ struct ScratchDir {
         std::error_code ec;
         fs::remove_all(path, ec);
     }
-    // Creates the file `relative` (and its directories) with `text`.
+    /// Writes `text` to the file `relative`, a path below the scratch directory, and creates the directories it needs.
+    /// A failure to write the file is not reported.
     void file(const std::string& relative, const std::string& text = "") const {
         fs::create_directories((path / relative).parent_path());
         std::ofstream(path / relative) << text;
     }
 };
 
+/// An `exposed.json` with two modules and eight values, four of which are tests.
+///
+/// `Tests` has two plain tests: `suite`, whose `head` has the alias `Test.Test` and the type it stands for, and
+/// `inferred`, whose `head` has only the latter. Its other values are a function that returns a test, a list of tests,
+/// an `Int`, and `fake`, whose type is called `Test` but belongs to the project. `Big.Suites` has an indexed suite,
+/// `million`, and a plain test, `aliased`, whose type is the project's own alias of `Test`. Neither the modules nor the
+/// values of `Big.Suites` are in alphabetical order, so a sorted result differs from the order here.
 const char* const kExposed = R"({
     "version": 1,
     "modules": [
@@ -129,20 +173,19 @@ ECO_UNIT_TEST("discover/collect-files") {
         ECO_CHECK_EQ(files[0].moduleName, std::string("ATest"));
         ECO_CHECK_EQ(files[1].moduleName, std::string("Sub.BTest"));
     }
-    // A path, a glob with **, a directory; repeats collapse.
+    // Both arguments find ATest.elm.
     ECO_CHECK(collectTestFiles(dir.path, dir.path, sources, {"tests/ATest.elm", "tests/**/*Test.elm"}, files, error));
     ECO_CHECK_EQ(files.size(), size_t(2));
     ECO_CHECK(collectTestFiles(dir.path, dir.path / "tests", sources, {"Sub"}, files, error));
     ECO_CHECK_EQ(files.size(), size_t(1));
     ECO_CHECK(collectTestFiles(dir.path, dir.path, sources, {"src/*.elm"}, files, error));
     ECO_CHECK_EQ(files.size(), size_t(1));
-    // Nothing found.
     ECO_CHECK(!collectTestFiles(dir.path, dir.path, sources, {"tests/Nope*.elm", "x.elm"}, files, error));
     ECO_CHECK_EQ(error, std::string("No file was found matching your pattern: tests/Nope*.elm x.elm"));
     ECO_CHECK(!collectTestFiles(dir.path, dir.path, sources, {"tests/notes.txt"}, files, error));
     ECO_CHECK(error.find("not an Elm file") != std::string::npos);
-    // A linked directory under tests/ is followed, as elm-test-rs follows it (build/compiler/build-eco-tests links
-    // the compiler's test folders; plan 12). Its modules are named from the link's path.
+    // The module is named from the link's path. The directory it leads to is in no source directory, so a file named
+    // from there would be refused. Making the link needs the system's permission, and the test fails without it.
     dir.file("elsewhere/Linked/CTest.elm");
     std::error_code linkError;
     fs::create_directory_symlink(dir.path / "elsewhere" / "Linked", dir.path / "tests" / "Linked", linkError);

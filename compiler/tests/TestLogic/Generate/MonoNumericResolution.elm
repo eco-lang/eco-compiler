@@ -8,31 +8,35 @@ are represented differently in generated code. The checks here look for a
 number type that monomorphization left unresolved, or resolved differently on
 the two sides of a call.
 
-  - `expectNoNumericPolymorphism` (MONO\_002) runs a source module through
-    `TestLogic.TestPipeline.runToGlobalOpt`, the graph `runToMlir` hands to
-    MLIR generation, and fails if any type stored in it, at any position
+  - `expectNoNumericPolymorphism` runs a source module through
+    `TestLogic.TestPipeline.runToGlobalOpt`, whose graph is the one `runToMlir`
+    hands to MLIR generation, and fails if a type stored in it is an
+    `MVar _ CNumber`, an undecided number variable. It looks at the positions
     `MonoTraverse.anyNodeType` reaches (node, expression, parameter, capture
-    and call-metadata types, case branches held inline included) and at any
-    depth (inside lists, tuples, records, custom type arguments and
-    functions), is an `MVar _ CNumber`. The substitution engine's
-    `Compiler.Monomorphize.Prune` closes such variables before the
-    post-monomorphization inliner and the global optimizer run, so this
-    guards those later passes: nothing after the prune would catch a number
-    variable they introduce.
-  - `expectNumericTypesResolved` (MONO\_008) runs a source module through
-    `TestLogic.TestPipeline.runToMono` and, at every call in the graph (any
+    and most call-metadata types, case branches held inline included) and at
+    any depth (inside lists, tuples, records, custom type arguments and
+    functions). `Compiler.Monomorphize.Prune` closes such variables to `Int`
+    before the post-monomorphization inliner and the global optimizer run, so
+    this guards those later passes. Code generation stops only at a number
+    variable whose type it describes for the runtime; elsewhere it would treat
+    one as an `Int` or as a boxed value without complaint.
+  - `expectNumericTypesResolved` runs a source module through
+    `TestLogic.TestPipeline.runToMono` and, at each call in the graph (any
     depth, case branches held inline included), pairs the callee's parameter
     types (the parameters of all its stages, in order) with the arguments'
     types, and fails where one says `Int` and the other `Float` at the same
-    position, at any depth of the two types. Prune closes a residual number
-    variable to `Int` wherever it occurs, so a variable that stood for the
-    `Float` an argument has would show up here as an `Int` parameter.
+    position, at any depth of the two types. `Prune` closes a leftover number
+    variable to `Int`, so a variable that stood for the `Float` an argument has
+    would show up here as an `Int` parameter.
 
-A pipeline failure fails the check with the pipeline's message. Each check
-reports every problem found, one per line, with the SpecId of its node.
+Both run the production pipeline, with the solver engine. A pipeline failure
+fails the check with the pipeline's message. Otherwise a failure has one line
+per problem, with the SpecId of its node: per node for the first check, per
+argument for the second.
 
 Among what is not tested: tail calls (`MonoTailCall` carries no callee type),
-and the solver engine (see `TestLogic.Generate.MonoTypeShape`).
+the call-metadata types `anyNodeType` leaves out, and the substitution engine's
+graph.
 
 -}
 
@@ -47,7 +51,7 @@ import TestLogic.TestPipeline as Pipeline
 
 
 {-| Checks that the globally optimized graph of `srcModule` holds no
-`MVar _ CNumber` anywhere, as the module documentation describes.
+`MVar _ CNumber` at the positions the module documentation describes.
 -}
 expectNoNumericPolymorphism : Src.Module -> Expect.Expectation
 expectNoNumericPolymorphism srcModule =
@@ -72,6 +76,9 @@ expectNumericTypesResolved srcModule =
             expectNoIssues (callSiteIssues monoGraph)
 
 
+{-| Returns an expectation that passes when `issues` is empty and otherwise fails
+with its elements, one per line.
+-}
 expectNoIssues : List String -> Expect.Expectation
 expectNoIssues issues =
     if List.isEmpty issues then
@@ -83,11 +90,11 @@ expectNoIssues issues =
 
 
 -- ============================================================================
--- NO NUMBER VARIABLES (MONO_002)
+-- NO NUMBER VARIABLES
 -- ============================================================================
 
 
-{-| One line per node of the graph holding a number variable in some type.
+{-| Returns one line per node of the graph holding a number variable in some type.
 -}
 numberVarIssues : Mono.MonoGraph -> List String
 numberVarIssues (Mono.MonoGraph data) =
@@ -136,11 +143,11 @@ hasNumberVar monoType =
 
 
 -- ============================================================================
--- CALL-SITE NUMERIC AGREEMENT (MONO_008)
+-- CALL-SITE NUMERIC AGREEMENT
 -- ============================================================================
 
 
-{-| One line per call argument whose type disagrees with its parameter on
+{-| Returns one line per call argument whose type disagrees with its parameter on
 `Int` versus `Float`.
 -}
 callSiteIssues : Mono.MonoGraph -> List String
@@ -178,8 +185,9 @@ nodeBody node =
             Nothing
 
 
-{-| Adds a line for each argument of a call whose type disagrees with the
-callee's parameter type on `Int` versus `Float`.
+{-| Adds to `acc` a line for each argument of a call whose type disagrees with the
+callee's parameter type on `Int` versus `Float`. An expression that is not a call
+adds nothing.
 -}
 checkCall : String -> Mono.MonoExpr -> List String -> List String
 checkCall context expr acc =

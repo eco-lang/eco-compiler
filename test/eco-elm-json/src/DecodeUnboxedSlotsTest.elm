@@ -16,15 +16,12 @@ wrong sum or string:
 
 ## eco
 
-Exercises the slot representation chosen by `runDecoder` in
-elm-kernel/src/json/JsonExports.cpp (the `DEC_LIST` and `DEC_KEYVALUE` cases). Compiled code
-reads a list head or a `keyValuePairs` tuple value of type `Int`, `Float` or `Char` as an
-unboxed slot (REP_HEAP_002 in design_docs/invariants.csv), whichever decoder produced it.
-
-The kernel once chose the representation from the element decoder's top constructor, so only a
-bare `int` / `float` got an unboxed slot; `field "v" int`, `map f int` or a `Char` from `map`
-stayed boxed, and the reader took the box's pointer bits as the number (sums like 3362959422864
-for 43). Each line therefore wraps the primitive decoder in a different combinator.
+Compiled code reads a list head or a `keyValuePairs` tuple value of type `Int`, `Float` or `Char` as
+a raw number, whichever decoder produced it. A JSON kernel (elm-kernel/src/json/JsonExports.cpp)
+that stored a boxed value there would have the reader take the bits of a pointer as the number. A
+kernel that went by the outermost constructor of the element decoder would be right for a bare `int`
+or `float` and wrong for `field "v" int`, `map f int` or a `Char` made by `map`, so the lines wrap
+the primitive decoder in different combinators.
 
 -}
 
@@ -43,11 +40,15 @@ import Html exposing (text)
 import Json.Decode as D
 
 
+{-| An array of three objects whose `v` is 1, 2 and 40.
+-}
 objects : String
 objects =
     """[{"v":1},{"v":2},{"v":40}]"""
 
 
+{-| An object of three members, each an object whose `v` is 1, 2.5 or 40.
+-}
 keyed : String
 keyed =
     """{"a":{"v":1},"b":{"v":2.5},"c":{"v":40}}"""

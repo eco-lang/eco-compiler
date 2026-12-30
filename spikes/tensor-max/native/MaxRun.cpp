@@ -1,5 +1,3 @@
-//===- MaxRun.cpp - compile and run a MoGraph on MAX (spike) ---------------===//
-// See MaxRun.hpp.
 #include "MaxRun.hpp"
 
 #include "MaxLoader.hpp"
@@ -19,12 +17,15 @@ namespace eco::tensormax {
 namespace {
 
 namespace fs = std::filesystem;
+/// The clock that the times in `RunTimes` are measured with.
 using Clock = std::chrono::steady_clock;
 
+/// Returns the milliseconds that have passed since `t0`.
 double msSince(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
+/// Returns MAX's number for the dtype `d`. A `d` that is not a `DType` is taken as Boolean.
 M_Dtype maxDtype(uint8_t d) {
     switch (d) {
     case F64: return M_FLOAT64;
@@ -36,23 +37,37 @@ M_Dtype maxDtype(uint8_t d) {
     }
 }
 
+/// A graph compiled by MAX, and the model initialised from it. Until both steps have succeeded, either pointer may be
+/// null.
+///
+/// This is a plain pair of pointers and frees nothing. A model in the process cache is never freed. Any other is freed
+/// by the `runText` call that made it, unless an exception ends that call.
 struct Model {
     M_AsyncCompiledModel *compiled = nullptr;
     M_AsyncModel *model = nullptr;
 };
 
-/// MAX loaded once per process, one runtime context on the host CPU, and the compiled-model cache.
+/// MAX as this process uses it: its functions, one runtime context on the host CPU, and the process cache.
+///
+/// `engine` makes the only one, and it is never destroyed. If `m` is not null, MAX has made `host` and `context`
+/// without reporting an error.
 struct Engine {
-    const eco::max::Api *m = nullptr;
-    M_Device *host = nullptr;
-    M_RuntimeContext *context = nullptr;
-    std::string error; // why MAX is unavailable, when m is null
-    std::unordered_map<std::string, Model> cache;
+    const eco::max::Api *m = nullptr;    ///< MAX's functions, or null if MAX cannot be used.
+    M_Device *host = nullptr;            ///< The host CPU. May be null if `m` is.
+    M_RuntimeContext *context = nullptr; ///< MAX's runtime context on `host`. May be null if `m` is.
+    std::string error;                   ///< Why MAX cannot be used, if `m` is null.
+    std::unordered_map<std::string, Model> cache; ///< The process cache, by MLIR text. Not guarded by a lock.
 };
 
+/// Returns the process's `Engine`, which stays valid until the process exits.
+///
+/// The first call makes it, loading MAX from `root` and requiring `version` as `eco::max::load` does. Later calls
+/// ignore both arguments. If MAX cannot be used, `m` is null and `error` says why, and this is not tried again. If an
+/// exception ends the first call, the next one tries again with its own arguments, although `eco::max::load` ignores
+/// them if it has already completed an attempt.
 Engine &engine(const fs::path &root, const std::string &version) {
     static Engine *e = [&] {
-        auto *en = new Engine; // lives as long as the process: MAX is never unloaded
+        auto *en = new Engine; // Never deleted, because MAX is never unloaded.
         if (root.empty()) {
             en->error = "MAX is not configured: set ECO_MAX_PACKAGE_ROOT to the `modular` directory of an "
                         "installed max " + version + " wheel";
@@ -80,17 +95,25 @@ Engine &engine(const fs::path &root, const std::string &version) {
     return *e;
 }
 
+/// Returns whether `ECO_TENSOR_MAX_NO_PROCESS_CACHE` turns the process cache off, which any value but an empty one and
+/// "0" does.
 bool processCacheOff() {
     const char *v = std::getenv("ECO_TENSOR_MAX_NO_PROCESS_CACHE");
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
-/// The status of a MAX call: an error string, or "" when it succeeded.
+/// A MAX status object, into which MAX's functions report their errors. It is made by the constructor and freed by the
+/// destructor.
+///
+/// A `Status` must not be copied, although nothing prevents it: both copies would free the same status object.
 struct Status {
-    const eco::max::Api &m;
-    M_Status *st;
+    const eco::max::Api &m; ///< Must outlive this object.
+    M_Status *st;           ///< Owned. Passed to the MAX functions whose errors are wanted.
+    /// Makes a status object with the functions in `api`, to which a reference is kept.
     explicit Status(const eco::max::Api &api) : m(api), st(api.M_newStatus()) {}
     ~Status() { m.M_freeStatus(st); }
+    /// Returns an empty string if no error has been reported, and otherwise `step`, a colon and MAX's message, or a
+    /// fixed text in its place if MAX gives none. `step` must not be null.
     std::string error(const char *step) const {
         if (!m.M_isError(st)) return "";
         const char *why = m.M_getError(st);
@@ -98,11 +121,13 @@ struct Status {
     }
 };
 
-/// A 64-byte aligned copy of `bytes` bytes at `src` (at least 64 bytes allocated, so a 0-byte tensor still has
-/// a valid pointer).
+/// A copy of a run of bytes, in memory of its own that is aligned to 64 bytes and freed with the object.
 struct AlignedCopy {
-    void *p = nullptr;
+    void *p = nullptr; ///< The copy. Not null, even if it holds no bytes.
+    /// Copies the `bytes` bytes at `src`, which may be null if `bytes` is 0. Throws `std::bad_alloc` if there is no
+    /// memory.
     AlignedCopy(const void *src, size_t bytes) {
+        // `std::aligned_alloc` is given a multiple of the alignment, and never 0, which could give a null pointer.
         const size_t size = bytes == 0 ? 64 : (bytes + 63) / 64 * 64;
         p = std::aligned_alloc(64, size);
         if (!p) throw std::bad_alloc();
@@ -113,6 +138,7 @@ struct AlignedCopy {
     AlignedCopy &operator=(const AlignedCopy &) = delete;
 };
 
+/// Returns the size in bytes of the elements of a tensor of dtype `dtype` and shape `s`.
 size_t byteSize(uint8_t dtype, const Shape &s) { return static_cast<size_t>(count(s)) * elemWidth(dtype); }
 
 } // namespace
@@ -136,9 +162,8 @@ RunResult runText(const std::string &moText, const std::vector<InputView> &args,
     }
     const eco::max::Api &m = *e.m;
 
-    // Copy the inputs first (or, for the probe only, borrow the callers' memory): the callers' views may point
-    // into the Elm heap, and nothing after this line reads them, so the (long) compile below cannot see a
-    // moved or collected tensor whatever the heap does meanwhile.
+    // The inputs are copied before the graph is compiled, which can take long. The views may point into a heap whose
+    // objects move, and without `borrowDirect` nothing after this block reads through their `data`.
     std::vector<std::unique_ptr<AlignedCopy>> copies;
     std::vector<void *> pointers;
     {
@@ -154,7 +179,6 @@ RunResult runText(const std::string &moText, const std::vector<InputView> &args,
         r.times.copyIn = msSince(c0);
     }
 
-    // Compile, or take the model from the process cache.
     Model model;
     const bool useCache = !processCacheOff();
     if (auto it = e.cache.find(moText); useCache && it != e.cache.end()) {
@@ -181,7 +205,7 @@ RunResult runText(const std::string &moText, const std::vector<InputView> &args,
         if (!problem.empty()) {
             fs::remove(file, ec);
             fs::remove(dir, ec);
-            r.status = RunStatus::Failed; // a defect of the writer, not of the user's graph
+            r.status = RunStatus::Failed; // Not `Refused`, which is for a fault in an op list.
             r.message = "the generated graph does not pass eco::max::verifyModule: " + problem;
             return r;
         }
@@ -201,7 +225,7 @@ RunResult runText(const std::string &moText, const std::vector<InputView> &args,
         }
         r.times.compile = msSince(t0);
         fs::remove(file, ec);
-        fs::remove(dir, ec); // only when empty
+        fs::remove(dir, ec); // Has no effect while other files are in it.
         if (!err.empty()) {
             if (model.model) m.M_freeModel(model.model);
             if (model.compiled) m.M_freeCompiledModel(model.compiled);
@@ -212,7 +236,6 @@ RunResult runText(const std::string &moText, const std::vector<InputView> &args,
         if (useCache) e.cache.emplace(moText, model);
     }
 
-    // Run on the copies made above, and copy the output out.
     Clock::time_point t0;
     Status st(m);
     M_AsyncTensorMap *inputs = m.M_newAsyncTensorMap(e.context);

@@ -1,18 +1,26 @@
 //===- HtmlWriter.cpp - HTML serialization of native VirtualDom values ------===//
 //
-// This file mirrors the Elm serializer in `Html.Dom` (system-kernel/src/Html/Dom.elm)
-// function by function, and many helpers carry the same names. The two must produce
-// byte-identical output (invariant VDOM_005), so a change to one is made to the other.
+// Most functions here have a counterpart of the same name in `Html.Dom` (`system-kernel/src/Html/Dom.elm`), which helps
+// when a change to one has to be made to the other.
 //
-// An element is written in two steps. Its facts (attributes, namespaced attributes, styles and
-// properties) are first resolved, the way the browser runtime's organize-then-apply would set
-// them on a live element, into the ordered list of attributes its opening tag carries. Then the
-// tag, those attributes and the children are written. Children are pushed onto a work stack
-// with a closing-tag item beneath them, so the walk never recurses.
+// Most of the file is about the attributes of one element. Its facts (attributes, namespaced attributes, properties,
+// styles and event handlers) are a list in which a name may occur more than once, and a fact is not always an attribute
+// under its own name. The attributes are worked out by following what elm/virtual-dom does when it applies the same
+// facts to a live element. As there, that takes two steps:
 //
-// Nothing here allocates on the Eco heap or calls Elm code (invariant VDOM_004), so the raw
-// pointers it takes into heap objects stay valid for the whole walk. All of its own state lives
-// in std:: containers.
+//   1. *Organizing* groups the facts by kind, combines those with the same name, and records the order in which to
+//      apply them as a list of *slots*. One slot stands for all the styles, one for all the attributes, one for all the
+//      namespaced attributes, and one for each property. A slot's place is that of the first fact that belongs to it.
+//      (These slots have nothing to do with the slots of a heap object.)
+//   2. *Applying* the slots in order sets and removes attributes. A property is *reflected*: its value decides what
+//      happens to the attribute that corresponds to it, if there is one.
+//
+// The tree is walked with an explicit stack of work, not by recursion. An element's opening tag is written at once, and
+// its closing tag is pushed beneath its children.
+//
+// The addresses and words of heap objects used here are not rooted. They stay good for the whole walk because nothing
+// in this file allocates on the Elm heap or calls Elm code, and a change must keep it so. All working data is in C++
+// memory.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,6 +29,7 @@
 #include "../ExportHelpers.hpp"
 #include "../json/JsonRead.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/StringOps.hpp"
 
 #include <optional>
@@ -31,54 +40,61 @@ namespace Elm::Kernel::VirtualDom {
 
 namespace {
 
-// Attribute name/value pairs, in output order.
+/// Names with their values. Each name occurs once.
 using Pairs = std::vector<std::pair<std::string, std::string>>;
-// Attribute names in output order, each with its value; `nullopt` writes the name without a value.
+/// Attribute names with their values, in output order. An attribute whose value is `std::nullopt` is written as a bare
+/// name, except `style` in `Applied`, whose value is kept elsewhere.
 using AttrList = std::vector<std::pair<std::string, std::optional<std::string>>>;
 
 //===----------------------------------------------------------------------===//
-// Heap reading. Every word is decoded with `Export::toPtr`, because a word may be an embedded
-// constant or a raw pointer to a literal outside the heap.
+// Heap reading. A word is turned into an address with `Export::toPtr`, because it may be an embedded constant or refer
+// to a literal outside the heap.
 //===----------------------------------------------------------------------===//
 
-// Returns the `Custom` object behind `bits`, or nullptr for a constant or an object of another kind.
+/// Returns the `Custom` object that the word `bits` refers to, or null if `bits` is an embedded constant or refers to
+/// an object of another kind. The address is stale after an allocation on the Elm heap.
 Custom* asCustom(uint64_t bits) {
     void* p = Export::toPtr(bits);
     if (p == nullptr || static_cast<Header*>(p)->tag != Tag_Custom) return nullptr;
     return static_cast<Custom*>(p);
 }
 
-// Returns field `i` of `c` as an encoded word, or the `Nothing` constant if `c` has no such field.
+/// Returns field `i` of `c` as a word, or that of a `Maybe String`'s `Nothing` if `c` has no such field. The field must
+/// be boxed.
 uint64_t field(Custom* c, u32 i) {
-    if (i >= c->header.size) return Export::encode(alloc::nothing());
+    if (i >= c->header.size) return Export::encode(alloc::shortNothing());
     return Export::encode(c->values[i].p);
 }
 
-// Returns the Elm string `bits` as UTF-8, or the empty string for a constant. `bits` must be a
-// string or a constant; nothing here checks the kind of another object.
+/// Returns the Elm String `bits` as `StringOps::toStdString` encodes it. Any embedded constant gives the empty string.
+/// `bits` must not refer to an object that is not a String, which is not checked.
 std::string str(uint64_t bits) {
     return StringOps::toStdString(Export::toPtr(bits));
 }
 
-// Returns `s` for `Just s`, and nullopt for `Nothing` or anything else that is not a `Custom`.
+/// Returns the text of `s` if the `Maybe String` `bits` is `Just s`, and `std::nullopt` if it is `Nothing`.
 std::optional<std::string> maybeStr(uint64_t bits) {
-    Custom* j = asCustom(bits);
-    if (j == nullptr) return std::nullopt;
-    return str(field(j, 0));
+    const std::optional<HPointer> s = alloc::shortPayload(Export::decode(bits));
+    if (!s) return std::nullopt;
+    return str(Export::encode(*s));
 }
 
 //===----------------------------------------------------------------------===//
 // Text helpers
 //===----------------------------------------------------------------------===//
 
-// Returns whether byte `c` cannot appear in a tag name, or in an attribute name when
-// `isAttribute` is set: whitespace, controls, DEL, quotes, `<`, `>`, `/`, and for attributes `=`.
+/// Returns whether the byte `c` is one that `isTokenBreaking` rejects in a tag name or, if `isAttribute` is set, in an
+/// attribute name.
+///
+/// The bytes are the ASCII control characters, space, `"`, `'`, `<`, `>`, `/` and, for an attribute only, `=`. A byte
+/// of a non-ASCII character is never one of them.
 bool breaksToken(bool isAttribute, unsigned char c) {
     return c <= 0x20 || c == 0x7F || c == '"' || c == '\'' || c == '<' || c == '>' || c == '/' ||
            (isAttribute && c == '=');
 }
 
-// Returns whether `name` is empty or contains a byte that `breaksToken` rejects.
+/// Returns whether `name` is rejected as a tag name or, if `isAttribute` is set, as an attribute name: it is empty or
+/// contains a byte for which `breaksToken` is true.
 bool isTokenBreaking(bool isAttribute, const std::string& name) {
     if (name.empty()) return true;
     for (unsigned char c : name)
@@ -86,28 +102,30 @@ bool isTokenBreaking(bool isAttribute, const std::string& name) {
     return false;
 }
 
-// Returns whether `c` is an ASCII capital letter.
+/// Returns whether `c` is an ASCII capital letter.
 bool isUpper(char c) { return c >= 'A' && c <= 'Z'; }
 
-// Returns `c` in lower case if it is an ASCII capital letter, and `c` otherwise.
+/// Returns the lowercase form of `c` if it is an ASCII capital letter, and `c` itself otherwise.
 char lowerChar(char c) { return isUpper(c) ? static_cast<char>(c + 32) : c; }
 
-// Returns `s` with its ASCII capital letters lowered; other bytes are unchanged.
+/// Returns `s` with its ASCII capital letters in lower case and every other byte unchanged.
 std::string asciiLower(const std::string& s) {
     std::string r = s;
     for (char& c : r) c = lowerChar(c);
     return r;
 }
 
-// Returns whether `s` begins with `prefix`.
+/// Returns whether `s` begins with `prefix`, which must be null-terminated and must not be null.
 bool startsWith(const std::string& s, const char* prefix) {
     return s.rfind(prefix, 0) == 0;
 }
 
-// Returns the CSS property name for style key `key`. A key that contains `-` or no capital letter
-// is returned unchanged, `cssFloat` becomes `float`, and any other camelCase key becomes kebab
-// case, with a leading `-` added when it then starts with a vendor prefix (`webkit-`, `moz-`,
-// `ms-`, `o-`).
+/// Returns the CSS property name for the style name `key`, which may be written in camel case.
+///
+/// A name that contains `-`, or has no ASCII capital letter, is returned unchanged. `cssFloat` gives `float`. In any
+/// other name each capital letter becomes `-` and its lowercase form, and a further `-` is put in front if the result
+/// starts with `webkit-`, `moz-`, `ms-` or `o-`: `backgroundColor` gives `background-color`, and `webkitTransform`
+/// gives `-webkit-transform`.
 std::string cssName(const std::string& key) {
     bool anyUpper = false;
     for (char c : key)
@@ -128,7 +146,7 @@ std::string cssName(const std::string& key) {
     return kebab;
 }
 
-// Appends `s` to `out` as HTML text content, escaping `&`, `<`, `>`, `"` and `'`.
+/// Appends `s` to `out` as the text of an element, with `&`, `<`, `>`, `"` and `'` written as character references.
 void escapeText(const std::string& s, std::string& out) {
     for (char c : s) {
         switch (c) {
@@ -142,8 +160,8 @@ void escapeText(const std::string& s, std::string& out) {
     }
 }
 
-// Appends `s` to `out` as a double-quoted attribute value, escaping `&`, `"`, `<` and `>` but not
-// `'`, unlike `escapeText`.
+/// Appends `s` to `out` as the inside of a double-quoted attribute value, with `&`, `"`, `<` and `>` written as
+/// character references. The quotes are not written, and `'` is not escaped, although `escapeText` escapes it.
 void escapeAttr(const std::string& s, std::string& out) {
     for (char c : s) {
         switch (c) {
@@ -156,8 +174,8 @@ void escapeAttr(const std::string& s, std::string& out) {
     }
 }
 
-// Appends `s` to `out` unescaped, as the content of a `style` element, except that each `</`
-// becomes `<\/` so that the text cannot close the element.
+/// Appends `s`, the text of one text node directly in an HTML `style` element, to `out`: unescaped, except that each
+/// `</` becomes `<\/`. A `</` that is split between two adjacent text nodes is not changed.
 void rawText(const std::string& s, std::string& out) {
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '<' && i + 1 < s.size() && s[i + 1] == '/') {
@@ -173,9 +191,10 @@ void rawText(const std::string& s, std::string& out) {
 // Property values
 //===----------------------------------------------------------------------===//
 
-// A property's JSON value, reduced to what reflecting it into an attribute needs. `s` is meaningful
-// only for `PString`, `b` only for `PBool` and `f` only for `PNumber`; an array or object is
-// `PCompound` and keeps no content.
+/// The JSON value of a property, reduced to what is needed to reflect it into an attribute.
+///
+/// `s`, `b` and `f` mean something only for `PString`, `PBool` and `PNumber`. `PCompound` stands for an array or an
+/// object, whose contents are not kept.
 struct PropValue {
     enum Kind { PString, PBool, PNumber, PNull, PCompound } kind = PNull;
     std::string s;
@@ -183,7 +202,7 @@ struct PropValue {
     double f = 0.0;
 };
 
-// Returns the `PropValue` of the encoded `Json.Value` word `json`.
+/// Returns the `PropValue` of the `Json.Value` whose word is `json`. What `JsonRead::view` calls null is `PNull`.
 PropValue propValue(uint64_t json) {
     JsonRead::View v = JsonRead::view(json);
     PropValue p;
@@ -211,8 +230,7 @@ PropValue propValue(uint64_t json) {
     return p;
 }
 
-// Returns `v` as JavaScript's `String(v)` would give it for a scalar, with numbers in shortest
-// round-trip form, or nullopt for an array or object.
+/// Returns what JavaScript's `String(v)` gives, or `std::nullopt` for an array or an object.
 std::optional<std::string> jsString(const PropValue& v) {
     switch (v.kind) {
         case PropValue::PString: return v.s;
@@ -228,7 +246,8 @@ std::optional<std::string> jsString(const PropValue& v) {
     return std::nullopt;
 }
 
-// Returns whether `v` is truthy in JavaScript's sense. An array or object is always truthy.
+/// Returns whether JavaScript treats `v` as true in a condition. The empty string, `false`, zero, NaN and null are not
+/// true. An array or an object is, even if it is empty.
 bool truthy(const PropValue& v) {
     switch (v.kind) {
         case PropValue::PString: return !v.s.empty();
@@ -240,18 +259,18 @@ bool truthy(const PropValue& v) {
     return false;
 }
 
-// Returns `jsString(v)`, or the empty string for an array or object.
+/// Returns the text that `jsString` gives for `v`, or the empty string for an array or an object.
 std::string jsStringOrEmpty(const PropValue& v) {
     std::optional<std::string> s = jsString(v);
     return s ? *s : std::string();
 }
 
 //===----------------------------------------------------------------------===//
-// Organize helpers
+// Helpers for organizing facts
 //===----------------------------------------------------------------------===//
 
-// Returns the value of the first entry keyed `key`, or nullptr if there is none. The pointer is
-// valid until `entries` is next changed.
+/// Returns the value of the first entry of `entries` named `key`, or null if there is none. The pointer is valid until
+/// `entries` is next changed.
 template <typename V>
 const V* lookup(const std::string& key, const std::vector<std::pair<std::string, V>>& entries) {
     for (const auto& e : entries)
@@ -259,8 +278,8 @@ const V* lookup(const std::string& key, const std::vector<std::pair<std::string,
     return nullptr;
 }
 
-// Replaces the value of the first entry keyed `key` with `value`, or appends a new entry at the
-// end if there is none, so entries keep the order their keys were first seen in.
+/// Sets the value of the first entry of `entries` named `key` to `value`. If there is none, adds one at the end. An
+/// entry whose value is replaced keeps its place.
 template <typename V>
 void upsert(const std::string& key, V value, std::vector<std::pair<std::string, V>>& entries) {
     for (auto& e : entries) {
@@ -272,30 +291,34 @@ void upsert(const std::string& key, V value, std::vector<std::pair<std::string, 
     entries.emplace_back(key, std::move(value));
 }
 
-// Returns the class lists `old` and `neu` joined by a space, or `neu` alone if `old` is empty.
+/// Returns the class lists `old` and `neu` joined by a space, or `neu` alone if `old` is empty.
 std::string joinClass(const std::string& old, const std::string& neu) {
     if (old.empty()) return neu;
     return old + " " + neu;
 }
 
-// One step of applying an element's facts, in the order its first fact of that kind was seen.
-// There is at most one slot each for styles, attributes and namespaced attributes, which apply
-// the whole collected group, and one per distinct property key.
+/// One step in applying the facts of an element.
+///
+/// A `PropSlot` stands for one property. A slot of any other kind stands for every fact of that kind, which `Organized`
+/// holds, and an element has at most one of each.
 struct Slot {
     enum Kind { StyleSlot, AttrSlot, AttrNSSlot, PropSlot } kind;
-    std::string key;     // PropSlot only
-    PropValue value;     // PropSlot only
+    std::string key;     ///< The property name. Empty unless `kind` is `PropSlot`.
+    PropValue value;     ///< The property's value. Meaningful only if `kind` is `PropSlot`.
 };
 
-// Appends a slot of `kind` to `slots`, unless one is already there.
+/// Adds a slot of kind `kind` at the end of `slots`, unless there is one already. `kind` must not be `PropSlot`.
 void addSlot(Slot::Kind kind, std::vector<Slot>& slots) {
     for (const Slot& s : slots)
         if (s.kind == kind) return;
     slots.push_back(Slot{kind, {}, {}});
 }
 
-// Records property `key` = `value` in its slot, appending the slot if it is new. A repeated
-// `className` is joined to the earlier value with a space; any other repeated key replaces it.
+/// Records in `slots` that the property `key` has the value `value`.
+///
+/// If the property has no slot yet, one is added at the end. Otherwise its slot stays where it is and `value` replaces
+/// the old value, except that for `className` the texts that `jsStringOrEmpty` gives for the two are joined by
+/// `joinClass`.
 void upsertProp(const std::string& key, const PropValue& value, std::vector<Slot>& slots) {
     for (Slot& s : slots) {
         if (s.kind == Slot::PropSlot && s.key == key) {
@@ -314,11 +337,13 @@ void upsertProp(const std::string& key, const PropValue& value, std::vector<Slot
 }
 
 //===----------------------------------------------------------------------===//
-// Resolve: the facts of one element are organized, which groups them into slots, and then
-// applied, which sets attributes in slot order as a live element would be set.
+// Resolving the facts of an element: organizing them, then applying the slots
 //===----------------------------------------------------------------------===//
 
-// The facts of one element, grouped by kind, with the slots that fix the order they apply in.
+/// The facts of one element after organizing: the slots in the order to apply them, and the styles, attributes and
+/// namespaced attributes that three kinds of slot stand for. Properties are in their slots.
+///
+/// Names are as the facts give them, before any change of case or conversion to CSS form.
 struct Organized {
     std::vector<Slot> slots;
     Pairs styles;
@@ -326,35 +351,42 @@ struct Organized {
     Pairs attrsNS;
 };
 
-// The attributes of one element as applying its slots sets them. A `style` entry in `attrs` holds
-// no value; its text is `styleRaw`, from a `style` attribute, followed by `styleProps`. A value
-// of nullopt in `attrs` is an attribute written without a value.
+/// The attributes of one element while its slots are being applied.
+///
+/// The value of a `style` attribute is kept apart from `attrs`, where its entry is `std::nullopt` and only marks its
+/// place. The value is `styleRaw`, the text of the last `style` attribute set, followed by the declarations in
+/// `styleProps`.
 struct Applied {
     AttrList attrs;
     std::string styleRaw;
-    Pairs styleProps;
-    std::optional<std::string> textareaValue;
+    Pairs styleProps;                          ///< CSS property names and values.
+    std::optional<std::string> textareaValue;  ///< As in `Resolved`.
 };
 
-// The final attributes of an element's opening tag, in order, with the `value` property of a
-// `textarea`, which becomes its content instead of an attribute.
+/// What the facts of one element come to: the attributes of its opening tag, in order, and the text that a `value`
+/// property gives a `textarea`.
 struct Resolved {
     AttrList attrs;
+    /// The text that a `value` property gives a `textarea`. Empty for any other element, for a `textarea` with no such
+    /// property, and when the property's value is an array or an object.
     std::optional<std::string> textareaValue;
 };
 
-// How a property is reflected into an attribute: as its string form, as an attribute present
-// only when the value is truthy, by the special rules for `value`, or not at all.
+/// How a property is written as an attribute.
 enum class ReflectKind { AsString, AsBool, AsValue, NoReflect };
 
-// The reflection of one property. `name` is the attribute name, and is null for `AsValue` and
-// `NoReflect`; it points to a string literal.
+/// How one property is written, and as which attribute.
+///
+/// `AsString` writes the property's value as text, and changes nothing for an array or an object. `AsBool` writes a
+/// bare name if the value is true to JavaScript, and removes the attribute otherwise. `AsValue` is for the property
+/// `value`, whose effect depends on the element. `NoReflect` writes nothing.
 struct Reflect {
     ReflectKind kind;
-    const char* name;
+    const char* name;  ///< The attribute's name, a string literal. Null for `AsValue` and `NoReflect`.
 };
 
-// Returns how property `key` is reflected into an attribute, from a fixed table of HTML properties.
+/// Returns how the property `key` is written as an attribute. Case matters in `key`: `classname` is not `className`.
+/// Apart from `value`, a property that is not in the tables below is not written.
 Reflect reflection(const std::string& key) {
     static const std::pair<const char*, const char*> renamedString[] = {
         {"className", "class"},        {"htmlFor", "for"},         {"httpEquiv", "http-equiv"},
@@ -384,8 +416,12 @@ Reflect reflection(const std::string& key) {
     return {ReflectKind::NoReflect, nullptr};
 }
 
-// Adds the fact `factBits` to `o`. A repeated attribute replaces the earlier one, except `class`,
-// which is joined to it. Events, and words that are not facts, are ignored.
+/// Adds to `o` the fact whose word is `factBits`.
+///
+/// A fact replaces an earlier one of the same kind and name, but keeps its place. The exceptions are the attribute
+/// `class` and the property `className`, whose values are joined by `joinClass`. The namespace of a namespaced
+/// attribute is not part of its name and is not kept. An event handler is ignored, and so is a word that does not
+/// refer to a `Custom` object or refers to one whose constructor index is not a fact's.
 void organizeFact(uint64_t factBits, Organized& o) {
     Custom* f = asCustom(factBits);
     if (f == nullptr) return;
@@ -411,12 +447,14 @@ void organizeFact(uint64_t factBits, Organized& o) {
             upsertProp(str(field(f, FACT_KEY)), propValue(field(f, FACT_VALUE)), o.slots);
             return;
         default:
-            return;   // FACT_EVENT and anything unknown
+            return;   // `FACT_EVENT`, or an index that is not a fact's
     }
 }
 
-// Sets attribute `name` to `value`, ignoring a name that breaks a token. Setting `style` replaces
-// the style text and clears the style properties collected so far.
+/// Sets the attribute `name` of `st` to `value`, where `std::nullopt` means a bare name. A name that `isTokenBreaking`
+/// rejects is ignored.
+///
+/// Setting `style` replaces the whole style: the text set before and the declarations made so far are dropped.
 void setAttr(const std::string& name, std::optional<std::string> value, Applied& st) {
     if (isTokenBreaking(true, name)) return;
     if (name == "style") {
@@ -428,7 +466,7 @@ void setAttr(const std::string& name, std::optional<std::string> value, Applied&
     upsert(name, std::move(value), st.attrs);
 }
 
-// Removes every attribute named `name`.
+/// Removes the attribute `name` from `st`, if it is there.
 void removeAttr(const std::string& name, Applied& st) {
     AttrList kept;
     for (auto& e : st.attrs)
@@ -436,8 +474,10 @@ void removeAttr(const std::string& name, Applied& st) {
     st.attrs = std::move(kept);
 }
 
-// Sets style property `key` to `value`, or removes it when `value` is empty. Setting one adds a
-// valueless `style` attribute if there is none yet.
+/// Sets the style `key` of `st` to `value`, or removes it if `value` is empty.
+///
+/// `key` is converted by `cssName`. Setting a style adds a `style` attribute if there is none. Removing one does not
+/// remove the attribute.
 void setStyle(const std::string& key, const std::string& value, Applied& st) {
     std::string name = cssName(key);
     if (value.empty()) {
@@ -452,14 +492,16 @@ void setStyle(const std::string& key, const std::string& value, Applied& st) {
         st.attrs.emplace_back("style", std::nullopt);
 }
 
-// Sets attribute `name` to the string form of `value`, or does nothing for an array or object.
+/// Sets the attribute `name` of `st` to the text of `value`. An array or an object changes nothing.
 void setString(const std::string& name, const PropValue& value, Applied& st) {
     std::optional<std::string> s = jsString(value);
     if (s) setAttr(name, std::move(s), st);
 }
 
-// Applies property `key` = `value` to `st` as its reflection says. `value` on a `textarea` becomes
-// its content, on a `select` is dropped, and elsewhere becomes the `value` attribute.
+/// Applies the property `key` with the value `value` to `st`, for an element whose lowercase tag is `lowerTag`.
+///
+/// On a `textarea` the property `value` only sets `st.textareaValue`, and on a `select` it is ignored. On any other
+/// element `setString` sets the attribute `value` from it.
 void reflectProp(const std::string& lowerTag, const std::string& key, const PropValue& value,
                  Applied& st) {
     Reflect r = reflection(key);
@@ -481,8 +523,10 @@ void reflectProp(const std::string& lowerTag, const std::string& key, const Prop
     }
 }
 
-// Applies one slot of `o` to `st`. When `isHtml` is set (the element has no namespace), plain
-// attribute names are lowered.
+/// Applies to `st` the facts that `slot`, one of the slots of `o`, stands for.
+///
+/// `isHtml` says that the element has no namespace. The names of its attributes, but not of its namespaced attributes,
+/// are then written in lower case.
 void applySlot(bool isHtml, const std::string& lowerTag, const Organized& o, const Slot& slot,
                Applied& st) {
     switch (slot.kind) {
@@ -501,8 +545,10 @@ void applySlot(bool isHtml, const std::string& lowerTag, const Organized& o, con
     }
 }
 
-// Returns `attr` unchanged unless it is `style`, whose value becomes the raw style text followed by
-// the style properties as `name:value;`, with a `;` between them when the text lacks one.
+/// Returns `attr`, an entry of `st.attrs`, with the value it is written with.
+///
+/// Only `style` changes. Its value is `st.styleRaw` followed by each declaration of `st.styleProps` as `name:value;`. A
+/// `;` is put between the two if neither is empty and the text does not end in one.
 std::pair<std::string, std::optional<std::string>>
 finishStyle(const Applied& st, const std::pair<std::string, std::optional<std::string>>& attr) {
     if (attr.first != "style") return attr;
@@ -513,8 +559,10 @@ finishStyle(const Applied& st, const std::pair<std::string, std::optional<std::s
     return {attr.first, st.styleRaw + ";" + props};
 }
 
-// Returns the attributes and textarea content that the fact list `facts` gives an element whose
-// lowered tag is `lowerTag`.
+/// Returns what the list of facts whose word is `facts` comes to, for an element whose lowercase tag is `lowerTag`.
+/// `isHtml` says that the element has no namespace.
+///
+/// `textareaValue` does not depend on `isHtml`: a `textarea` with a namespace can have one too.
 Resolved resolve(bool isHtml, const std::string& lowerTag, uint64_t facts) {
     Organized organized;
     for (alloc::ListCursor c(Export::decode(facts)); !c.done(); c.next())
@@ -529,10 +577,11 @@ Resolved resolve(bool isHtml, const std::string& lowerTag, uint64_t facts) {
 }
 
 //===----------------------------------------------------------------------===//
-// Render
+// Rendering
 //===----------------------------------------------------------------------===//
 
-// Returns whether HTML element `lowerTag` is void, and so is written with no closing tag.
+/// Returns whether `lowerTag` is the lowercase tag of an HTML void element, which is written without content or a
+/// closing tag.
 bool isVoidElement(const std::string& lowerTag) {
     static const char* voids[] = {"area", "base", "br", "col", "embed", "hr", "img",
                                   "input", "link", "meta", "source", "track", "wbr"};
@@ -541,7 +590,7 @@ bool isVoidElement(const std::string& lowerTag) {
     return false;
 }
 
-// Appends each attribute of `attrs` to `out` as ` name` or ` name="value"`.
+/// Appends each of `attrs` to `out` as ` name="value"`, or as ` name` if it has no value.
 void renderAttrs(const AttrList& attrs, std::string& out) {
     for (const auto& a : attrs) {
         out.push_back(' ');
@@ -554,8 +603,11 @@ void renderAttrs(const AttrList& attrs, std::string& out) {
     }
 }
 
-// One item on the writer's work stack. With `emit` set it appends `text` as is; otherwise it
-// visits `node`, writing its text as raw `style` text (`raw`) when it is inside a `style` element.
+/// One step of writing that is still to do: appending `text`, which is already HTML, if `emit` is set, and otherwise
+/// writing the node whose word is `node`.
+///
+/// If `raw` is set and the node is a text node, it is directly in an HTML `style` element and is written by `rawText`.
+/// `node` is not rooted.
 struct Work {
     bool emit;
     bool raw;
@@ -563,16 +615,22 @@ struct Work {
     std::string text;
 };
 
-// Pushes a visit to each of `kids` onto `work`, so that they are popped in order.
+/// Pushes a step for each node of `kids` onto `work`, so that the first of them is popped first.
 void pushVisits(std::vector<Work>& work, bool raw, const std::vector<uint64_t>& kids) {
     for (size_t i = kids.size(); i-- > 0;) work.push_back(Work{false, raw, kids[i], {}});
 }
 
-// Writes the opening tag of element `el` to `out`, and pushes its closing tag and its children onto
-// `work`. With `keyed` set, the children are `(key, node)` tuples, and one that is not a tuple is
-// skipped. A tag that breaks a token is replaced by its children; a void HTML element gets no children
-// or closing tag; an HTML `textarea` whose `value` property is a scalar gets that value as its
-// content instead of its children.
+/// Appends the opening tag of the element `el` to `out`, and pushes its children and its closing tag onto `work`.
+///
+/// If `keyed` is set, each child is a `(key, node)` tuple, and one that is not a tuple is skipped. Three kinds of
+/// element are written differently:
+///
+/// - An element whose tag `isTokenBreaking` rejects is replaced by its children.
+/// - An HTML void element has only its opening tag.
+/// - An HTML `textarea` whose facts give it a `textareaValue` has that text as its content, and its children are
+///   dropped. All of it is appended to `out` at once.
+///
+/// The children of an HTML `style` element are pushed with `raw` set.
 void expand(Custom* el, bool keyed, std::vector<Work>& work, std::string& out) {
     std::optional<std::string> ns = maybeStr(field(el, EL_NS));
     std::string tag = str(field(el, EL_TAG));

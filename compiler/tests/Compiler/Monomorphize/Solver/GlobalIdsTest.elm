@@ -2,10 +2,12 @@ module Compiler.Monomorphize.Solver.GlobalIdsTest exposing (suite)
 
 {-| Tests for `Compiler.Monomorphize.Solver.GlobalIds`, the dense per-run ids
 the solver gives globals so that its per-global tables can be `Array`s indexed
-by id.
+by id. If two globals got one id, or a global's id changed when another was
+added, a table would give one global the entry of another.
 
 The fixtures are `Mono.Global`s: top-level globals of `author/project` modules
-and record accessors, which the solver numbers alongside them.
+and record accessors, the two kinds of global there are. The solver numbers both
+in one sequence.
 
 What the tests establish:
 
@@ -31,6 +33,8 @@ import Fuzz exposing (Fuzzer)
 import Test exposing (Test)
 
 
+{-| The tests of `fromSorted` and `mint`.
+-}
 suite : Test
 suite =
     Test.describe "Solver.GlobalIds"
@@ -94,7 +98,8 @@ suite =
         ]
 
 
-{-| Four globals in sorted order, as the solver seeds them.
+{-| Four different globals: three top-level ones, in sorted order as a list for
+`fromSorted` is meant to be, and an accessor.
 -}
 seed : List Mono.Global
 seed =

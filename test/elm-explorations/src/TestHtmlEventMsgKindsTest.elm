@@ -1,14 +1,17 @@
 module TestHtmlEventMsgKindsTest exposing (main)
 
-{-| `Test.Html.Event` with Float and Char messages under `Html.map` (a Float result is compared
-as a String: `Event.expect` refuses Floats), and nested
-`Html.map` chains whose message changes kind on the way out (Int -> String ->
-custom, Int -> Float -> Int, Char -> Int), in one program with a custom-type
-message (plans/eco-0.3.0-elm-exp-issue-fixes.md F5). Each tagger is applied by
-the Json kernel to the message in its own kind: `Test.Html.Internal.Inert`'s
-`taggerFunction` is a coercion kernel (MONO_037's exception), so the closure
-`Json.Decode.map` gets is the tagger itself, whatever static type the
-monomorphizer gave the tagger's argument.
+{-| `Test.Html.Event` with Float and Char messages under `Html.map`, and with nested `Html.map`
+chains whose message changes type on the way out (Int to String to a custom type, Int to Float to
+Int, Char to Int), in one program with a custom-type message.
+
+Natively and on the JVM, Int, Float and Char are raw numbers of different kinds, so each mapping
+function must get its message in the kind it takes. The package gets that function with
+`Test.Html.Internal.Inert.taggerFunction`, whose type leaves the argument open. Natively and on
+the JVM the compiler makes that call the mapping function itself
+(`Compiler.IR.Kernel.Abi.coercionKernels`), whatever type the argument was given.
+
+The Float result is compared as a String, because `Event.expect` refuses a Float such as 2.5.
+
 -}
 
 -- CHECK: message kinds / Float to Float to String: ["pass"]
@@ -27,16 +30,22 @@ import Test.Html.Selector as Selector
 import TestRunnerHelp
 
 
+{-| The custom-type message, made from a String or from nothing.
+-}
 type Msg
     = Got String
     | Click
 
 
+{-| Finds the one button in `html`, which the tests then click.
+-}
 single : Html msg -> Query.Single msg
 single html =
     Query.fromHtml (div [] [ html ]) |> Query.find [ Selector.tag "button" ]
 
 
+{-| One test for each message type or chain of types.
+-}
 suite : Test
 suite =
     describe "message kinds"

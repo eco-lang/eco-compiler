@@ -1,15 +1,31 @@
-/**
- * Tests for eco_apply_closure_typed (Phase D Part 1).
- *
- * The typed entry points take a single `int64_t*` args buffer plus an
- * `EvalParamLayout` describing each slot's primitive kind. The runtime
- * helper re-boxes any non-PK_Boxed slot via eco_alloc_int / eco_alloc_float
- * / eco_alloc_char before invoking the evaluator. These tests pin down:
- *
- *   1. Mixed primitive kinds (Int/Float/Char/Boxed) in a single call.
- *   2. The legacy null-layout path (every slot treated as PK_Boxed).
- *   3. Zero-arg calls go through cleanly.
- */
+// Tests of `eco_apply_closure_typed`, which applies a closure to arguments that the caller holds as raw words.
+//
+// Each argument is one 64-bit word, and an `EvalParamLayout` gives the kind of each: a heap word (boxed), or the bits
+// of an Int, Float or Char. The closure has a kind of its own for each of its slots, and the function that it runs, its
+// evaluator, reads each word as its slot's kind says. Where a raw argument meets a boxed slot, the runtime must first
+// make a heap object holding the value (a box). Where the two kinds agree, the argument must arrive without conversion.
+// A mistake could make the evaluator follow the bits of a number as a pointer, or make the runtime allocate an object
+// for nothing.
+//
+// The closures capture nothing and are made with `eco_alloc_closure_fn`, which marks every slot boxed. Two evaluators
+// record what they receive: `mock_recording_evaluator` expects boxed arguments and `mock_typed_evaluator` raw ones.
+// By default the runtime aborts a program that makes a box. test/main.cpp permits boxes for unit tests, and the tests
+// that box an argument or pass a boxed Int rely on that.
+//
+// What the tests establish:
+//   - Boxed slots given a raw Int, Float and Char and a boxed Int: the evaluator receives an object of the right tag
+//     and value for each, and the word of the boxed Int is unchanged.
+//   - A null layout with two boxed Ints: both words arrive unchanged.
+//   - No arguments: the evaluator is not called, and the result is not the zero word.
+//   - Slots marked Int, Float and Char, given arguments of those kinds: the evaluator receives the raw values, and the
+//     call allocates nothing.
+//   - Boxed slots given the same three kinds: the call allocates at least three objects. This is the control for the
+//     test before it.
+//
+// The two allocation counts are compared only in builds with `ENABLE_GC_STATS`.
+//
+// Among what is not tested: closures with captured values, too many arguments, too few arguments other than none,
+// evaluators that return a raw value, a boxed argument for a raw slot, and a collection during the call.
 
 #include "EcoApplyClosureTypedTest.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
@@ -27,20 +43,22 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
-// Backing storage for a stack-built EvalParamLayout. The struct has four
-// header bytes (u16 num_params, u8 result_kind, u8 pad) BEFORE the flexible
-// kinds[] array, so we need `4 + MaxN` bytes. (An earlier off-by-one in the
-// header size let the final kinds[] write spill past the buffer; the runtime
-// then read an uninitialized byte for that slot's kind and silently treated
-// it as PK_Boxed, leaking raw primitive bits straight through.)
+/// Storage for an `EvalParamLayout` with up to `MaxN` kinds, which can be a local variable.
+///
+/// `EvalParamLayout` ends in an array of unspecified length, so it has no room for kinds of its own. The 4 is the size
+/// of the fields before that array. With a smaller buffer the last kinds would lie outside it, and the runtime could
+/// read some other value as a kind, such as 0, which would pass a raw argument to the evaluator as a heap word.
 template <unsigned MaxN>
 struct LayoutStorage {
     alignas(EvalParamLayout) unsigned char buf[4 + MaxN] = {};
 
+    /// Returns the layout held here. The pointer is valid as long as this object is.
     EvalParamLayout* layout() {
         return reinterpret_cast<EvalParamLayout*>(buf);
     }
 
+    /// Returns storage holding a layout with the parameter kinds `kinds` (`ParamKind` values) and result kind 0.
+    /// There must be at most `MaxN` of them, which is not checked.
     static LayoutStorage build(std::initializer_list<unsigned char> kinds) {
         LayoutStorage s;
         EvalParamLayout* l = s.layout();
@@ -51,7 +69,10 @@ struct LayoutStorage {
     }
 };
 
-// Helper: convert HPointer (as uint64_t) to raw pointer.
+/// Returns the address of the heap object that the word `hptr` refers to, or null if `hptr` is 0 or an embedded
+/// constant other than False. The address is valid until the object moves, which a later allocation may cause.
+///
+/// `hptr` must not be False: its constant number is 0, so the test for constants here does not recognise it.
 void* hptrToRaw(uint64_t hptr) {
     if (hptr == 0) return nullptr;
     HPointer hp;
@@ -60,27 +81,30 @@ void* hptrToRaw(uint64_t hptr) {
     return Allocator::instance().resolve(hp);
 }
 
-// Mock evaluator state. The evaluator records each received arg's tag and
-// payload; the test then asserts they match what was passed in.
+/// What `mock_recording_evaluator` received since the last reset, with one array entry for each argument.
+///
+/// Only the value array that matches an argument's tag is written for it. The others keep 0.
 struct EvalRecord {
     bool called = false;
-    int n_args = 0;
-    int tags[8] = {};        // Tag_Int / Tag_Float / Tag_Char / 0
+    int n_args = 0;          ///< Set by the test: how many arguments the evaluator is to read.
+    int tags[8] = {};        ///< The heap tag of the object, or -1 if `hptrToRaw` gave null.
     int64_t int_vals[8] = {};
     double  float_vals[8] = {};
     uint32_t char_vals[8] = {};
-    uint64_t boxed_raw[8] = {};
+    uint64_t boxed_raw[8] = {};  ///< The argument words as received.
 };
 
+/// The record that `mock_recording_evaluator` reads `n_args` from and writes the rest of.
 EvalRecord g_record;
 
+/// Clears `g_record`, including `n_args`.
 void resetRecord() {
     g_record = EvalRecord{};
 }
 
-// Evaluator wrapper: receives all args HPointer-encoded, decodes by tag.
-// The *first* arg is considered the "result" producer — it builds a boxed
-// Bool(true) so callers can verify a clean round-trip.
+/// Records the first `g_record.n_args` arguments, at most 8, in `g_record`, and returns the word of True.
+///
+/// It is an evaluator for a closure whose slots are all boxed: every argument must be a heap word.
 void* mock_recording_evaluator(void* args[]) {
     g_record.called = true;
     int n = g_record.n_args;
@@ -89,46 +113,39 @@ void* mock_recording_evaluator(void* args[]) {
         g_record.boxed_raw[i] = raw;
         void* p = hptrToRaw(raw);
         if (!p) {
-            g_record.tags[i] = -1;  // not a heap pointer
+            g_record.tags[i] = -1;
             continue;
         }
-        Header* h = static_cast<Header*>(p) - 0; // Header* points to head of object
-        // The runtime objects begin with a Header field; reinterpret as such.
+        Header* h = static_cast<Header*>(p) - 0;
         Header* hdr = getHeader(p);
         g_record.tags[i] = hdr->tag;
         switch (hdr->tag) {
             case Tag_Int:   g_record.int_vals[i]   = static_cast<ElmInt*>(p)->value;   break;
             case Tag_Float: g_record.float_vals[i] = static_cast<ElmFloat*>(p)->value; break;
             case Tag_Char:  g_record.char_vals[i]  = static_cast<ElmChar*>(p)->value;  break;
-            default: break; // leave zero
+            default: break;
         }
     }
-    // Return a boxed True so callers can verify the result round-trips.
     return reinterpret_cast<void*>(Elm::Kernel::Export::encodeBoxedBool(true));
 }
 
 } // namespace
 
-// ============================================================================
-// Test: mixed primitive kinds in one call (Int, Float, Char, Boxed)
-// ============================================================================
-
+/// Checks that a closure with four boxed slots, applied to a raw Int, Float and Char and a boxed Int, passes its
+/// evaluator objects of tag Int, Float, Char and Int with the values given, and the boxed Int by the word it was given.
+/// Also checks that the evaluator's True is returned.
 static void test_eco_apply_closure_typed_mixed_kinds() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 
-    // 4-arg closure, no captures.
     g_record.n_args = 4;
     HPtr closure = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&mock_recording_evaluator), 4, /*result_kind=*/0);
     TEST_ASSERT(closure.toBits() != 0);
 
-    // Pre-allocate the boxed input that backs slot 3 (PK_Boxed).
-    // Use an already-boxed Int(123) so we can verify identity preservation.
     uint64_t pre_boxed = eco_alloc_int(123).toBits();
     TEST_ASSERT(pre_boxed != 0);
 
-    // Build typed args: Int=42, Float=3.5, Char='Z'(0x5A), Boxed=pre_boxed
     int64_t typed_args[4];
     typed_args[0] = 42;
     double f = 3.5;
@@ -144,31 +161,27 @@ static void test_eco_apply_closure_typed_mixed_kinds() { G1SyntheticHeapScope g1
     TEST_ASSERT(g_record.called);
     TEST_ASSERT(g_record.n_args == 4);
 
-    // Slot 0: Int 42 was re-boxed into a fresh ElmInt.
     TEST_ASSERT(g_record.tags[0] == Tag_Int);
     TEST_ASSERT(g_record.int_vals[0] == 42);
 
-    // Slot 1: Float 3.5 was re-boxed into a fresh ElmFloat.
     TEST_ASSERT(g_record.tags[1] == Tag_Float);
     TEST_ASSERT(g_record.float_vals[1] == 3.5);
 
-    // Slot 2: Char 'Z' was re-boxed into a fresh ElmChar.
     TEST_ASSERT(g_record.tags[2] == Tag_Char);
     TEST_ASSERT(g_record.char_vals[2] == 0x5A);
 
-    // Slot 3: pre-existing boxed Int(123) was passed through unchanged.
+    // The words can be compared because nothing has collected, so the object has not moved.
     TEST_ASSERT(g_record.tags[3] == Tag_Int);
     TEST_ASSERT(g_record.int_vals[3] == 123);
     TEST_ASSERT(g_record.boxed_raw[3] == pre_boxed);
 
-    // Result round-trips.
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 }
 
-// ============================================================================
-// Test: null layout = legacy all-boxed semantics
-// ============================================================================
-
+/// Checks that with a null layout two boxed Ints reach the evaluator as the words that were passed, still holding their
+/// values, and that the evaluator's True is returned.
+///
+/// A null layout means that every argument is boxed.
 static void test_eco_apply_closure_typed_null_layout_treats_all_as_boxed() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
@@ -193,45 +206,25 @@ static void test_eco_apply_closure_typed_null_layout_treats_all_as_boxed() { G1S
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 }
 
-// ============================================================================
-// Test: zero-arg call short-circuits to eco_apply_closure
-// ============================================================================
-
+/// Checks that applying a closure to no arguments does not call its evaluator and does not return the zero word.
+///
+/// The runtime returns the closure itself, but the test does not compare the result with it.
 static void test_eco_apply_closure_typed_zero_args() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
 
     g_record.n_args = 0;
-    // Build a 0-arg closure to satisfy max_values check on the apply path.
-    // (This evaluator is never invoked for true 0-arg apply, but
-    // eco_apply_closure handles num_args=0 by returning the closure as-is.)
     HPtr closure = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&mock_recording_evaluator), 1, /*result_kind=*/0);
 
     HPtr result = eco_apply_closure_typed(closure, nullptr, 0, /*args_layout=*/nullptr);
-    // We do not assert on result content here — the contract for num_args=0
-    // is "forward to eco_apply_closure(closure, nullptr, 0)" which today
-    // returns the closure HPtr unchanged. Just check it didn't crash and
-    // produced a non-null HPtr.
     TEST_ASSERT(result.toBits() != 0);
     TEST_ASSERT(!g_record.called);
 }
 
-// ============================================================================
-// Phase D Part 3: typed-newargs fast path
-//
-// `eco_apply_closure_typed` dispatches to the closure's evaluator directly
-// with the typed args buffer — NO re-boxing of Int/Float/Char slots, hence
-// zero eco_alloc_int/_float/_char calls on the apply path. Per-slot kind
-// is read from `closure->unboxed[i]` (Phase F retired the dedicated flag
-// bit; the bitmap is the single source of truth).
-// ============================================================================
-
 namespace {
 
-// Records what each slot in the typed args array was, decoded according to
-// a known kind sequence. The test then asserts the decode matches the
-// caller's intent.
+/// The Int, Float and Char that `mock_typed_evaluator` last received, and whether it was called since the last reset.
 struct TypedRecord {
     bool called = false;
     int64_t  int_val   = 0;
@@ -239,15 +232,19 @@ struct TypedRecord {
     uint32_t char_val  = 0;
 };
 
+/// The record that `mock_typed_evaluator` writes.
 TypedRecord g_typed_record;
 
+/// Clears `g_typed_record`.
 void resetTypedRecord() {
     g_typed_record = TypedRecord{};
 }
 
-// Typed evaluator: signature is the standard `void*(void*[])`, but the args
-// array slots hold raw primitives at known kinds (no HPtr unbox needed).
-// Kind sequence for this evaluator: {PK_Int, PK_Float, PK_Char}.
+/// Records its three arguments, which must be the raw bits of an Int, a Float and a Char in that order, in
+/// `g_typed_record`, and returns the word of True.
+///
+/// The entries of `args` are declared as pointers, as in every evaluator, but here hold the values themselves. Only the
+/// low 32 bits of the Char's word are kept, so a test cannot see what the upper ones held.
 void* mock_typed_evaluator(void* args[]) {
     g_typed_record.called = true;
     int64_t* slots = reinterpret_cast<int64_t*>(args);
@@ -257,36 +254,33 @@ void* mock_typed_evaluator(void* args[]) {
     g_typed_record.char_val = static_cast<uint32_t>(
         static_cast<uint64_t>(slots[2]) & 0xFFFFFFFFu);
 
-    // Return a boxed True so callers can verify a clean round-trip.
     return reinterpret_cast<void*>(Elm::Kernel::Export::encodeBoxedBool(true));
 }
 
 }  // namespace
 
+/// Checks that raw arguments whose kinds equal those of the closure's slots reach the evaluator as raw values, and that
+/// the evaluator's True is returned. With `ENABLE_GC_STATS` it also checks that the call allocates no object.
+///
+/// The Char is U+1F600, which does not fit in 16 bits, so one cut to a UTF-16 unit would be seen.
 static void test_typed_newargs_skips_reboxing() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetTypedRecord();
 
-    // Allocate a 3-arg closure for the typed evaluator.
     HPtr closure_hptr = eco_alloc_closure_fn(
         reinterpret_cast<void*>(&mock_typed_evaluator), 3, /*result_kind=*/0);
     TEST_ASSERT(closure_hptr.toBits() != 0);
 
-    // Phase F semantics: the closure header records per-slot kinds in
-    // `unboxed` (2 bits per slot). The runtime dispatches directly per
-    // these kinds — no flag bit needed.
+    // `eco_alloc_closure_fn` marks every slot boxed, so the slots' kinds are set by hand.
     {
         void* p = Allocator::instance().resolve(
             closure_hptr.toHPointer());
         TEST_ASSERT(p != nullptr);
         Closure* closure = static_cast<Closure*>(p);
-        // kinds: slot0=PK_Int(0b01), slot1=PK_Float(0b10), slot2=PK_Char(0b11)
-        // packed 2-bit-per-slot bitmap = 0b11_10_01 = 0x39.
+        // Two bits for each slot, slot 0 lowest: Int (1), Float (2), Char (3).
         closure->unboxed = 0x39;
     }
 
-    // Build typed args: Int 7, Float 1.25, Char U+1F600 (astral: a Char is a
-    // 32-bit code point, zero-extended in its i64 arg slot).
     int64_t typed_args[3];
     typed_args[0] = 7;
     double f = 1.25;
@@ -296,8 +290,6 @@ static void test_typed_newargs_skips_reboxing() { G1SyntheticHeapScope g1Synthet
     auto layoutBuf = LayoutStorage<3>::build(
         {/*PK_Int*/1, /*PK_Float*/2, /*PK_Char*/3});
 
-    // Snapshot the allocator's object counter ACROSS the apply call only.
-    // Anything before this point (closure alloc, etc.) is excluded.
 #if ENABLE_GC_STATS
     uint64_t before = Allocator::instance().getCombinedStats().objects_allocated;
 #endif
@@ -309,30 +301,24 @@ static void test_typed_newargs_skips_reboxing() { G1SyntheticHeapScope g1Synthet
     uint64_t after = Allocator::instance().getCombinedStats().objects_allocated;
 #endif
 
-    // Evaluator received raw primitives intact.
     TEST_ASSERT(g_typed_record.called);
     TEST_ASSERT(g_typed_record.int_val == 7);
     TEST_ASSERT(g_typed_record.float_val == 1.25);
     TEST_ASSERT(g_typed_record.char_val == 0x1F600);
 
-    // The evaluator allocates ONE object (the boxed Bool result via
-    // encodeBoxedBool — but encodeBoxedBool is a constant HPointer, not a
-    // heap alloc; verify by counter delta == 0).
-    //
-    // Re-boxing of three primitive args would have added 3 to the counter
-    // (eco_alloc_int + eco_alloc_float + eco_alloc_char). The typed-newargs
-    // path must do none of that.
+    // The evaluator allocates nothing itself, because True is an embedded constant.
 #if ENABLE_GC_STATS
     TEST_ASSERT(after - before == 0);
 #endif
 
-    // Result round-trips.
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 }
 
-// Negative control: same closure config but WITHOUT the flag → re-boxing
-// happens, counter delta is non-zero. This proves the previous test isn't
-// trivially passing because no boxing would have occurred.
+/// Checks that a raw Int, Float and Char applied to a closure whose slots are boxed return the evaluator's True and,
+/// with `ENABLE_GC_STATS`, that the call allocates at least three objects.
+///
+/// It is the control for `test_typed_newargs_skips_reboxing`: it shows that the counter used there does see boxes. The
+/// values that the evaluator receives are not checked here.
 static void test_legacy_path_still_reboxes() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     resetRecord();
@@ -358,15 +344,10 @@ static void test_legacy_path_still_reboxes() { G1SyntheticHeapScope g1Synthetic;
 #if ENABLE_GC_STATS
     uint64_t after = Allocator::instance().getCombinedStats().objects_allocated;
 
-    // Three primitives → three eco_alloc_* calls on the legacy path.
     TEST_ASSERT(after - before >= 3);
 #endif
     TEST_ASSERT(Elm::Kernel::Export::decodeBoxedBool(result.toBits()) == true);
 }
-
-// ============================================================================
-// Registration
-// ============================================================================
 
 void registerEcoApplyClosureTypedTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase(

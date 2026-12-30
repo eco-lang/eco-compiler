@@ -1,0 +1,85 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm src/Compiler/Monomorphize/Solver/Translate.elm
+--- /tmp/ic/tree/compiler/src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/Monomorphize/Solver/Translate.elm	2026-12-27 16:57:33.956025916 +0000
+@@ -2801,7 +2801,7 @@
+                     let
+                         s2 =
+                             if s2a.staleLog.on then
+-                                Engine.recordDemand specId (Tuple.first (stampSelfSpine global funcMonoType s2a)) s2a
++                                Engine.recordDemand specId (Tuple.first (stampDemandSpine global funcMonoType s2a)) s2a
+ 
+                             else
+                                 s2a
+@@ -4448,6 +4448,23 @@
+ -}
+ stampSelfSpine : TOpt.Global -> Mono.MonoType -> Step Mono.MonoType
+ stampSelfSpine g monoType s0 =
++    stampSpine False g monoType s0
++
++
++{-| Does what `stampSelfSpine` does, for the type a reference to `g` demands. A set
++on `g`'s own spine that has `g`'s member keeps only that member. The others are
++there because `g` stands beside other functions, as in `[ f, g ]`: they say what
++the list holds, not what `g` is, and would make `g`'s key depend on them.
++-}
++stampDemandSpine : TOpt.Global -> Mono.MonoType -> Step Mono.MonoType
++stampDemandSpine g monoType s0 =
++    stampSpine True g monoType s0
++
++
++{-| Does the work of `stampSelfSpine`, and of `stampDemandSpine` when `narrow` is set.
++-}
++stampSpine : Bool -> TOpt.Global -> Mono.MonoType -> Step Mono.MonoType
++stampSpine narrow g monoType s0 =
+     if not s0.env.lss.enabled then
+         ( monoType, s0 )
+ 
+@@ -4458,15 +4475,15 @@
+             groundKey =
+                 Just (\() -> Engine.specWidenedKeyOf (Mono.widenSets monoType))
+         in
+-        stampSpineGo g groundKey (LssInfer.declaredArityOf g s0) 0 monoType s0
++        stampSpineGo narrow g groundKey (LssInfer.declaredArityOf g s0) 0 monoType s0
+ 
+ 
+ {-| Stamps the arrows of `monoType`'s result spine from depth `d` up to
+ `arity`, for `stampSelfSpine`. Where a depth has no member, that arrow and the
+ ones below it are left as they are; only depth 0 can lack one.
+ -}
+-stampSpineGo : TOpt.Global -> Maybe (() -> Hashed Mono.MonoType) -> Int -> Int -> Mono.MonoType -> Step Mono.MonoType
+-stampSpineGo g groundKey arity d monoType s0 =
++stampSpineGo : Bool -> TOpt.Global -> Maybe (() -> Hashed Mono.MonoType) -> Int -> Int -> Mono.MonoType -> Step Mono.MonoType
++stampSpineGo narrow g groundKey arity d monoType s0 =
+     if d >= arity then
+         ( monoType, s0 )
+ 
+@@ -4491,13 +4508,17 @@
+                         let
+                             ( anno2, s2 ) =
+                                 case anno of
+-                                    Mono.LSet _ ->
+-                                        ( anno, Engine.bumpArgFlowCensus "regid|alreadySet" s1 )
++                                    Mono.LSet ms ->
++                                        if narrow && List.member mid ms then
++                                            ( Mono.LSet [ mid ], Engine.bumpArgFlowCensus "regid|narrowed" s1 )
++
++                                        else
++                                            ( anno, Engine.bumpArgFlowCensus "regid|alreadySet" s1 )
+ 
+                                     _ ->
+                                         ( Mono.LSet [ mid ], Engine.bumpArgFlowCensus "regid|stamped" s1 )
+                         in
+-                        case stampSpineGo g groundKey arity (d + 1) (Hash.value ret) s2 of
++                        case stampSpineGo narrow g groundKey arity (d + 1) (Hash.value ret) s2 of
+                             ( ret2, s3 ) ->
+                                 ( Mono.mFunction anno2 (List.map Hash.value args) ret2, s3 )
+ 
+@@ -4510,7 +4531,7 @@
+ -}
+ enqueueSpecStamped : TOpt.Global -> Mono.MonoType -> Engine.S -> ( Mono.SpecId, Engine.S )
+ enqueueSpecStamped global monoType s0 =
+-    case stampSelfSpine global monoType s0 of
++    case stampDemandSpine global monoType s0 of
+         ( stamped, s1 ) ->
+             case Engine.enqueueSpec (toptToMonoGlobal global) stamped s1 of
+                 ( specId, s2 ) ->

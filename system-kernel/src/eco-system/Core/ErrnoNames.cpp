@@ -1,17 +1,19 @@
 //===- ErrnoNames.cpp - errno → symbolic name ("ENOENT") ------------------===//
 //
-// `errnoName` asks three sources in turn. ENOTSUP is answered first, as
-// "ENOTSUP": on Linux EOPNOTSUPP has the same value, and this check keeps that
-// value from being named "EOPNOTSUPP" by either source below. On glibc 2.32 and
-// later, `strerrorname_np` names the value; it decides between aliases there,
-// and a null result falls through to the table. Otherwise the value is looked
-// up in `kErrnoTable`, and a value missing from it gives "UNKNOWN".
+// `errnoName` takes its answer from the first of three sources that has one.
 //
-// The table lists POSIX, Linux and BSD/macOS errno names, each guarded by
-// `#ifdef` so that only the names a platform defines are compiled in. Where two
-// names share a value (EWOULDBLOCK and EAGAIN, EDEADLOCK and EDEADLK), the
-// table lookup returns the entry nearer the top, and the preferred name is listed
-// first.
+// 1. A check for ENOTSUP, which answers "ENOTSUP". On Linux EOPNOTSUPP has the
+//    same value, and glibc's `strerrorname_np` calls that value "EOPNOTSUPP",
+//    so the check has to come before it.
+// 2. `strerrorname_np`, compiled in on glibc 2.32 and later. Where it knows a
+//    value, it and not the table's order decides between names that share it.
+//    It returns null for a value it does not know. It does know 0, which it
+//    names "0", so there `errnoName(0)` is "0" and not "UNKNOWN".
+// 3. `kErrnoTable`, where the second source is not compiled in or does not know
+//    the value. A value missing from the table too gives "UNKNOWN".
+//
+// The table holds names from POSIX, Linux and BSD/macOS, each guarded by
+// `#ifdef` so that a name the platform does not define is left out.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,14 +26,16 @@ namespace Eco::System {
 
 namespace {
 
-/// One table row: an errno value and its symbolic name, a string literal.
+/// One row of `kErrnoTable`: an errno value and its symbolic name, a string literal.
 struct ErrnoEntry {
     int code;
     const char* name;
 };
 
-/// The errno names this platform defines, searched from the top; for a shared value the earlier entry is
-/// the one returned.
+/// The errno names `errnoName` can give without help from the C library, searched from the top.
+///
+/// Where two names share a value, the earlier row is the one found, so the preferred name must come first: EAGAIN
+/// before EWOULDBLOCK, and EDEADLK before EDEADLOCK.
 const ErrnoEntry kErrnoTable[] = {
 #ifdef E2BIG
     {E2BIG, "E2BIG"},

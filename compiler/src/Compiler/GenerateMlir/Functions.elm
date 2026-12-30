@@ -3,35 +3,38 @@ module Compiler.GenerateMlir.Functions exposing
     , generateNode, generateKernelDecl
     )
 
-{-| Every top-level thing a monomorphized program contains becomes one or more
-MLIR `func.func` ops, and this module is where each of them is built.
+{-| Each top-level definition of a monomorphized program becomes one or more
+MLIR `func.func` ops, and this module builds them.
 
 A _node_ is one specialization of a top-level definition: a function or value,
 a tail-recursive function, a constructor, an enum constructor, an extern, an
 effect-manager leaf or a port. `generateNode` turns one node into its function
-ops. A node's name is `<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>`
-for a record accessor), so a reference to a specialization can be named from its SpecId alone. A worker
-function appends `$sret` or `$psplit` to that name, and a `$hashed` worker
-(`Compiler.GenerateMlir.HashedSpine`) appends `$hashed`.
-`generateNode` clears `varMappings`, `sretTailLayout` and
-`splitAggParams` before returning the context, so the next node cannot see this
-node's variables.
+ops. A node's name is `<Module>_<name>_$_<H>` (`accessor_<field>_$_<H>` for a
+record accessor), with some variations, where `H` is a stable hash or, when the
+registry has no stable symbol for the specialization, its SpecId.
+`Compiler.IR.Mono.StableNames.symbolOf` gives the name from the registry, so a
+reference to a specialization can be named from its SpecId alone.
+`generateNode` clears `varMappings`, `sretTailLayout` and `splitAggParams` before
+returning the context, so the next node cannot see this node's variables.
 
 A few terms recur. A _thunk_ is the nullary function a top-level value compiles
 to. _CAF memoisation_ gives a thunk an `eco.global` slot, its _CAF slot_, and
 the attribute `eco.caf_memo`, so that lowering can make it compute its value
 once. A function with a promoted result or promoted parameters is emitted as a
-_worker_ with the promoted ABI (`$sret` returns each field of its tuple result
-separately; `$psplit` takes promoted parameters as their fields) and a _shim_
-under the original name that keeps the boxed ABI by calling the worker. A
-node's closure never has captures (only a lambda's has, and
-`Compiler.GenerateMlir.Lambdas` emits its `$cap` fast clone).
+_worker_ with the promoted ABI and a _shim_ under the original name that keeps the
+boxed ABI by calling the worker. The worker's name is the original name and a
+suffix: a `$sret` worker returns each field of its result, a tuple or a
+constructor's value, separately, and a `$psplit` worker takes promoted parameters
+as their fields. A `$hashed` worker (`Compiler.GenerateMlir.HashedSpine`), which
+returns the result already wrapped by `Hash.hashed`, is an extra function beside
+the original one and has no shim. The closures of lambdas, which can have captures,
+are not compiled here but by `Compiler.GenerateMlir.Lambdas`.
 
-Two rewrites change a node's body before or instead of compiling it. A
-`List.map` specialization licensed by `Compiler.MonoOpt.MapTemplate` becomes a
-single `eco.list.map` op. When chunked lists are enabled, a _shunt_ replaces
-the body of a capture-free elm/core `List.reverse`, `append`, `concat`, `take`
-or `drop` specialization by a direct call to the kernel of the same name.
+A specialization of certain elm/core `List` functions, such as `List.map` and
+`List.reverse`, can have a _list template_ (`Compiler.MonoOpt.ListTemplate`). Its
+function then does its work with an `eco.list.*` op in place of its compiled code,
+unless the function has a `$sret` or `$psplit` worker or the op cannot be built
+from its parameters.
 
 The module also builds the program entry point `@main` with its registration
 preamble `@__eco_register_ports`, and the stub declarations of kernel
@@ -42,6 +45,7 @@ functions.
 
 -}
 
+import Compiler.Config as Config
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
@@ -57,6 +61,7 @@ import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.Core.Index as Index
@@ -76,9 +81,10 @@ import System.Crash exposing (crash)
 -- ====== GENERATE MAIN ENTRY ======
 
 
-{-| The `eco.type_table` ids of the types the registration preamble hands to
-the runtime: each port's payload type, by the port's `key`, and the host
-flags' type, `Nothing` when the program takes no flags from the host.
+{-| The TypeIds (`Ctx.getOrCreateTypeIdForMonoType`) of the types the
+registration preamble hands to the runtime: each port's payload type, by the
+port's `key`, and the host flags' type, `Nothing` when the program takes no flags
+from the host.
 -}
 type alias RuntimeTypeIds =
     { ports : Dict.Dict String Int
@@ -88,9 +94,9 @@ type alias RuntimeTypeIds =
 
 {-| Registers every port's payload type and the host flags' type `flagsType`
 in the context's type registry (`Ctx.getOrCreateTypeIdForMonoType`), and
-returns their ids with the context. It must run on the context the type table
-is built from, so that every id the preamble passes names an entry of that
-table (CGEN\_099).
+returns their ids with the context. The type table, or the type descriptors, must
+be built from the context returned or a later one, so that every type the preamble
+passes is among them.
 -}
 registerRuntimeTypes : List Mono.PortRegistration -> Maybe Mono.MonoType -> Ctx.Context -> ( RuntimeTypeIds, Ctx.Context )
 registerRuntimeTypes ports flagsType ctx0 =
@@ -131,14 +137,18 @@ main specialization and returns its result, together with the
 `@__eco_register_ports` function that `@main` calls first when there is
 anything to register.
 
-`typeIds` are the type-table ids `registerRuntimeTypes` gave the ports' payload
+`typeIds` are the ids `registerRuntimeTypes` gave the ports' payload
 types and the host flags' type, and `flagsDecoder` the flags init of an
 eco/system program. `managers` is the set of home modules of the eco/system
 effect managers to register. `@main` carries the host flags' type id as the
-`i64` attribute `eco.flags_type`, or `noFlagsType` when there is none, and,
+`i64` attribute `eco.flags_type` (when `Ctx.typeDescsOn`, the symbol of
+the flags type's descriptor), or `noFlagsType` when there is none, and,
 under chunked lists, the `eco.list_chunks` attribute, which tells lowering that
-the program uses chunked lists. The returned context records the registration
-kernels as kernel declarations.
+the program uses chunked lists. If `Config.ordinaryMaybes` gives a reason,
+`@main` carries it as the string attribute `eco.ordinary_maybes`, with which the
+native back end refuses the program. If it gives none, the compile crashes unless
+the types of `exchangedMaybes` are nullable. The returned context records the
+registration kernels as kernel declarations.
 
 -}
 generateMainEntry : Ctx.Context -> RuntimeTypeIds -> List Mono.PortRegistration -> Maybe Mono.SpecId -> Set.Set String -> Mono.MainInfo -> ( List MlirOp, Ctx.Context )
@@ -194,32 +204,93 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
                     else
                         mainOp0
 
+                mainOp2 =
+                    case Config.ordinaryMaybes ctx.ecoConfig of
+                        Just reason ->
+                            { mainOp1 | attrs = Dict.insert "eco.ordinary_maybes" (StringAttr reason) mainOp1.attrs }
+
+                        Nothing ->
+                            checkExchangedMaybes ctx mainOp1
+
                 -- The host flags' type, which lowering bakes into `__eco_program_info`
-                -- so that a host can build the flags before the program starts.
+                -- so that a host can build the flags before the program starts. With type
+                -- descriptors on, it is the flags type's descriptor symbol.
+                flagsTypeAttr =
+                    case typeIds.flags of
+                        Just flagsId ->
+                            if Ctx.typeDescsOn ctx then
+                                Ctx.typeIdAttr ctx flagsId
+
+                            else
+                                IntAttr (Just I64) flagsId
+
+                        Nothing ->
+                            IntAttr (Just I64) noFlagsType
+
                 mainOp =
-                    { mainOp1
+                    { mainOp2
                         | attrs =
-                            Dict.insert "eco.flags_type"
-                                (IntAttr (Just I64) (Maybe.withDefault noFlagsType typeIds.flags))
-                                mainOp1.attrs
+                            Dict.insert "eco.flags_type" flagsTypeAttr mainOp2.attrs
                     }
             in
             ( portFnOps ++ [ mainOp ], ctx4 )
 
 
-{-| Builds the `@__eco_register_ports` function, which registers with the
-runtime everything it must know before the program starts, and returns `unit`.
+{-| Returns `mainOp`, and crashes the compile if the program has a type of `exchangedMaybes` that is not
+nullable. A native kernel would misread its values.
+-}
+checkExchangedMaybes : Ctx.Context -> MlirOp -> MlirOp
+checkExchangedMaybes ctx mainOp =
+    let
+        isOrdinary : ( String, Mono.MonoType ) -> Bool
+        isOrdinary ( _, t ) =
+            Ctx.hasLayout "Functions.checkExchangedMaybes" ctx t
+                && (Ctx.nullableInfo "Functions.checkExchangedMaybes" ctx t == Nothing)
+    in
+    case List.filter isOrdinary exchangedMaybes of
+        [] ->
+            mainOp
+
+        ordinary ->
+            crash
+                ("Functions.checkExchangedMaybes: kernels take these types in the nullable form only, and they are not nullable: "
+                    ++ String.join ", " (List.map Tuple.first ordinary)
+                )
+
+
+{-| The `Maybe` types that the native kernels build or read in the nullable form only, with the
+helpers of runtime/src/allocator/KernelMaybe.hpp. `Visibility.kernelMaybes` says which kernel uses
+which. The result of `Bytes.decode` is not among them, since the call tells that kernel the form.
+Each comes with its Elm source.
+-}
+exchangedMaybes : List ( String, Mono.MonoType )
+exchangedMaybes =
+    let
+        maybeOf : Mono.MonoType -> Mono.MonoType
+        maybeOf payload =
+            Mono.mCustom ModuleName.maybe "Maybe" [ payload ]
+    in
+    [ ( "Maybe String", maybeOf Mono.MString )
+    , ( "Maybe ( String, String )", maybeOf (Mono.mTuple (Mono.T2 Mono.MString Mono.MString)) )
+    , ( "Maybe ( Int, Int, Int )", maybeOf (Mono.mTuple (Mono.T3 Mono.MInt Mono.MInt Mono.MInt)) )
+    , ( "Maybe { breaks : Bool, tables : Bool }", maybeOf (Mono.mRecord (Dict.fromList [ ( "breaks", Mono.MBool ), ( "tables", Mono.MBool ) ])) )
+    ]
+
+
+{-| Builds the `@__eco_register_ports` function, which registers the program's
+eco/system effect managers, flags and ports with the runtime before the program
+starts, and returns `unit`.
 
 Its calls come in this order. First one call per home in `managers`, in set
 order, to that manager's `ecoSystemRegisterManagerSymbol`. Then, when the
 program takes flags from the host, `Elm_Kernel_Platform_registerFlagsType` with
-the flags' type id (`i64`), and, for an eco/system program, a call to
-`Elm_Kernel_Platform_registerFlagsInit` with the closure `System.environmentInit`,
-which the runtime calls with `()` to make the flags (PORT\_007). Then, for each
-port in order, `Elm_Kernel_Platform_registerIncomingPort` or
+the flags' type id (`i64`), and, when `flagsDecoder` gives one, a call to
+`Elm_Kernel_Platform_registerFlagsInit` with the closure of the flags init,
+which the runtime calls with `()` to make the flags. Then, for each port in
+order, `Elm_Kernel_Platform_registerIncomingPort` or
 `Elm_Kernel_Platform_registerOutgoingPort` with the port's name and its payload
-type's id (`i64`). Every type id is from `typeIds`, so names an entry of the
-type table.
+type's id (`i64`). The type ids are those in `typeIds`, passed as
+`Ops.arithConstantTypeId` gives them.
 
 Returns no ops, and the context unchanged, when there are no ports, no flags
 and no managers.
@@ -374,7 +445,7 @@ registerTypeIdCall ctx kernel args typeId =
             Ctx.freshVar ctx
 
         ( c2, idOp ) =
-            Ops.arithConstantInt c1 idVar typeId
+            Ops.arithConstantTypeId c1 idVar typeId
 
         ( resultVar, c3 ) =
             Ctx.freshVar c2
@@ -457,14 +528,15 @@ managerModuleName (ModuleName.Canonical _ modName) =
 {-| Builds the ops for the node `specId`.
 
 Most nodes give one function. A promoted function gives a worker and a shim,
-and a memoised thunk gives its CAF slot and the thunk.
+and a memoised thunk gives its CAF slot and the thunk. A node in
+`ctx.hashedPromoted` also gives its `$hashed` worker, after those.
 
 The program's entry `main` (`ctx.entryMainSpec`) has its CAF memoisation
-removed and its functions marked `eco.shadow_roots`, which asks lowering to
-keep the function's parameters in a shadow root frame across collections. A
-memoised thunk returns early once its value is computed, which would skip the
-balancing of that frame. A `main` of any other module is an ordinary top-level
-value and keeps its memoisation, so it is evaluated once.
+removed and its functions marked `eco.shadow_roots`, which asks the native
+lowering to keep any boxed parameters in a shadow root frame across
+collections. A memoised thunk returns early once its value is computed, which
+would skip the balancing of that frame. A `main` of any other module is an
+ordinary top-level value and is memoised as one.
 
 -}
 generateNode : Ctx.Context -> Mono.SpecId -> Mono.MonoNode -> ( List MlirOp, Ctx.Context )
@@ -474,8 +546,10 @@ generateNode ctx specId node =
         funcName =
             specIdToFuncName ctx.registry specId
 
+        -- The SSA counter is reset here, whatever node came before: an enum node
+        -- names its one value without resetting the counter itself.
         ( nodeOps, nodeCtx ) =
-            generateNodeInner { ctx | currentFuncName = funcName }
+            generateNodeInner { ctx | currentFuncName = funcName, localFnOrdinal = 0, nextVar = 0 }
                 funcName
                 specId
                 node
@@ -522,6 +596,7 @@ with `Hash.hashed` pushed onto each leaf of its result spine with `template`,
 and the result `Hashed T`, `!eco.value`. The function itself is generated as
 usual, for every other caller. A tail-recursive function's loop is compiled as
 for the function: its self tail calls are jumps, which `push` leaves alone.
+Any other node, or one whose type is not a function type, gives no ops.
 -}
 generateHashedWorker : Ctx.Context -> String -> HashedSpine.Template -> Mono.MonoNode -> ( List MlirOp, Ctx.Context )
 generateHashedWorker ctx funcName template node =
@@ -560,9 +635,9 @@ generateHashedWorker ctx funcName template node =
 {-| Builds the ops for `node`, named `funcName`, choosing the generator by
 the kind of node.
 
-A `List.map` specialization with a template licence is compiled as an
-`eco.list.map` op when its closure has the expected two parameters, and as an
-ordinary definition otherwise. Ports are compiled as definitions that are never
+A closure or tail-recursive function with a list template (`listTemplateOf`)
+gets the body `generateListTemplateBody` builds, and is compiled as an ordinary
+one when that gives `Nothing`. Ports are compiled as definitions that are never
 memoised.
 
 -}
@@ -635,18 +710,14 @@ generateNodeInner ctx funcName specId node =
             generateDefine ctx funcName Nothing expr monoType Nothing Nothing
 
 
-{-| Returns the function name of the specialization `specId`:
-`<Module>_<name>_$_<specId>` for a global and `accessor_<field>_$_<specId>` for
-a record accessor. An id missing from `registry` crashes (`Registry.keyOf`).
+{-| Returns the function name of the specialization `specId`: the stable symbol
+`registry` holds for it, or, when it holds none, the legacy
+`<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>` for a record
+accessor). An id missing from `registry` crashes.
 -}
 specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName registry specId =
-    case Registry.keyOf specId registry of
-        ( Mono.Global home name, _ ) ->
-            Names.canonicalToMLIRName home ++ "_" ++ Names.sanitizeName name ++ "_$_" ++ String.fromInt specId
-
-        ( Mono.Accessor fieldName, _ ) ->
-            "accessor_" ++ Names.sanitizeName fieldName ++ "_$_" ++ String.fromInt specId
+specIdToFuncName =
+    StableNames.symbolOf
 
 
 {-| Returns `op` with the `eco.shadow_roots` attribute. It is applied to the
@@ -662,16 +733,15 @@ addShadowRootsAttr op =
 -- ====== GENERATE DEFINE ======
 
 
-{-| Returns the name of the CAF slot of the thunk `funcName`. The thunk's name
-contains its SpecId, so each specialization of one source value has its own
+{-| Returns the name of the CAF slot of the thunk `funcName`. Each
+specialization of one source value has a thunk of its own name, and so its own
 slot. Lowering derives the slot from the thunk's name the same way, so the two
 must agree.
 
 A thunk returning `!eco.value` has its slot under `__eco_caf$`; one returning
 an Int, Float or Char (`i64`, `f64`, `i32`) under `__eco_cafs$`. The scalar
-prefix keeps those slots out of everything that treats a CAF slot as a GC root
-(`createGlobalRootInitFunction`, `eco_caf_promote`): a raw scalar read as a
-pointer would be followed (HEAP\_035).
+prefix marks the slots that must never become GC roots: a raw scalar read as a
+pointer would be followed.
 
 -}
 cafSlotName : MlirType -> String -> String
@@ -691,9 +761,9 @@ be a literal or `unit`. It is asked only for a value that is not a closure.
   - A value whose ABI type is a scalar (`i64`, `f64` or `i32`: Int, Float or
     Char) qualifies only with `cafMemo.scalars`, only when `expr` makes a call,
     and only when references to the spec call its thunk, which they do not for
-    a spec in `arity0BySpec` (a CGEN\_082 constant thunk: each reference
-    computes the body in place). A scalar costs nothing to keep, so only a call
-    is worth a slot check; a literal or folded arithmetic is not (CGEN\_068).
+    a spec in `arity0BySpec`: each reference to a constant thunk
+    (`Compiler.GenerateMlir.ConstThunks`) computes the body in place. Only a call
+    is taken to be worth a slot check; a literal or folded arithmetic is not.
 
 A literal or `unit` costs less to produce than the check of a slot would.
 
@@ -810,11 +880,10 @@ generateDefine ctx funcName cafSpec expr monoType maybeSret maybePsplit =
                     ( ctx3, globalOp ) =
                         Ops.ecoGlobal ctx2 (cafSlotName retTy funcName)
 
-                    -- A scalar slot hands back the context from before it: an op's id is read by neither
-                    -- MLIR writer, and leaving the counter alone keeps every later fresh name (lambdas,
-                    -- `_tail_*` loops) what it was without the slot. Otherwise memoising one scalar renames
-                    -- unrelated functions, which moved their code's layout and partitions enough to change
-                    -- benchmark times by up to 19 % (plans/eco-0.3.0-elm-exp-issue-fixes.md F6).
+                    -- A scalar slot hands back the context from before it, so that memoising a
+                    -- scalar leaves the op counter, and any name later made from it, as it was
+                    -- without the slot. The slot's op id is then used again by a later op, which
+                    -- does no harm: the ids are not written out.
                     ctxAfter =
                         if retTy == Types.ecoValue then
                             ctx3
@@ -836,9 +905,10 @@ the closure's parameters and returning the result of `monoType` at its ABI
 type. A definition's closure is made from a top-level function, so it has no
 captures.
 
-With `maybeSret` it instead returns a `$sret` worker and a shim, and with only
-`maybePsplit` a `$psplit` worker and a shim; `maybeSret` wins when both are
-given.
+With `maybeSret` it instead returns a `$sret` worker and a shim, and with
+`maybePsplit` a `$psplit` worker and a shim. With both it returns both workers, each
+with the whole body, and the shim of the `$sret` one: a caller that has the parts of an
+argument at hand and one that takes the result apart both get what they can use.
 
 -}
 generateClosureFunc : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Maybe Ctx.SretInfo -> Maybe Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
@@ -903,7 +973,7 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctx2.ecoConfig.logicalTypes.customMaxFields
-                ctx2.typeRegistry.ctorShapes
+                ctx2.layouts
                 argMonoTypes
                 extractedReturnType
                 funcOp
@@ -915,12 +985,23 @@ generateClosureFunc ctx funcName closureInfo body monoType maybeSret maybePsplit
         ( Nothing, Nothing ) ->
             ( [ funcOpWithLogical ], ctx2 )
 
-        ( Just sretInfo, _ ) ->
+        ( Just sretInfo, Nothing ) ->
             generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
 
+        ( Just sretInfo, Just psplitInfo ) ->
+            let
+                ( sretOps, ctxSret ) =
+                    generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sretInfo
 
-{-| The List template of `specId` (plans/eco-span-05 D6), unless its function was promoted to a `$sret` or
-parameter-split form, whose callers expect that form.
+                ( psplitWorker, ctxPsplit ) =
+                    generatePsplitWorker { ctxSret | sretTailCtor = Nothing } funcName closureInfo body extractedReturnType psplitInfo
+            in
+            ( sretOps ++ [ psplitWorker ], ctxPsplit )
+
+
+{-| Returns the list template of `specId`, if it has one. The result is `Nothing`
+for a function promoted to a `$sret` or `$psplit` form, whose callers expect the
+worker.
 -}
 listTemplateOf : Ctx.Context -> Mono.SpecId -> Maybe ListTemplate.Info
 listTemplateOf ctx specId =
@@ -936,12 +1017,16 @@ listTemplateOf ctx specId =
             Nothing
 
 
-{-| The function `funcName` whose body is one `eco.list.*` template op over its parameters `params`
-(plans/eco-span-05 D6), or `Nothing` when the parameters are not the op's shape.
+{-| Builds the function `funcName`, which does its work with the `eco.list.*` op of
+the template `info` over the parameters `params`. Returns `Nothing` when `params` are
+not as many as the op takes, or when `filterMapRegions` cannot build the regions of
+`List.filterMap`'s op.
 
-A callback op names the callee the stamp gives (its captures projected out of the closure first), or applies
-the closure when there is none. `filterMap`'s op carries the regions that test the callback's `Maybe` and
-read its payload, made with the pattern code (`Patterns`), which knows how the `Maybe` is represented.
+An op that takes a callback names the function to call when `info.callee` gives
+one, with the values the closure holds for it projected out of the closure first as
+further operands. When `info.callee` is `Nothing`, it names none and the closure
+itself is applied.
+
 -}
 generateListTemplateBody : Ctx.Context -> String -> ListTemplate.Info -> List ( Name.Name, Mono.MonoType ) -> Mono.MonoType -> Maybe ( List MlirOp, Ctx.Context )
 generateListTemplateBody ctx funcName info params monoType =
@@ -1024,16 +1109,22 @@ generateListTemplateBody ctx funcName info params monoType =
         kinds ks =
             ArrayAttr (Just I64) (List.map (IntAttr Nothing) ks)
 
-        -- One op over `operands` (with the captures after them for a callback op), giving `resTy`.
         emit : String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Bool -> List MlirRegion -> Maybe ( List MlirOp, Ctx.Context )
-        emit opName operands resTy attrs withCallback regions =
+        emit =
+            emitFrom ctx0
+
+        -- One op over `operands` (with the captures after them for a callback op), giving `resTy`.
+        -- `ctxStart` is the context the op's regions left: they are inside the function, so the names
+        -- they use are taken.
+        emitFrom : Ctx.Context -> String -> List ( String, MlirType ) -> MlirType -> List ( String, MlirAttr ) -> Bool -> List MlirRegion -> Maybe ( List MlirOp, Ctx.Context )
+        emitFrom ctxStart opName operands resTy attrs withCallback regions =
             let
                 ( projOps, captureVars, ctxP ) =
                     if withCallback then
-                        projectCaptures ctx0
+                        projectCaptures ctxStart
 
                     else
-                        ( [], [], ctx0 )
+                        ( [], [], ctxStart )
 
                 allOperands =
                     operands ++ captureVars
@@ -1071,7 +1162,7 @@ generateListTemplateBody ctx funcName info params monoType =
             in
             Just
                 ( [ LogicalTypes.addLogicalTypesAttr ctxFunc.ecoConfig.logicalTypes.customMaxFields
-                        ctxFunc.typeRegistry.ctorShapes
+                        ctxFunc.layouts
                         (List.map Tuple.second params)
                         resultMonoType
                         funcOp
@@ -1099,8 +1190,8 @@ generateListTemplateBody ctx funcName info params monoType =
 
         ( ListTemplate.TFilterMap, [ f, xs ] ) ->
             case filterMapRegions ctx0 params info.resultKind of
-                Just regions ->
-                    emit "eco.list.filter_map" [ f, xs ] Types.ecoValue callbackAttrs True regions
+                Just ( regions, ctxRegions ) ->
+                    emitFrom { ctxRegions | varMappings = ctx0.varMappings } "eco.list.filter_map" [ f, xs ] Types.ecoValue callbackAttrs True regions
 
                 Nothing ->
                     Nothing
@@ -1139,11 +1230,20 @@ generateListTemplateBody ctx funcName info params monoType =
             Nothing
 
 
-{-| The `is_just` and `payload` regions of `filterMap`'s op: each takes the callback's result, a `Maybe`,
-and yields whether it is a `Just` (as the pattern code tests the `Nothing` constructor) and its field, of
-slot kind `payloadKind`. A nullable `Maybe` (MONO_033) is its field itself, and `Nothing` its null word.
+{-| Builds the two regions of the op for `List.filterMap`, whose parameters are
+`params`. Each region takes the callback's result, a `Maybe`. The first yields
+whether it is a `Just`, and the second its field, of slot kind `payloadKind`. In
+the returned context the SSA names the regions use are taken.
+
+For a nullable `Maybe` (`Ctx.nullableInfo`), where a `Just` is its field itself
+and `Nothing` a constant word, the regions compare with that word and unbox the
+value if need be. For any other they use the code patterns are compiled with.
+
+Returns `Nothing` when the first parameter is not a function to a custom type with
+a type argument, or when that argument is not of kind `payloadKind`.
+
 -}
-filterMapRegions : Ctx.Context -> List ( Name.Name, Mono.MonoType ) -> Int -> Maybe (List MlirRegion)
+filterMapRegions : Ctx.Context -> List ( Name.Name, Mono.MonoType ) -> Int -> Maybe ( List MlirRegion, Ctx.Context )
 filterMapRegions ctx params payloadKind =
     case params of
         ( _, Mono.MFunction _ _ maybeTyH ) :: _ ->
@@ -1188,7 +1288,7 @@ filterMapRegions ctx params payloadKind =
                         Nothing
 
                     else
-                        case Ctx.nullableInfo ctxR maybeTy of
+                        case Ctx.nullableInfo "Functions.filterMapRegions" ctxR maybeTy of
                             Just nullInfo ->
                                 let
                                     ( isWordVar, c1 ) =
@@ -1215,13 +1315,15 @@ filterMapRegions ctx params payloadKind =
                                     ( coerceOps, pv, c8 ) =
                                         Expr.coerceResultToType c7 rootVar Types.ecoValue pMlir
 
-                                    ( _, y2 ) =
+                                    ( c9, y2 ) =
                                         yieldOf c8 pv pMlir
                                 in
                                 Just
-                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] [ isWordOp, trueOp, xorOp ] y1
-                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] coerceOps y2
-                                    ]
+                                    ( [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] [ isWordOp, trueOp, xorOp ] y1
+                                      , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] coerceOps y2
+                                      ]
+                                    , c9
+                                    )
 
                             Nothing ->
                                 let
@@ -1251,28 +1353,29 @@ filterMapRegions ctx params payloadKind =
                                             (Mono.MonoIndex 0 (Mono.CustomContainer "Just") pTy (Mono.MonoRoot rootName maybeTy))
                                             pMlir
 
-                                    ( _, y2 ) =
+                                    ( c8, y2 ) =
                                         yieldOf c7 pv pMlir
                                 in
                                 Just
-                                    [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] (testOps ++ [ trueOp, xorOp ]) y1
-                                    , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] pathOps y2
-                                    ]
+                                    ( [ Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] (testOps ++ [ trueOp, xorOp ]) y1
+                                      , Ops.mkRegion [ ( rootVar, Types.ecoValue ) ] pathOps y2
+                                      ]
+                                    , c8
+                                    )
 
         _ ->
             Nothing
 
 
 {-| Builds the `$sret` worker and the shim of the closure `funcName`, whose
-result is the tuple `sretInfo` describes.
+result is the tuple or constructor value `sretInfo` describes.
 
-The worker `funcName$sret` compiles `body` with `sretTailLayout` set, so the
-tuples on the result's path are built as values rather than on the heap. It
-converts the result to the tuple aggregate, projects each field and returns
-the fields as separate results. The shim `funcName` takes the same parameters,
-calls the worker, builds the boxed tuple from its results and returns it.
-Crashes when `body` ends in its own terminator, or when the tuple does not have
-two or three fields.
+The worker `funcName$sret` compiles `body` with `sretTailLayout` and
+`sretTailCtor` set, so that a tuple or constructor value the body returns can be
+built as a value rather than on the heap. It converts the result to the tuple
+aggregate, projects each field and returns the fields as separate results. The
+shim `funcName` takes the same parameters, calls the worker, builds the boxed
+result from the worker's (`sretShimConstruct`) and returns it.
 
 -}
 generateSretWorkerAndShim : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Ctx.SretInfo -> ( List MlirOp, Ctx.Context )
@@ -1319,7 +1422,6 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
         ( wCoerceOps, wAggVar, wCtx1 ) =
             Expr.coerceResultToType workerRes.ctx workerRes.resultVar workerRes.resultType aggTy
 
-        -- JVM_CGEN_009
         wKinds =
             Ops.projectionLayout ctx (\_ -> List.map Types.mlirTypeToKind (Mono.tupleToList sretInfo.slotTypes))
 
@@ -1386,7 +1488,7 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
         shimWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxS5.ecoConfig.logicalTypes.customMaxFields
-                ctxS5.typeRegistry.ctorShapes
+                ctxS5.layouts
                 argMonoTypes2
                 extractedReturnType
                 shimOp
@@ -1398,7 +1500,7 @@ generateSretWorkerAndShim ctx funcName closureInfo body extractedReturnType sret
 
 
 {-| Builds the boxed result of a `$sret` shim from the worker's results: the
-tuple, or for a custom result (S1) the constructor's heap value.
+tuple, or when `sretInfo.ctor` is given the constructor's heap value.
 -}
 sretShimConstruct : Ctx.Context -> String -> Mono.TupleShape ( String, MlirType ) -> Ctx.SretInfo -> ( Ctx.Context, MlirOp )
 sretShimConstruct ctx boxVar resultPairs sretInfo =
@@ -1424,19 +1526,35 @@ sretShimConstruct ctx boxVar resultPairs sretInfo =
                     Ops.ecoConstructTuple3 ctx boxVar a b c sretInfo.layout.unboxedBitmap
 
 
-{-| Builds the `$psplit` worker and the shim of the closure `funcName`, whose
-promoted parameters `psplitInfo` describes.
+{-| Builds the `$psplit` worker (`generatePsplitWorker`) and the shim of the closure
+`funcName`, whose promoted parameters `psplitInfo` describes.
 
-The worker `funcName$psplit` takes each promoted parameter as one parameter
-per field, named `<param>_s<index>`, at the type the plan gives the field, and
-every other parameter as it is. In the body, a promoted parameter is bound as
-its fields in `splitAggParams` and has no variable of its own. The shim
-`funcName` takes the original parameters, projects the fields of each promoted
+The shim `funcName` takes the original parameters, projects the fields of each promoted
 one, calls the worker and returns its result.
 
 -}
 generatePsplitWorkerAndShim : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Ctx.PsplitInfo -> ( List MlirOp, Ctx.Context )
 generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType psplitInfo =
+    let
+        ( workerOp, wCtx ) =
+            generatePsplitWorker ctx funcName closureInfo body extractedReturnType psplitInfo
+
+        ( shimOp, sCtx ) =
+            generatePsplitShim wCtx funcName closureInfo extractedReturnType psplitInfo
+    in
+    ( [ workerOp, shimOp ], sCtx )
+
+
+{-| Builds the `$psplit` worker of the closure `funcName`.
+
+The worker `funcName$psplit` takes each promoted parameter as one parameter
+per field, named `<param>_s<index>`, at the type the plan gives the field, and
+every other parameter as it is. In the body, a promoted parameter is bound as
+its fields in `splitAggParams` and has no variable of its own.
+
+-}
+generatePsplitWorker : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Ctx.PsplitInfo -> ( MlirOp, Ctx.Context )
+generatePsplitWorker ctx funcName closureInfo body extractedReturnType psplitInfo =
     let
         returnType =
             Types.monoTypeToAbi extractedReturnType
@@ -1502,6 +1620,20 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
 
         ( wCtx2, workerOp ) =
             Ops.funcFunc { wResCtx | splitAggParams = ctx.splitAggParams } (funcName ++ "$psplit") workerArgPairs returnType workerRegion
+    in
+    ( workerOp, wCtx2 )
+
+
+{-| Builds the shim of the closure `funcName` in front of its `$psplit` worker.
+-}
+generatePsplitShim : Ctx.Context -> String -> Mono.ClosureInfo -> Mono.MonoType -> Ctx.PsplitInfo -> ( MlirOp, Ctx.Context )
+generatePsplitShim ctx funcName closureInfo extractedReturnType psplitInfo =
+    let
+        returnType =
+            Types.monoTypeToAbi extractedReturnType
+
+        paramsWithPlans =
+            List.map2 Tuple.pair closureInfo.params psplitInfo.paramPlans
 
         shimArgPairs =
             List.map
@@ -1509,7 +1641,7 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
                 closureInfo.params
 
         ctxShim =
-            { wCtx2
+            { ctx
                 | nextVar = List.length closureInfo.params
                 , varMappings = Dict.empty
                 , splitAggParams = Dict.empty
@@ -1525,7 +1657,7 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
 
                         Just plan ->
                             let
-                                -- The split value's slots are all of its slots (JVM_CGEN_009).
+                                -- A split has one slot per field: these kinds are the whole object's.
                                 kinds =
                                     Ops.projectionLayout ctxAcc (\_ -> List.map Types.mlirTypeToKind plan.slotTypes)
                             in
@@ -1573,12 +1705,13 @@ generatePsplitWorkerAndShim ctx funcName closureInfo body extractedReturnType ps
         shimWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxS4.ecoConfig.logicalTypes.customMaxFields
-                ctxS4.typeRegistry.ctorShapes
+                ctxS4.layouts
                 (List.map Tuple.second closureInfo.params)
                 extractedReturnType
                 shimOp
     in
-    ( [ workerOp, shimWithLogical ], { ctxS4 | splitAggParams = ctx.splitAggParams } )
+    ( shimWithLogical, { ctxS4 | splitAggParams = ctx.splitAggParams } )
+
 
 
 -- ====== GENERATE TAIL FUNC ======
@@ -1589,9 +1722,9 @@ compiled to a loop by `Compiler.GenerateMlir.TailRec`.
 
 The function returns what `monoType` gives after `params`, which is itself a
 function type when the definition has fewer parameters than its type has
-arrows. With `maybeSret`, the loop returns the fields of the tuple result
-separately: the function is emitted as the worker `funcName$sret` with a shim
-under `funcName` that builds the boxed tuple, as for a closure.
+arrows. With `maybeSret`, the loop returns the fields of the tuple or constructor
+result separately: the function is emitted as the worker `funcName$sret` with a
+shim under `funcName` that builds the boxed result, as for a closure.
 
 -}
 generateTailFunc : Ctx.Context -> String -> List ( Name.Name, Mono.MonoType ) -> Mono.MonoExpr -> Mono.MonoType -> Maybe Ctx.SretInfo -> ( List MlirOp, Ctx.Context )
@@ -1647,7 +1780,7 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctx2.ecoConfig.logicalTypes.customMaxFields
-                ctx2.typeRegistry.ctorShapes
+                ctx2.layouts
                 argMonoTypes
                 actualReturnType
                 funcOp
@@ -1688,7 +1821,7 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
                 shimWithLogical =
                     LogicalTypes.addLogicalTypesAttr
                         ctxS5.ecoConfig.logicalTypes.customMaxFields
-                        ctxS5.typeRegistry.ctorShapes
+                        ctxS5.layouts
                         argMonoTypes
                         actualReturnType
                         shimOp
@@ -1704,12 +1837,21 @@ generateTailFunc ctx funcName params expr monoType maybeSret =
 `home` laid out by `ctorLayout`, and registers its type with the context.
 
 A nullary constructor gives a function with no parameters returning a
-constant: elm/core's `Nothing` gives its `eco.constant` (`True` and `False`
+constant. For a nullable type (`Ctx.nullableInfo`) that is the type's null word.
+Otherwise elm/core's `Nothing` gives its `eco.constant` (`True` and `False`
 have no constructor node, their references being Bool literals), and any
 other gives a null-cons constant carrying its tag, which must fit
-(`CtorTag.checkNullConsCapacity`). A constructor with fields takes one
-parameter per field at the field's ABI type, boxes those the layout stores
-boxed, and allocates the value with `eco.construct.custom`.
+(`CtorTag.checkNullConsCapacity`).
+
+A constructor with fields takes one parameter per field at the field's ABI type
+and boxes those the layout stores boxed. What it returns depends on how the type
+is represented:
+
+  - For a nullable type, its one field, with nothing allocated.
+  - For a constructor held bare in a tagged union (`Mono.TagBare`), its one
+    field with the constructor's index put in the word.
+  - Otherwise a value allocated with `eco.construct.custom`, with the index put
+    in its word when the type is a tagged union.
 
 -}
 generateCtor : Ctx.Context -> String -> ModuleName.Canonical -> Types.CtorLayout -> Mono.MonoType -> ( Ctx.Context, MlirOp )
@@ -1725,7 +1867,7 @@ generateCtor ctx funcName home ctorLayout monoType =
         attachLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxWithType.ecoConfig.logicalTypes.customMaxFields
-                ctxWithType.typeRegistry.ctorShapes
+                ctxWithType.layouts
                 ctorArgMonoTypes
                 ctorResultMonoType
 
@@ -1751,9 +1893,8 @@ generateCtor ctx funcName home ctorLayout monoType =
                 Ctx.freshVar ctxWithType
 
             ( ctx2, valueOp ) =
-                case Ctx.nullableInfo ctx1 ctorResultMonoType of
+                case Ctx.nullableInfo "Functions.generateCtor" ctx1 ctorResultMonoType of
                     Just info ->
-                        -- The nullary constructor of a nullable type is its null word (HEAP_085).
                         Ops.ecoNullWord ctx1 resultVar info.nullWord
 
                     Nothing ->
@@ -1830,10 +1971,9 @@ generateCtor ctx funcName home ctorLayout monoType =
             ( resultVar, ctx1 ) =
                 Ctx.freshVar ctxBoxed
 
-            -- The field constructor of a nullable type returns its (boxed) argument itself
-            -- (REP_CONSTANT_003).
+            -- The field constructor of a nullable type returns its (boxed) argument itself.
             nullableField =
-                case ( Ctx.nullableInfo ctxBoxed ctorResultMonoType, slotPairsRev ) of
+                case ( Ctx.nullableInfo "Functions.generateCtor" ctxBoxed ctorResultMonoType, slotPairsRev ) of
                     ( Just info, [ ( slotVar, _ ) ] ) ->
                         if info.valueCtor == ctorLayout.name then
                             Just slotVar
@@ -1844,10 +1984,9 @@ generateCtor ctx funcName home ctorLayout monoType =
                     _ ->
                         Nothing
 
-            -- A constructor of a tagged union (HEAP_086): a bare one returns its field, tagged; a boxed one
-            -- its Custom, tagged when its index is not 0.
+            -- Index 0 needs no op, since it leaves the word as it is.
             tagForm =
-                Ctx.tagFormOf ctxBoxed ctorResultMonoType ctorLayout.name
+                Ctx.tagFormOf "Functions.generateCtor" ctxBoxed ctorResultMonoType ctorLayout.name
 
             tagged ctxT var =
                 case tagForm of
@@ -1944,7 +2083,7 @@ generateEnum ctx funcName tag monoType ctorName =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 []
                 enumResultMonoType
                 funcOp
@@ -2018,7 +2157,7 @@ generateExtern ctx funcName monoType =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 argMonoTypes
                 resultMonoType
                 funcOp
@@ -2029,9 +2168,8 @@ generateExtern ctx funcName monoType =
 {-| Builds the private function `funcName` of an effect manager leaf, the
 `command` or `subscription` of the effect module `homeModuleName`. It returns
 the result of `Elm_Kernel_Platform_leaf` given the module name as a string and
-its first parameter, which wraps the effect value as a leaf of the manager's
-effects. Only `%arg0` is passed, whatever the number of parameters `monoType`
-gives.
+its first parameter, which makes the effect value into a leaf for that manager.
+Only `%arg0` is passed, whatever the number of parameters `monoType` gives.
 -}
 generateManagerLeaf : Ctx.Context -> String -> String -> Mono.MonoType -> ( Ctx.Context, MlirOp )
 generateManagerLeaf ctx funcName homeModuleName monoType =
@@ -2114,7 +2252,7 @@ generateManagerLeaf ctx funcName homeModuleName monoType =
         funcOpWithLogical =
             LogicalTypes.addLogicalTypesAttr
                 ctxOut.ecoConfig.logicalTypes.customMaxFields
-                ctxOut.typeRegistry.ctorShapes
+                ctxOut.layouts
                 argMonoTypes
                 resultMonoType
                 funcOp
@@ -2124,8 +2262,7 @@ generateManagerLeaf ctx funcName homeModuleName monoType =
 
 {-| Builds a placeholder value of `mlirType` named `resultVar`, for the body
 of an extern or kernel declaration: zero for `i64`, `f64` and `i32`, and
-`unit` for any other type. `mlirType` is an ABI type, never `i1`
-(REP\_ABI\_001).
+`unit` for any other type. `mlirType` should be an ABI type, so not `i1`.
 -}
 generateStubValue : Ctx.Context -> String -> MlirType -> ( Ctx.Context, MlirOp )
 generateStubValue ctx resultVar mlirType =
@@ -2145,12 +2282,12 @@ generateStubValue ctx resultVar mlirType =
 
 {-| Builds the declaration of the kernel function `info` describes: a private
 `func.func` at the recorded ABI types, marked `is_kernel`, whose body only
-returns a placeholder value because `func.func` must have a body. Lowering
-replaces it by an external declaration.
+returns a placeholder value and is not kept: native lowering replaces the function by an
+external declaration.
 
 It is also marked `eco.gc_leaf` when the configuration enables kernel gc-leaf
 marking and `info` records the kernel as a gc-leaf. Its logical types are
-recorded as unknown, since a kernel declaration carries no Elm types.
+made from the ABI types alone, since a kernel declaration carries no Elm types.
 
 -}
 generateKernelDecl : Ctx.Context -> Ctx.KernelDeclInfo -> ( Ctx.Context, MlirOp )

@@ -1,10 +1,18 @@
-/**
- * A type graph built by hand for unit tests of the type-graph readers (runtime TypeGraph.hpp) and of the
- * Dynamic kernels (plans/dynamic.md), which otherwise get their graph from a compiled program.
- *
- * `FixtureGraph` owns its arrays; add types, call `finish()`, and register it for a scope with
- * `ScopedGraph`, which restores the previously registered graph on destruction.
- */
+// Code that must know the Elm type of a value reads the registered type graph, which describes the types of a program
+// and normally comes from a compiled one. This header lets a unit test make a graph by hand instead, with just the
+// types it needs.
+//
+// `FixtureGraph` builds the graph. Each function that adds a type returns its type id, the number by which later types
+// and the readers in `TypeGraph.hpp` refer to it. `ScopedGraph` registers a finished graph for the length of a scope.
+// `TypeInfo.hpp` defines the entries of a graph and what their numbers mean.
+//
+//     fixture::FixtureGraph fg;
+//     const uint32_t tInt = fg.prim(Elm::EcoPrimKind::Int);
+//     const uint32_t tInts = fg.list(tInt);
+//     fixture::ScopedGraph scope(fg.finish());
+//
+// Nothing here checks that the graph makes sense. A reference to a type id that does not exist, or a constructor
+// description that does not fit the kind of its type, goes into the graph as given.
 
 #ifndef TYPE_GRAPH_FIXTURE_HPP
 #define TYPE_GRAPH_FIXTURE_HPP
@@ -19,17 +27,27 @@
 
 namespace fixture {
 
+/// One constructor of a type to be added with `FixtureGraph::custom` or `customAt`.
 struct CtorSpec {
     std::string name;
-    uint32_t ctorId;
-    std::vector<uint32_t> fieldTypes;
-    bool bare = false;  // a bare constructor of a Tagged type
+    uint32_t ctorId;  ///< The number that identifies the constructor in a value. It need not be its position.
+    std::vector<uint32_t> fieldTypes;  ///< The type ids of the fields, in slot order.
+    bool bare = false;  ///< Marks a bare constructor, which only a `Tagged` type can have.
 };
 
+/// A type graph under construction, and the owner of its contents once it is finished.
+///
+/// Types are numbered from 0 in the order in which they are added or reserved. The graph that `finish` returns belongs
+/// to this object and points into it, so the object must stay in place, unchanged, for as long as that graph is
+/// registered or read. A copy has the same types, but must have its own `finish` called to give a graph independent of
+/// the original.
 class FixtureGraph {
 public:
+    /// Creates a graph with no types.
     FixtureGraph() { strs_.reserve(256); }
 
+    /// Returns the index of the string `s` in the graph, adding `s` if it is not there yet. The functions that add
+    /// types call this for the names they are given.
     uint32_t str(const std::string& s) {
         for (size_t i = 0; i < strs_.size(); ++i)
             if (strs_[i] == s) return static_cast<uint32_t>(i);
@@ -37,6 +55,7 @@ public:
         return static_cast<uint32_t>(strs_.size() - 1);
     }
 
+    /// Adds the primitive type `k` and returns its type id.
     uint32_t prim(Elm::EcoPrimKind k) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Primitive;
@@ -44,6 +63,7 @@ public:
         return add(t);
     }
 
+    /// Adds the type of lists whose elements have the type id `elem`, and returns its type id.
     uint32_t list(uint32_t elem) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::List;
@@ -51,6 +71,8 @@ public:
         return add(t);
     }
 
+    /// Adds the type of tuples whose elements have the type ids `elems`, in order, and returns its type id. Elm has
+    /// only pairs and triples, but the length is not checked.
     uint32_t tuple(const std::vector<uint32_t>& elems) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Tuple;
@@ -60,7 +82,9 @@ public:
         return add(t);
     }
 
-    /// A record whose fields are given in heap layout order; its name order is computed.
+    /// Adds a record type and returns its type id. `layoutOrder` gives the name and type id of each field, in the order
+    /// of the slots in the heap object. The order of the fields by name, which a graph also records, is worked out
+    /// here.
     uint32_t record(const std::vector<std::pair<std::string, uint32_t>>& layoutOrder) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Record;
@@ -74,15 +98,23 @@ public:
         return add(t, Elm::EcoTypeMeta{0xFFFFFFFFu, 0, 0, 0, 0}, order);
     }
 
-    /// Reserves a type id, to be filled by `custom(id, ...)` (for recursive types).
+    /// Returns a new type id whose type is to be given later with `customAt`, so that a recursive type can refer to
+    /// itself and mutually recursive types to each other. Until then its entry reads as the primitive type Int.
     uint32_t reserve() { return add(Elm::EcoTypeInfo{}); }
 
+    /// Adds a type described by its constructors, and returns its type id. The parameters are those of `customAt`.
     uint32_t custom(const std::string& name, const std::vector<CtorSpec>& ctors,
                     Elm::EcoTypeKind kind = Elm::EcoTypeKind::Custom, Elm::EcoBuiltin builtin = Elm::EcoBuiltin::None,
                     uint8_t flags = 0, const std::vector<uint32_t>& args = {}) {
         return customAt(reserve(), name, ctors, kind, builtin, flags, args);
     }
 
+    /// Makes `id` a type described by its constructors, replacing what its entry held, and returns `id`.
+    ///
+    /// `id` must be a type id that this object has returned; nothing checks it. `name` is the type's name in the form
+    /// "Module.Name". `kind` must be `Custom`, `Wrapper` or `Tagged`, the kinds that a graph describes by constructors.
+    /// `flags` holds `kTypeOpaque` and `kTypeFunctionBearing` bits, and `args` the type ids of the type's arguments.
+    /// The fields of each constructor are named `field0`, `field1` and so on.
     uint32_t customAt(uint32_t id, const std::string& name, const std::vector<CtorSpec>& ctors,
                       Elm::EcoTypeKind kind = Elm::EcoTypeKind::Custom, Elm::EcoBuiltin builtin = Elm::EcoBuiltin::None,
                       uint8_t flags = 0, const std::vector<uint32_t>& args = {}) {
@@ -107,16 +139,25 @@ public:
         return id;
     }
 
+    /// Adds a `Nullable` type and returns its type id. Such a type has a constructor `nullName` without fields and a
+    /// constructor `valueName` with one field, of type `fieldType`.
+    ///
+    /// `nullCons` and `wordIndex` choose the constant word that stands for `nullName`. If `nullCons` is true, it is the
+    /// null-cons word with the index `wordIndex`. Otherwise it is Empty if `wordIndex` is 0, and the spare word of that
+    /// index if not. `Heap.hpp` defines these words, at `nullConsWordFor` and `spareWordFor`. `wordIndex` must be less
+    /// than 1024; nothing checks it. `nullFirst` says that `nullName` is declared before `valueName`.
     uint32_t nullable(uint32_t fieldType, const std::string& nullName, const std::string& valueName,
-                      bool nullCons, uint32_t wordIndex) {
+                      bool nullCons, uint32_t wordIndex, bool nullFirst = false) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Nullable;
         t.data.nullable.field_type_id = fieldType;
-        t.data.nullable.null_name = str(nullName) | (nullCons ? (1u << 20) : 0u) | (wordIndex << 21);
+        t.data.nullable.null_name = str(nullName) | (nullCons ? (1u << 20) : 0u) | (wordIndex << 21) |
+                                    (nullFirst ? (1u << 31) : 0u);
         t.data.nullable.value_name = str(valueName);
         return add(t);
     }
 
+    /// Adds the type of functions that take arguments of the types `args` and return `result`, and returns its type id.
     uint32_t function(const std::vector<uint32_t>& args, uint32_t result) {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Function;
@@ -127,6 +168,7 @@ public:
         return add(t);
     }
 
+    /// Adds a type variable without a constraint, and returns its type id.
     uint32_t var() {
         Elm::EcoTypeInfo t{};
         t.kind = Elm::EcoTypeKind::Polymorphic;
@@ -134,7 +176,11 @@ public:
         return add(t);
     }
 
-    /// Lays the arrays out and fills the root. Call once, after the last type.
+    /// Completes the graph and returns it. Call this once, after adding the last type.
+    ///
+    /// The result is not null. It is valid until this object is destroyed, moved from or assigned to. A call to another
+    /// function of this object may change or invalidate it too, and a second call to `finish` rewrites it in place.
+    /// Neither must happen while it is registered.
     const Elm::EcoTypeGraph* finish() {
         strPtrs_.clear();
         for (const auto& s : strs_) strPtrs_.push_back(s.c_str());
@@ -163,6 +209,10 @@ public:
     }
 
 private:
+    /// Adds the type `t` with the metadata `m`, and returns its type id, which it also writes into the entry. `items`
+    /// are the type's metadata items: the type arguments of a custom type, or the slots of a record in the order of the
+    /// field names. `finish` sets the members of `m` that locate them. The default `m` is that of a type without a
+    /// name.
     uint32_t add(Elm::EcoTypeInfo t, Elm::EcoTypeMeta m = Elm::EcoTypeMeta{0xFFFFFFFFu, 0, 0, 0, 0},
                  std::vector<uint32_t> items = {}) {
         uint32_t id = static_cast<uint32_t>(types_.size());
@@ -178,22 +228,28 @@ private:
     std::vector<Elm::EcoCtorInfo> ctors_;
     std::vector<uint32_t> funcArgs_;
     std::vector<std::string> strs_;
-    std::vector<const char*> strPtrs_;
+    std::vector<const char*> strPtrs_;  ///< Made by `finish` from `strs_`, so it is out of date once a string is added.
     std::vector<Elm::EcoTypeMeta> metas_;
-    std::vector<std::vector<uint32_t>> itemLists_;
-    std::vector<uint32_t> items_;
-    Elm::EcoTypeGraph g_{};
+    std::vector<std::vector<uint32_t>> itemLists_;  ///< The metadata items of each type, by type id.
+    std::vector<uint32_t> items_;  ///< Made by `finish`: all of `itemLists_`, end to end.
+    Elm::EcoTypeGraph g_{};  ///< Filled in by `finish`. Its pointers refer to the vectors above.
 };
 
-/// Registers a graph for the life of the object, restoring the previous one after.
+/// The registration of a type graph, for the whole process, from construction until destruction.
+///
+/// The destructor registers again the graph that was registered before, or none if there was none. Scopes that overlap
+/// must therefore end in the reverse of the order in which they began. A `ScopedGraph` cannot be copied or moved.
 class ScopedGraph {
 public:
+    /// Registers `g`, or leaves no graph registered if `g` is null. The graph is not copied, so it must outlive this
+    /// object.
     explicit ScopedGraph(const Elm::EcoTypeGraph* g) : prev_(Elm::tg::graph()) { Elm::tg::setGraph(g); }
     ~ScopedGraph() { Elm::tg::setGraph(prev_); }
     ScopedGraph(const ScopedGraph&) = delete;
     ScopedGraph& operator=(const ScopedGraph&) = delete;
 
 private:
+    /// The graph to restore, or null if there was none. Not owned; it must outlive this object.
     const Elm::EcoTypeGraph* prev_;
 };
 

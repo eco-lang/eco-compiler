@@ -1,17 +1,44 @@
-/**
- * Differential tests for the UTF-8 (all-ASCII) String forms
- * (Tag_StringUtf8Leaf / Tag_StringUtf8View).
- *
- * The contract (design_docs/utf8-string-encoding-investigation.md, HEAP_032):
- * a UTF-8 form holds 1 ASCII byte per logical UTF-16 code unit, so every
- * StringOps operation must produce results bit-identical to the UTF-16 twin.
- * These tests build the same ASCII content in four representations —
- *   (a) UTF-16 leaf, (b) UTF-8 leaf, (c) UTF-8 view over a Tag_ByteBuffer,
- *   (d) UTF-8 view over a large (Tag_LargeByteHeader) buffer —
- * and assert each operation agrees with (a). Mixed-operand cases additionally
- * pair a UTF-8 form against a non-ASCII UTF-16 string (which the gate forbids
- * from ever becoming UTF-8) to exercise equal/compare across widths.
- */
+// An all-ASCII String may be stored with one byte per character instead of two. If an operation gave a different text
+// for such a String than for the same text in UTF-16, an Elm program's result would depend on how its Strings happened
+// to be made. These tests run many of the `StringOps` operations on the one-byte forms, compare the results of most of
+// them with the expected ones, and check which form some of the operations and constructors give.
+//
+// `StringOps.hpp` defines the forms. These matter here: the UTF-16 leaf (`Tag_String`), the large String, whose UTF-16
+// units are in a separate body, the slice, which shares a run of the units of one of those two, the *UTF-8 leaf*
+// (`Tag_StringUtf8Leaf`), which holds its own ASCII bytes, and the *UTF-8 view* (`Tag_StringUtf8View`), which refers to
+// ASCII bytes in another object. The last two are the UTF-8 forms. Text that is not all ASCII is never in one. A UTF-8
+// leaf that would reach the heap's large-object threshold (8 KiB by default, 16 KiB with `pressureHeapConfig`) is not
+// made: `makeUtf8LeafFromBytes` gives UTF-16 instead, and `allocStringFromUTF8` gives a view of a new Bytes value.
+//
+// The fixture is a set of builders that make a given ASCII text as a UTF-16 String, a UTF-8 leaf or a UTF-8 view of a
+// new Bytes value, and `content`, which reads any String back as a `std::string`. Expected values are computed from
+// `std::string` or `std::u16string`, or written out. The property tests use printable ASCII and reset the heap for each
+// case.
+//
+// What the tests establish:
+//
+// - Single operations: length, `charAt`, conversion to `std::string` and `std::u16string`, case mapping, `reverse`,
+//   `slice`, `left`, `right`, `dropLeft` and `dropRight` give the expected text on a UTF-16 leaf, a UTF-8 leaf and a
+//   view, and on a view of large Bytes.
+// - Two operands: `append`, `equal`, the sign of `compare`, and matches found by `startsWith`, `endsWith` and
+//   `contains` are right for all nine pairs of those three forms.
+// - ASCII against text that is not: a view of "cafe" is unequal to "caf\u00E9" and orders before it.
+// - An emoji becomes two UTF-16 units and not a UTF-8 form.
+// - Which form `makeUtf8LeafFromBytes`, `makeUtf8View` and `allocStringFromUTF8` give, the last also with UTF-8 Strings
+//   turned off.
+// - Views have the same text after more garbage has been allocated than the nursery first has room for in new objects.
+// - Eleven operations on UTF-8 leaves, from `toUpper` to `split`, give a UTF-8 form. For `split` only the first part is
+//   checked.
+// - `fromChar` and `fromList` give a UTF-8 form for the ASCII Chars tried, and UTF-16 with U+00E9. `cons` of 'a' gives
+//   a UTF-8 form on a UTF-8 leaf and UTF-16 on a UTF-16 leaf, and `cons` of U+00E9 on a UTF-8 leaf gives UTF-16.
+//   U+1F600 is one Char to the folds and to `filter`, which is tested only dropping it.
+// - `makeUtf8LeafFromBytes` gives the right text when a collection during the call moves its source bytes.
+// - `equal` and `compare` agree with `std::u16string` on every pair of 16 texts, each in up to five constructions.
+// - `eco_string_builder_alloc` with a width of 1 gives a UTF-8 form whose bytes are all 0.
+//
+// Among what is not tested: ropes, `trim`, `indexes`, `toList`, `map`, `any`, `all`, `toInt` and `toFloat`, the folds
+// on a UTF-8 form, the character and rest that `uncons` returns, searches that should find nothing, a blank String
+// large enough to be a view, and whether a collection ran in the test of views under garbage.
 
 #include "Utf8StringTest.hpp"
 #include "../../runtime/src/allocator/StringOps.hpp"
@@ -34,34 +61,42 @@ extern "C" Elm::HPtr eco_string_builder_alloc(int64_t n, int32_t width);
 // Builders
 // ---------------------------------------------------------------------------
 
+/// Returns the address of the object `hp` refers to, or null for an embedded constant such as the empty String. The
+/// address is stale after a collection.
 static void* rz(HPointer hp) {
-    if (alloc::isConstant(hp)) return nullptr;  // empty-string constant, etc.
+    if (alloc::isConstant(hp)) return nullptr;
     return Allocator::instance().resolve(hp);
 }
 
+/// Returns the text of the String `hp`, encoded as UTF-8.
 static std::string content(HPointer hp) { return StringOps::toStdString(rz(hp)); }
 
+/// Returns `s`, which must be ASCII, as a UTF-16 String: a leaf, or a large String from the large-object threshold up.
+/// An empty `s` gives the empty String.
 static HPointer makeU16(const std::string& s) {
     std::u16string u16(s.begin(), s.end());
     return alloc::allocString(u16);
 }
 
+/// Returns `s`, which must be ASCII, as `makeUtf8LeafFromBytes` makes it: a UTF-8 leaf, or a UTF-16 String if the leaf
+/// would reach the large-object threshold. An empty `s` gives the empty String.
 static HPointer makeU8Leaf(const std::string& s) {
     return StringOps::makeUtf8LeafFromBytes(
         reinterpret_cast<const u8*>(s.data()), static_cast<u32>(s.size()));
 }
 
-// A UTF-8 view over a fresh Tag_ByteBuffer (or Tag_LargeByteHeader if large).
+/// Returns `s`, which must be ASCII, as a UTF-8 view of a new Bytes value holding its bytes. The Bytes value is large
+/// if it reaches the large-object threshold. An empty `s` gives the empty String.
 static HPointer makeU8View(const std::string& s) {
     if (s.empty()) return alloc::emptyString();
     HPointer bb = alloc::allocByteBuffer(
         reinterpret_cast<const u8*>(s.data()), s.size());
-    // makeUtf8View roots `bb` across its own allocation.
+    // `makeUtf8View` roots `bb` itself.
     return StringOps::makeUtf8View(bb, 0, static_cast<u32>(s.size()));
 }
 
-// Non-ASCII UTF-16 string from a UTF-8-encoded byte string (built by decoding
-// via allocStringFromUTF8, i.e. always a UTF-16 leaf — never a UTF-8 form).
+/// Returns the String that `allocStringFromUTF8` makes of the UTF-8 text `utf8`. While UTF-8 Strings are enabled,
+/// all-ASCII text does not give UTF-16, so callers must pass other text if they need it.
 static HPointer makeU16FromUtf8(const std::string& utf8) {
     return alloc::allocStringFromUTF8(utf8);
 }
@@ -70,32 +105,37 @@ static HPointer makeU16FromUtf8(const std::string& utf8) {
 // Per-form single-operand checks against a reference ASCII string
 // ---------------------------------------------------------------------------
 
+/// Returns `s` with the letters a to z in upper case and every other byte unchanged.
 static std::string asciiUpper(const std::string& s) {
     std::string r = s;
     for (char& c : r) if (c >= 'a' && c <= 'z') c -= 32;
     return r;
 }
+/// Returns `s` with the letters A to Z in lower case and every other byte unchanged.
 static std::string asciiLower(const std::string& s) {
     std::string r = s;
     for (char& c : r) if (c >= 'A' && c <= 'Z') c += 32;
     return r;
 }
 
-// Runs the single-operand op battery on a form holding `ref` (ASCII).
+/// Checks the operations that take one String on `s`, whose text must be `ref`, which must be ASCII. For use inside a
+/// property.
+///
+/// The length, each `charAt`, the two conversions to C++ strings, `toUpper`, `toLower`, `reverse`, `slice` at up to
+/// three starts and ends, and `left`, `right`, `dropLeft` and `dropRight` by half the length are compared with values
+/// computed from `ref`. For `uncons` it checks only that the result is not `Nothing`.
+///
+/// `s` is not rooted, so no collection may run during the call.
 static void checkSingle(HPointer s, const std::string& ref) {
     void* o = rz(s);
     const i64 n = static_cast<i64>(ref.size());
 
-    // length
     RC_ASSERT(StringOps::length(o) == n);
-    // toStdString round-trip
     RC_ASSERT(content(s) == ref);
-    // charAt at every index
     for (i64 i = 0; i < n; ++i) {
         RC_ASSERT(StringOps::charAt(o, i) == static_cast<u16>(
                       static_cast<unsigned char>(ref[static_cast<size_t>(i)])));
     }
-    // toStdU16String widens exactly
     {
         auto u16 = StringOps::toStdU16String(o);
         RC_ASSERT(u16.size() == ref.size());
@@ -103,15 +143,13 @@ static void checkSingle(HPointer s, const std::string& ref) {
             RC_ASSERT(u16[i] == static_cast<char16_t>(
                           static_cast<unsigned char>(ref[i])));
     }
-    // toUpper / toLower (ASCII)
     RC_ASSERT(content(StringOps::toUpper(o)) == asciiUpper(ref));
     RC_ASSERT(content(StringOps::toLower(o)) == asciiLower(ref));
-    // reverse
     {
         std::string rev(ref.rbegin(), ref.rend());
         RC_ASSERT(content(StringOps::reverse(o)) == rev);
     }
-    // slice family at a few index pairs
+    // The expected slice, with the indexes clamped to the text.
     auto sub = [&](i64 a, i64 b) {
         a = std::max<i64>(0, std::min<i64>(a, n));
         b = std::max<i64>(a, std::min<i64>(b, n));
@@ -128,9 +166,7 @@ static void checkSingle(HPointer s, const std::string& ref) {
         RC_ASSERT(content(StringOps::dropLeft(o, n / 2)) == sub(n / 2, n));
         RC_ASSERT(content(StringOps::dropRight(o, n / 2)) == sub(0, n - n / 2));
     }
-    // uncons: non-empty yields Just(...) (a heap tuple, not the Nothing
-    // constant). Deep destructuring of the (char, rest) tuple is covered by
-    // the E2E suite where Elm can pattern-match the Maybe.
+    // `Nothing` and the empty String are the same embedded constant, so this is a test for `Nothing`.
     if (n > 0) {
         HPointer u = StringOps::uncons(o);
         RC_ASSERT(!alloc::isEmptyString(u));
@@ -138,19 +174,21 @@ static void checkSingle(HPointer s, const std::string& ref) {
 }
 
 // ---------------------------------------------------------------------------
-// Property: all four forms agree with the UTF-16 twin
+// Properties: operations on one String
 // ---------------------------------------------------------------------------
 
+/// Generates a string, possibly empty, of printable ASCII characters (32 to 126). For use inside a property.
 static std::string genAscii() {
-    // printable ASCII, mixed case + digits + spaces
     return *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 }
 
+/// Runs `checkSingle` on a generated text as a UTF-16 leaf, a UTF-8 leaf and a view. A case whose text is empty checks
+/// nothing.
 static void test_forms_agree_single() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("all UTF-8 forms agree with UTF-16 (single-operand ops)", []() {
         initAllocator();
         std::string s = genAscii();
-        if (s.empty()) return;  // empty is the shared constant; trivial
+        if (s.empty()) return;
 
         checkSingle(makeU16(s), s);
         checkSingle(makeU8Leaf(s), s);
@@ -158,10 +196,11 @@ static void test_forms_agree_single() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Runs `checkSingle` on a view of 9,000 to 9,199 bytes, which cycle through the characters 33 to 126. That is over the
+/// default large-object threshold, so the view is of large Bytes. No UTF-16 String of the text is made.
 static void test_large_view_agrees() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("large UTF-8 view agrees with UTF-16", [](){
         initAllocator();
-        // Force a Tag_LargeByteHeader backing buffer (> 8 KiB).
         size_t len = 9000 + *rc::gen::inRange<size_t>(0, 200);
         std::string s;
         s.reserve(len);
@@ -171,12 +210,19 @@ static void test_large_view_agrees() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ---------------------------------------------------------------------------
-// Binary ops: append / equal / compare / contains / startsWith / endsWith,
-// across every representation pairing.
+// Operations on two Strings
 // ---------------------------------------------------------------------------
 
+/// Returns -1, 0 or 1 as `x` is negative, zero or positive.
 static int sign(int x) { return (x > 0) - (x < 0); }
 
+/// Checks operations on two generated texts `a` and `b`, for each of the nine pairs of the forms UTF-16 leaf, UTF-8
+/// leaf and view.
+///
+/// The text of `append`, the result of `equal` and the sign of `compare` must be those of `std::string`, and `a` in one
+/// form must equal `a` in the other. If `a` has two characters or more, its first half must be found by `startsWith`
+/// and `contains`, and its second half by `endsWith`. A search that should fail is not tried. A case in which either
+/// text is empty checks nothing.
 static void test_binary_ops_cross_form() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append/equal/compare/search agree across forms", []() {
         initAllocator();
@@ -184,7 +230,7 @@ static void test_binary_ops_cross_form() { G1SyntheticHeapScope g1Synthetic;
         std::string b = genAscii();
         if (a.empty() || b.empty()) return;
 
-        // Builder table: index 0..2 -> {u16, u8leaf, u8view}.
+        // `kind` is 0 for a UTF-16 leaf, 1 for a UTF-8 leaf and 2 for a view.
         auto build = [](int kind, const std::string& s) -> HPointer {
             switch (kind) {
                 case 0: return makeU16(s);
@@ -200,19 +246,14 @@ static void test_binary_ops_cross_form() { G1SyntheticHeapScope g1Synthetic;
                 void* oa = rz(ha);
                 void* ob = rz(hb);
 
-                // append
                 RC_ASSERT(content(StringOps::append(oa, ob)) == a + b);
-                // equal: same content across forms => true; a vs b => (a==b)
                 RC_ASSERT(StringOps::equal(oa, ob) == (a == b));
-                // self-equal across the two encodings of `a`
                 {
                     HPointer ha2 = build(kb, a);
                     RC_ASSERT(StringOps::equal(rz(ha), rz(ha2)));
                 }
-                // compare sign matches std::string::compare sign
                 RC_ASSERT(sign(StringOps::compare(oa, ob)) ==
                           sign(a.compare(b)));
-                // startsWith / endsWith / contains with prefix/suffix of a
                 if (a.size() >= 2) {
                     std::string pre = a.substr(0, a.size() / 2);
                     std::string suf = a.substr(a.size() / 2);
@@ -227,11 +268,10 @@ static void test_binary_ops_cross_form() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
-// Mixed against a non-ASCII UTF-16 operand: equal must be false and compare
-// sign must match UTF-16 code-unit order (ASCII always sorts below >=0x80).
+/// Checks a UTF-8 view of "cafe" against "caf\u00E9". They must be unequal, and "cafe" must order first in both
+/// argument orders, because its last unit, 0x65, is below 0xE9. The second String must be a UTF-16 leaf of 4 units.
 static void test_mixed_nonascii_operand() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
-    // "café" — é is U+00E9 (non-ASCII, stays UTF-16); ASCII twin "cafe".
     std::string asciiStr = "cafe";
     std::string nonAscii = "caf\xC3\xA9";  // UTF-8 for "café"
 
@@ -240,77 +280,76 @@ static void test_mixed_nonascii_operand() { G1SyntheticHeapScope g1Synthetic;
     void* a = rz(utf8);
     void* b = rz(u16);
 
-    // Different content => not equal.
     TEST_ASSERT(!StringOps::equal(a, b));
-    // "cafe" vs "café": first 3 chars equal, then 'e'(0x65) vs 'é'(0xE9).
-    // 0x65 < 0xE9 => cafe < café.
     TEST_ASSERT(StringOps::compare(a, b) < 0);
     TEST_ASSERT(StringOps::compare(b, a) > 0);
-    // The non-ASCII string is a plain UTF-16 leaf (never a UTF-8 form).
     TEST_ASSERT(!StringOps::isUtf8(b));
     TEST_ASSERT(alloc::getTag(b) == Tag_String);
-    // length: "café" is 4 UTF-16 units.
     TEST_ASSERT(StringOps::length(b) == 4);
 }
 
-// Astral content: length is 2 UTF-16 units, and it never becomes a UTF-8 form.
+/// Checks that `allocStringFromUTF8` makes the four UTF-8 bytes of U+1F600 a String of 2 units that is not a UTF-8 form
+/// and that reads back as the same bytes.
 static void test_astral_stays_utf16() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     std::string emoji = "\xF0\x9F\x98\x80";  // U+1F600, 4 UTF-8 bytes
     HPointer h = makeU16FromUtf8(emoji);
     void* o = rz(h);
-    TEST_ASSERT(StringOps::length(o) == 2);          // surrogate pair
+    TEST_ASSERT(StringOps::length(o) == 2);
     TEST_ASSERT(!StringOps::isUtf8(o));
-    TEST_ASSERT(content(h) == emoji);                // round-trips to same UTF-8
+    TEST_ASSERT(content(h) == emoji);
 }
 
 // ---------------------------------------------------------------------------
-// Representation checks: which form does each construction path yield?
+// The form that each constructor gives
 // ---------------------------------------------------------------------------
 
+/// Checks the form that `makeUtf8LeafFromBytes` and `makeUtf8View` give: a UTF-8 leaf and a view for short text, and
+/// the Empty constant for length 0. A text of 9,000 bytes, over the default large-object threshold, must come out of
+/// `makeUtf8LeafFromBytes` in a form that is not UTF-8, with its text unchanged.
 static void test_representation_tags() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
-    // Leaf construction yields Tag_StringUtf8Leaf below the large threshold.
     HPointer leaf = makeU8Leaf("hello world");
     TEST_ASSERT(alloc::getTag(rz(leaf)) == Tag_StringUtf8Leaf);
     TEST_ASSERT(StringOps::isUtf8(rz(leaf)));
 
-    // View construction yields Tag_StringUtf8View.
     HPointer view = makeU8View("some longer ascii content here");
     TEST_ASSERT(alloc::getTag(rz(view)) == Tag_StringUtf8View);
 
-    // Empty always canonicalises to the embedded constant.
     TEST_ASSERT(alloc::isEmptyString(StringOps::makeUtf8LeafFromBytes(nullptr, 0)));
     HPointer bb = alloc::allocByteBuffer(nullptr, 0);
     TEST_ASSERT(alloc::isEmptyString(StringOps::makeUtf8View(bb, 0, 0)));
 
-    // A UTF-8 leaf at/above the large-object threshold falls back to UTF-16.
     std::string big(9000, 'x');
     HPointer bigLeaf = makeU8Leaf(big);
-    TEST_ASSERT(!StringOps::isUtf8(rz(bigLeaf)));    // widened to UTF-16 split
+    TEST_ASSERT(!StringOps::isUtf8(rz(bigLeaf)));
     TEST_ASSERT(content(bigLeaf) == big);
 }
 
 // ---------------------------------------------------------------------------
-// GC: UTF-8 views over nursery and large buffers survive minor + major GC.
+// Collection, and the forms that operations give
 // ---------------------------------------------------------------------------
 
+/// Checks that two rooted views, of 43 and of 9,000 bytes, still have their text after 5,000 unrooted Strings have been
+/// allocated, with a call to `collectAtSafepoint` at every 64th. The Strings take more than the 128 KiB that the
+/// nursery of this heap first has for new objects.
+///
+/// `collectAtSafepoint` collects only when the heap is full enough, and the test does not check that a minor or a major
+/// collection ran. Both Bytes values are ordinary nursery objects, since the threshold of this heap is 16 KiB.
 static void test_utf8_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator(pressureHeapConfig());
 
     std::string small = "the quick brown fox jumps over the lazy dog";
-    std::string large(9000, 'q');  // Tag_LargeByteHeader-backed view
+    std::string large(9000, 'q');
 
     HPointer v0 = makeU8View(small);
     HPointer v1 = makeU8View(large);
-    alloc.getRootSet().addRoot(&v0);   // long-lived roots (liveness + fixup)
+    alloc.getRootSet().addRoot(&v0);
     alloc.getRootSet().addRoot(&v1);
 
-    // Churn the (tiny) nursery to drive minor GCs; periodic safepoints promote
-    // survivors and eventually run a major GC that must mark/fix the views.
     for (int i = 0; i < 5000; ++i) {
         HPointer junk = makeU16("garbage allocation to churn the heap here");
-        (void)junk;  // allocString has observable heap side effects; not elided
+        (void)junk;
         if (i % 64 == 0) alloc.collectAtSafepoint();
     }
     alloc.collectAtSafepoint();
@@ -322,38 +361,36 @@ static void test_utf8_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     alloc.getRootSet().removeRoot(&v1);
 }
 
-// W2: alloc::allocStringFromUTF8 (the kernel ingestion chokepoint) produces a
-// UTF-8 form for ASCII and keeps UTF-16 for non-ASCII / invalid / kill-switch.
+/// Checks the form that `alloc::allocStringFromUTF8` gives.
+///
+/// With the default configuration, short ASCII becomes a UTF-8 leaf and 9,000 bytes of ASCII a view, each with its
+/// text, and "caf\u00E9" a UTF-16 leaf of 4 units. The two bytes 0x80 0xC2, which are not valid UTF-8, become a UTF-16
+/// leaf, whose text is not checked. Empty input gives an embedded constant. With `utf8_strings_enabled` off, short
+/// ASCII becomes a UTF-16 leaf.
 static void test_ingestion_gate() { G1SyntheticHeapScope g1Synthetic;
     {
         auto& alloc = initAllocator();
-        // Small ASCII -> inline leaf.
         HPointer small = alloc::allocStringFromUTF8("hello world");
         TEST_ASSERT(alloc::getTag(rz(small)) == Tag_StringUtf8Leaf);
         TEST_ASSERT(content(small) == "hello world");
 
-        // Large ASCII (>= large_object_threshold) -> ByteBuffer + view.
         std::string big(9000, 'a');
         HPointer large = alloc::allocStringFromUTF8(big);
         TEST_ASSERT(alloc::getTag(rz(large)) == Tag_StringUtf8View);
         TEST_ASSERT(content(large) == big);
         TEST_ASSERT(StringOps::length(rz(large)) == 9000);
 
-        // Non-ASCII -> legacy UTF-16 leaf, content preserved (café).
         HPointer nonAscii = alloc::allocStringFromUTF8("caf\xC3\xA9");
         TEST_ASSERT(alloc::getTag(rz(nonAscii)) == Tag_String);
         TEST_ASSERT(StringOps::length(rz(nonAscii)) == 4);
 
-        // Invalid UTF-8 -> legacy path (Tag_String), must not crash.
         HPointer invalid = alloc::allocStringFromUTF8(std::string("\x80\xC2", 2));
         (void)invalid;
         TEST_ASSERT(alloc::getTag(rz(invalid)) == Tag_String);
 
-        // Empty -> embedded constant.
         TEST_ASSERT(alloc::isConstant(alloc::allocStringFromUTF8("")));
     }
     {
-        // Kill switch off -> ASCII stays UTF-16.
         HeapConfig cfg;
         cfg.utf8_strings_enabled = false;
         initAllocator(cfg);
@@ -363,16 +400,21 @@ static void test_ingestion_gate() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// W4/W6.2: conservative widening — a UTF-8 input must yield a UTF-8 result
-// (leaf or view), not decay to a UTF-16 Tag_String, for every arm.
+/// Returns whether `hp` is a String in a UTF-8 form. An embedded constant, the empty String included, is not.
 static bool isU8(HPointer hp) {
     void* o = rz(hp);
     return o != nullptr && StringOps::isUtf8(o);
 }
 
+/// Checks that operations on UTF-8 leaves give a UTF-8 form. An operation that gave UTF-16 could make later operations
+/// on its result work in UTF-16 too.
+///
+/// `toUpper`, `toLower`, `reverse`, `repeat`, `padLeft`, `padRight`, `filter`, `append`, `concat`, `join`, and the
+/// first part that `split` gives are checked for their form and not for their text. The last case is the reverse:
+/// `append` of a UTF-8 and a UTF-16 operand is checked for its text and not for its form.
 static void test_conservative_widening() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
-    HPointer a = makeU8Leaf("Hello, World foo bar baz qux 123");  // 32 ASCII
+    HPointer a = makeU8Leaf("Hello, World foo bar baz qux 123");
     HPointer b = makeU8Leaf("XYZ");
     alloc.getRootSet().addRoot(&a);
     alloc.getRootSet().addRoot(&b);
@@ -387,17 +429,14 @@ static void test_conservative_widening() { G1SyntheticHeapScope g1Synthetic;
                                        rz(a))));
     TEST_ASSERT(isU8(StringOps::append(rz(a), rz(b))));
 
-    // concat of a UTF-8 list stays UTF-8.
     HPointer list = alloc::listFromPointers(std::vector<HPointer>{a, b, a});
     TEST_ASSERT(isU8(StringOps::concat(list)));
 
-    // join of a UTF-8 list with a UTF-8 separator stays UTF-8.
     HPointer sep = makeU8Leaf(", ");
     alloc.getRootSet().addRoot(&sep);
     HPointer list2 = alloc::listFromPointers(std::vector<HPointer>{a, b});
     TEST_ASSERT(isU8(StringOps::join(rz(sep), list2)));
 
-    // split parts stay UTF-8.
     HPointer csv = makeU8Leaf("aaa,bbb,ccc");
     HPointer comma = makeU8Leaf(",");
     alloc.getRootSet().addRoot(&csv);
@@ -407,29 +446,33 @@ static void test_conservative_widening() { G1SyntheticHeapScope g1Synthetic;
     Cons* c = static_cast<Cons*>(cell);
     TEST_ASSERT(StringOps::isUtf8(alloc.resolve(c->head.p)));
 
-    // Mixed operand: append(UTF-8, UTF-16) must still give the right VALUE
-    // (representation may be either — assert value, not form).
     HPointer u16 = makeU16("MID");
     alloc.getRootSet().addRoot(&u16);
     TEST_ASSERT(content(StringOps::append(rz(a), rz(u16))) ==
                 std::string("Hello, World foo bar baz qux 123") + "MID");
 }
 
-// UTF-16 seed elimination (plans/utf16-seed-elimination.md): fromChar, cons,
-// and fromList emit UTF-8 for ASCII content, UTF-16 otherwise.
+/// Checks the String constructors that take Chars: `StringOps::fromChar`, `StringOps::cons` and the kernel's
+/// `fromList`.
+///
+/// - `fromChar` gives a UTF-8 leaf for 'a' and a UTF-16 leaf of 1 unit for U+00E9.
+/// - `cons` of 'a' gives "abc" in a UTF-8 form on a UTF-8 leaf, and as a UTF-16 leaf on a UTF-16 one. `cons` of U+00E9
+///   on a UTF-8 leaf gives a UTF-16 leaf of 3 units.
+/// - `fromList` gives a UTF-8 form for three ASCII Chars, and a UTF-16 leaf when one of two is U+00E9.
+/// - U+1F600 becomes the surrogate pair D83D DE00 in `fromChar` and `fromList`. For `cons` the length, the first unit
+///   and the unit after the pair are checked, and not the second unit. `foldl` and `foldr` over 'a', U+1F600, 'b' call
+///   their function three times, `foldl` with the whole code point, and `filter` can drop it as one Char.
+/// - `append` of a String from `fromChar` to a UTF-8 leaf gives a UTF-8 form with the right text.
 static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
 
-    // fromChar: ASCII -> 1-byte UTF-8 leaf; non-ASCII -> UTF-16 leaf.
     HPointer a = StringOps::fromChar(u'a');
     TEST_ASSERT(alloc::getTag(rz(a)) == Tag_StringUtf8Leaf);
     TEST_ASSERT(content(a) == "a");
-    HPointer e = StringOps::fromChar(0x00E9);  // é
+    HPointer e = StringOps::fromChar(0x00E9);
     TEST_ASSERT(alloc::getTag(rz(e)) == Tag_String);
     TEST_ASSERT(StringOps::length(rz(e)) == 1);
 
-    // cons: ASCII char onto UTF-8 stays UTF-8; onto UTF-16 stays UTF-16;
-    // non-ASCII char widens.
     HPointer base8 = makeU8Leaf("bc");
     alloc.getRootSet().addRoot(&base8);
     HPointer c1 = StringOps::cons(u'a', rz(base8));
@@ -444,7 +487,7 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(alloc::getTag(rz(c3)) == Tag_String);
     TEST_ASSERT(StringOps::length(rz(c3)) == 3);
 
-    // fromList: all-ASCII Char list -> UTF-8 leaf; with non-ASCII -> UTF-16.
+    // The last argument of `alloc::cons` is the slot kind of the head, and 3 is a raw Char.
     {
         HPointer l = alloc::listNil();
         alloc.getRootSet().addRoot(&l);
@@ -466,10 +509,8 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
         TEST_ASSERT(StringOps::charAt(rz(s), 1) == 0x00E9);
     }
 
-    // Astral Chars (a Char is a 32-bit code point): encoded as a surrogate
-    // pair on the way into a String, decoded back to one Char on the way out.
     {
-        HPointer g = StringOps::fromChar(0x1F600u);  // U+1F600 = D83D DE00
+        HPointer g = StringOps::fromChar(0x1F600u);
         alloc.getRootSet().addRoot(&g);
         TEST_ASSERT(alloc::getTag(rz(g)) == Tag_String);
         TEST_ASSERT(StringOps::length(rz(g)) == 2);
@@ -492,7 +533,6 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
         TEST_ASSERT(StringOps::charAt(rz(s), 1) == 0xD83D);
         TEST_ASSERT(StringOps::charAt(rz(s), 2) == 0xDE00);
 
-        // foldl / foldr see three Chars, the emoji as one code point.
         Unboxable n0 = alloc::unboxedInt(0);
         auto count = [](u32, Unboxable acc) { return alloc::unboxedInt(acc.i + 1); };
         TEST_ASSERT(StringOps::foldl(count, n0, rz(s)).i == 3);
@@ -500,7 +540,6 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
         auto sumCp = [](u32 c, Unboxable acc) { return alloc::unboxedInt(acc.i + c); };
         TEST_ASSERT(StringOps::foldl(sumCp, n0, rz(s)).i == 0x61 + 0x1F600 + 0x62);
 
-        // filter keeps the pair together; dropping the emoji leaves "ab".
         HPointer f = StringOps::filter([](u32 c) { return c != 0x1F600u; }, rz(s));
         TEST_ASSERT(content(f) == "ab");
 
@@ -509,8 +548,6 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
         alloc.getRootSet().removeRoot(&g);
     }
 
-    // Seed-poisoning regression: literal ++ fromChar-built ++ literal chain
-    // stays UTF-8 end to end.
     HPointer x = StringOps::fromChar(u'x');
     alloc.getRootSet().addRoot(&x);
     HPointer chain = StringOps::append(rz(base8), rz(x));
@@ -519,16 +556,21 @@ static void test_seed_constructors() { G1SyntheticHeapScope g1Synthetic;
 }
 
 
-// S11c: makeUtf8LeafFromBytes copies a HEAP-resident source (a nursery
-// ByteBuffer payload) before its own allocation can move it. Under the
-// pressure config many of these leaf allocations trigger a minor GC; the test
-// requires that some did relocate the (rooted) source mid-call, so it is not
-// vacuous. A missing snapshot then reads from-space: in an ECO_HEAP_VALIDATE
-// build that memory is poisoned and the content check fails (negative
-// control); a normal build leaves it readable. Lengths straddle the 256-byte
-// C-stack buffer. A varying amount of garbage before each source shifts where
-// the minors fall: with a fixed period every minor can land on the source's
-// allocation and none inside the call.
+/// Checks that `makeUtf8LeafFromBytes` gives the right text when its source is in the nursery and moves during the
+/// call.
+///
+/// The function's own allocation may collect, and that moves the source, so the function must copy the bytes out first.
+/// If it did not, it would read memory that the source has left. An `ECO_HEAP_VALIDATE` build normally overwrites that
+/// memory with bytes that are not ASCII, so there an assertion in the function would fail. In other builds the old
+/// bytes are normally still there, and the fault would not show.
+///
+/// Each of 4,000 rounds makes a Bytes value, roots it, and makes a leaf from the address of its bytes. At least one of
+/// the calls must have moved the source. The lengths include 256 and 257, on either side of the size up to which the
+/// function copies to a buffer on the C stack instead of a vector. For length 1 it normally returns a shared String and
+/// allocates nothing, so those rounds do not test the copy.
+///
+/// Each round first allocates 0 to 12 objects of garbage. Without that variation each collection could fall at the same
+/// point of a round, such as the allocation of the source, and none inside the call.
 static void test_leaf_from_heap_bytes_under_gc() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator(pressureHeapConfig());
     const u32 lens[] = {1, 31, 128, 256, 257};
@@ -551,11 +593,20 @@ static void test_leaf_from_heap_bytes_under_gc() { G1SyntheticHeapScope g1Synthe
 }
 
 
-// S9: compare/equal split into an inline hot path (both UTF-8, both UTF-16
-// leaves) and out-of-line compareSlow/equalSlow. Every pair of forms —
-// UTF-16 leaf, UTF-8 leaf, UTF-8 view, slice, rope, large (>= 8 KiB) — must
-// agree with UTF-16 code-unit order, including prefix-equal pairs around the
-// 8-byte mark and non-ASCII / astral content.
+/// Checks `equal` and the sign of `compare` against `std::u16string`, which also orders by UTF-16 unit, for every
+/// ordered pair of 16 texts in every pair of their constructions.
+///
+/// `equal` and `compare` have separate code for two UTF-8 forms, for two UTF-16 leaves, and for any other pair. The
+/// texts are the empty one, short ones that differ in length or in one unit around 8 units, some with U+00E9 or
+/// U+1F600, and three of about 5,000 units that differ at the end.
+///
+/// The constructions are `allocString`, which gives a large String for the three long texts; for ASCII text, a UTF-8
+/// leaf and a view; `slice` of a longer UTF-16 String; and `append` of two halves. For the empty text the first four
+/// give the Empty constant, and `append` is used only for texts of two units or more. Only the long texts give a real
+/// slice, because a short range is copied. `append` copies in every case, since no half is long enough for a rope. The
+/// tags are not checked.
+///
+/// The Strings are not rooted, so the test depends on no collection running.
 static void test_compare_split_all_forms() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     std::vector<std::u16string> strs = {
@@ -571,17 +622,17 @@ static void test_compare_split_all_forms() { G1SyntheticHeapScope g1Synthetic;
     auto narrow = [](const std::u16string& u) { return std::string(u.begin(), u.end()); };
     auto forms = [&](const std::u16string& u) {
         std::vector<HPointer> out;
-        out.push_back(alloc::allocString(u));                           // UTF-16 leaf / large
+        out.push_back(alloc::allocString(u));
         if (ascii(u)) {
-            out.push_back(makeU8Leaf(narrow(u)));                       // UTF-8 leaf (or widened)
-            out.push_back(makeU8View(narrow(u)));                       // UTF-8 view
+            out.push_back(makeU8Leaf(narrow(u)));
+            out.push_back(makeU8View(narrow(u)));
         }
         {
-            std::u16string padded = u"XY" + u + u"Z";                   // slice of a UTF-16 leaf
+            std::u16string padded = u"XY" + u + u"Z";
             HPointer base = alloc::allocString(padded);
             out.push_back(StringOps::slice(rz(base), 2, 2 + static_cast<i64>(u.size())));
         }
-        if (u.size() >= 2) {                                            // rope: UTF-8 ++ UTF-16
+        if (u.size() >= 2) {
             size_t h = u.size() / 2;
             HPointer l = ascii(u.substr(0, h)) ? makeU8View(narrow(u.substr(0, h)))
                                                 : alloc::allocString(u.substr(0, h));
@@ -606,12 +657,17 @@ static void test_compare_split_all_forms() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(pairs > 1000);
 }
 
-// eco_string_builder_alloc (eco.span.alloc of a u8 String, plans/eco-span-04) returns a String that is
-// already final, a UTF-8 form, which the template then fills through its cursor. Before the fill it must
-// already be what HEAP_032 allows: its blank bytes are 0. The nursery is not zeroed in bulk (per-site
-// zeroing) and is poisoned with 0xD8 under ECO_HEAP_VALIDATE, so the helper must zero them: the nursery is
-// dirtied with 0xFF bytes and collected first, so the Strings land on dirty memory. Large ones are views
-// over a pinned body.
+/// Checks that `eco_string_builder_alloc` with a width of 1 gives a UTF-8 form of the length asked for, with every byte
+/// 0, for five lengths from 1 to 5,000.
+///
+/// The String is a finished object before its caller writes the text, and a UTF-8 form may hold only ASCII, so its
+/// bytes must be ASCII from the start. Nursery memory is not cleared before it is used again by default, so the
+/// function must clear them. To make a missing clear show, each round first fills 2,000 unrooted Bytes values with 0xFF
+/// and calls `collectAtSafepoint`, so that later Strings may land on memory with old contents. The test does not check
+/// that any did.
+///
+/// With the 16 KiB threshold of this heap all five lengths give leaves. The view that a longer String gets is not
+/// tested.
 static void test_builder_alloc_blank_is_ascii() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator(pressureHeapConfig());
     for (int round = 0; round < 4; ++round) {
@@ -633,6 +689,7 @@ static void test_builder_alloc_blank_is_ascii() { G1SyntheticHeapScope g1Synthet
     }
 }
 
+/// Adds the tests of this file to `suite`.
 void registerUtf8StringTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("Utf8String: seed constructors (fromChar/cons/fromList)",
                                 test_seed_constructors));

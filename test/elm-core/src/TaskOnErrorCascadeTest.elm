@@ -25,14 +25,21 @@ import Platform
 import Task exposing (Task)
 
 
+{-| The end of the chain: `Done` carries its sum, or -1 if the chain failed.
+-}
 type Msg
     = Done Int
 
 
+{-| An empty model: the results are only logged.
+-}
 type alias Model =
     {}
 
 
+{-| Builds a task that fails partway and recovers, logging `recovered <step>` and succeeding with
+`step * 10`.
+-}
 segment : Int -> Task String Int
 segment step =
     Task.succeed step
@@ -49,6 +56,8 @@ segment step =
             )
 
 
+{-| Segments 1, 2 and 3 in order, succeeding with the sum of their results, 60.
+-}
 chain : Task String Int
 chain =
     segment 1
@@ -56,6 +65,9 @@ chain =
         |> Task.andThen (\ab -> segment 3 |> Task.map (\c -> ab + c))
 
 
+{-| Returns the message for the result of `chain`, with -1 for a failure, which would show in the
+final log line.
+-}
 handleResult : Result String Int -> Msg
 handleResult r =
     case r of
@@ -66,6 +78,8 @@ handleResult r =
             Done -1
 
 
+{-| Starts the worker by running `chain`.
+-}
 init : () -> ( Model, Cmd Msg )
 init _ =
     ( {}
@@ -73,6 +87,8 @@ init _ =
     )
 
 
+{-| Logs the sum that `chain` ended with.
+-}
 update : Msg -> Model -> ( Model, Cmd Msg )
 update (Done v) model =
     let
@@ -82,6 +98,8 @@ update (Done v) model =
     ( model, Cmd.none )
 
 
+{-| No subscriptions.
+-}
 subscriptions : Model -> Sub Msg
 subscriptions _ =
     Sub.none

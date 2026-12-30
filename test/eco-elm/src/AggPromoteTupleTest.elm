@@ -1,6 +1,7 @@
 module AggPromoteTupleTest exposing (main)
 
-{-| Tuples and single-constructor custom types give the right results when built, destructured, passed to functions, returned, and carried through tail-recursive loops.
+{-| Tuples and single-constructor custom types give the right results when built, destructured,
+passed to functions, returned, and carried through tail-recursive loops.
 
 The program covers, among others:
 
@@ -16,11 +17,17 @@ The program covers, among others:
 
 ## eco
 
-Exercises aggregate promotion and its follow-ons (plans/opt-tier1-aggregate-promotion.md): let-bound tuples and single-constructor values that do not escape become SSA aggregates (`eco.make.tuple2/3`, `eco.make.custom`) instead of heap objects, per REP_AGG_001 in design_docs/invariants.csv. The mixed `( Int, String )` shapes pin the case where one slot is unboxed and one is a boxed pointer.
+Exercises the passes that avoid allocating such values. `aggPromote` in `Compiler.Config` keeps
+let-bound values that do not escape in SSA aggregates, and lets a tail-recursive function carry the
+fields of a parameter in separate loop variables. `sretResults` and `psplitParams` give a function a
+worker that returns, or takes, the fields separately (the `$sret` and `$psplit` workers).
 
-The helpers cover each promotion route: loop-local and loop-carried values in tail-recursive functions (scalar-split loop variables, compiler/src/Compiler/GenerateMlir/TailRec.elm); pair-returning functions that gain a `$sret` worker and pair-consuming functions that gain a `$psplit` worker (compiler/src/Compiler/GenerateMlir/Expr.elm); the selection fixpoint that admits forwarding chains; and inline constructor calls. Helpers marked NEGATIVE in their docstrings must stay on the heap path (the value escapes, is returned or is used whole).
-
-The flags in compiler/src/Builder/Eco/Config.elm (`aggPromote`, `sretResults`, ...) change only the encoding, so every CHECK line must print the same with promotion on or off.
+A mistake in one of these passes could mix up fields or treat a raw `Int` as a pointer, so there are
+tuples and constructors with one raw and one boxed field. Other helpers pass a pair along a chain of
+functions (`chainOuter`, `midPair`) or build a constructor directly in a call (`tailTrack`). Some
+helpers have shapes that do not fit a worker: `wholeSink` uses its pair as a list element, and
+`pairId` returns the pair it was given and not one it builds. The checks compare results only and do
+not show which route a helper took. The results must be the same with the settings on or off.
 
 -}
 
@@ -125,6 +132,9 @@ nextId n =
     ( "id" ++ String.fromInt n, n + 1 )
 
 
+{-| Returns the identifiers for `k` and `k + 1` and then the number `k + 2`, from two calls of
+`nextId`.
+-}
 genIds : Int -> String
 genIds k =
     let
@@ -150,6 +160,8 @@ splitSign n =
             ( n, n * 2 )
 
 
+{-| Returns the sum of the pair from `splitSign`.
+-}
 sumSplit : Int -> Int
 sumSplit n =
     let
@@ -184,6 +196,8 @@ tailAccPair n cnt total =
             tailAccPair (n - 1) (cnt + 1) (total + n)
 
 
+{-| Returns the two parts of the pair from `tailAccPair n 0 0`, joined by `:`.
+-}
 useTailAccPair : Int -> String
 useTailAccPair n =
     let
@@ -208,6 +222,8 @@ tailBoth n p =
                     tailBoth (n - 1) ( a + 1, b + 1 )
 
 
+{-| Returns the sum of the pair from `tailBoth`, started at `( 1, 2 )`.
+-}
 useTailBoth : Int -> Int
 useTailBoth n =
     let
@@ -226,6 +242,8 @@ pairMag p =
             x * x + y * y
 
 
+{-| Returns `pairMag` of a pair built in the call.
+-}
 usePairMag : Int -> Int
 usePairMag n =
     pairMag ( n, n + 1 )
@@ -249,6 +267,8 @@ pairId p =
     p
 
 
+{-| Returns the sum of a pair that has been through `pairId`.
+-}
 usePairId : Int -> Int
 usePairId n =
     let
@@ -269,6 +289,8 @@ pairBoth p q =
                     px * qx + py * qy
 
 
+{-| Returns `pairBoth` of a pair built in the call and the pair it is given.
+-}
 useBothPartial : Int -> ( Int, Int ) -> Int
 useBothPartial k q =
     pairBoth ( k, k ) q
@@ -281,6 +303,8 @@ chainOuter p =
     pairMag p + 1
 
 
+{-| Returns `chainOuter` of a pair built in the call.
+-}
 useChain : Int -> Int
 useChain n =
     chainOuter ( n, n + 2 )
@@ -293,6 +317,8 @@ pairFromSret n =
     ( n * 3, n + 4 )
 
 
+{-| Returns the product of the two parts of a pair.
+-}
 pairDot : ( Int, Int ) -> Int
 pairDot p =
     case p of
@@ -300,6 +326,8 @@ pairDot p =
             x * y
 
 
+{-| Returns `pairDot` of the pair from `pairFromSret`, bound in a `let`.
+-}
 useSretBinder : Int -> Int
 useSretBinder n =
     let
@@ -317,11 +345,15 @@ wholeSink p =
     List.length [ p ] + Tuple.first p
 
 
+{-| Passes its pair on to `wholeSink`, which needs the pair itself.
+-}
 fwdWhole : ( Int, Int ) -> Int
 fwdWhole p =
     wholeSink p
 
 
+{-| Returns `fwdWhole` of a pair built in the call.
+-}
 useFwdWhole : Int -> Int
 useFwdWhole n =
     fwdWhole ( n, n * 5 )
@@ -334,6 +366,8 @@ midPair n =
     pairFromSret (n + 1)
 
 
+{-| Returns ten times the first part of the pair from `midPair`, plus the second.
+-}
 useFresh : Int -> Int
 useFresh n =
     let
@@ -356,6 +390,8 @@ mixedPair n =
             pairFromSret n
 
 
+{-| Returns the sum of the pair from `mixedPair`.
+-}
 useMixed : Int -> Int
 useMixed n =
     let
@@ -372,6 +408,8 @@ viaId n =
     pairId ( n, n )
 
 
+{-| Returns the sum of the pair from `viaId`.
+-}
 useViaId : Int -> Int
 useViaId n =
     let
@@ -390,11 +428,15 @@ stSum s =
             a + b + c
 
 
+{-| Returns `stSum` of a `State` built in the call.
+-}
 useStSum : Int -> Int
 useStSum n =
     stSum (St n (n + 1) (n + 2))
 
 
+{-| Three `Int`s.
+-}
 type State
     = St Int Int Int
 
@@ -417,6 +459,8 @@ tailState n s =
                 tailState (n - 1) s2
 
 
+{-| An `Int` and a `String`, one stored raw and one boxed.
+-}
 type Track
     = Tk Int String
 
@@ -451,14 +495,20 @@ tailPeek n p =
         tailPeek (n - 1) q
 
 
+{-| Two `Int`s.
+-}
 type IntPair
     = MkIntPair Int Int
 
 
+{-| An `Int` and a `String`, one stored raw and one boxed.
+-}
 type Labeled
     = MkLabeled Int String
 
 
+{-| A single `Int`.
+-}
 type Wrapped
     = Wrap Int
 
@@ -504,6 +554,8 @@ ctorWrapped n =
             inner
 
 
+{-| Returns the sum of the two fields of an `IntPair`.
+-}
 sumIntPair : IntPair -> Int
 sumIntPair p =
     case p of
@@ -566,6 +618,8 @@ caseMixed n s =
             String.fromInt num ++ "/" ++ str
 
 
+{-| Returns `a * 2 + b * 3`, destructuring a let-bound tuple with a `let` pattern.
+-}
 promotablePrims : Int -> Int -> Int
 promotablePrims a b =
     let
@@ -578,6 +632,8 @@ promotablePrims a b =
     x + y
 
 
+{-| Returns `n` and `s` as text, through a let-bound tuple of the two.
+-}
 promotableMixed : Int -> String -> String
 promotableMixed n s =
     let
@@ -590,6 +646,8 @@ promotableMixed n s =
     "n=" ++ String.fromInt num ++ ":" ++ str
 
 
+{-| Returns its arguments as text, through a let-bound tuple of the three.
+-}
 promotableTriple : Int -> Float -> String -> String
 promotableTriple i f s =
     let
@@ -631,6 +689,8 @@ escapingTuple n =
     t
 
 
+{-| Returns the sum of the pair from `escapingTuple`.
+-}
 useEscaping : Int -> Int
 useEscaping n =
     case escapingTuple n of
@@ -647,6 +707,8 @@ sumPair p =
             a + b
 
 
+{-| Returns `n * 3`, passing a let-bound tuple to `sumPair`.
+-}
 passedTuple : Int -> Int
 passedTuple n =
     let

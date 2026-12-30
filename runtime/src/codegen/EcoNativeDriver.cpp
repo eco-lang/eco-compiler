@@ -1,16 +1,22 @@
 //===- EcoNativeDriver.cpp - MLIR-to-native library implementation -------===//
 //
-// `pipelineFromMlirModule` takes one of two routes once the Eco pipeline has
-// run. When the output may be split and `mlirSplitPartitionCount` asks for
-// more than one partition, the MLIR module is handed to `lowerMlirSplit`,
-// which partitions, translates and lowers it on worker threads. Otherwise the
-// whole module is translated to LLVM IR here, the MLIR operations are freed,
-// and `runEcoBackend` lowers the LLVM module, splitting it itself if its own
-// policy says so. Unless the output is a `.o` file, the result is then
-// passed to `linkExecutable`.
+// There are two routes from MLIR to object files, and `pipelineFromMlirModule` chooses between
+// them once the Eco pipeline has run. If the output may be partitioned and
+// `mlirSplitPartitionCount` asks for more than one partition, `lowerMlirSplit` cuts up the MLIR
+// module and translates and lowers the partitions on worker threads. Otherwise the whole module
+// is translated to LLVM IR here and goes to `runEcoBackend`, which may still split an
+// executable as LLVM IR.
 //
-// Most of this file is `linkExecutable`: a link line built argument by
-// argument for each platform and, on Linux, for each link profile.
+// Most of this file builds linker command lines, separately for each platform. On Linux the
+// line also depends on the *link profile*, which is the choice of C library, linker and kind of
+// output that the inputs and flags must agree with.
+//
+// Several of the flags are there for two things that a linker may otherwise leave out. One is the
+// stack map section (`.llvm_stackmaps` in ELF), which nothing in the link refers to and from which
+// the collector finds the roots on the stack. The other is archive members that no ordinary
+// reference makes the linker take.
+//
+// The end of the file defines the two functions of `EcoNativeAPI.h` that build native output.
 //
 //===----------------------------------------------------------------------===//
 
@@ -63,6 +69,7 @@
 #include "EcoBackend.h"
 #include "dialect/EcoDialect.h"
 #include "EcoPipeline.h"
+#include "EcoProgramModule.h"
 #include "EcoSplit.h"
 #include "LoweringStats.h"
 #include "Passes.h"
@@ -79,57 +86,55 @@ void linkEcoGCStrategy();
 
 namespace {
 
-/**
- * A static object whose constructor calls `linkEcoGCStrategy`, so that a
- * binary linking this library also links the translation unit that defines
- * the Eco GC strategy.
- */
+/// An object whose constructor calls `eco::linkEcoGCStrategy`, so that a program linking this
+/// file from a static library also links the file that registers Eco's GC strategy with LLVM.
 struct EcoGCStrategyLibLinker {
+    /// Calls `eco::linkEcoGCStrategy`.
     EcoGCStrategyLibLinker() { eco::linkEcoGCStrategy(); }
 } ecoGCStrategyLibLinker;
 
 using namespace mlir;
 
-// Parses the buffer in `sourceMgr` as an MLIR module in `context`, or prints
-// an error and returns null.
+/// Loads the program in the main buffer of `sourceMgr` as a verified module in `context`, which
+/// must outlive it. Prints an error and returns null on failure.
 OwningOpRef<ModuleOp> loadMLIRFromSourceMgr(MLIRContext &context,
                                              llvm::SourceMgr &sourceMgr) {
-    auto module = parseSourceFile<ModuleOp>(sourceMgr, &context);
+    auto module = eco::loadProgramModule(sourceMgr, &context);
     if (!module)
         llvm::errs() << "Error: Failed to parse MLIR\n";
     return module;
 }
 
-// Runs the Eco-to-LLVM-dialect pass pipeline on `module` in place, and
-// returns 0 on success or 1 on failure. `capClosedWorld` makes the pipeline
-// treat the module as a closed world rooted at `main` and
-// `__eco_init_globals`, and asks for MLIR reachability.
+/// Lowers `module` in place from the Eco dialect to the LLVM dialect. Returns 0 on success and
+/// 1 on failure. `stats` may be null.
+///
+/// `capClosedWorld` says that only `main` and `__eco_init_globals` are used from outside the
+/// module, so that what they cannot reach may be erased. It must equal the
+/// `EcoBackendJob::capClosedWorld` that the module is later lowered with.
 int runPipeline(ModuleOp module, eco::LoweringStats *stats,
                 bool capClosedWorld) {
-    // applyPassManagerCLOptions is not called: the pass-manager command-line
-    // options are not registered in every program that links this library.
-    //
-    // Capacity hoisting and reachability are rooted at the two symbols the
-    // standalone entry point calls. capClosedWorld must equal
-    // EcoBackendJob::capClosedWorld in pipelineFromMlirModule.
+    // The last argument of `runEcoToLLVMPipeline`, which applies MLIR's pass-manager
+    // command-line options, is left false: those options are not registered in every program
+    // that links this library.
     eco::EcoPipelineOptions pipeOpts;
-    if (capClosedWorld)
+    if (capClosedWorld) {
         pipeOpts = eco::closedWorldPipelineOptions();
+        pipeOpts.memory = eco::MemoryPasses::forExecutable();
+    }
     if (failed(eco::runEcoToLLVMPipeline(module, pipeOpts, stats)))
         return 1;
     return 0;
 }
 
-// Translates `module` to an LLVM module in `llvmContext` and renames its
-// `main` to `eco_main`, or prints an error and returns null.
+/// Translates `module` to an LLVM module in `llvmContext`, which must outlive the result, and
+/// renames its `main` to `eco_main`. Prints an error and returns null on failure.
 std::unique_ptr<llvm::Module>
 translateToLLVMIR(ModuleOp module, llvm::LLVMContext &llvmContext) {
     registerBuiltinDialectTranslation(*module->getContext());
     registerLLVMDialectTranslation(*module->getContext());
 
-    // Release: skip the whole-module LLVM verifier on the translation output
-    // (its cost grows with the module; the MLIR pipeline already validated
-    // the input). Validation builds keep it.
+    // LLVM's verifier over the whole module costs time that grows with the program, so only
+    // validation builds run it.
 #ifdef ECO_LOWERING_VALIDATION
     constexpr bool kDisableLLVMVerify = false;
 #else
@@ -142,33 +147,31 @@ translateToLLVMIR(ModuleOp module, llvm::LLVMContext &llvmContext) {
         return nullptr;
     }
 
-    // Rename the module's `main` to `eco_main`, for every output kind, so it
-    // does not collide with a C `main()` linked in beside it.
+    // In an executable, C's `main` comes from the entry library, so the program's own needs
+    // another name. The rename is made for every kind of output.
     if (auto *mainFn = llvmModule->getFunction("main"))
         mainFn->setName("eco_main");
 
     return llvmModule;
 }
 
-// Returns whether `path` ends with `suffix`, compared case-sensitively. The
-// output kind is chosen with it: `.o`, `.so` and `.node`.
+/// Returns whether `path` ends with `suffix`, compared case-sensitively.
 bool pathEndsWith(const std::string &path, const char *suffix) {
     size_t n = std::strlen(suffix);
     return path.size() >= n &&
            path.compare(path.size() - n, n, suffix) == 0;
 }
 
-// Lowers the parsed `module` and links it at `outputPath`, as
-// `compileMlirFileToExecutable` describes, and returns 0 or 1. Takes
-// ownership of `module` and frees it before returning; its MLIRContext must
-// outlive the call.
+/// Lowers `module` and writes the kind of output that the extension of `outputPath` asks for.
+/// Returns 0 on success and 1 on failure.
+///
+/// The MLIRContext of `module` must outlive the call. The module itself is freed before the
+/// linker runs.
 int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
                            const std::string &outputPath,
                            const eco::EcoNativeOptions &opts) {
 #ifdef ECO_LOWERING_VALIDATION
-    // Redundant in release: the module was already verified when parsed
-    // (compileMlirFileToExecutable / compileMlirBytesToExecutable). Kept in
-    // validation builds only.
+    // The module was already verified when it was loaded, so only validation builds repeat it.
     if (failed(verify(*module))) {
         llvm::errs() << "Error: Module verification failed\n";
         return 1;
@@ -187,10 +190,8 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
             return 1;
     }
 
-    // EcoSplit: partition in MLIR and translate and lower every
-    // partition in parallel. Executables are split-eligible, and so are
-    // objects where `eco::relocatableLink` exists (outside Windows): their
-    // partitions are joined into the one object asked for, as eco-boot does.
+    // The first route: partition in MLIR. An object file is eligible where its partitions can
+    // be joined again into the one file asked for.
     {
         const bool objOnly = pathEndsWith(outputPath, ".o");
         const bool shared = pathEndsWith(outputPath, ".so") ||
@@ -265,8 +266,9 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
 
     llvm::LLVMContext llvmContext;
     std::unique_ptr<llvm::Module> llvmModule;
-    // Under ECO_REACH_VALIDATE, the MLIR address-taken set, checked against
-    // the LLVM module once reachability is finished.
+    // When `ECO_REACH_VALIDATE` asks for the check: which functions have their address taken
+    // according to MLIR. For an executable whose unreachable code was removed in MLIR, this is
+    // compared with LLVM's answer below.
     llvm::StringMap<bool> reachTaken;
     {
         std::unique_ptr<eco::LoweringStats::Scope> scope;
@@ -280,20 +282,18 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
             return 1;
     }
 
-    // Nothing below reads MLIR, so the module's operations, most of the MLIR
-    // memory, are freed before the backend runs. The MLIRContext and the
-    // source buffer belong to the caller and stay alive until it returns.
+    // Nothing below reads MLIR, so the operations are freed before the backend runs. The
+    // MLIRContext and the source buffer belong to the caller.
     module = nullptr;
 
     const bool emitObjOnly = pathEndsWith(outputPath, ".o");
     const bool sharedLib = pathEndsWith(outputPath, ".so") ||
                            pathEndsWith(outputPath, ".node");
 
-    // Bake the root module name into the program as `__eco_root_module`.
-    // The N-API addon declares it as a weak extern and uses it to name the
-    // `Elm.<RootModule>` export; without it the addon falls back to "Main".
-    // Shared libraries only: an executable never reads it, and MLIR
-    // reachability cannot see a global created here.
+    // The Node.js addon code declares `__eco_root_module` as a weak symbol and names its
+    // `Elm.<RootModule>` export after it, or `Main` without it. Only a shared library gets the
+    // symbol: an executable has no use for it, and any reachability pass over the MLIR has already
+    // run without seeing it.
     if (!opts.rootModule.empty() && sharedLib) {
         auto *init = llvm::ConstantDataArray::getString(
             llvmContext, opts.rootModule, /*AddNull=*/true);
@@ -317,12 +317,10 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
             return 1;
     }
 
-    // Executable output only: drop what main and the global initializer cannot
-    // reach. When MLIR reachability already did it,
-    // finishReachability only clears what translation left behind; otherwise
-    // internalizeAndDCEForExecutable does it on the LLVM module. Object files
-    // and shared libraries keep every symbol, as other code links against
-    // them.
+    // An executable drops what `main` and the global initializer cannot reach. When a pass has
+    // already done that in MLIR, all that is left is to clear what the translation left behind.
+    // In an object file or a shared library, code outside the module may use any symbol, so this
+    // step is skipped.
     if (!emitObjOnly && !sharedLib && eco::hasReachabilityStamp(*llvmModule)) {
         std::unique_ptr<eco::LoweringStats::Scope> scope;
         if (opts.stats)
@@ -347,8 +345,8 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         eco::internalizeAndDCEForExecutable(*llvmModule);
     }
 
-    // Emit to a temp object file, then link — except for object-only
-    // output, where the backend writes the object straight to the target.
+    // An object file is written straight to `outputPath`. For anything else the backend writes a
+    // temporary one, and more of them if it splits the module.
     std::string objFile;
     if (emitObjOnly) {
         objFile = outputPath;
@@ -363,8 +361,8 @@ int pipelineFromMlirModule(OwningOpRef<ModuleOp> module,
         objFile = std::string(tempObjPath);
     }
 
-    // The backend decides the partition count; the job only says whether the
-    // output is eligible and what was requested.
+    // The second route may still split an executable, and the backend decides that. Nothing
+    // here would join the parts of an object file, so that is not eligible.
     eco::EcoBackendResult backendResult;
     {
         std::unique_ptr<eco::LoweringStats::Scope> scope;
@@ -442,8 +440,8 @@ int compileMlirFileToExecutable(const std::string &mlirPath,
 
     MLIRContext context(registry);
 #if defined(_WIN32)
-    // Win64: avoid MLIRContext's default worker thread pool — its parked
-    // threads deadlock /MT CRT teardown at process exit.
+    // On Windows the context runs without a thread pool. As a consequence `mlirSplitPartitionCount`
+    // returns 1, so the module is never split in MLIR there.
     context.disableMultithreading();
 #endif
     eco::loadRequiredDialects(context);
@@ -483,8 +481,7 @@ int compileMlirBytesToExecutable(const char *mlirBytes, size_t mlirLen,
 
     MLIRContext context(registry);
 #if defined(_WIN32)
-    // Win64: avoid MLIRContext's default worker thread pool — its parked
-    // threads deadlock /MT CRT teardown at process exit.
+    // As in `compileMlirFileToExecutable`, there is no thread pool on Windows.
     context.disableMultithreading();
 #endif
     eco::loadRequiredDialects(context);
@@ -512,10 +509,8 @@ int compileMlirBytesToExecutable(const char *mlirBytes, size_t mlirLen,
 }
 
 #if defined(__APPLE__)
-// Runs `/usr/bin/xcrun` with `xcrunArgs` and returns its standard output with
-// trailing whitespace trimmed, or "" if it fails. Its standard error is
-// discarded. /usr/bin/xcrun ships with macOS itself; it fails when neither
-// Xcode nor the Command Line Tools is installed.
+/// Runs `/usr/bin/xcrun` with `xcrunArgs` and returns its standard output without trailing
+/// whitespace, or an empty string on any failure. What it writes to standard error is discarded.
 static std::string runXcrun(llvm::ArrayRef<llvm::StringRef> xcrunArgs) {
     llvm::SmallString<128> outPath;
     if (llvm::sys::fs::createTemporaryFile("eco-xcrun", "txt", outPath))
@@ -524,8 +519,8 @@ static std::string runXcrun(llvm::ArrayRef<llvm::StringRef> xcrunArgs) {
 
     llvm::SmallVector<llvm::StringRef> args{"/usr/bin/xcrun"};
     args.append(xcrunArgs.begin(), xcrunArgs.end());
-    // Empty redirect = /dev/null: keep xcrun's own diagnostics off the
-    // user's terminal; linkExecutableDarwin prints a clearer one.
+    // An empty redirect is the null device. The caller reports a missing tool more clearly than
+    // xcrun's own message would.
     std::optional<llvm::StringRef> redirects[] = {llvm::StringRef(""),
                                                    llvm::StringRef(outPath),
                                                    llvm::StringRef("")};
@@ -539,19 +534,19 @@ static std::string runXcrun(llvm::ArrayRef<llvm::StringRef> xcrunArgs) {
     return (*buf)->getBuffer().rtrim().str();
 }
 
-/**
- * The Apple link driver and SDK path, found at link time rather than at
- * configure time, so that an installed bundle works with whatever Xcode or
- * Command Line Tools the machine has. An empty field means it was not found.
- */
+/// The clang driver and the SDK path for linking on macOS. An empty member means that it was
+/// not found.
+///
+/// They are looked up when a link needs them, not when eco is built, so that an installed eco
+/// works with the Xcode or Command Line Tools of the machine it is on.
 struct DarwinToolchain {
     std::string clang;
     std::string sdkRoot;
 };
 
-// Returns the Darwin toolchain, looked up through xcrun on the first call
-// and reused for the life of the process. A non-empty `$SDKROOT` overrides
-// the SDK path, as it does for Apple's own tools.
+/// Returns the macOS toolchain, which is looked up through xcrun on the first call and kept for
+/// the life of the process, a failed lookup included. A non-empty environment variable
+/// `SDKROOT` overrides the SDK path. The reference is always valid.
 static const DarwinToolchain &darwinToolchain() {
     static const DarwinToolchain tc = [] {
         DarwinToolchain t;
@@ -566,17 +561,13 @@ static const DarwinToolchain &darwinToolchain() {
     return tc;
 }
 
-// Links `objectFiles` into a Mach-O executable at `outputPath` with clang as
-// the link driver, and returns 0 or 1. A shared library is refused.
-//
-// clang is used because it knows the crt and SDK details. ld64 is much more
-// integrated than ld.bfd/lld for Mach-O — Apple ships no crt objects (the
-// dynamic loader does startup), and libSystem/libc++/libcurl/libz are
-// SDK .tbd stubs that the SDK path locates. ld64 also ad-hoc-signs arm64
-// outputs automatically, so no codesign step is needed.
-//
-// Stackmaps: ld64 keeps unreferenced sections by default and -dead_strip is
-// never passed, so the __LLVM_STACKMAPS,__llvm_stackmaps section survives.
+/// Links `objectFiles` into a Mach-O executable at `outputPath`, with clang as the link driver.
+/// Returns 0 on success and 1 on failure. A shared library is refused.
+///
+/// Going through clang leaves the startup code and the lookup of system libraries in the SDK to
+/// it. There is no code-signing step, because the linker signs arm64 output itself.
+/// `-dead_strip` must not be added: without it the linker keeps the stack map section, which
+/// nothing refers to.
 static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
                                 const std::string &outputPath,
                                 const EcoNativeOptions &opts,
@@ -608,11 +599,9 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     llvm::SmallVector<llvm::StringRef> args;
     args.push_back(tc.clang);
 
-    // SDK + arch. -isysroot tells clang where to find libSystem/libc++/
-    // libcurl/libz .tbd stubs; -arch is set explicitly so the link is
-    // robust under Rosetta / cross-arch scenarios. The minimum macOS version
-    // matches the one stamped into the objects (createEcoTargetMachine) and
-    // into the runtime archives (CMAKE_OSX_DEPLOYMENT_TARGET).
+    // `-arch` is given explicitly so that the link does not depend on the architecture clang
+    // itself runs as. The minimum macOS version is the one that `createEcoTargetMachine` puts
+    // in the objects and that the runtime archives are built for.
     args.push_back("-isysroot");
     args.push_back(tc.sdkRoot);
     args.push_back("-arch");
@@ -625,11 +614,10 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     for (const auto &o : objectFiles)
         args.push_back(o);
 
-    // ld64 pulls an archive member only when an already-loaded object refers
-    // to one of its defined symbols. main() in eco_entry.cpp has no such
-    // referrer (the .o is the user's program), so -force_load is required.
-    // Similarly EcoKernel_Utils carries the Order LT/EQ/GT singletons that
-    // user code may reference indirectly through Basics.compare.
+    // A linker takes a member from an archive only when something already loaded refers to a symbol
+    // it defines. `-force_load` takes every member. The entry library needs it because no object
+    // refers to `main()`, and ElmKernel_Utils gets it because the kernels' GC root hook refers to
+    // one of its functions only weakly, which may not be enough for the linker to take the member.
     auto forceLoad = [&](const eco::config::RuntimeFile &f) {
         args.push_back(
             push(std::string("-Wl,-force_load,") + resolveFile(f)));
@@ -656,32 +644,22 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
     for (const auto &lib : eco::config::ecoExperimentalLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
-    // elm-explorations kernels (ElmExplorations_*) after the experimental archives; they call
-    // ElmKernel_* archives listed earlier, which this linker rescans.
+    // The elm-explorations kernels call the ElmKernel archives listed earlier, so the link
+    // relies on the linker searching those again.
     for (const auto &lib : eco::config::elmExplorationsLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
-    // eco/test's kernels (EcoTest_*, the eco-test worker) last; they call the eco/system archives above.
+    // eco/test's kernels call the eco/system archives above.
     for (const auto &lib : eco::config::ecoTestLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
 
-    // libzip + OpenSSL (libssl, libcrypto) — not in the macOS SDK. libzip
-    // is vendored statically via FetchContent. OpenSSL is brew's openssl@3
-    // keg statics: required because (a) the vendored libzip's configure pulls in
-    // zip_crypto_openssl.c on a brew-equipped host even with
-    // ENABLE_OPENSSL=OFF (auto-detect fallback), and (b) Http.cpp's
-    // SHA1-hashing of downloaded zips uses <openssl/sha.h>.
-    //
-    // Order matters: libzip first (drags in EVP_* refs), then libssl,
-    // then libcrypto (the EVP_* symbols live in libcrypto).
+    // These are not in the macOS SDK. libzip can refer to OpenSSL, and libssl refers to libcrypto.
     args.push_back(push(resolveFile(eco::config::darwinLibzipA)));
     args.push_back(push(resolveFile(eco::config::darwinLibsslA)));
     args.push_back(push(resolveFile(eco::config::darwinLibcryptoA)));
 
-    // System libs from the SDK. Clang's driver always links libSystem
-    // (libc / pthread / libm / dlsym all live there); we just need to
-    // ask explicitly for the higher-level pieces.
+    // clang links libSystem, which holds the C library, without being asked.
     args.push_back("-lc++");
     args.push_back("-lcurl");
     args.push_back("-lz");
@@ -715,15 +693,13 @@ static int linkExecutableDarwin(const std::vector<std::string> &objectFiles,
 #endif // __APPLE__
 
 #if defined(_WIN32)
-// Links `objectFiles` into a PE executable at `outputPath` with clang-cl
-// driving lld-link, and returns 0 or 1. A shared library is refused. The
-// linker's output is captured in a temporary file and then copied to
-// standard error.
-//
-// clang-cl is used so that it finds the VS Build Tools and the Windows SDK.
-// The library set: the static MSVC CRT (/MT), the project libraries, the
-// vendored libcurl (schannel TLS), libzip and zlib, and the Windows SDK
-// import libraries. No OpenSSL.
+/// Links `objectFiles` into a PE executable at `outputPath`, with clang-cl as the link driver.
+/// Returns 0 on success and 1 on failure. A shared library is refused.
+///
+/// clang-cl must be on PATH. It is used because it finds the Visual Studio Build Tools and the
+/// Windows SDK. The C runtime is the static one (`/MT`). What the linker prints is collected in a
+/// temporary file and copied to standard error when it has finished. If that file cannot be
+/// created, the linker writes to this process's streams directly.
 static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
                                  const std::string& outputPath,
                                  const eco::EcoNativeOptions& opts,
@@ -742,7 +718,7 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
         return resolvedStrings.back();
     };
 
-    // ExecuteAndWait needs an absolute path, which findProgramByName gives.
+    // `ExecuteAndWait` does not search PATH.
     llvm::ErrorOr<std::string> clangCl = llvm::sys::findProgramByName("clang-cl");
     if (!clangCl) {
         llvm::errs()
@@ -755,28 +731,22 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
     llvm::SmallVector<llvm::StringRef> args;
     args.push_back(*clangCl);
     args.push_back("/nologo");
-    args.push_back("/MT");              // Link the static MSVC CRT.
+    args.push_back("/MT");              // The static C runtime.
     args.push_back("/EHsc");
     args.push_back(push(std::string("/Fe:") + outputPath));
     for (const auto &o : objectFiles)
         args.push_back(o);
 
-    // /link separates clang-cl driver args (above) from linker args
-    // (below). Every arg after this point is forwarded to lld-link
-    // verbatim — including /WHOLEARCHIVE: which is a linker flag only.
+    // Everything after `/link` goes to the linker that clang-cl runs.
     args.push_back("/link");
     args.push_back("/SUBSYSTEM:CONSOLE");
-    // /INCREMENTAL:NO is critical: with incremental linking, lld-link emits
-    // a 5-byte e9-jmp thunk table at the start of .text for address-taken
-    // functions, and the stackmap section's recorded fnAddresses then point
-    // at the thunk slot instead of the real function entry. The whole
-    // stackmap-driven GC root scan would mis-locate every frame.
+    // An incremental link can send address-taken functions through a table of jumps. The function
+    // addresses in the stack map section would then be those of table entries, and the collector
+    // would look up every frame in the wrong place.
     args.push_back("/INCREMENTAL:NO");
 
-    // /WHOLEARCHIVE:<lib> is the MSVC-side equivalent of `-Wl,--whole-archive`
-    // / `-Wl,-force_load,...` — pulls every member regardless of whether an
-    // already-loaded object references one of its defined symbols. Same
-    // targets as the POSIX and Darwin profiles.
+    // `/WHOLEARCHIVE` takes every member of an archive, as `-force_load` does on macOS, and for
+    // the same two archives.
     auto wholeArchive = [&](const eco::config::RuntimeFile &f) {
         args.push_back(push(std::string("/WHOLEARCHIVE:") + resolveFile(f)));
     };
@@ -801,27 +771,23 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
     for (const auto &lib : eco::config::ecoExperimentalLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
-    // elm-explorations kernels (ElmExplorations_*) after the experimental archives; they call
-    // ElmKernel_* archives listed earlier, which this linker rescans.
+    // The elm-explorations kernels call the ElmKernel archives listed earlier, so the link
+    // relies on the linker searching those again.
     for (const auto &lib : eco::config::elmExplorationsLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
-    // eco/test's kernels (EcoTest_*, the eco-test worker) last; they call the eco/system archives above.
+    // eco/test's kernels call the eco/system archives above.
     for (const auto &lib : eco::config::ecoTestLibs()) {
         args.push_back(push(resolveFile(lib)));
     }
 
-    // Vendored statics — libcurl (with schannel TLS), libzip (archive
-    // extraction), zlib (curl + libzip dep). Their absolute paths are
-    // baked into EcoBootConfig.h's windows* RuntimeFile entries.
+    // The vendored static libraries. libcurl and libzip both use zlib.
     args.push_back(push(resolveFile(eco::config::windowsLibcurlA)));
     args.push_back(push(resolveFile(eco::config::windowsLibzipA)));
     args.push_back(push(resolveFile(eco::config::windowsZlibA)));
 
-    // Windows SDK import libs. kernel32 is implicit but listed for symmetry;
-    // ws2_32 / crypt32 / bcrypt / secur32 are pulled by curl's schannel TLS
-    // backend and our BCrypt SHA-1 wrapper (Http.cpp). user32 is needed by
-    // some MLIR/LLVM diagnostic paths under verbose modes.
+    // Import libraries of the Windows SDK, for the runtime and for curl's TLS, which uses the
+    // Windows implementation (schannel).
     args.push_back("kernel32.lib");
     args.push_back("user32.lib");
     args.push_back("ws2_32.lib");
@@ -838,13 +804,10 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
     }
 
     std::string errMsg;
-    // With default redirects the link child inherits this process's stdout
-    // and stderr. When those are a build tool's pipe, a link descendant can
-    // keep an inherited copy of the handle open after this process exits, so
-    // the build tool never sees end of file and hangs. Redirect the link
-    // child's stdin to null and stdout+stderr to a temp file: the link subtree
-    // then inherits the file handle, never the build pipe. The captured output
-    // is dumped afterwards so linker diagnostics still reach the log.
+    // By default the linker would inherit this process's standard output and error. If those are a
+    // build tool's pipe, a process that the linker started can keep its copy of the pipe open after
+    // this one exits, and the build tool then waits for an end of file that does not come. So the
+    // output goes to a temporary file, if one can be created.
     llvm::SmallString<256> linkLog;
     bool haveLog =
         !llvm::sys::fs::createTemporaryFile("eco-link", "log", linkLog);
@@ -855,11 +818,11 @@ static int linkExecutableWindows(const std::vector<std::string>& objectFiles,
                      << "\n";
     }
     std::optional<llvm::StringRef> redirects[3] = {
-        llvm::StringRef(""),  // stdin  <- /dev/null (linker reads no stdin)
+        llvm::StringRef(""),  // Standard input: the null device.
         haveLog ? std::optional<llvm::StringRef>(llvm::StringRef(linkLog))
-                : std::nullopt,  // stdout -> temp file (NOT the inherited pipe)
+                : std::nullopt,  // Standard output.
         haveLog ? std::optional<llvm::StringRef>(llvm::StringRef(linkLog))
-                : std::nullopt,  // stderr -> same temp file
+                : std::nullopt,  // Standard error, to the same file.
     };
     int rc = llvm::sys::ExecuteAndWait(*clangCl, args,
                                        /*env=*/std::nullopt,
@@ -904,57 +867,30 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
 #if defined(_WIN32)
     return linkExecutableWindows(objectFiles, outputPath, opts, sharedLib);
 #elif defined(__APPLE__)
-    // Darwin profile: clang-driver Mach-O link (see linkExecutableDarwin
-    // above). The Linux body below is entirely glibc/musl/lld-specific and
-    // is dead code on Darwin — keep it gated behind the #else so the
-    // generated EcoBootConfig.h's stubbed Linux fields (libgccA = "", crt
-    // paths = "", systemLinker = "" on Apple) don't reach the link line.
     return linkExecutableDarwin(objectFiles, outputPath, opts, sharedLib);
 #else
-    // The linker is invoked directly, not through a compiler driver. Every
-    // input is either resolved under the runtime directory (the bundle
-    // profiles) or was found at configure time and recorded in the
-    // generated eco/EcoBootConfig.h (the host profiles).
-    //
-    // For HostExe the line has the shape a compiler driver would produce:
-    //   ld -pie -dynamic-linker=… -o out
-    //       Scrt1.o crti.o crtbeginS.o
-    //       <objectFile> <project static archives>
-    //       (--start-group …kernels…  --end-group)
-    //       -lpthread -lm -lstdc++ -lc -lcurl -lssl -lcrypto -lzip
-    //       -lgcc_s libgcc.a -lgcc_s
-    //       libunwind.so -lc -lgcc_s
-    //       crtendS.o crtn.o
-    //       -L<lib search dirs> -rpath <libunwind dir>
-    //
-    // Notes:
-    //   - Project .a archives are absolute paths; library search dirs are
-    //     only used to resolve the remaining -l flags (libc, libstdc++ etc).
-    //   - libgcc.a / -lgcc_s is repeated to satisfy the cyclic unwinder
-    //     dependency the way clang's driver normally does.
+    // The linker is run directly, not through a compiler driver, so everything a driver would
+    // add is spelled out below: startup objects, search directories, C and C++ libraries,
+    // compiler builtins and unwinder. The order of the arguments can matter, because a linker
+    // may search each archive only once, where it stands.
 
-    // resolveFile() looks in $ECO_RUNTIME_DIR, then the installed bundle,
-    // then the build tree, so a build-tree and an installed binary link alike.
     using eco::config::resolveFile;
 
-    /**
-     * The set of link inputs and flags for one output, chosen from the
-     * output kind and whether this build is the static-musl bundle, so that
-     * the musl bundle can produce both fully static executables and
-     * glibc-ABI shared libraries.
-     */
+    // The kinds of Linux link. Which one applies follows from the kind of output and from
+    // whether this eco is the static-musl bundle, an installation that carries its own linker
+    // and libraries.
     enum class LinkProfile {
-        MuslStaticExe,     // -static against the bundle's musl, libc++ and compiler-rt.
-        HostExe,           // -pie against the host's glibc.
-        HostShared,        // -shared with the host linker and libraries.
-        GlibcBundleShared, // -shared against the bundle's glibc/ tree.
+        MuslStaticExe,     // A fully static executable, from the bundle's musl, libc++ and compiler-rt.
+        HostExe,           // A position-independent executable, from the build machine's libraries.
+        HostShared,        // A shared library, from the build machine's libraries.
+        GlibcBundleShared, // A shared library, from the bundle's glibc inputs.
     };
     LinkProfile profile;
     if (sharedLib) {
         if (eco::config::ecoStaticMusl) {
-            // A fully static musl shared object is impossible (no dynamic
-            // section, two libcs in one process), so a shared library needs
-            // the bundle's second, glibc set of link inputs.
+            // A shared library cannot be linked fully static against musl, because the host
+            // process loads it beside its own C library. The bundle can carry a second set of
+            // inputs, built for glibc, for this case.
             if (!eco::config::hasGlibcOutputProfile()) {
                 llvm::errs()
                     << "Error: this eco bundle lacks the glibc output "
@@ -971,22 +907,21 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         profile = eco::config::ecoStaticMusl ? LinkProfile::MuslStaticExe
                                              : LinkProfile::HostExe;
     }
-    // Bundle profiles take every input from lib/eco-runtime/; host
-    // profiles use the configure-time-discovered host toolchain paths.
+    // The bundle profiles name every input by its path, normally in the bundle. The host
+    // profiles take the linker, the startup objects and the system libraries from where they
+    // were found when eco was built.
     const bool bundleProfile = profile == LinkProfile::MuslStaticExe ||
                                profile == LinkProfile::GlibcBundleShared;
     const bool hostProfile = !bundleProfile;
 
-    // Bundle profiles use the bundled static ld.lld (a linker does not depend
-    // on the target libc, so it serves the glibc shared link too). Host
-    // profiles use the host linker discovered at CMake configure time.
+    // The bundle's ld.lld serves the glibc profile too, as a linker does not depend on the
+    // target's C library.
     std::string linkerPath = bundleProfile
         ? resolveFile(eco::config::bundledLinker)
         : std::string(eco::config::systemLinker);
 
-    // Backing storage for resolved path strings. std::deque guarantees
-    // that push_back never invalidates references to existing elements —
-    // we need that since the StringRefs in `args` point into this storage.
+    // `args` holds references to the strings kept here. A deque does not move its elements when
+    // it grows at the end.
     std::deque<std::string> resolvedStrings;
     auto push = [&](std::string s) -> llvm::StringRef {
         resolvedStrings.emplace_back(std::move(s));
@@ -997,12 +932,10 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
     args.push_back(linkerPath);
     args.push_back("--eh-frame-hdr");
 
-    // Opt-in dead-section stripping (binary size). --gc-sections would strip
-    // the allocatable .llvm_stackmaps section (nothing relocates into it; the
-    // runtime finds it by ELF section name), silently zeroing GC stack roots.
-    // Guard it with an augmenting linker-script fragment that KEEPs the
-    // section. Both ld.bfd and ld.lld honour `INSERT AFTER` (augment, not
-    // replace, the default script). Executable output only.
+    // `.llvm_stackmaps` must be kept explicitly, because nothing refers to it: the runtime finds it
+    // by its section name. Without the section the collector would find no roots on the stack.
+    // `INSERT AFTER` makes the script an addition to the linker's default script, not a
+    // replacement.
     std::string gcSectionsScript;
     if (opts.gcSections && !sharedLib) {
         llvm::SmallString<256> scriptPath;
@@ -1026,38 +959,28 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
                             "(stackmap safety).\n";
     }
 
-    // Clang-built libc++.a / libc++abi.a embed `#pragma comment(lib)`
-    // hints for -lrt and -lpthread (.deplibs sections). With our
-    // explicit-absolute-paths link line we emit no -L dirs, so lld can't
-    // resolve them — and doesn't need to (musl folds rt/pthread into
-    // libc; the glibc shared profile leaves libc symbols undefined by
-    // design). Both bundle profiles skip dependent-library resolution.
+    // The bundle's libc++ archives ask for `-lrt` and `-lpthread` in their dependent-library
+    // records. No search directories are passed under these profiles, so the linker could not
+    // find them, and it does not need to: musl has both in libc.a, and the glibc profile leaves
+    // C library symbols undefined.
     if (bundleProfile) {
         args.push_back("--no-dependent-libraries");
     }
 
-    // Under MuslStaticExe the binary is fully static (no PT_INTERP, no
-    // shared deps), so we drop `-pie` + `-dynamic-linker` and pass
-    // `-static` instead.
     if (sharedLib) {
         args.push_back("-shared");
-        // The emitted objects carry R_X86_64_64 relocations in
-        // the allocatable .llvm_stackmaps section, which lld refuses in
-        // position-independent output unless told otherwise (the host
-        // shared profile never hits this — ld.bfd emits the same thing
-        // with a DT_TEXTREL warning). The embed runtime REQUIRES those
-        // relocations applied in memory (eco_embed.cpp parses the loaded
-        // section with loadBase=0), so DT_TEXTREL is the correct
-        // behavior.
+        // The stack map section holds absolute function addresses, and it is loaded with the
+        // library, so the loader has to relocate it. lld refuses such relocations in a
+        // read-only section unless told `-z notext`. The embedding runtime depends on their
+        // being applied: it reads the addresses as they are in memory.
         args.push_back("-z");
         args.push_back("notext");
     } else if (profile == LinkProfile::MuslStaticExe) {
         args.push_back("-static");
     } else {
         args.push_back("-pie");
-        // Stackmaps hold absolute function addresses. Permit the same loader
-        // relocations BFD emitted with DT_TEXTREL, rather than discarding the
-        // allocated section or changing its representation for a faster link.
+        // The stack map section needs relocation at load time here too, because a
+        // position-independent executable has no fixed address.
         args.push_back("-z");
         args.push_back("notext");
         args.push_back("-dynamic-linker");
@@ -1067,9 +990,7 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
     args.push_back("-o");
     args.push_back(outputPath);
 
-    // Search dirs are only needed for the host profiles, where -lc /
-    // -lm / -lstdc++ resolve dynamically. Bundle profiles pass every dep
-    // as an absolute path under runtimeDir() — no -L needed.
+    // Only the host profiles have `-l` arguments to resolve.
     if (hostProfile) {
         auto libSearchDirs = eco::config::librarySearchDirs();
         for (const auto &d : libSearchDirs) {
@@ -1082,22 +1003,17 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         args.push_back(eco::config::gccLibDir);
     }
 
-    // crt prefix.
-    //   - host glibc: Scrt1.o (PIE startup) + crti.o + crtbeginS.o
-    //     (frame-info ctor table for the shared/PIE variant).
-    //   - musl static:  crt1.o  (static startup) + crti.o +
-    //     clang_rt.crtbegin-x86_64.o (compiler-rt non-PIE init markers).
-    //   - shared lib: no startup object (no _start), but crti/crtbeginS
-    //     still provide the init/fini scaffolding. GlibcBundleShared takes
-    //     them from the bundle's glibc/crt tree, not from the host.
+    // The startup objects, which must come first. A shared library has no `crt1.o`, because it
+    // has no `_start`, but still needs the other two for its initialisers and finalisers. The
+    // `S` in the names of the glibc objects marks the position-independent variants.
     if (profile == LinkProfile::MuslStaticExe) {
         args.push_back(push(resolveFile(eco::config::crt1ObjStatic)));
         args.push_back(push(resolveFile(eco::config::crtiObjStatic)));
         args.push_back(push(resolveFile(eco::config::crtbeginObjStatic)));
-        // mimalloc replaces musl's malloc. As an object ahead of every archive,
-        // its malloc/free/... are the definitions the linker takes, so musl's allocator in libc.a is never pulled in.
+        // mimalloc replaces musl's malloc. It is an object file ahead of the archives, so its
+        // definitions are the ones used, and musl's allocator is not taken from libc.a.
         args.push_back(push(resolveFile(eco::config::mimallocObjStatic)));
-        // LLVM libc's memcpy/memmove/memset/bcmp/memcmp replace musl's the same way.
+        // LLVM libc's memcpy, memmove, memset, bcmp and memcmp replace musl's in the same way.
         args.push_back(push(resolveFile(eco::config::memfuncsObjStatic)));
     } else if (profile == LinkProfile::GlibcBundleShared) {
         args.push_back(push(resolveFile(eco::config::glibcCrtiObj)));
@@ -1109,14 +1025,11 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         args.push_back(eco::config::crtbeginObj);
     }
 
-    // The program's object files, one per partition when it was split.
     for (const auto &o : objectFiles)
         args.push_back(o);
 
-    // Project archive set: GlibcBundleShared links the
-    // glibc-compiled copies from glibc/project/; everything else uses
-    // the original (musl or build-tree) set. Same basenames, same
-    // structure — only the subdir differs.
+    // The glibc profile links copies of the project archives that were compiled for glibc. They
+    // have the same basenames and lie in another directory.
     const bool glibcTree = profile == LinkProfile::GlibcBundleShared;
     const eco::config::RuntimeFile &embedLibFile =
         glibcTree ? eco::config::glibcEmbedLib : eco::config::embedLib;
@@ -1126,9 +1039,8 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         glibcTree ? eco::config::glibcRuntimeLib : eco::config::runtimeLib;
     const auto elmKernelFiles = glibcTree ? eco::config::glibcElmKernelLibs()
                                           : eco::config::elmKernelLibs();
-    // eco/kernel, eco/system, eco/experimental and elm-explorations archives are linked alike, so
-    // they share one list here (inside --start-group ... --end-group with the Elm kernel archives,
-    // whose symbols the elm-explorations kernels call).
+    // The eco/kernel, eco/system, eco/experimental, elm-explorations and eco/test archives are
+    // all linked alike, so they share one list.
     auto ecoKernelFiles = glibcTree ? eco::config::glibcEcoKernelLibs()
                                     : eco::config::ecoKernelLibs();
     for (const auto &lib : glibcTree ? eco::config::glibcEcoSystemLibs()
@@ -1144,18 +1056,18 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
                                      : eco::config::ecoTestLibs())
         ecoKernelFiles.push_back(lib);
 
-    // Stable runtime placement (plans/lss-capture-qualified-members.md §9.6).
-    // By default the linker lays out .text in input order: the C runtime
-    // start files, then the program's objects, then the archive members they
-    // pull in. Every byte of generated code therefore moves the runtime and
-    // kernel code, and with it the alignment of their hot loops, so two builds
-    // of one program that differ only in unrelated generated code could run
-    // identical runtime code 5-10 % apart. An augmenting script gives the
-    // project archives' code an output section of its own placed before
-    // .text, right after the fixed-size PLT sections, where its offset does
-    // not depend on the program. Input-section rules match first-come in
-    // script order, so the section must come BEFORE .text to claim them.
-    // Executables only; both ld.bfd and ld.lld honour `INSERT BEFORE`.
+    // Put the project archives' code ahead of the generated code, so that the size of the
+    // generated code has less effect on how the archives' code is aligned. The address of that code
+    // can still change, because sections before it, such as the dynamic relocations, can grow with
+    // the program.
+    //
+    // A linker normally lays out code in input order, with the program's objects before the
+    // archive members they pull in. A change in the generated code would then move the runtime
+    // and kernel code and change the alignment of its hot loops, and two builds of a program
+    // could run the same runtime code at different speeds. So this script, added to the default
+    // one, gives the project archives' code a section of its own ahead of `.text`. It has to
+    // come before `.text` because the first rule in a script that matches an input section
+    // claims it.
     std::string runtimeTextScript;
     if (!sharedLib) {
         llvm::SmallString<256> scriptPath;
@@ -1183,21 +1095,16 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         }
     }
 
-    // Project static archives, wrapped in --start-group so cyclic deps
-    // between EffectRegistry / Time / Http effect managers and the
-    // Scheduler / Platform helpers resolve.
+    // The project archives refer to one another in cycles. GNU ld resolves those inside a group,
+    // which it searches until nothing new is found. lld does not need the group and ignores it.
     args.push_back("--start-group");
 
-    // Executables get the standalone main() (eco_entry); library outputs
-    // get the host-embedding entry (eco_app_start/stop/join) instead.
-    // --whole-archive on the embed lib: hosts resolve eco_app_* at load
-    // time and nothing inside the .so otherwise references them.
+    // A host program looks up the embedding functions when it loads the library, and nothing
+    // inside the library refers to them, so the whole archive is linked.
     if (sharedLib) {
         args.push_back("--whole-archive");
         args.push_back(push(resolveFile(embedLibFile)));
-        // .node targets additionally get the N-API glue (whole-archive so
-        // napi_register_module_v1 — referenced only by Node's dlopen — is
-        // retained and exported).
+        // The same holds for the addon code, whose entry point only Node.js looks up.
         if (pathEndsWith(outputPath, ".node")) {
             args.push_back(push(resolveFile(nodeGlueFile)));
         }
@@ -1207,9 +1114,8 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
     }
     args.push_back(push(resolveFile(runtimeLibFile)));
 
-    // ElmKernel_Utils wrapped in --whole-archive so UtilsExports.o always
-    // links even when no Elm code references its C-linkage exports —
-    // the Order LT/EQ/GT singletons live there.
+    // ElmKernel_Utils is linked whole because the kernels' GC root hook refers to one of its
+    // functions weakly, and a weak reference does not make the linker take an archive member.
     for (const auto &lib : elmKernelFiles) {
         bool isUtils = std::string_view(lib.basename) == "libElmKernel_Utils.a";
         if (isUtils)
@@ -1224,12 +1130,10 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
 
     args.push_back("--end-group");
 
-    // libc: MuslStaticExe links the bundle's libc.a by absolute path. Under
-    // the host profiles the linker resolves it via -l.
-    // GlibcBundleShared passes no libc inputs: libc/libm/pthread symbols stay
-    // undefined (allowed for -shared) and bind at load time from the glibc
-    // already in the host process, as the napi_* symbols do. A C host
-    // linking a produced .so must add -lm itself.
+    // The glibc profile links no C library apart from the small static part added below. The
+    // other C library symbols stay undefined, which `-shared` allows, and are bound when the
+    // library is loaded to the glibc that the host process already has. A C host that links
+    // against such a library must pass `-lm` itself.
     if (profile == LinkProfile::MuslStaticExe) {
         args.push_back(push(resolveFile(eco::config::libcStaticA)));
     } else if (hostProfile) {
@@ -1239,9 +1143,8 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
     }
 
     if (profile == LinkProfile::GlibcBundleShared) {
-        // glibc-targeting static PIC archives from glibc/.
-        // libc++abi after libc++ (cxxabi half); z last for forward refs
-        // from vendored libzip and libcurl.
+        // libc++abi follows libc++, which uses it, and libz follows libzip and libcurl, which
+        // use it.
         args.push_back(push(resolveFile(eco::config::glibcLibcxxA)));
         args.push_back(push(resolveFile(eco::config::glibcLibcxxabiA)));
         args.push_back(push(resolveFile(eco::config::glibcCurlA)));
@@ -1250,11 +1153,7 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         args.push_back(push(resolveFile(eco::config::glibcZipA)));
         args.push_back(push(resolveFile(eco::config::glibcZA)));
     } else if (eco::config::ecoStatic) {
-        // libz is required by both vendored libzip and libcurl (HTTP
-        // Content-Encoding: gzip), so it comes last to resolve forward refs.
         if (eco::config::ecoStaticMusl) {
-            // libc++ references symbols in libc++abi (the cxxabi half of
-            // the libc++ runtime), so libc++abi must come after.
             args.push_back(push(resolveFile(eco::config::libcxxStaticA)));
             args.push_back(push(resolveFile(eco::config::libcxxabiStaticA)));
         } else {
@@ -1274,20 +1173,14 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         for (const auto &lib : kernelSysLibs)
             args.push_back(push(lib));
         args.push_back("-lzip");
-        // zlib directly, not only through libzip/libcurl: eco/system's Stream
-        // codecs call it.
+        // The Stream kernels of eco/system call zlib directly, not only through libzip and
+        // libcurl.
         args.push_back("-lz");
     }
 
-    // Compiler builtins + unwinder. Four profiles:
-    //   - MuslStaticExe: compiler-rt builtins.a, clean overlap
-    //     with libunwind (no --allow-multiple-definition).
-    //   - GlibcBundleShared: glibc-built compiler-rt builtins
-    //     from glibc/, same clean stack.
-    //   - host glibc, static archives (ecoStatic): libgcc.a + --allow-multiple-definition
-    //     (the LLVM libunwind / libgcc_eh `_Unwind_*` overlap workaround).
-    //   - host glibc, dynamic: `-lgcc_s libgcc.a -lgcc_s` dance for the
-    //     cyclic libgcc.a / libgcc_s.so dependency.
+    // Compiler builtins. The bundle profiles use compiler-rt, and the host profiles use libgcc.a.
+    // With static libraries the host link also allows multiple definitions. The dynamic host link
+    // adds libgcc_s, which defines the `_Unwind_Resume` that libgcc.a refers to.
     if (profile == LinkProfile::GlibcBundleShared) {
         args.push_back(push(resolveFile(eco::config::glibcBuiltinsA)));
     } else if (profile == LinkProfile::MuslStaticExe) {
@@ -1305,36 +1198,23 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         glibcTree ? eco::config::glibcUnwindA : eco::config::unwindLib)));
 
     if (profile == LinkProfile::GlibcBundleShared) {
-        // glibc's static link glue (atexit, at_quick_exit, pthread_atfork,
-        // __stack_chk_fail_local, …). These are NOT dynamic exports of
-        // libc.so.6 — they live only in libc_nonshared.a, the static half
-        // of glibc's `-lc` GROUP linker script. Since this profile links
-        // no libc (other libc symbols bind from the host at load), without
-        // this archive a produced .so/.node references `atexit`
-        // (eco_embed's teardown hook) with nothing in the link to resolve
-        // it. Its members reference __cxa_atexit (a real dynamic export) and
-        // __dso_handle (from crtbeginS.o), so it adds no NEEDED entry.
-        // Placed after the archives that reference it so the linker pulls
-        // the needed members.
+        // libc_nonshared.a is the part of glibc that is always linked statically. It defines
+        // `atexit`, which the embedding runtime calls and which the shared libc does not
+        // export, so it could not be bound at load time as the rest of the C library is. It
+        // comes after the archives that refer to it.
         args.push_back(push(resolveFile(eco::config::glibcLibcNonsharedA)));
     }
 
     if (profile == LinkProfile::GlibcBundleShared) {
-        // Hide every statically linked archive EXCEPT the two
-        // whole-archived entry libs. Scoped, NOT `ALL`: lld applies
-        // --exclude-libs to whole-archived members too, so ALL would
-        // demote napi_register_module_v1 and eco_app_* (embed/glue) to
-        // local. Hiding does two jobs:
-        //   1. Non-preemptibility: stops Node's libstdc++/libgcc_s from
-        //      interposing our static libc++abi/libunwind (operator
-        //      new/delete, __cxa_*, _Unwind_*, plain-std:: typeinfos),
-        //      and makes compiler-internal direct-PC32 assumptions hold
-        //      (clang's __builtin_cpu_supports emits R_X86_64_PC32 to
-        //      __cpu_model expecting a link-local definition — kernel
-        //      archives like ElmKernel_Regex carry exactly that).
-        //   2. Export hygiene: kernel/runtime/dep symbols stay out of
-        //      .dynsym. The program's own symbols (in the .o, not
-        //      an archive) remain exported.
+        // Hide the symbols of the archives, except for the two entry archives, whose functions the
+        // host looks up. `ALL` is not used, because those two must stay exported.
+        //
+        // Hiding stops the host's own libstdc++ or libgcc_s from taking the place of the
+        // library's `operator new`, `__cxa_*` and `_Unwind_*` definitions, and it lets code
+        // that assumes a definition in the same library link, such as what clang emits for
+        // `__builtin_cpu_supports`. It also keeps the archives' symbols out of the exported
+        // ones. The program's own symbols are not in an archive, so the option leaves them
+        // alone.
         std::string excludeLibs =
             "--exclude-libs=libc++.a,libc++abi.a,libunwind.a,"
             "libclang_rt.builtins-x86_64.a,libc_nonshared.a,libcurl.a,"
@@ -1352,8 +1232,7 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         args.push_back(push(std::move(excludeLibs)));
     }
 
-    // crt epilogue: clang_rt.crtend (musl non-PIE) vs crtendS.o (glibc
-    // PIE/shared; GlibcBundleShared takes it from the bundled glibc/crt tree).
+    // The closing halves of the startup objects, which must come after every other input.
     if (profile == LinkProfile::MuslStaticExe) {
         args.push_back(push(resolveFile(eco::config::crtendObjStatic)));
         args.push_back(push(resolveFile(eco::config::crtnObjStatic)));
@@ -1366,10 +1245,7 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
     }
 
     if (!eco::config::ecoStatic) {
-        // rpath so the produced AOT binary finds libunwind.so at runtime
-        // without LD_LIBRARY_PATH. Not needed for the .a path. Host
-        // profiles only: ecoStatic is constexpr-true in the musl bundle,
-        // and GlibcBundleShared links libunwind.a.
+        // The output needs this to find libunwind.so at run time without `LD_LIBRARY_PATH`.
         args.push_back("-rpath");
         args.push_back(eco::config::unwindLibDir);
     }
@@ -1403,13 +1279,9 @@ int linkExecutable(const std::vector<std::string> &objectFiles,
         llvm::errs() << "[eco-native] linked executable: " << outputPath
                      << "\n";
 
-    // For .node addons, emit a sibling CommonJS shim (<base>.js) that
-    // requires the addon, so `require` of the .js path loads it.
-    //
-    // When loading fails, the shim treats a missing
-    // process.report header.glibcVersionRuntime as meaning a musl-libc Node
-    // and replaces the loader error with a clearer message. A failure to
-    // write the shim is ignored.
+    // Write the CommonJS loader. If the addon does not load, and Node's report gives no glibc
+    // version, the loader takes Node to be a musl build and says that such a Node is not
+    // supported.
     if (pathEndsWith(outputPath, ".node")) {
         llvm::SmallString<256> shimPath(outputPath.c_str());
         llvm::sys::path::replace_extension(shimPath, ".js");
@@ -1450,8 +1322,7 @@ int relocatableLink(const std::vector<std::string> &objectFiles,
     std::deque<std::string> owned;
     llvm::SmallVector<llvm::StringRef> args;
 #if defined(__APPLE__)
-    // The clang driver passes -r to ld64; -nostdlib keeps it from adding
-    // the startup objects and libraries an executable link would get.
+    // `-nostdlib` keeps clang from adding the startup objects and libraries of an executable.
     const DarwinToolchain &tc = darwinToolchain();
     if (tc.clang.empty()) {
         llvm::errs() << "Error: a relocatable link needs the Xcode Command "
@@ -1461,8 +1332,7 @@ int relocatableLink(const std::vector<std::string> &objectFiles,
     }
     args = {tc.clang, "-r", "-nostdlib", "-arch", eco::config::darwinArch};
 #else
-    // The linker `linkExecutable` uses for an executable: the bundled
-    // ld.lld in the static-musl bundle, the host linker otherwise.
+    // The linker that `linkExecutable` uses for an executable.
     owned.push_back(eco::config::ecoStaticMusl
                         ? eco::config::resolveFile(eco::config::bundledLinker)
                         : std::string(eco::config::systemLinker));
@@ -1489,13 +1359,13 @@ int relocatableLink(const std::vector<std::string> &objectFiles,
 } // namespace eco
 
 //===----------------------------------------------------------------------===//
-// C ABI implementation: `EcoNativeAPI.h` gives the contracts.
+// The C functions of `EcoNativeAPI.h` that build native output.
 //===----------------------------------------------------------------------===//
 
 namespace {
-// Returns whether this eco may write native output, and if not, says why on standard error. False
-// only in a bundle built with ECO_BUNDLE_NATIVE_OUTPUT=OFF (the jar-only eco-jvm bundle,
-// plans/jvm-static-bundle.md J9), which ships no native link inputs.
+/// Returns whether this eco can write native output, and if it cannot, says so on standard
+/// error. It cannot when built with the CMake option `ECO_BUNDLE_NATIVE_OUTPUT` off, which
+/// gives an installation without the inputs of a native link.
 bool nativeOutputAvailable() {
     if (eco::config::nativeOutput)
         return true;

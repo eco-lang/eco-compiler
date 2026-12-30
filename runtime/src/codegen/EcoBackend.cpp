@@ -1,4 +1,12 @@
 //===- EcoBackend.cpp - Shared Eco LLVM backend helpers -------------------===//
+//
+// The implementation has these parts, in file order: the call census and object emission, the
+// optimization pipelines, emission in partitions, the transforms of a lazy JIT unit, the target
+// machine, the RS4GC run with its checks, reachability, the expansion of each kind of marker, the
+// GC-free stamps, capacity hoisting, the prepass that inlines closure bodies before RS4GC, and
+// `runEcoBackend`, which calls most of them, in an order of its own that its body explains.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoBackend.h"
 #include "EcoObjectLowering.h"
@@ -8,9 +16,9 @@
 
 #include "LoweringStats.h"
 #include "Passes/EcoPtrIntVerify.h" // for addEcoGCPipeline
-#include "Passes/EcoCapHoistCore.h"  // CGEN_074 core and switches (shared with EcoCapHoistPlan)
+#include "Passes/EcoCapHoistCore.h"  // capacity-hoisting core and switches
 #include "Passes/EcoMarkerFacts.h"   // marker table
-#include "Passes/EcoSlotCastBarriers.h" // REP_LLVM_002: barrier switch <-> gcfree-guard coupling
+#include "Passes/EcoSlotCastBarriers.h" // slotCastBarriersEnabled
 
 
 #include <algorithm>
@@ -39,19 +47,19 @@
 #include "llvm/Transforms/IPO/AlwaysInliner.h"  // AlwaysInlinerPass
 #include "llvm/Analysis/CGSCCPassManager.h"     // createModuleToPostOrderCGSCCPassAdaptor
 #include "llvm/Analysis/LoopAnalysisManager.h"
-#include "llvm/Analysis/LoopInfo.h"            // LoopInfo (unit counters, CGEN_108)
+#include "llvm/Analysis/LoopInfo.h"            // LoopInfo (unit counters)
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Transforms/Utils/SplitModule.h"
-#include "llvm/Transforms/Utils/Local.h"        // callsGCLeafFunction (GCFREE)
-#include "llvm/Transforms/Utils/Cloning.h"      // InlineFunction (inlineArmCalls, CGEN_113)
-#include "llvm/Analysis/TargetLibraryInfo.h"    // TargetLibraryInfo (GCFREE)
-#include "llvm/IR/Statepoint.h"                 // GCStatepointInst (GCFREE)
-#include "llvm/ADT/SCCIterator.h"               // scc_iterator (CAPHOIST)
-#include "llvm/IR/CFG.h"                        // GraphTraits<Function*> (CAPHOIST)
+#include "llvm/Transforms/Utils/Local.h"        // callsGCLeafFunction
+#include "llvm/Transforms/Utils/Cloning.h"      // InlineFunction (inlineArmCalls)
+#include "llvm/Analysis/TargetLibraryInfo.h"    // TargetLibraryInfo
+#include "llvm/IR/Statepoint.h"                 // GCStatepointInst
+#include "llvm/ADT/SCCIterator.h"               // scc_iterator
+#include "llvm/IR/CFG.h"                        // GraphTraits<Function*>
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include <cstdlib>  // getenv/strtoul ($cap inline threshold override)
-#include <fstream>  // ECO_CAP_INLINE_LIST delta-debug hook
+#include <fstream>  // ECO_CAP_INLINE_LIST
 #include <queue>
 #include <map>
 #include <set>
@@ -66,7 +74,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MDBuilder.h"
-#include "llvm/IR/Intrinsics.h"                 // Intrinsic::trap (validate-build forward trap, P6.3)
+#include "llvm/IR/Intrinsics.h"                 // Intrinsic::trap
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"                    // call-census name cache
 #include "llvm/Transforms/Utils/ModuleUtils.h"     // appendToGlobalCtors (call-census)
@@ -90,9 +98,9 @@ namespace eco {
 
 char LoweringCancelled::ID = 0;
 
-// The index of the partition this thread lowers, or -1 on a thread that is
-// not a partition worker. It only affects the names of diagnostic files (see
-// `partitionDumpPath`), so concurrent workers never write the same path.
+/// The index that `setPartitionIndex` last gave this thread, or -1 if it gave none. Diagnostic
+/// output uses it to tell partitions apart. Only the workers of `EcoSplit` are given one, so other
+/// concurrent lowerings can write the same diagnostic path.
 static thread_local int tlPartitionIndex = -1;
 
 void setPartitionIndex(int i) { tlPartitionIndex = i; }
@@ -105,35 +113,35 @@ std::string partitionDumpPath(StringRef path) {
 
 namespace {
 
-// A timing scope for one backend sub-phase, recorded under `name` from
-// construction to destruction, or nothing at all when `stats` is null.
+/// A timing scope for one backend sub-phase, recorded from construction to destruction, or nothing
+/// at all when there is no `LoweringStats`.
 struct MaybeScope {
-    // Opens the scope on `stats` when it is non-null; `stats` must outlive
-    // this object.
+    /// Opens the scope `name` on `stats`, or does nothing when `stats` is null. `stats` must
+    /// outlive this object.
     MaybeScope(eco::LoweringStats *stats, llvm::StringRef name) {
         if (stats)
             scope.emplace(*stats, name);
     }
+    /// The open scope, or empty when nothing is recorded.
     std::optional<eco::LoweringStats::Scope> scope;
 };
 
-// Returns whether the environment variable `key` is set to a non-empty value,
-// whatever that value is. The GC-free and capacity-hoisting switches are on
-// by default, so their one-line summaries are printed only when the variable
-// was named explicitly, and an ordinary build prints nothing.
+/// Returns whether the environment variable `key` is set to a non-empty value, whatever that value
+/// is.
+///
+/// The GC-free and capacity-hoisting switches are on by default. Their one-line summaries are
+/// printed only when the user set the variable, so an ordinary build prints nothing.
 bool envNamed(const char *key) {
     const char *e = ::getenv(key);
     return e && *e;
 }
 
-// The GC-free and capacity-hoisting switches (`gcFreeLeafMode`,
-// `capHoistMode`, `capHoistMaxBytes`, `capHoistFoldOwnMarkers`) are defined
-// in `Passes/EcoCapHoistCore.h`, because the MLIR planning pass reads the
-// same switches.
+// The GC-free and capacity-hoisting switches (`gcFreeLeafMode`, `capHoistMode`, `capHoistMaxBytes`,
+// `capHoistFoldOwnMarkers`) are declared in `Passes/EcoCapHoistCore.h`, because the MLIR planning
+// passes read the same switches.
 
-// Writes `m` as text IR to `path0` (suffixed by `partitionDumpPath` on a
-// partition worker) and reports the outcome on stderr under `tag`. A file
-// that cannot be opened is reported and otherwise ignored.
+/// Writes `m` as text IR to the path that `partitionDumpPath` gives for `path0`, and reports the
+/// outcome on stderr under `tag`. A file that cannot be opened is reported and otherwise ignored.
 void dumpIRTo(const Module &m, const std::string &path0, const char *tag) {
     const std::string path = partitionDumpPath(path0);
     std::error_code ec;
@@ -149,44 +157,40 @@ void dumpIRTo(const Module &m, const std::string &path0, const char *tag) {
 }
 
 //===----------------------------------------------------------------------===//
-// Call-kind survivor census.
+// Call census.
 //
-// Counts SURVIVING call instructions — what remains after every inliner and
-// DCE has run — as opposed to the MLIR-lowering-time `fast` counter, which is
-// emitted in the caller before the call and therefore survives when
-// runCapInlinePrepass inlines the call away (a LOGICAL count). Instrumented
-// here, at the emitObjectFile funnel, every AOT path (serial, whole-module,
-// both parallel-split variants, single-object inline pipeline) is covered
-// after its last IR transformation.
+// The census counts the call instructions that are left when an object is emitted, except those of
+// inline assembly and LLVM intrinsics. That is after every inliner and all dead-code elimination,
+// so a call that was inlined is not counted. The instrumentation is added in `emitObjectTo`,
+// through which every object of this backend goes.
 //
-// Gated on ECO_CALL_CENSUS at lowering time: unset => zero IR emitted, the
-// binary is bit-identical to an uninstrumented build. The value "1"/"all"
-// counts every bucket; a comma list ("elm,cap,helper") counts only those
-// buckets (the rest still get static site tallies).
+// It is on when `callCensusEnabled` returns true as an object is lowered; when it is off no code is
+// added. The value "1" or "all" of `ECO_CALL_CENSUS` counts every bucket at run time. A comma list
+// such as "elm,cap,helper" counts only those buckets, and the others still get a static tally of
+// their call sites.
 //
-// Buckets (enum MIRRORED in runtime/src/allocator/RuntimeExports.cpp — keep
-// in sync):
-//   elm      generated Elm code (defined here or a cross-partition decl)
-//   kernel   Elm_Kernel_* / Eco_Kernel_* boundary calls
-//   cap      surviving direct calls to *$cap fast clones (survivor `fast`)
-//   helper   the 6 dispatch-trampoline entries — one of these plus one
-//            runtime-internal indirect call is ONE logical dispatch, so they
-//            must never be summed with the other buckets as "calls"
-//   runtime  other eco_*/__eco_*/elm_*/Eco_Runtime_* helpers (alloc, proj,
-//            stores, pap-extend — which never dispatches)
-//   extern   libm/libc
-//   indirect non-constant callee — expected ~0 in generated code
+// The buckets are:
+//   elm      generated Elm code, defined here or in another partition
+//   kernel   Elm_Kernel_* and Eco_Kernel_* functions
+//   cap      direct calls to a *$cap function
+//   helper   the 5 entry points that dispatch a closure call. The indirect call
+//            that one of them then makes is inside the runtime, and no bucket
+//            counts it
+//   runtime  the other eco_*, __eco_*, elm_* and Eco_Runtime_* functions
+//   extern   libm and libc functions
+//   indirect a call whose target is not a constant
 //===----------------------------------------------------------------------===//
 
-// The census buckets above. The numbering is shared with the runtime's
-// `kCallCensusKindNames` and must change with it; `CK_COUNT` is a count.
+/// The census buckets. The runtime's table `kCallCensusKindNames` (`allocator/RuntimeExports.cpp`)
+/// gives the names in this order and must change with it; nothing checks that it does. `CK_COUNT`
+/// is the number of buckets.
 enum CallCensusKind : uint8_t {
     CK_Elm = 0, CK_Kernel, CK_Cap, CK_Helper,
     CK_Runtime, CK_Extern, CK_Indirect, CK_COUNT
 };
 
-// Returns the bucket name `k` is printed and selected by, or "?" for a value
-// outside the enumeration.
+/// Returns the bucket name that `k` is printed and selected by, or "?" for a value that is not a
+/// bucket. The result is a string literal.
 const char *callCensusKindName(uint8_t k) {
     switch (k) {
     case CK_Elm:      return "elm";
@@ -202,8 +206,6 @@ const char *callCensusKindName(uint8_t k) {
 
 } // namespace
 
-// Whether `ECO_CALL_CENSUS` is set to a non-empty value other than "0"
-// (declared in EcoBackend.h). Read once per process.
 bool callCensusEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_CALL_CENSUS");
@@ -214,10 +216,9 @@ bool callCensusEnabled() {
 
 namespace {
 
-// Returns whether bucket `k` is counted at run time under the value of
-// `ECO_CALL_CENSUS`: every bucket for "1", "all" or an empty value, otherwise
-// the buckets named in its comma list. An unrecognised name selects nothing.
-// Read once per process.
+/// Returns whether bucket `k` is counted at run time under the value of `ECO_CALL_CENSUS`: every
+/// bucket for "1", "all" or an empty value, otherwise the buckets named in its comma list. An
+/// unrecognised name selects nothing. The variable is read once per process.
 bool callCensusKindCounted(uint8_t k) {
     static const auto counted = [] {
         std::array<bool, CK_COUNT> c{};
@@ -238,9 +239,9 @@ bool callCensusKindCounted(uint8_t k) {
     return counted[k];
 }
 
-// Returns whether `n` names one of the closure-dispatch entry points that
-// generated code calls. `eco_pap_extend_l` is deliberately absent: it grows a
-// partial application and never dispatches, so it counts as runtime.
+/// Returns whether `n` names one of the closure-dispatch entry points that generated code calls.
+/// `eco_pap_extend_l` is not one: it grows a partial application and never dispatches, so it counts
+/// as runtime.
 bool callCensusIsTrampoline(StringRef n) {
     return n == "eco_apply_closure" || n == "eco_apply_closure_eval" ||
            n == "eco_apply_closure_typed" ||
@@ -248,8 +249,8 @@ bool callCensusIsTrampoline(StringRef n) {
            n == "eco_closure_call_saturated_eval";
 }
 
-// Returns whether `n` names one of the libm or libc functions the census
-// counts as extern.
+/// Returns whether `n` names one of the libm or libc functions the census
+/// counts as extern.
 bool callCensusIsExtern(StringRef n) {
     static const std::set<std::string> externs = {
         "acos", "asin", "atan", "atan2", "sin", "cos", "tan", "exp",
@@ -259,10 +260,11 @@ bool callCensusIsExtern(StringRef n) {
     return externs.count(n.str()) != 0;
 }
 
-// Returns the census bucket of the call target `fn`, already unwrapped from
-// any statepoint and stripped of casts; null is an indirect call. The bucket
-// is chosen by name, never by `isDeclaration()`, because in a partition a
-// callee defined in another partition is a declaration.
+/// Returns the census bucket of the call target `fn`, already unwrapped from any statepoint and
+/// stripped of casts. Null stands for an indirect call.
+///
+/// The bucket is chosen by name and never by `isDeclaration()`, because in a partition a callee
+/// defined in another partition is a declaration.
 uint8_t callCensusClassify(const Function *fn) {
     if (!fn)
         return CK_Indirect;
@@ -281,31 +283,29 @@ uint8_t callCensusClassify(const Function *fn) {
     return CK_Elm;
 }
 
-// Adds the call census to `m`: a counter increment before each counted call
-// that survives, the tables naming each site, and a constructor that
-// registers them with `eco_call_census_register`. Prints the per-bucket
-// static tally to stderr. Does nothing if `m` is already instrumented.
-//
-// May run concurrently on distinct modules; the stderr tally is the only
-// shared state and is printed under a mutex. The increment is a plain
-// non-atomic load, add and store, it touches no GC pointer, and inserting it
-// before a call is legal even for `musttail`, whose constraints bind only
-// what follows the call.
+/// Adds the call census to `m`: a counter increment before each counted call, the tables naming
+/// each site, and a constructor that registers them with `eco_call_census_register`. Prints the
+/// static tally of each bucket to stderr. Adds nothing if `m` has no call to count, and does nothing
+/// if `m` is already instrumented.
+///
+/// It may run at the same time on distinct modules. The tally on stderr is the only state they
+/// share, and a mutex guards it. The increment is a plain load, add and store, so counts can be
+/// lost when several threads run the code.
 void instrumentCallCensus(Module &m) {
     if (m.getNamedGlobal("__eco_census_counts"))
         return; // idempotence guard
 
     struct Site {
         CallBase *cb;
-        const Function *callee; // null => indirect
+        const Function *callee; // null for an indirect call
         uint8_t kind;
     };
     std::vector<Site> sites;
     uint64_t staticTally[CK_COUNT] = {};
     uint64_t skippedIntrinsics = 0;
 
-    // Pass 1 — collect (mutating while iterating a BB is the classic
-    // invalidation bug; all insertion happens in pass 3).
+    // Collect the sites first. Inserting code while iterating over a block would invalidate the
+    // iteration, so the increments go in at the end.
     for (Function &f : m) {
         if (f.isDeclaration())
             continue;
@@ -314,10 +314,10 @@ void instrumentCallCensus(Module &m) {
                 auto *cb = dyn_cast<CallBase>(&inst);
                 if (!cb || cb->isInlineAsm())
                     continue;
-                // RS4GC-wrapped calls carry the real callee inside the
-                // statepoint; unwrap BEFORE the intrinsic skip. Never use
-                // getCalledFunction(): it returns null on the fast form's
-                // deliberate site-derived function-type mismatch.
+                // A call that RS4GC wrapped carries its real callee inside the statepoint, so
+                // unwrap it before the intrinsic test. `getCalledFunction` would return null where
+                // the call's function type differs from the callee's, as it does on purpose in the
+                // fast form of a closure call.
                 const Value *target;
                 if (auto *sp = dyn_cast<GCStatepointInst>(cb))
                     target = sp->getActualCalledOperand()
@@ -338,8 +338,7 @@ void instrumentCallCensus(Module &m) {
             }
     }
 
-    // Static tally line (per partition; awk-summable), under a mutex — the
-    // split workers run this concurrently.
+    // Printed under a mutex, because partition threads run this at the same time.
     {
         static std::mutex tallyMu;
         std::lock_guard<std::mutex> lock(tallyMu);
@@ -350,10 +349,10 @@ void instrumentCallCensus(Module &m) {
                << " counted=" << sites.size() << "\n";
     }
     if (sites.empty())
-        return; // empty filler partitions register nothing
+        return; // nothing to register
 
-    // Pass 2 — materialize tables + the registration ctor. All private;
-    // the ctor's call into the runtime keeps them alive.
+    // The tables and the registration constructor. All are private; the constructor's call into the
+    // runtime keeps the tables alive.
     LLVMContext &ctx = m.getContext();
     auto *i64Ty = Type::getInt64Ty(ctx);
     auto *i8Ty = Type::getInt8Ty(ctx);
@@ -410,7 +409,8 @@ void instrumentCallCensus(Module &m) {
     cb.CreateRetVoid();
     appendToGlobalCtors(m, ctor, /*Priority=*/65535);
 
-    // Pass 3 — the increments, immediately before each surviving call.
+    // The increments, immediately before each counted call. That is legal even for a `musttail`
+    // call, whose constraints bind only what follows it.
     for (uint64_t i = 0; i < n; ++i) {
         IRBuilder<> ib(sites[i].cb);
         Value *slot = ib.CreateConstInBoundsGEP2_64(countsTy, counts, 0, i);
@@ -420,12 +420,37 @@ void instrumentCallCensus(Module &m) {
     }
 }
 
-// Emits `m` as an object file into `dest` using `tm`, adding the call census
-// first when it is enabled. Returns an error if a function with a statepoint
-// has no frame pointer (`checkStatepointFramePointers`) or `tm` cannot emit
-// objects. The one caller of `addPassesToEmitFile` in the backend: every AOT
-// object and every JIT unit is emitted here.
+/// Moves every `gc.relocate` in `m` that the optimizer has sunk back up to its statepoint.
+///
+/// The optimizer runs after RS4GC here, and to it a relocate is a pure call, which InstCombine sinks to its single use.
+/// Instruction selection lowers a relocate, where it stands, to a load of the statepoint's spill slot. A later
+/// statepoint may use the slot for something else, so no statepoint may lie between a relocate and its own. The only
+/// operand that is not a constant is the token, so a relocate can always stand right after its statepoint.
+static void raiseRelocates(Module &m) {
+    for (Function &f : m) {
+        SmallVector<GCRelocateInst *> sunk;
+        for (BasicBlock &b : f) {
+            const Value *last = nullptr;     // The last statepoint in the block so far.
+            for (Instruction &i : b) {
+                if (isa<GCStatepointInst>(i)) {
+                    last = &i;
+                } else if (auto *r = dyn_cast<GCRelocateInst>(&i)) {
+                    const Value *own = r->getArgOperand(0);
+                    if (own != last && isa<CallInst>(own)) sunk.push_back(r);
+                }
+            }
+        }
+        for (GCRelocateInst *r : sunk) r->moveAfter(cast<Instruction>(r->getArgOperand(0)));
+    }
+}
+
+/// Emits `m` as an object file into `dest` using `tm`, adding the call census first when it is
+/// enabled. Every object of the backend is emitted here.
+///
+/// Returns an error if a function with a statepoint has no frame pointer (see
+/// `checkStatepointFramePointers`) or `tm` cannot emit objects.
 Error emitObjectTo(Module &m, TargetMachine &tm, raw_pwrite_stream &dest) {
+    raiseRelocates(m);
     if (auto err = checkStatepointFramePointers(m))
         return err;
     if (callCensusEnabled())
@@ -440,8 +465,8 @@ Error emitObjectTo(Module &m, TargetMachine &tm, raw_pwrite_stream &dest) {
     return Error::success();
 }
 
-// Emits `m` as an object file at `path` using `tm` (see `emitObjectTo`).
-// Returns an error if the file cannot be opened or the emission fails.
+/// Emits `m` as an object file at `path` using `tm`, as `emitObjectTo` does. Returns an error if
+/// the file cannot be opened or the emission fails.
 Error emitObjectFile(Module &m, TargetMachine &tm, const std::string &path) {
     std::error_code ec;
     raw_fd_ostream dest(path, ec, sys::fs::OF_None);
@@ -455,9 +480,10 @@ Error emitObjectFile(Module &m, TargetMachine &tm, const std::string &path) {
     return Error::success();
 }
 
-// Map the codegen opt level to a PassBuilder OptimizationLevel. The
-// simplification pipelines assert O0 is invalid, so anything <1 maps to O2
-// (parallel-opt is only reached when optLevel != None).
+/// Returns the `PassBuilder` optimization level for the code generation level `lvl`.
+///
+/// The function simplification pipeline does not accept O0, so `None`, for which no caller
+/// optimizes, gives O2 as `Default` does.
 OptimizationLevel toOptLevel(CodeGenOptLevel lvl) {
     switch (lvl) {
     case CodeGenOptLevel::Less:
@@ -470,48 +496,51 @@ OptimizationLevel toOptLevel(CodeGenOptLevel lvl) {
     }
 }
 
-// Per-pass optimizer timing. When `ECO_OPT_PASS_TIMES` is set, every pipeline
-// run in this file charges each new-pass-manager pass and analysis its
-// exclusive wall time, and the totals over all threads are printed by
-// `printOptPassTimes`. Nothing is registered when the variable is unset.
+// Per-pass optimizer timing. When `ECO_OPT_PASS_TIMES` is set, the pipelines that optimize a module
+// in this file charge each new-pass-manager pass and analysis its exclusive wall time, and
+// `printOptPassTimes` prints the totals over all threads. When it is unset no timing
+// callback is registered.
 
-// Returns whether `ECO_OPT_PASS_TIMES` is set, to any value. Read once per
-// process.
+/// Returns whether `ECO_OPT_PASS_TIMES` is set, to any value. It is read once per process.
 bool optPassTimesEnabled() {
     static const bool on = ::getenv("ECO_OPT_PASS_TIMES") != nullptr;
     return on;
 }
-// The process-wide pass-time totals, keyed by pass name.
+/// The process-wide pass-time totals, keyed by pass name.
 struct OptPassTimesGlobal {
-    std::mutex mu;  // guards `total`
-    llvm::StringMap<std::pair<double, uint64_t>> total; // seconds, calls
+    std::mutex mu;  ///< Guards `total`.
+    llvm::StringMap<std::pair<double, uint64_t>> total; ///< Seconds and number of runs.
 };
-// Returns the process-wide totals, created on first use and never destroyed
-// before exit.
+/// Returns the process-wide totals, created on first use. The reference is valid until the process
+/// exits.
 OptPassTimesGlobal &optPassTimesGlobal() {
     static OptPassTimesGlobal g;
     return g;
 }
-// The pass timings of one pipeline run on one thread, added to the
-// process-wide totals when the timer is destroyed. Each pass is charged its
-// own time minus the time of the passes nested inside it.
-//
-// `attach` registers callbacks that capture `this`, so the timer must outlive
-// every pipeline run with the callbacks it was attached to.
+/// The pass timings of one pipeline run on one thread, added to the process-wide totals when the
+/// timer is destroyed. Each pass is charged its own time minus the time of the passes nested inside
+/// it.
+///
+/// `attach` registers callbacks that capture `this`, so the timer must stay where it is and outlive
+/// every pipeline run with the callbacks it was attached to.
 struct OptPassTimer {
     using Clock = std::chrono::steady_clock;
+    /// A pass or analysis that has started and not finished.
     struct Frame {
         std::string name;
         Clock::time_point start;
+        /// The seconds spent in passes nested directly inside this one.
         double child = 0;
     };
+    /// The open frames, outermost first.
     std::vector<Frame> stack;
+    /// This timer's totals by pass name: seconds and number of runs.
     llvm::StringMap<std::pair<double, uint64_t>> local;
 
-    // Opens a frame for the pass or analysis `name`.
+    /// Opens a frame for the pass or analysis `name`.
     void push(std::string name) { stack.push_back({std::move(name), Clock::now()}); }
-    // Closes the innermost frame and charges its exclusive time; does
-    // nothing when no frame is open.
+    /// Closes the innermost frame and charges its exclusive time. Does nothing when no frame is
+    /// open.
     void pop() {
         if (stack.empty())
             return;
@@ -524,7 +553,7 @@ struct OptPassTimer {
         if (!stack.empty())
             stack.back().child += el;
     }
-    // Registers this timer's callbacks on `pic`.
+    /// Registers this timer's callbacks on `pic`.
     void attach(PassInstrumentationCallbacks &pic) {
         pic.registerBeforeNonSkippedPassCallback(
             [this](StringRef p, IRUnitRef) { push(p.str()); });
@@ -546,17 +575,17 @@ struct OptPassTimer {
         }
     }
 };
-// Optimizes `m` in place with the Dev tier's pipeline: `alwaysinline` calls
-// are inlined, then the standard per-function simplification pipeline runs at
-// the level `toOptLevel` gives for `optLevel`. No cost-model inliner runs. The fused inliner and simplification
-// is most of an -O2 pipeline's time, and without it each function is
-// optimized on its own. Always returns success.
+/// Optimizes `m` in place with the pipeline of the `Dev` tier. Calls to `alwaysinline` functions
+/// are inlined, and then LLVM's per-function simplification pipeline runs at the level `toOptLevel`
+/// gives for `optLevel`. Always returns success.
+///
+/// There is no cost-model inliner, so each function is optimized on its own, which saves compile
+/// time. Once `cancel`, when not null, is set, the remaining optional passes are skipped.
 Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
                                   CodeGenOptLevel optLevel,
                                   const std::atomic<bool> *cancel = nullptr) {
     PassInstrumentationCallbacks pic;
-    // A cancelled speculative JIT unit skips its remaining optional passes;
-    // its object is discarded after emission (EcoBackendJob::cancel).
+    // A cancelled job does not return success, so skipping passes is harmless.
     if (cancel)
         pic.registerShouldRunOptionalPassCallback([cancel](StringRef, IRUnitRef) {
             return !cancel->load(std::memory_order_relaxed);
@@ -587,19 +616,18 @@ Error runNoInlineFunctionPipeline(Module &m, TargetMachine *tm,
     return Error::success();
 }
 
-// Optimizes `m` in place with eco's whole-module pipeline at the level
-// `toOptLevel` gives for `optLevel`. Always returns success.
-//
-// This is LLVM's per-module default pipeline with loop unrolling and
-// interleaving on, as `mlir::makeOptimizingTransformer` builds it, except
-// that SLP and loop vectorization are off, because eco code is pointer
-// chasing and little gain from vector registers is expected, and
-// CalledValuePropagation is skipped, because it only attaches `!callees`
-// metadata and after RS4GC every indirect call is a statepoint.
-//
-// `cancel`, when not null, is a speculative JIT unit's flag: once it is set
-// the remaining optional passes are skipped (the job discards its object
-// after emission, EcoBackendJob::cancel). While it is clear every pass runs.
+/// Optimizes `m` in place with eco's whole-module pipeline at the level `toOptLevel` gives for
+/// `optLevel`. Always returns success.
+///
+/// This is LLVM's per-module default pipeline with loop unrolling and interleaving on, and with two
+/// changes. SLP and loop vectorization are off, because eco code is mostly pointer chasing and
+/// little gain from vector registers is expected. And `CalledValuePropagationPass` is skipped,
+/// because it only attaches `!callees` metadata, and after RS4GC an indirect call that can collect
+/// is a statepoint.
+///
+/// `cancel`, when not null, is a JIT unit's cancellation flag. Once it is set, the remaining
+/// optional passes are skipped, and the caller must discard the module. While it is clear every
+/// other pass runs.
 Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel,
                       const std::atomic<bool> *cancel = nullptr) {
     OptimizationLevel ol = toOptLevel(optLevel);
@@ -641,9 +669,8 @@ Error runEcoModuleOpt(Module &m, TargetMachine *tm, CodeGenOptLevel optLevel,
     return Error::success();
 }
 
-// Optimizes one partition module in place for the tier `mode`: `Cgu` runs
-// `runEcoModuleOpt`, and any other value runs `runNoInlineFunctionPipeline`.
-// `cancel` as `runEcoModuleOpt` says.
+/// Optimizes one partition module in place for the tier `mode`: `Cgu` runs `runEcoModuleOpt`, and
+/// any other value runs `runNoInlineFunctionPipeline`. `cancel` is as they say.
 Error optimizePartitionModule(Module &m, TargetMachine *tm, ParallelOpt mode,
                               CodeGenOptLevel optLevel,
                               const std::atomic<bool> *cancel = nullptr) {
@@ -653,22 +680,20 @@ Error optimizePartitionModule(Module &m, TargetMachine *tm, ParallelOpt mode,
     return runNoInlineFunctionPipeline(m, tm, optLevel, cancel);
 }
 
-// The (X) join. With GC-free stamping, a `gc-leaf-function` declaration in
-// one partition is sound only if the function's definition, in whichever
-// partition owns it, carries the stamp too, and no check inside one partition
-// can see that link. Each partition reports what it defines, stamps and
-// declares as leaf after its RS4GC, and the reports are joined afterwards.
+// The check of GC-free stamps across partitions. A `gc-leaf-function` declaration in one partition
+// is sound only if the function's definition, in whichever partition owns it, carries the stamp
+// too, and no check inside one partition can see that. Each partition reports what it defines,
+// stamps and declares as leaf after its RS4GC, and the reports are joined afterwards.
 
-// Records in `r` the defined functions of `m`, the defined ones stamped
-// `gc-leaf-function`, and the declarations carrying that attribute. Records
-// nothing unless GC-free mode is Stamp.
+/// Adds to `r` the defined functions of `m`, those of them stamped `gc-leaf-function`, and the
+/// declarations and import copies that carry the attribute. Adds nothing unless the GC-free mode is
+/// `Stamp`.
 static void collectGcLeafReport(const Module &m, GcLeafPartitionReport &r) {
     if (gcFreeLeafMode() != GcFreeMode::Stamp)
         return;
     for (const Function &f : m) {
         const bool leaf = f.hasFnAttribute("gc-leaf-function");
-        // A leaf import copy is checked like a declaration: its owner must be
-        // stamped too.
+        // An import copy is checked as a declaration is: its owner must be stamped too.
         if (f.isDeclaration() || f.hasAvailableExternallyLinkage()) {
             if (leaf)
                 r.leafDecls.push_back(f.getName().str());
@@ -680,11 +705,8 @@ static void collectGcLeafReport(const Module &m, GcLeafPartitionReport &r) {
     }
 }
 
-// Joins `reports`: returns an error naming the first gc-leaf declaration
-// whose function is defined in some partition but stamped in none. A
-// declaration with no definition in any report is a runtime or kernel
-// function and is trusted. Returns success at once unless GC-free mode is
-// Stamp, and prints counts when `ECO_GCFREE_PLAN_STATS` is set and not "0".
+/// Does the work of `joinPartitionGcLeafReports`. It also prints counts to stderr when
+/// `ECO_GCFREE_PLAN_STATS` is set to a non-empty value that does not start with "0".
 Error checkCrossPartitionGcLeaf(
     const std::vector<GcLeafPartitionReport> &reports) {
     if (gcFreeLeafMode() != GcFreeMode::Stamp)
@@ -701,7 +723,7 @@ Error checkCrossPartitionGcLeaf(
         for (const auto &n : r.leafDecls) {
             ++decls;
             if (!defs.contains(n))
-                continue; // runtime / kernel declaration: trusted base
+                continue; // a runtime or kernel function, which is trusted
             ++checked;
             if (!stamped.contains(n))
                 return createStringError(
@@ -716,31 +738,28 @@ Error checkCrossPartitionGcLeaf(
     return Error::success();
 }
 
-// Splits `m` with `llvm::SplitModule` into `numPartitions` parts and emits
-// part i to `paths[i]`, each on its own thread. Object emission is per
-// function and the largest phase of the AOT backend, so it divides well
-// across cores. `paths` must have `numPartitions` entries. The split modifies
-// `m` itself: its local symbols are given external linkage.
-//
-// Each worker runs, in order:
-//   - RS4GC with `*partitionRS4GC`, when it is non-null; when it is null the
-//     caller must have run RS4GC on `m` already, and statepoints and
-//     frame-pointer attributes carry through bitcode unchanged;
-//   - the per-partition optimization for `perPartitionMode`, unless it is
-//     `None`;
-//   - object emission.
-// After every worker has finished, the gc-leaf reports are joined as
-// `checkCrossPartitionGcLeaf` describes. Returns the first worker error in
-// partition order, otherwise the result of the join. `stats`, when non-null,
-// is recorded into from every worker.
-//
-// Correctness rests on three facts. The split runs with `PreserveLocals`
-// false, so a local global referenced from several parts is externalized with
-// one definition rather than copied, and GC-root globals keep exactly one
-// definition. Each part travels as bitcode into its own `LLVMContext` and gets
-// its own `TargetMachine`, because neither can be shared across threads. Each
-// part emits its own stack map section, and the runtime's stack-map parser
-// reads every section the linker concatenates.
+/// Splits `m` with `llvm::SplitModule` into `numPartitions` parts and emits part i to `paths[i]`,
+/// each on its own thread. `paths` must have `numPartitions` entries. The split modifies `m`
+/// itself: its local symbols are given external linkage. If the split should make fewer parts, the
+/// remaining paths get empty objects, so that a linker can read every file.
+///
+/// Each worker runs, in order:
+/// - RS4GC with `*partitionRS4GC`, when it is not null; when it is null the caller must have run
+///   RS4GC on `m` already;
+/// - the optimization for `perPartitionMode`, unless it is `None`;
+/// - object emission.
+///
+/// After every worker has finished, the gc-leaf reports are joined as `checkCrossPartitionGcLeaf`
+/// describes. Returns an error if `paths` has the wrong length or the split makes no part, otherwise
+/// the first worker error in partition order, otherwise the result of the join. A failure to emit an
+/// empty object is ignored. `stats`, when not null, is recorded into from every worker.
+///
+/// Correctness rests on three facts. The split runs with `PreserveLocals` false, so a local global
+/// that several parts refer to is externalized with one definition rather than copied, and a global
+/// that is a GC root keeps exactly one definition. Each part travels as bitcode into its own
+/// `LLVMContext` and gets its own `TargetMachine`, because neither can be shared across threads.
+/// Each part emits its own stack map section, and the runtime's stack-map parser reads every
+/// section the linker concatenates.
 Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
                            const std::vector<std::string> &paths,
                            CodeGenOptLevel optLevel,
@@ -751,11 +770,9 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
         return createStringError(std::errc::invalid_argument,
             "emitObjectFilesSplit: paths count != numPartitions");
 
-    // Serialize each partition to bitcode in the parent context and DISPATCH
-    // its worker immediately — the remaining partitions' clone+serialize then
-    // overlaps with already-running workers instead of gating all of them.
-    // (SplitModule hands sub-modules over one at a time on this thread;
-    // LLVMContext is not thread-safe, hence the bitcode hand-off.)
+    // `SplitModule` hands over one part at a time on this thread. Each part is serialized here,
+    // because an `LLVMContext` is not thread-safe, and its worker starts at once, so the remaining
+    // parts are cloned and serialized while the first workers run.
     std::vector<SmallString<0>> bitcodes(numPartitions);
     std::atomic<unsigned> nextFail{0};
     std::vector<std::string> errs(numPartitions);
@@ -783,17 +800,14 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
             nextFail++;
             return;
         }
-        // RS4GC works function by function and reads only the callees'
-        // `gc-leaf-function` attributes, which the split preserves, so
-        // running it per partition gives the same result as on the whole
-        // module. It runs before optimization here, as everywhere else.
+        // RS4GC works function by function, and the split preserves the `gc-leaf-function`
+        // attributes that it reads, so running it on a part gives the same result as on the whole
+        // module.
         if (partitionRS4GC) {
             MaybeScope s(stats, "  partition RS4GC (sum over workers)");
             runRS4GCAndMaybeFramePointers(*mod, *partitionRS4GC);
         }
         collectGcLeafReport(*mod, gcReports[i]);
-        // Parallel opt: optimize this partition on its own thread before
-        // emission (the whole-module -O2 was skipped upstream).
         if (perPartitionMode != ParallelOpt::None) {
             MaybeScope s(stats, "  partition opt (sum over workers)");
             if (auto err = optimizePartitionModule(
@@ -825,8 +839,7 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
                         raw_svector_ostream os(bitcodes[idx]);
                         WriteBitcodeToFile(*mp, os);
                     }
-                    // Free the partition clone before dispatching; the worker
-                    // re-materializes from bitcode in its own context.
+                    // Free the part before its worker starts, which makes its own from the bitcode.
                     mp.reset();
                     threads.emplace_back(worker, idx);
                 }
@@ -846,9 +859,7 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
             t.join();
     }
 
-    // Any unused partition slots (produced < numPartitions) get an empty
-    // object so the linker still finds every expected path. A failure here is
-    // ignored.
+    // A failure here is ignored.
     for (unsigned i = produced; i < numPartitions; ++i) {
         LLVMContext ctx;
         Module empty("eco-empty-partition", ctx);
@@ -870,10 +881,9 @@ Error emitObjectFilesSplit(Module &m, unsigned numPartitions,
 }
 
 
-// Gives every local symbol of `m` external linkage with hidden visibility,
-// and a name if it has none, as `llvm::SplitModule` does with `PreserveLocals`
-// false, so references between partitions resolve at link time when each
-// partition keeps only its own definitions.
+/// Gives every local symbol of `m` external linkage with hidden visibility, and a name if it has
+/// none, so that references between partitions resolve at link time when each partition keeps only
+/// its own definitions. `llvm::SplitModule` does the same with `PreserveLocals` false.
 void externalizeAllLocals(Module &m) {
     auto ext = [](GlobalValue &GV) {
         if (GV.hasLocalLinkage()) {
@@ -895,8 +905,8 @@ void externalizeAllLocals(Module &m) {
 }
 
 
-// Returns whether `u` is a use of a function as the callee of a call: the
-// called operand of a call, or the target (operand 2) of a `gc.statepoint`.
+/// Returns whether `u` uses its value as the callee of a call: as the called operand, or as the
+/// target (operand 2) of a `gc.statepoint`.
 bool isCalleeUse(const Use &u) {
     auto *cb = dyn_cast<CallBase>(u.getUser());
     if (!cb)
@@ -909,20 +919,19 @@ bool isCalleeUse(const Use &u) {
     return false;
 }
 
-// The call forms of a lazy unit (CGEN_106, the levers round of
-// plans/eco-run-jit-05-lazy-engine.md), applied after the renaming:
-//
-// - A call of another unit's function `n` (a hidden declaration, or a hidden
-//   leaf import copy the optimiser did not inline) loads `__eco_slot.n` and
-//   calls through it: one indirect call to the body once its unit is
-//   published, and to the lazy entry before, instead of a call through
-//   RuntimeDyld's stub and then eco's stub. The load is volatile so that no
-//   later pass hoists a lazy entry's address out of a loop. The call site
-//   keeps its attributes (gc-leaf-function among them) and, for a statepoint,
-//   its return address and stack map record in this unit.
-// - A call of a runtime, kernel or libc function goes through the GOT
-//   (`nonlazybind`, and `RtLibUseGOT` for the libcalls code generation adds)
-//   instead of through RuntimeDyld's stub.
+/// Rewrites the calls that a lazy JIT unit makes out of its object, so that each goes through a
+/// pointer in memory rather than through a stub that the linker would add. It runs after
+/// `renameLazyUnitBodies`.
+///
+/// - A call of another unit's function `n`, which is a hidden declaration or a hidden import copy
+///   that the optimizer did not inline, loads the word `__eco_slot.n` and calls through it. The
+///   word leads to the body once its unit is published, and to the lazy entry, which has the unit
+///   lowered, before that. The load is volatile, so that no later pass hoists a lazy entry's
+///   address out of a loop. The call site keeps its attributes and, if it is a statepoint, its
+///   stack map record.
+/// - A call of a runtime, kernel or libc function goes through the GOT: the function gets
+///   `nonlazybind`, and `RtLibUseGOT` does the same for the library calls that code generation
+///   adds.
 void applyLazyCallForms(Module &m) {
     LLVMContext &ctx = m.getContext();
     PointerType *ptrTy = PointerType::get(ctx, 0);
@@ -961,14 +970,14 @@ void applyLazyCallForms(Module &m) {
     }
 }
 
-// The lazy-unit renaming (CGEN_106): each owned definition `n` of `m` becomes
-// `names.bodyPrefix` plus `n` (`__eco_body.n`, or `__eco_hot.n` in a tier-1
-// object, CGEN_107); a new declaration `n` with the same type, calling
-// convention and attributes, external and hidden, takes every use that is
-// not a callee use, so every address of `n` is `n`'s stub. Direct calls
-// inside the unit keep the body. Leaf import copies (available_externally)
-// are not owned and keep their names: calls to them go to the stub. Fills
-// `names.bodies`. Returns an error if an owned function has no definition.
+/// Renames each owned definition `n` of `m` to `names.bodyPrefix` plus `n`, and creates a hidden
+/// external declaration `n` with the same type, calling convention and attributes, which stands for
+/// the function's stub. Every use that is not the callee of a call moves to the declaration, and
+/// direct calls inside the unit keep the body. An import copy is not owned, so it keeps its name,
+/// and `applyLazyCallForms` then handles the calls to it that were not inlined.
+///
+/// Fills `names.bodies`. Returns an error if an owned function has no definition, or if the name of
+/// a body is taken. The functions before it have then been renamed.
 Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
     names.bodies.clear();
     names.bodies.reserve(names.owned.size());
@@ -991,8 +1000,8 @@ Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
         stub->setAttributes(body->getAttributes());
         stub->setVisibility(GlobalValue::HiddenVisibility);
         stub->setDSOLocal(true);
-        // Every use moves to the stub (constant users included), then each
-        // callee use moves back to the body.
+        // Every use moves to the stub, constant users included, and then each callee use moves back
+        // to the body.
         body->replaceAllUsesWith(stub);
         SmallVector<Use *, 16> calls;
         for (Use &u : stub->uses())
@@ -1005,24 +1014,23 @@ Error renameLazyUnitBodies(Module &m, LazyUnitNames &names) {
     return Error::success();
 }
 
-// Unit entry counters (CGEN_108; an experiment beside the sampler,
-// plans/eco-run-tiering-06x5-counting-detector.md). With a counting form,
-// each body of the unit (`names.bodies`, so after the renaming) adds 1 to the
-// unit's counter word, the external hidden i64 `__eco_count.<owned[0]>` that
-// the engine defines as an absolute symbol inside the code slab:
-//
-//     %c  = load i64, ptr @__eco_count.<head>, align 8
-//     %c1 = add i64 %c, 1
-//     store i64 %c1, ptr @__eco_count.<head>, align 8
-//
-// at the first insertion point after the allocas of the entry block and,
-// under `EntriesAndLoops`, before the terminator of every loop latch (a block
-// that latches two loops counts once; a cycle that is not a natural loop has
-// no latch and stays uncounted). Plain, neither volatile nor atomic: only the
-// mutator runs the code, and the monitor's read is a heuristic. It runs after
-// RS4GC and after the optimiser, adds no call and so no safepoint or stack
-// map record, and defines nothing: the object gains one undefined symbol. A
-// `naked` body is skipped.
+/// Adds the code that counts how often the unit runs, by which `eco-run` finds the units to lower
+/// at tier 1. Does nothing when `names.counting` is `None`.
+///
+/// Each function in `names.bodies` adds 1 to the unit's counter word, the external hidden i64
+/// `__eco_count.<owned[0]>` that the engine defines:
+///
+///    %c  = load i64, ptr @__eco_count.<head>, align 8
+///    %c1 = add i64 %c, 1
+///    store i64 %c1, ptr @__eco_count.<head>, align 8
+///
+/// It does so in the entry block after the allocas and, under `EntriesAndLoops`, before the
+/// terminator of every loop latch. A block that is the latch of two loops counts once. A cycle that
+/// is not a natural loop has no latch and is not counted. A `naked` body is skipped.
+///
+/// The access is neither volatile nor atomic: only the thread that runs Elm code writes the word,
+/// and the engine reads it as a hint. The code goes in after RS4GC and the optimizer and adds no
+/// call, so it adds no stack map record.
 void addUnitCounters(Module &m, const LazyUnitNames &names) {
     if (names.counting == UnitCounting::None || names.owned.empty())
         return;
@@ -1080,12 +1088,8 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
                                       bool eligible) {
     if (!eligible || request == 1)
         return 1;
-    // Only split modules with enough functions to amortize the per-partition
-    // thread + link overhead. ECO_SPLIT_MIN_FUNCS overrides the threshold, so
-    // tests can force a split on small programs. 256 and the divisor below are
-    // PR 45's values, chosen by a sweep (local-dev/split-sweep-pr45, 2026-12-13):
-    // a ~8,000-function program lowered in 3.3 s at 64 partitions against 7.1 s
-    // at 10, with no measurable run-time cost.
+    // A split must pay for its threads and its link. `ECO_SPLIT_MIN_FUNCS` lets tests force a split
+    // on a small program. 256 and the 128 below are tuned values.
     static const unsigned kMinFnsToSplit = [] {
         if (const char *e = ::getenv("ECO_SPLIT_MIN_FUNCS"))
             return (unsigned)strtoul(e, nullptr, 10);
@@ -1094,15 +1098,11 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
     if (numDefinedFns < kMinFnsToSplit)
         return 1;
     unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    // Auto makes up to 4 partitions per core: at most one per core runs at a
-    // time (EcoSplit's worker limit), so smaller partitions mean less LLVM IR
-    // live at once, at the same parallelism (benchmarks/lowering-mem-loop.md,
-    // M7: the compiler's peak fell by ~1.2 GiB with 96 partitions instead of
-    // 24 on 24 cores).
+    // Automatic makes up to 4 partitions per core. By default `EcoSplit` runs at most one per core
+    // at a time, so smaller partitions keep less LLVM IR live at once with the same parallelism.
     unsigned want = (request == 0) ? 4 * cores : request;
-    // An explicit count is taken as given, but a partition never has no
-    // function to hold. Auto makes ~1 partition per 128 functions, at least
-    // 2 once we've decided to split.
+    // An explicit count is taken as given, except that no partition is left without a function.
+    // Automatic makes about one partition per 128 functions, and at least 2.
     if (request != 0)
         return std::max(1u, std::min(want, numDefinedFns));
     unsigned bySize = std::max(2u, numDefinedFns / 128u);
@@ -1111,8 +1111,8 @@ unsigned choosePartitionCountForCount(unsigned numDefinedFns, unsigned request,
 
 namespace {
 
-// Returns the partition count `choosePartitionCountForCount` gives for the
-// number of functions `m` defines.
+/// Returns the partition count that `choosePartitionCountForCount` gives for the number of
+/// functions `m` defines, import copies included.
 unsigned choosePartitionCount(const Module &m, unsigned request, bool eligible) {
     unsigned numDefinedFns = 0;
     for (const Function &F : m)
@@ -1161,10 +1161,8 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
                                                       const EcoObjectCodegenOptions &codegen) {
     std::string triple = sys::getDefaultTargetTriple();
 #if defined(__APPLE__) && defined(ECO_MACOS_MIN)
-    // Stamp the minimum macOS version eco and the runtime archives are built
-    // for (ECO_MACOS_MIN, from CMAKE_OSX_DEPLOYMENT_TARGET) into the objects'
-    // LC_BUILD_VERSION, rather than the darwin<N> version of whatever host
-    // LLVM was built on.
+    // The objects' minimum macOS version is the one eco and the runtime archives are built for, not
+    // the darwin<N> version of the host LLVM was built on.
     triple = Triple(Triple(triple).getArchName(), "apple",
                     std::string("macosx") + ECO_MACOS_MIN)
                  .str();
@@ -1179,10 +1177,8 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
     }
 
     TargetOptions targetOpts;
-    // Emit each function/data global into its own section so a later
-    // `--gc-sections` link can trim dead code at section granularity. Harmless
-    // for shared-lib output. (The .llvm_stackmaps section must be KEPT
-    // explicitly at link time, since nothing relocates into it.)
+    // Sections of their own let a `--gc-sections` link drop dead code and data. Such a link must
+    // keep the .llvm_stackmaps section explicitly, because nothing refers to it.
     targetOpts.FunctionSections = codegen.functionSections;
     targetOpts.DataSections = true;
     if (codegen.dwarfUnwindAlways)
@@ -1191,7 +1187,6 @@ std::unique_ptr<TargetMachine> createEcoTargetMachine(Module &module,
         targetOpts.UseInitArray = true;
     auto codeGenOpt = static_cast<CodeGenOptLevel>(std::min(optLevel, 3u));
 
-    // Pinned CPU and features, never the host's: see kEcoTargetCPU.
     TargetMachine *tm = target->createTargetMachine(
         Triple(triple), kEcoTargetCPU, kEcoTargetFeatures, targetOpts,
         Reloc::PIC_, CodeModel::Small, codeGenOpt);
@@ -1214,21 +1209,20 @@ EcoTargetIdentity ecoTargetIdentity(const EcoObjectCodegenOptions &codegen) {
             tm->getTargetFeatureString().str()};
 }
 
-// Returns whether `f` is an EcoSplit import copy stamped
-// `gc-leaf-function`: an `available_externally` definition with that stamp.
-// Only EcoSplit makes `available_externally` definitions. Such a copy is
-// either a leaf import copy (plan 08 P) or a `$cap` import copy kept past
-// the prepass (`keepLeafCapCopies`); the partition worker drops every other
-// copy before RS4GC.
+/// Returns whether `f` is an import copy stamped `gc-leaf-function`. An import copy is an
+/// `available_externally` definition, which `EcoSplit` makes, or `EcoLoopSwap` in a JIT unit.
+///
+/// RS4GC gives such a copy no statepoint, so the inliner may still use it afterwards.
+/// `runEcoBackend` drops every other import copy before RS4GC.
 static bool isLeafImportCopy(const Function &f) {
     return !f.isDeclaration() && f.hasAvailableExternallyLinkage() &&
            f.hasFnAttribute("gc-leaf-function");
 }
 
-// Returns whether a partition worker under parallel-opt `cgu` keeps a `$cap`
-// import copy stamped `gc-leaf-function` past the prepass, so the -O2
-// inliner can inline it at the sites the prepass did not (plan 08 step 5).
-// On unless `ECO_SPLIT_KEEP_LEAF_CAP_COPIES` is `0`.
+/// Returns whether a partition worker under `Cgu` keeps a `$cap` import copy stamped
+/// `gc-leaf-function` past the prepass, so that the optimizer's inliner can inline it at the sites
+/// the prepass did not. True unless `ECO_SPLIT_KEEP_LEAF_CAP_COPIES` is `0`; the variable is read
+/// once.
 static bool keepLeafCapCopies() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_SPLIT_KEEP_LEAF_CAP_COPIES");
@@ -1237,12 +1231,12 @@ static bool keepLeafCapCopies() {
     return on;
 }
 
-// Stops the process with a fatal error if a definition in `m` stamped
-// `gc-leaf-function` has interposable linkage, or makes a call that
-// `llvm::callsGCLeafFunction` does not count as leaf, that
-// is, a call RS4GC would statepoint. The check does not depend on `hasGC()`,
-// so it also covers functions RS4GC never processes, where the check after
-// RS4GC in `runRS4GCAndMaybeFramePointers` finds nothing.
+/// Stops the process with a fatal error if a definition in `m` stamped `gc-leaf-function` has
+/// interposable linkage, or makes a call that `llvm::callsGCLeafFunction` does not count as leaf,
+/// that is, a call RS4GC would turn into a statepoint.
+///
+/// The check does not depend on `hasGC()`, so it also covers functions RS4GC never processes, in
+/// which the check after RS4GC in `runRS4GCAndMaybeFramePointers` finds nothing.
 static void checkStampedBodies(Module &m) {
     TargetLibraryInfoImpl TLII(m.getTargetTriple());
     TargetLibraryInfo TLI(TLII);
@@ -1266,8 +1260,9 @@ static void checkStampedBodies(Module &m) {
     }
 }
 
-// Returns whether every scope in the `!noalias` list `md` belongs to the
-// alias scope domain SpanToLLVM gives the array builders ("eco.span.array").
+/// Returns whether `md` is a non-empty `!noalias` list whose scopes all belong to "eco.span.array",
+/// the alias scope domain that the lowering of span templates gives to array builders. `md` may be
+/// null.
 static bool isSpanArrayNoalias(const MDNode *md) {
     if (!md || md->getNumOperands() == 0)
         return false;
@@ -1291,11 +1286,9 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     if (!opts.preDumpPath.empty())
         dumpIRTo(m, opts.preDumpPath, "pre-rs4gc");
 
-    // RS4GC drops `!noalias` from every load and store, since a statepoint
-    // touches the whole heap. A span template's load is `noalias` with the
-    // stores into an array allocated after the loaded array existed, a
-    // property no statepoint changes (plans/eco-span-03 P3.7), so those lists
-    // are put back afterwards; the scope declarations are calls RS4GC keeps.
+    // RS4GC drops `!noalias` from loads and stores, since a statepoint may touch the whole heap.
+    // The load of a span template is `noalias` with the stores into an array allocated after the
+    // loaded array existed, which no statepoint changes, so those lists are put back afterwards.
     SmallVector<std::pair<WeakVH, MDNode *>, 32> spanNoalias;
     for (Function &f : m)
         for (BasicBlock &bb : f)
@@ -1307,8 +1300,6 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     if (gcFreeLeafMode() == GcFreeMode::Stamp)
         checkStampedBodies(m);
 
-    // RS4GC pipeline: inserts gc.statepoint/gc.relocate for all
-    // GC-triggering calls in functions with gc "eco-gc".
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -1331,12 +1322,10 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
     if (!opts.postDumpPath.empty())
         dumpIRTo(m, opts.postDumpPath, "rs4gc");
 
-    // A stamped function that RS4GC still statepointed means the GC-free
-    // fixpoint was unsound: a wrongly stamped function that allocates leaves
-    // stale pointers in its callers. RS4GC processes a function on hasGC()
-    // alone, not on the function's own gc-leaf attribute, so this scan can
-    // fail. It follows the post-RS4GC dump so a failing build still leaves
-    // the IR on disk.
+    // A statepoint in a stamped function means that the GC-free analysis was wrong, and a wrongly
+    // stamped function that allocates leaves stale pointers in its callers. RS4GC processes a
+    // function on `hasGC()` alone, whatever its own gc-leaf attribute, so this scan can fail. It
+    // follows the dump, so that a failing build still leaves the IR on disk.
     if (gcFreeLeafMode() == GcFreeMode::Stamp) {
         for (Function &f : m) {
             if (f.isDeclaration() || !f.hasFnAttribute("gc-leaf-function"))
@@ -1352,14 +1341,11 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
         }
     }
 
-    // Leaf-selective frame pointers (the default; ECO_FP_LEAF=0 puts the
-    // attribute on every definition): a function gets frame-pointer=all only
-    // if it contains a statepoint, whose stack-map record is read during a
-    // stack walk, or a call to eco_gc_push_stack_range anywhere in its body.
-    // Do not narrow that second test to the entry block: the rooted argument
-    // and capture arrays register ranges outside it. A statepoint-free
-    // function makes only gc-leaf calls, so no collection can start beneath
-    // it, and it may use the frame-pointer register freely.
+    // A function gets a frame pointer if it contains a statepoint, whose stack-map record is read
+    // during a stack walk, or a call to `eco_gc_push_stack_range` that `expandRootRangeOps` left.
+    // The second test must not be narrowed to the entry block, because argument and capture arrays
+    // are registered outside it. A function without a statepoint makes only gc-leaf calls, so no
+    // collection can start beneath it, and it may use the frame-pointer register freely.
     if (opts.addFramePointerAttr) {
         static const bool fpLeaf = [] {
             const char *e = ::getenv("ECO_FP_LEAF");
@@ -1398,8 +1384,8 @@ void runRS4GCAndMaybeFramePointers(Module &m, const RS4GCOptions &opts) {
             }
         }
         if (fpLeaf && envNamed("ECO_FP_LEAF")) {
-            // Single write: worker flavours run this concurrently and
-            // llvm::errs() is unbuffered — chained << would interleave.
+            // Written in one call, because partition threads run this at the same time and `errs()`
+            // is unbuffered.
             std::string line;
             raw_string_ostream os(line);
             os << "[gcfree-fp] frame-pointer=all on " << numStamped
@@ -1435,11 +1421,11 @@ bool hasReachabilityStamp(const Module &m) {
     return m.getModuleFlag("eco-reach") != nullptr;
 }
 
+/// Removes the `eco-reach` module flag from `m`, if it is there. The flag must not reach an object.
 static void stripReachabilityStamp(Module &m);
 
-// Removing dead constant users matters because translation's constant folder
-// can leave unused ConstantExprs that make Function::hasAddressTaken true,
-// and capacity hoisting (CGEN_074) reads that.
+// Translation's constant folder can leave unused constant expressions that make
+// `Function::hasAddressTaken` true, and capacity hoisting reads that, so they are removed here.
 Error finishReachability(Module &m, ArrayRef<std::string> keep,
                          bool partition) {
     if (!hasReachabilityStamp(m))
@@ -1455,8 +1441,7 @@ Error finishReachability(Module &m, ArrayRef<std::string> keep,
         const char *e = ::getenv("ECO_REACH_VALIDATE");
         return e && *e && !(e[0] == '0' && e[1] == '\0');
     }();
-    // In a partition the oracle would internalize and delete every
-    // definition that only another partition references, so it is skipped.
+    // In a partition the check would delete every definition that only another partition refers to.
     if (!validate || partition)
         return Error::success();
     StringMap<GlobalValue::LinkageTypes> before;
@@ -1497,7 +1482,7 @@ Error checkAddressTaken(const Module &m, const StringMap<bool> &mlirTaken) {
         if (it == mlirTaken.end() && n == "eco_main")
             it = mlirTaken.find("main"); // renamed after translation
         if (it == mlirTaken.end())
-            continue; // LLVM-created
+            continue; // created in LLVM
         ++compared;
         if (it->second != f.hasAddressTaken() && ++mismatch <= 20)
             errs() << "[reach-validate] address-taken mismatch '" << n
@@ -1522,8 +1507,6 @@ void internalizeAndDCE(Module &m, ArrayRef<std::string> keep) {
     };
     internalizeModule(m, mustPreserve);
 
-    // Drop now-unreachable internal functions/globals before RS4GC + opt +
-    // codegen process them.
     PassBuilder PB;
     ModuleAnalysisManager MAM;
     PB.registerModuleAnalyses(MAM);
@@ -1532,9 +1515,8 @@ void internalizeAndDCE(Module &m, ArrayRef<std::string> keep) {
     MPM.run(m, MAM);
 }
 
-// Returns whether a call `cb` may run a GC: it does unless its callee is an
-// LLVM intrinsic or a function declared or stamped `gc-leaf-function`. An
-// indirect call may.
+/// Returns whether the call `cb` may start a collection. It may unless it calls an LLVM intrinsic,
+/// a function with the `gc-leaf-function` attribute, or inline assembly. An indirect call may.
 static bool reresolveCallMayCollect(const CallBase &cb) {
     const Function *f = cb.getCalledFunction();
     if (!f)
@@ -1542,10 +1524,12 @@ static bool reresolveCallMayCollect(const CallBase &cb) {
     return !(f->isIntrinsic() || f->hasFnAttribute("gc-leaf-function"));
 }
 
-// Returns whether no call that may run a GC lies on the way back from `at` to
-// the definition of `prev`, following unique predecessors from the start of a
-// block; false when the walk leaves a block with several predecessors, reaches
-// the entry without finding `prev`, or runs past a bound.
+/// Returns whether no call that may collect lies on the way back from `at` to the definition of
+/// `prev`.
+///
+/// The walk follows unique predecessors from the start of a block. The result is false if the walk
+/// meets a block without a unique predecessor before it finds `prev`, or passes 4096 instructions.
+/// If `prev` is an argument, its definition is the start of the entry block.
 static bool noGcPointSince(Value *prev, Instruction *at) {
     BasicBlock *bb = at->getParent();
     BasicBlock::reverse_iterator it(at->getIterator());
@@ -1569,13 +1553,12 @@ static bool noGcPointSince(Value *prev, Instruction *at) {
     return false;
 }
 
-// Replaces each `__eco_reresolve_fwd(buffer, prev)` marker call in `m`, which
-// SpanGCSafety placed after an op that might collect to re-resolve an array
-// base (plans/eco-span-03 P3.7): with `prev` itself when no call that may
-// collect lies between `prev`'s definition and the marker (the op turned out
-// GC-free, CGEN_072), and with a `__eco_resolve_fwd(buffer)` marker otherwise,
-// which `expandInlineDerefs` then expands. A forwarding word is written only
-// during a collection, so `prev` stays resolved while none can run.
+/// Replaces each `__eco_reresolve_fwd(buffer, prev)` marker call in `m`, which asks for the base of
+/// the array `buffer` after an operation that might collect. `prev` is the base found before it.
+///
+/// The result is `prev` itself when no call that may collect lies between its definition and the
+/// marker, and a `__eco_resolve_fwd(buffer)` marker otherwise, which `expandInlineDerefs` then
+/// expands. An array moves only in a collection, so `prev` stays right while none can run.
 static void expandReresolveMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_reresolve_fwd");
     if (!marker || marker->use_empty())
@@ -1604,13 +1587,14 @@ static void expandReresolveMarkers(Module &m) {
     }
 }
 
-// Replaces each `__eco_resolve_fwd` marker call in `m` with its operand: the HPointer word is the object's
-// address (HEAP_028), and compiled code never runs while a header forward exists (HEAP_006, HEAP_030 since
-// plans/native-perf-gaps-from-jvm-study.md P6.3). In an ECO_HEAP_VALIDATE build the header is still tested and
-// a forward traps (`llvm.trap`), so a missed case stops the program rather than being read as an object.
-//
-// Must run before every RS4GC flavour, so that RS4GC tracks the operand and the field pointers derived from
-// it as ordinary GC pointers. Does nothing when the marker has no uses.
+/// Replaces each `__eco_resolve_fwd` marker call in `m` with its operand. The word of a heap
+/// pointer is the object's address, and native code never runs while an object's header holds a
+/// forwarding address, so there is nothing to resolve. In a build with `ECO_HEAP_VALIDATE` the
+/// header is still tested and a forwarding header traps (`llvm.trap`), so that a mistake stops the
+/// program.
+///
+/// Must run before RS4GC, so that RS4GC tracks the operand and the field pointers derived from it
+/// as ordinary GC pointers. Does nothing when the marker has no uses.
 static void expandInlineDerefs(Module &m) {
     Function *marker = m.getFunction("__eco_resolve_fwd");
     if (!marker || marker->use_empty())
@@ -1642,21 +1626,18 @@ static void expandInlineDerefs(Module &m) {
     }
 }
 
-// Which `__eco_alloc_inline` markers may expand to an unchecked bump because
-// capacity-check hoisting (CGEN_074) has already guaranteed their nursery
-// space. Produced by `applyCapacityHoisting` and read by `expandInlineAllocs`.
-// Empty means every marker keeps its checked form.
+/// Which `__eco_alloc_inline` markers may expand to an unchecked bump, because capacity-check
+/// hoisting has already guaranteed their nursery space. `applyCapacityHoisting` fills it and
+/// `expandInlineAllocs` reads it. When it is empty, every marker keeps its check.
 struct CapHoistDecisions {
-    // M1: functions whose ENTIRE marker population expands unchecked. Their
-    // capacity guarantee is established by their callers (or, transitively,
-    // by their callers' callers).
+    /// The covered functions, in which every marker expands unchecked. Their callers, or the
+    /// callers of those, have reserved the space.
     DenseSet<Function *> coveredFns;
-    // M2: individual markers inside NON-covered functions that a
-    // caller-local ensure diamond covers. Disjoint from coveredFns, because
-    // covered functions are never scanned for runs.
+    /// The markers in other functions that a check earlier in the same function covers. No marker
+    /// here is in a function of `coveredFns`.
     DenseSet<CallInst *> uncheckedMarkers;
 
-    // Returns whether `marker` expands unchecked.
+    /// Returns whether `marker` expands unchecked.
     bool isUnchecked(CallInst *marker) const {
         return coveredFns.contains(marker->getFunction()) ||
                uncheckedMarkers.contains(marker);
@@ -1664,24 +1645,19 @@ struct CapHoistDecisions {
 };
 
 //===----------------------------------------------------------------------===//
-// Bump-state access
+// Bump-state access.
 //
-// Both bump-state consumers — the HEAP_034 allocation diamond
-// (expandInlineAllocs) and the CGEN_074 hoisted capacity check
-// (applyCapacityHoisting) — need the address of the calling thread's
-// {ptr, end} struct. `eco_bump_state()` returns it, but its body is in the
-// runtime library, which LLVM cannot see here, so each use would be an
-// out-of-line call. In AOT code the address is instead loaded from the
-// initial-exec TLS variable `eco_tl_bump_state`, which the runtime keeps
-// equal to what `eco_bump_state()` returns. The address is stable for a
-// thread; the CONTENTS are still re-loaded per use.
-//
-// JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
-// host's TP offsets; RuntimeDyld keeps the call (callers pass allowTls=false).
+// Inline allocation (`expandInlineAllocs`) and the hoisted capacity check (`applyCapacityHoisting`)
+// both need the address of the calling thread's bump state, the pair of the next free byte and the
+// limit. The runtime function `eco_bump_state()` returns it, but LLVM cannot see its body, so each
+// use would be a call. Where the linker can resolve it (`EcoBackendJob::inlineTls`), the address is
+// instead loaded from the initial-exec TLS variable `eco_tl_bump_state`, which the runtime keeps
+// equal to what the function returns. The address does not change while a thread runs Elm code, but
+// the contents do, so they are loaded again for each use.
 //===----------------------------------------------------------------------===//
 
-// Returns whether the TLS bump-state load may be used: true unless
-// `ECO_INLINE_BUMP_STATE` is exactly "0". Read once per process.
+/// Returns whether the bump state's address may be loaded from TLS: true unless
+/// `ECO_INLINE_BUMP_STATE` is exactly "0". The variable is read once per process.
 static bool bumpStateInlineEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_INLINE_BUMP_STATE");
@@ -1690,8 +1666,8 @@ static bool bumpStateInlineEnabled() {
     return on;
 }
 
-// Returns `m`'s declaration of the runtime's initial-exec TLS variable
-// `eco_tl_bump_state`, adding one if there is none.
+/// Returns `m`'s declaration of the runtime's initial-exec TLS variable `eco_tl_bump_state`, adding
+/// one if there is none. The module owns it.
 static GlobalVariable *getOrCreateBumpStateTls(Module &m) {
     if (auto *gv = m.getGlobalVariable(eco::kTlsBumpStateName, /*AllowInternal=*/true))
         return gv;
@@ -1704,8 +1680,8 @@ static GlobalVariable *getOrCreateBumpStateTls(Module &m) {
     return gv;
 }
 
-// Emits the bump-state address at `b`'s insert point and returns it: a load
-// from `tls` when it is non-null, otherwise a call to `bumpStateCallee`.
+/// Emits code at `b`'s insert point that yields the bump state's address, and returns that value.
+/// The code is a load from `tls`, or a call to `bumpStateCallee` when `tls` is null.
 static Value *emitBumpStateAddr(IRBuilder<> &b, GlobalVariable *tls,
                                 FunctionCallee bumpStateCallee) {
     if (!tls)
@@ -1714,57 +1690,44 @@ static Value *emitBumpStateAddr(IRBuilder<> &b, GlobalVariable *tls,
     return b.CreateAlignedLoad(b.getPtrTy(0), slot, Align(8), "eco.bump.state");
 }
 
-// Replaces each `__eco_alloc_inline(SIZE)` marker call in `m` with inline
-// nursery allocation (HEAP_034), by default the bump-pointer fast/slow
-// diamond:
-//
-//     %state = call ptr @eco_bump_state()          ; memory(none) gc-leaf
-//     %top   = load ptr addrspace(1), ptr %state   ; bump.ptr at +0
-//     %end   = load ptr addrspace(1), ptr %state+8 ; bump.end at +8 (clamped)
-//     %new   = gep i8, %top, SIZE
-//     %miss  = icmp ugt %new, %end
-//     br %miss, slow, fast                          ; !prof slow=1 fast=1<<20
-//   slow:  %r = call ptr addrspace(1) @eco_alloc_inline_slow(SIZE)  ; statepointed
-//   fast:  store %new, %state                       ; publish the bump
-//   cont:  %obj = phi [ %top, fast ], [ %r, slow ]
-//
-// The single compare preserves ALL GC-trigger semantics: NurserySpace's
-// bump.end is pre-clamped to min(from-space extent end, proactive-GC
-// threshold trip) (computeAllocEnd), so both space exhaustion and threshold
-// trips miss into the statepointed slow call, which collects. The from-space
-// is one contiguous extent (HEAP_042), so a miss never means "step to the
-// next block".
-//
-// Address-space discipline: the bump slots are loaded/stored as
-// `ptr addrspace(1)` directly (the HPointer word IS the raw address), so this
-// expansion introduces NO ptrtoint/inttoptr — out of
-// REP_LLVM_001(b)'s provenance rules and fold-immune (REP_LLVM_002) by
-// construction, exactly like expandInlineDerefs.
-//
-// RS4GC-liveness fact (HEAP_034(d)): no bump-derived as1 value is live
-// across the slow call — `%end`/`%miss` die at the branch, `%new` dies at
-// the fast-edge store, and `%top`'s only post-branch use is the merge phi's
-// fast-edge incoming. The phi result is a legitimate fresh base pointer on
-// both edges; the header + field stores the lowering emitted after the
-// marker land in the merge block, so a GC can never observe a
-// partially-initialized object (no safepoint between the phi and the
-// stores).
-//
-// Must run before every RS4GC flavour. Does nothing when the marker has no
-// uses; otherwise erases the marker declaration afterwards.
-//
-// `decisions`, when non-null, selects the UNCHECKED form for the markers it
-// covers: a bump with no end-load, no compare, no slow edge and no phi. Every
-// other marker keeps its diamond.
-//
-// `allowTls` selects how `%state` is obtained: a TLS load of
-// `eco_tl_bump_state` when it is true and `bumpStateInlineEnabled`, otherwise
-// the `eco_bump_state()` call. JIT objects use it only under CGEN_104
-// (JitHostTls): JITLink with the host's TP offsets; RuntimeDyld keeps the call.
-//
-// Stops the process with a fatal error if a marker's size is not a constant
-// multiple of 8 in (0, 4096], or if the number of unchecked expansions
-// differs from what `decisions` covers.
+/// Replaces each `__eco_alloc_inline(SIZE)` marker call in `m` with inline nursery allocation, by
+/// default a checked bump of the allocation pointer:
+///
+///     %state = call ptr @eco_bump_state()          ; memory(none) gc-leaf
+///     %top   = load ptr addrspace(1), ptr %state   ; bump.ptr at +0
+///     %end   = load ptr addrspace(1), ptr %state+8 ; bump.end at +8 (clamped)
+///     %new   = gep i8, %top, SIZE
+///     %miss  = icmp ugt %new, %end
+///     br %miss, slow, fast                          ; !prof slow=1 fast=1<<20
+///   slow:  %r = call ptr addrspace(1) @eco_alloc_inline_slow(SIZE)  ; statepointed
+///   fast:  store %new, %state                       ; publish the bump
+///   cont:  %obj = phi [ %top, fast ], [ %r, slow ]
+///
+/// One compare is enough. The runtime sets the limit to the point where a collection is due or to
+/// the end of the space for new objects, so both cases miss into the slow call, which collects. That
+/// space is one contiguous extent, so there is no next block to step to.
+///
+/// The bump slots are loaded and stored as `ptr addrspace(1)`, because the word of a heap pointer
+/// is its address, so the expansion makes no `ptrtoint` or `inttoptr` that LLVM could fold before
+/// RS4GC.
+///
+/// No pointer into the nursery that the bump made is live across the slow call. `%end` and `%miss`
+/// die at the branch, `%new` at the store on the fast edge, and `%top` is used after the branch
+/// only by the phi's fast edge. The phi is a fresh base pointer on both edges. The header and field
+/// stores that the lowering emitted after the marker land in the merge block with no safepoint
+/// before them, so a collection never sees an object that is partly initialized.
+///
+/// Must run before RS4GC. Does nothing when the marker has no uses, and otherwise erases the
+/// marker's declaration.
+///
+/// `decisions`, when not null, selects the unchecked form for the markers it covers: a bump with no
+/// limit, no compare, no slow edge and no phi. Every other marker keeps its check.
+///
+/// `%state` comes from a load of the TLS variable `eco_tl_bump_state` when `allowTls` and
+/// `bumpStateInlineEnabled` are both true, and from the call to `eco_bump_state()` otherwise.
+///
+/// Stops the process with a fatal error if a marker's size is not a constant multiple of 8 in (0,
+/// 4096], or if the number of unchecked expansions differs from what `decisions` covers.
 static void expandInlineAllocs(Module &m,
                                const CapHoistDecisions *decisions = nullptr,
                                bool allowTls = false) {
@@ -1778,13 +1741,10 @@ static void expandInlineAllocs(Module &m,
     PointerType *as0 = PointerType::get(ctx, 0);
     PointerType *as1 = PointerType::get(ctx, 1);
 
-    // eco_bump_state() -> ptr: address of the calling thread's {ptr as1 at
-    // +0, end as1 at +8}. memory(none): the ADDRESS is thread-stable (set
-    // once at initThread), so LLVM may CSE repeated calls per function and
-    // LICM them out of allocation loops; the CONTENTS change across block
-    // advance / minor GC but are re-loaded per allocation, never cached
-    // across a diamond. speculatable: executing it early is harmless (the
-    // runtime is initialized before any compiled code runs).
+    // The address does not change while a thread runs Elm code, so the call counts as reading no
+    // memory, and LLVM may merge repeated calls and move them out of loops. It is speculatable
+    // because the thread has its heap before any compiled code runs. The contents change, and each
+    // allocation loads them.
     FunctionCallee bumpStateCallee = m.getOrInsertFunction(
         "eco_bump_state", FunctionType::get(as0, {}, /*isVarArg=*/false));
     if (auto *bs = dyn_cast<Function>(bumpStateCallee.getCallee())) {
@@ -1799,10 +1759,8 @@ static void expandInlineAllocs(Module &m,
     GlobalVariable *bumpStateTls =
         useTlsBumpState ? getOrCreateBumpStateTls(m) : nullptr;
 
-    // eco_alloc_inline_slow(i64) -> ptr addrspace(1). Deliberately NOT
-    // gc-leaf: this is the ONE statepoint of an inline-allocated construct
-    // (it may run a minor GC); field values live across it are relocated by
-    // RS4GC as ordinary SSA values (no hand-rooting anywhere).
+    // Not gc-leaf: the slow call is the one statepoint of an inline allocation. RS4GC relocates the
+    // field values that are live across it as ordinary SSA values.
     FunctionCallee slowCallee = m.getOrInsertFunction(
         "eco_alloc_inline_slow",
         FunctionType::get(as1, {i64Ty}, /*isVarArg=*/false));
@@ -1810,8 +1768,7 @@ static void expandInlineAllocs(Module &m,
         sf->setDoesNotThrow();
 
     MDBuilder mdb(ctx);
-    // The slow edge fires once per nursery block (thousands of allocations)
-    // plus once per minor GC — weight it far below the fall-through.
+    // The slow edge is taken only when a collection is due or the space has run out.
     MDNode *unlikely = mdb.createBranchWeights(/*slow=*/1, /*fast=*/1u << 20);
 
     SmallVector<CallInst *, 64> calls;
@@ -1819,8 +1776,8 @@ static void expandInlineAllocs(Module &m,
         if (auto *ci = dyn_cast<CallInst>(u))
             calls.push_back(ci);
 
-    // Bookkeeping cross-check for CGEN_074: how many markers the
-    // decisions claim, vs how many unchecked forms we actually emit.
+    // Cross-check: how many markers the decisions claim, against how many unchecked forms are
+    // emitted.
     unsigned expectUnchecked = 0, gotUnchecked = 0;
     if (decisions)
         for (CallInst *ci : calls)
@@ -1838,17 +1795,12 @@ static void expandInlineAllocs(Module &m,
         Value *state = emitBumpStateAddr(b, bumpStateTls, bumpStateCallee);
         Value *top = b.CreateAlignedLoad(as1, state, Align(8), "eco.bump.top");
 
-        // Covered marker (CGEN_074): unchecked bump. The guarantee comes from
-        // a dominating ensure in this function, or — for a covered callee —
-        // from an ensure in its caller, which is why no local evidence of it
-        // appears here. No end-load, no compare, no slow edge, no phi, hence
-        // no statepoint: this is what makes the enclosing function stampable
-        // by the CGEN_072 fixpoint.
+        // A covered marker needs no check: a check earlier in this function reserved the space, or,
+        // in a covered function, one in a caller. With no slow edge there is no statepoint, which
+        // is what lets the enclosing function be stamped GC-free.
         //
-        // The `ptr` load stays per-bump: store-to-load forwarding collapses a
-        // chain of bumps into register arithmetic where legal, and any
-        // intervening real call conservatively blocks it. Never cache it by
-        // hand across anything.
+        // The pointer is loaded again for each bump. Store-to-load forwarding turns a chain of
+        // bumps into register arithmetic where that is legal, and a call in between blocks it.
         if (decisions && decisions->isUnchecked(ci)) {
             Value *newTop = b.CreateGEP(i8Ty, top,
                                         {b.getInt64(sizeC->getSExtValue())},
@@ -1862,14 +1814,14 @@ static void expandInlineAllocs(Module &m,
 
         Value *endp = b.CreateGEP(i8Ty, state, {b.getInt64(8)}, "eco.bump.endp");
         Value *end = b.CreateAlignedLoad(as1, endp, Align(8), "eco.bump.end");
-        // Plain (non-inbounds) GEP: when the block is nearly full the bumped
-        // address may exceed the block end before the compare rejects it.
+        // Not `inbounds`: when the nursery is nearly full, the bumped address may pass the end of
+        // the extent before the compare rejects it.
         Value *newTop = b.CreateGEP(i8Ty, top,
                                     {b.getInt64(sizeC->getSExtValue())},
                                     "eco.bump.new");
         Value *miss = b.CreateICmpUGT(newTop, end, "eco.bump.miss");
 
-        Instruction *thenTerm = nullptr;  // slow (cold)
+        Instruction *thenTerm = nullptr;  // slow
         Instruction *elseTerm = nullptr;  // fast
         SplitBlockAndInsertIfThenElse(miss, ci, &thenTerm, &elseTerm, unlikely);
 
@@ -1897,11 +1849,73 @@ static void expandInlineAllocs(Module &m,
                            "bookkeeping mismatch");
 }
 
-// Replaces each `__eco_alloc_inline_dyn(size)` marker call in `m` with the same checked bump diamond as
-// `__eco_alloc_inline`, for a size known only at run time (plans/eco-span-05 D7: a List template's backing
-// of up to 510 elements). The size must be a multiple of 8 in (0, 4096], which the slow path asserts; the
-// emitter guarantees it. Capacity hoisting never covers this marker (CGEN_074 sees an unknown size), so it
-// is always checked. Must run before RS4GC; erases the marker declaration.
+/// Replaces the calls `t = eco_scope_begin()` and `eco_scope_end(t)`, which the pass from `createEcoScopesPass` has put
+/// around a scope, with code. A scope in which the bump pointer does not move costs a few loads and stores of
+/// `eco_scope_state` (allocator/Scopes.hpp). Otherwise `eco_scope_end_slow` decides whether to set it back.
+///
+/// Until here the two are calls that may collect, so no capacity check and no group of allocations spans one. The bump
+/// pointer is kept as an `i64`: a collection must not take it for a reference. This must run before RS4GC, so that the
+/// two are not statepoints.
+static void expandScopes(Module &m, bool allowTls) {
+    Function *bf = m.getFunction("eco_scope_begin"), *ef = m.getFunction("eco_scope_end");
+    if (!bf || !ef) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i64 = Type::getInt64Ty(ctx), *as0 = PointerType::get(ctx, 0);
+    FunctionCallee stateFn = m.getOrInsertFunction("eco_bump_state", FunctionType::get(as0, {}, false));
+    if (auto *bs = dyn_cast<Function>(stateFn.getCallee())) {
+        bs->setDoesNotAccessMemory(); bs->setDoesNotThrow(); bs->setWillReturn(); bs->setSpeculatable();
+        bs->addFnAttr("gc-leaf-function");
+    }
+    GlobalVariable *tls = allowTls && bumpStateInlineEnabled() ? getOrCreateBumpStateTls(m) : nullptr;
+    Constant *state = m.getOrInsertGlobal("eco_scope_state", ArrayType::get(i64, 3)), *stack = m.getOrInsertGlobal("eco_object_stack", ArrayType::get(i64, 3));
+    FunctionCallee slow = m.getOrInsertFunction("eco_scope_end_slow", FunctionType::get(Type::getVoidTy(ctx), {i64, i64, i64, i64}, false));
+    if (auto *f = dyn_cast<Function>(slow.getCallee())) { f->setDoesNotThrow(); f->addFnAttr("gc-leaf-function"); }
+    struct Saved { Value *mark, *inner, *written, *breaks, *stack; };
+    DenseMap<Value *, Saved> saved;
+    auto at = [&](IRBuilder<> &b, unsigned i) { return b.CreateConstInBoundsGEP1_64(i64, state, i); };
+    SmallVector<CallInst *> begins, ends;
+    for (User *u : bf->users()) begins.push_back(cast<CallInst>(u));
+    for (User *u : ef->users()) ends.push_back(cast<CallInst>(u));
+    for (CallInst *c : begins) {
+        // A scope that EcoScopes has moved out of a recursive function stays out of it.
+        if (c->getFunction()->getName().contains("$scope")) c->getFunction()->addFnAttr(Attribute::NoInline);
+        IRBuilder<> b(c);
+        Saved s;
+        s.mark = b.CreateAlignedLoad(i64, emitBumpStateAddr(b, tls, stateFn), Align(8), "scope.mark");
+        s.inner = b.CreateAlignedLoad(i64, at(b, 0), Align(8), "scope.inner");
+        s.written = b.CreateAlignedLoad(i64, at(b, 1), Align(8), "scope.written");
+        s.breaks = b.CreateAlignedLoad(i64, at(b, 2), Align(8), "scope.breaks");
+        s.stack = b.CreateAlignedLoad(i64, stack, Align(8), "scope.stack");
+        b.CreateAlignedStore(s.mark, at(b, 0), Align(8));
+        b.CreateAlignedStore(b.getInt64(~0ull), at(b, 1), Align(8));
+        saved[c] = s;
+    }
+    for (CallInst *c : ends) {
+        auto it = saved.find(c->getArgOperand(0));
+        if (it == saved.end()) report_fatal_error("expandScopes: an end without its begin");
+        const Saved s = it->second;
+        IRBuilder<> b(c);
+        Value *now = b.CreateAlignedLoad(i64, emitBumpStateAddr(b, tls, stateFn), Align(8), "scope.now");
+        Value *w = b.CreateAlignedLoad(i64, at(b, 1), Align(8), "scope.w");
+        b.CreateAlignedStore(s.inner, at(b, 0), Align(8));
+        b.CreateAlignedStore(b.CreateBinaryIntrinsic(Intrinsic::umin, s.written, w), at(b, 1), Align(8));
+        Instruction *then = SplitBlockAndInsertIfThen(b.CreateICmpNE(now, s.mark), c, /*Unreachable=*/false);
+        IRBuilder<>(then).CreateCall(slow, {s.mark, s.breaks, w, s.stack});
+    }
+    for (CallInst *c : ends) c->eraseFromParent();
+    for (CallInst *c : begins) c->eraseFromParent();
+    if (!bf->use_empty() || !ef->use_empty()) report_fatal_error("expandScopes: surviving use");
+    bf->eraseFromParent(); ef->eraseFromParent();
+}
+
+/// Replaces each `__eco_alloc_inline_dyn(size)` marker call in `m` with the checked bump of
+/// `expandInlineAllocs`, for a size known only at run time, such as that of a List template's
+/// backing.
+///
+/// The size must be a multiple of 8 in (0, 4096]. The code that emits the marker must guarantee it:
+/// the fast path does not check, and the slow path asserts only the upper bound and the alignment.
+/// Capacity hoisting cannot bound this marker, so its limit is always tested. `allowTls` is as for
+/// `expandInlineAllocs`. Must run before RS4GC; erases the marker's declaration.
 static void expandInlineAllocsDyn(Module &m, bool allowTls) {
     Function *marker = m.getFunction("__eco_alloc_inline_dyn");
     if (!marker)
@@ -1960,44 +1974,34 @@ static void expandInlineAllocsDyn(Module &m, bool allowTls) {
 }
 
 //===----------------------------------------------------------------------===//
-// GC shadow-root-stack expansion
+// Expansion of the shadow root stack's calls.
 //
-// Generated code registers each argument array with the shadow root stack
-// through three runtime calls, `eco_gc_stack_range_point`,
-// `eco_gc_push_stack_range` and `eco_gc_restore_stack_range_point`, which
-// LLVM cannot see into. The shadow stack's cursor is an initial-exec TLS
-// variable (`RootSet`), so in AOT code the protocol can be inline memory
-// traffic instead:
+// Generated code registers each argument array with the shadow root stack through three runtime
+// calls, `eco_gc_stack_range_point`, `eco_gc_push_stack_range` and
+// `eco_gc_restore_stack_range_point`, which LLVM cannot see into. The stack's cursor is the TLS
+// variable `eco_tl_root_sp`, so where the linker can resolve it (`EcoBackendJob::inlineTls`) the
+// calls become inline memory accesses:
 //
-//   point()   -> %p = threadlocal.address @eco_tl_root_sp ; load ptr
-//   push(b,n,m) -> load sp ; store b/+0, n/+8, m/+16 ; store sp+24
-//   restore(t)  -> store t
+//  point()     -> %p = threadlocal.address @eco_tl_root_sp ; load ptr
+//  push(b,n,m) -> load sp ; store b/+0, n/+8, m/+16 ; store sp+24
+//  restore(t)  -> store t
 //
-// The restore point is the cursor itself (StackRootRangeRec is trivially
-// destructible, so there is nothing to unwind), which is why restore collapses
-// to a single store. The token is the cursor's address as a `size_t`, the same
-// value the out-of-line forms use, so inline and out-of-line sites can mix.
-// JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
-// host's TP offsets; RuntimeDyld keeps the call (`allowTls` false there, as
-// for the bump state).
+// The record's layout is that of `StackRootRangeRec` in `allocator/RootSet.hpp`, which asserts
+// these offsets. A record needs no destruction, so a restore is a single store. The restore point
+// is the cursor's address as an integer, the same value the runtime calls use, so inline and called
+// sites can mix.
 //
-// Why this is NOT redundant with RS4GC: an args array is a storage boundary,
-// and REP_LLVM_001 permits `ptr addrspace(1)` -> `i64` there. The moment a GC
-// pointer is ptrtoint'd into the array it stops being an SSA pointer and
-// statepoint coverage ends; the shadow range covers exactly that hole. This
-// pass changes only HOW the range is registered, never WHETHER it is.
+// RS4GC does not make this redundant. Once a GC pointer is written into the array as an integer it
+// is not an SSA pointer that a statepoint covers, and the registered range is what lets the
+// collector find it. The expansion changes only how the range is registered. It creates, loads and
+// stores no `addrspace(1)` value, so RS4GC does not see it.
 //
-// No addrspace(1) value is created, loaded or stored here: the base is an
-// alloca in addrspace(0) and the other two fields are plain i64. The expansion
-// is therefore invisible to RS4GC and outside REP_LLVM_001 entirely.
-//
-// Conservative by construction — a site is expanded only when `count` is a
-// non-zero constant <= 64 (the runtime's own limit) and the base is provably
-// non-null. Anything else keeps the call, which still does the right thing.
+// A push is expanded only when `count` is a constant from 1 to 64, and the base is provably not
+// null. Any other push keeps the call, which tests both itself.
 //===----------------------------------------------------------------------===//
 
-// Returns whether the root-stack calls may be inlined: true unless
-// `ECO_TLS_ROOT_STACK` is exactly "0". Read once per process.
+/// Returns whether the root-stack calls may be inlined: true unless `ECO_TLS_ROOT_STACK` is exactly
+/// "0". The variable is read once per process.
 static bool rootStackInlineEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_TLS_ROOT_STACK");
@@ -2006,8 +2010,8 @@ static bool rootStackInlineEnabled() {
     return on;
 }
 
-// Returns `m`'s declaration of the runtime's initial-exec TLS variable
-// `eco_tl_root_sp`, adding one if there is none.
+/// Returns `m`'s declaration of the runtime's initial-exec TLS variable `eco_tl_root_sp`, adding
+/// one if there is none. The module owns it.
 static GlobalVariable *getOrCreateRootSpTls(Module &m) {
     if (auto *gv = m.getGlobalVariable(eco::kTlsRootSpName, /*AllowInternal=*/true))
         return gv;
@@ -2020,8 +2024,8 @@ static GlobalVariable *getOrCreateRootSpTls(Module &m) {
     return gv;
 }
 
-// Returns whether `v`, after stripping casts and GEPs, is an alloca or a
-// global, and so cannot be null. Any other value counts as possibly null.
+/// Returns whether `v`, after stripping casts and GEPs, is an alloca or a global, and so cannot be
+/// null. False says only that it may be.
 static bool isProvablyNonNullStackPtr(Value *v) {
     v = v->stripPointerCastsAndAliases();
     if (isa<AllocaInst>(v) || isa<GlobalValue>(v))
@@ -2031,11 +2035,9 @@ static bool isProvablyNonNullStackPtr(Value *v) {
     return false;
 }
 
-// Replaces the root-stack calls in `m` with inline TLS traffic as described
-// above. Does nothing unless `allowTls` is true and `rootStackInlineEnabled`;
-// `allowTls` is true for JIT code only under CGEN_104 (JitHostTls). A push
-// whose count or base fails the
-// conditions above keeps its call.
+/// Replaces the root-stack calls in `m` with inline TLS accesses as described above. Does nothing
+/// unless `allowTls` and `rootStackInlineEnabled` are both true. A push whose count or base fails
+/// the conditions above keeps its call.
 static void expandRootRangeOps(Module &m, bool allowTls) {
     if (!allowTls || !rootStackInlineEnabled())
         return;
@@ -2067,9 +2069,9 @@ static void expandRootRangeOps(Module &m, bool allowTls) {
     collect(pushF, pushes);
     collect(restoreF, restores);
 
-    // point(): one TLS load. The address is thread-stable, so LLVM is free to
-    // CSE the threadlocal.address calls; the LOAD is a real load of mutable
-    // state and is re-done wherever the value is needed.
+    // point(): one TLS load. LLVM may merge the `threadlocal.address` calls, because the address
+    // does not change within a thread. The load reads mutable state, so it is done again wherever
+    // the value is needed.
     for (CallInst *ci : points) {
         IRBuilder<> b(ci);
         Value *slot = b.CreateThreadLocalAddress(spTls);
@@ -2079,9 +2081,9 @@ static void expandRootRangeOps(Module &m, bool allowTls) {
         ci->eraseFromParent();
     }
 
-    // restore(token): a single store. Unconditional, unlike the C++ form's
-    // clamp: compiled code emits point/push/call/restore as one balanced unit
-    // per call site, so the token can never be above the cursor.
+    // restore(token): a single store. The runtime function tests the token against the cursor
+    // first, which is not needed here: compiled code emits point, push, call and restore as one
+    // balanced unit for each call site, so the token is never above the cursor.
     for (CallInst *ci : restores) {
         IRBuilder<> b(ci);
         Value *slot = b.CreateThreadLocalAddress(spTls);
@@ -2096,7 +2098,7 @@ static void expandRootRangeOps(Module &m, bool allowTls) {
         Value *base = ci->getArgOperand(0);
         if (!countC || countC->getZExtValue() == 0 ||
             countC->getZExtValue() > 64 || !isProvablyNonNullStackPtr(base))
-            continue;  // keep the call: it re-checks base/count itself
+            continue;  // the call stays, and checks base and count itself
 
         IRBuilder<> b(ci);
         Value *slot = b.CreateThreadLocalAddress(spTls);
@@ -2114,52 +2116,50 @@ static void expandRootRangeOps(Module &m, bool allowTls) {
 }
 
 //===----------------------------------------------------------------------===//
-// `$sat` fast-path diamond
+// The fast path of a saturated closure call (`$sat`).
 //
-// The MLIR lowering brackets each array-building apply with a marker pair:
+// Applying a closure in the general way builds an argument array, registers it and calls the
+// runtime. When the new arguments exactly saturate the closure and their kinds are the ones it
+// declares, the code can instead call the closure's saturated entry with the arguments in
+// registers. The MLIR lowering brackets each such site with a marker pair:
 //
-//   %tok = call ptr @__eco_sat_begin(ptr as1 %clo, i64 N, i64 KC, i64 RC,
-//                                    i64 satByteOff, ...newargs)
-//     ... the generic sequence: alloca, memset, N ptrtoints, the three root
-//         registrations, and the runtime call that splices combined_args ...
-//   call void @__eco_sat_end(ptr %tok, <R> %slowResult)
+//  %tok = call ptr @__eco_sat_begin(ptr as1 %clo, i64 N, i64 KC, i64 RC,
+//                                   i64 satByteOff, ...newargs)
+//    ... the generic sequence: alloca, memset, N ptrtoints, the three root
+//        registrations, and the runtime call that splices combined_args ...
+//  call void @__eco_sat_end(ptr %tok, <R> %slowResult)
 //
-// and this pass turns the pair into the diamond, because a papExtend can sit
-// inside a single-block `scf` region (loopified tail recursion — `List.foldl`'s
-// loop is one) and EcoToLLVM runs BEFORE SCFToControlFlow, so the lowering
-// cannot create blocks there. Same reason `__eco_get_tag_inline` is a marker.
+// The backend turns the pair into the branches below. The lowering cannot, because such a call can
+// sit inside a single-block `scf` region, where it cannot create blocks.
 //
-//   entry:  %W   = load i64, %clo+8                ; n:11|max:11|rk:2|unboxed:40
-//           %n   = W & 0x7FF ; %mx = (W>>11)&0x7FF ; %rk = (W>>22)&3 ; %ub = W>>24
-//           %c1  = (%mx - %n) == N
-//           %c1b = %mx <= SAT_MAX_ARITY (20)       ; every slot described by %ub
-//           %c2  = %rk == RC
-//           %c3  = ((%ub >> 2*(%c1b ? %n : 0)) & ((1<<2N)-1)) == KC
-//           br %c1&%c1b&%c2&%c3, maybe, slow
-//   maybe:  %d   = load ptr, %clo+16               ; the EvaluatorDesc
-//           %sat = load ptr, %d+satByteOff         ; in bounds: %c1 proved N<=P,
-//                                                  ; %c1b proved P<=SAT_MAX_ARITY
-//           br %sat != null, fast, slow
-//   fast:   %rf  = call <R> %sat(ptr as1 %clo, %a0..%aN-1)
-//   slow:   ... the generic sequence ...
-//   cont:   %r   = phi [%rf, fast], [%slowResult, slow]
+//  entry:  %W   = load i64, %clo+8                ; n:11|max:11|rk:2|unboxed:40
+//          %n   = W & 0x7FF ; %mx = (W>>11)&0x7FF ; %rk = (W>>22)&3 ; %ub = W>>24
+//          %c1  = (%mx - %n) == N
+//          %c1b = %mx <= SAT_MAX_ARITY (20)       ; every slot described by %ub
+//          %c2  = %rk == RC
+//          %c3  = ((%ub >> 2*(%c1b ? %n : 0)) & ((1<<2N)-1)) == KC
+//          br %c1&%c1b&%c2&%c3, maybe, slow
+//  maybe:  %d   = load ptr, %clo+16               ; the EvaluatorDesc
+//          %sat = load ptr, %d+satByteOff         ; in bounds: %c1 proved N<=P,
+//                                                 ; %c1b proved P<=SAT_MAX_ARITY
+//          br %sat != null, fast, slow
+//  fast:   %rf  = call <R> %sat(ptr as1 %clo, %a0..%aN-1)
+//  slow:   ... the generic sequence ...
+//  cont:   %r   = phi [%rf, fast], [%slowResult, slow]
 //
-// `%c3` is what makes passing the args UNBOXED sound (REP_ABI_001):
-// it proves the closure's declared slot kinds for the remaining slots equal the
-// site's static assumption. `%c1b` is needed as well —
-// `unboxed` describes only 20 slots, so a wider closure's kind bits must not be
-// compared at all, or the mask test could pass on unrelated bits. It also makes
-// sat[] readable: a descriptor has sat[] only when stage_arity <= SAT_MAX_ARITY
-// (empty above it), and every compiled closure has max_values == stage_arity.
+// `%c3` makes it sound to pass the arguments unboxed: it proves that the closure declares for its
+// remaining slots the kinds that the site assumed. `%c1b` is needed as well. `unboxed` describes
+// only 20 slots, so for a wider closure the mask test could pass on unrelated bits. `%c1b` also
+// makes `sat[]` readable, because a descriptor has `sat[]` only when `stage_arity` is at most
+// `SAT_MAX_ARITY`, and every compiled closure has `max_values` equal to `stage_arity`.
 //
-// The fast edge skips the argument array and its root registration. The
-// pointer args stay `ptr addrspace(1)` into the call, so RS4GC covers them as ordinary SSA
-// values with no shadow-stack registration at all — which is why this pass MUST
-// run before every RS4GC flavour.
+// The fast edge skips the argument array and its registration. Its pointer arguments stay
+// `ptr addrspace(1)` into the call, so RS4GC covers them as ordinary SSA values. That is why the
+// expansion must run before RS4GC.
 //===----------------------------------------------------------------------===//
 
-// Returns whether `$sat` brackets are expanded into diamonds: true unless
-// `ECO_SAT_FAST` is exactly "0". Read once per process.
+/// Returns whether the `$sat` marker pairs get their fast path: true unless `ECO_SAT_FAST` is
+/// exactly "0". The variable is read once per process.
 static bool satFastBackendEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_SAT_FAST");
@@ -2168,8 +2168,8 @@ static bool satFastBackendEnabled() {
     return on;
 }
 
-// Returns whether feedback arms are built (CGEN_113): true unless
-// `ECO_SAT_ARMS` is exactly "0". Read once per process.
+/// Returns whether the arms that profile feedback asks for are built: true unless `ECO_SAT_ARMS` is
+/// exactly "0". The variable is read once per process.
 static bool satArmsEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_SAT_ARMS");
@@ -2178,26 +2178,23 @@ static bool satArmsEnabled() {
     return on;
 }
 
-// Replaces each `__eco_sat_begin` / `__eco_sat_end` bracket in `m` with the
-// diamond above, then erases the marker declarations once unused. A bracket
-// is dropped instead, leaving only the generic sequence, when the fast path
-// is switched off, the end marker is not in the begin marker's block, an
-// operand that must be constant is not, or the new-argument count is not in
-// 1..8. Prints counts to stderr when `ECO_PAP_HISTO` is set.
-//
-// With `pp` (a lazy unit's profile side table, CGEN_112/113):
-// - for a begin marker the numbering recorded as a site, the descriptor load
-//   and the generic sequence's block are recorded (the tier-0 site probes);
-// - a begin marker with the call-site attribute `eco-sat-arms` (tier 1,
-//   `applyUnitFeedback`) gets its arms: in `maybe`, after the descriptor
-//   load and before the `sat[N]` load, per pair one compare of the
-//   descriptor with the named descriptor and, on equality, a direct call of
-//   the named entry with the fast call's arguments, merged into `cont`. The
-//   indirect call would have loaded that entry from that descriptor, so the
-//   arm calls the same function. A pair whose descriptor or entry is not in
-//   the module, or whose entry's type is not the fast call's, is dropped;
-//   `ECO_SAT_ARMS=0` drops every arm. The calls are recorded for
-//   `inlineArmCalls`.
+/// Replaces each `__eco_sat_begin` and `__eco_sat_end` pair in `m` with the branches above, then
+/// erases the marker declarations once unused.
+///
+/// A pair is dropped instead, leaving only the generic sequence, when the fast path is switched
+/// off, an operand that must be constant is not, or the number of new arguments is not in 1 to 8.
+/// Both markers of a pair must be in one block. Prints counts to stderr when `ECO_PAP_HISTO` is set.
+///
+/// `pp` is a lazy unit's table of call sites, or null. When it is given:
+/// - for a begin marker that the table holds as a site, the descriptor load and the block of the
+///   generic sequence are recorded in the table, for the code that counts a site's targets;
+/// - a begin marker with the call-site attribute `eco-sat-arms` gets its arms. An arm is a compare
+///   of the descriptor with one the attribute names and, if they are equal, a direct call of the
+///   entry it names with the arguments of the fast call. The indirect call would have loaded that
+///   entry from that descriptor, so the arm calls the same function. The arms stand in `maybe`
+///   before the load of `sat[N]`. A pair of names is dropped if its descriptor or entry is not in
+///   the module or the entry's type is not the one expected, and every arm is dropped when
+///   `satArmsEnabled` is false. The calls are recorded for `inlineArmCalls`.
 static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
     Function *beginF = m.getFunction("__eco_sat_begin");
     Function *endF = m.getFunction("__eco_sat_end");
@@ -2220,7 +2217,7 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
 
     MDBuilder mdb(ctx);
     unsigned expanded = 0, dropped = 0;
-    // The numbered sites (tier-0 profile, P4).
+    // The index in `pp->sites` of each recorded begin marker.
     DenseMap<const Value *, size_t> siteOf;
     if (pp)
         for (size_t k = 0; k < pp->sites.size(); ++k)
@@ -2229,8 +2226,8 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
     const bool armsOn = satArmsEnabled();
 
     for (CallInst *B : begins) {
-        // Find this bracket's end: the unique __eco_sat_end whose token operand
-        // is B. It is emitted into the same block, after B.
+        // The pair's end is the `__eco_sat_end` whose token is `B`. It is emitted into the same
+        // block.
         CallInst *E = nullptr;
         for (User *u : B->users()) {
             auto *ci = dyn_cast<CallInst>(u);
@@ -2242,8 +2239,6 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
             break;
         }
 
-        // No usable bracket, or the fast path is switched off: drop the markers
-        // and leave the generic sequence exactly as emitted.
         if (!E || !enabled || E->arg_size() != 2) {
             if (E) E->eraseFromParent();
             B->eraseFromParent();
@@ -2288,12 +2283,12 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
         BasicBlock *slow = entry->splitBasicBlock(B, "eco.sat.slow");
         BasicBlock *cont = slow->splitBasicBlock(E, "eco.sat.cont");
 
-        // entry: the guards, in place of the unconditional branch the split left.
+        // The tests replace the unconditional branch that the split left in `entry`.
         Instruction *entryTerm = entry->getTerminator();
         IRBuilder<> b(entryTerm);
         Value *packedSlot = b.CreateGEP(i8Ty, clo, {b.getInt64(8)}, "eco.clo.packed");
         Value *W = b.CreateAlignedLoad(i64Ty, packedSlot, Align(8), "eco.clo.w");
-        // Packed word (HEAP_078): n_values:11 | max_values:11 | rk:2 | unboxed:40.
+        // The packed word is n_values:11 | max_values:11 | rk:2 | unboxed:40, from the low bits up.
         Value *n = b.CreateAnd(W, b.getInt64(0x7FF), "eco.clo.n");
         Value *mx = b.CreateAnd(b.CreateLShr(W, b.getInt64(11)), b.getInt64(0x7FF),
                                 "eco.clo.max");
@@ -2302,17 +2297,13 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
         Value *ub = b.CreateLShr(W, b.getInt64(24), "eco.clo.ub");
         Value *rem = b.CreateSub(mx, n, "eco.clo.rem");
         Value *c1 = b.CreateICmpEQ(rem, b.getInt64(N));
-        // `unboxed` describes 20 slots; a wider closure's kinds are not
-        // readable, and its descriptor's sat[] is empty.
         Value *c1b = b.CreateICmpULE(mx, b.getInt64(Elm::SAT_MAX_ARITY));
         Value *c2 = b.CreateICmpEQ(rk, b.getInt64(rcC->getZExtValue()));
-        // A shift >= 64 gives poison, and `and(false, poison)` is poison;
-        // branching on it is UB. Clamp the shift operand so it is in range even
-        // when the guard fails.
+        // A shift by 64 or more gives poison, and branching on poison is undefined behaviour, so
+        // the shift amount is kept in range even when `%c1b` is false.
         Value *nSafe = b.CreateSelect(c1b, n, b.getInt64(0), "eco.clo.nsafe");
         Value *shift = b.CreateShl(nSafe, b.getInt64(1));
-        // Sat sites carry at most 8 newargs, sat entries at most 16 params
-        // (getOrCreateSatEntry), so the 2N-bit mask never shifts past 63.
+        // `N` is at most 8 here, so the mask of 2N bits is never shifted past bit 63.
         assert(N <= 16 && "sat marker: newarg count past the entry bound");
         Value *km = b.CreateAnd(b.CreateLShr(ub, shift),
                                 b.getInt64((uint64_t{1} << (2 * N)) - 1));
@@ -2327,9 +2318,8 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
         (void)br0;
         entryTerm->eraseFromParent();
 
-        // maybe: the descriptor load. `%c1` proved N <= stage_arity and `%c1b`
-        // proved stage_arity <= SAT_MAX_ARITY, so sat[] has stage_arity + 1
-        // slots here and the load is in bounds.
+        // `%c1` proved N <= stage_arity and `%c1b` proved stage_arity <= SAT_MAX_ARITY, so `sat[]`
+        // has stage_arity + 1 slots here and the load of `sat[N]` is in bounds.
         IRBuilder<> bm(maybe);
         Value *descSlot = bm.CreateGEP(i8Ty, clo, {bm.getInt64(16)}, "eco.clo.desc");
         Value *desc = bm.CreateAlignedLoad(as0, descSlot, Align(8), "eco.evaldesc");
@@ -2338,7 +2328,7 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
                 pp->sites[it->second].desc = desc;
                 pp->sites[it->second].slow = slow;
             }
-        // The arms (CGEN_113): a compare and a direct call per resolved pair.
+        // The arms: a compare and a direct call for each usable pair of names.
         SmallVector<std::pair<BasicBlock *, CallInst *>, 2> arms;
         if (pp && armsOn) {
             const Attribute a = B->getAttributes().getFnAttr(kSatArmsAttr);
@@ -2348,11 +2338,11 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
             for (size_t k = 0; k + 1 < words.size(); k += 2) {
                 GlobalVariable *gd = m.getNamedGlobal(words[k]);
                 Function *fe = m.getFunction(words[k + 1]);
-                // The entry takes the resolved closure base as `ptr` (getOrCreateSatEntry): it
-                // only loads the captures from it, before its one call. The fast edge's
-                // indirect call passes the `ptr addrspace(1)` as is; a direct call needs the
-                // callee's own type, so the arm casts it (and the cast's value is dead after
-                // the loads, so RS4GC has nothing of it to relocate).
+                // The entry takes the closure as a plain `ptr` and only loads the captures through
+                // it before its one call. The indirect call on the fast edge can pass the
+                // `ptr addrspace(1)` as it is, but a direct call needs the callee's own type, so
+                // the arm casts it. The cast is dead after those loads, so RS4GC has nothing of it
+                // to relocate.
                 FunctionType *feTy = fe ? fe->getFunctionType() : nullptr;
                 if (!gd || !feTy || feTy->getReturnType() != satTy->getReturnType() ||
                     feTy->getNumParams() != satTy->getNumParams() || feTy->isVarArg() ||
@@ -2384,12 +2374,11 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
         Value *has = bm.CreateICmpNE(sat, ConstantPointerNull::get(as0));
         bm.CreateCondBr(has, fast, slow);
 
-        // fast: the arity-monomorphised entry, args in registers.
         IRBuilder<> bf(fast);
         CallInst *fastCall = bf.CreateCall(satTy, sat, fastArgs, "eco.sat.r");
         bf.CreateBr(cont);
 
-        // cont: merge. `slow` still falls through to `cont` from the split.
+        // `slow` still falls through to `cont` from the split.
         PHINode *phi = PHINode::Create(slowVal->getType(), 2, "eco.sat.merge",
                                        cont->begin());
         phi->addIncoming(fastCall, fast);
@@ -2420,34 +2409,29 @@ static void expandSatMarkers(Module &m, ProfilePoints *pp = nullptr) {
                      << " descriptors=" << descs << "\n";
     }
 
-    // Markers are erased; drop the now-unused declarations so nothing downstream
-    // (RS4GC, the verifier, the JIT symbol map) ever sees them.
+    // Nothing after this should see the markers' declarations.
     if (beginF->use_empty()) beginF->eraseFromParent();
     if (endF && endF->use_empty()) endF->eraseFromParent();
 }
 
 
 
-// Replaces each call to the marker `markerName` in `m` with a chunked-list
-// projection diamond, fast for a cons cell and slow for a chunk. The fast edge
-// loads the cell word at `slotOffset`; the slow edge calls the runtime helper
-// `slowName`, declared gc-leaf when `slowIsGcLeaf` is set. For the head and
-// tail markers that is:
-//
-//   base = __eco_resolve_fwd(v); tag = header(base) & mask;
-//   tag == Tag_Cons ?  load the cell slot (head +8 / tail +16) through the
-//                      __eco_slot_to_hptr barrier (REP_LLVM_002)
-//                   :  call the chunk-aware runtime helper (head is gc-leaf;
-//                      tail MAY ALLOCATE a successor view and is deliberately
-//                      NOT gc-leaf, so RS4GC statepoints it like any
-//                      allocating call — the HEAP_034 slow-edge pattern).
-//
-// The cell edge is weighted as the likely one. Markers exist for the same
-// reason as
-// __eco_get_tag_inline: the projections sit inside single-block scf regions.
-// MUST run before expandInlineDerefs (emits __eco_resolve_fwd) and before
-// every RS4GC flavour. Erases the marker declaration; stops the process with
-// a fatal error if a use survives.
+/// Replaces each call to the marker `markerName` in `m`, a projection of a list value that is not
+/// Nil, with a test of the value's tag, fast for a cons cell and slow for a chunk. The fast edge
+/// loads the cell word at `slotOffset`. The slow edge calls the runtime function `slowName`,
+/// declared gc-leaf when `slowIsGcLeaf` is set:
+///
+///  base = __eco_resolve_fwd(v); tag = header(base) & mask;
+///  tag == Tag_Cons ?  load the cell slot (head +8, tail +16) through the
+///                     __eco_slot_to_hptr barrier
+///                  :  call the runtime function
+///
+/// The head function is gc-leaf. The tail function may allocate a view of the rest of the chunk, so
+/// it is not, and RS4GC gives it a statepoint. The cell edge is weighted as the likely one.
+///
+/// The marker exists because a projection can sit inside a single-block `scf` region. Must run
+/// before `expandInlineDerefs`, which expands the `__eco_resolve_fwd` it emits, and before RS4GC.
+/// Erases the marker's declaration, and stops the process with a fatal error if a use survives.
 static void expandListProjMarker(Module &m, const char *markerName,
                                  uint64_t slotOffset, const char *slowName,
                                  bool slowIsGcLeaf) {
@@ -2530,20 +2514,20 @@ static void expandListProjMarker(Module &m, const char *markerName,
     marker->eraseFromParent();
 }
 
-// Replaces each call to the list-cursor marker `markerName` in `m` with its
-// inline expansion; `variant` says which marker it is, as the parameter's
-// comment lists. The markers, emitted by the EcoListCursor pass, are:
-//
-//   __eco_list_cur_inline(node, idx)       element at position, !eco.value
-//   __eco_list_cur_{i64,f64,char}_inline   unboxed element variants (char = i32)
-//   __eco_list_step_node_inline(node, idx) next node (cell tail / same chunk
-//                                          while the run lasts / chunk next)
-//   __eco_list_step_idx_inline(node, idx)  next index (0 on node change)
-//
-// Every edge is a pure load, so stepping THROUGH a chunk allocates nothing,
-// unlike `eco_list_tail_hybrid`. All markers are gc-leaf shaped and fully expanded here,
-// before every RS4GC flavour. Positions are normalized: idx > 0 only inside
-// a chunk with idx < run, so the cell edges may assume idx == 0.
+/// Replaces each call to the list-cursor marker `markerName` in `m` with its inline expansion.
+/// `variant` says which marker it is, as the parameter's comment lists. The `EcoListCursor` pass
+/// emits the markers:
+///
+///  __eco_list_cur_inline(node, idx)       element at position, !eco.value
+///  __eco_list_cur_{i64,f64,char}_inline   unboxed element variants (char = i32)
+///  __eco_list_step_node_inline(node, idx) next node (cell tail / same chunk
+///                                         while the run lasts / chunk next)
+///  __eco_list_step_idx_inline(node, idx)  next index (0 on node change)
+///
+/// Every edge only loads, so stepping through a chunk allocates nothing, unlike
+/// `eco_list_tail_hybrid`. A position is normalized: `idx` is above 0 only inside a chunk, and
+/// there it is below the run's length, so the cell edges take it to be 0. Must run before
+/// `expandInlineDerefs` and before RS4GC.
 static void expandListCursorMarker(Module &m, const char *markerName,
                                    int variant /*0=value,1=i64,2=f64,3=char(i32),
                                                  4=stepNode,5=stepIdx*/) {
@@ -2555,8 +2539,8 @@ static void expandListCursorMarker(Module &m, const char *markerName,
 
     LLVMContext &ctx = m.getContext();
     Type *i8Ty = Type::getInt8Ty(ctx);
-    // Elm Char = i32 code point (eco::kEcoCharBits); its slot word holds the
-    // code point zero-extended to 64 bits, so a trunc recovers it.
+    // A Char is an i32 code point, and its slot word holds it zero-extended to 64 bits, so a trunc
+    // recovers it.
     Type *charTy = Type::getInt32Ty(ctx);
     Type *i32Ty = Type::getInt32Ty(ctx);
     Type *i64Ty = Type::getInt64Ty(ctx);
@@ -2589,12 +2573,10 @@ static void expandListCursorMarker(Module &m, const char *markerName,
             tag, ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Cons),
             "eco.curiscell");
 
-        // No branch weights: a chunk arm marked cold made the register allocator spill around it
-        // (plans/native-vs-js-gaps.md N2).
+        // No branch weights: with a chunk arm marked cold, the register allocator spills around it.
         Instruction *cellTerm = nullptr, *chunkTerm = nullptr;
         SplitBlockAndInsertIfThenElse(isCell, ci, &cellTerm, &chunkTerm);
 
-        // Cell edge.
         IRBuilder<> fb(cellTerm);
         Value *cellVal = nullptr;
         if (variant <= 3) {
@@ -2619,7 +2601,6 @@ static void expandListCursorMarker(Module &m, const char *markerName,
         }
         BasicBlock *cellBB = cellTerm->getParent();
 
-        // Chunk edge: shared field loads.
         IRBuilder<> sb(chunkTerm);
         Value *offP = sb.CreateGEP(i8Ty, base, ConstantInt::get(i64Ty, 16));
         Value *off = sb.CreateZExt(
@@ -2696,16 +2677,17 @@ static void expandListCursorMarker(Module &m, const char *markerName,
     marker->eraseFromParent();
 }
 
-// Expands, together, the list-cursor markers on one position of a walk: the element reads and the step pair
-// the EcoListCursor rewrite emits on one (node, idx) pair in one function (plans/native-vs-js-gaps.md N2).
-// Expanded one marker at a time, each re-resolved the node and its backing through a forwarding check and
-// re-tested the node's tag; here a group is expanded once, at a member that dominates the others: one
-// forwarding check and one tag test on the node, one forwarding check on a chunk's backing, then every
-// requested value. That is sound because a list is immutable and a forwarding header is written only during a
-// collection (HEAP_006, HEAP_030): values computed at the leader are the ones each member would have read, and
-// RS4GC relocates the pointers among them across any GC point in between. Inside a chunk, staying in the run
-// is a branch weighted to stay; a select there made the next node wait for the backing loads. A group without
-// a dominating member is left to `expandListCursorMarker`.
+/// Expands together the list-cursor markers on one position of a walk: the element reads and the
+/// step pair that have the same (node, idx) operands in one function.
+///
+/// A group is expanded once, at a member that dominates the others, so its members share one test
+/// of the node's tag and the loads of its fields. That is sound because a list is immutable: a
+/// value computed at that member is the one each other member would have read, and RS4GC relocates
+/// the pointers among them across any collection in between. Inside a chunk, a branch weighted to
+/// stay decides whether the walk stays in the run. A select would make the next node wait for the
+/// loads from the backing.
+///
+/// A group without a dominating member is left to `expandListCursorMarker`.
 static void expandListCursorGroups(Module &m) {
     static const char *const names[6] = {"__eco_list_cur_inline", "__eco_list_cur_i64_inline",
                                          "__eco_list_cur_f64_inline", "__eco_list_cur_char_inline",
@@ -2720,8 +2702,8 @@ static void expandListCursorGroups(Module &m) {
     if (groups.empty())
         return;
 
-    // Leaders first, from dominator trees of the functions as they are: splitting blocks below keeps the
-    // dominance between the original instructions.
+    // Choose the members first, from the dominator trees of the functions as they are. The block
+    // splits below keep the dominance between the original instructions.
     MapVector<Function *, std::unique_ptr<DominatorTree>> dts;
     SmallVector<std::pair<CallInst *, SmallVector<std::pair<CallInst *, int>, 4>>, 32> work;
     for (auto &[key, members] : groups) {
@@ -2878,10 +2860,12 @@ static void expandListCursorGroups(Module &m) {
     }
 }
 
-// Replaces each `__eco_list_cur_tag_inline(node)` with the tag `eco_get_tag` would give a list value: the
-// EcoListCursor rewrite emits it for the tag tests on a walked list, whose node is either the Nil constant or a
-// cons cell or chunk (ctor 1). The embedded-constant bit (ptr_ind, bit 2) decides it with no load: CONSTANT_TAG
-// when set, 1 otherwise. The ptrtoint feeds only this block's bit test (REP_LLVM_001(c)/(d)).
+/// Replaces each `__eco_list_cur_tag_inline(node)` marker call in `m` with the tag that
+/// `eco_get_tag` would give for `node`, which is a list on a walk: `CONSTANT_TAG` for Nil, and 1
+/// for a cons cell or a chunk.
+///
+/// The bit that marks an embedded constant decides it with no load. The `ptrtoint` is used only by
+/// the bit test in the same block, so no integer copy of a heap pointer lives across a collection.
 static void expandListCursorTags(Module &m) {
     Function *marker = m.getFunction("__eco_list_cur_tag_inline");
     if (!marker)
@@ -2908,7 +2892,7 @@ static void expandListCursorTags(Module &m) {
     marker->eraseFromParent();
 }
 
-// Expands every list-cursor marker in `m`: the tag tests, the groups on one position, then any marker left.
+/// Expands every list-cursor marker in `m`: the tag tests, the groups on one position, then any marker left.
 static void expandListCursorMarkers(Module &m) {
     expandListCursorTags(m);
     expandListCursorGroups(m);
@@ -2920,19 +2904,16 @@ static void expandListCursorMarkers(Module &m) {
     expandListCursorMarker(m, "__eco_list_step_idx_inline", 5);
 }
 
-// The byte offset of `Header::size` inside the 8-byte object header.
-// HEAP_025/HEAP_032: for EVERY String form this word IS the logical UTF-16
-// length. Deliberately NOT the array length offset (8, layout::ArrayLengthOffset)
-// -- arrays keep their length in a field AFTER the header, so a copy-paste from
-// ArrayLengthOpLowering would read the first two UTF-16 chars of a Tag_String leaf.
+/// The byte offset of `Header::size` inside the 8-byte object header. For every String form this
+/// word is the length in UTF-16 code units. An array keeps its length in a field after the header
+/// instead, at another offset.
 static constexpr uint64_t kHeaderSizeFieldOffset = offsetof(Elm::Header, size);
 static_assert(kHeaderSizeFieldOffset == 4,
               "Header::size moved; expandStringLenMarkers reads it directly");
 
-// Returns whether value-equality markers expand to the inline diamond: true
-// unless `ECO_VALUE_EQ_INLINE` is exactly "0", which leaves a bare call.
-// Read once per process.
-static bool valueEqInlineEnabled() {  // ECO_VALUE_EQ_INLINE=0 -> bare call
+/// Returns whether value-equality markers get their inline tests: true unless `ECO_VALUE_EQ_INLINE`
+/// is exactly "0", which leaves a plain call. The variable is read once per process.
+static bool valueEqInlineEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_VALUE_EQ_INLINE");
         return !(e && e[0] == '0' && e[1] == '\0');
@@ -2940,36 +2921,30 @@ static bool valueEqInlineEnabled() {  // ECO_VALUE_EQ_INLINE=0 -> bare call
     return on;
 }
 
-// Returns whether `Elm_Kernel_Utils_equal` is stamped gc-leaf by switch, as
-// `valueEqGcLeafEnv` in `Passes/EcoCapHoistCore.h` decides.
-static bool valueEqGcLeafEnabled() {  // ECO_VALUE_EQ_GCLEAF=1 -> stamp
-    return valueEqGcLeafEnv(); // shared with the MLIR planners
-}
-
-// Replaces each `__eco_value_eq(a, b) -> i1` marker call in `m` with the
-// word-equality diamond below, or with a bare call to `Elm_Kernel_Utils_equal`
-// when `valueEqInlineEnabled` is false. MUST run before EVERY RewriteStatepointsForGC flavour
-// and before propagateGcFreeLeafAttrs (CGEN_072), so the fixpoint sees arm 3 as a
-// call to a gc-leaf declaration rather than an unknown marker.
-//
-//   head: %same = icmp eq ptr addrspace(1) %a, %b
-//         br %same, cont, test
-//   test: %aw = ptrtoint %a ; %bw = ptrtoint %b        (REP_LLVM_001(d): the i64s
-//         %any = icmp ne (and (or %aw,%bw), 4), 0       are consumed by or/and/icmp
-//         %evh = Empty (0x6) on one side, heap on the   in this SAME block)
-//                other (may be a zero-length String)
-//         br (%any & !%evh), cont, slow
-//   slow: %r  = call @Elm_Kernel_Utils_equal(%a, %b)
-//         %rb = icmp eq %r, inttoptr(0x5)
-//         br cont
-//   cont: %res = phi i1 [true, head], [false, test], [%rb, slow]
-//
-// Whether or not there are markers, the module's `Elm_Kernel_Utils_equal`
-// declaration, which is added only when the marker is declared, is stamped
-// gc-leaf when `valueEqGcLeafEnabled` or `planVeq` holds. `planVeq` is
-// the value-eq predicate the MLIR plan stamped (eco-gcfree-plan or
-// eco-cap-plan), so a module reaches the planner's answer. Erases the marker
-// declaration; stops the process with a fatal error if a use survives.
+/// Replaces each `__eco_value_eq(a, b) -> i1` marker call in `m` with the tests below, or with a
+/// plain call to `Elm_Kernel_Utils_equal` when `valueEqInlineEnabled` is false:
+///
+///  head: %same = icmp eq ptr addrspace(1) %a, %b
+///        br %same, cont, test
+///  test: %aw = ptrtoint %a ; %bw = ptrtoint %b
+///        %any = icmp ne (and (or %aw,%bw), 4), 0
+///        %evh = Empty (0x6) on one side, heap on the
+///               other (may be a zero-length String)
+///        br (%any & !%evh), cont, slow
+///  slow: %r  = call @Elm_Kernel_Utils_equal(%a, %b)
+///        %rb = icmp eq %r, inttoptr(0x5)
+///        br cont
+///  cont: %res = phi i1 [true, head], [false, test], [%rb, slow]
+///
+/// The integers in `test` are used only in that block, so none lives across a collection.
+///
+/// Whether or not there are markers, the module's `Elm_Kernel_Utils_equal` declaration is stamped
+/// gc-leaf when `valueEqGcLeaf` or `planVeq` is true. `planVeq` is what the MLIR plan
+/// assumed about that function, so the module agrees with its plan.
+///
+/// Must run before RS4GC, and before the GC-free stamps are made, so that they see a call to the
+/// function and not a marker. Erases the marker's declaration, and stops the process with a fatal
+/// error if a use survives.
 static void expandValueEqFastPath(Module &m, bool planVeq) {
     LLVMContext &ctx = m.getContext();
     Type *i1Ty = Type::getInt1Ty(ctx), *i64Ty = Type::getInt64Ty(ctx);
@@ -2979,21 +2954,18 @@ static void expandValueEqFastPath(Module &m, bool planVeq) {
     const uint64_t emptyWord = constBit | (uint64_t)Elm::Const_Empty; // 0x6
 
     Function *marker = m.getFunction("__eco_value_eq");
-    // Arm 3 needs the decl; create it only when there is a marker to expand.
     FunctionCallee eqCallee;
     if (marker)
         eqCallee = m.getOrInsertFunction(
             "Elm_Kernel_Utils_equal", FunctionType::get(as1, {as1, as1}, false));
 
-    // Module-wide gc-leaf stamp. MUST sit ABOVE the marker early-return: a module
-    // can call Elm_Kernel_Utils_equal with NO eco.value.eq in it, and those modules
-    // need the stamp too. getFunction, NOT getOrInsertFunction: never conjure the
-    // decl into a module that does not reference it.
+    // This stands above the early return because a module can call `Elm_Kernel_Utils_equal` without
+    // holding a marker. It adds no declaration to a module that has none.
     if (Function *eqFn = m.getFunction("Elm_Kernel_Utils_equal"))
-        if (valueEqGcLeafEnabled() || planVeq)
-            eqFn->addFnAttr("gc-leaf-function");  // NEVER memory(none)/speculatable
+        if (valueEqGcLeaf() || planVeq)
+            eqFn->addFnAttr("gc-leaf-function");  // not memory(none) or speculatable: it reads the heap
 
-    if (!marker) return;  // pruned by EcoToLLVM.cpp when unused
+    if (!marker) return;
 
     SmallVector<CallInst *, 64> calls;
     for (User *u : marker->users())
@@ -3002,7 +2974,7 @@ static void expandValueEqFastPath(Module &m, bool planVeq) {
     for (CallInst *ci : calls) {
         Value *a = ci->getArgOperand(0), *b = ci->getArgOperand(1);
         IRBuilder<> b0(ci);
-        if (!valueEqInlineEnabled()) {  // bare call
+        if (!valueEqInlineEnabled()) {
             Value *r = b0.CreateCall(eqCallee, {a, b}, "eq.r");
             Value *tc = b0.CreateIntToPtr(ConstantInt::get(i64Ty, trueWord), as1);
             ci->replaceAllUsesWith(b0.CreateICmpEQ(r, tc, "eq.res"));
@@ -3025,14 +2997,11 @@ static void expandValueEqFastPath(Module &m, bool planVeq) {
         Value *any = tb.CreateICmpNE(
             tb.CreateAnd(tb.CreateOr(aw, bw), ConstantInt::get(i64Ty, constBit)),
             ConstantInt::get(i64Ty, 0), "eq.anyconst");
-        // HEAP_071: the Empty constant equals a zero-length heap
-        // String, so Empty vs a heap pointer is not decided by the words: it
-        // takes the slow arm (Utils_equal checks the length). Every other
-        // pair with a constant is unequal. The Empty test ignores bits 43-52,
-        // so a tagged Empty (a bare `A ""` of a tagged union, HEAP_086) against
-        // a heap word also takes the slow arm, which compares the tags and
-        // then the length; so does a spare null word (HEAP_085), which the
-        // kernel finds unequal.
+        // A pair of unequal words with an embedded constant among them is unequal, with one
+        // exception. The Empty constant equals a heap String of length 0, so Empty against a heap
+        // pointer takes the slow arm, which checks the length. The Empty test ignores bits 43 to
+        // 52, where an Empty can carry an index. Such a word against a heap pointer also takes the
+        // slow arm, and `Elm_Kernel_Utils_equal` decides.
         Value *zero = ConstantInt::get(i64Ty, 0);
         Value *cb = ConstantInt::get(i64Ty, constBit);
         Value *ew = ConstantInt::get(i64Ty, emptyWord);
@@ -3065,22 +3034,16 @@ static void expandValueEqFastPath(Module &m, bool planVeq) {
     marker->eraseFromParent();
 }
 
-// Replaces each `__eco_string_len_inline` marker call in `m` with the
-// observable semantics of `Elm_Kernel_String_length`:
-//
-//   ptr_ind set (ANY embedded constant) -> 0
-//       Empty  : the kernel's alloc::isEmptyString guard returns 0 directly.
-//       Others : Export::toPtr maps them to nullptr and StringOps::length's
-//                `if (!str) return 0;` returns 0 (unreachable for a String).
-//   otherwise -> resolve forwarding (HEAP_030) + load u32 at header offset 4
-//                + zext to i64   (no per-tag dispatch, HEAP_025/HEAP_032)
-//
-// The ptr_ind test -- not a whole-word `== 0x6` -- is what makes this exact: the
-// word test would dereference address 4/5 for a Bool constant where the kernel
-// returns 0. Marker (not an MLIR diamond) because eco.string.length sits
-// inside single-block scf regions, as for __eco_get_tag_inline. MUST run
-// before expandInlineDerefs. Erases the marker declaration; stops the process
-// with a fatal error if a use survives.
+/// Replaces each `__eco_string_len_inline` marker call in `m` with the length of the String
+/// as an i64: 0 for any embedded constant, and otherwise the `size` word of the object's header,
+/// which holds the length of every String form.
+///
+/// The test is of the embedded-constant bit and not of the whole Empty word. Comparing with Empty
+/// alone would make the code read memory at the address that another constant's bits spell.
+///
+/// The marker exists because `eco.string.length` can sit inside a single-block `scf` region. Must
+/// run before `expandInlineDerefs`, which expands the `__eco_resolve_fwd` it emits. Erases the
+/// marker's declaration, and stops the process with a fatal error if a use survives.
 static void expandStringLenMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_string_len_inline");
     if (!marker || marker->use_empty()) {
@@ -3107,9 +3070,9 @@ static void expandStringLenMarkers(Module &m) {
     for (CallInst *ci : calls) {
         Value *v = ci->getArgOperand(0);
         IRBuilder<> b(ci);
-        // ALL direct users of the ptrtoint stay in THIS block -- EcoPtrIntVerify
-        // accepts the bit-test chain same-BB only (REP_LLVM_001(d));
-        // downstream blocks never see `bits`.
+        // Every use of the `ptrtoint` stays in this block, so no integer copy of the pointer lives
+        // across a collection. `EcoPtrIntVerify`, which runs in builds with
+        // `ECO_LOWERING_VALIDATION`, accepts these bit tests only in the block of the `ptrtoint`.
         Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.strbits");
         Value *ptrInd = b.CreateAnd(b.CreateLShr(bits, PTR_IND_BIT), 1);
         Value *isConst =
@@ -3117,7 +3080,7 @@ static void expandStringLenMarkers(Module &m) {
 
         Instruction *constTerm = nullptr, *heapTerm = nullptr;
         SplitBlockAndInsertIfThenElse(isConst, ci, &constTerm, &heapTerm);
-        BasicBlock *contBB = ci->getParent();  // ci now lives in the join block
+        BasicBlock *contBB = ci->getParent();
         BasicBlock *constBB = constTerm->getParent();
 
         IRBuilder<> hb(heapTerm);
@@ -3143,37 +3106,42 @@ static void expandStringLenMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// The byte offsets of the units of the two String leaf forms, which `__eco_string_data_inline` reads
-// inline (plans/eco-span-04, inline follow-up); every other form goes to eco_string_data.
+/// The byte offset of the code units in a UTF-16 String leaf.
 static constexpr uint64_t kStringCharsOffset = offsetof(Elm::ElmString, chars);
+/// The byte offset of the bytes in a UTF-8 String leaf.
 static constexpr uint64_t kStringUtf8BytesOffset = offsetof(Elm::ElmStringUtf8Leaf, bytes);
 static_assert(kStringCharsOffset == 8 && kStringUtf8BytesOffset == 8,
               "a String leaf's units moved; expandStringDataMarkers reads them directly");
-// The fields the other flat forms are read through (plans/eco-span-04, slice/large/view follow-up): a
-// large String's or large Bytes' pinned `body` word, a slice's or UTF-8 view's `base` word and `offset`,
-// and a ByteBuffer's bytes (a view's base).
+/// The byte offset of a large String's `body` word, which leads to its units.
 static constexpr uint64_t kLargeStringBodyOffset = offsetof(Elm::LargeStringHeader, body);
+/// The byte offset of a large Bytes' `body` word, which leads to its bytes.
 static constexpr uint64_t kLargeBytesBodyOffset = offsetof(Elm::LargeByteHeader, body);
+/// The byte offset of a String slice's `base` word, the String it is a part of.
 static constexpr uint64_t kSliceBaseOffset = offsetof(Elm::ElmStringSlice, base);
+/// The byte offset of a String slice's `offset`, where in its base it starts, in code units.
 static constexpr uint64_t kSliceOffsetOffset = offsetof(Elm::ElmStringSlice, offset);
+/// The byte offset of a UTF-8 view's `base` word, the String leaf or Bytes it is a part of.
 static constexpr uint64_t kUtf8ViewBaseOffset = offsetof(Elm::ElmStringUtf8View, base);
+/// The byte offset of a UTF-8 view's `offset`, where in its base it starts, in bytes.
 static constexpr uint64_t kUtf8ViewOffsetOffset = offsetof(Elm::ElmStringUtf8View, offset);
+/// The byte offset of the bytes in a `ByteBuffer`.
 static constexpr uint64_t kByteBufferBytesOffset = offsetof(Elm::ByteBuffer, bytes);
 static_assert(kLargeStringBodyOffset == 8 && kLargeBytesBodyOffset == 8 && kSliceBaseOffset == 8 &&
                   kSliceOffsetOffset == 16 && kUtf8ViewBaseOffset == 8 && kUtf8ViewOffsetOffset == 16 &&
                   kByteBufferBytesOffset == 8,
               "a String form's fields moved; expandStringDataMarkers reads them directly");
-// The address bits of an HPointer word (hpToAddr): a large body's address.
+/// The mask of the address bits of an HPointer word, which are the address of a large body.
 static constexpr uint64_t kHPointerAddrMask = (1ULL << (POINTER_BITS + 3)) - 1;
-// `kLargeExternalFlag` as a bit of a header's low 32 bits: `refcount` starts after tag, color, pin, age and
-// unboxed (HEAP_097).
+/// `kLargeExternalFlag` as a bit of a header's low 32 bits. The flag is in the `refcount` field,
+/// which starts after `tag`, `color`, `pin`, `age` and `unboxed`.
 static constexpr uint32_t kLargeExternalHeaderBit = Elm::kLargeExternalFlag << (TAG_BITS + 2 + 1 + 2 + 6);
 static_assert(TAG_BITS + 2 + 1 + 2 + 6 == 16, "the Header layout moved; kLargeExternalHeaderBit reads refcount");
 
-// Emits, before `ci`, the test whether the String `v` is an embedded constant (the Empty constant, for a
-// String) and splits the block there: returns the branch to the constant arm and to the heap arm, `ci`
-// left at the start of the join block. The ptrtoint chain stays in one block (REP_LLVM_001(d)), as in
-// expandStringLenMarkers.
+/// Emits before `ci` a test of whether the value `v` is an embedded constant, and splits the block
+/// there. Returns the branch at the end of the constant arm and the one at the end of the heap arm.
+/// `ci` is then at the start of the block where they join.
+///
+/// The uses of the `ptrtoint` stay in one block, as in `expandStringLenMarkers`.
 static std::pair<Instruction *, Instruction *> splitOnStringConstant(CallInst *ci, Value *v) {
     Type *i64Ty = Type::getInt64Ty(ci->getContext());
     IRBuilder<> b(ci);
@@ -3185,7 +3153,8 @@ static std::pair<Instruction *, Instruction *> splitOnStringConstant(CallInst *c
     return {constTerm, heapTerm};
 }
 
-// Collects the direct calls of `marker`.
+/// Returns the call instructions that use `marker`, which may include one that passes it as an
+/// argument.
 static SmallVector<CallInst *, 64> markerCalls(Function *marker) {
     SmallVector<CallInst *, 64> calls;
     for (User *u : marker->users())
@@ -3194,17 +3163,17 @@ static SmallVector<CallInst *, 64> markerCalls(Function *marker) {
     return calls;
 }
 
-// Replaces each `__eco_string_shape_inline` marker call in `m` (eco.string.shape and eco.string.width,
-// plans/eco-span-04 inline follow-up) with the form of the String read from its tag:
-//
-//   embedded constant (the Empty constant)          -> 0
-//   Tag_StringUtf8Leaf, Tag_StringUtf8View           -> 1
-//   Tag_StringRope                                   -> 3
-//   any other tag (Tag_String, a large String, a slice) -> 2
-//
-// as eco_string_data defines the forms (SPAN_009). The heap arm resolves forwarding with a
-// __eco_resolve_fwd call, which expandInlineDerefs expands, so this MUST run before it. Erases the marker;
-// stops the process with a fatal error if a use survives.
+/// Replaces each `__eco_string_shape_inline` marker call in `m` with a number for the form of the
+/// String, read from its tag:
+///
+///  embedded constant (the Empty constant)              -> 0
+///  Tag_StringUtf8Leaf, Tag_StringUtf8View              -> 1
+///  Tag_StringRope                                      -> 3
+///  any other tag (Tag_String, a large String, a slice) -> 2
+///
+/// A 1 means a flat String of bytes, a 2 a flat one of 16-bit units, and a 3 a rope. The heap arm
+/// emits a `__eco_resolve_fwd` call, so this must run before `expandInlineDerefs`. Erases the
+/// marker's declaration, and stops the process with a fatal error if a use survives.
 static void expandStringShapeMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_string_shape_inline");
     if (!marker) return;
@@ -3241,10 +3210,12 @@ static void expandStringShapeMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// Replaces each `__eco_list_node_kind_inline` marker call in `m` (eco.list.node_kind, plans/eco-span-05) with
-// what the list node is, read from its tag: 0 for an embedded constant (Nil) or any other tag, 1 for a cons
-// cell, 2 for a chunk. The heap arm resolves forwarding with `__eco_resolve_fwd`, so this MUST run before
-// expandInlineDerefs. Erases the marker; a surviving use is fatal.
+/// Replaces each `__eco_list_node_kind_inline` marker call in `m` with a number for the kind of the
+/// list node, read from its tag: 1 for a cons cell, 2 for a chunk, and 0 for an embedded constant
+/// (Nil) or any other tag.
+///
+/// The heap arm emits a `__eco_resolve_fwd` call, so this must run before `expandInlineDerefs`.
+/// Erases the marker's declaration, and stops the process with a fatal error if a use survives.
 static void expandListNodeKindMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_list_node_kind_inline");
     if (!marker) return;
@@ -3279,8 +3250,42 @@ static void expandListNodeKindMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// Returns an earlier call of `marker` on the same String as `at` with no call that may collect between it
-// and `at`, walking back through unique predecessors as noGcPointSince does; null when there is none.
+/// Returns whether a collection may run at the call `cb`, or just before it, once the passes that
+/// follow in `runEcoBackend` have run. It may when `reresolveCallMayCollect` says so, and also at
+/// three sorts of call whose callee is gc-leaf:
+///
+/// - A marker that the marker table does not call leaf (`markers::finalView`). `__eco_alloc_inline`
+///   expands into an allocation with a slow path, `__eco_value_eq` into a call of
+///   `Elm_Kernel_Utils_equal`, and `__eco_sat_begin` and `__eco_sat_end` bracket a closure call.
+/// - A call of a function that capacity hoisting covers (CGEN_074). The function itself cannot
+///   collect, but its caller reserves its room before the call, in a check whose slow path is
+///   `eco_ensure_nursery_slow`.
+///
+/// A raw pointer into a heap object that is computed before such a call must not be used after it,
+/// because RS4GC relocates only `ptr addrspace(1)` values. For a caller that is itself covered the
+/// answer is more cautious than it need be.
+static bool callMayReachCollection(const CallBase &cb) {
+    if (reresolveCallMayCollect(cb))
+        return true;
+    const Function *f = cb.getCalledFunction();
+    if (!f)
+        return false; // Inline assembly.
+    switch (markers::finalView(f->getName())) {
+    case markers::Final::Leaf:
+        return false;
+    case markers::Final::Poison:
+    case markers::Final::UnlessCovered:
+    case markers::Final::ValueEq:
+        return true;
+    case markers::Final::FromDecl:
+        break;
+    }
+    return f->hasFnAttribute(caphoist::kAttrCovered);
+}
+
+/// Returns an earlier call of `marker` on the same String as `at` with no call between the two
+/// where a collection may run, as `callMayReachCollection` decides, or null when it finds none. It
+/// walks back through unique predecessors for at most 4096 instructions, as `noGcPointSince` does.
 static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
     Value *str = at->getArgOperand(0);
     BasicBlock *bb = at->getParent();
@@ -3293,7 +3298,7 @@ static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
                 continue;
             if (cb->getCalledFunction() == marker && cb->getArgOperand(0) == str)
                 return cast<CallInst>(cb);
-            if (reresolveCallMayCollect(*cb))
+            if (callMayReachCollection(*cb))
                 return nullptr;
         }
         bb = bb->getUniquePredecessor();
@@ -3303,24 +3308,23 @@ static CallInst *earlierStringDataRead(Function *marker, CallInst *at) {
     return nullptr;
 }
 
-// The byte offset of a header's `size` word: the length in bytes of every Bytes form (Tag_ByteBuffer,
-// Tag_LargeByteHeader, Tag_ByteBufferSlice; alloc::byteBufferLength), which expandByteBufferAccessors reads.
+/// The byte offset of `Header::size`, which for every form of Bytes is the length in bytes.
 static constexpr uint64_t kHeaderSizeOffset = offsetof(Elm::Header, size);
 static_assert(kHeaderSizeOffset == 4, "Header.size moved; expandByteBufferAccessors reads it directly");
 
-// Replaces each call of `elm_bytebuffer_len` and `elm_bytebuffer_data` in `m` (a Bytes cursor's length and
-// first byte, from SpanToLLVM) with an inline read (plans/native-perf-gaps-from-jvm-study.md P5.1):
-//
-//   embedded constant (the empty Bytes, HEAP_071) -> 0 / null, as the C++ gives
-//   length, any heap form                         -> the resolved object's `header.size`
-//   data, Tag_ByteBuffer                          -> the bytes in the object (kByteBufferBytesOffset), raw
-//                                                    only through the __eco_hptr_to_raw barrier, as
-//                                                    expandStringDataMarkers does and for the same reason
-//   data, any other form                          -> the call (cold), still the one definition of a large
-//                                                    or sliced buffer's layout
-//
-// The heap arm resolves forwarding with a __eco_resolve_fwd call (HEAP_030), which expandInlineDerefs
-// expands, so this MUST run before it. Set ECO_INLINE_BYTES_ACCESS=0 to keep the calls.
+/// Replaces each call of `elm_bytebuffer_len` and `elm_bytebuffer_data` in `m` with an inline read
+/// of the Bytes' length or of the address of its first byte:
+///
+///  embedded constant (the empty Bytes) -> 0 or null, as the functions give
+///  length, any heap form               -> the `size` word of the object's header
+///  data, Tag_ByteBuffer                -> the address of the bytes in the object
+///  data, any other form                -> the call, on an edge weighted unlikely
+///
+/// The address is made raw only through the `__eco_hptr_to_raw` barrier, for the reason that
+/// `expandStringDataMarkers` gives.
+///
+/// The heap arm emits a `__eco_resolve_fwd` call, so this must run before `expandInlineDerefs`.
+/// Does nothing when `ECO_INLINE_BYTES_ACCESS` is `0`.
 static void expandByteBufferAccessors(Module &m) {
     if (const char *e = std::getenv("ECO_INLINE_BYTES_ACCESS"); e && StringRef(e) == "0")
         return;
@@ -3394,22 +3398,29 @@ static void expandByteBufferAccessors(Module &m) {
     }
 }
 
-// Replaces each `__eco_string_data_inline` marker call in `m` (a String cursor's data pointer,
-// plans/eco-span-04 inline follow-up) with:
-//
-//   embedded constant (the Empty constant)  -> null, as eco_string_data gives
-//   Tag_String / Tag_StringUtf8Leaf         -> the units in the object (kStringCharsOffset /
-//                                              kStringUtf8BytesOffset), a ptr addrspace(1) GEP from
-//                                              the resolved object, made a raw pointer by the
-//                                              __eco_hptr_to_raw barrier
-//   any other form                          -> a call of gc-leaf eco_string_data (cold), still the one
-//                                              definition of a slice's, a large String's and a UTF-8
-//                                              view's layout (SPAN_009)
-//
-// The raw pointer goes through the barrier, not a bare addrspacecast, because before RS4GC the String is
-// the same SSA value on both sides of a collection, so a bare cast computed before one could be reused
-// after it, pointing into the old copy; StripEcoCastBarriers casts it after RS4GC, from the relocated
-// pointer. MUST run before expandInlineDerefs. Erases the marker; a surviving use is fatal.
+/// Replaces each `__eco_string_data_inline` marker call in `m` with a raw pointer to the first unit
+/// of the String, or null for a String that has none in one place:
+///
+///  embedded constant (the Empty constant)  -> null
+///  Tag_String, Tag_StringUtf8Leaf          -> the units in the object
+///  Tag_LargeStringHeader                   -> the units in the body it leads to
+///  Tag_StringSlice, Tag_StringUtf8View     -> the units of its base at its offset; null for a view without a base
+///  any other tag                           -> a call of `eco_string_data`
+///
+/// A slice without a base, and a base with a tag that its form is not expected to have, also take
+/// the call. The two layouts, here and in `eco_string_data`, must agree.
+///
+/// Before that, a read is replaced by an earlier read of the same String when
+/// `earlierStringDataRead` finds one, and a pointer rebuilt as `data + (p - data)` is replaced by
+/// `p`.
+///
+/// A pointer into an object goes through the `__eco_hptr_to_raw` barrier and not a plain
+/// `addrspacecast`. Before RS4GC the String is the same SSA value on both sides of a collection, so
+/// LLVM could reuse a cast made before one after it, where the result would point into the old
+/// copy. The barrier becomes a cast after RS4GC, of the relocated pointer.
+///
+/// Must run before `expandInlineDerefs`. Erases the marker's declaration, and stops the process
+/// with a fatal error if a use survives.
 static void expandStringDataMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_string_data_inline");
     if (!marker) return;
@@ -3425,9 +3436,9 @@ static void expandStringDataMarkers(Module &m) {
         if (auto *f = dyn_cast<Function>(c.getCallee())) {
             f->addFnAttr("gc-leaf-function");
             if (readOnly) {
-                // Reads only, so a dead read is deleted (the one a rebase folds away). Reading memory,
-                // not none: a call that may collect writes memory as far as LLVM knows, so no read is
-                // reused or moved across one.
+                // It only reads, so LLVM may delete a dead call. It must count as reading memory: a
+                // call that may collect writes memory as far as LLVM knows, so no read is reused or
+                // moved across one.
                 f->addFnAttr(Attribute::NoUnwind);
                 f->addFnAttr(Attribute::WillReturn);
                 f->setOnlyReadsMemory();
@@ -3438,20 +3449,19 @@ static void expandStringDataMarkers(Module &m) {
     FunctionCallee fwdMarker = leafDecl("__eco_resolve_fwd", FunctionType::get(as1, {as1}, false), false);
     FunctionCallee toRaw = leafDecl(eco::kHPtrToRawSym, FunctionType::get(raw, {as1}, false), true);
     FunctionCallee slowData = leafDecl("eco_string_data", FunctionType::get(raw, {as1}, false), true);
-    // The default (an unknown form) is cold; the five forms equally likely.
+    // The default, any other form, is unlikely. The five forms are equally likely.
     MDNode *coldSwitch = MDBuilder(ctx).createBranchWeights({1, 1u << 10, 1u << 10, 1u << 10, 1u << 10, 1u << 10});
     FunctionCallee slotToHPtr = leafDecl(eco::kSlotToHPtrSym, FunctionType::get(as1, {i64Ty}, false), false);
 
-    // A read of the same String with no call that may collect since an earlier one is that one: a
-    // cursor rebuilt after a callback that turned out GC-free (CGEN_072) takes the data pointer it
-    // took its offsets from, so `data + (ptr - data)` folds back to `ptr` (as SPAN_007 keeps an array's
-    // resolved base). Only an earlier read reached through unique predecessors counts, so it dominates.
+    // A cursor rebuilt after a callback at which no collection can run then takes the data pointer
+    // that its offsets were computed from, so `data + (ptr - data)` folds back to `ptr` below. The
+    // earlier read is reached only through unique predecessors, so it dominates.
     for (CallInst *ci : markerCalls(marker))
         if (CallInst *prev = earlierStringDataRead(marker, ci))
             ci->replaceAllUsesWith(prev), ci->eraseFromParent();
-    // A cursor rebuilt from the read its offsets were taken from is `gep i8 data, (ptrtoint p - ptrtoint
-    // data)`: that is `p` itself, derived from `data` in the first place. LLVM no longer folds it (pointer
-    // provenance), so it is folded here, and a read left with no use is deleted.
+    // A rebuilt cursor is `gep i8 data, (ptrtoint p - ptrtoint data)`, which is `p`, itself derived
+    // from `data`. LLVM does not fold that, because of pointer provenance, so it is folded here,
+    // and a read left with no use is deleted.
     for (CallInst *ci : markerCalls(marker)) {
         SmallVector<GetElementPtrInst *, 4> geps;
         for (User *u : ci->users())
@@ -3470,8 +3480,8 @@ static void expandStringDataMarkers(Module &m) {
             g->replaceAllUsesWith(pi->getPointerOperand());
             g->eraseFromParent();
         }
-        // The offsets nobody uses now (`ptrtoint p - ptrtoint data`), from the subtractions up, then the
-        // read itself.
+        // Delete the offsets that nobody uses now, from the subtractions up, and then the read
+        // itself.
         SmallVector<Instruction *, 8> dead;
         for (User *u : ci->users())
             if (auto *pti = dyn_cast<PtrToIntInst>(u))
@@ -3490,8 +3500,8 @@ static void expandStringDataMarkers(Module &m) {
         BasicBlock *contBB = ci->getParent();
         BasicBlock *constBB = constTerm->getParent();
 
-        // The heap arm: a switch on the resolved object's tag, each form's arm branching to `heapJoin`
-        // (the block holding heapTerm, the branch to the join) with its data pointer.
+        // The heap arm is a switch on the object's tag. The arm of each form branches to `heapJoin`
+        // with its data pointer.
         BasicBlock *heapBB = heapTerm->getParent();
         BasicBlock *heapJoin = SplitBlock(heapBB, heapTerm);
         heapBB->getTerminator()->eraseFromParent();
@@ -3506,16 +3516,16 @@ static void expandStringDataMarkers(Module &m) {
         auto tagOf = [&](IRBuilder<> &b, Value *obj) {
             return b.CreateAnd(b.CreateAlignedLoad(i32Ty, obj, Align(8), "eco.strhdr"), tagMask);
         };
-        // Units in the object at `off`: raw only through the barrier (see above).
+        // A raw pointer to the units in the object at `off`, through the barrier.
         auto inObject = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
             Value *field = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off), "eco.strunits");
             return b.CreateCall(toRaw, {field}, "eco.strdata");
         };
-        // A large body's address: the `body` word masked (hpToAddr), a raw pointer at once. The body has no
-        // header and never moves, so it must not be, and need not be, a GC pointer (REP_LLVM_001 is about
-        // address space 1). An external body (HEAP_097, `kLargeExternalFlag` in the header's refcount bits)
-        // addresses an ExternalBodyEntry, whose first word is the payload's address: that word is loaded
-        // unconditionally (a body is at least 8 bytes, so the load is safe either way) and selected by the flag.
+        // The address of a large body: the address bits of the `body` word, as a raw pointer. The
+        // body has no header and does not move, so it need not be a GC pointer. The body word of an
+        // external body, which `kLargeExternalFlag` marks, leads to an `ExternalBodyEntry`, whose
+        // first word is the address of the payload. That word is loaded in both cases, which is
+        // safe because a body is at least 8 bytes, and the flag selects.
         auto largeBody = [&](IRBuilder<> &b, Value *obj, uint64_t off) -> Value * {
             Value *wp = b.CreateGEP(i8Ty, obj, ConstantInt::get(i64Ty, off));
             Value *w = b.CreateAlignedLoad(i64Ty, wp, Align(8), "eco.strbody");
@@ -3536,9 +3546,10 @@ static void expandStringDataMarkers(Module &m) {
             IRBuilder<> cb(coldBB);
             done(cb, cb.CreateCall(slowData, {v}, "eco.strdata.slow"));
         }
-        // A slice's or UTF-8 view's units: its base, through the slot barrier and the forwarding check,
-        // gives the pointer by its own tag (`bases`: tag -> {object offset, or 0 for a large body at 8});
-        // then `+ scale * offset`. A null base word gives null for a view and goes cold for a slice.
+        // The units of a slice or UTF-8 view. The tag of its base selects how the base's units are
+        // found: `bases` maps a tag to the units' offset in the object, or to 0 for a large body at
+        // offset 8. Then `scale * offset` is added. Without a base the result is null if
+        // `nullIsNull`, and otherwise the cold call decides.
         auto viaBase = [&](BasicBlock *bb, uint64_t baseOff, uint64_t offOff, uint64_t scale, bool nullIsNull,
                            std::initializer_list<std::pair<unsigned, uint64_t>> bases) {
             IRBuilder<> b(bb);
@@ -3603,20 +3614,23 @@ static void expandStringDataMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// Replaces each `__eco_hashed_hash_inline` marker call in `m` with the stored hash (i32) of a Hash.Hashed
-// (HEAP_089): bit 53 of the word says a view (HEAP_091). The object is the word's low 43 bits through
-// `__eco_resolve_fwd`; its header decides:
-//
-//   a wrapper (no bit 53)             -> the u32 at byte 8 (ElmHashed.hash)
-//   a view of a Custom or Record      -> the u32 slot at 16 + 8 * (header.size + header.unboxed) (HEAP_090)
-//   a view of any other object        -> call gc-leaf eco_hashed_view_hash (a String's value hash, from its
-//                                        HEAP_088 raw state)
-//
-// and a loaded 0 (a slot whose hash is not computed yet, HEAP_090) calls eco_hashed_view_hash, which fills it.
-//
-// The first two are one load at a selected offset, the third the cold edge. Marker (not an MLIR diamond)
-// because the read sits inside single-block scf regions, as for __eco_string_len_inline. MUST run before
-// expandInlineDerefs. Erases the marker declaration; stops the process with a fatal error if a use survives.
+/// Replaces each `__eco_hashed_hash_inline` marker call in `m` with the i32 hash stored for a
+/// `Hash.Hashed` value.
+///
+/// Bit 53 of the value's word says whether it is a view, that is, the word of the hashed value
+/// itself with the bit added, or a wrapper object. The low 43 bits are the object's address in both
+/// cases:
+///
+///  a wrapper                    -> the u32 at byte 8 (ElmHashed.hash)
+///  a view of a Custom or Record -> the u32 at 16 + 8 * (header.size + header.unboxed)
+///  a view of any other object   -> a call of `eco_hashed_view_hash`, on the cold edge
+///
+/// A loaded 0 means that the hash is not computed yet, and then `eco_hashed_view_hash` is called,
+/// which stores it.
+///
+/// The marker exists because the read can sit inside a single-block `scf` region. Must run before
+/// `expandInlineDerefs`. Erases the marker's declaration, and stops the process with a fatal error
+/// if a use survives.
 static void expandHashedHashMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_hashed_hash_inline");
     if (!marker || marker->use_empty()) {
@@ -3648,7 +3662,7 @@ static void expandHashedHashMarkers(Module &m) {
     for (CallInst *ci : calls) {
         Value *v = ci->getArgOperand(0);
         IRBuilder<> b(ci);
-        // The ptrtoint and its bit tests stay in this block (REP_LLVM_001(d)).
+        // Every use of the `ptrtoint` stays in this block.
         Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.hbits");
         Value *isView = b.CreateICmpNE(b.CreateAnd(b.CreateLShr(bits, 53), 1), ConstantInt::get(i64Ty, 0),
                                        "eco.hview");
@@ -3683,8 +3697,8 @@ static void expandHashedHashMarkers(Module &m) {
         phi->addIncoming(slowHash, slowBB);
         phi->addIncoming(fastHash, fastBB);
 
-        // A Custom's or Record's slot reads 0 until its hash is first needed (HEAP_090): the cold call fills it.
-        // A wrapper's hash and every filled slot are never 0.
+        // The slot of a Custom or Record reads 0 until its hash is first needed, and the cold call
+        // fills it. The hash of a wrapper and a filled slot are never 0.
         Value *empty = pb.CreateICmpEQ(phi, ConstantInt::get(i32Ty, 0), "eco.hempty");
         Instruction *fillTerm = SplitBlockAndInsertIfThen(empty, ci, /*Unreachable=*/false,
                                                           MDBuilder(ctx).createBranchWeights(1, 1000));
@@ -3706,23 +3720,22 @@ static void expandHashedHashMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// Replaces each call to `eco_scratch_push_scalar` or `eco_scratch_push_boxed`
-// in `m` with an inline push and the call as its slow path
-// (plans/native-perf-gaps-from-jvm-study.md P4.1):
-//
-//   %st  = call ptr @eco_list_scratch_state()     ; memory(none) gc-leaf
-//   %len = load i64, %st+16;  %cap = load i64, %st+24
-//   len < cap ?
-//       store word, (load ptr %st)[len];  store i8 kind, (load ptr %st+8)[len];
-//       store len+1, %st+16                       ; published: the root scanner reads it
-//     : call the push function                    ; a full stack, grown there
-//
-// A boxed value's word goes through the `__eco_hptr_to_slot` barrier
-// (REP_LLVM_001); once stored, the root scanner keeps it current. The record's
-// address is thread-stable; its contents are re-loaded at every push, so a
-// nested accumulation in a callback that grows the arrays leaves nothing
-// stale. Everything here is gc-leaf. Set ECO_INLINE_LIST_PUSH=0 to keep the
-// calls.
+/// Replaces each call to `eco_scratch_push_scalar` or `eco_scratch_push_boxed` in `m` with an
+/// inline push onto the list scratch stack, and keeps the call as its slow path:
+///
+///  %st  = call ptr @eco_list_scratch_state()     ; memory(none) gc-leaf
+///  %len = load i64, %st+16;  %cap = load i64, %st+24
+///  len < cap ?
+///      store word, (load ptr %st)[len];  store i8 kind, (load ptr %st+8)[len];
+///      store len+1, %st+16                       ; published: the root scanner reads it
+///    : call the push function                    ; a full stack, grown there
+///
+/// A boxed value's word goes through the `__eco_hptr_to_slot` barrier. Once it is stored, the
+/// runtime's root scanner keeps it current. The state's address does not change within a thread.
+/// Its contents are loaded again at every push, so a callback that pushes and makes the arrays grow
+/// leaves nothing stale. None of this can collect.
+///
+/// Does nothing when `ECO_INLINE_LIST_PUSH` is `0`.
 static void expandListScratchPushes(Module &m) {
     if (const char *e = std::getenv("ECO_INLINE_LIST_PUSH"); e && StringRef(e) == "0")
         return;
@@ -3793,21 +3806,20 @@ static void expandListScratchPushes(Module &m) {
     }
 }
 
-// Replaces each call to `eco_string_scratch_push_cp` in `m` with an inline
-// push and the call as its slow path (plans/native-perf-gaps-from-jvm-study.md
-// P4.2):
-//
-//   %st  = call ptr @eco_string_scratch_state()   ; memory(none) gc-leaf
-//   %len = load i64, %st+8;  %cap = load i64, %st+16
-//   cp < 0x10000 && len < cap ?
-//       store i16 cp, (load ptr %st)[len];  store len+1, %st+8
-//     : call @eco_string_scratch_push_cp(cp)      ; a surrogate pair or a full buffer
-//
-// The record's address is thread-stable, so the state call may be hoisted;
-// its contents are re-loaded at every push, so a nested accumulation in a
-// callback that grows the buffer leaves nothing stale. Everything here is
-// gc-leaf: the scratch is not on the heap. Set ECO_INLINE_STRING_PUSH=0 to
-// keep the calls.
+/// Replaces each call to `eco_string_scratch_push_cp` in `m` with an inline push onto the String
+/// unit scratch, and keeps the call as its slow path:
+///
+///  %st  = call ptr @eco_string_scratch_state()   ; memory(none) gc-leaf
+///  %len = load i64, %st+8;  %cap = load i64, %st+16
+///  cp < 0x10000 && len < cap ?
+///      store i16 cp, (load ptr %st)[len];  store len+1, %st+8
+///    : call @eco_string_scratch_push_cp(cp)      ; a surrogate pair or a full buffer
+///
+/// The state's address does not change within a thread, so LLVM may move the state call out of a
+/// loop. Its contents are loaded again at every push, so a callback that pushes and makes the
+/// buffer grow leaves nothing stale. The scratch is not on the heap, so none of this can collect.
+///
+/// Does nothing when `ECO_INLINE_STRING_PUSH` is `0`.
 static void expandStringScratchPushes(Module &m) {
     if (const char *e = std::getenv("ECO_INLINE_STRING_PUSH"); e && StringRef(e) == "0")
         return;
@@ -3865,8 +3877,8 @@ static void expandStringScratchPushes(Module &m) {
     }
 }
 
-// Expands the list head and tail projection markers in `m`. The tail helper
-// may allocate, so it is not gc-leaf.
+/// Expands the list head and tail projection markers in `m`. The tail function may allocate, so it
+/// is not gc-leaf.
 static void expandListProjMarkers(Module &m) {
     expandListProjMarker(m, "__eco_list_head_inline", /*slotOffset=*/8,
                          "eco_list_head_hybrid", /*slowIsGcLeaf=*/true);
@@ -3874,26 +3886,28 @@ static void expandListProjMarkers(Module &m) {
                          "eco_list_tail_hybrid", /*slowIsGcLeaf=*/false);
 }
 
-// Replaces each `__eco_get_tag_inline` marker call in `m` with open-coded
-// `eco_get_tag` semantics, which must stay identical to the runtime's
-// `eco_get_tag`:
-//
-//   embedded constant (ptr_ind set) -> Bool -> its i1 value; "empty" ->
-//     CONSTANT_TAG (0xFFFD);
-//   heap object -> Tag_Custom -> ctor (low 16 bits of the word at +8;
-//     the upper bits are the unboxed bitmap — load i16, never i32);
-//     Tag_Cons -> 1; anything else -> 0.
-//
-// The marker exists because eco.get_tag sits INSIDE single-block scf regions
-// (loopified tail recursion), where the MLIR
-// lowering cannot create blocks; here at the LLVM level block structure is
-// free. The heap arm resolves via a `__eco_resolve_fwd` marker call, so this
-// MUST run BEFORE expandInlineDerefs (which then expands those) — and, like
-// it, before the `$cap` prepass and every RS4GC flavour. The transient
-// ptrtoint feeds only a same-block bit-test chain (REP_LLVM_001(c)/(d)); it
-// has no foldable inttoptr partner because every slot decode is barriered or
-// typed (REP_LLVM_002). Erases the marker declaration; stops the process
-// with a fatal error if a use survives.
+/// Replaces each `__eco_get_tag_inline` marker call in `m` with inline code that gives the
+/// constructor tag of a value. The answer must stay the same as that of the runtime's
+/// `eco_get_tag`:
+///
+///  embedded constant: a Bool         -> 0 or 1
+///                     a null-cons    -> the constructor index in the word
+///                     any other      -> CONSTANT_TAG
+///  heap object:       Tag_Custom     -> ctor, the low 16 bits of the word at +8
+///                     Tag_Cons       -> 1
+///                     Tag_ConsChunk  -> 1, if the module can hold chunked lists
+///                     any other      -> 0
+///
+/// A null-cons constant usually stands for a constructor without arguments; `NULL_CONS_SHIFT` in
+/// `allocator/Heap.hpp` describes the word. The upper bits of a Custom's word at +8 are its unboxed
+/// bitmap, so the load is of 16 bits. The module can hold chunked lists if it uses
+/// `eco_enable_list_chunks` or has the module flag `eco-list-chunks`; otherwise the test for a
+/// chunk is left out.
+///
+/// The marker exists because `eco.get_tag` can sit inside a single-block `scf` region, where the
+/// MLIR lowering cannot create blocks. The heap arm emits a `__eco_resolve_fwd` call, so this must
+/// run before `expandInlineDerefs`. Erases the marker's declaration, and stops the process with a
+/// fatal error if a use survives.
 static void expandGetTagMarkers(Module &m) {
     Function *marker = m.getFunction("__eco_get_tag_inline");
     if (!marker || marker->use_empty()) {
@@ -3902,7 +3916,7 @@ static void expandGetTagMarkers(Module &m) {
     }
 
     LLVMContext &ctx = m.getContext();
-    Type *u16Ty = Type::getInt16Ty(ctx);  // Custom.ctor is u16 (not Char)
+    Type *u16Ty = Type::getInt16Ty(ctx);  // Custom.ctor
     Type *i32Ty = Type::getInt32Ty(ctx);
     Type *i64Ty = Type::getInt64Ty(ctx);
     Type *i8Ty = Type::getInt8Ty(ctx);
@@ -3922,15 +3936,11 @@ static void expandGetTagMarkers(Module &m) {
         Value *v = ci->getArgOperand(0);
         IRBuilder<> b(ci);
         Value *bits = b.CreatePtrToInt(v, i64Ty, "eco.tagbits");
-        // ALL direct users of the ptrtoint stay in THIS block —
-        // EcoPtrIntVerify's bit-test acceptance is same-BB only
-        // (REP_LLVM_001(d)); downstream blocks consume only the derived
-        // i64s (constField), never the ptrtoint result itself.
+        // Every use of the `ptrtoint` stays in this block, so no integer copy of the pointer lives
+        // across a collection. The later blocks use only values computed from it here.
         Value *ptrInd = b.CreateAnd(b.CreateLShr(bits, 2), 1);
         Value *constField = b.CreateAnd(bits, 3, "eco.constfield");
-        // Null-cons declaration index (HEAP_044): derived i64s in the SAME
-        // block as the ptrtoint — the same acceptance class as constField;
-        // the embedded branch consumes only the derived And result.
+        // The constructor index of a null-cons constant, also computed here for that reason.
         Value *nullConsIdx = b.CreateAnd(
             b.CreateLShr(bits, NULL_CONS_SHIFT),
             ConstantInt::get(i64Ty, NULL_CONS_MAX), "eco.nullconsidx");
@@ -3941,8 +3951,6 @@ static void expandGetTagMarkers(Module &m) {
         SplitBlockAndInsertIfThenElse(isConst, ci, &embTerm, &heapTerm);
         BasicBlock *contBB = ci->getParent();
 
-        // Embedded constant: null-cons -> embedded declaration index;
-        // Bool -> i1 value; empty -> CONSTANT_TAG.
         IRBuilder<> tb(embTerm);
         Value *isTrue = tb.CreateICmpEQ(constField, ConstantInt::get(i64Ty, 1));
         Value *isFalse = tb.CreateICmpEQ(constField, ConstantInt::get(i64Ty, 0));
@@ -3958,7 +3966,6 @@ static void expandGetTagMarkers(Module &m) {
             "eco.embtag");
         BasicBlock *embBB = embTerm->getParent();
 
-        // Heap: resolve (marker), load header, mask tag, discriminate.
         IRBuilder<> hb(heapTerm);
         CallInst *base = hb.CreateCall(fwdMarker, {v}, "eco.tagbase");
         Value *hdr = hb.CreateAlignedLoad(i32Ty, base, Align(8), "eco.taghdr");
@@ -3979,13 +3986,10 @@ static void expandGetTagMarkers(Module &m) {
         IRBuilder<> ob(otherTerm);
         Value *isCons =
             ob.CreateICmpEQ(tag, ConstantInt::get(i32Ty, (uint64_t)Elm::Tag_Cons));
-        // Chunked-list modules: a Tag_ConsChunk view is also the list Cons
-        // constructor (ctor 1) for case dispatch. The extra compare is
-        // emitted ONLY when the module enables chunk production, shown by a
-        // used eco_enable_list_chunks declaration or the module flag
-        // `eco-list-chunks`, so other modules are unchanged.
+        // A chunk is a list Cons too. The extra compare is made only in a module that can hold
+        // chunks.
         {
-            // Under EcoSplit only `main`'s partition sees the injected call,
+            // In a module split in MLIR, only `main`'s partition has the call that enables chunks,
             // which is why the module flag is also read.
             Function *chunksEnable = m.getFunction("eco_enable_list_chunks");
             if ((chunksEnable && !chunksEnable->use_empty()) ||
@@ -4019,18 +4023,18 @@ static void expandGetTagMarkers(Module &m) {
     marker->eraseFromParent();
 }
 
-// Returns whether every call in `f` is to an intrinsic or to a function
-// carrying `gc-leaf-function`. An indirect call counts as one that may GC.
-// A body with no call that may GC holds no statepoint after RS4GC, so nothing
-// can be live across one, and inlining it before RS4GC is sound however
-// casts in it fold.
+/// Returns whether every call in `f` is to an intrinsic or to a function with the attribute
+/// `gc-leaf-function`. An indirect call counts as one that may collect.
+///
+/// Such a body holds no statepoint after RS4GC, so nothing can be live across one, and inlining it
+/// before RS4GC is sound however the casts in it fold.
 static bool bodyIsGCCallFree(const Function &f) {
     for (const BasicBlock &bb : f)
         for (const Instruction &i : bb)
             if (auto *cb = dyn_cast<CallBase>(&i)) {
                 const Function *cf = cb->getCalledFunction();
                 if (!cf)
-                    return false; // indirect: assume it can GC
+                    return false; // an indirect call may collect
                 if (cf->isIntrinsic())
                     continue;
                 if (cf->hasFnAttribute("gc-leaf-function"))
@@ -4040,19 +4044,15 @@ static bool bodyIsGCCallFree(const Function &f) {
     return true;
 }
 
-// Returns whether the call `cb` counts as a gc-leaf call for the GC-free and
-// capacity-hoisting analyses. This is `llvm::callsGCLeafFunction`, except that
-// a call that is not direct but whose operand, stripped of casts, is a defined
-// function or one carrying a capacity-hoisting fact counts as not leaf.
-// callsGCLeafFunction reads gc-leaf off the called OPERAND with
-// no type check, so once EcoGcFreePropagation has stamped definitions, a
-// type-mismatched (non-direct) call to a stamped GENERATED function reads as
-// leaf. Capacity hoisting and the gc-free twin must see such a call exactly
-// as before the stamps existed: not leaf. That is also the safe reading — a
-// GC-free function may still consume nursery headroom (it can call a
-// headroom breaker), so treating it as transparent inside a run would void
-// the run's guarantee. RS4GC itself keeps the literal predicate (sound: the
-// target cannot GC).
+/// Returns whether the GC-free and capacity-hoisting analyses count the call `cb` as gc-leaf. This
+/// is `llvm::callsGCLeafFunction`, except that a call that is not direct, but whose operand
+/// stripped of casts is a defined function or one with a capacity-hoisting fact, counts as not
+/// leaf.
+///
+/// `callsGCLeafFunction` reads gc-leaf off the called operand without a type check, so it counts a
+/// call to a stamped generated function through another type as leaf. Hoisting must not: a GC-free
+/// function may still use nursery headroom, so a call that looked transparent inside a run would
+/// break the run's guarantee. RS4GC can use the plain answer, because the target cannot collect.
 static bool leafForAnalysis(const CallBase *cb, const TargetLibraryInfo &TLI) {
     if (!cb->getCalledFunction())
         if (auto *f = dyn_cast<Function>(
@@ -4064,36 +4064,33 @@ static bool leafForAnalysis(const CallBase *cb, const TargetLibraryInfo &TLI) {
     return llvm::callsGCLeafFunction(cb, TLI);
 }
 
-// Finds the defined functions of `m` that cannot GC and, when `mode` is
-// Stamp, stamps them `gc-leaf-function`, so that every RS4GC flavour skips
-// statepointing direct calls to them. Census mode stamps nothing. Prints a
-// summary when `mode` is Census or `ECO_GCFREE_LEAF` is named, and writes
-// name lists when `ECO_GCFREE_LEAF_DUMP` or `ECO_GCFREE_ALL_DUMP` is set.
-//
-// A function is poisoned by interposable linkage, a landing pad, an invoke or
-// callbr, or a call that `leafForAnalysis` does not count as leaf and whose
-// callee is not a defined, non-interposable function of `m`. Poison
-// propagates from callee to caller to a fixed point; a cycle of unpoisoned
-// functions stays GC-free, which is correct, since recursion without
-// allocation cannot GC.
-//
-// At this point in the pipeline allocation is visible ONLY as calls: the
-// inline-alloc diamond's slow edge (eco_alloc_inline_slow, deliberately
-// not gc-leaf), eco_gc_alloc_region_slow, the boxed eco_alloc_* family,
-// and kernel externs. There is no write barrier and no safepoint poll.
-//
-// Twin mode (`twinFree` non-null): the validation oracle for the MLIR
-// producer. Nothing is stamped or reported; a call to a defined,
-// non-interposable callee is an edge BEFORE callsGCLeafFunction is consulted,
-// so the MLIR stamps already on definitions cannot make the twin agree
-// vacuously. The free set is returned in *twinFree.
+/// Finds the defined functions of `m` that cannot collect and, when `mode` is `Stamp`, stamps them
+/// `gc-leaf-function`, so that RS4GC leaves direct calls to them alone. `Census` stamps nothing.
+/// Prints a summary when `mode` is `Census` or `ECO_GCFREE_LEAF` is set, and writes lists of names
+/// when `ECO_GCFREE_LEAF_DUMP` or `ECO_GCFREE_ALL_DUMP` is set. When `ECO_CAP_GCLEAF_REPORT` is set
+/// it also prints how many of the `$cap` functions defined in `m` are gc-leaf.
+///
+/// A function is poisoned by interposable linkage, a landing pad, an invoke or callbr, or a call
+/// that `leafForAnalysis` does not count as leaf and whose callee is not a defined,
+/// non-interposable function of `m`. Poison spreads from callee to caller until nothing changes. A
+/// cycle of functions without poison stays GC-free, which is right, since recursion without
+/// allocation cannot collect.
+///
+/// It must run after the markers are expanded, when an allocation that can collect is visible as a
+/// call to a function that is not gc-leaf, such as `eco_alloc_inline_slow`. The generated code has
+/// no write barrier and no safepoint poll.
+///
+/// When `twinFree` is not null, the function checks the stamps of the MLIR pass instead. It adds
+/// the GC-free functions to `*twinFree` and stamps and prints nothing. A call to a defined,
+/// non-interposable callee is then followed before its attribute is read, so that the stamps
+/// already on definitions cannot make the two agree.
 static void propagateGcFreeLeafAttrs(
     Module &m, GcFreeMode mode,
     DenseSet<const Function *> *twinFree = nullptr) {
     TargetLibraryInfoImpl TLII(m.getTargetTriple());
     TargetLibraryInfo TLI(TLII);
 
-    // Reverse call edges among defined functions, plus the poison seeds.
+    // The callers of each defined function, and the functions poisoned from the start.
     DenseMap<const Function *, SmallPtrSet<Function *, 8>> callers;
     SmallVector<Function *, 128> worklist;
     DenseSet<const Function *> poisoned;
@@ -4103,19 +4100,19 @@ static void propagateGcFreeLeafAttrs(
         if (f.isDeclaration())
             continue;
         ++numDefined;
-        bool poison = f.isInterposable(); // analyzed body may not be linked
+        bool poison = f.isInterposable(); // another body may be linked
         for (BasicBlock &bb : f) {
             if (poison)
                 break;
             for (Instruction &i : bb) {
-                if (isa<LandingPadInst>(i)) { // EH: defensive, should not occur
+                if (isa<LandingPadInst>(i)) { // not expected in generated code
                     poison = true;
                     break;
                 }
                 auto *cb = dyn_cast<CallBase>(&i);
                 if (!cb)
                     continue;
-                if (!isa<CallInst>(cb)) { // invoke/callbr: defensive
+                if (!isa<CallInst>(cb)) { // invoke or callbr, not expected
                     poison = true;
                     break;
                 }
@@ -4127,11 +4124,11 @@ static void propagateGcFreeLeafAttrs(
                     }
                 }
                 if (leafForAnalysis(cb, TLI))
-                    continue; // RS4GC's own per-call-site predicate
+                    continue; // RS4GC gives it no statepoint
                 Function *callee = cb->getCalledFunction();
                 if (callee && !callee->isDeclaration() &&
                     !callee->isInterposable()) {
-                    callers[callee].insert(&f); // resolved by the fixpoint
+                    callers[callee].insert(&f); // decided below
                     continue;
                 }
                 poison = true; // indirect call, or non-gc-leaf declaration
@@ -4161,9 +4158,9 @@ static void propagateGcFreeLeafAttrs(
         return;
     }
 
-    // Census. numSites = direct call sites that will lose their statepoint;
-    // counted BEFORE stamping, while callsGCLeafFunction still says false
-    // for calls to the about-to-be-stamped callees.
+    // `numSites` is the number of direct calls that will lose their statepoint. It is counted
+    // before the stamps are set, while `callsGCLeafFunction` is still false for calls to these
+    // functions.
     unsigned numFree = 0, numSites = 0;
     SmallVector<Function *, 64> freeFns;
     for (Function &f : m) {
@@ -4188,8 +4185,8 @@ static void propagateGcFreeLeafAttrs(
         for (Function *f : freeFns)
             out << f->getName().str() << "\n";
     }
-    // Every function still DEFINED at this point (the $cap prepass may have
-    // deleted inlined bodies).
+    // Every function still defined here. The prepass that inlines `$cap` functions may have deleted
+    // some.
     if (const char *dump = ::getenv("ECO_GCFREE_ALL_DUMP")) {
         std::ofstream out(partitionDumpPath(dump));
         for (Function &f : m)
@@ -4201,8 +4198,7 @@ static void propagateGcFreeLeafAttrs(
         for (Function *f : freeFns)
             f->addFnAttr("gc-leaf-function");
 
-    // Quiet on ordinary default-ON builds; census mode always reports, and so
-    // does any run that named the variable (i.e. every A/B arm).
+    // An ordinary build prints nothing, because stamping is on by default.
     if (mode == GcFreeMode::Census || envNamed("ECO_GCFREE_LEAF"))
         llvm::errs() << "[gcfree] " << numFree << "/" << numDefined
                      << " functions GC-free, " << numSites
@@ -4210,9 +4206,8 @@ static void propagateGcFreeLeafAttrs(
                      << (mode == GcFreeMode::Stamp ? "stamp" : "census")
                      << ")\n";
 
-    // How many surviving `$cap` clones are stamped. The count covers every
-    // `$cap` clone, not only those a templated loop calls, and it omits
-    // small clones the `$cap` prepass already inlined and deleted.
+    // How many `$cap` functions that are left are stamped. Small ones that the prepass inlined and
+    // deleted are not counted.
     if (envNamed("ECO_CAP_GCLEAF_REPORT")) {
         unsigned capTotal = 0, capLeaf = 0;
         for (Function &f : m) {
@@ -4228,60 +4223,71 @@ static void propagateGcFreeLeafAttrs(
     }
 }
 
-// ---------------------------------------------------------------------
-// Capacity-check hoisting (CGEN_074).
+//---------------------------------------------------------------------
+// Capacity-check hoisting.
 //
-// An inline allocation normally checks the nursery's remaining space itself.
-// A function whose ONLY GC hazard is its own bounded, fixed-size inline
-// allocation is "coverable": its total, its byte budget, can be checked once
-// in advance. M1 makes a coverable function's markers unchecked and has its
-// callers ensure its budget before calling it; M2 checks a straight-line run
-// of markers and covered calls inside one block once, at the run's head.
+// An inline allocation normally checks the nursery's remaining space itself. If the only things in a
+// function that can collect are its own inline allocations, of fixed size and bounded number, and
+// calls of functions of the same kind, then their total, the function's budget, can be checked once
+// in advance. If the budget is not 0 and every caller is known, the function is covered: its markers
+// become unchecked, and its callers make sure that its budget is free before they call it. A caller
+// that is not covered itself checks once for a run, a sequence of markers and covered calls inside
+// one block, at the run's head. That one check is called the ensure.
 //
-// It runs before expandInlineAllocs, while `__eco_alloc_inline` markers still
-// carry their constant sizes and every other GC hazard is already visible as
-// a real call.
-// ---------------------------------------------------------------------
+// A function is top when it has no known budget within the limit. Its callers reserve nothing for
+// it, but markers in one run inside it can still share one check.
+//
+// Hoisting runs before `expandInlineAllocs`, while `__eco_alloc_inline` markers still carry their
+// constant sizes.
+//---------------------------------------------------------------------
 
-// Returns whether `f` is non-null and is one of the functions the marker
-// table lists as consuming nursery headroom. gc-leaf does NOT imply leaving
-// the bump state alone: these functions void a capacity guarantee despite
-// their attribute.
+/// Returns whether `f` is not null and is one of the functions that the marker table lists as using
+/// nursery headroom. They are gc-leaf and still break a run's guarantee.
 static bool isHeadroomBreaker(const Function *f) {
     return f && markers::isHeadroomBreaker(f->getName());
 }
 
-// Adds to `inCycle` every block of `f` that sits inside a CFG cycle, self
-// loops included. A marker there can execute an unbounded number of times, so
-// its bytes are not a static budget.
+/// Adds to `inCycle` every block of `f` that sits inside a cycle of the control-flow graph, self
+/// loops included. A marker there can run any number of times, so its bytes have no fixed budget.
 static void computeBlockCycles(Function &f,
                                SmallPtrSetImpl<BasicBlock *> &inCycle) {
     for (scc_iterator<Function *> it = scc_begin(&f); !it.isAtEnd(); ++it)
-        if (it.hasCycle()) // true for size>1 AND self-loops
+        if (it.hasCycle()) // also true for a self loop
             for (BasicBlock *bb : *it)
                 inCycle.insert(bb);
 }
 
 namespace {
-// Why a function's budget is unbounded (top), as counted in the summary.
+/// Why a function is top, as counted in the summary. The values are those of `caphoist::Reason`, in
+/// the same order.
 enum class TopReason { None, Loop, Cycle, Budget, Other };
 
-// What the compute-mode analysis knows about one defined function.
+/// What the analysis knows about one defined function.
 struct CapHoistInfo {
+    /// The bytes of the function's own markers outside cycles.
     uint64_t ownBytes = 0;
+    /// The function's budget. Meaningful only when `top` is false.
     uint64_t budget = 0;
-    bool top = false; // ⊤ (unbounded / unanalyzable)
+    bool top = false; ///< Whether the function has no known budget within the limit.
     TopReason reason = TopReason::None;
+    /// Whether the function's callers can be made to reserve its budget. With a plan, whether it is
+    /// covered.
     bool eligible = false;
     bool addrTaken = false;
+    /// Whether the function has non-local linkage, so that callers outside the module may exist.
     bool nonLocal = false;
+    /// Whether the function calls itself directly.
     bool selfEdge = false;
-    SmallVector<std::pair<Function *, bool>, 8> callees; // (G, callInLoop)
-    SmallVector<CallInst *, 4> markers;                  // own, non-cycle
-    unsigned numSites = 0; // direct call sites from non-covered callers
+    /// The direct calls that the scan recorded: the callee, and whether the call is in a cycle.
+    SmallVector<std::pair<Function *, bool>, 8> callees;
+    SmallVector<CallInst *, 4> markers; ///< The function's own markers outside cycles.
+    /// For a covered function, the number of direct calls from functions that are not covered; 0 for
+    /// any other.
+    unsigned numSites = 0;
 };
 
-// Per-node state for a Tarjan SCC walk. Nothing in this file uses it.
+/// The state of one node in a walk that finds strongly connected components. Nothing in this file
+/// uses it.
 struct TarjanNode {
     unsigned index = 0;
     unsigned low = 0;
@@ -4289,28 +4295,29 @@ struct TarjanNode {
     bool visited = false;
 };
 
-// One straight-line run: a maximal ordered subsequence of ELEMENTS within a
-// single basic block with no intervening breaker. Recorded by the
-// scan, emitted afterwards — SplitBlockAndInsertIfThen at a run head moves the
-// run's tail into a new block, so an emit-while-scanning loop would re-visit
-// the moved tail, re-form the run and never terminate. Instruction pointers
-// stay valid across splits, which is what makes collect-first work (the same
-// hazard expandInlineAllocs survives the same way).
+/// One run: a sequence of markers and covered calls in one basic block with nothing between them
+/// that breaks the guarantee.
+///
+/// Runs are recorded by the scan and emitted afterwards. Emitting an ensure splits the block at the
+/// run's head, so a loop that emitted while it scanned would meet the moved rest of the run again
+/// and never end. The pointers to instructions stay valid across the splits.
 struct CapHoistRun {
-    Instruction *head = nullptr; // first element: the ensure goes before it
-    Instruction *tail = nullptr; // last element: bounds the breaker re-check
+    Instruction *head = nullptr; ///< The first element, before which the ensure goes. Null in an empty run.
+    Instruction *tail = nullptr; ///< The last element. Null in an empty run.
+    /// The bytes the ensure must reserve: the marker sizes plus the budgets of the covered calls.
     uint64_t bytes = 0;
+    /// The number of elements, markers and covered calls together.
     unsigned elems = 0;
+    /// The number of covered calls.
     unsigned covCalls = 0;
-    SmallVector<CallInst *, 4> ownMarkers;  // M2: expand these unchecked
-    SmallVector<CallInst *, 4> covCallSites; // for the coverage assert
+    SmallVector<CallInst *, 4> ownMarkers; ///< The run's markers, which expand unchecked.
+    SmallVector<CallInst *, 4> covCallSites; ///< The run's covered calls.
 };
 } // namespace
 
-// ---- Plan-given mode ----
-// What the MLIR planner (EcoCapHoistPlan) stamped on one function, as
-// passthrough string attributes: "eco-cap-budget"="N" or "eco-cap-top", plus
-// "eco-cap-covered". `has` is false when the function carries none of them.
+/// What the MLIR planner (`EcoCapHoistPlan`) recorded on one function, as string attributes:
+/// "eco-cap-budget"="N" or "eco-cap-top", and "eco-cap-covered". `has` is false when the function
+/// carries none of them.
 struct CapFact {
     bool has = false;
     bool top = false;
@@ -4318,9 +4325,9 @@ struct CapFact {
     uint64_t budget = 0;
 };
 
-// Returns the capacity-hoisting facts stamped on `f`, or an error if the
-// budget is not a decimal number, `eco-cap-top` appears with a budget or
-// `eco-cap-covered`, or a covered function's budget is 0.
+/// Returns the capacity-hoisting facts recorded on `f`, or an error if the budget is not a decimal
+/// number, `eco-cap-top` appears with a budget or `eco-cap-covered`, or the budget of a covered
+/// function is 0 or missing.
 static Expected<CapFact> readCapFact(const Function &f) {
     CapFact cf;
     const AttributeList al = f.getAttributes();
@@ -4353,8 +4360,8 @@ static Expected<CapFact> readCapFact(const Function &f) {
     return cf;
 }
 
-// Returns the string value of `m`'s module flag `key`, or nothing if the flag
-// is absent or not a string.
+/// Returns the string value of `m`'s module flag `key`, or nothing if the flag
+/// is absent or not a string.
 static std::optional<std::string> moduleFlagString(const Module &m,
                                                    StringRef key) {
     if (auto *md = dyn_cast_or_null<MDString>(m.getModuleFlag(key)))
@@ -4362,13 +4369,13 @@ static std::optional<std::string> moduleFlagString(const Module &m,
     return std::nullopt;
 }
 
-// Returns the capacity-hoisting plan flag of `m`, if the MLIR planner set one.
+/// Returns the value of `m`'s capacity-hoisting plan flag, or nothing if the MLIR planner set none.
 static std::optional<std::string> capPlanFlag(const Module &m) {
     return moduleFlagString(m, caphoist::kPlanFlag);
 }
 
-// Removes the module flag `key` from `m`, if present. Plan stamps are for this
-// backend only and must not reach the object.
+/// Removes the module flag `key` from `m`, if present. The flags that this backend reads must not
+/// reach the object.
 static void stripModuleFlag(Module &m, StringRef key) {
     NamedMDNode *flags = m.getModuleFlagsMetadata();
     if (!flags || !m.getModuleFlag(key))
@@ -4386,14 +4393,13 @@ static void stripModuleFlag(Module &m, StringRef key) {
         flags->addOperand(op);
 }
 
-// Removes the `eco-reach` module flag from `m`, if present.
 static void stripReachabilityStamp(Module &m) {
     stripModuleFlag(m, "eco-reach");
 }
 
-// Removes the capacity-hoisting attributes from every function of `m`, and
-// the plan flag. Called once expandInlineAllocs has used the decisions; left
-// on, they would renumber `attributes #N` groups in text dumps.
+/// Removes the capacity-hoisting attributes from every function of `m`, and the plan flag. Called
+/// once `expandInlineAllocs` has used the decisions. Left on, the attributes would change the
+/// numbering of attribute groups in text dumps.
 static void stripCapPlan(Module &m) {
     for (Function &f : m) {
         f.removeFnAttr(caphoist::kAttrBudget);
@@ -4403,12 +4409,13 @@ static void stripCapPlan(Module &m) {
     stripModuleFlag(m, caphoist::kPlanFlag);
 }
 
-// Returns an error naming the first declaration in `m` whose gc-leaf
-// attribute disagrees with `markers::expansionCalleeLeaf`, the marker table's
-// answer for the functions marker expansion calls. Eco puts gc-leaf only on
-// callees, never on call sites, so checking declarations equals checking
-// every call. `veq` is the planned value-eq predicate; when it is empty,
-// `Elm_Kernel_Utils_equal` is not checked.
+/// Returns an error naming the first declaration in `m` whose gc-leaf attribute disagrees with
+/// `markers::expansionCalleeLeaf`, the marker table's answer for functions that marker expansion
+/// calls.
+///
+/// A declaration that the table does not list is not checked, and neither is an attribute on a call
+/// site. `veq` is the plan's assumption about `Elm_Kernel_Utils_equal`; when it is empty, that
+/// function is not checked.
 static Error checkMarkerDecls(const Module &m, std::optional<bool> veq) {
     for (const Function &f : m) {
         if (!f.isDeclaration())
@@ -4429,13 +4436,13 @@ static Error checkMarkerDecls(const Module &m, std::optional<bool> veq) {
     return Error::success();
 }
 
-// Finishes GC-free stamping for a module that EcoGcFreePropagation already
-// stamped in MLIR: checks the marker declarations, optionally validates the
-// stamps against the LLVM-level analysis, reports, and removes the plan flag.
-// `m` must carry a gc-free plan flag that parses. Returns an error if a
-// marker declaration disagrees, or if validation (`gcFreeValidateEnabled`,
-// whole modules only, not when `partition` is set) finds a stamped function
-// that can reach a GC.
+/// Finishes GC-free stamping for a module that `EcoGcFreePropagation` stamped in MLIR: checks the
+/// declarations that marker expansion calls, optionally checks the stamps against the analysis on
+/// LLVM IR, reports, and removes the plan flag. `m` must carry a GC-free plan flag that parses.
+///
+/// Returns an error if a declaration disagrees with the marker table, or if the check of the stamps
+/// finds a stamped function that can reach a collection. That check runs when
+/// `gcFreeValidateEnabled` is true and `partition` is false.
 static Error finishGcFreePlan(Module &m, bool partition) {
     auto gcPlan = gcfree::parseStamp(*moduleFlagString(m, gcfree::kPlanFlag));
     if (auto err = checkMarkerDecls(m, gcPlan->valueEqLeaf))
@@ -4451,9 +4458,8 @@ static Error finishGcFreePlan(Module &m, bool partition) {
             stamped.push_back(&f);
     }
 
-    // In a partition the twin would read every cross-partition declaration's
-    // stamp as a leaf and silently stop checking those edges, so only a
-    // whole module is validated.
+    // In a partition the analysis would take the stamp on a declaration of another partition's
+    // function as given and leave the calls to it unchecked, so only a whole module is checked.
     if (gcFreeValidateEnabled() && !partition) {
         DenseSet<const Function *> twin;
         propagateGcFreeLeafAttrs(m, GcFreeMode::Census, &twin);
@@ -4502,8 +4508,8 @@ static Error finishGcFreePlan(Module &m, bool partition) {
     return Error::success();
 }
 
-// Returns whether `ECO_CAPHOIST_VALIDATE` is set to a non-empty value other
-// than "0". Read once per process.
+/// Returns whether `ECO_CAPHOIST_VALIDATE` is set to a non-empty value other than "0". The variable
+/// is read once per process.
 static bool capHoistValidateEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_CAPHOIST_VALIDATE");
@@ -4512,24 +4518,23 @@ static bool capHoistValidateEnabled() {
     return on;
 }
 
-// Decides capacity-check hoisting (CGEN_074) for `m` and, when `mode` is On,
-// applies it: inserts the hoisted ensure checks before each run and fills
-// `*decisions` with the markers `expandInlineAllocs` may expand unchecked.
-// Census mode only reports. `allowTls` is as for `expandInlineAllocs`.
-//
-// When `m` carries the MLIR planner's plan flag, the stamped per-function
-// facts are used and verified locally (plan-given mode). Otherwise the
-// decision is computed here with `caphoist::solve` (compute mode), which
-// needs the whole program and so is refused when `partition` is set.
-// `closedWorld` must match the value the plan was computed with.
-// `ECO_CAPHOIST_VALIDATE` adds the compute-mode result as a twin check of a
-// whole-module plan.
-//
-// Returns an error for a malformed or mismatched plan, facts without a plan,
-// a generated definition already gc-leaf in compute mode, an untrusted
-// gc-leaf declaration without facts, facts that fail local verification or
-// the twin check, or a covered function used outside a guaranteed site.
-// Other internal consistency checks stop the process with a fatal error.
+/// Decides capacity-check hoisting for `m` and, when `mode` is `On`, applies it: inserts an ensure
+/// before each run and fills `*decisions` with the markers that `expandInlineAllocs` may expand
+/// unchecked. `Census` only reports. `decisions` must not be null when `mode` is `On`. `allowTls`
+/// is as for `expandInlineAllocs`.
+///
+/// When `m` carries the MLIR planner's flag, the facts recorded on each function are used, and
+/// those of covered functions and of functions with budget 0 are verified here. Otherwise the
+/// decision is computed here with `caphoist::solve`. That needs the whole program, so it is an
+/// error to apply a computed decision when `partition` is set. `closedWorld` must match the value
+/// the plan was computed with. `ECO_CAPHOIST_VALIDATE` also compares the plan of a whole module
+/// with the computed result.
+///
+/// Returns an error for a malformed or mismatched plan, facts without a plan, a generated definition that is already
+/// gc-leaf when a decision computed here is to be applied, with a plan a declaration that disagrees with the marker
+/// table (`checkMarkerDecls`) or a gc-leaf declaration without facts whose name is not trusted, facts that fail the
+/// verification or the comparison, or a covered function used where no ensure stands for it. Some other internal
+/// checks stop the process with a fatal error.
 static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                                    CapHoistDecisions *decisions,
                                    bool allowTls, bool closedWorld,
@@ -4538,8 +4543,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
     TargetLibraryInfoImpl TLII(m.getTargetTriple());
     TargetLibraryInfo TLI(TLII);
     const uint64_t K = capHoistMaxBytes();
-    // Per-phase times and a full per-function dump, only when
-    // ECO_CAPHOIST_FULL_DUMP is set.
+    // With `ECO_CAPHOIST_FULL_DUMP` set, the time of each phase and a line for every function are
+    // written.
     const char *spikeDump = ::getenv("ECO_CAPHOIST_FULL_DUMP");
     auto spikeT0 = std::chrono::steady_clock::now();
     auto spikeT = [&]() {
@@ -4552,7 +4557,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
     unsigned spikeBrkBudget0 = 0;
     std::map<std::string, unsigned> spikeBrkByCallee;
 
-    // ---- Mode selection ----------------------------------------------
+    // Read the facts and the plan.
     DenseMap<const Function *, CapFact> facts;
     for (Function &f : m) {
         auto cf = readCapFact(f);
@@ -4583,25 +4588,22 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                                  facts.begin()->first->getName().str().c_str());
     }
     const bool planGiven = plan.has_value();
-    // Compute mode needs the whole program; a partition must carry the MLIR
-    // plan when hoisting transforms.
+    // The computed decision needs the whole program, so a partition must carry the MLIR plan.
     if (partition && !planGiven && mode == CapHoistMode::On)
         return createStringError(
             std::errc::invalid_argument,
             "capacity hoisting: an EcoSplit partition without a plan stamp");
-    // The compute-mode twin cannot run on a partition (its cross-partition
-    // callees are declarations).
+    // The comparison needs the whole program too: in a partition the callees of other partitions
+    // are declarations.
     const bool validate = planGiven && capHoistValidateEnabled() && !partition;
     auto hasFacts = [&](const Function *f) {
         return planGiven && f && facts.count(f);
     };
 
     if (!planGiven && mode == CapHoistMode::On) {
-        // Compute-mode Phase A is stamp-agnostic (it tests a generated
-        // defined callee BEFORE gc-leaf), but
-        // the transform's Phase D still reads gc-leaf as transparent, which
-        // is only sound while no generated definition carries gc-leaf. The
-        // census (=c) never transforms, so stamped definitions are fine there.
+        // The scan below tests a generated callee before gc-leaf, but the search for runs takes
+        // gc-leaf to mean transparent, which is sound only while no generated definition carries
+        // it. A census changes nothing, so it accepts such a module.
         for (Function &f : m)
             if (!f.isDeclaration() && f.hasFnAttribute("gc-leaf-function") &&
                 !markers::isTrustedLeafDecl(f.getName()))
@@ -4611,9 +4613,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                     "definition '%s' is already gc-leaf",
                     f.getName().str().c_str());
     } else if (planGiven) {
-        // A declaration that is gc-leaf without eco-cap
-        // facts must be a runtime/kernel name, or a generated callee whose
-        // copied facts were lost would read as a transparent leaf.
+        // A gc-leaf declaration without facts must be a runtime or kernel function. A generated
+        // callee whose facts were lost would be read as a transparent leaf.
         for (Function &f : m)
             if (f.isDeclaration() && !facts.count(&f) &&
                 f.hasFnAttribute("gc-leaf-function") &&
@@ -4628,25 +4629,24 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             return err;
     }
 
-    // ---- Phase A: local scan -----------------------------------------
-    // `r1` selects the plan-given classification order: a callee that
-    // carries eco-cap facts is a callee edge (its contribution comes from
-    // the facts), tested BEFORE callsGCLeafFunction, so a covered callee
-    // that is also gc-leaf can never be skipped as transparent.
+    // The scan of each function. `r1` selects the order of the tests when there is a plan: a callee
+    // with facts is a callee edge, whose contribution comes from the facts. It is tested before
+    // `callsGCLeafFunction`, so a covered callee that is also gc-leaf is never skipped as
+    // transparent.
     SmallVector<Function *, 256> defined;
     for (Function &f : m)
         if (!f.isDeclaration())
             defined.push_back(&f);
     auto runPhaseA = [&](DenseMap<Function *, CapHoistInfo> &info, bool r1) {
         for (Function *fp : defined)
-            info.try_emplace(fp); // pre-populate: no rehash during the DFS
+            info.try_emplace(fp); // all entries first, so none moves during the scan
         for (Function *fp : defined) {
             Function &f = *fp;
             CapHoistInfo &fi = info.find(&f)->second;
             fi.addrTaken = f.hasAddressTaken();
             fi.nonLocal = !f.hasLocalLinkage();
-            // Non-eligible functions may still be ROOTS; they just cannot
-            // have their own checks hoisted into callers we cannot see.
+            // A function that is not eligible may still start runs. Its own checks just cannot move
+            // into callers, because some of them cannot be seen.
             fi.eligible = !f.isInterposable() && !fi.addrTaken && !fi.nonLocal;
             if (f.isInterposable()) {
                 fi.top = true;
@@ -4659,7 +4659,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             for (BasicBlock &bb : f) {
                 const bool blockInCycle = inCycle.count(&bb) != 0;
                 for (Instruction &i : bb) {
-                    if (isa<LandingPadInst>(i)) { // EH: defensive
+                    if (isa<LandingPadInst>(i)) { // not expected in generated code
                         fi.top = true;
                         fi.reason = TopReason::Other;
                         continue;
@@ -4667,16 +4667,15 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                     auto *cb = dyn_cast<CallBase>(&i);
                     if (!cb)
                         continue;
-                    if (!isa<CallInst>(cb)) { // invoke/callbr: defensive
+                    if (!isa<CallInst>(cb)) { // invoke or callbr, not expected
                         fi.top = true;
                         fi.reason = TopReason::Other;
                         continue;
                     }
                     Function *callee = cb->getCalledFunction();
 
-                    // The marker test MUST precede callsGCLeafFunction:
-                    // __eco_alloc_inline is itself declared gc-leaf, and its
-                    // expansion is what carries the statepoint.
+                    // This test must come before `callsGCLeafFunction`: `__eco_alloc_inline` is
+                    // declared gc-leaf, and its expansion is what holds the statepoint.
                     if (markerFn && callee == markerFn) {
                         auto *szC = dyn_cast<ConstantInt>(cb->getArgOperand(0));
                         uint64_t sz = szC ? szC->getZExtValue() : 0;
@@ -4707,10 +4706,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                             fi.selfEdge = true;
                         continue;
                     }
-                    // Compute mode is stamp-agnostic: a generated defined
-                    // callee is an edge BEFORE its gc-leaf stamp is
-                    // consulted. On an unstamped module the order makes no
-                    // difference (a defined callee is leaf only when stamped).
+                    // Without a plan, a generated callee defined here is an edge whether or not it
+                    // is stamped gc-leaf.
                     if (!r1 && callee && !callee->isDeclaration() &&
                         !callee->isInterposable() &&
                         !markers::isTrustedLeafDecl(callee->getName())) {
@@ -4736,7 +4733,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
         }
     };
 
-    // ---- Phase B + C (compute mode / validate twin): the shared core ------
+    // Turns the result of the scan into budgets with the solver that the MLIR planner shares.
     auto solveInfo = [&](DenseMap<Function *, CapHoistInfo> &info) {
         DenseMap<const Function *, uint32_t> idx;
         for (uint32_t k = 0; k < defined.size(); ++k)
@@ -4769,8 +4766,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
              exclBudget = 0, exclOther = 0;
 
     if (validate) {
-        // Run compute-mode A-C on the same module, ignoring the plan; every
-        // definition must agree with its stamped facts.
+        // Compute the decision on the same module, ignoring the plan. Every definition must agree
+        // with its facts.
         DenseMap<Function *, CapHoistInfo> vinfo;
         runPhaseA(vinfo, /*r1=*/false);
         solveInfo(vinfo);
@@ -4780,9 +4777,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             const bool vcov = !vi.top && vi.budget > 0 && vi.eligible;
             auto it = facts.find(fp);
             if (it == facts.end()) {
-                // Synthesized after planning (a function the backend creates):
-                // installed as ⊤ below, never covered, so there is nothing to
-                // compare.
+                // A function that the backend itself added after planning. It is made top below, so
+                // there is nothing to compare.
                 ++unplanned;
                 continue;
             }
@@ -4812,7 +4808,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             tA = spikeT();
         solveInfo(info);
     } else {
-        // ---- local verification of the stamped facts ------------------
+        // Verify the facts against the scan.
         runPhaseA(info, /*r1=*/true);
         if (spikeDump)
             tA = spikeT();
@@ -4831,7 +4827,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
         for (Function *fp : defined) {
             auto it = facts.find(fp);
             if (it == facts.end())
-                continue; // unplanned definition: treated as ⊤ below
+                continue; // added after planning: made top below
             const CapFact &pf = it->second;
             if (pf.top)
                 continue;
@@ -4845,7 +4841,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                     fp->getName().str().c_str(), rule);
             };
             if (!pf.covered && pf.budget > 0)
-                continue; // finite but uncovered: keeps its own diamonds
+                continue; // finite but not covered: no caller reserves space for it
             if (li.top)
                 return fail("non-transparent call, breaker or in-loop marker");
             uint64_t sum = li.ownBytes;
@@ -4862,8 +4858,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                 if (sum > pf.budget || (validate && sum != pf.budget))
                     return fail("own bytes plus callee budgets exceed (or, "
                                 "under validate, differ from) its budget");
-                // An EcoSplit import copy (available_externally) is a copy
-                // of an owner that its own partition verifies.
+                // An import copy is exempt from this linkage test, because making the copy changed
+                // its linkage.
                 if (!fp->hasLocalLinkage() &&
                     !fp->hasAvailableExternallyLinkage())
                     return fail("covered function without local linkage");
@@ -4871,12 +4867,12 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                 return fail("allocates or calls an allocating callee");
             }
         }
-        // ---- install the plan --------------------------------------
+        // Install the facts.
         for (Function *fp : defined) {
             CapHoistInfo &fi = info.find(fp)->second;
             auto it = facts.find(fp);
             if (it == facts.end()) {
-                fi.top = true; // conservative: never covered, never budget-0
+                fi.top = true; // so it is neither covered nor taken to allocate nothing
                 if (fi.reason == TopReason::None)
                     fi.reason = TopReason::Other;
                 continue;
@@ -4889,7 +4885,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
     if (spikeDump)
         tBC = spikeT();
 
-    // ---- Phase C: coverable set --------------------------------------
+    // Collect the covered functions, and count why the others are not.
     for (Function *fp : defined) {
         const CapHoistInfo &fi = info.find(fp)->second;
         if (fi.top) {
@@ -4902,11 +4898,11 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             continue;
         }
         if (fi.budget == 0)
-            continue; // already GC-free: CGEN_072's existing population
+            continue; // it allocates nothing
         const bool isCov = planGiven ? facts.find(fp)->second.covered
                                      : fi.eligible;
         if (!isCov) {
-            // Finite nonzero budget but uninstrumentable callers.
+            // A finite budget, but callers that cannot be made to reserve it.
             if (fi.addrTaken)
                 ++exclAddr;
             else if (fi.nonLocal)
@@ -4916,9 +4912,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
         covered.insert(fp);
         coverableFns.push_back(fp);
     }
-    // Callee views used by Phase D, D2 and the checks: in plan-given mode they come
-    // from the facts, so they work for DECLARATIONS too (a covered callee in
-    // another partition after the split).
+    // What a callee contributes. With a plan the answers come from the facts, so they are also
+    // there for a declaration, such as a covered callee that another partition owns.
     auto calleeCovered = [&](Function *c) {
         if (!c)
             return false;
@@ -4954,9 +4949,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
         }
     }
 
-    // ---- Phase D: run scan (phase 1 — scan and record, never emit) ----
-    // Covered functions are NEVER scanned: their guarantee is their
-    // caller's, so coveredFns and run-instrumented functions are disjoint.
+    // Find the runs and record them, without emitting. A covered function is not scanned, because
+    // its callers reserve its space.
     const bool foldOwn = capHoistFoldOwnMarkers();
     unsigned sites = 0, runsTotal = 0, runsSingleton = 0, runsMulti = 0,
              foldedMarkers = 0;
@@ -4968,10 +4962,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             CapHoistRun run;
             auto flushRun = [&]() {
                 if (run.elems > 0) {
-                    // Soundness vs profitability: a run with a covered call
-                    // MUST be emitted (the callee's unchecked bumps depend on
-                    // it — an obligation, never a heuristic); pure own-marker
-                    // runs need >= 2 units to be worth a check.
+                    // A run with a covered call must be emitted, because the callee's unchecked
+                    // bumps depend on it. A run of only own markers is worth a check from two up.
                     if (run.covCalls >= 1 || run.elems >= 2) {
                         ++runsTotal;
                         if (run.elems == 1)
@@ -4986,7 +4978,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             };
             auto addElem = [&](Instruction *i, uint64_t b) {
                 if (run.bytes + b > K)
-                    flushRun(); // greedy K-split at an element boundary
+                    flushRun(); // start a new run rather than exceed K
                 if (run.elems == 0)
                     run.head = i;
                 run.tail = i;
@@ -5001,8 +4993,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                 if (markerFn && callee == markerFn) {
                     auto *szC = dyn_cast<ConstantInt>(cb->getArgOperand(0));
                     const uint64_t c = szC ? szC->getZExtValue() : 0;
-                    // An own marker over K (or with M2 off) keeps its HEAP_034
-                    // diamond, whose slow edge can GC — a breaker.
+                    // An own marker above K, or any when folding is off, keeps its own check, whose
+                    // slow edge can collect, so it ends the run.
                     if (!foldOwn || !szC || c > K) {
                         flushRun();
                         continue;
@@ -5024,9 +5016,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                         ++it->second.numSites;
                     continue;
                 }
-                // A generated callee (eco-cap facts) that is not covered is
-                // a breaker even if it is gc-leaf, as an unstamped budget-0
-                // callee is in compute mode.
+                // A generated callee with facts that is not covered ends the run even if it is
+                // gc-leaf, as one without a stamp does when the decision is computed here.
                 if (hasFacts(callee)) {
                     flushRun();
                     continue;
@@ -5041,7 +5032,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                         ++spikeBrkByCallee[callee->getName().str()];
                     }
                 }
-                flushRun();   // statepoint-capable: breaker
+                flushRun();   // the call may collect
             }
             flushRun();
         }
@@ -5053,20 +5044,15 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             out << kv.first << ";" << kv.second << "\n";
     }
 
-    // ---- Phase D2: verification + emission (transform mode only) ------
-    //
-    // Everything here is analysis-bug containment first, codegen second. A
-    // wrong budget is heap corruption (bumps past the clamped `end`), and the
-    // CGEN_072 structural assert cannot see most of this class: a mis-covered
-    // function is never STAMPED, so that assert never looks at it.
+    // Verify the runs and emit their ensures. A budget that is too small corrupts the heap, because
+    // allocations pass the limit, and the checks of GC-free stamps do not see it: a function
+    // covered by mistake need not be stamped. So the calls in each run, the uses of covered
+    // functions and the calls inside them are checked again here. The byte counts are not.
     unsigned emittedEnsures = 0;
     if (mode == CapHoistMode::On) {
-        // Re-walk each recorded run over its ORIGINAL, still-unsplit block
-        // and re-derive the scanner's own conclusion instruction by
-        // instruction. This is the check that would catch a scanner that let
-        // a statepoint-capable call, or a gc-leaf-but-headroom-consuming one
-        // (gc-leaf does NOT imply leaving the bump state alone), sit
-        // inside a covered region.
+        // Walk each run again over its block, which is not split yet, and test each call for
+        // itself. This finds a call inside a run that may collect, or that is gc-leaf and still
+        // uses headroom.
         for (const CapHoistRun &run : runs) {
             DenseSet<const CallInst *> owns(run.ownMarkers.begin(),
                                             run.ownMarkers.end());
@@ -5093,8 +5079,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                     break;
                 }
             }
-            // head and tail always share a block, so falling off the end
-            // means the scanner recorded an inconsistent run.
+            // The head and the tail share a block, so a walk that misses the tail means a wrong
+            // record.
             if (!sawTail)
                 report_fatal_error("applyCapacityHoisting: run head/tail are "
                                    "not in the same block");
@@ -5106,10 +5092,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
         PointerType *as0 = PointerType::get(ctx, 0);
         PointerType *as1 = PointerType::get(ctx, 1);
 
-        // Same declaration + attributes expandInlineAllocs installs; whichever
-        // pass runs first wins and the other's getOrInsertFunction finds it.
-        // Kept even under the TLS path: it is the JIT / ECO_INLINE_BUMP_STATE=0
-        // fallback that emitBumpStateAddr falls back to.
+        // The same declaration and attributes as in `expandInlineAllocs`; whichever runs first adds
+        // it. `emitBumpStateAddr` calls it when there is no TLS variable.
         FunctionCallee bumpStateCallee = m.getOrInsertFunction(
             "eco_bump_state", FunctionType::get(as0, {}, /*isVarArg=*/false));
         if (auto *bs = dyn_cast<Function>(bumpStateCallee.getCallee())) {
@@ -5119,15 +5103,13 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             bs->setSpeculatable();
             bs->addFnAttr("gc-leaf-function");
         }
-        // The hoisted ensure reads the bump state too, so it takes the same TLS path as the alloc diamond.
         GlobalVariable *bumpStateTls =
             (allowTls && bumpStateInlineEnabled()) ? getOrCreateBumpStateTls(m)
                                                    : nullptr;
 
-        // eco_ensure_nursery_slow(i64) -> void (HEAP_041). Deliberately NOT
-        // gc-leaf: it is the ONE statepoint of a covered region, and it must
-        // stay an opaque memory clobber so no bump-state load is forwarded
-        // across it (on the cold edge ptr/end have both moved).
+        // Not gc-leaf: this call is the one statepoint of a run. It must also stay opaque to
+        // LLVM, so that no load of the bump state is forwarded across it, because it can move both
+        // the pointer and the limit.
         FunctionCallee ensureCallee = m.getOrInsertFunction(
             "eco_ensure_nursery_slow",
             FunctionType::get(Type::getVoidTy(ctx), {i64Ty},
@@ -5136,8 +5118,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             ef->setDoesNotThrow();
 
         MDBuilder mdb(ctx);
-        // One miss per nursery block transition claimed by this run, plus one
-        // per minor GC — the same numerology as the HEAP_034 diamond.
+        // As for an inline allocation, the slow edge is taken only when a collection is due or the
+        // space has run out.
         MDNode *unlikely =
             mdb.createBranchWeights(/*miss=*/1, /*cont=*/1u << 20);
 
@@ -5148,17 +5130,15 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             Value *endp =
                 b.CreateGEP(i8Ty, state, {b.getInt64(8)}, "eco.ens.endp");
             Value *end = b.CreateAlignedLoad(as1, endp, Align(8), "eco.ens.end");
-            // Plain (non-inbounds) GEP, as in the HEAP_034 diamond: when the
-            // block is nearly full the projected address may exceed the block
-            // end before the compare rejects it.
+            // Not `inbounds`, as in `expandInlineAllocs`: the address may pass the end of the
+            // extent before the compare rejects it.
             Value *need = b.CreateGEP(i8Ty, top,
                                       {b.getInt64((int64_t)run.bytes)},
                                       "eco.ens.need");
             Value *miss = b.CreateICmpUGT(need, end, "eco.ens.miss");
 
-            // If-THEN (no else): the fast arm carries no instruction, so an
-            // else block would be spurious. The run's elements ride into the
-            // continuation block, which both edges reach.
+            // There is no else block, because the fast edge does nothing. The run's elements move
+            // to the block that both edges reach.
             Instruction *thenTerm = SplitBlockAndInsertIfThen(
                 miss, run.head, /*Unreachable=*/false, unlikely);
             IRBuilder<> tb(thenTerm);
@@ -5172,16 +5152,13 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
 
         decisions->coveredFns.insert(covered.begin(), covered.end());
 
-        // Check (a): every direct call site to a covered function is either
-        // inside another covered function (whose own guarantee subsumes it)
-        // or a member of an emitted run. Any other use of a covered
-        // function is rejected below with an error.
+        // Every use of a covered function must be a direct call from another covered function,
+        // whose own guarantee includes it, or a member of an emitted run.
         DenseSet<const CallInst *> runMembers;
         for (const CapHoistRun &run : runs)
             runMembers.insert(run.covCallSites.begin(), run.covCallSites.end());
-        // Plan-given mode iterates covered DECLARATIONS too: after the split
-        // a covered callee in another partition is a declaration here, and
-        // this partition is the only one that sees its call sites.
+        // With a plan, covered declarations are checked too. Such a callee is defined in another
+        // partition, and only this partition sees the calls made here.
         SmallVector<Function *, 64> coveredUsersToCheck(covered.begin(),
                                                         covered.end());
         if (planGiven)
@@ -5200,10 +5177,9 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             }
         }
 
-        // Check (b): no covered function may retain a statepoint-capable or
-        // headroom-consuming call. A callee is admissible when it is covered
-        // (its budget is inside ours) or provably GC-free (budget 0, which
-        // CGEN_072's fixpoint stamps gc-leaf, so RS4GC skips it).
+        // No covered function may hold a call that may collect or that uses headroom outside its
+        // budget. A callee is acceptable when it is covered, since its budget is part of this
+        // one's, or has budget 0.
         for (Function *f : covered) {
             for (BasicBlock &bb : *f) {
                 for (Instruction &i : bb) {
@@ -5247,8 +5223,8 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             }
         }
 
-        // Check (c): ownership is exclusive — a covered function's markers are
-        // covered by ITS caller, never by a run inside itself.
+        // The markers of a covered function are its caller's to reserve, never those of a run
+        // inside it.
         for (CallInst *mk : decisions->uncheckedMarkers)
             if (covered.count(mk->getFunction()))
                 report_fatal_error("applyCapacityHoisting: covered function "
@@ -5261,10 +5237,9 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
                      << " tD=" << tD << " tD2=" << tD2
                      << " brk_budget0=" << spikeBrkBudget0 << "\n";
     }
-    // ---- Phase E: census ---------------------------------------------
-    // Nullary-ctor slice: exactly one 16 B marker whose constant header
-    // word carries Tag_Custom (size 16 alone is ambiguous — BoxedPrim and
-    // RecordBase are also 16).
+    // The report. It counts apart the covered functions whose one allocation is a constructor value
+    // of 16 bytes: those with one 16-byte marker into which a constant header with `Tag_Custom` is
+    // stored. The size alone does not tell, because other objects have it too.
     unsigned nullaryFns = 0, nullarySites = 0;
     for (Function *fp : coverableFns) {
         const CapHoistInfo &fi = info.find(fp)->second;
@@ -5277,7 +5252,7 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
             if (auto *st = dyn_cast<StoreInst>(u))
                 if (st->getPointerOperand() == mk)
                     if (auto *hv = dyn_cast<ConstantInt>(st->getValueOperand()))
-                        isCustom = (hv->getZExtValue() & 0x1F) == 7; // TagCustom
+                        isCustom = (hv->getZExtValue() & 0x1F) == 7; // Tag_Custom
         if (isCustom) {
             ++nullaryFns;
             nullarySites += fi.numSites;
@@ -5339,51 +5314,41 @@ static Error applyCapacityHoisting(Module &m, CapHoistMode mode,
            << " unchecked=" << decisions->uncheckedMarkers.size()
            << " m2=" << (foldOwn ? 1 : 0);
     os << "\n";
-    // Same rule as [gcfree]: silent on a default-ON build, loud whenever the
-    // run asked for a mode by name.
+    // An ordinary build prints nothing, because hoisting is on by default.
     if (mode == CapHoistMode::Census || envNamed("ECO_ALLOC_HOIST"))
         llvm::errs() << os.str();
     return Error::success();
 }
 
-// Inlines small `$cap` fast-evaluator bodies into their direct callers, in
-// the whole module, before any RS4GC. A statepointed call is not inlined, so
-// this is the only point where calls to `$cap` bodies that may collect can be
-// inlined.
-// Inlining before statepointing is LLVM's ordinary order, so relocation
-// (REP_LLVM_001) is unaffected.
-//
-// A defined `$cap` function without `noinline` is marked `alwaysinline` when
-// its instruction count is at most the threshold, 64 unless
-// `ECO_CAP_INLINE_MAX_INSTS` says otherwise (0 marks nothing), and, when
-// `ECO_CAP_INLINE_GCFREE_ONLY` is set or slot-cast barriers are off,
-// `bodyIsGCCallFree` holds. When `ECO_CAP_INLINE_LIST` names a file, exactly
-// the functions listed in it are marked instead, with no threshold and no
-// GC-free test. The marked names are added to `*marked` when it is non-null.
-// If anything was marked, LLVM's AlwaysInliner runs, and then `alwaysinline`
-// is removed from every `$cap` function. `$cap` functions are address-taken
-// by closure evaluator fields, so their bodies survive for indirect calls.
-//
-// GC-bearing bodies are inlined only because slot-cast barriers are on by
-// default. Without them, inlining folds `ptrtoint(inttoptr(x))` pairs at
-// boxed-slot crossings, and a raw i64 copy of a GC pointer becomes live
-// across a statepoint of the inlined body, which RS4GC cannot relocate. The
-// barriers are opaque gc-leaf calls the inliner cannot fold, removed only
-// after RS4GC. That is why the GC-free test is forced when they are off.
-//
-// Only call sites whose signature matches the callee are inlined. A site
-// with a mismatched view of the callee stays an indirect call: rebuilding it
-// with ptrtoint/inttoptr casts and inlining it would put a raw i64 across
-// statepoints, which RS4GC cannot relocate.
+/// Inlines small bodies of `$cap` functions into their direct callers, in the whole module, before
+/// RS4GC. A `$cap` function is the fast entry point of a closure. A call that RS4GC has turned into
+/// a statepoint is not inlined, so a call to a `$cap` body that may collect must be inlined before
+/// RS4GC.
+///
+/// A defined `$cap` function without `noinline` is marked `alwaysinline` when its instruction count
+/// is at most the threshold, 64 unless `ECO_CAP_INLINE_MAX_INSTS` says otherwise (0 marks nothing).
+/// When `ECO_CAP_INLINE_GCFREE_ONLY` is set or slot-cast barriers are off, `bodyIsGCCallFree` must
+/// also hold. When `ECO_CAP_INLINE_LIST` names a file, being listed in it replaces both the size
+/// test and the `bodyIsGCCallFree` test. The marked names are added to `*marked` when it is not
+/// null. If anything was marked, LLVM's AlwaysInliner runs, and then `alwaysinline` is removed from
+/// every `$cap` function. A marked function with local linkage and no other use, such as a
+/// closure's reference to it, can be deleted.
+///
+/// A body that may collect can be inlined only because of the slot-cast barriers. Without them,
+/// inlining folds `ptrtoint(inttoptr(x))` pairs where a value crosses a boxed slot, and a raw i64
+/// copy of a GC pointer becomes live across a statepoint of the inlined body, which RS4GC cannot
+/// relocate. The barriers are opaque calls that are removed only after RS4GC.
+///
+/// Only a call whose type matches the callee's is inlined. A call through another type is left
+/// alone, because making it match would take casts that put a raw i64 across statepoints.
 static void runCapInlinePrepass(Module &m,
                                 std::set<std::string> *marked = nullptr) {
     unsigned maxInsts = 64;
     if (const char *e = ::getenv("ECO_CAP_INLINE_MAX_INSTS"))
         maxInsts = (unsigned)strtoul(e, nullptr, 10);
 
-    // Delta-debug hook: ECO_CAP_INLINE_LIST=<file> marks EXACTLY the named
-    // functions (one symbol per line), ignoring the threshold. Diagnostic
-    // only — lets a crashing marked set be bisected to the guilty body.
+    // `ECO_CAP_INLINE_LIST` holds one symbol per line. It is a diagnostic, for finding which body's
+    // inlining breaks a program.
     std::set<std::string> onlyList;
     bool useList = false;
     if (const char *lf = ::getenv("ECO_CAP_INLINE_LIST")) {
@@ -5401,9 +5366,7 @@ static void runCapInlinePrepass(Module &m,
             continue;
         if (f.hasFnAttribute(Attribute::NoInline))
             continue;
-        // No inlinehint: nothing before RS4GC reads a hint, and an attribute
-        // surviving into the post-RS4GC pipelines would invite inlining of
-        // statepointed bodies.
+        // No `inlinehint`: the AlwaysInliner below does not read one.
         static const bool gcfreeOnly =
             (::getenv("ECO_CAP_INLINE_GCFREE_ONLY") != nullptr) ||
             !slotCastBarriersEnabled();
@@ -5439,11 +5402,9 @@ static void runCapInlinePrepass(Module &m,
     MPM.addPass(AlwaysInlinerPass());
     MPM.run(m, MAM);
 
-    // Strip the attribute now that it has been used. Left on, it would make
-    // the post-RS4GC pipelines (Dev's AlwaysInlinerPass, Cgu's -O2 inliner)
-    // inline `$cap` bodies that are statepointed by then, which breaks
-    // relocation. A GC-free body stamped by CGEN_072 holds no statepoint, so
-    // the cost-model inliner may still inline it after RS4GC.
+    // Remove the attribute, so that no pipeline after RS4GC is told to inline a `$cap` body that may
+    // hold statepoints by then. A GC-free body holds none, so the cost-model inliner may still
+    // inline it there.
     for (Function &f : m) {
         if (f.isDeclaration() || !f.getName().ends_with("$cap"))
             continue;
@@ -5451,15 +5412,15 @@ static void runCapInlinePrepass(Module &m,
     }
 }
 
-// Inlines each feedback arm's call (CGEN_113, Design 9) and then the calls
-// its inlined body exposed, site by site, under the prepass's rules: a
-// callee defined in the module (an import copy included), not `noinline`,
-// of at most `ECO_CAP_INLINE_MAX_INSTS` (64) instructions, GC-free when the
-// slot-cast barriers are off or `ECO_CAP_INLINE_GCFREE_ONLY` is set, and
-// called with its own signature (`getCalledFunction` is null otherwise). No
-// attribute is set, so nothing is left for the post-RS4GC pipelines; the
-// import copies are dropped back to declarations afterwards as always. Must
-// run before RS4GC (the prepass's argument).
+/// Inlines the call of each arm that `expandSatMarkers` recorded in `pp`, and then the calls that
+/// this exposes at the arm. Adds to `pp.armsInlined` the number of arms inlined.
+///
+/// A callee is inlined under the rules of `runCapInlinePrepass`: it is defined in the module,
+/// import copies included, is not `noinline`, has at most `ECO_CAP_INLINE_MAX_INSTS` (64)
+/// instructions, is called with its own type, and cannot collect if `ECO_CAP_INLINE_GCFREE_ONLY` is
+/// set or the slot-cast barriers are off. `ECO_CAP_INLINE_LIST` has no effect here. No attribute is
+/// set, so nothing is left for the later pipelines. Must run before RS4GC, for the reason given
+/// there.
 static void inlineArmCalls(Module &m, ProfilePoints &pp) {
     (void)m;
     if (pp.armCalls.empty())
@@ -5483,7 +5444,7 @@ static void inlineArmCalls(Module &m, ProfilePoints &pp) {
         if (!InlineFunction(*cb, ifi).isSuccess())
             continue;
         ++pp.armsInlined;
-        // The typed target the entry calls, now at the arm.
+        // These can include the call of the entry's target.
         SmallVector<CallBase *, 8> exposed(ifi.InlinedCallSites.begin(), ifi.InlinedCallSites.end());
         for (CallBase *c : exposed)
             if (inlinable(c)) {
@@ -5493,11 +5454,11 @@ static void inlineArmCalls(Module &m, ProfilePoints &pp) {
     }
 }
 
-// A diagnostic experiment: replaces calls to zero-argument functions whose
-// single block returns an integer or floating-point constant with no side
-// effects by that constant. At `level` 2 or more it also constant-folds such
-// bodies and repeats, up to 16 rounds; below 2 it makes one round. Prints the
-// counts to stderr.
+/// Replaces calls to functions without arguments, whose single block returns an integer or
+/// floating-point constant with no side effects, by that constant. This is a diagnostic experiment.
+///
+/// At `level` 2 or more it also constant-folds such bodies and repeats, up to 16 rounds. Below 2 it
+/// makes one round. Prints the counts to stderr.
 static void spikeFoldThunks(Module &m, int level) {
     const DataLayout &DL = m.getDataLayout();
     unsigned replacedCalls = 0, foldedBodies = 0, rounds = 0;
@@ -5513,7 +5474,6 @@ static void spikeFoldThunks(Module &m, int level) {
             if (!rt->isIntegerTy() && !rt->isFloatingPointTy())
                 continue;
             if (level >= 2 && f.size() == 1) {
-                // Constant-fold the body (as LLVM would after substitution).
                 SmallVector<Instruction *, 16> insts;
                 for (Instruction &i : f.front())
                     insts.push_back(&i);
@@ -5553,7 +5513,7 @@ static void spikeFoldThunks(Module &m, int level) {
             }
         }
         if (level < 2)
-            break; // phase 1: literal bodies only, one round
+            break; // one round, for bodies that already are a constant
     }
     llvm::errs() << "[thunkfold-spike] level=" << level
                  << " constant_thunks=" << constantThunks.size()
@@ -5564,19 +5524,17 @@ static void spikeFoldThunks(Module &m, int level) {
 
 Error runEcoBackend(Module &m, const EcoBackendJob &job,
                     EcoBackendResult *result) {
-    // CGEN_081: a reachability stamp the caller did not consume must not
-    // reach the object.
+    // A reachability flag that the caller did not consume must not reach the object.
     stripReachabilityStamp(m);
-    // Inline assembly cannot reach the collector: its call sites are GC
-    // leaves, so RS4GC never wraps one in a statepoint (instruction selection
-    // cannot lower a statepoint of inline assembly). The front end emits no
+    // Inline assembly cannot reach the collector, so its call sites are marked gc-leaf and RS4GC
+    // gives them no statepoint, which instruction selection could not lower. The front end emits no
     // inline assembly; hand-written MLIR may.
     for (Function &f : m)
         for (BasicBlock &bb : f)
             for (Instruction &inst : bb)
                 if (auto *ci = dyn_cast<CallInst>(&inst); ci && ci->isInlineAsm())
                     ci->addFnAttr(Attribute::get(m.getContext(), "gc-leaf-function"));
-    // CGEN_072: did EcoGcFreePropagation stamp this module?
+    // The settings of the GC-free stamps, if `EcoGcFreePropagation` stamped this module.
     std::optional<gcfree::Stamp> gcPlan;
     if (auto flag = moduleFlagString(m, gcfree::kPlanFlag)) {
         gcPlan = gcfree::parseStamp(*flag);
@@ -5604,37 +5562,33 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         }
     }
     bool planVeq = gcPlan && gcPlan->valueEqLeaf;
-    // The TLS access form (CGEN_103): inline initial-exec TLS for the bump
-    // state and the root-stack cursor in object files a system linker links.
-    // JIT objects use it only under CGEN_104 (JitHostTls): JITLink with the
-    // host's TP offsets; RuntimeDyld keeps the call (`inlineTls` false).
+    // Whether the bump state and the root-stack cursor are read through inline TLS; see
+    // `EcoBackendJob::inlineTls`.
     const bool allowTls = job.inlineTls && job.kind == BackendKind::EmitObjectFile;
     if (!gcPlan)
         if (auto capFlag = capPlanFlag(m))
             if (auto cs = caphoist::parsePlanStamp(*capFlag))
                 planVeq = cs->valueEqLeaf;
 
-    // Expand get_tag markers FIRST (their heap arms emit
-    // __eco_resolve_fwd calls the next expansion consumes).
+    // Most of the expansions from here to `expandInlineDerefs` emit `__eco_resolve_fwd` calls, which
+    // it expands.
     expandGetTagMarkers(m);
-    // Chunked-list projection markers (must precede expandInlineDerefs —
-    // both this and get_tag emit __eco_resolve_fwd calls it then expands).
     expandListProjMarkers(m);
     expandStringScratchPushes(m);
     expandListScratchPushes(m);
-    // Mixed-spine cursor markers (EcoListCursor): same discipline.
     expandListCursorMarkers(m);
-    // eco_utf8_strings_enabled reads a setting fixed for the process: no memory, speculatable, so LLVM can
-    // hoist it out of loops (plans/native-vs-js-gaps.md N6).
+    // `eco_utf8_strings_enabled` reads a setting that changes only when the allocator adopts a
+    // configuration. It is marked as reading no memory and as speculatable, so that LLVM can move it
+    // out of loops.
     if (Function *u8f = m.getFunction("eco_utf8_strings_enabled")) {
         u8f->setDoesNotAccessMemory();
         u8f->setDoesNotThrow();
         u8f->setWillReturn();
         u8f->setSpeculatable();
         u8f->addFnAttr("gc-leaf-function");
-        // Each call becomes a load of the byte the runtime keeps in step with the config
-        // (plans/native-perf-gaps-from-jvm-study.md P6.2): no call, no config lookup. Not `!invariant.load`: the
-        // in-process tests change the config. ECO_INLINE_UTF8_FLAG=0 keeps the calls.
+        // Each call becomes a load of the byte that the runtime keeps in step with the setting. The
+        // load is not `!invariant.load`, because tests that run in the process change the setting.
+        // `ECO_INLINE_UTF8_FLAG=0` keeps the calls.
         const char *e = std::getenv("ECO_INLINE_UTF8_FLAG");
         if (!(e && StringRef(e) == "0") && !u8f->use_empty()) {
             Type *i8Ty = Type::getInt8Ty(m.getContext());
@@ -5652,10 +5606,9 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             }
         }
     }
-    // eco_ascii_unit_string reads entry `unit & 127` of the table the runtime fills once at start-up
-    // (plans/native-perf-gaps-from-jvm-study.md P8.2): each call becomes a typed ptr addrspace(1) load of the entry
-    // (REP_LLVM_002), a PermanentSpace word or the Empty constant's, which no collection moves. ECO_INLINE_ASCII_UNIT=0
-    // keeps the calls.
+    // Each call of `eco_ascii_unit_string` becomes a load of entry `unit & 127` of the table that
+    // the runtime fills once at start-up. An entry is the word of a permanent String or of the
+    // Empty constant, which no collection moves. `ECO_INLINE_ASCII_UNIT=0` keeps the calls.
     if (Function *auf = m.getFunction("eco_ascii_unit_string")) {
         auf->addFnAttr("gc-leaf-function");
         const char *e = std::getenv("ECO_INLINE_ASCII_UNIT");
@@ -5678,25 +5631,17 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             }
         }
     }
-    // eco.string.length markers. Same discipline again -- the
-    // heap arm emits a __eco_resolve_fwd call that expandInlineDerefs consumes.
     expandStringLenMarkers(m);
-    // String shape and data markers (plans/eco-span-04, inline follow-up): same discipline.
     expandStringShapeMarkers(m);
     expandStringDataMarkers(m);
-    // ByteBuffer length and data (P5.1): same discipline.
     expandByteBufferAccessors(m);
-    // List node-kind markers (plans/eco-span-05): same discipline.
     expandListNodeKindMarkers(m);
-    // Hash.Hashed stored-hash markers: same discipline (a __eco_resolve_fwd call in the common path).
     expandHashedHashMarkers(m);
-    // eco.value.eq markers. Emits no __eco_resolve_fwd, but must
-    // still precede RS4GC and propagateGcFreeLeafAttrs so arm 3 is seen as a call
-    // to a gc-leaf declaration rather than an unknown marker.
+    // This emits no `__eco_resolve_fwd`, but it must precede RS4GC and the GC-free stamps, which
+    // must see a call of `Elm_Kernel_Utils_equal` and not a marker.
     expandValueEqFastPath(m, planVeq);
-    // Scratch-stack helpers (chunked-list templates): mark and the pushes
-    // never GC-allocate, so exempt them from RS4GC statepointing.
-    // eco_scratch_finish allocates and must statepoint normally.
+    // These functions, which mark, push to, read and pop the scratch stacks, never collect, so they
+    // get no statepoint. `eco_scratch_finish` allocates and is not among them.
     for (const char *leaf : {"eco_scratch_mark", "eco_scratch_push_boxed",
                              "eco_scratch_push_scalar", "eco_string_scratch_mark",
                              "eco_string_scratch_push_cp", "eco_string_scratch_push_unit",
@@ -5705,26 +5650,22 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         if (Function *lf = m.getFunction(leaf))
             lf->addFnAttr("gc-leaf-function");
     }
-    // Re-resolve markers become their previous base or a resolve marker
-    // (plans/eco-span-03 P3.7); then expand inline-deref markers, after every
-    // expansion that emits them.
+    // A re-resolve marker becomes its previous base or a resolve marker, so this comes before
+    // `expandInlineDerefs`, and both come after every expansion that emits their markers.
     expandReresolveMarkers(m);
     expandInlineDerefs(m);
 
-    // Capacity-check hoisting (CGEN_074): must run HERE — after every other marker expansion (so all remaining
-    // GC hazards are real calls) but BEFORE expandInlineAllocs, while
-    // __eco_alloc_inline markers still carry their constant sizes.
-    // Census mode is analysis-only and runs regardless of ECO_GCFREE_LEAF;
-    // the transform needs the CGEN_072 fixpoint to harvest anything, so a
-    // misconfiguration is reported loudly rather than silently no-op'ing.
+    // Capacity-check hoisting comes after the expansions above, so that the calls they make are
+    // visible, and before `expandInlineAllocs`, while the `__eco_alloc_inline` markers still carry
+    // their constant sizes. A `__eco_alloc_inline_dyn` marker is still unexpanded here; it is not
+    // declared gc-leaf, so it counts as a call that may collect. A census runs whatever the GC-free
+    // mode. The result is applied only when GC-free functions are stamped.
     CapHoistDecisions capHoist;
     if (capHoistMode() != CapHoistMode::Off) {
         if (capHoistMode() == CapHoistMode::On &&
             gcFreeLeafMode() != GcFreeMode::Stamp) {
-            // Both are default-ON, so this only happens when gcfree was
-            // turned OFF explicitly. Stay quiet unless hoisting was ALSO
-            // asked for by name — otherwise `ECO_GCFREE_LEAF=0` alone would
-            // print a warning about a flag the user never mentioned.
+            // Both are on by default, so this happens when GC-free stamping was switched off. Say
+            // so only if the user also asked for hoisting by name.
             if (envNamed("ECO_ALLOC_HOIST"))
                 llvm::errs()
                     << "[caphoist] inactive: capacity hoisting requires "
@@ -5740,37 +5681,25 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         }
     }
 
-    // Inline nursery allocation (HEAP_034): expand bump-diamond markers.
-    // Before the $cap prepass so marker-bearing bodies are correctly
-    // classified (the expanded diamond's slow call makes them non-GC-free
-    // for bodyIsGCCallFree in the barriers-off fallback config).
-    // CGEN_074's decisions select the unchecked form per marker; empty when
-    // hoisting is off or census-only.
-    // TLS bump-state only for object emission with `inlineTls`: JIT objects
-    // use it only under CGEN_104 (JitHostTls): JITLink with the host's TP
-    // offsets; RuntimeDyld keeps the call.
+    // Expand the allocation markers, with the unchecked form where hoisting allows it. This comes
+    // before the prepass that inlines `$cap` functions, so that `bodyIsGCCallFree` sees the slow
+    // call of an allocation.
     expandInlineAllocs(m, &capHoist, /*allowTls=*/allowTls);
     expandInlineAllocsDyn(m, /*allowTls=*/allowTls);
-    // The plan's attributes and module flag are consumed.
+    expandScopes(m, allowTls);
     stripCapPlan(m);
 
-
-    // GC shadow-root-stack registration: replace the point/push/restore calls that bracket every args-array call
-    // site with inline TLS cursor traffic. Same placement rationale as the
-    // bump-state inlining above: object emission with `inlineTls` only (JIT
-    // objects only under CGEN_104, JitHostTls: JITLink with the host's TP
-    // offsets; RuntimeDyld keeps the call). Creates no
-    // addrspace(1) value, so it is invisible to every RS4GC flavour below.
+    // Register the argument arrays on the shadow root stack inline. This creates no `addrspace(1)`
+    // value, so RS4GC does not see it.
     expandRootRangeOps(m, /*allowTls=*/allowTls);
 
-    // `$sat` fast-path diamond.
-    // MUST precede every RS4GC flavour: the fast edge passes `ptr addrspace(1)`
-    // arguments straight into the call, and RS4GC is what covers them there.
+    // This must come before RS4GC, which covers the `ptr addrspace(1)` arguments that the fast edge
+    // passes to the call.
     expandSatMarkers(m, job.lazyUnit ? job.lazyUnit->profilePoints : nullptr);
 
-    // Partition worker: owned functions another partition references
-    // become External + hidden BEFORE the prepass, so AlwaysInliner cannot
-    // delete an inlined internal `$cap` body that is still needed elsewhere.
+    // Functions that another partition refers to become external and hidden before the prepass, so
+    // that the AlwaysInliner cannot delete an inlined internal `$cap` body that is still needed
+    // elsewhere.
     if (job.partition) {
         for (const std::string &name : job.partition->exports)
             if (Function *f = m.getFunction(name))
@@ -5780,23 +5709,21 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                 }
     }
 
-    std::set<std::string> capMarked; // what the prepass marked
+    std::set<std::string> capMarked; // The names the prepass marked.
 
-    // `$cap` inline prepass — must precede EVERY RS4GC flavour (serial,
-    // deferred, and per-partition; all are downstream of this point). Skipped
-    // at -O0 only.
+    // Inline small `$cap` bodies, before RS4GC wherever that runs.
     if (job.optLevel != CodeGenOptLevel::None) {
         MaybeScope s(job.stats, job.partition
                                     ? "  $cap inline prepass (sum over workers)"
                                     : "  $cap inline prepass (serial)");
         runCapInlinePrepass(m, job.partition ? &capMarked : nullptr);
-        // The feedback arms' entries, inlined at each arm only (CGEN_113).
+        // The entries of the feedback arms are inlined at the arms only.
         if (job.lazyUnit && job.lazyUnit->profilePoints)
             inlineArmCalls(m, *job.lazyUnit->profilePoints);
     }
 
-    // Export the late `$cap`s that survived the prepass; record the deleted
-    // ones and any marked import copy that survived.
+    // Export the late functions that survived the prepass, and report the deleted ones and any
+    // marked import copy that is left.
     if (job.partition) {
         for (Function &f : m)
             if (!f.isDeclaration() && f.hasAvailableExternallyLinkage() &&
@@ -5815,13 +5742,10 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         }
     }
 
-    // EcoSplit `$cap` import copies (available_externally) exist only to be
-    // inlined by the prepass. Whatever survives becomes a declaration again,
-    // unconditionally (also at -O0): a statepointed copy must never reach the
-    // post-RS4GC inliner. Leaf import copies (plan 08 P) stay: they are
-    // stamped GC-free, so RS4GC gives them no statepoint, and the -O2 inliner
-    // may inline them as it would an owned body. A `$cap` copy stamped
-    // GC-free stays too under `cgu` when `keepLeafCapCopies` is on.
+    // An import copy exists only to be inlined. One that is left becomes a declaration again, also
+    // at -O0, because a statepointed copy must never reach the inliner after RS4GC. A copy stamped
+    // GC-free gets no statepoint, so it stays for the optimizer's inliner, except that a `$cap`
+    // copy stays only under `Cgu` with `keepLeafCapCopies`.
     const bool keepCap = job.partition &&
                          job.parallelOpt == ParallelOpt::Cgu &&
                          keepLeafCapCopies();
@@ -5833,17 +5757,15 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             f.setLinkage(GlobalValue::ExternalLinkage);
         }
 
-    // GC-free function propagation: must run at THIS choke point — post-marker-expansion + post-$cap-
-    // prepass (allocation is visible as non-gc-leaf calls). Whole-module when
-    // unsplit (attrs then ride CloneModule / lazy deleteBody to every RS4GC
-    // flavour: serial, deferred, workers, single-partition inline); under the
-    // MLIR split it runs per partition, where a cross-partition callee is a
-    // declaration and so poison (sound, fewer stamps).
+    // Stamp or check the GC-free functions. This comes after the markers are expanded and `$cap`
+    // bodies are inlined, so that an allocation that can collect shows as a call that is not
+    // gc-leaf. The attributes travel with the functions to wherever RS4GC runs. In a partition a
+    // callee of another partition without a stamp is a declaration that may collect, which is safe
+    // and gives fewer stamps.
     if (gcFreeLeafMode() != GcFreeMode::Off) {
         MaybeScope s(job.stats, "  gc-free leaf propagation (serial)");
         if (gcPlan) {
-            // The MLIR stamps are the product; the LLVM fixpoint only runs
-            // as their validation twin.
+            // The stamps come from MLIR. The analysis on LLVM IR runs only to check them.
             if (auto err = finishGcFreePlan(m, job.partition != nullptr))
                 return err;
         } else {
@@ -5854,12 +5776,10 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
         }
     }
 
-    // The whole-module chunks fact was consumed by the get-tag expansion; it
-    // must not reach the object.
+    // The expansion of the tag markers has used this flag, and it must not reach the object.
     stripModuleFlag(m, "eco-list-chunks");
 
-    // Partition worker: every local becomes External + hidden so
-    // cross-partition references link.
+    // Every local symbol becomes external and hidden, so that references between partitions link.
     if (job.partition) {
         for (GlobalValue &gv : m.global_values())
             if (!gv.hasName())
@@ -5869,7 +5789,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                     "externalized name would collide across partitions)");
         externalizeAllLocals(m);
     }
-    // No import copy may reach RS4GC, in any mode, except a leaf import copy.
+    // No import copy may reach RS4GC except one stamped GC-free.
     for (Function &f : m)
         if (f.hasAvailableExternallyLinkage() && !isLeafImportCopy(f))
             return createStringError(
@@ -5882,23 +5802,16 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     rs4gcOpts.postDumpPath = job.postRS4GCDumpPath;
     rs4gcOpts.addFramePointerAttr = job.needsFramePointerAttr;
 
-    // EXPERIMENTAL: defer RS4GC to run AFTER opt (EmitObjectFile only). The
-    // upfront call is skipped and re-issued below, post-optimization. The
-    // bundled SROA/FoldExtractValue cleanup + frame-pointer injection travel
-    // with it automatically (they live inside runRS4GCAndMaybeFramePointers).
-    // Never combined with parallel-opt: the per-partition workers would then
-    // optimize statepoint-free IR with no per-partition RS4GC to follow — GC
-    // would break. Parallel-opt forces RS4GC-before.
+    // The experiment that runs RS4GC after optimization, further down. It is never combined with a
+    // parallel tier, whose workers would then optimize IR without statepoints and have no RS4GC
+    // after it.
     const bool deferRS4GC =
         job.rs4gcAfterOpt && job.kind == BackendKind::EmitObjectFile &&
         job.parallelOpt == ParallelOpt::None;
 
-    // Parallel-opt modes move RS4GC + frame-pointer injection INTO the
-    // per-partition workers: RS4GC is per-function (consults only callee
-    // declaration attrs, preserved by the partition split), so statepointing
-    // each partition in parallel is semantically identical to the whole-module
-    // run, and the split then operates on statepoint-free IR. Each worker runs RS4GC BEFORE its
-    // optimization, preserving the GC ordering invariant per partition.
+    // Under a parallel tier RS4GC runs in each partition's worker, before its optimization. It
+    // works function by function, and the split preserves the `gc-leaf-function` attributes that it
+    // reads, so the result is the same as for the whole module.
     // Diagnostic RS4GC IR dumps force the whole-module path so --dump-*-rs4gc-ir
     // keeps meaning "the module", not "one partition".
     const bool parallelOptEnabled =
@@ -5917,43 +5830,33 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
 
     switch (job.kind) {
     case BackendKind::DumpLLVMText:
-        // RS4GC + FP only. Caller owns opt + IR printing so it can pick a
-        // TM-aware vs TM-agnostic optimisation pipeline for its use case.
+        // Optimizing and printing are left to the caller.
         return Error::success();
 
     case BackendKind::EmitObjectFile: {
-        // ECO_SPIKE_THUNK_FOLD=1|2: the diagnostic experiment of
-        // spikeFoldThunks. 1 = calls to literal-bodied arity-0 thunks become
-        // constants; 2 = closed scalar thunk bodies are constant-folded too.
+        // `ECO_SPIKE_THUNK_FOLD` runs the diagnostic experiment `spikeFoldThunks` at the level it
+        // gives.
         if (const char *e = ::getenv("ECO_SPIKE_THUNK_FOLD"))
             spikeFoldThunks(m, std::atoi(e));
-        // No serial whole-module IPO under the parallel tiers (cgu, dev):
-        // the front end folds constant thunks at every reference (CGEN_082)
-        // and closed-world reachability already ran (CGEN_081), so IPSCCP and
-        // GlobalDCE here would find little.
+        // Under a parallel tier each partition is optimized by its worker instead.
         if (!parallelOptEnabled && job.optLevel != CodeGenOptLevel::None &&
             job.tm) {
             MaybeScope s(job.stats, "  whole-module opt (serial)");
             if (auto err = runEcoModuleOpt(m, job.tm, job.optLevel))
                 return err;
         }
-        // Deferred RS4GC runs here — after opt, before object emission.
+        // The deferred RS4GC: after optimization, before emission.
         if (deferRS4GC)
             runRS4GCAndMaybeFramePointers(m, rs4gcOpts);
 
-        // Decide the partition count here (the shared policy of
-        // choosePartitionCount) rather than in each driver.
         unsigned numParts =
             choosePartitionCount(m, job.splitCodegen, job.splitEligible);
-        // When parallel-opt is enabled the per-partition workers optimize;
-        // otherwise they only emit (whole-module opt already ran above).
+        // Under a parallel tier the workers optimize. Otherwise they only emit.
         const ParallelOpt perPart =
             parallelOptEnabled ? job.parallelOpt : ParallelOpt::None;
 
-        // Parallel emission: split the optimized module and emit N objects
-        // across threads. The backend owns the extra temp part files; the
-        // driver links `result->objectFiles` and removes
-        // `result->ownedTempFiles`. See emitObjectFilesSplit.
+        // Split the module and emit the parts on several threads. `EcoBackendResult` says what the
+        // caller must do with the files.
         if (numParts > 1) {
             if (job.objectFilePath.empty())
                 return createStringError(std::errc::invalid_argument,
@@ -5961,7 +5864,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             std::vector<std::string> paths;
             std::vector<std::string> owned;
             paths.reserve(numParts);
-            // Reuse the caller's objectFilePath as partition 0; mint the rest.
+            // The caller's path is part 0, and the rest are temporary files.
             paths.push_back(job.objectFilePath);
             for (unsigned i = 1; i < numParts; ++i) {
                 SmallString<256> p;
@@ -5974,8 +5877,6 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                 paths.emplace_back(p.str());
                 owned.emplace_back(p.str());
             }
-            // This SplitModule path is the fallback for a module that was
-            // not already partitioned in MLIR by EcoSplit.
             if (auto err = emitObjectFilesSplit(
                     m, numParts, paths, job.optLevel, perPart, job.stats,
                     rs4gcInWorkers ? &rs4gcOpts : nullptr)) {
@@ -5990,15 +5891,11 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             return Error::success();
         }
 
-        // Single-object emission. If parallel-opt is enabled but the policy
-        // chose a single partition (small module / split off), run the
-        // per-partition pipeline here inline — the whole-module -O2 was
-        // skipped (and RS4GC too when rs4gcInWorkers).
-        // Under EcoSplit this is the partition worker's pipeline, and the
-        // scopes record into the "(sum over workers)" stats rows.
+        // A single object. The work that a parallel tier leaves to its workers is done here when
+        // the module is not split, or when this call is itself a worker for one partition.
         LoweringStats *workerStats = job.partition ? job.stats : nullptr;
-        // A speculative JIT unit's cancellation points (EcoBackendJob::cancel):
-        // before RS4GC, before the optimiser, before emission and after it.
+        // Read before RS4GC, before the optimizer, before emission and after it. The optimizer also
+        // reads the flag, between its passes.
         auto cancelled = [&] {
             return job.cancel && job.cancel->load(std::memory_order_relaxed);
         };
@@ -6027,8 +5924,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
             if (auto err = renameLazyUnitBodies(m, *job.lazyUnit))
                 return err;
             applyLazyCallForms(m);
-            addUnitCounters(m, *job.lazyUnit);   // CGEN_108: nothing without a counting form
-            addProfileCounters(m, *job.lazyUnit);   // CGEN_112: nothing without a profiling form
+            addUnitCounters(m, *job.lazyUnit);
+            addProfileCounters(m, *job.lazyUnit);
             job.lazyUnit->externalNames = collectExternalNames(m);
         }
         if (cancelled())
@@ -6046,8 +5943,8 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
                 return err;
             }
         }
-        // After emission: the optimiser may have skipped passes once the flag
-        // was set, so a cancelled job's object is never kept.
+        // The optimizer may have skipped passes once the flag was set, so a cancelled job must not
+        // return success.
         if (cancelled())
             return stopCancelled();
         if (result)

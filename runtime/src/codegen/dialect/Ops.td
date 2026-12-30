@@ -44,6 +44,8 @@ def Eco_Dialect : Dialect {
     - GC integration via safepoints and stack maps
   }];
   let useDefaultTypePrinterParser = 1;
+  // Checks the discardable `eco.*` attributes it knows (EcoDialect.cpp): `eco.flags_type`.
+  let hasOperationAttrVerify = 1;
   // Strict properties (LLVM's default since 24): a custom assembly format names
   // every inherent attribute or prints them with `prop-dict`, never through the
   // discardable `attr-dict`.
@@ -501,7 +503,7 @@ def Eco_ExpectOp : Eco_Op<"expect"> {
   let assemblyFormat = "$condition `,` $message `,` $passthrough attr-dict `:` type($passthrough) `->` type($result)";
 }
 
-def Eco_DbgOp : Eco_Op<"dbg"> {
+def Eco_DbgOp : Eco_Op<"dbg", [DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let summary = "Debug/logging operation";
   let description = [{
     Debug/log operation for development. Can be lowered to runtime
@@ -510,18 +512,26 @@ def Eco_DbgOp : Eco_Op<"dbg"> {
     When `arg_type_ids` is present, uses the global type graph for
     pretty-printing with full Elm syntax (field names, constructor names).
 
+    `arg_types` is the position-independent form of `arg_type_ids` (CGEN_036, CGEN_114): one
+    `eco.type_desc` symbol per operand. An op carries at most one of the two.
+    `eco::lowerTypeDescsToTable` rewrites `arg_types` to `arg_type_ids` (the descriptors' ranks).
+
     Example:
     ```mlir
     eco.dbg %value1, %value2 : !eco.value, i64
     eco.dbg %x : !eco.value <{arg_type_ids = [0 : i64]}>
+    eco.dbg %s, %x : !eco.value, i64 <{arg_types = [@__eco_type_0000000000003_0000000000001,
+                                                    @__eco_type_0000000000001_0000000000001]}>
     ```
   }];
 
   let arguments = (ins
     Variadic<Eco_AnyValue>:$args,
-    OptionalAttr<DenseI64ArrayAttr>:$arg_type_ids
+    OptionalAttr<DenseI64ArrayAttr>:$arg_type_ids,
+    OptionalAttr<FlatSymbolRefArrayAttr>:$arg_types
   );
   let results = (outs);
+  let hasVerifier = 1;
 
   let assemblyFormat = "($args^ `:` type($args))? prop-dict attr-dict";
 }
@@ -545,6 +555,17 @@ def Eco_TypeTableOp : Eco_Op<"type_table", [HasParent<"::mlir::ModuleOp">]> {
     `[name_index, builtin, flags, item...]`, where `name_index` is a string index or -1, `builtin` an
     `EcoBuiltin`, `flags` the `kType*` bits, and the items a custom type's argument type ids or a record's
     slot indices in field-name order (allocator/TypeInfo.hpp, `EcoTypeMeta`).
+
+    `type_keys`, when present, has one stable type key (at least 2^32) per entry of `types`, in the
+    same order, ascending (CGEN_099, NAME_001). The front end then writes keys, not indices, at every
+    type-id site outside the table (`eco.dbg` `arg_type_ids`, a `type_id` attribute, an
+    `arith.constant` marked `eco.type_key`, `eco.flags_type`), while the table's own ids are indices.
+    `EcoDensifyTypeIds` (`eco::densifyTypeIds`), the first step of every backend, rewrites each key
+    to its index and removes `type_keys`, so no later pass or reader ever sees a key.
+
+    A module never holds an `eco.type_table` together with `eco.type_desc` ops (CGEN_035; the
+    verifier rejects it). `eco::lowerTypeDescsToTable` replaces a module's descriptors by the
+    equivalent table.
   }];
 
   let arguments = (ins
@@ -553,11 +574,128 @@ def Eco_TypeTableOp : Eco_Op<"type_table", [HasParent<"::mlir::ModuleOp">]> {
     OptionalAttr<ArrayAttr>:$ctors,
     OptionalAttr<ArrayAttr>:$func_args,
     OptionalAttr<ArrayAttr>:$strings,
-    OptionalAttr<ArrayAttr>:$type_meta
+    OptionalAttr<ArrayAttr>:$type_meta,
+    OptionalAttr<DenseI64ArrayAttr>:$type_keys
   );
   let results = (outs);
 
   let assemblyFormat = "prop-dict attr-dict";
+  let hasVerifier = 1;
+}
+
+def Eco_TypeDescOp : Eco_Op<"type_desc", [
+    Symbol,
+    SymbolName,
+    HasParent<"::mlir::ModuleOp">,
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>
+]> {
+  let summary = "One type of the program's type graph, named by its stable key";
+  let description = [{
+    The position-independent form of one entry of `eco.type_table` (CGEN_114): one module-level
+    symbol per type, named `__eco_type_<A>_<B>` after the type's stable key, two 52-bit lanes
+    written as 13 lowercase hex digits each (`key = array<i64: A, B>`; the verifier checks the
+    name). It refers to other types only by their descriptor symbols, never by number, so adding
+    a type to a program changes no other descriptor and no function body. Code names a type by
+    `eco.type_id`, `eco.dbg`'s `arg_types`, `eco.value.eq`'s discardable `type` and `@main`'s
+    `eco.flags_type`, all symbol references.
+
+    `shape` is the hash of the descriptor's own content with its children written by key; two
+    copies of one key must have equal shapes (the runtime checks this at registration, HEAP_109).
+    `kind` is the `EcoTypeKind` (runtime TypeInfo.hpp); `type_name` ("Module.Name" of a custom
+    type), `builtin` (`EcoBuiltin`), `flags` (`kTypeOpaque` 1, `kTypeFunctionBearing` 2) and
+    `type_args` are the type's metadata. The other attributes depend on the kind, and each kind
+    takes exactly its own:
+
+      - Primitive (0): `prim`, an `EcoPrimKind`.
+      - List (1): `elem`.
+      - Tuple (2): `elems`, at least two.
+      - Record (3): `fields` = `[[name, @type], ...]` in heap-layout order, and `name_order`, the
+        slot indices in field-name order (a permutation).
+      - Custom (4), Wrapper (7), Tagged (9): `ctors` = `[[tag, name, bare, [[field name, @type],
+        ...]], ...]` by strictly ascending tag; `bare` (0 or 1) only in a Tagged type, on a
+        constructor of one field; a Wrapper has exactly one constructor of one field.
+      - Function (5): `args` (at least one) and `ret`.
+      - Polymorphic (6): `constraint`, an `EcoConstraintKind`.
+      - Nullable (8): `field`, `null_name`, `value_name` and `null_word` (bit 0 null-cons, bits
+        1-10 the word's index, HEAP_085; bit 11 set when the constructor `null_name` is declared
+        before `value_name`).
+
+    `type_name` and `type_args` belong to the custom-family kinds (Custom, Wrapper, Nullable,
+    Tagged) only.
+
+    ```mlir
+    eco.type_desc @__eco_type_0000000000005_0000000000001 <{key = array<i64: 5, 1>,
+        shape = 77 : i64, kind = 4 : i32, type_name = "Main.Tree",
+        ctors = [[0, "Leaf", 0, []],
+                 [1, "Node", 0, [["field0", @__eco_type_0000000000005_0000000000001],
+                                 ["field1", @__eco_type_0000000000001_0000000000001]]]]}>
+    ```
+  }];
+
+  let arguments = (ins
+    SymbolNameAttr:$sym_name,
+    DenseI64ArrayAttr:$key,
+    I64Attr:$shape,
+    I32Attr:$kind,
+    OptionalAttr<StrAttr>:$type_name,
+    DefaultValuedAttr<I32Attr, "0">:$builtin,
+    DefaultValuedAttr<I32Attr, "0">:$flags,
+    OptionalAttr<FlatSymbolRefArrayAttr>:$type_args,
+    OptionalAttr<I32Attr>:$prim,
+    OptionalAttr<I32Attr>:$constraint,
+    OptionalAttr<FlatSymbolRefAttr>:$elem,
+    OptionalAttr<FlatSymbolRefArrayAttr>:$elems,
+    OptionalAttr<ArrayAttr>:$fields,
+    OptionalAttr<DenseI32ArrayAttr>:$name_order,
+    OptionalAttr<ArrayAttr>:$ctors,
+    OptionalAttr<FlatSymbolRefArrayAttr>:$args,
+    OptionalAttr<FlatSymbolRefAttr>:$ret,
+    OptionalAttr<FlatSymbolRefAttr>:$field,
+    OptionalAttr<StrAttr>:$null_name,
+    OptionalAttr<StrAttr>:$value_name,
+    OptionalAttr<I32Attr>:$null_word
+  );
+  let results = (outs);
+
+  let assemblyFormat = "$sym_name prop-dict attr-dict";
+  let hasVerifier = 1;
+
+  // SymbolOpInterface has no default visibility accessors since LLVM 24; these
+  // read and write `sym_visibility` as its old defaults did.
+  let extraClassDeclaration = [{
+    ::mlir::SymbolTable::Visibility getVisibility() {
+      return ::mlir::SymbolTable::getSymbolVisibility(getOperation());
+    }
+    void setVisibility(::mlir::SymbolTable::Visibility vis) {
+      ::mlir::SymbolTable::setSymbolVisibility(getOperation(), vis);
+    }
+  }];
+}
+
+def Eco_TypeIdOp : Eco_Op<"type_id", [
+    Pure,
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>
+]> {
+  let summary = "The runtime type id of a type descriptor";
+  let description = [{
+    The type id of the type `desc` names (an `eco.type_desc`), as an `i64`, for the kernels that
+    take a type id (`Debug.toString`, the Dynamic kernels, port and flags registration). The id
+    is not known at compile time: it is the runtime's dense number for the descriptor's key
+    (HEAP_109), so it is a symbol reference here and a load of the descriptor's first word once
+    lowered, never a constant (FORBID_DBG_002). Two `eco.type_id` of one symbol are equal, so the
+    op is `Pure` and may be CSE'd; it has no folder.
+
+    `eco::lowerTypeDescsToTable` replaces it by an `arith.constant` of the descriptor's rank.
+
+    ```mlir
+    %t = eco.type_id @__eco_type_0000000000005_0000000000001 : i64
+    ```
+  }];
+
+  let arguments = (ins FlatSymbolRefAttr:$desc);
+  let results = (outs I64:$result);
+
+  let assemblyFormat = "$desc attr-dict `:` type($result)";
 }
 
 //===----------------------------------------------------------------------===//
@@ -1997,7 +2135,8 @@ def Eco_MakeClosureOp : Eco_Op<"make.closure", [
 // Span operations (eco.span.*, eco.string.utf8_*, eco.bytes.encoder_*)
 //===----------------------------------------------------------------------===//
 
-def Eco_ValueEqOp : Eco_Op<"value.eq", [Pure, Commutative]> {
+def Eco_ValueEqOp : Eco_Op<"value.eq", [Pure, Commutative,
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let summary = "Structural equality of two boxed values; returns i1";
   let description = [{
     Bit-exact replacement for a call to `Elm_Kernel_Utils_equal` followed by a
@@ -2020,8 +2159,13 @@ def Eco_ValueEqOp : Eco_Op<"value.eq", [Pure, Commutative]> {
     trace to be gone -- kernel-opt-07 deleted it, which is what unblocked this
     trait; do not re-introduce an observable effect on the equality path.
 
+    The JVM lowering reads a discardable type of the operands (JVM_EQ_002): `type_id`, a
+    type-table id, or `type`, a symbol naming an `eco.type_desc` (the verifier checks it does;
+    `eco::lowerTypeDescsToTable` rewrites it to `type_id`). The native lowering ignores both.
+
     ```mlir
     %eq = eco.value.eq %a, %b : !eco.value
+    %eq2 = eco.value.eq %a, %b {type = @__eco_type_0000000000003_0000000000001} : !eco.value
     ```
   }];
   let arguments = (ins Eco_Value:$lhs, Eco_Value:$rhs);

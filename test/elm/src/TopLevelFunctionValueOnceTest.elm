@@ -1,10 +1,13 @@
 module TopLevelFunctionValueOnceTest exposing (main)
 
-{-| A top-level value is evaluated once, even when its type becomes a function.
-`P` wraps a function and is erased (`EraseWrappers`), so `parser : P` has a
-function type, and `GlobalOptimize` makes every function-typed global a closure.
-That closure used to re-evaluate `build 3` on every call, logging "build" before
-each result. Expected output from elm make + node.
+{-| A top-level value is evaluated once, even when its type becomes a function type.
+
+`P` only wraps a function, so the compiler erases it (`Compiler.MonoOpt.EraseWrappers`) and `parser`
+is left with a function type. `Compiler.MonoOpt.GlobalOptimize` makes each top-level value of such a
+type a closure. If that closure held the expression `build 3` itself, each call would evaluate it
+again and log "build" before its result. The results follow each other directly in the check lines,
+so a "build" line between two of them fails the test. The expected output is meant to be that of the
+program built with `elm make` and run in node.
 
 -}
 
@@ -16,10 +19,14 @@ each result. Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| A wrapper around a function, erased by the compiler.
+-}
 type P
     = P (Int -> Int)
 
 
+{-| Logs `k` and returns a wrapped function that adds it.
+-}
 build : Int -> P
 build k =
     let
@@ -29,11 +36,15 @@ build k =
     P (\x -> x + k)
 
 
+{-| The value under test: written without parameters, and a function once `P` is erased.
+-}
 parser : P
 parser =
     build 3
 
 
+{-| Applies the wrapped function to `x`.
+-}
 run : P -> Int -> Int
 run (P f) x =
     f x

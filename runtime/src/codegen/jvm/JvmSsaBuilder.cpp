@@ -1,8 +1,23 @@
 //===- JvmSsaBuilder.cpp - the eco -> jvm conversion's SSA builders ---------===//
 //
-// See JvmSsaBuilder.h. OpRecorder turns each instruction call into its jvm op
-// (operands from a stack of SSA values); SsaMethodBuilderBuilder adds the control flow
-// and the variables that make the result SSA form.
+// The work is divided between two classes. `OpRecorder` turns instruction calls
+// into ops, with operands from a stack of SSA values, and keeps track of the
+// current block. `SsaMethodBuilder` derives from it and turns locals into SSA
+// values.
+//
+// Locals are converted while the instructions arrive. In each block, a store
+// defines the local. A load looks for the definition that reaches it. While a
+// block is known to have only one predecessor, the search goes on in that
+// predecessor. The predecessors of a label's block are not known until all
+// branches have been recorded, so a local that is read there before it is stored
+// becomes an argument of the block, called a phi. `finish` knows all
+// predecessors and gives each phi one value from each of them. It then removes
+// the phis that turn out not to be needed.
+//
+// Of the ops used here only `jvm.goto` can pass block arguments. A conditional
+// branch or a switch therefore does not name a label's block directly. It names a
+// *trampoline*, a block of its own that holds only a `jvm.goto` to the label.
+// `finish` removes the trampolines that pass nothing.
 //
 //===----------------------------------------------------------------------===//
 
@@ -34,9 +49,15 @@ using mlir::Block;
 using mlir::Type;
 using mlir::Value;
 
+/// Returns the same characters as an LLVM string reference, valid as long as those of `s` are.
 llvm::StringRef sr(std::string_view s) { return llvm::StringRef(s.data(), s.size()); }
 
-// The jvm op name of each CodeBuilder Op (from the SimpleInsn interface of the table ops).
+/// Returns the registered op for each `Op`, keyed by its number, as the `SimpleInsn` interface of the ops gives it.
+///
+/// The table is kept per thread for the context last asked for. The reference is valid until the thread ends, but the
+/// contents change when the thread asks for another context. Contexts are told apart by address, so a new context at
+/// the address of a destroyed one would get the old table, whose names refer to the destroyed context. `ctx` must not
+/// be null.
 const std::unordered_map<unsigned, mlir::RegisteredOperationName> &simpleOps(mlir::MLIRContext *ctx) {
     static thread_local mlir::MLIRContext *cached_ctx = nullptr;
     static thread_local std::unordered_map<unsigned, mlir::RegisteredOperationName> map;
@@ -52,22 +73,25 @@ const std::unordered_map<unsigned, mlir::RegisteredOperationName> &simpleOps(mli
     return map;
 }
 
-/**
- * Receives finished method ops (the class builder that made the method builder).
- */
+/// The part of a class builder that a method builder needs: a taker of finished methods.
 struct MethodReceiver {
     virtual ~MethodReceiver() = default;
-    // A finished method waiting for addMethod.
+    /// Takes ownership of a finished method op, which is in no class yet.
     virtual void finished(ir::MethodOp m) = 0;
 };
 
-/**
- * Records a method body as jvm ops, one per instruction call, mirroring CodeBuilder's control-flow
- * state (see the file comment of JvmSsaBuilder.h): operands come from a stack of SSA values. The
- * locals, the edges into labels and finish() are SsaMethodBuilder's.
- */
+/// The part of a method builder that does not depend on the values of locals: it declares locals, records
+/// instructions as ops and follows the flow of control.
+///
+/// Its functions have the contracts of `MethodBuilder`. A derived class supplies loads, stores, `dup` and `finish`,
+/// and decides through the protected virtual functions how control enters the block of a label.
+///
+/// The recorder owns the method op, and the blocks of labels not yet bound, until `finish` hands the op over. Its
+/// destructor erases them if that has not happened.
 class OpRecorder : public MethodBuilder {
 public:
+    /// Starts the method `name` of the class `class_name`. `owner` is kept and must last until `finish`; `ctx` must
+    /// not be null. A malformed descriptor is recorded as an error.
     OpRecorder(MethodReceiver &owner, mlir::MLIRContext *ctx, llvm::StringRef class_name, u16 access,
                     std::string_view name, std::string_view descriptor);
     ~OpRecorder() override;
@@ -207,7 +231,8 @@ public:
             case 'D':
                 results.push_back(b.getF64Type());
                 break;
-            default: { // aaload: the array's element type.
+            default: {
+                // `A`, which only aaload gives: the element type of the array.
                 auto a = mlir::dyn_cast<ir::ArrayType>(args[0].getType());
                 if (!a) {
                     fail("aaload of a value that is not an array");
@@ -255,7 +280,7 @@ public:
         condBranch(1, target,
                    [&](llvm::ArrayRef<Value> v, Block *t, Block *n) { ir::IfNonNullOp::create(b, loc, v[0], t, n); });
     }
-    // CodeBuilder::intSwitch's choice (javac's cost model), recorded as the switch it picks.
+    // Uses the same estimate of size and speed as `CodeBuilder::intSwitch`, and so chooses the same kind of switch.
     void intSwitch(std::vector<std::pair<i32, Label>> cases, Label default_target) override {
         if (!begin()) {
             return;
@@ -504,18 +529,18 @@ public:
     bool hasError() const override { return err.has_value(); }
     const std::optional<Error> &error() const override { return err; }
 protected:
-    // Ends the open block with a transfer to the next block `t` (a bound label).
+    /// Ends the current block with a transfer to `t`, the block of a label that is being bound. The insertion point
+    /// is at the end of the current block.
     virtual void fallInto(Block *t) = 0;
-    // The successor block a branch or switch entry to label `id` names.
+    /// Returns the block that a branch or switch must name as its successor in order to reach label `id`. The label
+    /// must exist.
     virtual Block *takenBlock(u32 id) = 0;
-    // A branch or switch starts naming its targets.
+    /// Called at the start of each conditional branch or switch, before its calls of `takenBlock`.
     virtual void beginTargets() = 0;
 
-    /**
-     * Sets the marking attribute on every op the builder inserts.
-     */
+    /// A listener that sets the attribute chosen with `mark` on the ops inserted through `b`.
     struct Marker : mlir::OpBuilder::Listener {
-        mlir::StringAttr attr; // The attribute to set, or null.
+        mlir::StringAttr attr; ///< The name of the attribute, or null for none.
         void notifyOperationInserted(mlir::Operation *op, mlir::OpBuilder::InsertPoint) override {
             if (attr) {
                 op->setAttr(attr, mlir::UnitAttr::get(op->getContext()));
@@ -523,23 +548,29 @@ protected:
         }
     };
 
+    /// What the recorder knows of one label.
     struct LabelState {
-        Block *block; // The block the label starts (detached until bound).
-        bool bound;   // bind() was called.
-        u32 refs;     // Branches and switch entries naming it.
+        Block *block; ///< The block that starts at the label. In no region until the label is bound.
+        bool bound;
+        u32 refs; ///< How many times branches and switches name it.
     };
 
+    /// Returns the body of the method, valid as long as the method op.
     mlir::Region &body() { return method.getBody(); }
 
+    /// Makes `b` insert at the end of `blk`.
     void at(Block *blk) { b.setInsertionPointToEnd(blk); }
 
+    /// Records an error, unless one has been recorded already. The method is put in front of `message`.
     void fail(std::string message) {
         if (!err) {
             err = Error{"method " + label_text + ": " + message};
         }
     }
 
-    // CodeBuilder::begin: an instruction in an unreachable position opens a block of its own.
+    /// Starts an instruction, and returns false if it must not be recorded because of an earlier error or `finish`.
+    /// Otherwise there is a current block afterwards, and `b` inserts at its end. If control cannot reach the
+    /// position, the block may be a new one without predecessors.
     bool begin() {
         if (err || done) {
             return false;
@@ -553,13 +584,14 @@ protected:
         return true;
     }
 
-    // CodeBuilder::endBlock.
+    /// Records that control does not continue past the op just made, and empties the stack.
     void endBlock() {
         stack.clear();
         cur = nullptr;
         is_reachable = false;
     }
 
+    /// Returns whether this builder has a label with that number, recording an error if not.
     bool checkLabel(Label l) {
         if (l.id >= labels.size()) {
             fail("invalid label");
@@ -568,6 +600,7 @@ protected:
         return true;
     }
 
+    /// Returns whether `l` matches a local of this builder in position, slot and type, recording an error if not.
     bool checkLocal(Local l) {
         if (!l.valid() || l.index >= local_types.size() || local_infos[l.index].first != l.slot ||
             local_infos[l.index].second != l.type) {
@@ -577,6 +610,8 @@ protected:
         return true;
     }
 
+    /// Returns whether the stack is empty, recording an error if not. `what` completes "not empty at" in the message,
+    /// such as "a branch".
     bool emptyFor(const char *what) {
         if (!stack.empty()) {
             fail(std::string("the operand stack is not empty at ") + what);
@@ -585,11 +620,16 @@ protected:
         return true;
     }
 
+    /// Pushes `v`.
     void push(Value v) { stack.push_back(v); }
+    /// Pushes the first result of `o`, which must have one.
     void push(mlir::Operation *o) { stack.push_back(o->getResult(0)); }
+    /// Pushes the first result of an op given by its op class, which must have one.
     template <typename OpT, typename = decltype(std::declval<OpT>().getOperation())>
     void push(OpT o) { stack.push_back(o->getResult(0)); }
 
+    /// Pops `n` values and returns them, the top one last. If there are fewer, records an error, pops nothing and
+    /// returns an empty vector.
     std::vector<Value> pop(size_t n) {
         if (stack.size() < n) {
             fail("operand stack underflow");
@@ -600,6 +640,8 @@ protected:
         return v;
     }
 
+    /// Records a conditional branch to `target` that pops `n` values, and continues in a new block for the case where
+    /// it is not taken. `make(values, taken, not_taken)` must insert the branch op.
     template <typename Make>
     void condBranch(size_t n, Label target, Make make) {
         if (!begin() || !checkLabel(target)) {
@@ -617,6 +659,9 @@ protected:
         cur = next;
     }
 
+    /// Records a call: pops the operands that the descriptor `d` asks for, and a receiver below them if
+    /// `has_receiver`, and pushes the result if there is one. `make(result_type, operands)` must insert the op and
+    /// return it; the type is null for a method that returns nothing. `o` and `n` are not used.
     template <typename Make>
     void invoke(std::string_view o, std::string_view n, std::string_view d, bool has_receiver, Make make) {
         if (!begin()) {
@@ -640,11 +685,14 @@ protected:
         (void)n;
     }
 
+    /// Returns the reference `@owner::@name`, by which the ops name a member.
     mlir::SymbolRefAttr member(std::string_view owner, std::string_view name) {
         return mlir::SymbolRefAttr::get(b.getStringAttr(sr(owner)),
                                         {mlir::FlatSymbolRefAttr::get(b.getStringAttr(sr(name)))});
     }
 
+    /// Returns the type of a value of a field with descriptor `d`, or records an error and returns null if `d` is
+    /// malformed.
     Type fieldType(std::string_view d) {
         Type t = ir::valueTypeFromDescriptor(ctx, sr(d));
         if (!t) {
@@ -653,6 +701,8 @@ protected:
         return t;
     }
 
+    /// Returns the type for a class name or array descriptor, or records an error and returns null if it is
+    /// malformed.
     Type classType(std::string_view c) {
         Type t = ir::typeFromClassConstant(ctx, sr(c));
         if (!t) {
@@ -661,6 +711,8 @@ protected:
         return t;
     }
 
+    /// Returns the type of a local of kind `t`, null for `Void`. For `Ref` it is given by `ref_class`, and null if
+    /// that is malformed.
     Type typeOf(JType t, std::string_view ref_class) {
         switch (t) {
         case JType::Int:
@@ -679,28 +731,29 @@ protected:
         return {};
     }
 
+    /// Converts a condition to the dialect's enum, which has the same numbers.
     static ir::Cond toCond(Cond c) { return static_cast<ir::Cond>(static_cast<int>(c)); }
 
-    MethodReceiver &owner;                 // The class builder that receives the method.
-    Marker marker;                         // Marks inserted ops (mark()).
-    mlir::MLIRContext *ctx;                // The dialect's context.
-    mlir::OpBuilder b;                     // Inserts at the end of the current block.
-    mlir::Location loc;                    // Location of every op (unknown).
-    ir::MethodOp method;                   // The method op (detached until addMethod).
-    std::string label_text;                // "Class.name(desc)", for messages.
-    bool has_this = false;                 // Instance method.
-    size_t param_count = 0;                // Parameters, receiver excluded.
-    Type result_type;                      // Descriptor result; null for V.
-    std::vector<Type> local_types;         // The `locals` table.
-    std::vector<std::pair<u16, JType>> local_infos; // Slot and computational type per local.
-    u32 next_slot = 0;                     // Next free slot.
-    std::vector<LabelState> labels;        // Per label.
-    Block *cur = nullptr;                  // The open block (null after an unconditional transfer).
-    std::vector<Value> stack;              // The operand stack.
-    bool is_reachable = true;              // CodeBuilder's reachability.
-    bool done = false;                     // finish() was called.
-    bool handed_over = false;              // The method op belongs to the class builder.
-    std::optional<Error> err;              // First error; sticky.
+    MethodReceiver &owner; ///< Receives the finished method. Must last until then.
+    Marker marker; ///< The listener of `b`.
+    mlir::MLIRContext *ctx; ///< The caller's. Never null.
+    mlir::OpBuilder b; ///< Makes all ops but the trampolines and the zeros.
+    mlir::Location loc; ///< The location of every op: unknown.
+    ir::MethodOp method; ///< In no class until `ClassBuilder::addMethod`.
+    std::string label_text; ///< Class, name and descriptor, for messages.
+    bool has_this = false; ///< Whether the method has a receiver.
+    size_t param_count = 0; ///< Without the receiver.
+    Type result_type; ///< Null if the method returns nothing.
+    std::vector<Type> local_types; ///< By `Local::index`: receiver, parameters, others.
+    std::vector<std::pair<u16, JType>> local_infos; ///< The slot and kind of each local.
+    u32 next_slot = 0; ///< The first slot of the next local.
+    std::vector<LabelState> labels; ///< Indexed by `Label::id`.
+    Block *cur = nullptr; ///< The current block. Null after an unconditional transfer.
+    std::vector<Value> stack; ///< The top is at the back.
+    bool is_reachable = true; ///< See `MethodBuilder::reachable`.
+    bool done = false; ///< Whether `finish` has been called.
+    bool handed_over = false; ///< Whether `owner` has the method op.
+    std::optional<Error> err; ///< The first error recorded. Never cleared.
 };
 
 OpRecorder::OpRecorder(MethodReceiver &owner, mlir::MLIRContext *ctx, llvm::StringRef class_name,
@@ -720,7 +773,7 @@ OpRecorder::OpRecorder(MethodReceiver &owner, mlir::MLIRContext *ctx, llvm::Stri
     }
     has_this = (access & Acc::Static) == 0;
     if (has_this) {
-        // In a constructor `this` starts uninitialised (superInit initialises it).
+        // `superInit` initialises the receiver of a constructor.
         if (name == "<init>") {
             local_types.push_back(ir::UninitType::get(ctx, class_name));
         } else {
@@ -741,7 +794,7 @@ OpRecorder::OpRecorder(MethodReceiver &owner, mlir::MLIRContext *ctx, llvm::Stri
 
 OpRecorder::~OpRecorder() {
     if (!handed_over) {
-        // Abandoned (an error): drop the IR, including blocks of labels never bound.
+        // Bound labels' blocks are part of the method. Those of the other labels must be deleted one by one.
         method->dropAllReferences();
         for (LabelState &l : labels) {
             if (!l.bound) {
@@ -755,20 +808,13 @@ OpRecorder::~OpRecorder() {
 
 // ========== Conversion: SSA-form jvm ops ==========
 
-/**
- * Builds a method body in SSA form from the lowering's stream of builder calls (the eco -> jvm
- * conversion). Locals are variables: a store defines the variable in the current block, a load
- * reads its reaching definition, found by walking single-predecessor chains; a label block, whose
- * predecessors are known only at finish(), gets a block argument (a phi) per variable read there
- * before it is defined (Braun et al., "Simple and Efficient Construction of Static Single
- * Assignment Form", with every label block sealed at the end). Every edge into a label block is a
- * jvm.goto, which carries the phis' operands: a conditional branch or switch entry reaches a label
- * through a trampoline block (`goto label`) that finish() removes again when it passes nothing.
- * dup pushes the same value twice. Trivial phis are removed and unreachable blocks deleted, so
- * block arguments remain only at real joins.
- */
+/// The method builder of this component, which gives locals the treatment that the file comment describes.
+///
+/// It also owns the trampolines until `finish` puts them into the body.
 class SsaMethodBuilder final : public OpRecorder {
 public:
+    /// Starts a method, as the constructor of `OpRecorder` does, and makes the receiver and the parameters the
+    /// arguments of the entry block.
     SsaMethodBuilder(MethodReceiver &owner, mlir::MLIRContext *ctx, llvm::StringRef class_name, u16 access,
               std::string_view name, std::string_view descriptor)
         : OpRecorder(owner, ctx, class_name, access, name, descriptor), eb(ctx) {
@@ -843,9 +889,11 @@ protected:
     }
 
 private:
+    /// Returns whether `blk` starts at a label.
     bool isLabel(Block *blk) const { return label_blocks.contains(blk); }
 
-    // The zero value a local holds before its first store (CodeBuilder's prologue), at entry.
+    /// Returns the value that local `var` has before anything is stored in it: zero or null. The constant is made on
+    /// the first request, at the start of the entry block.
     Value zero(unsigned var) {
         auto it = zeros.find(var);
         if (it != zeros.end()) {
@@ -870,7 +918,11 @@ private:
         return z;
     }
 
-    // The definition of `var` reaching the end of `blk` (iterative: no recursion over chains).
+    /// Returns the value of local `var` at the end of `blk`, or at the current position if `blk` is the current
+    /// block.
+    ///
+    /// May add a phi to a label's block and to `pending`. The answer is noted for each block that the search passes
+    /// through. In a block without predecessors that is not a label's, the local reads as zero.
     Value read(unsigned var, Block *blk) {
         llvm::SmallVector<Block *, 8> path;
         Value v;
@@ -887,9 +939,9 @@ private:
                 v = arg;
                 break;
             }
-            Block *pred = blk->getUniquePredecessor(); // A switch may name a block twice.
+            // A switch can name one trampoline several times, which still counts as a unique predecessor.
+            Block *pred = blk->getUniquePredecessor();
             if (blk == entry || !pred) {
-                // The entry block, or unreachable code: the prologue's zero.
                 v = zero(var);
                 break;
             }
@@ -902,21 +954,26 @@ private:
         return v;
     }
 
-    llvm::DenseSet<Block *> label_blocks;                       // Every bound label's block.
-    Block *entry = nullptr;                                     // The entry block.
-    mlir::OpBuilder eb;                                         // Builds trampolines.
-    std::vector<Block *> edges;                                 // Trampolines, appended at finish.
-    llvm::DenseMap<u32, Block *> edge_of;                       // Label -> trampoline of this branch.
-    llvm::DenseMap<std::pair<Block *, unsigned>, Value> defs;   // (block, variable) -> definition.
-    llvm::DenseMap<unsigned, Value> zeros;                      // Variable -> its zero at entry.
+    llvm::DenseSet<Block *> label_blocks; ///< The block of each label, bound or not.
+    Block *entry = nullptr; ///< The entry block, whose arguments are the parameters.
+    mlir::OpBuilder eb; ///< Makes the trampolines, which are not marked.
+    std::vector<Block *> edges; ///< The trampolines. In no region until `finish`.
+    llvm::DenseMap<u32, Block *> edge_of; ///< From label to trampoline, for the current branch only.
+    llvm::DenseMap<std::pair<Block *, unsigned>, Value> defs; ///< The value of a local at the end of a block.
+    llvm::DenseMap<unsigned, Value> zeros; ///< The results of `zero`, by local.
+    /// An argument of a label's block that stands for the value of a local at the start of the block.
     struct Phi {
-        Block *block;            // The label block.
-        unsigned var;            // The variable.
-        mlir::BlockArgument arg; // Its value at the block's start.
+        Block *block;
+        unsigned var; ///< The local, by `Local::index`.
+        mlir::BlockArgument arg;
     };
-    std::vector<Phi> pending; // Phis whose operands are not yet added.
+    std::vector<Phi> pending; ///< All phis. `finish` gives them their values.
 };
 
+// After its checks this function completes the phis, deletes unreachable blocks, removes phis that are not needed,
+// removes blocks that only jump on, and joins blocks where one simply follows the other. The order matters: a
+// value that comes from an unreachable block must not keep a phi alive, and a trampoline can go only when its jump
+// passes nothing.
 Result<MethodInfo> SsaMethodBuilder::finish() {
     if (done) {
         return Error{"method " + label_text + ": finish() called twice"};
@@ -933,6 +990,7 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
     if (err) {
         return *err;
     }
+    // Only labels have been bound since the last transfer, and nothing reaches them.
     if (cur) {
         if (!cur->empty() || !cur->hasNoPredecessors() || cur == entry) {
             return Error{"method " + label_text + ": a block without a terminator at the end"};
@@ -950,8 +1008,7 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
     for (Block *e : edges) {
         body().push_back(e);
     }
-    // Every predecessor is known now: give each phi one operand per incoming goto. Reading a
-    // variable in a predecessor may add phis (to the end of the list).
+    // Give each phi one value for each `jvm.goto` to its block. `read` may add phis to the end of the list.
     for (size_t i = 0; i < pending.size(); ++i) {
         Block *blk = pending[i].block;
         unsigned var = pending[i].var;
@@ -962,8 +1019,8 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
             g.getDestOperandsMutable().append(v);
         }
     }
-    // Unreachable blocks go.
     {
+        // Delete the blocks that the entry block does not lead to.
         llvm::DenseSet<Block *> live;
         std::vector<Block *> work{entry};
         live.insert(entry);
@@ -990,7 +1047,8 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
             d->erase();
         }
     }
-    // Trivial phis go: an argument whose incoming values are all one value (or itself).
+    // Remove the phis that always have the same value, apart from passing themselves on around a loop. Removing one
+    // can make another such a phi.
     for (bool changed = true; changed;) {
         changed = false;
         for (Block &blk : body()) {
@@ -1015,8 +1073,9 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
                 if (!trivial) {
                     continue;
                 }
+                // No value comes in from outside. That cannot happen in a block the entry block leads to.
                 if (!same) {
-                    continue; // No incoming value (cannot happen in a reachable block).
+                    continue;
                 }
                 arg.replaceAllUsesWith(same);
                 for (Block *p : blk.getPredecessors()) {
@@ -1027,9 +1086,9 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
             }
         }
     }
-    // Dead phis go: an argument is live when an op other than a jvm.goto uses it, or a goto passes it
-    // to a live argument.
     {
+        // Remove the phis that nothing reads. A phi counts as read if an op other than a `jvm.goto` uses it, or if a
+        // `jvm.goto` passes it to a phi that is read.
         llvm::DenseSet<mlir::Value> live;
         std::vector<mlir::BlockArgument> work;
         auto mark_live = [&](mlir::BlockArgument a) {
@@ -1076,7 +1135,7 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
             }
         }
     }
-    // Trampolines that pass nothing go: the branch names the label itself.
+    // Remove the trampolines that pass nothing: the branch then names the label's block itself.
     for (Block *e : edges) {
         auto g = mlir::cast<ir::GotoOp>(e->getTerminator());
         if (!g.getDestOperands().empty() || &e->front() != g.getOperation()) {
@@ -1093,8 +1152,8 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
         e->erase();
     }
     edges.clear();
-    // Blocks that only jump on (a label bound right after a transfer, the not-taken path of a
-    // branch that jumps away) go: their predecessors name the destination.
+    // Remove the other blocks that only jump on and pass nothing, such as one for the path not taken of a branch that
+    // a goto follows.
     for (bool changed = true; changed;) {
         changed = false;
         for (Block &blk : llvm::make_early_inc_range(body())) {
@@ -1117,8 +1176,8 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
             changed = true;
         }
     }
-    // A block reached only by a goto from the block just before it (passing nothing) joins that
-    // block: the layout is unchanged.
+    // Append a block to the one before it, if the only way into it is a `jvm.goto` from there that passes nothing. The
+    // order of the code stays the same.
     for (Block &blk : llvm::make_early_inc_range(body())) {
         Block *prev = blk.getPrevNode();
         if (&blk == entry || !prev || blk.getNumArguments() != 0 || blk.getSinglePredecessor() != prev) {
@@ -1141,12 +1200,13 @@ Result<MethodInfo> SsaMethodBuilder::finish() {
     return info;
 }
 
-/**
- * A jvm.class op of the conversion: methods arrive in SSA form; nothing is emitted here. finish()
- * hands the class to `on_class` when there is one (the driver's per-class pipeline).
- */
+/// The class builder of this component. It builds a `jvm.class` op in the module.
+///
+/// It owns the finished methods that have not been added, and its destructor erases them. The class op belongs to the
+/// module, and stays there even if `finish` is never called.
 class SsaClassBuilder final : public ClassBuilder, public MethodReceiver {
 public:
+    /// Starts the class `name` at the end of `module`. `on_class` may be empty.
     SsaClassBuilder(mlir::ModuleOp module, std::string_view name, std::function<void(mlir::Operation *)> on_class)
         : on_class(std::move(on_class)) {
         mlir::OpBuilder b = mlir::OpBuilder::atBlockEnd(module.getBody());
@@ -1220,13 +1280,15 @@ public:
     void finished(ir::MethodOp m) override { pending.push_back(m); }
 
 private:
-    ir::ClassOp cls;                                  // The class op.
-    std::deque<ir::MethodOp> pending;                 // Finished, not yet added methods.
-    std::function<void(mlir::Operation *)> on_class; // Called with the finished class.
+    ir::ClassOp cls; ///< Belongs to the module until `on_class` takes it.
+    std::deque<ir::MethodOp> pending; ///< Finished methods not yet added, oldest first.
+    std::function<void(mlir::Operation *)> on_class; ///< Called by `finish`. May be empty.
 };
 
+/// The module builder of this component. It refers to a module that must outlive it.
 class SsaModuleBuilder final : public ModuleBuilder {
 public:
+    /// Creates a builder of classes in `module`. Each class builder gets a copy of `on_class`.
     SsaModuleBuilder(mlir::ModuleOp module, std::function<void(mlir::Operation *)> on_class)
         : module(module), on_class(std::move(on_class)) {}
 
@@ -1240,8 +1302,8 @@ public:
     }
 
 private:
-    mlir::ModuleOp module;                          // Receives the class ops.
-    std::function<void(mlir::Operation *)> on_class; // Called with each finished class.
+    mlir::ModuleOp module; ///< Receives the classes. Not owned.
+    std::function<void(mlir::Operation *)> on_class; ///< May be empty.
 };
 
 } // namespace

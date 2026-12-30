@@ -1,11 +1,13 @@
 module DynamicEqualityTest exposing (main)
 
-{-| `==` and hashing on eco/system's `Dynamic` (plans/dynamic.md, decision 2): two Dynamics are equal when
-they hold equal values of the same type, so `from 1 == from 1.0` is False, and equal Dynamics hash alike: a
-`SeqSet` (hashed) of two equal Dynamics keeps one entry.
+{-| Two `Dynamic`s are equal when they hold equal values of the same type, and equal ones must hash
+alike, or a hashed collection would keep both. `equal` compares equal values, most of them built in
+two different ways. `unequal` compares values that differ in type or content, among them `from 1`
+with `from 1.0` and two wrappers of the same Int. `hashes` puts two equal Dynamics in a `SeqSet`,
+which must keep one.
 
-Natively the real checks; under JavaScript, where a Dynamic is its value and types are unknown, the
-stubs' answers.
+Under JavaScript a Dynamic is compared without its type, so there `unequal` checks only two lists
+with different elements.
 
 -}
 
@@ -19,10 +21,14 @@ import System
 import Task
 
 
+{-| A wrapper around an Int, with the same content as `V`.
+-}
 type W
     = W Int
 
 
+{-| A wrapper around an Int, with the same content as `W`.
+-}
 type V
     = V Int
 
@@ -32,11 +38,16 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns whether a `SeqSet` made of `a` and `b` has one element, so that they hash alike and are
+equal.
+-}
 oneEntry : Dynamic -> Dynamic -> Bool
 oneEntry a b =
     SeqSet.size (SeqSet.fromList [ a, b ]) == 1
 
 
+{-| Logs the three results that the output checks expect.
+-}
 report : () -> ()
 report () =
     let

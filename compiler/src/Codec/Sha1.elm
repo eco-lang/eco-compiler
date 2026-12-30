@@ -1,15 +1,19 @@
 module Codec.Sha1 exposing (hex)
 
-{-| Computes SHA-1 digests (FIPS 180-4), which the package manager uses to check a
-downloaded package archive against the hash the registry gives for it.
+{-| Computes the SHA-1 digest of some bytes, so that a downloaded file can be checked
+against a published hash.
 
-The arithmetic gives the same answer whether `Bitwise` works on 32-bit integers, as in
-JavaScript, or on 64-bit ones, as on eco's native backend. Every word is kept in
-`[0, 2^32)`: a sum or a rotation is cut to its low 32 bits by `mask32`, and the result of
-`Bitwise.and`, `or` and `xor`, which JavaScript gives as a signed 32-bit number, is brought
-back into range by `Bitwise.shiftRightZfBy 0`. Each block's 16 words are read with
-`Decode.map4` and the message schedule slides through `Int` parameters, so no `Array`,
-list or per-round record is built.
+SHA-1 pads the message to a whole number of 64-byte blocks and folds the blocks, one after
+another, into a state of five words. Folding in one block takes 80 rounds. Each round uses
+one word of the _message schedule_: the block's own 16 words, then 64 more, each made from
+four of the 16 before it. The round functions pass 16 words of the schedule along as the
+parameters `w0` to `w15`, which are called the _window_.
+
+A _word_ here is an `Int` in `[0, 2^32)`. The word functions keep it there whether `Bitwise`
+works on 32-bit or on 64-bit integers, so the digest is the same either way. `mask32` cuts a
+sum or a rotation to its low 32 bits. The bitwise functions, such as `and32`, end with
+`Bitwise.shiftRightZfBy 0`, because on 32-bit integers the result of `Bitwise.and`, `or` or
+`xor` can be negative.
 
 @docs hex
 
@@ -21,7 +25,7 @@ import Bytes.Decode as Decode exposing (Decoder, Step(..))
 import Bytes.Encode as Encode
 
 
-{-| The SHA-1 digest of the bytes, as 40 lowercase hexadecimal digits.
+{-| Returns the SHA-1 digest of `message`, as 40 lowercase hexadecimal digits.
 
     hex (Bytes.Encode.encode (Bytes.Encode.string "abc"))
         == "a9993e364706816aba3e25717850c26c9cd0d89d"
@@ -32,7 +36,7 @@ hex message =
     hexPadded (padBytes message)
 
 
-{-| The SHA-1 digest of a message already padded by `padBytes`.
+{-| Returns the SHA-1 digest, in hexadecimal, of a message already padded by `padBytes`.
 -}
 hexPadded : Bytes -> String
 hexPadded padded =
@@ -57,7 +61,8 @@ hexPadded padded =
 -- ====== STATE ======
 
 
-{-| The five words of the hash state.
+{-| The hash state: the five words that the blocks are folded into, and that make up the
+digest after the last one.
 -}
 type alias State =
     { a : Int
@@ -68,13 +73,14 @@ type alias State =
     }
 
 
-{-| Four words read together, while a block's 16 are decoded.
+{-| Four words of a block, in the order they are read.
 -}
 type Words4
     = Words4 Int Int Int Int
 
 
-{-| Reads the remaining `n` 64-byte blocks and folds each into the hash state.
+{-| Reads the next 64-byte block and folds it into the state, or finishes with the state
+when `n`, the number of blocks still to read, is 0.
 -}
 blockStep : ( Int, State ) -> Decoder (Step ( Int, State ) State)
 blockStep ( n, state ) =
@@ -123,7 +129,7 @@ blockStep ( n, state ) =
 -- ====== PADDING ======
 
 
-{-| The message followed by a 1 bit, zero bits up to 56 bytes past a multiple of 64,
+{-| Returns the message followed by a 1 bit, zero bits up to 56 bytes past a multiple of 64,
 and the message's length in bits as a big-endian 64-bit number.
 -}
 padBytes : Bytes -> Bytes
@@ -131,7 +137,7 @@ padBytes message =
     padEncoder (Bytes.width message) (Encode.bytes message)
 
 
-{-| The padded message, given its length in bytes and an encoder for it.
+{-| Returns the padded message, given its length in bytes and an encoder for it.
 -}
 padEncoder : Int -> Encode.Encoder -> Bytes
 padEncoder len body =
@@ -153,7 +159,8 @@ padEncoder len body =
         )
 
 
-{-| `n` zero bytes, written four at a time where it can, before `tail`.
+{-| Returns `tail` with encoders for `n` zero bytes in front of it, written four at a
+time as far as possible.
 -}
 zeroEncoders : Int -> List Encode.Encoder -> List Encode.Encoder
 zeroEncoders n tail =
@@ -177,7 +184,7 @@ zeroEncoders n tail =
 -- ====== COMPRESSION ======
 
 
-{-| Folds one block, given as its 16 words, into the state.
+{-| Folds one block, given as its 16 words, into `state`.
 -}
 processBlock :
     State
@@ -202,9 +209,9 @@ processBlock state w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 =
     rounds0To15 state 0 state.a state.b state.c state.d state.e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15
 
 
-{-| Runs rounds `t` to 15, whose words are the block's own. `w0` is the word for round
-`t`; each round moves it to the end of the window, so after round 15 the window holds the
-block in order again. `orig` is the state before the block.
+{-| Runs rounds `t` to 15, whose words are the block's own, and then the other 64. `w0` is
+the word for round `t`; each round moves it to the end of the window, so after round 15 the
+window holds the block in order again. `orig` is the state before the block.
 -}
 rounds0To15 :
     State
@@ -309,57 +316,56 @@ rounds16To79 orig t a b c d e w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 
 -- ====== WORD ARITHMETIC ======
 
 
-{-| The low 32 bits of a non-negative integer, as a word in `[0, 2^32)`, on both
-backends.
+{-| Returns the low 32 bits of `x`, as a word.
 -}
 mask32 : Int -> Int
 mask32 x =
     Bitwise.shiftRightZfBy 0 (Bitwise.and 0xFFFFFFFF x)
 
 
-{-| The word rotated left by 1 bit.
+{-| Returns the word rotated left by 1 bit.
 -}
 rotl1 : Int -> Int
 rotl1 x =
     mask32 (Bitwise.or (Bitwise.shiftLeftBy 1 x) (Bitwise.shiftRightZfBy 31 x))
 
 
-{-| The word rotated left by 5 bits.
+{-| Returns the word rotated left by 5 bits.
 -}
 rotl5 : Int -> Int
 rotl5 x =
     mask32 (Bitwise.or (Bitwise.shiftLeftBy 5 x) (Bitwise.shiftRightZfBy 27 x))
 
 
-{-| The word rotated left by 30 bits.
+{-| Returns the word rotated left by 30 bits.
 -}
 rotl30 : Int -> Int
 rotl30 x =
     mask32 (Bitwise.or (Bitwise.shiftLeftBy 30 x) (Bitwise.shiftRightZfBy 2 x))
 
 
-{-| The bitwise and of two words, as a word.
+{-| Returns the bitwise and of two words, as a word.
 -}
 and32 : Int -> Int -> Int
 and32 x y =
     Bitwise.shiftRightZfBy 0 (Bitwise.and x y)
 
 
-{-| The bitwise or of two words, as a word.
+{-| Returns the bitwise or of two words, as a word.
 -}
 or32 : Int -> Int -> Int
 or32 x y =
     Bitwise.shiftRightZfBy 0 (Bitwise.or x y)
 
 
-{-| The bitwise exclusive or of two words, as a word.
+{-| Returns the bitwise exclusive or of two words, as a word.
 -}
 xor32 : Int -> Int -> Int
 xor32 x y =
     Bitwise.shiftRightZfBy 0 (Bitwise.xor x y)
 
 
-{-| The bitwise complement of a word, as a word.
+{-| Returns the complement of a word's 32 bits, as a word.
 -}
 not32 : Int -> Int
 not32 x =
@@ -370,7 +376,7 @@ not32 x =
 -- ====== HEX ======
 
 
-{-| The word as 8 lowercase hexadecimal digits.
+{-| Returns the word as 8 lowercase hexadecimal digits.
 -}
 wordToHex : Int -> String
 wordToHex w =
@@ -386,6 +392,8 @@ wordToHex w =
         ]
 
 
+{-| Returns the lowercase hexadecimal digit for `n`, which must be from 0 to 15.
+-}
 hexDigit : Int -> Char
 hexDigit n =
     if n < 10 then

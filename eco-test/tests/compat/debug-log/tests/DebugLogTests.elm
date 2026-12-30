@@ -1,7 +1,11 @@
 module DebugLogTests exposing (suite)
 
-{-| `Debug.log` in passing and failing tests, and in a top-level value that is evaluated as the tests load (a setup
-log).
+{-| `Debug.log` in passing and failing tests, and in a top-level value that is evaluated as the
+tests load (a setup log).
+
+Logging must not change an outcome or spoil the report: `compare.py` refuses a line of eco-test's
+JSON report that is not JSON. It does not compare the logged text.
+
 -}
 
 import Compat
@@ -9,11 +13,15 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| A value, 24, that logs when it is computed.
+-}
 setupValue : Int
 setupValue =
     Debug.log "computed at the top level" (Compat.factorial 4)
 
 
+{-| Tests that log once, twice or not at all, two of which fail.
+-}
 suite : Test
 suite =
     describe "DebugLog"

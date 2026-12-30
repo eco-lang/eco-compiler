@@ -1,24 +1,31 @@
 //===- SeqDictTrieExports.cpp - C-linkage exports for eco/system's SeqDictTrie ===//
 //
-// `SeqDictTrie.remap flat probe root` copies the hash trie `root` of a SeqDict (KERN_009,
-// system-kernel/src/SeqDict.elm) with every entry replaced by the entry at its order index in `flat`,
-// a `JsArray (Maybe (Entry k b))`. `SeqDict.map` builds the new entries in insertion order in Elm (so
-// `f` runs once per entry, in that order) and calls this to copy the trie, so that the trie and the
-// order array share the new entries without a closure call per slot.
+// `SeqDict.map` replaces every value of a dictionary but no key, so the hash trie that finds the keys keeps its shape.
+// This file is the native kernel that makes the new trie, by copying the old one with its entries replaced. It hashes
+// no key and calls no Elm function.
 //
-// The kernel pins no representation (it is `Transparent` in Compiler.IR.Kernel.Visibility):
-//   - a slot it reads may be a tagged word (`Slot` tagged, MONO_035: `Data` the entry's word with
-//     index 0, `Sub` the node's word with index 1) or a one-field Custom (`Data` ctor 0, `Sub` ctor 1),
-//     as core/SeqDict.hpp's validator reads it;
-//   - a slot it builds takes the form of `probe`, a `Sub` slot of the result's type built by compiled
-//     code, since the representation passes choose per instantiation;
-//   - a `flat` element is the entry itself (`Maybe` nullable, MONO_033) or a `Just` Custom holding it.
-// Nodes (`Branch` ctor 0, `Collision` ctor 1, two fields each) keep their constructor, slot kinds and
-// first field.
+// A SeqDict holds each entry in two structures, an array in insertion order and the trie, and both must refer to the
+// same entry object. An entry is `Entry hash index key value`, where `index` is its position in the array.
+// `SeqDict.map` first builds the new entries in Elm, in insertion order, so its function runs once per entry and in
+// that order. It passes them here as `flat`, a `JsArray` of `Maybe (Entry k b)`. The index in an old entry then says
+// which new entry takes its place in the trie.
 //
-// It builds bottom up: a node's children first, held in a rooted buffer of untagged words, then its
-// slot array and the node, each filled right after its allocation (no write after a collection, P1).
-// Tag bits are added only when a word is stored into the new slot array.
+// The trie is made of these Elm types, whose constructor and field order this file must match:
+//   - A node is `Branch bitmap slots` or `Collision hash entries`: a `JsArray` of slots, or a list of entries.
+//   - A slot is `Data entry` or `Sub node`.
+//
+// The compiler does not promise C++ one form for a slot or a `Maybe`. It chooses for each type a program uses, so the
+// old and the new trie may differ:
+//   - A slot is either a `Custom` of one field, called boxed here, or a tagged word. A tagged word is the word of the
+//     entry or node itself with the slot's constructor index, 0 for `Data` and 1 for `Sub`, in the bits of
+//     `WORD_TAG_MASK`.
+//   - An element of `flat` that holds an entry is either a `Just`, a `Custom` of one field, or the entry itself.
+// This file reads either form, telling them apart by the tag bits and by the number of fields: one for a boxed slot or
+// a `Just`, two for a node, four for an entry. To choose the form of the slots it builds, it looks at `probe`, a `Sub`
+// slot of the new trie's type that compiled code built.
+//
+// The copy is built from the bottom up. A node's children are made first and kept as roots, then the slot array or list
+// that holds them, then the node. Each object is filled right after it is allocated, before anything else can collect.
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,13 +45,19 @@ namespace Export = Elm::Kernel::Export;
 
 namespace {
 
-constexpr u16 kSub = 1;       // Slot's Sub, and Node's Collision
+/// The constructor index of `Sub` in the Elm type `Slot`. That of `Data` is 0.
+constexpr u16 kSub = 1;
+/// The constructor index of `Collision` in the Elm type `Node`. That of `Branch` is 0.
 constexpr u16 kCollision = 1;
 
-// A node's children, at most 32: a stack buffer held by one root-range record, as RootedSlots holds a
-// vector (no heap allocation per node).
+/// A sequence of at most 32 `HPointer` slots, enough for the children of one branch, that are roots for as long as the
+/// object lives.
+///
+/// It serves as a `RootedSlots` does but allocates no C++ memory, so a branch costs no such allocation. The rules
+/// about threads and about nesting on the range stack are those of `RootedSlots`. It cannot be copied or moved.
 class ChildRoots {
 public:
+    /// Creates an empty sequence.
     ChildRoots() : saved_(ecoRootRangePoint()) {
         rec_ = eco_tl_root_sp;
         ecoRootRangePush(slots_, 0, ~uint64_t{0});
@@ -53,34 +66,49 @@ public:
     ChildRoots(const ChildRoots&) = delete;
     ChildRoots& operator=(const ChildRoots&) = delete;
 
+    /// Appends `hp`, which must be current, as a new rooted slot. There must be fewer than 32 slots, which is not
+    /// checked.
     void push(HPointer hp) {
         slots_[n_++] = hp;
         rec_->count = n_;
     }
+    /// Returns slot `i`, which must have been pushed. The reference is valid until this object is destroyed. A
+    /// collection may rewrite the slot, so a value copied from it must be read again after a GC point, and a value
+    /// assigned to it must be current.
     HPointer& operator[](u32 i) { return slots_[i]; }
 
 private:
     HPointer slots_[32];
     u32 n_ = 0;
+    // This object's own record on the range stack, never null. The stack's array owns it.
     StackRootRangeRec* rec_;
+    // The range stack's restore point, taken just before `rec_` was pushed.
     size_t saved_;
 };
 
+/// One copy of a trie: the new entries and the form of the new slots, with the functions that copy a node and
+/// everything below it.
 struct Remap {
-    HPointer& flat;    // the caller's rooted handle, current after every collection
-    bool tagged;       // the result's Slot is a tagged union
-    u32 subTag;        // the tag of a tagged Sub word
+    HPointer& flat; ///< The array of new entries: a variable of the caller, which must be a root and outlive this.
+    bool tagged;    ///< Whether the new slots are tagged words. If not, they are boxed.
+    u32 subTag;     ///< The constructor index a tagged `Sub` word carries, or 0 if `tagged` is false.
 
-    // resolveFast reads the address from the low 43 bits, so a tagged word needs no masking.
+    /// Returns the address of the `Custom` that `hp`, which may be a tagged word, refers to. `hp` must not be an
+    /// embedded constant. The pointer is valid until the next GC point.
     static Custom* res(HPointer hp) { return static_cast<Custom*>(Allocator::resolveFast(hp)); }
 
+    /// Returns the Int in field `i` of `c`, raw or boxed. `c` must not be null and must be current. That the field
+    /// holds an Int is not checked.
     static i64 readInt(const Custom* c, u32 i) {
         if (customSlotKind(c, i) == 1) return c->values[i].i;
         return static_cast<ElmInt*>(Allocator::resolveFast(c->values[i].p))->value;
     }
 
-    // The new entry for the old entry `e`: element `index` of `flat`, unwrapped from a `Just` Custom.
-    // Allocates nothing.
+    /// Returns the entry that replaces the old entry `e`: the one in `flat` at the index of `e`, taken out of its
+    /// `Just` if it has one.
+    ///
+    /// Aborts with a message if the index is outside `flat` or the element there is not a `Custom`, as `Nothing` is
+    /// not. `e` must not be null and must be current. Not a GC point. The result is not rooted.
     HPointer newEntry(const Custom* e) const {
         i64 idx = readInt(e, 1);
         auto* arr = static_cast<ElmArray*>(Allocator::resolveFast(flat));
@@ -98,7 +126,9 @@ struct Remap {
         return w;
     }
 
-    // Reads the slot word `w`: puts its untagged target in `out` and returns whether it is a Sub.
+    /// Writes the entry or node in the slot `w` to `out`, as a word without tag bits, and returns whether it is a node.
+    ///
+    /// `w` may be a boxed slot or a tagged word, and must refer to a `Custom`. Not a GC point. `out` is not rooted.
     static bool readSlot(HPointer w, HPointer& out) {
         u64 bits = hpBits(w);
         if (wordTag(bits) != 0) {
@@ -106,23 +136,31 @@ struct Remap {
             return true;
         }
         auto* obj = res(w);
-        if (obj->header.size == 1) {  // a boxed Slot
+        if (obj->header.size == 1) {
             out = obj->values[0].p;
             return obj->ctor == kSub;
         }
+        // A tagged `Data` has index 0, so its word has no tag bits and refers to an entry, which has four fields. The
+        // test also accepts a node's word that has lost its tag.
         out = w;
-        return obj->header.size == 2;  // a bare node word (tag 0 cannot be a Sub); else an entry
+        return obj->header.size == 2;
     }
 
-    // A copy of the node `node` (untagged, rooted here). A GC point.
+    /// Returns a copy of the node `node` and everything below it, with the entries replaced. A GC point.
+    ///
+    /// `node` must be current and refer to a node, without tag bits; it is rooted here. The result is not rooted. The
+    /// recursion is as deep as the trie: each branch uses five bits of a 32-bit hash, so at most seven branches and a
+    /// collision.
     HPointer node(HPointer node) {
         StackRootGuard guardNode(&node);
         Custom* n = res(node);
         return n->ctor == kCollision ? collision(node) : branch(node);
     }
 
+    /// Returns a copy of the collision `node` with its entries replaced, in the same order. A GC point.
+    ///
+    /// `node` must be a root. The result is not rooted.
     HPointer collision(HPointer& node) {
-        // the new entries, in list order
         alloc::RootedSlots entries(4);
         for (alloc::ListCursor c(res(node)->values[1].p); !c.done(); c.next()) {
             entries.push(newEntry(res(c.current().p)));
@@ -135,13 +173,17 @@ struct Remap {
         return finishNode(node, list);
     }
 
+    /// Returns a copy of the branch `node` and everything below it, with the entries replaced. A GC point.
+    ///
+    /// `node` must be a root, and its slot array must have at most 32 elements, which is not checked. The result is
+    /// not rooted.
     HPointer branch(HPointer& node) {
-        // the children (untagged words) and whether each is a Sub
+        // `kids` holds the new children as words without tag bits; bit i of `subs` is set if child i is a node.
         ChildRoots kids;
         u32 subs = 0;
         u32 len = static_cast<ElmArray*>(Allocator::resolveFast(res(node)->values[1].p))->length;
         for (u32 i = 0; i < len; ++i) {
-            // re-read the old slot each time: building a child may move it
+            // Read the array again for each slot, because copying a child may have moved it.
             auto* arr = static_cast<ElmArray*>(Allocator::resolveFast(res(node)->values[1].p));
             HPointer target;
             if (readSlot(arr->elements[i].p, target)) {
@@ -151,7 +193,8 @@ struct Remap {
                 kids.push(newEntry(res(target)));
             }
         }
-        if (!tagged) {  // each child into its one-field Slot Custom
+        if (!tagged) {
+            // Replace each child by a boxed slot that holds it.
             for (u32 i = 0; i < len; ++i) {
                 HPtr wrap = eco_alloc_custom((subs >> i) & 1u ? kSub : 0, 1);
                 auto* w = static_cast<Custom*>(Allocator::resolveFast(Export::decode(wrap.toBits())));
@@ -171,7 +214,10 @@ struct Remap {
         return finishNode(node, slots);
     }
 
-    // A node of `old`'s constructor, slot kinds and first field, with `second` as its second field.
+    /// Returns a new node with the constructor, slot kinds and first field of `old`, and with `second` as its second
+    /// field. A GC point.
+    ///
+    /// `old` must be a root. `second` must be current; it is rooted here. The result is not rooted.
     static HPointer finishNode(HPointer& old, HPointer second) {
         StackRootGuard guard(&second);
         HPtr made = eco_alloc_custom(res(old)->ctor, 2);
@@ -186,6 +232,12 @@ struct Remap {
 
 } // namespace
 
+/// Returns a copy of the trie `root` in which each entry is replaced by the entry of `flat` at its index: the kernel
+/// behind `SeqDictTrie.remap`. The new trie holds the entry objects of `flat` themselves, not copies.
+///
+/// `flat` is a `JsArray` of `Maybe` entries, `root` a node, and `probe` a `Sub` slot of the result's type. Only the tag
+/// bits of `probe` are read: its form is the form of the new slots. Aborts if an entry in the trie has an index outside
+/// `flat` or one where `flat` has no entry. A GC point, but the caller need not root the arguments for this call.
 extern "C" HPtr Eco_Kernel_SeqDictTrie_remap(HPtr flat, HPtr probe, HPtr root) {
     HPointer flatHP = Export::decode(flat.toBits());
     HPointer rootHP = Export::decode(root.toBits());

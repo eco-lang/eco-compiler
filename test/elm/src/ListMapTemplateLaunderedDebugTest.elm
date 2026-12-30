@@ -1,21 +1,14 @@
 module ListMapTemplateLaunderedDebugTest exposing (main)
 
-{-| Checks that `List.map` applies its callback to the elements from last to
-first when the callback passes a logging comparator it was given to
-`List.sortWith`.
+{-| eco calls the callback of `List.map` on the first element first, whatever the callback does.
+A fold keeps elm/core's order, because its result depends on it. The order of a map shows in
+`Debug.log` output, and there eco differs from stock Elm, whose `List.map` is a `List.foldr` and, on
+a list this short, starts from the last element.
 
-elm/core defines `List.map` with `List.foldr`, which, on a list this short,
-applies the callback to the last element first. `sortEach g` maps
-`\x -> List.sortWith g x` and never calls `g` itself. With `loggingCompare`,
-which logs its first argument, as `g` and the inner lists `[1, 1]` and
-`[2, 2]`, the number logged names the list being sorted whichever way the
-comparator's arguments are ordered: the expected output is the log for
-`[2, 2]` immediately followed by the log for `[1, 1]`, then the unchanged
-sorted lists.
-
-eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
-SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
-reverse of stock Elm's.
+Here the callback `\x -> List.sortWith g x` never calls the logging function `g` itself: it passes
+`g` to `List.sortWith`. The inner lists are `[1, 1]` and `[2, 2]`, so the number logged names the
+list being sorted, whichever way round `List.sortWith` passes the arguments. The log for `[1, 1]`
+must be immediately followed by the log for `[2, 2]`, and the sorted lists are unchanged.
 
 -}
 

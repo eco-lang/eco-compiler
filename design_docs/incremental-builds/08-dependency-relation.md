@@ -145,6 +145,8 @@ That is Elm's structure, generalized.
 
 ## 5. Catalogue
 
+> **Replaced (2026-12-27)** by `14-relations-between-units.md`, which was made after the stable-names work. The rows below describe the compiler of 2026-10-06.
+
 Columns: id, name, `X ⇐ Y`, strength, direction (✕ = crosses modules), fixpoint, where formed,
 treatment (§4 cure: **K**eep, **R**ename, **O**wn, **S**cope, **G**lobalize-summary, **P**in,
 **A**rtifact of partitioning). Full rows with early-cutoff notes are in the sweep reports. Paths are

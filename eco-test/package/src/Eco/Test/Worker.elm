@@ -3,35 +3,45 @@ module Eco.Test.Worker exposing
     , worker
     )
 
-{-| The test worker of eco-test.
+{-| eco-test can spread the tests of a project over several processes. This
+module is the program each of those processes runs, the _worker_.
 
-eco-test generates a `Runner.elm` whose `main` is this worker, built over
-every exposed `Test` and `IndexedSuite` of the project's test modules. The
-tool starts several copies of the program and tells each one, over its
-standard input, which tests to run; each copy writes the results to a file
-of its own. Nothing here is meant to be called from a user's code.
+eco-test generates a `Runner.elm` whose `main` is `worker`, given the exposed
+`Test` and `IndexedSuite` values it found in the test files. A `Test` passed in
+this way is called _plain_ here. Nothing in this module is meant to be called
+from other code.
 
-@docs Program, Model, Msg
+The worker gives each test a number, its _id_, that the tool can ask for.
+Normally each runner kept from the plain tests has one id, counting from 0, and
+after them each index of a suite has one id, which can stand for several
+runners. An empty suite has one id too. When names clash between plain tests and
+suites, or between suites, the run can be a single failing test instead.
 
-@docs worker
+The worker reads its configuration from standard input, announces how the ids
+are divided, and then carries out one command after another: run a range of ids,
+go on with an id from one of its later runners, or give the labels of an id. The
+results go to a file that the configuration names.
 
 
 ## How it runs
 
-The run's state lives in the arguments of one chain of tasks, not in the
-model, so the runners of a plain suite already run become garbage as the run
-moves past them, and an indexed test exists only while it runs.
+The state of a run is passed along a chain of tasks rather than kept in the
+model. Plain runners that have run are dropped from it as the run goes on.
 
-  - A plain `Test` is run as elm-test-rs runs it: `Test.Runner.fromTest` once,
-    over `Test.concat` of every plain test, then a cursor walks the list of
-    runners in ascending id order.
-  - Test `i` of an `IndexedSuite` is built when it is about to run:
-    `Test.Runner.fromTest` of `Test.concat [ testAt i suite ]` with the run's
-    seed. elm-explorations/test seeds every top-level labelled test from the
-    run's seed and its label, so this gives the seed the whole tree would.
+  - The runners of the plain tests are made at the start, by
+    `Test.Runner.fromTest` over their `Test.concat`, and made again when a plain
+    id that the run has already passed is asked for.
+  - Test `i` of an `IndexedSuite` is built when its id is asked for, by
+    `Test.Runner.fromTest` over `Test.concat [ testAt i suite ]` with the run's
+    seed. elm-explorations/test seeds an outermost label from the run's seed and
+    the label alone, so building an index by itself does not change its seed.
 
-The protocol, the result frames and the shared slot are described in
-`eco-test/src/ResultFrames.hpp` and `eco-test/src/Slot.hpp`.
+
+# The program
+
+@docs Program, Model, Msg
+
+@docs worker
 
 -}
 
@@ -60,14 +70,16 @@ import Test.Runner.Failure
 -- PROGRAM
 
 
-{-| The worker's model. It holds nothing: see "How it runs".
+{-| The worker's model, which holds nothing. The state of a run is in its tasks.
 -}
 type alias Model =
     ()
 
 
-{-| The worker's message: the run has ended. (It never arrives: the kernel
-ends the process when it is told to stop.)
+{-| The worker's one message, that the run has ended.
+
+`Ended` never arrives. The run goes on taking commands until the process ends.
+
 -}
 type Msg
     = Ended ()
@@ -79,7 +91,8 @@ type alias Program =
     Platform.Program () Model Msg
 
 
-{-| The worker over the plain tests and indexed suites of a project.
+{-| Creates the program that numbers and announces the plain tests and indexed
+suites of a project, and then runs those that eco-test asks for.
 -}
 worker : { plain : List Test, indexed : List IndexedSuite } -> Program
 worker tests =
@@ -94,6 +107,14 @@ worker tests =
 -- CONFIGURATION
 
 
+{-| The settings of a run, from the config line.
+
+`fuzz` is the run count given to `Test.Runner.fromTest`. `filter` is text to look
+for in the labels, or `Nothing` for no filter. `report` is a reporter's name as
+`renderer` reads it. With `recordAll`, a passing test is written with its whole
+record too.
+
+-}
 type alias Config =
     { seed : Int
     , fuzz : Int
@@ -104,6 +125,13 @@ type alias Config =
     }
 
 
+{-| A decoder for the config line's JSON object.
+
+`seed` and `fuzz` are required. Any other setting that is missing or of the
+wrong type takes a default: no filter, the reporter `consoleDebug`, verbosity 0,
+and `recordAll` off.
+
+-}
 configDecoder : Decode.Decoder Config
 configDecoder =
     Decode.map6 Config
@@ -115,9 +143,9 @@ configDecoder =
         (Decode.oneOf [ Decode.field "recordAll" Decode.bool, Decode.succeed False ])
 
 
-{-| The configuration from the config line. A line that does not decode is a
-tool error: the kernel has already checked the protocol version and the
-files, so this is reported as a run of kind `Invalid`.
+{-| Returns the configuration in the config line, or a message saying why the
+line does not decode. The kernel has already ended the process for a line that
+is not JSON or has another protocol version.
 -}
 decodeConfig : String -> Result String Config
 decodeConfig line =
@@ -129,12 +157,26 @@ decodeConfig line =
 -- SETUP
 
 
+{-| What the `Test.only` and `Test.skip` marks in a test make of its runners.
+
+`Plain` is the kind of a test without marks, and of any that is neither of the
+other two.
+
+`Only` means that the runners are those of the tests marked with `Test.only`.
+
+`Skipping` means that at least one test is left out because of `Test.skip`, and
+that the kind is not `Only`.
+
+-}
 type Kind
     = Plain
     | Only
     | Skipping
 
 
+{-| Returns the name of a kind as it is written in the announcement and in the
+result records.
+-}
 kindName : Kind -> String
 kindName kind =
     case kind of
@@ -148,8 +190,10 @@ kindName kind =
             "Skipping"
 
 
-{-| An indexed suite and its ids `[first, first + ids)`. A suite of size 0 has
-one id, whose test is `toTest suite` (the failure of an empty `Test.concat`).
+{-| An indexed suite and its place in the numbering: it has `ids` ids, counting
+from `first`. A suite of size 0 has one id, whose test is `toTest suite`, the
+failure of an empty `Test.concat`. `queued` is `False` when the tool is not to
+run the suite.
 -}
 type alias SuiteEntry =
     { suite : IndexedSuite
@@ -159,6 +203,13 @@ type alias SuiteEntry =
     }
 
 
+{-| What stays the same for the whole run.
+
+`render` gives the active reporter's text for a result. `plainCount` is the
+number of plain ids. `rootFailure` is the one failing runner that stands for the
+whole run when names clash, as `begin` describes.
+
+-}
 type alias Setup =
     { config : Config
     , render : TestResult -> Maybe String
@@ -169,6 +220,9 @@ type alias Setup =
     }
 
 
+{-| Where a run has got to: `remaining` holds the plain runners from id `position`
+on.
+-}
 type alias State =
     { setup : Setup
     , remaining : List Runner
@@ -176,6 +230,10 @@ type alias State =
     }
 
 
+{-| Reads the configuration, announces the tests and carries out commands until the
+process ends. A configuration that does not decode, or whose `fuzz` is below 1,
+is announced as an invalid run.
+-}
 startRun : { plain : List Test, indexed : List IndexedSuite } -> Task Never ()
 startRun tests =
     kStart ()
@@ -194,6 +252,9 @@ startRun tests =
             )
 
 
+{-| Announces a run of kind `Invalid` that has no ids, with `message` as its error,
+and then goes on as `loopInvalid`.
+-}
 announceInvalid : String -> Task Never ()
 announceInvalid message =
     kAnnounce 0
@@ -209,13 +270,23 @@ announceInvalid message =
         |> Task.andThen (\_ -> loopInvalid)
 
 
-{-| An invalid run has no tests; every command finds nothing to run.
+{-| The task that takes one command after another and does nothing for them, for
+an invalid run.
 -}
 loopInvalid : Task Never ()
 loopInvalid =
     kNext () |> Task.andThen (\_ -> loopInvalid)
 
 
+{-| Numbers and announces the tests, then carries out commands. The plain runners
+take the ids from 0, and the suites follow.
+
+When there are indexed suites and `duplicatedRootNames` finds a clash, the run is
+instead a single failing test that names the clashes. Without indexed suites no
+check is made here, because `Test.concat` looks for clashes between the plain
+tests itself.
+
+-}
 begin : Config -> { plain : List Test, indexed : List IndexedSuite } -> Task Never ()
 begin config tests =
     let
@@ -249,7 +320,7 @@ begin config tests =
                 |> Task.andThen (\_ -> loop { setup = setup, remaining = plainRunners, position = 0 })
 
         dups ->
-            -- The whole root is one failing test, as `Test.concat` makes it under elm-test-rs.
+            -- The whole root is one failing test, as one `Test.concat` over all of it would be.
             let
                 failure =
                     duplicateFailureRunner config dups
@@ -267,11 +338,16 @@ begin config tests =
                 |> Task.andThen (\_ -> loop { setup = setup, remaining = [ failure ], position = 0 })
 
 
+{-| Returns the number of ids in the run.
+-}
 totalIds : Setup -> Int
 totalIds setup =
     List.foldl (\e acc -> acc + e.ids) setup.plainCount setup.suites
 
 
+{-| Returns the JSON that announces a run: its kind, the number of plain ids, and
+each suite's name, first id, number of ids and `queued`.
+-}
 announceJson : Kind -> Setup -> String
 announceJson kind setup =
     Encode.encode 0
@@ -294,8 +370,9 @@ announceJson kind setup =
         )
 
 
-{-| The kind and the (filtered) runners of the plain tests, as elm-test-runner's
-`SeededRunners.fromTest` gives them: `Only` runners are never filtered.
+{-| Returns the kind and the runners of the plain tests, as `seededRunners` gives
+them for their `Test.concat`. No tests give no runners, where an empty
+`Test.concat` would be a failing test.
 -}
 plainPart : Config -> List Test -> ( Kind, List Runner )
 plainPart config plain =
@@ -307,6 +384,9 @@ plainPart config plain =
             seededRunners config (Test.concat plain)
 
 
+{-| Returns the kind and the runners of `test`, with the run's seed and run count.
+The filter is applied unless the kind is `Only`.
+-}
 seededRunners : Config -> Test -> ( Kind, List Runner )
 seededRunners config test =
     case Test.Runner.fromTest config.fuzz (Random.initialSeed config.seed) test of
@@ -324,6 +404,10 @@ seededRunners config test =
             ( Plain, [] )
 
 
+{-| Returns the runners that have a label, at any level, containing the text of
+`filter`, or all of them when it is `Nothing`. A runner without labels does not
+pass a filter.
+-}
 filterRunners : Maybe String -> List Runner -> List Runner
 filterRunners filter runners =
     case filter of
@@ -334,6 +418,9 @@ filterRunners filter runners =
             List.filter (\r -> List.any (String.contains pattern) r.labels) runners
 
 
+{-| Returns the entries of `suites`, with ids given out in order from `plainCount`
+on. Every entry gets the same `queued`.
+-}
 layoutSuites : Int -> Bool -> List IndexedSuite -> List SuiteEntry
 layoutSuites plainCount queued suites =
     List.foldl
@@ -354,15 +441,16 @@ layoutSuites plainCount queued suites =
 -- DUPLICATE NAMES ACROSS THE ROOT
 
 
-{-| The names that occur more than once among the top-level labels of
-elm-test-rs's root, `Test.concat (plain ++ List.map toTest indexed)`, at most
-`maxListedDuplicates` of them in `Set` order, and how many there are in all.
-Empty when there is none.
+{-| Returns names that occur more than once among the outermost labels of the
+whole run, which are those of the plain tests and of every index of every suite.
+They come sorted and without repeats, at most `maxListedDuplicates` of them. The
+list is empty when no clash is found.
 
-Three cases are visible: two plain tests (then `Test.concat plain` has already
-failed), a plain label equal to some `label i suite`, and two suites with the
-same name. Names inside skipped tests, and outside the `only` tests, are not
-in the runner list and are not seen.
+Three kinds of clash are looked for: between two plain tests, in which case
+`Test.concat plain` has already failed; between a plain label and some
+`label i suite`; and between two suites with the same name. Plain names are read
+from runners, so a test that is skipped, left out by a `Test.only` or filtered
+out can clash unseen.
 
 -}
 duplicatedRootNames : Config -> List Test -> List Runner -> List SuiteEntry -> List String
@@ -397,11 +485,17 @@ duplicatedRootNames config plain plainRunners suites =
         |> List.take maxListedDuplicates
 
 
+{-| The largest number of clashing names that are listed. Two large suites of one
+name can clash at every index.
+-}
 maxListedDuplicates : Int
 maxListedDuplicates =
     100
 
 
+{-| Returns whether `runners` is the one failing runner that `Test.concat` makes for
+tests with duplicated names. A lone runner without labels is run to find out.
+-}
 plainConcatFailedOnDuplicates : List Runner -> Bool
 plainConcatFailedOnDuplicates runners =
     case runners of
@@ -422,11 +516,15 @@ plainConcatFailedOnDuplicates runners =
             False
 
 
+{-| Returns the outermost label of each runner that has labels.
+-}
 outermostLabels : List Runner -> List String
 outermostLabels runners =
     List.filterMap (\r -> last r.labels) runners
 
 
+{-| Returns the last element of a list, if it has one.
+-}
 last : List a -> Maybe a
 last list =
     case list of
@@ -440,11 +538,15 @@ last list =
             last rest
 
 
+{-| Returns the names sorted and without repeats.
+-}
 distinctSorted : List String -> List String
 distinctSorted names =
     dedupSorted (List.sort names)
 
 
+{-| Returns a sorted list without its repeats.
+-}
 dedupSorted : List String -> List String
 dedupSorted sorted =
     List.foldr
@@ -464,7 +566,7 @@ dedupSorted sorted =
         sorted
 
 
-{-| The elements of a sorted list that occur more than once, each once.
+{-| Returns the elements of a sorted list that occur more than once, each once.
 -}
 repeated : List String -> List String
 repeated sorted =
@@ -480,7 +582,8 @@ repeated sorted =
             []
 
 
-{-| Whether `name` is `label i suite` for some suite and some `i` in range.
+{-| Returns whether `name` is `label i suite` for some suite and some `i` below
+its size.
 -}
 labelOfSome : List SuiteEntry -> String -> Bool
 labelOfSome suites name =
@@ -501,6 +604,8 @@ labelOfSome suites name =
             False
 
 
+{-| Returns the ASCII digits that `name` ends with, which can be none.
+-}
 trailingDigits : String -> String
 trailingDigits name =
     String.foldr
@@ -519,16 +624,17 @@ trailingDigits name =
         |> Tuple.first
 
 
-{-| `label i suite` without the digits of `i`.
+{-| Returns what the labels of a suite's tests have in common: `label i suite`
+without the digits of `i`.
 -}
 labelPrefix : IndexedSuite -> String
 labelPrefix suite =
     String.dropRight 1 (Indexed.label 0 suite)
 
 
-{-| The labels shared by suites of the same name: index `i` collides when two
-suites of that name have more than `i` tests. At most `maxListedDuplicates`
-per name, in `Set` order (the labels' text order).
+{-| Returns labels shared by suites of the same name: index `i` clashes when two
+suites of that name have more than `i` tests. There are at most
+`maxListedDuplicates` for each name, the first ones in text order.
 -}
 suiteNameDuplicates : List SuiteEntry -> List String
 suiteNameDuplicates suites =
@@ -565,8 +671,9 @@ suiteNameDuplicates suites =
         groups
 
 
-{-| The first `k` of the decimal strings of `0 … n - 1`, in text order
-("0", "1", "10", "100", …, "11", …), without making all `n` of them.
+{-| Returns the first `k` of the decimal strings of `0 … n - 1`, in text order
+("0", "1", "10", "100", …, "11", …), making no more than those. `k` must be at
+least 1.
 -}
 firstNumbersInTextOrder : Int -> Int -> List String
 firstNumbersInTextOrder k n =
@@ -591,8 +698,9 @@ firstNumbersInTextOrder k n =
         |> List.reverse
 
 
-{-| The single failing runner `Test.concat` makes for a list with these
-duplicated names, with elm-test's own description and reason.
+{-| Returns the single failing runner `Test.concat` makes for a list in which
+these names are duplicated, so that its description and reason are the ones
+elm-explorations/test gives.
 -}
 duplicateFailureRunner : Config -> List String -> Runner
 duplicateFailureRunner config names =
@@ -612,9 +720,9 @@ duplicateFailureRunner config names =
 -- THE LOOP
 
 
-{-| Reads commands until the kernel ends the process (on `stop` or at the end
-of standard input). A right-nested chain: each step's task is made when the
-previous one completes, so neither stack nor scheduler grows with the run.
+{-| Carries out one command after another. It has no end of its own: the kernel
+ends the process when the command is `stop` or standard input ends. The task for
+a step is made only when the step before it has completed.
 -}
 loop : State -> Task Never ()
 loop state =
@@ -622,6 +730,9 @@ loop state =
         |> Task.andThen (\( kind, a, b ) -> runCommand state kind a b |> Task.andThen loop)
 
 
+{-| Carries out one command, in the form `kNext` gives it, and returns the state
+after it. An unknown `kind` does nothing.
+-}
 runCommand : State -> Int -> Int -> Int -> Task Never State
 runCommand state kind a b =
     case kind of
@@ -638,6 +749,8 @@ runCommand state kind a b =
             Task.succeed state
 
 
+{-| Runs the ids from `a` up to but not including `b`, in ascending order.
+-}
 runIds : State -> Int -> Int -> Task Never State
 runIds state a b =
     if a >= b then
@@ -647,9 +760,13 @@ runIds state a b =
         runFrom state a 0 |> Task.andThen (\s -> runIds s (a + 1) b)
 
 
-{-| Runs id `i` from its runner `sub0` on. `enter` comes first and its result
-is the id the rest uses, so nothing of the test can be built before the slot
-says `building` for it.
+{-| Runs id `i` from its runner `sub0` on, counting from 0. An id for which
+`findRunners` has nothing is counted as filtered out.
+
+`kEnter` comes first and its result is the id the rest uses. So an indexed test
+cannot be built before the _slot_, the file that tells the tool which test is in
+flight, says that it is being built.
+
 -}
 runFrom : State -> Int -> Int -> Task Never State
 runFrom state i sub0 =
@@ -666,6 +783,8 @@ runFrom state i sub0 =
             )
 
 
+{-| Runs `runners` in order, the first of them as number `sub` of id `id`.
+-}
 runSubs : Setup -> Int -> Kind -> Int -> List Runner -> Task Never ()
 runSubs setup id kind sub runners =
     case runners of
@@ -677,9 +796,14 @@ runSubs setup id kind sub runners =
                 |> Task.andThen (\_ -> runSubs setup id kind (sub + 1) rest)
 
 
-{-| The runners of id `i`: `Nothing` for an indexed id the filter removed
-(the kind is that index's own). For a plain id, `advance` moves the cursor
-past it; a labels request does not.
+{-| Returns the runners of id `i` with their kind, and the state after finding
+them. The kind of an indexed id is that of its own test, and that of a plain id
+is `Plain`.
+
+The runners are `Nothing` when an indexed id has none left, because the filter
+removed them or all its tests are skipped, and when `i` is past the last id.
+With `advance`, the state moves past a plain id.
+
 -}
 findRunners : State -> Int -> Bool -> ( Maybe ( Kind, List Runner ), State )
 findRunners state i advance =
@@ -690,7 +814,7 @@ findRunners state i advance =
                     ( state.remaining, state.position )
 
                 else
-                    -- Below the cursor: only when the supervisor breaks its ascending order. Correct, slow.
+                    -- The runners below the cursor are gone, so the whole list is made again.
                     ( Tuple.second (plainPart state.setup.config state.setup.plainTests)
                         |> withRootFailure state.setup
                     , 0
@@ -736,6 +860,8 @@ findRunners state i advance =
                 ( Nothing, state )
 
 
+{-| Returns `runners`, or the run's `rootFailure` alone when it has one.
+-}
 withRootFailure : Setup -> List Runner -> List Runner
 withRootFailure setup runners =
     case setup.rootFailure of
@@ -746,6 +872,8 @@ withRootFailure setup runners =
             runners
 
 
+{-| Returns the entry whose ids include `i`, if there is one.
+-}
 suiteOf : Int -> List SuiteEntry -> Maybe SuiteEntry
 suiteOf i suites =
     case suites of
@@ -760,10 +888,12 @@ suiteOf i suites =
                 suiteOf i rest
 
 
-{-| Runs one runner. `begin`'s token is used in the expression that runs the
-test, so the test cannot be evaluated before `begin` has started the clock
-and the log capture. The text is rendered after `finish`, whose duration and
-logs it contains; the slot stays `reporting` until `pass` or `record`.
+{-| Runs one runner and writes its result.
+
+`kBegin`'s token is used in the expression that runs the test, so the test cannot
+be run before `kBegin` has started the clock and the log capture. The result is
+rendered after `kFinish`, which gives the duration and the logs.
+
 -}
 runOne : Setup -> Int -> Kind -> Int -> Runner -> Task Never ()
 runOne setup id kind sub runner =
@@ -783,6 +913,12 @@ runOne setup id kind sub runner =
             )
 
 
+{-| Writes the result of one runner, made from its `expectations`.
+
+It is written as a bare pass, without a record, when it passed, the reporter has
+no text for it, its kind is `Plain` and `recordAll` is off.
+
+-}
 report : Setup -> Int -> Kind -> Int -> List String -> List Expect.Expectation -> Float -> String -> Task Never ()
 report setup id kind sub labels expectations durationMs captured =
     let
@@ -817,8 +953,8 @@ report setup id kind sub labels expectations durationMs captured =
         kRecord id sub (Encode.encode 0 (encodeRecord kind result text))
 
 
-{-| One entry per line, each ending in a newline, as elm-test-rs keeps one
-entry per `Debug.log` call (it differs only for a tag holding a newline).
+{-| Returns the captured text as a list of lines, each with its line break. A last
+line that has no line break is kept without one.
 -}
 splitLogs : String -> List String
 splitLogs captured =
@@ -841,6 +977,13 @@ splitLogs captured =
                 []
 
 
+{-| Encodes the record of one result, with the reporter's `text` for it.
+
+`status` is `"todo"` for a result with any todo, even beside failures; the fields
+`failed` and `todo` tell the two apart. The field `kind` is there only when the
+kind is not `Plain`.
+
+-}
 encodeRecord : Kind -> TestResult -> Maybe String -> Encode.Value
 encodeRecord kind result text =
     let
@@ -887,8 +1030,9 @@ encodeRecord kind result text =
                 )
 
 
-{-| A labels request: the label lists of id `i`'s runners, found as for a run
-but without running them or moving the cursor.
+{-| Answers a request for the labels of id `i`: one list of labels, innermost
+first, for each of its runners. The runners are found as for a run, but they are
+not run and the state does not move. An id without runners gives an empty list.
 -}
 labelsOf : State -> Int -> Task Never ()
 labelsOf state i =
@@ -908,9 +1052,12 @@ labelsOf state i =
 -- REPORTERS
 
 
-{-| The active reporter's text for one result, as elm-test-runner's reporters
-give it: `onResult` for the console and JSON reporters, the `<testcase>`
-element for JUnit, the test's object for Exercism.
+{-| Returns the function that gives the active reporter's text for one result.
+
+The console and JSON reporters give what their `onResult` gives. JUnit gives the
+test's `<testcase>` element and Exercism the test's JSON object. A `report` that
+is not one of the names here selects `ConsoleDebug`.
+
 -}
 renderer : Config -> TestResult -> Maybe String
 renderer config =
@@ -938,51 +1085,84 @@ renderer config =
 -- KERNEL
 
 
+{-| Reads the config line, creates the results and log files it names, opens the
+slot if it names one, and returns the line. The process ends when there is no
+line or it cannot be used.
+-}
 kStart : () -> Task Never String
 kStart =
     Eco.Kernel.TestRunner.start
 
 
+{-| Tells the tool that the worker is ready, with the number of ids and the JSON
+that describes them.
+-}
 kAnnounce : Int -> String -> Task Never ()
 kAnnounce =
     Eco.Kernel.TestRunner.announce
 
 
+{-| Completes the current command, if there is one, and waits for the next.
+
+The result is `( 0, a, b )` to run the ids from `a` up to but not including `b`,
+`( 1, i, s )` to run id `i` from its runner `s` on, and `( 2, i, 0 )` for the
+labels of id `i`. The process ends when the command is `stop`, when it is not
+understood, and when standard input has ended.
+
+-}
 kNext : () -> Task Never ( Int, Int, Int )
 kNext =
     Eco.Kernel.TestRunner.next
 
 
+{-| Marks an id in the slot as being built, and returns the id.
+-}
 kEnter : Int -> Task Never Int
 kEnter =
     Eco.Kernel.TestRunner.enter
 
 
+{-| Marks a runner, given by id and number within the id, as running, starts the
+log capture and the clock, and returns the id.
+-}
 kBegin : Int -> Int -> Task Never Int
 kBegin =
     Eco.Kernel.TestRunner.begin
 
 
+{-| Stops the clock and the log capture, and returns the duration in milliseconds
+and the captured text. The slot then says that the result is being reported.
+-}
 kFinish : () -> Task Never ( Float, String )
 kFinish =
     Eco.Kernel.TestRunner.finish
 
 
+{-| Writes a bare pass for a runner, given by id and number within the id, with the
+duration of the last `kFinish`.
+-}
 kPass : Int -> Int -> Task Never ()
 kPass =
     Eco.Kernel.TestRunner.pass
 
 
+{-| Writes the result of a runner, given by id and number within the id, with its
+record as JSON.
+-}
 kRecord : Int -> Int -> String -> Task Never ()
 kRecord =
     Eco.Kernel.TestRunner.record
 
 
+{-| Counts an id as filtered out.
+-}
 kSkipFiltered : Int -> Task Never ()
 kSkipFiltered =
     Eco.Kernel.TestRunner.skipFiltered
 
 
+{-| Writes the answer to a labels request: the id and its lists of labels as JSON.
+-}
 kLabels : Int -> String -> Task Never ()
 kLabels =
     Eco.Kernel.TestRunner.labels

@@ -1,20 +1,19 @@
 module KvOps exposing (benchChurn, benchCustom, benchInt, benchIntern, benchMapFold, benchString, benchTuple, benchUpdate)
 
-{-| Workloads of eco/system's `Kv`, the unordered hash trie, each mirroring a `seqdict-*` one with the
-same keys and sizes, so the two figures read against each other (a `Kv` keeps no insertion order, so
-it skips the order array's work):
+{-| Times eco/system's `Kv`, a dictionary that keeps its entries in no particular order. `SeqDict`
+also finds a key by its hash, but keeps its entries in insertion order. Most workloads here do the
+work of one on `SeqDict`, so at equal sizes the two times show about what keeping the order costs.
 
-  - `benchInt`, `benchString`, `benchTuple`, `benchCustom` (kv-int, kv-string, kv-tuple, kv-custom):
-    `SeqDictKeys`' work, insert `n` keys, look up `n` (half of them present) and fold the values.
-    Checked against the generator, with no table: the value sum and the hit count.
-  - `benchChurn` (kv-churn): `seqdict-churn`'s sliding window of 1,024 live keys. Checked by the hit
-    count in closed form and the final size and value sum.
-  - `benchUpdate` (kv-update): `Kv.update` counts of `n` pseudo-random keys from a range of `n / 16`.
-    Checked against counts kept in an `Array Int`.
-  - `benchIntern` (kv-intern): `seqdict-intern`'s hash-consing of type trees, with a `Kv Ty Ty`.
-  - `benchMapFold` (kv-map-fold): ten passes of `Kv.map` and `Kv.foldUnordered` over a `Kv Int Int` of `n`
-    entries, built once; these walk the trie's branches with `JsArray.map` and `JsArray.foldl`
-    (plans/eco-span-03-jsarray.md, PB). Checked by closed form.
+  - `benchInt`, `benchString`, `benchTuple` and `benchCustom` (kv-int, kv-string, kv-tuple,
+    kv-custom) do the inserts, lookups and fold of the workloads of the same names in `SeqDictKeys`,
+    with the same keys. Those also check an order, which a `Kv` does not have.
+  - `benchChurn` (kv-churn) does the inserts, removals and lookups of `SeqDictOps.benchChurn`.
+  - `benchUpdate` (kv-update) counts keys as `SeqDictOps.benchUpdate` does, but draws another
+    sequence of keys.
+  - `benchIntern` (kv-intern) does the work of `SeqLargeKeys.benchIntern`.
+  - `benchMapFold` (kv-map-fold) times `Kv.map` and `Kv.foldUnordered`.
+
+A workload takes a size and returns whether its check passed.
 
 -}
 
@@ -23,16 +22,27 @@ import Kv exposing (Kv)
 import TypeKeys exposing (Ty)
 
 
+{-| Returns the number behind the `i`-th key inserted.
+
+7919 is prime, so for `i` from 0 to `n - 1` the results are the numbers from 0 to `n - 1`, each
+once, unless `n` is a multiple of 7919. In that case there are only `n / 7919` different results.
+
+-}
 keyAt : Int -> Int -> Int
 keyAt n i =
     modBy n (i * 7919 + 13)
 
 
+{-| Returns the value stored under the key for `k`. Different keys can have the same value.
+-}
 valueOf : Int -> Int
 valueOf k =
     modBy 9973 (k * 31)
 
 
+{-| Returns the number behind the `i`-th key looked up. For an even `i` it is one that was inserted,
+and for an odd `i` it is above `n`, so the lookup misses.
+-}
 lookupAt : Int -> Int -> Int
 lookupAt n i =
     if modBy 2 i == 0 then
@@ -42,6 +52,9 @@ lookupAt n i =
         n + i
 
 
+{-| Inserts `n` keys made by `toKey`, looks up `n` keys, of which every other one is present, and
+returns the sum of the values and the number of lookups that hit.
+-}
 run : (Int -> k) -> Int -> ( Int, Int )
 run toKey n =
     let
@@ -64,6 +77,12 @@ run toKey n =
     ( Kv.foldUnordered (\_ v s -> s + v) 0 d, hits )
 
 
+{-| Returns what `run` must return, computed without a `Kv`.
+
+The numbers inserted are those from 0 to `n - 1`, unless `n` is a multiple of 7919. In that case
+they are generated, sorted and stripped of duplicates. The hits are the lookups with an even `i`.
+
+-}
 expected : Int -> ( Int, Int )
 expected n =
     let
@@ -77,6 +96,8 @@ expected n =
     ( List.foldl (\k s -> s + valueOf k) 0 keys, (n + 1) // 2 )
 
 
+{-| Returns a sorted list with each number kept once.
+-}
 dedupe : List Int -> List Int
 dedupe sorted =
     case sorted of
@@ -91,11 +112,20 @@ dedupe sorted =
             sorted
 
 
+{-| A key that is not comparable, so that `Dict` could not take it.
+
+`Cell` stands for an even number, split into thousands and the rest.
+
+`Label` stands for an odd number, written in decimal.
+
+-}
 type Key
     = Cell Int Int
     | Label String
 
 
+{-| Returns the key that stands for `k`. Different numbers from 0 up give different keys.
+-}
 customKey : Int -> Key
 customKey k =
     if modBy 2 k == 0 then
@@ -105,21 +135,30 @@ customKey k =
         Label (String.fromInt k)
 
 
+{-| Does the work of `run` with `Int` keys, and checks its result against `expected`.
+-}
 benchInt : Int -> Bool
 benchInt n =
     run identity n == expected n
 
 
+{-| Does the work of `run` with keys that are decimal `String`s, and checks its result against
+`expected`.
+-}
 benchString : Int -> Bool
 benchString n =
     run String.fromInt n == expected n
 
 
+{-| Does the work of `run` with `( Int, Int )` keys, and checks its result against `expected`.
+-}
 benchTuple : Int -> Bool
 benchTuple n =
     run (\k -> ( k // 1000, modBy 1000 k )) n == expected n
 
 
+{-| Does the work of `run` with `Key` keys, and checks its result against `expected`.
+-}
 benchCustom : Int -> Bool
 benchCustom n =
     run customKey n == expected n
@@ -129,11 +168,21 @@ benchCustom n =
 -- CHURN
 
 
+{-| The number of keys `benchChurn` keeps in its `Kv` once it has inserted that many.
+-}
 window : Int
 window =
     1024
 
 
+{-| Inserts the keys from 0 to `n - 1` in order, and returns whether the check passed. Each insert
+is followed by the removal of the key `window` places back, if there is one, and by a lookup of the
+key half a `window` back, which misses while there is none.
+
+The check compares the number of lookups that hit, the final size and the final sum of the values
+with the expected figures.
+
+-}
 benchChurn : Int -> Bool
 benchChurn n =
     let
@@ -174,11 +223,21 @@ benchChurn n =
 -- UPDATE
 
 
+{-| Returns the pseudo-random number that follows `r`. For an `r` from 1 to 2147483646 the result is
+in that range too.
+-}
 next : Int -> Int
 next r =
     modBy 2147483647 (r * 48271)
 
 
+{-| Counts how often each of `n` pseudo-random keys occurs, with one `Kv.update` per key, and
+returns whether the check passed. The keys are drawn from `n // 16` numbers, or from one where that
+is 0.
+
+The check compares each count and the number of keys with counts kept in an `Array`.
+
+-}
 benchUpdate : Int -> Bool
 benchUpdate n =
     let
@@ -217,6 +276,9 @@ benchUpdate n =
 -- INTERN
 
 
+{-| Looks `node` up in a table that maps each node to its canonical copy. Returns that copy, or
+`node` itself after adding it to the table. The `Bool` says whether `node` was added.
+-}
 probe : Ty -> Kv Ty Ty -> ( Ty, Bool, Kv Ty Ty )
 probe node d =
     case Kv.get node d of
@@ -227,13 +289,17 @@ probe node d =
             ( node, True, Kv.insert node node d )
 
 
+{-| Interns `n` generated types in a `Kv`, that is, keeps one canonical copy of each distinct type
+tree. The keys are the trees themselves. The result is checked as `TypeKeys.internBenchWith`
+describes.
+-}
 benchIntern : Int -> Bool
 benchIntern n =
     TypeKeys.internBenchWith probe Kv.empty n
 
 
-{-| kv-map-fold: a `Kv Int Int` mapping `i` to `i` for `i` below `n`, then ten passes, each adding the
-pass number to every value with `Kv.map` and summing with `Kv.foldUnordered`. The sums are
+{-| Builds a `Kv` that maps each number below `n` to itself, then makes ten passes over it. Pass `p`
+adds `p` to every value with `Kv.map` and sums the result with `Kv.foldUnordered`. The sum must be
 `0 + 1 + ... + (n - 1) + p * n`.
 -}
 benchMapFold : Int -> Bool

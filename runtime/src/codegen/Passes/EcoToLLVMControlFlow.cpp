@@ -1,43 +1,39 @@
 //===- EcoToLLVMControlFlow.cpp - Control flow lowering patterns ----------===//
 //
-// The eco dialect expresses branching as structured operations with regions,
-// and LLVM has only basic blocks and branches. This file holds the conversion
-// patterns that flatten eco's control flow into `cf` blocks and LLVM
-// operations, plus the step that creates the globals a string case reads.
+// The eco dialect expresses branching as structured operations with regions, and LLVM has only basic blocks and
+// branches. This file holds the conversion patterns that flatten eco's control flow into `cf` blocks, those for the
+// operations that read, test or change the tag or word of a boxed value, and the step that creates the globals a
+// string case reads.
 //
-// The operations lowered are these. `eco.case` picks one of its alternative
-// regions by the scrutinee; `eco.yield` ends an alternative with the case's
-// results; `eco.joinpoint` defines a labelled block (its body) that
-// `eco.jump` branches to, followed by a continuation region; `eco.return`
-// ends a function; `eco.get_tag` reads a value's constructor tag.
+// The control-flow operations are these. `eco.case` picks one of its alternatives, each a region with a tag, and
+// `eco.yield` ends an alternative with the case's results. `eco.joinpoint` is a local label with a numeric id and two
+// regions: the continuation runs when control reaches the operation, and the body runs when an `eco.jump` names the
+// id. `eco.return` ends a function, or leaves a joinpoint for the operations after it.
 //
-// Most of the file is `eco.case`, which comes in four kinds, told by the
-// `case_kind` attribute and the scrutinee type:
+// The other operations are `eco.get_tag`, which reads a value's constructor tag, `eco.is_constant` and `eco.is_word`,
+// which test for embedded constants, and `eco.word_tag`, `eco.tag_word` and `eco.untag`, which read, set and clear a
+// constructor index kept in a value's word. A boxed value's word either refers to a heap object or is an embedded
+// constant, and bit 2 tells the two apart (`allocator/Heap.hpp` owns the encoding).
 //
-// - An Int or Char case switches on the unboxed number. A boxed scrutinee is
-//   loaded from its heap box first.
-// - A String case is a chain of equality tests against the patterns, in
-//   order.
-// - An ADT case on an `i1` scrutinee switches on the Bool as 0 or 1.
-// - Any other ADT case switches on the constructor tag. An `!eco.value` word
-//   is either a heap object or an embedded constant, told apart by bit 2
-//   (`ptr_ind`; `allocator/Heap` owns the encoding). A heap object's tag is
-//   the 16-bit `ctor` field at `layout::CustomCtorOffset`. An embedded
-//   constant's tag is computed from the word: a null-constructor word gives
-//   its constructor index, True and False give 1 and 0, and any other
-//   constant gives `value_enc::ConstantTag`.
+// `EcoControlFlowToSCF` turns many cases into `scf` operations before this file's patterns run. Most of the file lowers
+// the `eco.case`s that are left, in one of four ways, chosen by the `case_kind` attribute and the scrutinee's type:
 //
-// Every kind treats the last alternative as the default, so a value matching
-// no earlier alternative takes the last one. Each
-// alternative becomes a block; operations after the case move to a merge
-// block, which takes the case's results as block arguments, and each
-// `eco.yield` becomes a branch to it.
+// - An `int` or `chr` case switches on the number.
+// - A `str` case is a chain of equality tests against the patterns, in order.
+// - Any other case on an `i1` scrutinee switches on the Bool as 0 or 1.
+// - Any other case switches on a constructor tag. For a heap object that is the 16-bit number at
+//   `layout::CustomCtorOffset`, read without looking at what kind of object it is, so it is a constructor's index only
+//   in a Custom, the heap object that holds a custom type's constructor and its fields. (`eco.get_tag` does look, and
+//   gives 1 for a list cell.) For an embedded constant it is computed from the word: a null-cons word, which stands for
+//   a constructor without fields, gives its constructor index, True and False give 1 and 0, and Empty gives
+//   `value_enc::ConstantTag`.
 //
-// `eco.case` is lowered here only outside `scf` regions; inside one, the
-// conversion target treats it as legal and it is handled elsewhere.
-// `eco.get_tag` does not open-code its test, because it may sit inside an
-// `scf` region, where only one block is allowed. It becomes a call to the
-// `__eco_get_tag_inline` marker, which the LLVM-IR backend expands.
+// All four take the last alternative, whose own tag is ignored, when no earlier one matches. Each alternative becomes
+// a block. The operations after the case move to a merge block, which takes the case's results as block arguments, and
+// each `eco.yield` becomes a branch to it.
+//
+// A case inside an `scf.if`, `scf.index_switch` or `scf.while` cannot be lowered here. The conversion target treats
+// the case itself as legal, and the conversion then fails on its `eco.yield`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -57,19 +53,18 @@ using namespace mlir;
 using namespace eco;
 using namespace eco::detail;
 
-// Returns whether every byte of the string-case pattern `s` is below 0x80.
-// Such a pattern's global holds bytes; any other's holds UTF-16 code units.
+/// Returns whether every byte of the string-case pattern `s` is below 0x80. Such a pattern's global holds bytes; any
+/// other's holds UTF-16 code units.
 static bool isAsciiCasePattern(llvm::StringRef s);
 
 namespace {
 
-// Returns whether a string case compares with the `__eco_value_eq` marker
-// rather than a call to the `Elm_Kernel_Utils_equal` kernel function. It is true unless
-// `ECO_VALUE_EQ_STRCASE` is exactly `0`, and is read once per process.
-//
-// EcoControlFlowToSCF.cpp holds an identical copy for the string cases it
-// lowers. The two must change together, or the two kinds of string case
-// will compare differently.
+/// Returns whether a string case compares with a call to `__eco_value_eq`, a marker that the LLVM-IR backend later
+/// replaces with other code, rather than with a call to the `Elm_Kernel_Utils_equal` kernel function. That is so unless
+/// the environment variable `ECO_VALUE_EQ_STRCASE` is exactly `0`. The variable is read once per process.
+///
+/// EcoControlFlowToSCF.cpp holds an identical copy for the string cases it lowers. The two must change together, or
+/// string cases will compare in different ways depending on which file lowers them.
 static bool valueEqStrCaseEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_VALUE_EQ_STRCASE");
@@ -82,15 +77,12 @@ static bool valueEqStrCaseEnabled() {
 // eco.return -> func.return
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that turns `eco.return` into `func.return`.
- *
- * An `eco.return` with more than one operand is taken to be in a function
- * that returns through a caller-provided slot (CGEN_067): the slot is the
- * enclosing `llvm.func`'s first argument, laid out as a struct of the
- * operands' types. Each operand is stored into its field and the function
- * returns nothing. It is an error if there is no enclosing `llvm.func`.
- */
+/// The pattern that turns `eco.return` into `func.return`.
+///
+/// An `eco.return` with more than one operand is taken to be in a function that returns its results through a slot the
+/// caller provides: the enclosing `llvm.func`'s first argument, a pointer to a struct of the operands' types. Each
+/// operand is stored into its field and the function returns nothing. It is an error if there is no enclosing
+/// `llvm.func`.
 struct ReturnOpLowering : public OpConversionPattern<ReturnOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -129,19 +121,15 @@ struct ReturnOpLowering : public OpConversionPattern<ReturnOp> {
 // eco.get_tag -> Extract constructor tag from ADT value
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that turns `eco.get_tag` into a call that returns the value's
- * constructor tag.
- *
- * When `inlineDerefExtEnabled()` holds, the call is to the gc-leaf
- * `__eco_get_tag_inline` marker, which the LLVM-IR backend later replaces
- * with an inline test. Otherwise it is to the runtime's `eco_get_tag`.
- */
+/// The pattern that turns `eco.get_tag` into a call that returns the value's constructor tag.
+///
+/// When `inlineDerefExtEnabled()` holds, the call is to the gc-leaf `__eco_get_tag_inline` marker, which the LLVM-IR
+/// backend later replaces with inline code. Otherwise it is to the runtime's `eco_get_tag`, also gc-leaf.
 struct GetTagOpLowering : public OpConversionPattern<GetTagOp> {
-    // The runtime declarations; must outlive the pattern.
+    /// The runtime function declarations. They must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; it keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     GetTagOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                      const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -160,8 +148,7 @@ struct GetTagOpLowering : public OpConversionPattern<GetTagOp> {
             return success();
         }
 
-        // A marker, not inline blocks: this op may be inside an scf region,
-        // which must stay a single block.
+        // A marker, not inline blocks: this op may be inside an scf region, which must stay a single block.
         auto markerFunc = runtime.getOrCreateGetTagInlineMarker(rewriter);
         auto call = LLVM::CallOp::create(rewriter, loc, markerFunc, ValueRange{value});
         rewriter.replaceOp(op, call.getResult());
@@ -169,10 +156,8 @@ struct GetTagOpLowering : public OpConversionPattern<GetTagOp> {
     }
 };
 
-/**
- * The lowering of `eco.is_constant` to a test of the value's `ptr_ind` bit (bit 2): `(word & 4) != 0`
- * (HEAP_014, CGEN_087). A heap pointer has the bit clear and every embedded constant has it set.
- */
+/// The pattern that turns `eco.is_constant` into a test of bit 2 of the value's word, `(word & 4) != 0`. A heap pointer
+/// has the bit clear and an embedded constant has it set.
 struct IsConstantOpLowering : public OpConversionPattern<IsConstantOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -191,9 +176,11 @@ struct IsConstantOpLowering : public OpConversionPattern<IsConstantOp> {
     }
 };
 
-/**
- * The lowering of `eco.word_tag` to `(ptrtoint v >> 43) & 1023`, in one block (CGEN_091, REP_LLVM_001(d)).
- */
+/// The pattern that turns `eco.word_tag` into `(ptrtoint v >> 43) & 1023`, the constructor index in bits 43 to 52 of
+/// the value's word.
+///
+/// The integer made from the pointer is used only by the shift that follows it, in the same block. The collector does
+/// not update such an integer, so it must not be live across a call.
 struct WordTagOpLowering : public OpConversionPattern<WordTagOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -211,10 +198,10 @@ struct WordTagOpLowering : public OpConversionPattern<WordTagOp> {
     }
 };
 
-/**
- * The lowering of `eco.tag_word` to `getelementptr i8, ptr addrspace(1) v, i64 (index << 43)`, a pointer
- * derived from `v` (CGEN_092). Index 0 is `v` itself.
- */
+/// The pattern that turns `eco.tag_word` into `getelementptr i8, ptr addrspace(1) v, i64 (index << 43)`, a pointer
+/// derived from `v`. Index 0 gives `v` itself.
+///
+/// The index is added, not or-ed in, so bits 43 to 52 of `v` must be 0. Nothing here checks that.
 struct TagWordOpLowering : public OpConversionPattern<TagWordOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -236,9 +223,8 @@ struct TagWordOpLowering : public OpConversionPattern<TagWordOp> {
     }
 };
 
-/**
- * The lowering of `eco.untag` to `llvm.ptrmask(v, ~(1023 << 43))` (CGEN_093).
- */
+/// The pattern that turns `eco.untag` into `llvm.ptrmask(v, ~(1023 << 43))`, which clears the constructor index in bits
+/// 43 to 52 and keeps the result a pointer derived from `v`.
 struct UntagOpLowering : public OpConversionPattern<UntagOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -256,10 +242,8 @@ struct UntagOpLowering : public OpConversionPattern<UntagOp> {
     }
 };
 
-/**
- * The lowering of `eco.is_word` to a comparison of the value's word with one embedded constant word,
- * `(index << 43) | 0b100 | constant` (CGEN_090, HEAP_085).
- */
+/// The pattern that turns `eco.is_word` into a comparison of the value's word with one embedded constant word,
+/// `(index << 43) | 0b100 | constant`.
 struct IsWordOpLowering : public OpConversionPattern<IsWordOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -279,31 +263,28 @@ struct IsWordOpLowering : public OpConversionPattern<IsWordOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// eco.case -> cf.switch on constructor tag
+// eco.case -> cf blocks
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that turns an `eco.case` outside any `scf` region into
- * `cf` blocks, in the four ways the file comment describes.
- */
+/// The pattern that turns an `eco.case` into `cf` blocks, in the four ways the file comment describes. The `!eco.value`
+/// scrutinee of a `ctor` case must be an embedded constant or refer to a Custom, and a word that refers to a Custom
+/// must have no constructor index in bits 43 to 52.
 struct CaseOpLowering : public OpConversionPattern<CaseOp> {
-    // The runtime declarations and the string-case ids; must outlive the
-    // pattern.
+    /// The runtime function declarations and the record of string globals. They must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; it keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     CaseOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                    const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Replaces the Int case (`isIntCase`) or Char case `op` with a
-    // `cf.switch` on the scrutinee's number, compared as 64 bits for Int and
-    // 32 bits for Char against the case's tags.
-    //
-    // The scrutinee may be an unboxed `i64` or `i32`, or a boxed value, whose
-    // number is read as the word after the header. A boxed scrutinee must
-    // be a heap object, not an embedded constant. The last alternative is
-    // the default.
+    /// Replaces the Int case (`isIntCase`) or Char case `op` with a `cf.switch` on the scrutinee's number, compared
+    /// with the case's tags as 64 bits for Int and 32 bits for Char. The last alternative is the default.
+    ///
+    /// The verifier of `eco.case` accepts only an `i64` scrutinee for Int and an `i32` one for Char. Other scrutinees
+    /// are handled all the same: the other integer width is truncated or zero-extended, and anything else is taken to
+    /// be a boxed value, whose number is the word after the header. A boxed scrutinee must be a heap object, not an
+    /// embedded constant.
     LogicalResult
     lowerIntegerOrCharCase(CaseOp op, OpAdaptor adaptor,
                            ConversionPatternRewriter &rewriter,
@@ -322,26 +303,20 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         Value scrutinee = adaptor.getScrutinee();
         Value unboxedValue;
 
-        // Check if scrutinee is already unboxed (i64 for int, i32 for char)
         Type scrutineeType = scrutinee.getType();
         if (scrutineeType.isInteger(64)) {
-            // Already unboxed i64 - use directly
             unboxedValue = scrutinee;
-            // For char case, truncate to the i32 code point
             if (!isIntCase) {
                 unboxedValue = LLVM::TruncOp::create(rewriter, loc, charTy, unboxedValue);
             }
         } else if (eco::isEcoCharType(scrutineeType)) {
-            // Already unboxed i32 (char) - use directly
             unboxedValue = scrutinee;
-            // For int case, extend to i64
             if (isIntCase) {
                 unboxedValue = LLVM::ZExtOp::create(rewriter, loc, i64Ty, unboxedValue);
             }
         } else {
-            // A boxed Int or Char is a heap box, never an embedded constant,
-            // so no constant test is needed. The loaded word is a number, not
-            // a pointer, so no slot-cast barrier (REP_LLVM_002) applies.
+            // A boxed Int or Char is a heap object, never an embedded constant, so no constant test is needed. The
+            // loaded word is a number, not a pointer, so it needs no slot-crossing barrier.
             if (inlineDerefExtEnabled()) {
                 auto hptrTy = getHPtrLLVMType(*ctx);
                 Value base = inlineResolvedBase(rewriter, loc, scrutinee, runtime);
@@ -357,8 +332,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 unboxedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
             }
 
-            // For char case, truncate to the i32 code point (ElmChar.value
-            // is the low half of the payload word; the high half is padding)
+            // `ElmChar::value` is the low half of the loaded word; the high half is padding.
             if (!isIntCase) {
                 unboxedValue = LLVM::TruncOp::create(rewriter, loc, charTy, unboxedValue);
             }
@@ -367,11 +341,9 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         ArrayRef<int64_t> tags = op.getTags();
         auto alternatives = op.getAlternatives();
 
-        // Create merge block with arguments for value-producing cases
         Block *mergeBlock = rewriter.createBlock(parentRegion);
         mergeBlock->moveBefore(currentBlock->getNextNode());
 
-        // If eco.case produces results, add block arguments to merge block
         bool isValueProducing = op.getNumResults() > 0;
         SmallVector<Type> resultTypes;
         if (isValueProducing) {
@@ -382,7 +354,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // Create case blocks for each alternative
         SmallVector<Block *> caseBlocks;
         for (size_t i = 0; i < alternatives.size(); ++i) {
             Block *caseBlock = rewriter.createBlock(parentRegion);
@@ -390,7 +361,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             caseBlocks.push_back(caseBlock);
         }
 
-        // Move operations after eco.case to merge block
         {
             auto opsToMove = llvm::make_early_inc_range(
                 llvm::make_range(std::next(Block::iterator(op)), originalOpBlock->end()));
@@ -399,8 +369,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // The LAST alternative is the default (wildcard)
-        // Build case values for all but the last alternative
         SmallVector<int64_t> caseValues;
         SmallVector<Block *> caseDests;
         for (size_t i = 0; i < alternatives.size() - 1; ++i) {
@@ -408,15 +376,12 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             caseDests.push_back(caseBlocks[i]);
         }
 
-        // Default block is the last alternative (wildcard)
         Block *defaultBlock = caseBlocks.back();
 
         rewriter.setInsertionPointToEnd(currentBlock);
 
-        // Create cf.switch with the unboxed value
         SmallVector<ValueRange> caseOperands(caseDests.size(), ValueRange{});
 
-        // cf::SwitchOp requires APInt case values
         unsigned bitWidth = isIntCase ? 64 : eco::kEcoCharBits;
         SmallVector<llvm::APInt> caseValuesAPInt;
         for (int64_t v : caseValues) {
@@ -430,15 +395,15 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         Value originalScrutinee = op->getOperand(0);
 
-        // A case is terminal when nothing follows it, or only an eco.return.
-        // A terminal case's alternatives keep their own eco.return.
+        // A case is terminal when nothing follows it, or only an `eco.return`. In a terminal case without results the
+        // alternatives keep their own `eco.return`s, which `ReturnOpLowering` converts. No verified module has such a
+        // case.
         bool isTerminalCase = mergeBlock->empty();
         if (!isTerminalCase && mergeBlock->getOperations().size() == 1 &&
             isa<ReturnOp>(&mergeBlock->front())) {
             isTerminalCase = true;
         }
 
-        // Inline each alternative region
         for (size_t i = 0; i < alternatives.size(); ++i) {
             Region &altRegion = alternatives[i];
             Block *caseBlock = caseBlocks[i];
@@ -446,7 +411,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             if (altRegion.empty()) {
                 rewriter.setInsertionPointToEnd(caseBlock);
                 if (isTerminalCase) {
-                    // Copy the return op from merge block
                     if (!mergeBlock->empty()) {
                         if (auto retOp = dyn_cast<ReturnOp>(&mergeBlock->front())) {
                             rewriter.clone(*retOp);
@@ -462,15 +426,12 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             rewriter.inlineBlockBefore(&entryBlock, caseBlock, caseBlock->end());
         }
 
-        // Replace uses of original scrutinee
         for (Block *caseBlock : caseBlocks) {
             for (Operation &blockOp : *caseBlock) {
                 blockOp.replaceUsesOfWith(originalScrutinee, scrutinee);
             }
         }
 
-        // Fix terminators: handle both eco.return and eco.yield
-        // For value-producing cases (with eco.yield), convert to branch with arguments
         if (!isTerminalCase || isValueProducing) {
             for (Block *caseBlock : caseBlocks) {
                 if (caseBlock->empty())
@@ -478,11 +439,9 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
                 Operation *term = caseBlock->getTerminator();
                 if (auto yieldOp = dyn_cast<YieldOp>(term)) {
-                    // eco.yield -> cf.branch with yielded values as arguments
                     rewriter.setInsertionPoint(term);
                     SmallVector<Value> branchArgs;
                     for (Value v : yieldOp.getOperands()) {
-                        // Convert type if needed
                         Type converted = getTypeConverter()->convertType(v.getType());
                         if (converted != v.getType()) {
                             v = UnrealizedConversionCastOp::create(rewriter,
@@ -499,15 +458,11 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 }
             }
         }
-        // For terminal cases without results, keep eco.return ops which will be
-        // converted to func.return by the ReturnOpLowering pattern.
 
-        // Erase the merge block if it's a terminal case with no results
         if (isTerminalCase && !isValueProducing) {
             rewriter.eraseBlock(mergeBlock);
         }
 
-        // Replace uses of eco.case results with merge block arguments
         if (isValueProducing) {
             rewriter.replaceOp(op, mergeBlock->getArguments());
         } else {
@@ -516,16 +471,13 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         return success();
     }
 
-    // Replaces the String case `op` with a chain of equality tests: pattern
-    // i is compared with the scrutinee, and a match branches to alternative
-    // i. A scrutinee matching no pattern takes the last alternative.
-    //
-    // The comparison is the `__eco_value_eq` marker or `Elm_Kernel_Utils_equal`, as
-    // `valueEqStrCaseEnabled` decides. Each non-empty pattern is built as a
-    // string from its global `__eco_str_case_<id>_<i>`; the empty pattern
-    // is the embedded Empty constant. It is an error if `op` has no
-    // `string_patterns`, and `preMaterializeStringCases` must have given
-    // `op` an id (asserted).
+    /// Replaces the String case `op` with a chain of equality tests: pattern i is compared with the scrutinee, and a
+    /// match branches to alternative i. A scrutinee that matches no pattern takes the last alternative.
+    ///
+    /// The comparison is the `__eco_value_eq` marker or `Elm_Kernel_Utils_equal`, as `valueEqStrCaseEnabled` decides.
+    /// The String for a non-empty pattern comes from a runtime call on the pattern's global, which it shares with
+    /// literals of the same text (`stringGlobalName`). The empty pattern is the embedded Empty constant. It is an error
+    /// if `op` has no `string_patterns`. `preMaterializeStringCases` must have created the globals, which is asserted.
     LogicalResult
     lowerStringCase(CaseOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const {
@@ -542,17 +494,14 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         Value scrutinee = adaptor.getScrutinee();
         auto alternatives = op.getAlternatives();
 
-        // Get string patterns
         auto stringPatternsAttr = op.getStringPatternsAttr();
         if (!stringPatternsAttr) {
             return op.emitOpError("string case missing string_patterns attribute");
         }
 
-        // Create merge block with arguments for value-producing cases
         Block *mergeBlock = rewriter.createBlock(parentRegion);
         mergeBlock->moveBefore(currentBlock->getNextNode());
 
-        // If eco.case produces results, add block arguments to merge block
         bool isValueProducing = op.getNumResults() > 0;
         SmallVector<Type> resultTypes;
         if (isValueProducing) {
@@ -563,7 +512,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // Create case blocks for each alternative
         SmallVector<Block *> caseBlocks;
         for (size_t i = 0; i < alternatives.size(); ++i) {
             Block *caseBlock = rewriter.createBlock(parentRegion);
@@ -571,7 +519,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             caseBlocks.push_back(caseBlock);
         }
 
-        // Move operations after eco.case to merge block
         {
             auto opsToMove = llvm::make_early_inc_range(
                 llvm::make_range(std::next(Block::iterator(op)), originalOpBlock->end()));
@@ -588,33 +535,22 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         size_t numPatterns = stringPatternsAttr.size();
 
-        // Only read here: the globals already exist, and nothing is created.
-        auto caseIdIt = runtime.caseIdForOp.find(op.getOperation());
-        assert(caseIdIt != runtime.caseIdForOp.end() &&
-               "string-case globals not pre-materialized");
-        const uint64_t caseId = caseIdIt->second;
-
         for (size_t i = 0; i < numPatterns; ++i) {
             auto patternAttr = cast<StringAttr>(stringPatternsAttr[i]);
             StringRef pattern = patternAttr.getValue();
 
             Value patternValue;
             if (pattern.empty()) {
-                // The empty string is the embedded Empty constant, made a
-                // ptr(1) so both operands have the same type.
+                // Made a `ptr addrspace(1)`, so that both operands of the comparison have the same type.
                 int64_t emptyStringVal = value_enc::encodeConstant(value_enc::Empty);
                 auto hptrTy = getHPtrLLVMType(*ctx);
                 Value emptyI64 = LLVM::ConstantOp::create(rewriter, loc, i64Ty, emptyStringVal);
                 patternValue = LLVM::IntToPtrOp::create(rewriter, loc, hptrTy, emptyI64);
             } else {
-                // The ASCII test must agree with preMaterializeStringCases,
-                // which chose the global's element type with it: [N x i8]
-                // UTF-8 for ASCII, [N x u16] UTF-16 units otherwise.
-                llvm::SmallString<48> globalName;
-                {
-                    llvm::raw_svector_ostream os(globalName);
-                    os << "__eco_str_case_" << caseId << "_" << i;
-                }
+                // `runtime.stringGlobals` is only read here, because functions may be converted in parallel.
+                std::string globalName = stringGlobalName(pattern);
+                assert(runtime.stringGlobals.count(globalName) &&
+                       "string-case global not pre-materialized");
                 auto addrOf = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, globalName);
 
                 if (isAsciiCasePattern(pattern)) {
@@ -636,8 +572,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 }
             }
 
-            // The marker returns i1; Elm_Kernel_Utils_equal returns a boxed Bool,
-            // compared with the True word.
+            // The marker returns an i1. `Elm_Kernel_Utils_equal` returns a boxed Bool, compared with the True word.
             auto cmpCall = LLVM::CallOp::create(rewriter, loc, equalFunc,
                 ValueRange{scrutinee, patternValue});
             Value isEqual;
@@ -654,7 +589,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                     loc, LLVM::ICmpPredicate::eq, boxedResult, trueConst);
             }
 
-            // createBlock moves the insertion point, so remember this block.
+            // `createBlock` moves the insertion point, so this block is remembered.
             Block *compareBlock = rewriter.getInsertionBlock();
 
             Block *elseBlock;
@@ -674,21 +609,19 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // If there are no patterns, branch directly to default
         if (numPatterns == 0) {
             cf::BranchOp::create(rewriter, loc, caseBlocks.back());
         }
 
         Value originalScrutinee = op->getOperand(0);
 
-        // Terminal as in lowerIntegerOrCharCase.
+        // Terminal as in `lowerIntegerOrCharCase`.
         bool isTerminalCase = mergeBlock->empty();
         if (!isTerminalCase && mergeBlock->getOperations().size() == 1 &&
             isa<ReturnOp>(&mergeBlock->front())) {
             isTerminalCase = true;
         }
 
-        // Inline each alternative region
         for (size_t i = 0; i < alternatives.size(); ++i) {
             Region &altRegion = alternatives[i];
             Block *caseBlock = caseBlocks[i];
@@ -711,15 +644,12 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             rewriter.inlineBlockBefore(&entryBlock, caseBlock, caseBlock->end());
         }
 
-        // Replace uses of original scrutinee
         for (Block *caseBlock : caseBlocks) {
             for (Operation &blockOp : *caseBlock) {
                 blockOp.replaceUsesOfWith(originalScrutinee, scrutinee);
             }
         }
 
-        // Fix terminators: handle both eco.return and eco.yield
-        // For value-producing cases (with eco.yield), convert to branch with arguments
         if (!isTerminalCase || isValueProducing) {
             for (Block *caseBlock : caseBlocks) {
                 if (caseBlock->empty())
@@ -727,11 +657,9 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
                 Operation *term = caseBlock->getTerminator();
                 if (auto yieldOp = dyn_cast<YieldOp>(term)) {
-                    // eco.yield -> cf.branch with yielded values as arguments
                     rewriter.setInsertionPoint(term);
                     SmallVector<Value> branchArgs;
                     for (Value v : yieldOp.getOperands()) {
-                        // Convert type if needed
                         Type converted = getTypeConverter()->convertType(v.getType());
                         if (converted != v.getType()) {
                             v = UnrealizedConversionCastOp::create(rewriter,
@@ -749,12 +677,10 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // Erase the merge block if it's a terminal case with no results
         if (isTerminalCase && !isValueProducing) {
             rewriter.eraseBlock(mergeBlock);
         }
 
-        // Replace uses of eco.case results with merge block arguments
         if (isValueProducing) {
             rewriter.replaceOp(op, mergeBlock->getArguments());
         } else {
@@ -763,8 +689,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         return success();
     }
 
-    // Sends Int, Char and String cases to their helpers and lowers ADT
-    // cases itself.
+    /// Sends Int, Char and String cases to their helpers, and lowers Bool and constructor cases itself.
     LogicalResult
     matchAndRewrite(CaseOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
@@ -783,18 +708,15 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         auto scrutineeType = scrutinee.getType();
         bool isI1Scrutinee = scrutineeType.isInteger(1);
 
-        // Check if this is an integer case
         auto caseKindAttr = op.getCaseKindAttr();
         bool isIntCase = caseKindAttr && caseKindAttr.getValue() == "int";
         bool isChrCase = caseKindAttr && caseKindAttr.getValue() == "chr";
         bool isStrCase = caseKindAttr && caseKindAttr.getValue() == "str";
 
-        // Handle integer/char cases: unbox and switch on actual value
         if (isIntCase || isChrCase) {
             return lowerIntegerOrCharCase(op, adaptor, rewriter, isIntCase);
         }
 
-        // Handle string cases: compare against string patterns using equality
         if (isStrCase) {
             return lowerStringCase(op, adaptor, rewriter);
         }
@@ -808,9 +730,8 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
         if (isI1Scrutinee) {
             ctorTag = LLVM::ZExtOp::create(rewriter, loc, i32Ty, scrutinee);
         } else {
-            // The integer form of the scrutinee is used only in this block;
-            // every shift and mask on it is done here (REP_LLVM_001(d)), and
-            // the constant block uses only the masked results.
+            // The collector does not update the integer form of the scrutinee, so it is used only in this block. Every
+            // shift and mask on it is done here, and the constant block uses only the masked results.
             Value scrutineeI64 = caseScrutineeToI64(rewriter, loc, scrutinee);
 
             auto ptrIndShift = LLVM::ConstantOp::create(rewriter, loc, i64Ty, value_enc::PtrIndBit);
@@ -819,7 +740,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             auto ptrIndBit = LLVM::AndOp::create(rewriter, loc, ptrIndShifted, one64);
             auto maskF = LLVM::ConstantOp::create(rewriter, loc, i64Ty, value_enc::ConstFieldMask);
             auto constField = LLVM::AndOp::create(rewriter, loc, scrutineeI64, maskF);
-            // The null-constructor index (HEAP_044).
+            // The constructor index of a null-cons word.
             auto nullConsShiftC = LLVM::ConstantOp::create(rewriter,
                 loc, i64Ty, value_enc::NullConsShift);
             auto nullConsShifted =
@@ -837,8 +758,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             Block *tagMergeBlock = rewriter.createBlock(parentRegion);
             tagMergeBlock->addArgument(i32Ty, loc);
 
-            // Embedded constant: the tag comes from the word alone, without
-            // the scrutinee's type.
+            // Embedded constant: the tag comes from the word alone. The scrutinee's Elm type is not known here.
             rewriter.setInsertionPointToStart(embConstBlock);
             auto trueConst = LLVM::ConstantOp::create(rewriter, loc, i64Ty, value_enc::True);
             auto falseConst = LLVM::ConstantOp::create(rewriter, loc, i64Ty, value_enc::False);
@@ -859,8 +779,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             auto constTag = LLVM::TruncOp::create(rewriter, loc, i32Ty, constTag64);
             cf::BranchOp::create(rewriter, loc, tagMergeBlock, ValueRange{constTag});
 
-            // Heap object: only real heap pointers reach this block, so the
-            // forwarding-check marker can be used directly.
+            // Heap object: only heap pointers reach this block, as `inlineResolvedBase` requires.
             rewriter.setInsertionPointToStart(embHeapBlock);
 
             Value ptr;
@@ -879,8 +798,8 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             auto offset8 = LLVM::ConstantOp::create(rewriter, loc, i64Ty, layout::CustomCtorOffset);
             auto ctorPtr = LLVM::GEPOp::create(rewriter, loc, ctorGepTy, i8Ty, ptr,
                                                         ValueRange{offset8});
-            // The ctor shares its word with the unboxed-slot bits, so a load
-            // wider than 16 bits would mix them into the tag.
+            // The constructor index shares its word with the kinds of the fields, so a load wider than 16 bits would
+            // mix them into the tag.
             auto ctorFieldTy = getU16StorageType(ctx);  // u16 ctor, not Char
             auto ctorU16 = LLVM::LoadOp::create(rewriter, loc, ctorFieldTy, ctorPtr);
             auto ctorFromHeap = LLVM::ZExtOp::create(rewriter, loc, i32Ty, ctorU16);
@@ -893,11 +812,9 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         Block *originalOpBlock = op->getBlock();
 
-        // Create merge block with arguments for value-producing cases
         Block *mergeBlock = rewriter.createBlock(parentRegion);
         mergeBlock->moveBefore(currentBlock->getNextNode());
 
-        // If eco.case produces results, add block arguments to merge block
         bool isValueProducing = op.getNumResults() > 0;
         SmallVector<Type> resultTypes;
         if (isValueProducing) {
@@ -921,7 +838,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             caseBlocks.push_back(caseBlock);
         }
 
-        // Move operations after eco.case to merge block
         {
             auto opsToMove = llvm::make_early_inc_range(
                 llvm::make_range(std::next(Block::iterator(op)), originalOpBlock->end()));
@@ -930,7 +846,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // Create CondBranchOp for embedded constant handling
         if (!isI1Scrutinee) {
             rewriter.setInsertionPointToEnd(originalOpBlock);
             cf::CondBranchOp::create(rewriter, loc, isConstant, embConstBlock, embHeapBlock);
@@ -938,8 +853,7 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         rewriter.setInsertionPointToEnd(currentBlock);
 
-        // The default is the last alternative, not the merge block, which
-        // may take arguments.
+        // The default is the last alternative, not the merge block, which may take arguments.
         Block *defaultBlock = caseBlocks.back();
         SmallVector<int32_t> switchCaseValues;
         SmallVector<Block *> switchCaseDests;
@@ -957,14 +871,13 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
         Value originalScrutinee = op->getOperand(0);
 
-        // Terminal as in lowerIntegerOrCharCase.
+        // Terminal as in `lowerIntegerOrCharCase`.
         bool isTerminalCase = mergeBlock->empty();
         if (!isTerminalCase && mergeBlock->getOperations().size() == 1 &&
             isa<ReturnOp>(&mergeBlock->front())) {
             isTerminalCase = true;
         }
 
-        // Inline each alternative region
         for (size_t i = 0; i < alternatives.size(); ++i) {
             Region &altRegion = alternatives[i];
             Block *caseBlock = caseBlocks[i];
@@ -987,8 +900,8 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             rewriter.inlineBlockBefore(&entryBlock, caseBlock, caseBlock->end());
         }
 
-        // Replace uses of original scrutinee in all blocks between case start and merge.
-        // After nested case lowering, alternatives may span multiple blocks.
+        // This loop and the next visit every block from the first alternative's up to the merge block, so they do not
+        // depend on each alternative being one block.
         {
             bool inCaseRegion = false;
             for (Block &block : *parentRegion) {
@@ -1004,9 +917,6 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
             }
         }
 
-        // Fix terminators: handle both eco.return and eco.yield.
-        // After nested case lowering, an alternative may span multiple blocks.
-        // Walk all blocks between case start and merge to find yield/return terminators.
         if (!isTerminalCase || isValueProducing) {
             bool inCaseRegion = false;
             for (Block &block : *parentRegion) {
@@ -1019,11 +929,9 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 
                 Operation *term = block.getTerminator();
                 if (auto yieldOp = dyn_cast<YieldOp>(term)) {
-                    // eco.yield -> cf.branch with yielded values as arguments
                     rewriter.setInsertionPoint(term);
                     SmallVector<Value> branchArgs;
                     for (Value v : yieldOp.getOperands()) {
-                        // Convert type if needed
                         Type converted = getTypeConverter()->convertType(v.getType());
                         if (converted != v.getType()) {
                             v = UnrealizedConversionCastOp::create(rewriter,
@@ -1040,17 +948,14 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
                 }
             }
         }
-        // For terminal cases without results, keep eco.return ops which will be
-        // converted to func.return by the ReturnOpLowering pattern.
 
-        // An empty merge block gets llvm.unreachable as its terminator. No
-        // branch here targets it: the switch default is the last alternative.
+        // An empty merge block still needs a terminator. No branch made here targets it: the switch's default is the
+        // last alternative, and the alternatives of a terminal case without results do not branch to it.
         if (isTerminalCase && !isValueProducing && mergeBlock->empty()) {
             rewriter.setInsertionPointToEnd(mergeBlock);
             LLVM::UnreachableOp::create(rewriter, loc);
         }
 
-        // Replace uses of eco.case results with merge block arguments
         if (isValueProducing) {
             rewriter.replaceOp(op, mergeBlock->getArguments());
         } else {
@@ -1064,27 +969,25 @@ struct CaseOpLowering : public OpConversionPattern<CaseOp> {
 // Joinpoint/Jump lowering with EcoCFContext
 //===----------------------------------------------------------------------===//
 
-// Copies the operations of `sourceBlock` to the rewriter's insertion point,
-// mapping values through `mapping`, which gains the copies' results.
-//
-// An `eco.return` becomes a branch with no operands to `exitBlock`; an
-// `eco.jump` is copied for `JumpOpLowering` to lower; a nested
-// `eco.joinpoint` is lowered at once by `lowerNestedJoinpoint`. The
-// joinpoints it meets are recorded in `cfCtx`. `targetBlock` and
-// `isBodyRegion` are not used.
+/// Copies the operations of `sourceBlock` to the rewriter's insertion point, mapping values through `mapping`, which
+/// gains the copies' results.
+///
+/// An `eco.return` becomes a branch to `exitBlock` and its operands are dropped. An `eco.jump` is copied for
+/// `JumpOpLowering` to lower. An `eco.joinpoint` directly in the block is lowered at once by `lowerNestedJoinpoint`,
+/// which records it in `cfCtx`. `targetBlock` and `isBodyRegion` are not used. `exitBlock` and `typeConverter` must not
+/// be null.
 static void lowerJoinpointRegion(
     Block &sourceBlock, Block *targetBlock, Block *exitBlock,
     IRMapping &mapping, ConversionPatternRewriter &rewriter,
     const TypeConverter *typeConverter, EcoCFContext &cfCtx, bool isBodyRegion);
 
-// Lowers `nestedJP`, met while copying an enclosing joinpoint's region, at
-// the rewriter's insertion block: that block branches to a new continuation
-// block, the body becomes a block taking the body's arguments, and an
-// `eco.return` in either branches to a new exit block, where the insertion
-// point is left. The body block is
-// recorded in `cfCtx`. Values from the enclosing region are taken through
-// `mapping`, which is not changed. `outerExitBlock` is not used, so an
-// `eco.return` in the nested joinpoint branches to its own exit block.
+/// Lowers `nestedJP`, met while copying an enclosing joinpoint's region, at the rewriter's insertion block.
+///
+/// That block branches to a new continuation block, and the body becomes a block that takes the body's arguments and is
+/// recorded in `cfCtx`. An `eco.return` in either region branches to a new exit block, where the insertion point is
+/// left, so that the operations after `nestedJP` are copied there. Values from the enclosing region are taken through
+/// `mapping`, which is not changed. `outerExitBlock` is not used, and `typeConverter` must not be null. As in
+/// `JoinpointOpLowering`, only the first block of each region is copied, and the continuation must not be empty.
 static void lowerNestedJoinpoint(
     JoinpointOp nestedJP, Block *outerExitBlock,
     IRMapping &mapping, ConversionPatternRewriter &rewriter,
@@ -1162,22 +1065,20 @@ static void lowerJoinpointRegion(
     }
 }
 
-/**
- * The pattern that turns `eco.joinpoint` into blocks: the operations after
- * it move to an exit block, the continuation region is copied into a block
- * the joinpoint's block branches to, and the body is copied into a block
- * whose arguments are the body's arguments. An `eco.return` in either
- * region becomes a branch with no operands to the exit block.
- *
- * The body block is recorded in `cfCtx` under the enclosing function and the
- * joinpoint id, before the regions are copied, so that `JumpOpLowering` can
- * find it.
- */
+/// The pattern that turns `eco.joinpoint` into blocks.
+///
+/// The operations after the joinpoint move to an exit block. The continuation region is copied into a block that the
+/// joinpoint's own block branches to, and the body into a block whose arguments are the body's arguments. An
+/// `eco.return` in either region becomes a branch to the exit block, and its operands are dropped. Only the first block
+/// of each region is copied, so a region must not have more than one, and the continuation must not be empty. Nothing
+/// here checks either.
+///
+/// The body's block is recorded in `cfCtx`, for `JumpOpLowering` to find.
 struct JoinpointOpLowering : public OpConversionPattern<JoinpointOp> {
-    // The joinpoint table; must outlive the pattern.
+    /// The joinpoints' body blocks. The table must outlive the pattern.
     EcoCFContext &cfCtx;
 
-    // Creates the pattern; it keeps a reference to `cfCtx`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `cfCtx`. Both must outlive it.
     JoinpointOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                         EcoCFContext &cfCtx)
         : OpConversionPattern(typeConverter, ctx), cfCtx(cfCtx) {}
@@ -1198,7 +1099,6 @@ struct JoinpointOpLowering : public OpConversionPattern<JoinpointOp> {
         Block *exitBlock = rewriter.createBlock(parentRegion);
         exitBlock->moveBefore(currentBlock->getNextNode());
 
-        // Move operations after eco.joinpoint to exit block
         {
             auto opsToMove = llvm::make_early_inc_range(
                 llvm::make_range(std::next(Block::iterator(op)), currentBlock->end()));
@@ -1251,12 +1151,9 @@ struct JoinpointOpLowering : public OpConversionPattern<JoinpointOp> {
 // eco.yield
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that fails the conversion with an error on any `eco.yield` it
- * is asked to convert. `CaseOpLowering` replaces the yields of the cases it
- * lowers itself, so one reaching this pattern belongs to a case nothing
- * lowered.
- */
+/// The pattern that reports an error on any `eco.yield` it is asked to convert. `CaseOpLowering` replaces the yields of
+/// the cases it lowers, so one that reaches this pattern normally belongs to a case that was not lowered, such as one
+/// inside an `scf.if`, `scf.index_switch` or `scf.while`.
 struct YieldOpLowering : public OpConversionPattern<YieldOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -1269,17 +1166,14 @@ struct YieldOpLowering : public OpConversionPattern<YieldOp> {
     }
 };
 
-/**
- * The pattern that turns `eco.jump` into a branch, with the jump's
- * arguments, to the block recorded in `cfCtx` for its target joinpoint in
- * the enclosing function. A jump to an id with no recorded block is an
- * error.
- */
+/// The pattern that turns `eco.jump` into a branch, with the jump's arguments, to the block recorded in `cfCtx` for its
+/// target id. A jump to an id with no recorded block is an error. The functions are `llvm.func` by now, so the lookup
+/// of an enclosing `func.func` finds none, and only the id tells the entries apart.
 struct JumpOpLowering : public OpConversionPattern<JumpOp> {
-    // The joinpoint table; must outlive the pattern.
+    /// The joinpoints' body blocks. The table must outlive the pattern.
     EcoCFContext &cfCtx;
 
-    // Creates the pattern; it keeps a reference to `cfCtx`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `cfCtx`. Both must outlive it.
     JumpOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                    EcoCFContext &cfCtx)
         : OpConversionPattern(typeConverter, ctx), cfCtx(cfCtx) {}
@@ -1327,8 +1221,8 @@ void eco::detail::populateEcoControlFlowPatterns(
     patterns.add<JumpOpLowering>(typeConverter, ctx, cfCtx);
 }
 
-// Depends only on the bytes, so lowerStringCase and preMaterializeStringCases
-// make the same choice for the same pattern.
+// This must stay the same test as `isAsciiLiteral` in EcoToLLVMTypes.cpp. `materializeStringGlobal` chooses the form of
+// a global with that copy, and `lowerStringCase` chooses how to read it with this one.
 static bool isAsciiCasePattern(llvm::StringRef s) {
     for (char c : s)
         if (static_cast<unsigned char>(c) & 0x80) return false;
@@ -1338,71 +1232,17 @@ static bool isAsciiCasePattern(llvm::StringRef s) {
 void eco::detail::preMaterializeStringCases(
     OpBuilder &builder, const EcoRuntime &runtime,
     llvm::ArrayRef<PreMatDemand> demand) {
-    auto *ctx = builder.getContext();
-    auto utf16UnitTy = getU16StorageType(ctx);  // String unit, not Char
-    auto i8Ty = IntegerType::get(ctx, 8);
-    // Ids count from 0 in demand order, so the same module gets the same ids.
-    uint64_t caseCounter = 0;
-    auto visit = [&](CaseOp op) {
-        auto ck = op.getCaseKindAttr();
-        if (!(ck && ck.getValue() == "str")) return;
-        auto pats = op.getStringPatternsAttr();
-        if (!pats) return;
-        uint64_t caseId = caseCounter++;
-        runtime.caseIdForOp[op.getOperation()] = caseId;
-        for (size_t i = 0; i < pats.size(); ++i) {
-            StringRef pattern = cast<StringAttr>(pats[i]).getValue();
-            if (pattern.empty()) continue;  // the Empty constant needs no global
-            llvm::SmallString<48> globalName;
-            {
-                llvm::raw_svector_ostream os(globalName);
-                os << "__eco_str_case_" << caseId << "_" << i;
-            }
-            OpBuilder::InsertionGuard guard(builder);
-            builder.setInsertionPointToStart(runtime.module.getBody());
-
-            if (isAsciiCasePattern(pattern)) {
-                size_t byteLen = pattern.size();
-                auto arrayTy = LLVM::LLVMArrayType::get(i8Ty, byteLen);
-                auto globalOp = LLVM::GlobalOp::create(builder,
-                    op.getLoc(), arrayTy, /*isConstant=*/true,
-                    LLVM::Linkage::Internal, globalName, /*value=*/Attribute{});
-                Block *initBlock =
-                    builder.createBlock(&globalOp.getInitializerRegion());
-                builder.setInsertionPointToStart(initBlock);
-                SmallVector<int8_t> byteValues;
-                for (char c : pattern)
-                    byteValues.push_back(static_cast<int8_t>(c));
-                auto denseAttr = DenseElementsAttr::get(
-                    RankedTensorType::get({static_cast<int64_t>(byteLen)}, i8Ty),
-                    ArrayRef<int8_t>(byteValues));
-                auto initValue = LLVM::ConstantOp::create(builder,
-                    op.getLoc(), arrayTy, denseAttr);
-                LLVM::ReturnOp::create(builder, op.getLoc(), initValue.getResult());
-                continue;
-            }
-
-            std::vector<uint16_t> utf16 = utf8ToUtf16(pattern);
-            size_t length = utf16.size();
-            auto arrayTy = LLVM::LLVMArrayType::get(utf16UnitTy, length);
-            auto globalOp = LLVM::GlobalOp::create(builder,
-                op.getLoc(), arrayTy, /*isConstant=*/true,
-                LLVM::Linkage::Internal, globalName, /*value=*/Attribute{});
-            Block *initBlock =
-                builder.createBlock(&globalOp.getInitializerRegion());
-            builder.setInsertionPointToStart(initBlock);
-            SmallVector<int16_t> charValues;
-            for (uint16_t c : utf16)
-                charValues.push_back(static_cast<int16_t>(c));
-            auto denseAttr = DenseElementsAttr::get(
-                RankedTensorType::get({static_cast<int64_t>(length)}, utf16UnitTy),
-                ArrayRef<int16_t>(charValues));
-            auto initValue =
-                LLVM::ConstantOp::create(builder, op.getLoc(), arrayTy, denseAttr);
-            LLVM::ReturnOp::create(builder, op.getLoc(), initValue.getResult());
-        }
-    };
     for (const PreMatDemand &d : demand)
-        for (Operation *o : d.cases)
-            visit(cast<CaseOp>(o));
+        for (Operation *o : d.cases) {
+            auto op = cast<CaseOp>(o);
+            auto ck = op.getCaseKindAttr();
+            if (!(ck && ck.getValue() == "str")) continue;
+            auto pats = op.getStringPatternsAttr();
+            if (!pats) continue;
+            for (Attribute p : pats) {
+                StringRef pattern = cast<StringAttr>(p).getValue();
+                if (!pattern.empty())  // the Empty constant needs no global
+                    materializeStringGlobal(builder, runtime, pattern);
+            }
+        }
 }

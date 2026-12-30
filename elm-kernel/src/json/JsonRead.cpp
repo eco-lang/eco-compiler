@@ -1,8 +1,8 @@
 //===- JsonRead.cpp - Read-only view of Json.Value heap forms ---------------===//
 //
-// Every walk here holds raw addresses from `Export::toPtr` and `Allocator::resolve` while it reads.
-// They stay valid only because nothing in this file allocates on the Elm heap or calls Elm, so no
-// collection can run in the middle of a walk. A change that allocates must re-derive them.
+// The loops here keep raw addresses into the Elm heap from one step to the next, in a `json::Cursor` or a `Custom`
+// pointer. Nothing they call allocates on the Elm heap or calls Elm, so the addresses stay good. A change that adds a
+// GC point inside a loop would have to root the array and resolve it again afterwards.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,19 +18,20 @@ namespace Elm::Kernel::JsonRead {
 
 namespace {
 
-// Appends the `n` ASCII characters at `s` to `out`, one UTF-16 unit each.
+/// Appends the `n` ASCII characters at `s` to `out`, one UTF-16 unit each. `s` need not end with a null character.
 void appendAscii(std::u16string& out, const char* s, size_t n) {
     for (size_t i = 0; i < n; ++i) out.push_back(static_cast<char16_t>(s[i]));
 }
 
-// Appends to `out` the node `n` as `Array.prototype.join` renders an element, where `depth` is the nesting
-// depth of the array that holds it; an array nested deeper than 256 renders as nothing. A JSON view is read
-// through the Json.Auto mapping's nodes (JsonMapping.hpp), plain forms alike.
+/// Appends to `out` the text that `n` gives as an element of an array, by the rules of `jsToString`.
+///
+/// `depth` is the depth of `n` itself if `n` is an array, and is otherwise not used. An array at a depth above 256
+/// appends nothing. `n` must be current.
 void appendJs(const json::Node& n, std::u16string& out, int depth) {
     switch (n.kind) {
         case json::NodeKind::Null:
         case json::NodeKind::Other:
-            return;   // join renders null as the empty string
+            return;
         case json::NodeKind::Bool:
             if (n.boolean) appendAscii(out, "true", 4);
             else appendAscii(out, "false", 5);
@@ -94,7 +95,8 @@ View view(uint64_t valueBits) {
             v.kind = Kind::Object;
             return v;
         case json::Kind::View:
-            // A JSON view (Json.Auto) is an array or object (HEAP_093); `jsToString` reads its elements.
+            // The tag does not say what JSON the view stands for, so it is read. Anything but an object counts as an
+            // `Array`.
             v.kind = json::nodeOfWord(valueBits).kind == json::NodeKind::Object ? Kind::Object : Kind::Array;
             return v;
         case json::Kind::Null:

@@ -1,7 +1,11 @@
 module HtmlTests exposing (suite)
 
-{-| `Test.Html.Query`, `Test.Html.Selector` and `Test.Html.Event`, passing and failing. The messages are a custom
-type: Int and Float messages abort natively, a known compiler defect logged for after the 0.3.0 series.
+{-| `Test.Html.Query`, `Test.Html.Selector` and `Test.Html.Event`, passing and failing. The kernel
+code behind them has a version for each backend, and each must give the outcomes elm-test-rs gives.
+
+The messages are of a custom type. Int and Float messages are tested by
+`TestHtmlEventPrimitiveMsgTest` in test/elm-explorations.
+
 -}
 
 import Expect
@@ -14,11 +18,16 @@ import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 
 
+{-| The messages of `view`. `Typed` carries the text of the input event.
+-}
 type Msg
     = Clicked
     | Typed String
 
 
+{-| The page under test: three list items, the second of class `picked`, a button, an input, and a
+span whose text has characters that HTML escapes.
+-}
 view : Html Msg
 view =
     div [ id "root", class "page" ]
@@ -29,6 +38,8 @@ view =
         ]
 
 
+{-| Queries, selectors and simulated events on `view`. Three query tests and two event tests fail.
+-}
 suite : Test
 suite =
     describe "Html"

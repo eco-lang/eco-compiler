@@ -3,8 +3,7 @@ module TestLogic.Monomorphize.MonoCtorLayoutIntegrity exposing (expectMonoCtorLa
 {-| Checks the constructor shapes of a monomorphized graph against the custom
 types they come from and against the constructor nodes that use them, so that
 a shape list missing a constructor, or a constructor node whose shape is not
-the one listed for its own type, fails a test. The violation messages call
-this invariant MONO\_013.
+the one listed for its own type, fails a test.
 
 A _constructor shape_ (`Mono.CtorShape`) is a constructor's name, its tag, and
 the types of its fields after monomorphization; the graph's `ctorShapes`
@@ -16,9 +15,9 @@ the constructor, gives the heap object the wrong layout.
 
 The fixture is whatever source module the caller passes.
 `expectMonoCtorLayoutIntegrity` runs it through `TestPipeline.runToMono`,
-the production pipeline (see that function's docstring), and fails with its message if `runToMono` returns an error.
-Otherwise it applies two checks to the resulting graph and fails with every
-violation found:
+the production pipeline (see that function's docstring), and fails with its
+message if `runToMono` returns an error. Otherwise it applies two checks to the
+resulting graph and fails with every violation found:
 
   - Every key of `ctorShapes` is a custom type whose declaration the global
     type environment holds, and the shapes listed under it are its
@@ -26,8 +25,9 @@ violation found:
     types as the constructor has arguments, and with distinct tags.
   - Every `MonoCtor` node's shape is listed under the custom type it
     constructs, which is the node's `MonoType`: some shape there has the
-    node's name and tag, and field types equal, ignoring lambda-set
-    annotations, to the node shape's.
+    node's name and tag, and as many field types, each with the same layout key
+    as the node shape's (`Mono.eqKeyLayout`, which ignores lambda-set
+    annotations).
 
 Among what is not tested: the heap layout itself, which
 `Types.computeCtorLayout` derives from a shape by construction (one field per
@@ -197,9 +197,9 @@ distinctInts =
 
 
 {-| Returns a violation for each `MonoCtor` node in `nodes` whose shape is not
-listed, with equal field types, under the custom type it constructs (its
-`MonoType`), naming the node as `SpecId` and its position in `nodes`. Empty
-slots and other kinds of node are skipped.
+listed, with field types of the same layout keys, under the custom type it
+constructs (its `MonoType`), naming the node as `SpecId` and its position in
+`nodes`. Empty slots and other kinds of node are skipped.
 -}
 checkCtorNodesUseTheirShapes :
     Mono.LayoutMap (List Mono.CtorShape)

@@ -1,28 +1,35 @@
 //===- JsArrayExports.cpp - C-linkage exports for JsArray module -----------===//
 //
-// The `JsArray` kernel entry points, and the `elm_array_*` functions that serve the `eco.array.*`
-// operations.
+// elm/core's `Array` is a tree of flat arrays, which it handles through the kernel module `JsArray`. This file
+// defines that module's functions for native code, and the `elm_array_*` helpers, most of which they call.
+// `KernelExports.h` declares them all and says what each one does and what its suffixes mean. The compiler can
+// replace a call of most of these functions with inline code that does not come here, so a change of behaviour here
+// may need the same change there.
 //
-// An unsuffixed entry point takes every argument as an `HPtr` word, Int arguments (an index, a length, a
-// count) included: those arrive as boxed `ElmInt`s and are unboxed here. The `_Int`, `_Float` and `_Char`
-// variants and the `elm_array_*` functions take those arguments raw instead. `length` returns a raw
-// `int64_t`.
+// Elm values do not change, so a function that alters an array fills in a new one. Most of the code follows from two
+// rules about that.
 //
-// An allocation is a GC point and may move any heap object, so an argument that is used after one is
-// first copied into a rooted local, and raw pointers are resolved again after it. The higher-order
-// operations (`initialize`, `map`, `indexedMap`, `foldl`, `foldr`) call an Elm closure per element, and
-// any such call may collect. The array that `initialize`, `map` and `indexedMap` fill is made a builder
-// for the loop, which keeps it young while it is written into; the runtime's `alloc::BuilderGuard` states the rule.
+// The first rule is about the collector. An allocation is a GC point, as is a call of an Elm closure, and either may
+// move the arrays and the closure being worked on. So a heap word that is needed after one is first copied into a
+// rooted local, and raw addresses are taken again from the root afterwards. A copying function allocates once and
+// then fills the new array with no GC point in between. The loops of `initialize`, `map` and `indexedMap` call a
+// closure for each element, so the array they fill is a builder until they are done, which allows writes to it after
+// a collection (`HeapHelpers.hpp`).
 //
-// Every element of an array has the array's one slot kind, and code compiled for an `Array Int`, `Array
-// Float` or `Array Char` reads and writes the elements raw (kind 1, 2 or 3). So `map`, `initialize`,
-// `indexedMap` and `initializeFromList` have variants that store every element in the kind of the call
-// site's element type, which the compiler selects by the result's element type: `map_Int`, `map_Float`,
-// `map_Char`, and `initialize_Int_Int` and so on, whose first `_Int` names the raw Int parameters and the
-// second the element. They ask each closure call for its result in that kind, so the result of a closure
-// that returns its value boxed (a kernel such as `Debug.log "x"` used as a function value) is unboxed.
-// The other forms store each closure result in the closure's own result kind; the compiler uses them
-// where the element type is boxed or not known.
+// The second rule is about element kinds. An array records one slot kind for all its elements: 0 boxed, 1 raw Int, 2
+// raw Float, 3 raw Char. Code compiled for an array of Ints, Floats or Chars reads them raw, so an array that holds
+// elements of such a type must have its kind. An empty array has no kind yet, whatever its header says, and the first
+// element stored decides it. A boxed Int, Float or Char that is stored gives its raw value.
+//
+// For the results of closures it matters which form is called. A variant whose suffix names the element type, such as
+// `map_Int` or `initialize_Int_Float`, asks each call for a result in that kind, and a closure that returns it boxed
+// is a defect that aborts the process. The other forms take each result in the closure's own result kind, or boxed if
+// it is a partial application, and unbox a boxed Int, Float or Char when they store it in an array. For
+// `initialize`, `map` and `indexedMap`, the compiler uses these forms only where it does not know the elements of the
+// new array to be Ints, Floats or Chars.
+//
+// The unsuffixed `push`, `slice` and `appendN` do the same work as `elm_array_push_box`, `elm_array_slice` and
+// `elm_array_append_n`, in separate code. A change to one of a pair must be made in the other.
 //
 //===----------------------------------------------------------------------===//
 
@@ -41,11 +48,11 @@ using namespace Elm::Kernel;
 namespace {
 
 //===----------------------------------------------------------------------===//
-// Helpers for unboxing primitive HPtr params
+// Boxed Int arguments, and indices
 //===----------------------------------------------------------------------===//
 
-// Returns the value of the boxed Int that `val` names, which must be a heap `ElmInt`. Nothing checks the
-// object's tag, and the assertion catches only a null result from `Export::toPtr`.
+/// Returns the value of the boxed Int that `val` refers to, which must be an `ElmInt`. The type is not checked. An
+/// embedded constant, which has no object, is caught by an assertion.
 static int64_t unboxInt(HPtr val) {
     void* ptr = Export::toPtr(val.toBits());
     assert(ptr && "unboxInt: expected ElmInt HPointer, got embedded constant");
@@ -53,34 +60,34 @@ static int64_t unboxInt(HPtr val) {
     return obj->value;
 }
 
-// Returns whether `idx` is an index of an array of length `len`. The whole 64-bit index is compared, so
-// an index such as 2^32 + 1 is out of range, not taken for 1.
+/// Returns whether `idx` is an index of an array of length `len`. All 64 bits of `idx` count, so 2^32 + 1 is not
+/// taken for 1.
 static inline bool inRange(int64_t idx, uint32_t len) {
     return idx >= 0 && static_cast<uint64_t>(idx) < len;
 }
 
 //===----------------------------------------------------------------------===//
-// Closure-calling helpers.
+// Calls of Elm closures
 //
-// A kernel cannot tell how many arguments a closure it is given takes at a time: the closure may take
-// them all at once, or be curried, or be partially applied. Every call therefore goes through
-// `eco_apply_closure_eval`, which reads the closure at run time and applies the arguments whatever its
-// arity.
+// A closure may take its arguments all at once or in stages, and may have some already. There are two ways to call
+// one. `Elm::DirectCall` checks the closure once and then calls it cheaply for each element, but only if the arguments
+// exactly fill the closure and it meets the other conditions of that class. Otherwise the functions below go through
+// `eco_apply_closure_eval`, which checks the closure on each call and accepts any number of arguments.
+//
+// If the arguments exactly fill the closure, neither way boxes an argument that the closure takes raw or a result that
+// it returns raw. In the general way an `EvalParamLayout` tells the runtime the slot kind of each argument, and the
+// caller names the kind in which it wants the result. Except in a fold, that kind comes from a parameter called
+// `wantedKind`: the slot kind of the elements to be stored, or `JsArray::kKeepElementKind` for the kind that
+// `readClosureResultKind` gives.
 //===----------------------------------------------------------------------===//
 
-// Each call passes an `EvalParamLayout` giving the slot kind of each argument, so a raw Int index is
-// passed without being boxed. Each call also asks for the result in a slot kind, `wantedKind`: the kind
-// of the element type the caller stores the results as (1 Int, 2 Float, 3 Char), or
-// `JsArray::kKeepElementKind` for the closure's own result kind, so that a closure that returns an Int,
-// Float or Char hands back the raw value and nothing is boxed. The runtime unboxes a boxed result into a
-// wanted primitive kind.
-
-// Returns the slot kind (0 boxed, 1 Int, 2 Float, 3 Char) in which the closure `closureHP` names returns
-// the result of a call with `nArgs` more arguments. That is the closure's own result kind when the call
-// saturates it, and boxed when it does not: an under-saturated call returns a partial application, a
-// function value (a closure's stage can take more parameters than the element type's arrow, as
-// `Array.initialize n (\i -> \x -> x + i)` merges into one two-parameter lambda). `closureHP` must name a
-// heap closure.
+/// Returns the slot kind in which a call of the closure `closureHP` with `nArgs` more arguments gives its result.
+///
+/// If the arguments fill the closure, this is the closure's own result kind. That also holds for more arguments than
+/// the closure has room for: it then returns a function, so its own kind is boxed. If the arguments do not fill the
+/// closure, the result is a partial application, which is boxed. That happens when a closure takes more parameters at
+/// once than its caller supplies: in `Array.initialize n (\i -> \x -> x + i)` the lambda may be compiled as one
+/// function of two parameters. `closureHP` must refer to a closure object.
 static uint8_t readClosureResultKind(HPointer closureHP, uint32_t nArgs) {
     auto* cl = static_cast<Elm::Closure*>(
         Elm::Allocator::resolveFast(closureHP));
@@ -88,28 +95,29 @@ static uint8_t readClosureResultKind(HPointer closureHP, uint32_t nArgs) {
     return static_cast<uint8_t>(cl->result_kind);
 }
 
-// Returns the slot kind to ask the closure `closureHP` names for the result of a call with `nArgs`
-// arguments in: `wantedKind` itself when it is a kind, and the closure's own result kind for that call
-// (`readClosureResultKind`) for `JsArray::kKeepElementKind`.
+/// Returns the slot kind to ask for when calling the closure `closureHP` with `nArgs` arguments: `wantedKind`, or for
+/// `JsArray::kKeepElementKind` the kind that `readClosureResultKind` gives.
 static uint8_t callResultKind(HPointer closureHP, int wantedKind, uint32_t nArgs) {
     return wantedKind == JsArray::kKeepElementKind ? readClosureResultKind(closureHP, nArgs)
                                                    : static_cast<uint8_t>(wantedKind);
 }
 
-// A closure's result as `eco_apply_closure_eval` writes it, read through the member that matches the
-// result kind: `p` for 0, `i` for 1, `f` for 2, `c` for 3.
+/// The result of a closure call, as `eco_apply_closure_eval` writes it. The result's slot kind, kept separately, says
+/// which member to read: `p` for 0, `i` for 1, `f` for 2 and `c` for 3. Bits outside that member are left over from
+/// earlier results.
 union ResultSlot {
     int64_t  i;
     double   f;
-    uint32_t c;   // Char: a code point (the eval buffer's Char slot is 32-bit)
+    uint32_t c;   ///< A code point. The runtime writes only these 32 bits.
     Elm::HPtr p;
     uint64_t bits;
 };
 
-// Applies the closure `closureHP` names to the raw Int `index`, writes the result, asked for as
-// `callResultKind` gives, to `*slot`, and returns the result's kind, which says which member of `*slot`
-// holds it. The call may collect, and `closureHP` is a copy, so a caller that uses the closure afterwards
-// must keep its own HPointer rooted.
+/// Calls the closure `closureHP` with the raw Int `index`, writes the result to `*slot`, and returns the result's
+/// slot kind, which is the one `callResultKind` gives for `wantedKind`.
+///
+/// If that kind is 1 to 3 and the closure returns its result boxed, the process aborts. A GC point. `closureHP` is a
+/// copy, so a caller that needs the closure afterwards must keep its own `HPointer` rooted.
 static uint8_t callUnaryInitClosureTyped(HPointer closureHP,
                                           int64_t index,
                                           ResultSlot* slot,
@@ -123,10 +131,11 @@ static uint8_t callUnaryInitClosureTyped(HPointer closureHP,
     return resultKind;
 }
 
-// Appends the closure result in `slot`, of kind `result_kind` (any kind above 2 is taken as Char), to the
-// array object `arrObj`, keeping HEAP_046: the first result binds the array's kind, a boxed Int, Float or
-// Char binding its primitive kind, and later results are converted to it (`alloc::arrayPushConverted`).
-// The array must have room: a push into a full array is ignored. Does not allocate.
+/// Appends the closure result in `slot`, whose slot kind is `result_kind`, to the array object `arrObj`.
+///
+/// The first element sets the array's kind, and later ones are converted to it. A boxed Int, Float or Char is stored
+/// raw (`alloc::arrayPushConverted`). The array must have room, or the result is dropped, and must be a builder or
+/// not yet have survived a collection. Does not allocate.
 static void pushTypedResult(void* arrObj, const ResultSlot& slot,
                             uint8_t result_kind) {
     Unboxable u;
@@ -150,10 +159,12 @@ static void pushTypedResult(void* arrObj, const ResultSlot& slot,
     }
 }
 
-// Applies the closure `closureHP` names to the raw Int `index` and the element `elem`, held in slot kind
-// `elemKind` (0 an encoded HPointer, 1 to 3 the raw bits of an Int, Float or Char; the runtime boxes or
-// unboxes it to the kind the closure expects, REP_CLOSURE_002), and writes and returns the result as
-// `callUnaryInitClosureTyped` does.
+/// Calls the closure `closureHP` with the raw Int `index` and the element `elem`, and otherwise does what
+/// `callUnaryInitClosureTyped` does.
+///
+/// `elemKind` is the slot kind of `elem`: 0 for an encoded `HPointer`, 1 to 3 for the raw bits of an Int, Float or
+/// Char. If the closure takes the element in another form, the runtime boxes or unboxes it. Boxing aborts the process
+/// unless boxes are allowed (`BoxPolicy.hpp`).
 static uint8_t callBinaryIndexMapClosureTyped(HPointer closureHP,
                                               int64_t index, uint64_t elem, uint8_t elemKind,
                                               ResultSlot* slot,
@@ -167,10 +178,11 @@ static uint8_t callBinaryIndexMapClosureTyped(HPointer closureHP,
     return resultKind;
 }
 
-// Applies the closure `closureHP` names to the element `elem` and the accumulator `acc`, and writes and
-// returns the result as `callUnaryInitClosureTyped` does. `elemKind` and `accKind` are the slot kinds
-// `elem` and `acc` are held in: 0 for an encoded HPointer, 1 to 3 for the raw bits of an Int, Float or
-// Char. The runtime boxes or unboxes each if the closure expects it in another kind.
+/// Calls the closure `closureHP` with the element `elem` and the accumulator `acc`, writes the result to `*slot`, and
+/// returns the result's slot kind, which is the one `readClosureResultKind` gives.
+///
+/// `elemKind` and `accKind` are the slot kinds of `elem` and `acc`, with the meaning and the conversions that
+/// `elemKind` has in `callBinaryIndexMapClosureTyped`. A GC point. The caller must root what it needs afterwards.
 static uint8_t callBinaryFoldClosureTyped(HPointer closureHP,
                                           uint64_t elem, uint8_t elemKind,
                                           uint64_t acc, uint8_t accKind,
@@ -184,8 +196,8 @@ static uint8_t callBinaryFoldClosureTyped(HPointer closureHP,
     return resultKind;
 }
 
-// Applies the closure `closureHP` names to the element `elem`, held in slot kind `elemKind` as for
-// `callBinaryIndexMapClosureTyped`, and writes and returns the result as `callUnaryInitClosureTyped` does.
+/// Calls the closure `closureHP` with the element `elem`, whose slot kind is `elemKind` as in
+/// `callBinaryIndexMapClosureTyped`, and otherwise does what `callUnaryInitClosureTyped` does.
 static uint8_t callUnaryMapClosureTyped(HPointer closureHP, uint64_t elem, uint8_t elemKind,
                                         ResultSlot* slot, int wantedKind) {
     uint8_t resultKind = callResultKind(closureHP, wantedKind, 1);
@@ -197,11 +209,12 @@ static uint8_t callUnaryMapClosureTyped(HPointer closureHP, uint64_t elem, uint8
     return resultKind;
 }
 
-// The DirectCall fast path of initialize, map and indexedMap (DirectCall.hpp): one closure called once
-// per element, with its kinds read once. Returns whether the results of `dc` can be stored as
-// `wantedKind` asks, and the kind each is stored in, in `storeKind`: the closure's own result kind
-// for `JsArray::kKeepElementKind`, otherwise `wantedKind`, from a result in that kind or boxed (a
-// defect, which `directResultToSlot` aborts on). Any other combination takes the general path.
+/// Returns whether `initialize`, `map` or `indexedMap` can store the results of `dc` as `wantedKind` asks, and if so
+/// writes the slot kind to store them in to `storeKind`. `dc.ok()` must be true.
+///
+/// For `JsArray::kKeepElementKind` that is the closure's own result kind. Otherwise it is `wantedKind`, and the
+/// closure must return that kind or a boxed value. A boxed value is a defect, which `directResultToSlot` reports. If
+/// the result is false, `storeKind` is not written and the caller uses `eco_apply_closure_eval`.
 static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t& storeKind) {
     const uint32_t rk = dc.resultKind();
     if (wantedKind == JsArray::kKeepElementKind) {
@@ -215,9 +228,11 @@ static bool directResultFits(const Elm::DirectCall& dc, int wantedKind, uint8_t&
     return false;
 }
 
-// Writes the result word `word` of a DirectCall whose result kind is `rk` to `*slot` in kind
-// `storeKind` (`directResultFits`). A boxed result where `storeKind` is a primitive is a defect: a
-// closure has the kinds of its Elm type (REP_CLOSURE_003).
+/// Writes `word`, a result of a `DirectCall` whose result kind is `rk`, to `*slot` in the slot kind `storeKind`, both
+/// as `directResultFits` accepted them.
+///
+/// Aborts the process, in every build, if `rk` is boxed and `storeKind` is not: a closure whose Elm type returns an
+/// Int, Float or Char must return it raw.
 static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uint8_t storeKind) {
     if (rk == 0 && storeKind != 0) canonicalKindDefect("a closure returned an Int, Float or Char boxed", "JsArray");
     switch (storeKind) {
@@ -228,9 +243,13 @@ static void directResultToSlot(ResultSlot* slot, uint64_t word, uint32_t rk, uin
     }
 }
 
-// Returns element `i` of the array `srcHP` names, of kind `srcKind`, as a call argument of kind
-// `argKind` (`srcKind` itself, or 0): raw for a primitive array passed raw, an encoded HPointer for a
-// boxed array, or a primitive element boxed (which allocates; the array is re-read through `srcHP`).
+/// Returns element `i` of the array `srcHP`, whose slot kind is `srcKind`, as an argument word for
+/// `DirectCall::call`.
+///
+/// `argKind`, the kind the closure takes, must be `srcKind` or 0. The word is an encoded `HPointer` if `argKind` is
+/// 0, and otherwise the raw value, with the upper 32 bits of a Char 0. Only a raw element for a boxed argument
+/// allocates. It must be boxed, which is a GC point and aborts the process unless boxes are allowed
+/// (`BoxPolicy.hpp`).
 static uint64_t directElementArg(HPointer srcHP, uint32_t i, uint32_t srcKind, uint32_t argKind) {
     Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[i];
     if (srcKind == 0) return Export::encode(u.p);
@@ -239,21 +258,23 @@ static uint64_t directElementArg(HPointer srcHP, uint32_t i, uint32_t srcKind, u
 }
 
 //===----------------------------------------------------------------------===//
-// The loops of initialize, map and indexedMap, shared by their forms. `wantedKind` is the slot kind every
-// result is stored in, or `JsArray::kKeepElementKind` for each closure result's own kind (see the
-// closure-calling helpers above).
+// The loops of `initialize`, `map` and `indexedMap`, shared by all forms of those functions
 //===----------------------------------------------------------------------===//
 
-// The array [f(offset), f(offset + 1), ..., f(offset + size - 1)], where `closure` is f.
+/// Returns the array of the results of calling `closure` with `offset`, `offset + 1` and so on, `size` calls in
+/// order.
+///
+/// `size` must not be negative. `wantedKind` is 1, 2 or 3 to have every result stored raw in that kind, or
+/// `JsArray::kKeepElementKind`. A GC point.
 static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wantedKind) {
-    // The `closure` argument is not rooted, so it is decoded into a rooted local before
-    // `allocArrayBuilder` can move the closure, and encoded again from that local at each call.
+    // `allocArrayBuilder` can move the closure, and the `closure` argument is not a root, so only `closureHP` is used
+    // from here on.
     HPointer closureHP = Export::decode(closure.toBits());
     HPointer arr = alloc::listNil();
     StackRootGuard loopRoots(&arr, &closureHP);
 
-    // The result is a builder until `clear`. Otherwise a collection inside a closure call could promote
-    // the half-built array, and the next write would store a young HPointer in an old object.
+    // The result is a builder until `clear`. Otherwise a collection during a closure call could promote the
+    // unfinished array, and the next push would write a young reference into an old object.
     arr = alloc::allocArrayBuilder(static_cast<size_t>(size));
     alloc::BuilderGuard builderGuard(&arr);
 
@@ -280,8 +301,11 @@ static HPtr initializeImpl(int64_t size, int64_t offset, HPtr closure, int wante
     return HPtr::fromBits(Export::encode(arr));
 }
 
-// The array of the results of `closure` applied to each element of `array`, in order. With `indexed`, the
-// closure is also given the element's index plus `offset` as its first argument (indexedMap).
+/// Returns the array of the results of calling `closure` with each element of `array`, in order. If `indexed` is
+/// true, the closure takes the element's index plus `offset` as an argument before the element; otherwise `offset` is
+/// ignored.
+///
+/// `wantedKind` is as for `initializeImpl`. A GC point.
 static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int wantedKind) {
     HPointer srcHP = Export::decode(array.toBits());
     HPointer closureHP = Export::decode(closure.toBits());
@@ -298,21 +322,19 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
     HPointer arr;
     {
         StackRootGuard guard(&srcHP, &closureHP);
-        // The result is a builder until `clear`. Otherwise a collection inside a closure call could
-        // promote the half-built array, and the next write would store a young HPointer in an old object.
+        // A builder until `clear`, for the reason given in `initializeImpl`.
         arr = alloc::allocArrayBuilder(len);
     }
 
-    // Root source, destination, and closure across every iteration. The closure may move between calls;
-    // without rooting it here, the next call would see a stale HPointer pointing at a Tag_Forward (or
-    // freed) cell.
+    // The closure is rooted as well as the arrays, because each call reads it again and an earlier call may have
+    // moved it.
     StackRootGuard loopRoots(&srcHP, &arr, &closureHP);
     alloc::BuilderGuard builderGuard(&arr);
     ResultSlot slot{};
     bool direct = false;
     {
-        // The element goes in the array's own kind, or boxed when the closure takes it boxed; the
-        // index, for indexedMap, as a raw Int.
+        // `DirectCall` converts nothing, so the closure must take the index raw, and the element in the array's kind
+        // or boxed.
         Elm::DirectCall dc(&closureHP, indexed ? 2 : 1);
         const uint32_t ek = dc.ok() ? dc.argKind(indexed ? 1 : 0) : 0;
         uint8_t storeKind;
@@ -329,8 +351,7 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
     }
     for (uint32_t i = 0; !direct && i < len; i++) {
         ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
-        // The element is passed in the array's kind: a raw Int, Float or Char is boxed by the runtime only
-        // if the closure takes it boxed (REP_CLOSURE_002).
+        // The element goes in the array's kind. The runtime converts it if the closure takes another.
         uint64_t elem = (srcKind != 0) ? static_cast<uint64_t>(src->elements[i].i)
                                        : Export::encode(src->elements[i].p);
         uint8_t ek = static_cast<uint8_t>(srcKind);
@@ -344,10 +365,11 @@ static HPtr mapImpl(HPtr closure, HPtr array, bool indexed, int64_t offset, int 
     return HPtr::fromBits(Export::encode(arr));
 }
 
-// Returns a copy of `array` with room for one more element, with its length already counting that
-// element and with the source's kind. Stores the source's length and kind in `outSrcLen` and
-// `outSrcKind`. The last slot is not written: the caller must write it, at index `outSrcLen`, before the
-// next allocation. A GC point.
+/// Returns a copy of `array` that is one element longer and has the same slot kind. Writes the length of `array` to
+/// `outSrcLen` and its slot kind to `outSrcKind`.
+///
+/// The last element, at index `outSrcLen`, is not initialised. The caller must write it before the next GC point, and
+/// set the slot kind if the new element decides it. A GC point. The result is not rooted.
 static HPointer copyAndExtendForPush(HPtr array, uint32_t &outSrcLen,
                                      uint32_t &outSrcKind) {
     HPointer srcHP = Export::decode(array.toBits());
@@ -380,11 +402,11 @@ static HPointer copyAndExtendForPush(HPtr array, uint32_t &outSrcLen,
     return result;
 }
 
-// Returns a copy of `array`, with the same length and kind, and stores that length and kind in `outLen`
-// and `outKind`. The caller may then overwrite one element. A GC point.
+/// Returns a copy of `array` with the same length and slot kind, and writes those to `outLen` and `outKind`.
+///
+/// The caller may overwrite elements of the copy until the next GC point. A GC point. The result is not rooted.
 static HPointer copyForUnsafeSet(HPtr array, uint32_t &outLen, uint32_t &outKind) {
-    // The `array` word is not rooted, so it is decoded into a rooted local before `allocArray` can move
-    // the array.
+    // `allocArray` can move the array, and the `array` argument is not a root.
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
 
@@ -408,14 +430,12 @@ static HPointer copyForUnsafeSet(HPtr array, uint32_t &outLen, uint32_t &outKind
     return result;
 }
 
-// Makes the copy `dst`, whose first `len` slots were copied from an array of kind `kind`, an array of the
-// primitive kind `wanted` (1 Int, 2 Float, 3 Char), before a raw `wanted` value is written into it:
-//   - an empty source has no kind yet, so `wanted` binds it;
-//   - a boxed (kind 0) source cannot hold values of the wanted type under HEAP_046 (every producer binds a
-//     primitive array to its primitive kind); were it to, they would be boxed values, converted in place
-//     defensively;
-//   - any other kind would be a type error, which is asserted.
-// Does not allocate, so a caller may run it between the copy and its own last write.
+/// Gives `dst` the slot kind `wanted`, which is 1 (Int), 2 (Float) or 3 (Char), so that a raw value of that kind can
+/// be written into it. `dst` must be a new copy, whose first `len` elements came from an array of slot kind `kind`.
+///
+/// If `len` is 0 the copied kind means nothing and is replaced. If `kind` is 0, every copied element must be a boxed
+/// value of the wanted type, and is unboxed in place. An array should never hold such values, so that case is only a
+/// safeguard. Any other mismatch would be a type error, and an assertion catches it. Does not allocate.
 static void bindPrimitiveKind(ElmArray* dst, uint32_t len, uint32_t kind, uint32_t wanted) {
     if (kind == wanted) return;
     if (len != 0) {
@@ -426,10 +446,12 @@ static void bindPrimitiveKind(ElmArray* dst, uint32_t len, uint32_t kind, uint32
     dst->header.unboxed = wanted;
 }
 
-// Returns a new array, the copy of `array` with its slot `skip` left out (when `skip` is an index of it)
-// and `extra` free slots added at the end, and stores the source length in `outLen` and its kind in
-// `outKind`. The copy's `length` is the number of slots copied; the caller fills the extra ones. A GC
-// point, so the caller roots whatever it uses afterwards.
+/// Returns a copy of `array` without the element at index `skip`, with room for `extra` more elements at the end.
+/// Writes the length of `array` to `outLen` and its slot kind, which the copy shares, to `outKind`.
+///
+/// If `skip` is not an index of `array`, nothing is left out. The length of the copy counts only the elements copied,
+/// so a caller that fills the extra room must raise it, and must do both before the next GC point. A GC point. The
+/// result is not rooted.
 HPointer copySkipping(HPtr array, int64_t skip, uint32_t extra, uint32_t& outLen, uint32_t& outKind) {
     HPointer srcHP = Export::decode(array.toBits());
     StackRootGuard guard(&srcHP);
@@ -465,8 +487,6 @@ HPtr Elm_Kernel_JsArray_empty() {
     return HPtr::fromBits(Export::encode(arr));
 }
 
-// The boxed root takes the value boxed. A boxed Int, Float or Char gives an array of that primitive kind,
-// stored unboxed (HEAP_046); any other value a boxed array.
 HPtr Elm_Kernel_JsArray_singleton(HPtr value) {
     return elm_array_singleton_box(value);
 }
@@ -481,14 +501,10 @@ HPtr Elm_Kernel_JsArray_unsafeGet(HPtr index_val, HPtr array) {
     return Elm_Kernel_JsArray_unsafeGet_Int(unboxInt(index_val), array);
 }
 
-// The boxed root takes the index and the value boxed. The value is stored in the array's kind: unboxed
-// into a primitive array, as the pointer itself into a boxed one. An index outside the array leaves the
-// copy as it was.
 HPtr Elm_Kernel_JsArray_unsafeSet(HPtr index_val, HPtr value, HPtr array) {
     int64_t idx = unboxInt(index_val);
 
-    // `valHP` is rooted across the allocation in `copyForUnsafeSet`: a by-value HPtr would be stale
-    // after the GC the allocation may trigger.
+    // The copy may collect, so the value is rooted across it.
     HPointer valHP = Export::decode(value.toBits());
     StackRootGuard guard(&valHP);
 
@@ -509,19 +525,16 @@ HPtr Elm_Kernel_JsArray_unsafeSet(HPtr index_val, HPtr value, HPtr array) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// The boxed root takes the value boxed. Into a primitive (kind 1 to 3) array the value is unboxed in the
-// array's kind; into a boxed array, or an empty one (whose kind is not bound yet), it is stored boxed.
 HPtr Elm_Kernel_JsArray_push(HPtr value, HPtr array) {
 
-    // `valHP` is rooted across the allocation in `copyAndExtendForPush`.
+    // The copy may collect, so the value is rooted across it.
     HPointer valHP = Export::decode(value.toBits());
     StackRootGuard guard(&valHP);
 
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
     ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
-    // HEAP_046: onto an empty array the value binds the kind (a boxed Int, Float or Char its primitive
-    // kind); onto a nonempty one it is converted to the array's kind.
+    // The first element of an array decides its kind. A later one takes the kind the array has.
     Unboxable v = alloc::boxed(valHP);
     u8 k = (len == 0) ? alloc::arrayKindOf(v, 0) : static_cast<u8>(kind);
     dst->elements[len] = alloc::convertToKind(v, 0, k);
@@ -589,8 +602,7 @@ HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
 
     uint32_t destLen = destArr->length;
     uint32_t srcLen = srcArr->length;
-    // Elm semantics: appendN n dest source means cap total at n.
-    // Copy min(n - destLen, srcLen) from source, or 0 if destLen >= n.
+    // Elements are taken from `source` only until the result has `n`, so `n` is not the number to take from `source`.
     uint32_t available = (destLen < n) ? (n - destLen) : 0u;
     uint32_t toCopy = (available < srcLen) ? available : srcLen;
     uint32_t newLen = destLen + toCopy;
@@ -607,10 +619,8 @@ HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
         resultArr->elements[destLen + i] = srcArr->elements[i];
     }
     resultArr->length = newLen;
-    // Pick the result kind from whichever operand has elements. If dest is
-    // empty, inherit src's kind (otherwise the copied elements silently
-    // become the wrong kind — e.g. unboxed Ints copied into a kind-0 result).
-    // Conversely, if src contributed zero elements keep dest's kind.
+    // The kind comes from an array that gives elements to the result. The recorded kind of an empty array means
+    // nothing, and with it raw Ints could end up in an array marked boxed.
     uint32_t destKind = destArr->header.unboxed & 0x3;
     uint32_t srcKind = srcArr->header.unboxed & 0x3;
     uint32_t resultKind;
@@ -619,7 +629,6 @@ HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
     } else if (toCopy == 0) {
         resultKind = destKind;
     } else {
-        // Both contribute elements; they must agree on kind.
         assert(destKind == srcKind &&
                "JsArray.appendN: dest and src kinds disagree");
         resultKind = destKind;
@@ -637,11 +646,9 @@ HPtr Elm_Kernel_JsArray_appendN(HPtr n_val, HPtr dest, HPtr source) {
 }
 
 //===----------------------------------------------------------------------===//
-// Higher-order functions (implemented with closure calling)
+// `initializeFromList`, and the functions that call a closure for each element
 //===----------------------------------------------------------------------===//
 
-// The boxed roots store each closure result in the closure's own result kind; the `_Int`, `_Float` and
-// `_Char` element variants are below.
 HPtr Elm_Kernel_JsArray_initialize(HPtr size_val, HPtr offset_val, HPtr closure) {
     return initializeImpl(unboxInt(size_val), unboxInt(offset_val), closure, JsArray::kKeepElementKind);
 }
@@ -660,14 +667,13 @@ HPtr Elm_Kernel_JsArray_indexedMap(HPtr closure, HPtr offset_val, HPtr array) {
     return mapImpl(closure, array, /*indexed=*/true, unboxInt(offset_val), JsArray::kKeepElementKind);
 }
 
-// Folds `closure` over the elements of `array`, starting from the boxed accumulator `acc`, and returns
-// the final accumulator boxed. With `forward` the elements are taken first to last (foldl), otherwise
-// last to first (foldr). An empty array gives `acc` itself.
-//
-// Each element is passed in the array's kind (raw for an Int, Float or Char array; the runtime boxes it
-// only for a closure that takes it boxed). The accumulator is passed to each call in the kind the
-// previous call returned it in, so a closure that returns a raw Int, Float or Char has its accumulator boxed once, at
-// the end, and not at every step.
+/// Returns the result of folding `closure` over the elements of `array`, starting from the accumulator `acc`. The
+/// order is first to last if `forward` is true, and last to first otherwise.
+///
+/// `acc` is boxed, and so is the result. In between, each call gets the accumulator in the slot kind of the previous
+/// call's result. If two arguments exactly fill `closure`, and it takes and returns the accumulator raw, the
+/// accumulator is boxed at most once, at the end. That box aborts the process unless boxes are allowed
+/// (`BoxPolicy.hpp`). A GC point.
 static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
     auto& allocator = Allocator::instance();
     HPointer srcHP = Export::decode(array.toBits());
@@ -683,9 +689,8 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
         srcKind = src0->header.unboxed & 0x3;
     }
 
-    // The fast path: a step whose element slot takes the array's own kind, or boxed, and whose
-    // accumulator slot takes the kind it returns. Elements of an unboxed array are then passed raw
-    // when the step takes them raw, and the accumulator stays in the step's kind throughout.
+    // `DirectCall` converts nothing. So the closure must take the element in the array's kind or boxed, and must take
+    // the accumulator in the kind in which it returns it.
     {
         StackRootGuard dcRoots(&srcHP, &accHP, &closureHP);
         Elm::DirectCall dc(&closureHP, 2);
@@ -702,11 +707,10 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
                     Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx];
                     elem = (srcKind == 3) ? (static_cast<uint64_t>(u.i) & 0xFFFFFFFFu) : static_cast<uint64_t>(u.i);
                 } else {
-                    // Boxing allocates; a boxed accumulator is kept current in the rooted accHP.
+                    // Boxing is a GC point. A boxed accumulator is safe, because it is read from the rooted `accHP`
+                    // below.
                     Unboxable u = static_cast<ElmArray*>(Allocator::resolveFast(srcHP))->elements[idx];
-                    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
-                    // program reaches this now (the corpus and self-build censuses count 0); with
-                    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
+                    // The box aborts the process unless boxes are allowed (`BoxPolicy.hpp`).
                     elem = Export::encode(alloc::boxElement(u, srcKind));
                 }
                 uint64_t args[2] = { elem, ak == 0 ? Export::encode(accHP) : a };
@@ -718,11 +722,8 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
         }
     }
 
-    // accBits + accKind track the current accumulator's representation.
-    // Starts boxed (HPtr from the caller); after the first call the
-    // closure's `result_kind` may flip it to a primitive kind, in which
-    // case `accHP` becomes irrelevant for subsequent iterations and the
-    // raw primitive bits live in `accBits` instead.
+    // The accumulator and its slot kind. A boxed accumulator is also kept in `accHP`, which is rooted, and `accBits`
+    // is read again from there before each call. A raw one is only in `accBits`, and `accHP` is then out of date.
     uint64_t accBits = Export::encode(accHP);
     uint8_t  accKind = 0;
     ResultSlot slot{};
@@ -733,19 +734,16 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
     for (uint32_t step = 0; step < len; ++step) {
         uint32_t idx = forward ? step : (len - 1 - step);
         ElmArray* src = static_cast<ElmArray*>(Allocator::resolveFast(srcHP));
-        // The element is passed in the array's kind: a raw Int, Float or Char is boxed by the runtime only
-        // if the closure takes it boxed (REP_CLOSURE_002).
+        // The element goes in the array's kind. The runtime converts it if the closure takes another.
         uint64_t elem = (srcKind != 0) ? static_cast<uint64_t>(src->elements[idx].i)
                                        : Export::encode(src->elements[idx].p);
-        // accHP (rooted via `loopRoots`) holds the up-to-date HPointer of a boxed accumulator.
         if (accKind == 0) accBits = Export::encode(accHP);
 
         uint8_t resultKind = callBinaryFoldClosureTyped(
             closureHP, elem, static_cast<uint8_t>(srcKind), accBits, accKind, &slot);
 
-        // Truncate this thread's root-range stack to the point taken just after `loopRoots`, discarding the
-        // ranges pushed since. `accHP` stays rooted by `loopRoots`, so a boxed result stored in it is kept
-        // current by later collections.
+        // Drops any root ranges pushed since `accRoot` was taken. The roots of `loopRoots` are older and stay, so
+        // `accHP` is still rooted when a boxed result is stored in it.
         rs.restoreStackRangePoint(accRoot);
         accKind = resultKind;
         switch (resultKind) {
@@ -759,7 +757,6 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
         }
     }
 
-    // The result is an `HPtr` word, so an accumulator that ended raw is boxed here.
     if (accKind == 0) {
         return HPtr::fromBits(accBits);
     }
@@ -769,9 +766,7 @@ static HPtr foldImpl(HPtr closure, HPtr acc, HPtr array, bool forward) {
         case 2: std::memcpy(&u.f, &accBits, sizeof(double)); break;
         default: u = alloc::unboxedChar(static_cast<u32>(accBits)); break;
     }
-    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): the boxed root of a fold whose accumulator is raw, used where
-    // no typed variant was selected. No program reaches this now (the corpus and self-build censuses count 0); with
-    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
+    // The box aborts the process unless boxes are allowed (`BoxPolicy.hpp`).
     HPointer boxed = alloc::boxElement(u, accKind);
     return HPtr::fromBits(Export::encode(boxed));
 }
@@ -785,8 +780,7 @@ HPtr Elm_Kernel_JsArray_foldr(HPtr closure, HPtr acc, HPtr array) {
 }
 
 //===----------------------------------------------------------------------===//
-// The `eco.array.*` targets. These take Int, Float and Char arguments raw, so a caller holding a raw
-// value does not box it only for it to be unboxed here.
+// The `elm_array_*` helpers. All but `elm_array_append_n` are here; it is at the end of the file.
 //===----------------------------------------------------------------------===//
 
 HPtr elm_array_empty() {
@@ -810,8 +804,8 @@ HPtr elm_array_singleton_float(double v) {
     return HPtr::fromBits(Export::encode(arr));
 }
 
-// A Char argument arrives as `uint64_t` and is masked to its low 32 bits, because a statepointed call
-// does not promise to zero-extend a narrow argument (`core/Char` owns this rule).
+// The upper 32 bits of a Char argument are unspecified, so they are cleared here and in the other functions that take
+// one (`KernelExports.h`).
 HPtr elm_array_singleton_char(uint64_t v_raw) {
     HPointer arr = alloc::allocArray(1);
     void* arrObj = Allocator::resolveFast(arr);
@@ -822,18 +816,17 @@ HPtr elm_array_singleton_char(uint64_t v_raw) {
 
 HPtr elm_array_singleton_box(HPtr value) {
     uint64_t value_bits = value.toBits();
-    // Root the inbound HPointer across the allocate.
+    // The allocation may collect, so the value is rooted across it.
     HPointer hp = Export::decode(value_bits);
     StackRootGuard guard(&hp);
     HPointer arr = alloc::allocArray(1);
     void* arrObj = Allocator::resolveFast(arr);
-    // HEAP_046: a boxed Int, Float or Char binds its primitive kind and is stored unboxed.
     alloc::arrayPushConverted(arrObj, alloc::boxed(hp), 0);
     return HPtr::fromBits(Export::encode(arr));
 }
 
-// The raw-element pushes bind the kind of an empty array, and convert a nonempty boxed one to their kind
-// (`bindPrimitiveKind`); the fast path, a source of their own kind, is one compare.
+// The three raw pushes set the kind of the copy with `bindPrimitiveKind`, unless `array` has elements of that kind
+// already.
 HPtr elm_array_push_int(int64_t v, HPtr array) {
     uint32_t len, kind;
     HPointer result = copyAndExtendForPush(array, len, kind);
@@ -877,8 +870,7 @@ HPtr elm_array_push_box(HPtr value, HPtr array) {
     ElmArray* dst = static_cast<ElmArray*>(Allocator::resolveFast(result));
     for (uint32_t i = 0; i < len; i++) dst->elements[i] = src->elements[i];
     dst->length = len + 1;
-    // HEAP_046: the value is converted to the source's kind, or binds the kind of an empty source; a
-    // primitive source is never relabelled boxed.
+    // The first element of an array decides its kind. A later one takes the kind the array has.
     Unboxable v = alloc::boxed(valHP);
     u8 k = (len == 0) ? alloc::arrayKindOf(v, 0) : static_cast<u8>(src->header.unboxed & 0x3);
     dst->header.unboxed = k;
@@ -930,34 +922,25 @@ HPtr elm_array_slice(int64_t start, int64_t end, HPtr array) {
 }
 
 //===----------------------------------------------------------------------===//
-// Kernel variants that take some arguments raw.
-//
-// The `singleton`, `push` and `unsafeSet` variants take the element as a raw Int, Float or Char. All of
-// them take Int parameters (an index, a length, a count, an offset) as raw `int64_t`.
+// The suffixed variants, and the two functions that elm/core does not have
 //===----------------------------------------------------------------------===//
 
-// singleton: delegate to the typed trampolines.
 HPtr Elm_Kernel_JsArray_singleton_Int  (int64_t  v) { return elm_array_singleton_int(v); }
 HPtr Elm_Kernel_JsArray_singleton_Float(double   v) { return elm_array_singleton_float(v); }
 HPtr Elm_Kernel_JsArray_singleton_Char (uint64_t v_raw) { return elm_array_singleton_char(v_raw); }
 
-// push: delegate to the typed trampolines.
 HPtr Elm_Kernel_JsArray_push_Int  (int64_t  v, HPtr array) { return elm_array_push_int(v, array); }
 HPtr Elm_Kernel_JsArray_push_Float(double   v, HPtr array) { return elm_array_push_float(v, array); }
 HPtr Elm_Kernel_JsArray_push_Char (uint64_t v_raw, HPtr array) { return elm_array_push_char(v_raw, array); }
 
-// slice: delegate to the typed trampoline.
 HPtr Elm_Kernel_JsArray_slice_Int(int64_t start, int64_t end, HPtr array) {
     return elm_array_slice(start, end, array);
 }
 
-// appendN: delegate to the typed trampoline.
 HPtr Elm_Kernel_JsArray_appendN_Int(int64_t n, HPtr dest, HPtr source) {
     return elm_array_append_n(n, dest, source);
 }
 
-// unsafeGet, with a raw index; the boxed root delegates here. An index outside the array has no result,
-// which is asserted. A primitive element is boxed.
 HPtr Elm_Kernel_JsArray_unsafeGet_Int(int64_t idx, HPtr array) {
     uint64_t array_bits = array.toBits();
     void* ptr = Export::toPtr(array_bits);
@@ -968,9 +951,8 @@ HPtr Elm_Kernel_JsArray_unsafeGet_Int(int64_t idx, HPtr array) {
 
     uint32_t kind = arr->header.unboxed & 0x3;
     if (kind != 0) {
-        // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a primitive array read through this kernel, which code
-        // generation replaces by an inline span load (ArraySpan). No program reaches this now (the corpus and self-
-        // build censuses count 0); with ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
+        // The box aborts the process unless boxes are allowed (`BoxPolicy.hpp`). Compiled code normally reads the
+        // elements of such an array inline instead of calling this function.
         return HPtr::fromBits(Export::encode(alloc::boxElement(val, kind)));
     } else {
         return HPtr::fromBits(Export::encode(val.p));
@@ -1008,15 +990,9 @@ HPtr Elm_Kernel_JsArray_unsafeSet_Char(int64_t idx, uint64_t value_raw, HPtr arr
     return HPtr::fromBits(Export::encode(result));
 }
 
-// unsafeInsert and removeIndex, which elm/core's own JsArray does not have: eco/system's JsArray module
-// calls them for SeqDict's and Kv's trie nodes (plans/retire-jsarray2.md). The JavaScript backend gets
-// them from the kernel override compiler/kernel-overrides/JsArrayEdit.js. The index arrives raw, the
-// value boxed (`unsafeInsert` is not a suffix-selecting kernel, Compiler.IR.Kernel.Abi), and the value is
-// stored in the array's kind.
-
-// Returns a copy of `array` with `value` inserted before element `index`, so that it is element `index`
-// of the result. An index below 0 inserts at the front, one beyond the length at the end. An empty array
-// takes its kind from the value: a boxed Int, Float or Char binds its primitive kind (HEAP_046).
+// `unsafeInsert` and `removeIndex` serve eco/system, which edits the nodes of its hash tries with them. JavaScript
+// builds use the functions in `compiler/kernel-overrides/JsArrayEdit.js` instead, which do not handle an index
+// outside the array as these do. `unsafeInsert` has no variants that take the value raw.
 HPtr Elm_Kernel_JsArray_unsafeInsert(int64_t index, HPtr value, HPtr array) {
     HPointer valHP = Export::decode(value.toBits());
     StackRootGuard guard(&valHP);
@@ -1043,15 +1019,12 @@ HPtr Elm_Kernel_JsArray_unsafeInsert(int64_t index, HPtr value, HPtr array) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// Returns a copy of `array` without element `index`. An index outside the array gives an unchanged copy.
 HPtr Elm_Kernel_JsArray_removeIndex(int64_t index, HPtr array) {
     uint32_t len, kind;
     HPointer result = copySkipping(array, index, 0, len, kind);
     return HPtr::fromBits(Export::encode(result));
 }
 
-// initialize, initializeFromList and indexedMap with raw Int parameters; each result is stored in the
-// closure's own result kind, as by the boxed roots.
 HPtr Elm_Kernel_JsArray_initialize_Int(int64_t size, int64_t offset, HPtr closure) {
     return initializeImpl(size, offset, closure, JsArray::kKeepElementKind);
 }
@@ -1066,8 +1039,8 @@ HPtr Elm_Kernel_JsArray_indexedMap_Int(HPtr closure, int64_t offset, HPtr array)
     return mapImpl(closure, array, /*indexed=*/true, offset, JsArray::kKeepElementKind);
 }
 
-// The element variants: every element is stored in the kind their suffix names (1 Int, 2 Float, 3 Char),
-// which is the kind of the call site's element type (see the file comment). Their Int parameters are raw.
+// The variants for one element type. The last argument of each call below is the slot kind of the elements: 1 Int, 2
+// Float, 3 Char.
 HPtr Elm_Kernel_JsArray_map_Int  (HPtr closure, HPtr array) { return mapImpl(closure, array, false, 0, 1); }
 HPtr Elm_Kernel_JsArray_map_Float(HPtr closure, HPtr array) { return mapImpl(closure, array, false, 0, 2); }
 HPtr Elm_Kernel_JsArray_map_Char (HPtr closure, HPtr array) { return mapImpl(closure, array, false, 0, 3); }

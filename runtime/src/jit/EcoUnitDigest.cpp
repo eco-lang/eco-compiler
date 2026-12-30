@@ -1,27 +1,41 @@
 //===- EcoUnitDigest.cpp - Content digests and facts of cached units ------===//
+//
+// The text form of the unit facts is made of lines, each ended by a newline. The first line gives the version of the
+// format. After it come sections. A section is a line `<name>=<count>` followed by that many lines, each holding one
+// string, escaped so that it cannot contain a newline.
+//
+// Six sections are always present, in a fixed order. Up to three more follow, also in a fixed order, and each is
+// written only when it has something to say: `swap`, `swap-sites` (only after `swap`) and `profile`. A unit that has
+// none of these facts has a text of six sections.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoUnitDigest.h"
 
+#include "mlir/IR/AsmState.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/OperationSupport.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstring>
 #include <limits>
+#include <optional>
 
 namespace eco::jit {
 
 namespace {
 
-/**
- * A stream that feeds everything written to it into a BLAKE3 hasher, so a
- * module is digested as it is printed, without its text in memory.
- */
+/// An output stream that computes the BLAKE3 digest of what is written to it.
+///
+/// It does not keep the text, so a large module can be digested as it is printed.
 class Blake3Stream final : public llvm::raw_ostream {
 public:
+    /// Creates a stream to which nothing has been written.
     Blake3Stream() { SetBufferSize(1 << 16); }
     ~Blake3Stream() override { flush(); }
-    // Returns the digest of everything written.
+    /// Returns the digest of everything written so far.
     Digest finish() {
         flush();
         return hasher_.final();
@@ -35,11 +49,11 @@ private:
     uint64_t current_pos() const override { return pos_; }
 
     llvm::BLAKE3 hasher_;
-    uint64_t pos_ = 0;
+    uint64_t pos_ = 0;   ///< The number of bytes given to `hasher_`, without those still in the buffer.
 };
 
-// Escapes `name` for one line of the facts text: `\` as `\\`, a newline as
-// `\n`, every other byte below 0x20 or from 0x7f as `\xHH`.
+/// Returns `name` in a form that fits on one line of the facts text: a backslash becomes `\\`, a newline becomes `\n`,
+/// and any other byte below 0x20 or above 0x7e becomes `\x` and two hexadecimal digits.
 std::string escapeName(llvm::StringRef name) {
     static const char hex[] = "0123456789abcdef";
     std::string out;
@@ -60,7 +74,8 @@ std::string escapeName(llvm::StringRef name) {
     return out;
 }
 
-// Reverses `escapeName`; false on a malformed escape.
+/// Writes to `out` the string that `escapeName` turned into `text`, and returns whether every escape in `text` is well
+/// formed. If one is not, `out` holds the part before it.
 bool unescapeName(llvm::StringRef text, std::string &out) {
     out.clear();
     for (size_t i = 0; i < text.size(); ++i) {
@@ -88,16 +103,26 @@ bool unescapeName(llvm::StringRef text, std::string &out) {
     return true;
 }
 
-// Version 2 adds the diagnostics section (13 review K5): the unit's warnings
-// and remarks, as one escaped line when there are any.
+/// The first line of the facts text, with the version of the format. `decodeUnitFacts` refuses any other, so the number
+/// must change with any change of format that would make an older text be read wrongly.
 const char *const kFactsHeader = "eco-unit-facts=2";
+/// The number of sections that are always present.
 constexpr int kSectionCount = 6;
+/// The names of the sections that are always present, in the order in which they are written. `encodeUnitFacts` and
+/// `decodeUnitFacts` refer to them by index. The first five hold `bodies`, the `stampedDefs`, `allDefs` and
+/// `leafDecls` of `gcReport`, and `externalNames`. `diagnostics` holds the whole text as one string, or nothing if
+/// the lowering reported nothing.
 const char *const kSections[kSectionCount] = {"bodies",     "stamped-defs",   "all-defs",
                                               "leaf-decls", "external-names", "diagnostics"};
-const char *const kSwapSection = "swap";   // optional, after the six (CGEN_109)
-const char *const kSwapSitesSection = "swap-sites";   // optional, after swap only (CGEN_110)
-const char *const kProfileSection = "profile";   // optional, last (CGEN_112)
+/// The name of the optional section for the loop-swap facts: the digest of the loops together, then the names of the
+/// loop entries.
+const char *const kSwapSection = "swap";
+/// The name of the optional section for the digest of each loop by itself, one for each entry in the `swap` section.
+const char *const kSwapSitesSection = "swap-sites";
+/// The name of the optional section for the profile layout, in the lines that `profileLines` makes.
+const char *const kProfileSection = "profile";
 
+/// Appends to `out` the section `name`, with one escaped line for each string in `names`.
 void appendSection(std::string &out, const char *name, const std::vector<std::string> &names) {
     out += name;
     out += '=';
@@ -109,10 +134,12 @@ void appendSection(std::string &out, const char *name, const std::vector<std::st
     }
 }
 
-// The profile layout as section lines (CGEN_112): `words <w> skipped <s>`, then per function
-// `f <member> <hash> <blocks> <lost>` and `e` followed by its sites, each `s<ordinal>:<n>` with
-// `@<first word>` unless lost and `!` when lost. (The `e` line held the branch edges of P3 too,
-// before user ruling U20 removed them; a token that is not a site is refused.)
+/// Returns the lines of the `profile` section for `p`, not yet escaped.
+///
+/// The first is `words <words> skipped <skipped>`. Each function then has two lines. The first is
+/// `f <member> <hash> <blocks> <lost>`, where `<lost>` is 0 or 1. The second is `e`, then for each site a space and
+/// `s<ordinal>:<n>`, followed by `@<word>` if the site has words in the profile block and by `!` if it is lost. A lost
+/// site can have both.
 std::vector<std::string> profileLines(const eco::ProfileLayout &p) {
     std::vector<std::string> out;
     out.push_back("words " + std::to_string(p.words) + " skipped " + std::to_string(p.skipped));
@@ -132,6 +159,8 @@ std::vector<std::string> profileLines(const eco::ProfileLayout &p) {
     return out;
 }
 
+/// Parses `t` as a decimal number of one to ten digits and returns whether it is one and is at most `limit`. `v`
+/// receives the number, and is meaningful only if the result is true.
 bool parseNumber(llvm::StringRef t, uint64_t limit, uint64_t &v) {
     if (t.empty() || t.size() > 10 || t.find_first_not_of("0123456789") != llvm::StringRef::npos ||
         t.getAsInteger(10, v))
@@ -139,8 +168,12 @@ bool parseNumber(llvm::StringRef t, uint64_t limit, uint64_t &v) {
     return v <= limit;
 }
 
-// Reverses `profileLines`; false on anything else (a site's words outside the block or used
-// twice, a token that is not a site, a function without a site).
+/// Reads into `p`, which must be empty, the layout that `profileLines` turned into `lines`, and returns whether the
+/// lines are well formed. If they are not, `p` may be partly filled.
+///
+/// Besides the form of the lines, this checks that each function has a site, and that the words of the sites lie
+/// within the profile block and do not overlap. To do so it allocates one byte for each word of the block. The number
+/// of words is taken from the text and is limited only to 32 bits.
 bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
     if (lines.empty() || (lines.size() - 1) % 2 != 0)
         return false;
@@ -208,23 +241,194 @@ bool parseProfile(llvm::ArrayRef<std::string> lines, eco::ProfileLayout &p) {
 
 } // namespace
 
+namespace {
+
+/// Computes the digest of `moduleStructureDigest`. An object is used for one module.
+///
+/// Every value and block is given a number, in the order in which they are defined, so that a use can refer to one that
+/// is defined later. Each item is written with a length or a count before anything of varying size, so that two different
+/// structures cannot give the same bytes.
+class StructureHasher {
+public:
+    explicit StructureHasher(mlir::ModuleOp module) : state_(module.getContext(), printingFlags()) {}
+
+    /// Returns the digest of `module`, or `std::nullopt` if it holds an attribute that says less when it is printed alone
+    /// than when the module is printed.
+    std::optional<Digest> run(mlir::ModuleOp module) {
+        number(module);
+        operation(module);
+        flush();
+        if (unsupported_)
+            return std::nullopt;
+        return hasher_.final();
+    }
+
+    /// Returns flags for the printer that leave nothing out, whatever defaults the command line has set.
+    static mlir::OpPrintingFlags printingFlags() {
+        mlir::OpPrintingFlags flags;
+        flags.printGenericOpForm(true)
+            .enableDebugInfo(/*enable=*/true, /*prettyForm=*/false)
+            .assumeVerified(true)
+            .skipRegions(false)
+            .useLocalScope(false)
+            .printValueUsers(false)
+            .printUniqueSSAIDs(false)
+            .printNameLocAsPrefix(false)
+            .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+            .elideLargeResourceString(std::numeric_limits<int64_t>::max())
+            .printLargeElementsAttrWithHex(100);   // MLIR's own default.
+        return flags;
+    }
+
+private:
+    void number(mlir::Operation *op) {
+        for (mlir::Value v : op->getResults())
+            values_.try_emplace(v, values_.size());
+        for (mlir::Region &region : op->getRegions())
+            for (mlir::Block &block : region) {
+                blocks_.try_emplace(&block, blocks_.size());
+                for (mlir::Value v : block.getArguments())
+                    values_.try_emplace(v, values_.size());
+                for (mlir::Operation &inner : block)
+                    number(&inner);
+            }
+    }
+
+    void operation(mlir::Operation *op) {
+        text(op->getName().getStringRef());
+        attribute(op->getLoc());
+        attribute(op->getPropertiesAsAttribute());
+        attribute(op->getDiscardableAttrDictionary());
+        count(op->getNumOperands());
+        for (mlir::Value v : op->getOperands())
+            value(v);
+        count(op->getNumResults());
+        for (mlir::Type t : op->getResultTypes())
+            type(t);
+        count(op->getNumSuccessors());
+        for (mlir::Block *b : op->getSuccessors())
+            count(blocks_.lookup(b));
+        count(op->getNumRegions());
+        for (mlir::Region &region : op->getRegions()) {
+            count(region.getBlocks().size());
+            for (mlir::Block &block : region) {
+                count(block.getNumArguments());
+                for (mlir::BlockArgument a : block.getArguments()) {
+                    type(a.getType());
+                    attribute(a.getLoc());
+                }
+                count(block.getOperations().size());
+                for (mlir::Operation &inner : block)
+                    operation(&inner);
+            }
+        }
+    }
+
+    void value(mlir::Value v) {
+        auto it = values_.find(v);
+        // A module has no operand from outside it.
+        if (it == values_.end())
+            unsupported_ = true;
+        else
+            count(it->second);
+    }
+
+    /// Adds `a`, which may be null. The entries of a dictionary are added one by one, because the dictionary of a symbol
+    /// occurs only once while most of its entries occur in many.
+    void attribute(mlir::Attribute a) {
+        if (!a) {
+            count(0);
+            return;
+        }
+        if (auto d = mlir::dyn_cast<mlir::DictionaryAttr>(a)) {
+            count(1);
+            count(d.size());
+            for (mlir::NamedAttribute n : d) {
+                text(n.getName().getValue());
+                attribute(n.getValue());
+            }
+            return;
+        }
+        // The type of a string attribute is nearly always none. The printed form below covers one that is not.
+        if (auto s = mlir::dyn_cast<mlir::StringAttr>(a); s && mlir::isa<mlir::NoneType>(s.getType())) {
+            count(2);
+            text(s.getValue());
+            return;
+        }
+        count(3);
+        memo(a.getAsOpaquePointer(), [&](llvm::raw_ostream &os) {
+            // Where it is used, the identity of a distinct attribute shows only from its number in the module's text, and
+            // the content of a resource comes at the end of the text.
+            a.walk([&](mlir::Attribute inner) {
+                if (mlir::isa<mlir::DistinctAttr, mlir::DenseResourceElementsAttr>(inner))
+                    unsupported_ = true;
+            });
+            a.print(os, state_);
+        });
+    }
+
+    void type(mlir::Type t) {
+        memo(t.getAsOpaquePointer(), [&](llvm::raw_ostream &os) { t.print(os, state_); });
+    }
+
+    /// Adds the digest of what `print` writes, which is asked for only once for each `key`.
+    void memo(const void *key, llvm::function_ref<void(llvm::raw_ostream &)> print) {
+        auto [it, isNew] = printed_.try_emplace(key);
+        if (isNew) {
+            Blake3Stream os;
+            print(os);
+            it->second = os.finish();
+        }
+        raw(it->second.data(), it->second.size());
+    }
+
+    void count(uint64_t n) {
+        uint8_t bytes[8];
+        for (int k = 0; k < 8; ++k)
+            bytes[k] = (uint8_t)(n >> (8 * k));
+        raw(bytes, sizeof bytes);
+    }
+    void text(llvm::StringRef s) {
+        count(s.size());
+        raw(s.data(), s.size());
+    }
+    void raw(const void *p, size_t n) {
+        buffer_.append(static_cast<const char *>(p), n);
+        if (buffer_.size() >= (1 << 16))
+            flush();
+    }
+    void flush() {
+        hasher_.update(llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(buffer_.data()), buffer_.size()));
+        buffer_.clear();
+    }
+
+    mlir::AsmState state_;
+    llvm::BLAKE3 hasher_;
+    std::string buffer_;   ///< What has not been given to `hasher_` yet.
+    llvm::DenseMap<mlir::Value, uint64_t> values_;
+    llvm::DenseMap<mlir::Block *, uint64_t> blocks_;
+    /// The digests of printed attributes and types. The two never share an address, since both live in the context.
+    llvm::DenseMap<const void *, Digest> printed_;
+    bool unsupported_ = false;
+};
+
+} // namespace
+
 Digest unitContentDigest(mlir::ModuleOp module) {
-    // Every flag explicit: the constructor reads MLIR's printing options when
-    // a host registered them (ecoc, eco-boot), and none may change the text.
-    mlir::OpPrintingFlags flags;
-    flags.printGenericOpForm(true)
-        .enableDebugInfo(/*enable=*/true, /*prettyForm=*/false)
-        .assumeVerified(true)
-        .skipRegions(false)
-        .useLocalScope(false)
-        .printValueUsers(false)
-        .printUniqueSSAIDs(false)
-        .printNameLocAsPrefix(false)
-        .elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())    // never elide
-        .elideLargeResourceString(std::numeric_limits<int64_t>::max())   // never elide
-        .printLargeElementsAttrWithHex(100);                              // MLIR's default, fixed
+    // Every flag is set, because the constructor takes defaults from MLIR's command-line options where a program has
+    // registered them, and those must not change the text.
+    const mlir::OpPrintingFlags flags = StructureHasher::printingFlags();
     Blake3Stream os;
     module->print(os, flags);
+    return os.finish();
+}
+
+Digest moduleStructureDigest(mlir::ModuleOp module) {
+    const std::optional<Digest> found = StructureHasher(module).run(module);
+    // The mark keeps the two kinds of digest apart.
+    Blake3Stream os;
+    const Digest d = found ? *found : unitContentDigest(module);
+    os << (found ? "structure" : "text") << llvm::StringRef(reinterpret_cast<const char *>(d.data()), d.size());
     return os.finish();
 }
 
@@ -240,19 +444,13 @@ std::string encodeUnitFacts(const eco::LoweredUnit &lowered) {
     if (!lowered.diagnostics.empty())
         diagnostics.push_back(lowered.diagnostics);
     appendSection(out, kSections[5], diagnostics);
-    // The swap facts (CGEN_109), an optional last section written only when
-    // there are any, so the text of every other unit is unchanged: the
-    // digest, then the loop entries in site order.
     if (!lowered.swap.empty()) {
         std::vector<std::string> swap{lowered.swap.digest};
         swap.insert(swap.end(), lowered.swap.entries.begin(), lowered.swap.entries.end());
         appendSection(out, kSwapSection, swap);
-        // The lazy forms' site digests (CGEN_110), one per entry, only when
-        // there are any: eager facts text is unchanged.
         if (!lowered.swap.siteDigests.empty())
             appendSection(out, kSwapSitesSection, lowered.swap.siteDigests);
     }
-    // The profile layout (CGEN_112), last, only when there is one.
     if (!lowered.profile.empty())
         appendSection(out, kProfileSection, profileLines(lowered.profile));
     return out;
@@ -262,8 +460,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
     auto bad = [](const llvm::Twine &why) {
         return llvm::createStringError(llvm::Twine("unit facts: ") + why);
     };
-    // Every line ends with a newline, so the text splits into whole lines and
-    // nothing trails the last section.
+    // The last newline is dropped, because the split would otherwise give an extra empty line after the last one.
     if (facts.empty() || facts.back() != '\n')
         return bad("not newline-terminated");
     llvm::SmallVector<llvm::StringRef, 64> lines;
@@ -295,16 +492,18 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             parsed[s].push_back(std::move(name));
         }
     }
-    // The optional sections, by name, in their one order: swap (CGEN_109), swap-sites (CGEN_110,
-    // only after swap) and profile (CGEN_112); no other order and no repeat.
     eco::LoopSwapFacts swap;
     eco::ProfileLayout profile;
+    // Whether the line at `at` is the header of section `name`, with a count, stored in `n`, that the lines after it
+    // can satisfy.
     auto header = [&](const char *name, uint64_t &n) {
         llvm::StringRef line = lines[at];
         return line.consume_front(name) && line.consume_front("=") && !line.empty() &&
                line.size() <= 9 && line.find_first_not_of("0123456789") == llvm::StringRef::npos &&
                !line.getAsInteger(10, n) && n <= lines.size() - at - 1;
     };
+    // Whether the line at `at` begins with `name=`. A bad count is then an error in that section, not a sign that the
+    // section is absent.
     auto isSection = [&](const char *name) {
         return at < lines.size() && lines[at].starts_with(name) &&
                lines[at].size() > strlen(name) && lines[at][strlen(name)] == '=';
@@ -323,7 +522,6 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
             else
                 swap.entries.push_back(std::move(name));
         }
-        // Then, optionally, one site digest per entry (CGEN_110).
         if (isSection(kSwapSitesSection)) {
             uint64_t m = 0;
             if (!header(kSwapSitesSection, m) || m != swap.entries.size())
@@ -356,6 +554,7 @@ llvm::Error decodeUnitFacts(llvm::StringRef facts, eco::LoweredUnit &lowered) {
         return bad("trailing lines");
     if (parsed[5].size() > 1 || (parsed[5].size() == 1 && parsed[5][0].empty()))
         return bad("bad diagnostics");
+    // Nothing can fail from here on, so an error leaves `lowered` unchanged.
     lowered.bodies = std::move(parsed[0]);
     lowered.gcReport.stampedDefs = std::move(parsed[1]);
     lowered.gcReport.allDefs = std::move(parsed[2]);

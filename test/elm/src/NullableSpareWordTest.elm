@@ -1,20 +1,20 @@
 module NullableSpareWordTest exposing (main)
 
-{-| `Maybe` and Maybe-shaped user types whose payload can be the word a
-`Nothing` would otherwise take: `Maybe String` (with `Just ""`),
-`Maybe (List Int)` (with `Just []`), `Maybe ()`, `Maybe {}`, three nested
-levels of `Maybe String`, `Maybe (Maybe Rec)`, a user `Opt` at `Bool`, at an
-enum and at `String`, and `Maybe (Opt String)`. Each value is matched with
-`case`, mapped, defaulted, compared with `==`, kept as a `Dict` value and
-printed; some are produced by a top-level constant, a function result, and
-`List.map (always Nothing)`.
+{-| `Nothing` stays different from `Just` of an empty value, and from `Just Nothing`.
+
+The program uses `Maybe` and a user type `Opt` of the same shape, with payloads that include `""`,
+`[]`, `()`, `{}` and further `Maybe`s. Every kind of value is printed or described by a `case`. The
+`Maybe String` values are also mapped, defaulted, compared with `==` and kept in a `Dict`, and three
+nested levels of `Maybe String` are compared too. Some values come from a function, one from a
+top-level constant, and some from `List.map (always Nothing)`.
+
 
 ## eco
 
-These types are nullable with exact null words
-(plans/constructor-representation-followups.md F2): a `Nothing` whose payload
-can be Empty is a spare word, one level per nested layer, so `Nothing`,
-`Just Nothing` and `Just (Just "")` stay three different words.
+These types can be nullable: `Just x` is `x` itself, and `Nothing` is a constant word that `x`
+cannot be. The word is a _spare word_ (`Mono.NullWord`), whatever the payload is, and its level
+depends only on how deep the type is nested in types of its kind. So in `Maybe (Maybe String)`,
+`Nothing`, `Just Nothing` and `Just (Just "")` are three different words.
 
 -}
 
@@ -41,21 +41,29 @@ import Dict
 import Html exposing (text)
 
 
+{-| A user type with the shape of `Maybe`.
+-}
 type Opt a
     = None
     | Some a
 
 
+{-| An enum, whose values are constant words like that of `None`.
+-}
 type Color
     = Red
     | Blue
 
 
+{-| A `Just Nothing` from a top-level constant.
+-}
 topLevel : Maybe (Maybe String)
 topLevel =
     Just Nothing
 
 
+{-| Returns `Nothing` for `"none"`, and `Just s` for any other String, the empty one included.
+-}
 emptyOrNot : String -> Maybe String
 emptyOrNot s =
     if s == "none" then
@@ -65,6 +73,8 @@ emptyOrNot s =
         Just s
 
 
+{-| Returns `"N"` for `Nothing`, and otherwise `"J "` and the String in quotes.
+-}
 showString : Maybe String -> String
 showString m =
     case m of
@@ -75,6 +85,8 @@ showString m =
             "J " ++ Debug.toString s
 
 
+{-| Returns `"N"` for `Nothing`, and otherwise `"J "` and the length of the list.
+-}
 showList : Maybe (List Int) -> String
 showList m =
     case m of
@@ -85,6 +97,8 @@ showList m =
             "J " ++ String.fromInt (List.length xs)
 
 
+{-| Returns the number of `Just`s around the `Nothing`, or `"3:"` and the String when there is one.
+-}
 showNested : Maybe (Maybe (Maybe String)) -> String
 showNested m =
     case m of

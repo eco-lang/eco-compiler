@@ -2,16 +2,16 @@ module TestLogic.Generate.CodeGen.CEcoValueLowering exposing (expectCEcoValueLow
 
 {-| A type variable that monomorphization leaves with the `CEcoValue`
 constraint stands for a value that is always boxed, and code generation must
-give it the MLIR type `!eco.value` (CGEN\_013, REP\_ABI\_001; see `Constraint` in
-`Compiler.IR.Mono`), so that its concrete source type never affects a
-calling convention.
+give it the MLIR type `!eco.value` (see `Constraint` in `Compiler.IR.Mono`), so
+that its concrete source type never affects a calling convention. This module
+checks that rule on the signatures of generated functions.
 
 The expectation compiles a program with `TestLogic.TestPipeline.runToMlir` and
 reads both the monomorphized graph MLIR was generated from and the MLIR. For
 each function node of the graph (a `MonoTailFunc`, or a `MonoDefine` whose
 expression is a closure) it finds the top-level `func.func` generated for it,
-the one whose `sym_name` ends in `_$_<SpecId>`, and checks its
-`function_type`:
+the one whose `sym_name` is the node's symbol in the registry
+(`StableNames.symbolOf`), and checks its `function_type`:
 
   - when the function has as many inputs as the node has parameters, every
     input whose parameter's `MonoType` is `MVar _ CEcoValue` must be
@@ -22,11 +22,12 @@ the one whose `sym_name` ends in `_$_<SpecId>`, and checks its
 A non-function `MonoDefine` whose type is `MVar _ CEcoValue` is checked the
 same way: its function's single result must be `!eco.value`.
 
-Not checked: a node with no generated function of that name (inlined,
-pruned or emitted under another name, such as an ABI clone), a function whose
-input count differs from its node's parameter count (a different ABI shape,
-which other checkers cover), `CEcoValue` variables nested inside other types,
-and SSA values inside function bodies.
+Among what is not checked: a node with no generated function of that name
+(inlined, pruned or emitted under another name, such as an ABI clone); a node
+of another kind, such as a constructor, an extern or a port; the inputs of a
+function whose input count differs from its node's parameter count (a different
+ABI shape, left to other checkers); `CEcoValue` variables nested inside other
+types; and SSA values inside function bodies.
 
 @docs expectCEcoValueLowering
 
@@ -34,6 +35,7 @@ and SSA values inside function bodies.
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Source as Src
 import Dict
 import Expect exposing (Expectation)
@@ -72,24 +74,15 @@ function in `mlirModule`.
 checkCEcoValueLowering : Mono.MonoGraph -> MlirModule -> List Violation
 checkCEcoValueLowering (Mono.MonoGraph data) mlirModule =
     let
-        funcsBySpec =
+        funcsByName =
             findSymbolOps mlirModule
                 |> List.filter (\( _, op ) -> op.name == "func.func")
-                |> List.filterMap
-                    (\( name, op ) ->
-                        case String.split "_$_" name |> List.reverse of
-                            last :: _ :: _ ->
-                                String.toInt last |> Maybe.map (\specId -> ( specId, op ))
-
-                            _ ->
-                                Nothing
-                    )
                 |> Dict.fromList
     in
     Array.toIndexedList data.nodes
         |> List.concatMap
             (\( specId, maybeNode ) ->
-                case ( maybeNode, Dict.get specId funcsBySpec ) of
+                case ( maybeNode, Maybe.andThen (\_ -> Dict.get (StableNames.symbolOf data.registry specId) funcsByName) maybeNode ) of
                     ( Just node, Just funcOp ) ->
                         checkNode node funcOp
 
@@ -117,11 +110,11 @@ checkNode node funcOp =
             []
 
 
-{-| The type a function of type `monoType` returns once applied to `n`
+{-| Returns the type a function of type `monoType` returns once applied to `n`
 arguments, its curried and flat parameter lists both counting. When `n` ends
 inside a parameter list, the result is a function, and this returns the
-function type `monoType` itself, which is enough for telling whether the result
-is a `CEcoValue` variable.
+function type that list belongs to, without dropping the arguments already
+given. That is enough for telling whether the result is a `CEcoValue` variable.
 -}
 returnTypeAfter : Int -> Mono.MonoType -> Mono.MonoType
 returnTypeAfter n monoType =
@@ -142,7 +135,9 @@ returnTypeAfter n monoType =
 
 
 {-| Returns a violation for each `CEcoValue` parameter or return position whose
-`func.func` type is not `!eco.value`.
+`func.func` type is not `!eco.value`. The parameters are skipped when
+`paramTypes` and the function's inputs differ in number. A `CEcoValue` return
+type is also a violation when the function does not have exactly one result.
 -}
 checkSignature : List Mono.MonoType -> Mono.MonoType -> MlirOp -> List Violation
 checkSignature paramTypes returnType funcOp =
@@ -189,7 +184,8 @@ checkSignature paramTypes returnType funcOp =
             []
 
 
-{-| True for `MVar _ CEcoValue`.
+{-| Returns whether `monoType` is itself a `CEcoValue` variable, rather than a
+type that contains one.
 -}
 isCEcoValue : Mono.MonoType -> Bool
 isCEcoValue monoType =

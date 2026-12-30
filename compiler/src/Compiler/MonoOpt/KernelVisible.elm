@@ -1,50 +1,40 @@
 module Compiler.MonoOpt.KernelVisible exposing
-    ( KvSet, compute, empty
-    , isVisible, isVisibleCtor, isVisibleInstance
-    , size, ctorList, rootCount
-    , mapInstances
+    ( KvSet, ofShapes, empty
+    , isVisibleInstance, notFixed
+    , isFixed, unknownNative
+    , size, ctorList
     )
 
-{-| The kernel-visibility set of a program (plans/constructor-representation-levels.md
-§4, invariant MONO_032): the custom type constructors whose values a C++ kernel
-builds, reads, or receives in a known shape, so that no representation pass may
-change them.
+{-| Some kernels build custom values, or read the ones they are given, and rely on
+how those are laid out. A pass that changes how a custom type is represented must
+leave such a type alone. This module says which types those are.
 
-The set is the closure of a set of root types, computed once after
-monomorphization from the table in `Compiler.IR.Kernel.Visibility`:
+A _kernel_ is a function or value implemented outside Elm, and a type is
+_kernel-visible_ when a kernel is taken to depend on its layout. The compiler cannot
+read a kernel, so the answer rests on the tables in `Compiler.IR.Kernel.Visibility`,
+and is no better than they are.
 
-  - every argument and result type of a call to a kernel the table does not
-    list, and the type of such a kernel used as a value, closed **deny-all**
-    (a listed kernel used as a value is treated as a call of it): every
-    type argument, every constructor field, list element, tuple element,
-    record field, function parameter and function result is followed;
-  - for a kernel the table lists as `Inspects ts`, and for an effect manager's
-    leaf (`MonoManagerLeaf`) with the types `managerUses` gives, the listed
-    types found in the call's argument and result types, closed **declared**:
-    only the fields whose declared type is not a bare type variable are
-    followed, and of a function only the parameters are followed (the kernel builds those; it passes the
-    results on without looking at them);
-  - the types of ports, the host flags' type and the type of the flags init,
-    closed deny-all;
-  - every kernel-owned type (`Visibility.kernelOwned`) the program reaches;
-  - a reference to a kernel alias (a global whose node is
-    `MonoDefine (MonoVarKernel …)`, the shared specialization AliasForward
-    keeps, with type variables where the kernel's types are) is taken as a
-    reference to that kernel at the use site's type, so the table's rule applies
-    to the types the kernel really receives and returns
-    (plans/constructor-representation-followups.md F2).
+`isFixed` answers for one type, from the type alone. The kernels that a program uses
+have no part in it. If they had, a call added in one function would change the form of a
+type in every other function of the program, and their code with it.
 
-A `Transparent` kernel adds nothing. The closure needs no fixed point with
-erasure: it already holds every type nested in a root, and erasure only removes
-types outside the set.
+`ofShapes` makes the set for a program: its fixed types, and the types in the fields
+of those. A field declared as a bare type variable is not followed, so a fixed type can be
+in the set without what it holds. Of a function in a field only the parameters are followed.
+A type that is in the set for a field alone should be in the tables too, since a program
+without the fixed type would not have it in the set. `notFixed` finds such types.
 
-@docs KvSet, compute, empty
-@docs isVisible, isVisibleCtor, isVisibleInstance
+The payloads of ports and the flags that a host gives need no place here. The runtime reads
+and builds those values by the descriptions of their types (`Compiler.GenerateMlir.TypeTable`),
+which say what form each type has.
+
+@docs KvSet, ofShapes, empty
+@docs isVisibleInstance, notFixed
+@docs isFixed, unknownNative
 @docs size, ctorList
 
 -}
 
-import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Kernel.Visibility as Visibility
@@ -57,240 +47,238 @@ import Hash
 import Set exposing (Set)
 
 
-{-| The kernel-visible type constructors, each as its home module
-(`ModuleName.toComparableCanonical`) and type name, and the kernel-visible
-custom types themselves, under the layout key (`Mono.LayoutSet`). A pass that decides
-per type constructor (`EraseWrappers`) reads the first; one that decides per
-instantiation (`NullableMaybe`) reads the second, so that `String.toInt`'s
-`Maybe Int` does not make every `Maybe` visible. `roots` counts the root types
-the closure started from, for the report.
+{-| The kernel-visible types of one program. `ofShapes` makes one, and `empty` holds none.
+
+It answers for a custom type at its type arguments, such as `Result Error Int`. Two types with
+the same layout key (`Mono.layoutKeyOf`) count as the same type.
+
 -}
 type KvSet
-    = KvSet { ctors : Set ( String, String ), instances : Mono.LayoutSet, roots : Int }
+    = KvSet { ctors : Set ( String, String ), instances : Mono.LayoutSet }
 
 
-{-| The set with nothing in it.
+{-| The set in which no type is visible.
 -}
 empty : KvSet
 empty =
-    KvSet { ctors = Set.empty, instances = Mono.layoutSetEmpty, roots = 0 }
+    KvSet { ctors = Set.empty, instances = Mono.layoutSetEmpty }
 
 
-{-| The number of type constructors in the set.
+{-| Returns the number of type constructors in the set.
 -}
 size : KvSet -> Int
 size (KvSet kv) =
     Set.size kv.ctors
 
 
-{-| The set with each instance type replaced by `f` of it, the type
-constructors unchanged. A representation pass that rewrites types
-(`Compiler.MonoOpt.EraseWrappers`) carries the set over this way instead of
-computing it again on the rewritten graph.
--}
-mapInstances : (Mono.MonoType -> Mono.MonoType) -> KvSet -> KvSet
-mapInstances f (KvSet kv) =
-    KvSet { kv | instances = Mono.layoutMapFoldl (\t () acc -> Mono.layoutSetInsert (f t) acc) Mono.layoutSetEmpty kv.instances }
-
-
-{-| The number of root types the set was computed from.
--}
-rootCount : KvSet -> Int
-rootCount (KvSet kv) =
-    kv.roots
-
-
-{-| The type constructors in the set, as ( home, name ) pairs.
+{-| Returns the type constructors in the set, each as its home module, written as
+`ModuleName.toComparableCanonical` writes it, and its name.
 -}
 ctorList : KvSet -> List ( String, String )
 ctorList (KvSet kv) =
     Set.toList kv.ctors
 
 
-{-| Returns whether `t` is a custom type whose type constructor is in the set.
--}
-isVisible : KvSet -> Mono.MonoType -> Bool
-isVisible kv t =
-    case t of
-        Mono.MCustom home name _ ->
-            isVisibleCtor kv home name
-
-        _ ->
-            False
-
-
-{-| Returns whether the type constructor `home`.`name` is in the set.
--}
-isVisibleCtor : KvSet -> ModuleName.Canonical -> String -> Bool
-isVisibleCtor (KvSet kv) home name =
-    Set.member ( ModuleName.toComparableCanonical home, name ) kv.ctors
-
-
-{-| Returns whether the custom type `t` itself, at its type arguments, is in the
-set.
+{-| Returns whether the custom type `t`, at its type arguments, is in the set.
 -}
 isVisibleInstance : KvSet -> Mono.MonoType -> Bool
 isVisibleInstance (KvSet kv) t =
     Mono.layoutSetMember t kv.instances
 
 
-type Mode
-    = DenyAll
-    | Declared (Set Visibility.TypeRef)
+{-| Returns the types of the set that are not fixed, but are in a field of a type that is. There
+should be none. Such a type has the ordinary form in a program that has the fixed type, and maybe
+another form in one that has not. It should be in `Visibility.fixedTypes`.
+-}
+notFixed : KvSet -> List Visibility.TypeRef
+notFixed (KvSet kv) =
+    Mono.layoutMapFoldl
+        (\t () acc ->
+            case t of
+                Mono.MCustom home name _ ->
+                    if isFixed t then
+                        acc
+
+                    else
+                        ( ModuleName.toComparableCanonical home, name ) :: acc
+
+                _ ->
+                    acc
+        )
+        []
+        kv.instances
 
 
+{-| The set as built so far: the marked type constructors (`ctors`) and custom types
+(`instances`). `seenField` holds the types that `fieldClosure` has already entered, which is
+what ends the walk of a recursive type.
+-}
 type alias Acc =
     { ctors : Set ( String, String )
     , instances : Mono.LayoutSet
-    , seenDeny : Mono.LayoutSet
     , seenField : Mono.LayoutSet
     }
 
 
-{-| Computes the kernel-visibility set of `graph`.
+{-| Returns the kernel-visible types among the types of `ctorShapes`: each one that `isFixed` says
+is fixed, with the types in its fields. `typeEnv` supplies the declarations of the custom types.
 -}
-compute : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KvSet
-compute typeEnv ((Mono.MonoGraph g) as graph) =
+ofShapes : TypeEnv.GlobalTypeEnv -> Mono.LayoutMap (List Mono.CtorShape) -> KvSet
+ofShapes typeEnv ctorShapes =
     let
-        -- The kernel each kernel-alias node forwards to, by SpecId.
-        aliases : Dict.Dict Int ( String, String )
-        aliases =
-            Tuple.second
-                (Array.foldl
-                    (\maybeNode ( i, acc ) ->
-                        ( i + 1
-                        , case maybeNode of
-                            Just (Mono.MonoDefine (Mono.MonoVarKernel _ _ home name _) _) ->
-                                Dict.insert i ( home, name ) acc
-
-                            _ ->
-                                acc
-                        )
-                    )
-                    ( 0, Dict.empty )
-                    g.nodes
-                )
-
-        roots : List ( Mode, Mono.MonoType )
-        roots =
-            Array.foldl
-                (\maybeNode acc ->
-                    case maybeNode of
-                        Just node ->
-                            nodeRoots aliases node ++ acc
-
-                        Nothing ->
-                            acc
-                )
-                []
-                g.nodes
-                ++ flagsRoots graph
-
-        ownedRoots : List ( Mode, Mono.MonoType )
-        ownedRoots =
-            Mono.layoutMapFoldl
-                (\key _ acc ->
-                    case key of
-                        Mono.MCustom home name _ ->
-                            if Visibility.isKernelOwned (ModuleName.toComparableCanonical home) name then
-                                ( Declared (Set.singleton ( ModuleName.toComparableCanonical home, name )), key ) :: acc
-
-                            else
-                                acc
-
-                        _ ->
-                            acc
-                )
-                []
-                g.ctorShapes
-
+        env : Env
         env =
-            { typeEnv = typeEnv, ctorShapes = g.ctorShapes }
+            { typeEnv = typeEnv, ctorShapes = ctorShapes }
 
-        final =
-            List.foldl
-                (\( mode, t ) acc ->
-                    case mode of
-                        DenyAll ->
-                            denyAll env t acc
+        fixed : List Mono.MonoType
+        fixed =
+            Mono.layoutMapFoldl
+                (\t _ acc ->
+                    if isFixed t then
+                        t :: acc
 
-                        Declared refs ->
-                            declared env refs t acc
+                    else
+                        acc
                 )
-                { ctors = Set.empty, instances = Mono.layoutSetEmpty, seenDeny = Mono.layoutSetEmpty, seenField = Mono.layoutSetEmpty }
-                (ownedRoots ++ roots)
+                []
+                ctorShapes
+
+        final : Acc
+        final =
+            List.foldl (fieldClosure env)
+                { ctors = Set.empty, instances = Mono.layoutSetEmpty, seenField = Mono.layoutSetEmpty }
+                fixed
     in
-    KvSet { ctors = final.ctors, instances = final.instances, roots = List.length ownedRoots + List.length roots }
+    KvSet { ctors = final.ctors, instances = final.instances }
 
 
-type alias Env =
-    { typeEnv : TypeEnv.GlobalTypeEnv
-    , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
-    }
+{-| Returns whether kernels build or read values of the custom type `t` by its layout, in the
+ordinary form. The answer follows from the type alone, and never from the program it is in.
 
+These are the types of `Visibility.kernelOwned` and `Visibility.fixedTypes` at any type arguments,
+and three at some only:
 
-{-| The constructors of the custom type `t`: from the graph's table, or else
-from its declaration (an effect manager's command type is only in a
-`MonoManagerLeaf` node's type, which the table does not collect).
+  - `Maybe ( Char, String )`, the result of `String.uncons`, whose calls the native back end
+    recognises and rewrites (runtime/src/codegen/Passes/EcoUnconsFusion.cpp);
+  - a `Result` whose error is `Json.Decode.Error`, which the Json kernels build;
+  - `Result String (List Expectation)`, which elm-explorations/test's kernel builds.
+
+No other `Maybe` is fixed. A kernel that takes or returns a `Maybe` of a number has the ordinary form
+because such a `Maybe` always has it, and the others are built and read in the nullable form
+(runtime/src/allocator/KernelMaybe.hpp).
+
 -}
-shapesOf : Env -> Mono.MonoType -> Maybe (List Mono.CtorShape)
-shapesOf env t =
-    case Mono.layoutMapGet t env.ctorShapes of
-        Just shapes ->
-            Just shapes
+isFixed : Mono.MonoType -> Bool
+isFixed t =
+    case t of
+        Mono.MCustom home name args ->
+            let
+                ref : Visibility.TypeRef
+                ref =
+                    ( ModuleName.toComparableCanonical home, name )
+            in
+            if ref == maybeRef then
+                List.map Hash.value args == [ Mono.mTuple (Mono.T2 Mono.MChar Mono.MString) ]
 
-        Nothing ->
-            Analysis.ctorShapesOf env.typeEnv t
+            else if ref == ( "elm/core:Result", "Result" ) then
+                case List.map Hash.value args of
+                    [ error, value ] ->
+                        isCustom ( "elm/json:Json.Decode", "Error" ) error
+                            || (error == Mono.MString && isListOf ( "elm-explorations/test:Test.Expectation", "Expectation" ) value)
+
+                    _ ->
+                        False
+
+            else
+                Set.member ref Visibility.kernelOwned || Set.member ref fixedRefs
+
+        _ ->
+            False
 
 
-{-| The deny-all roots of a program's flags: the type of the flags a host gives
-(`flagsType`), which the runtime builds, and the type of the flags init
-(`flagsDecoder`), a function the runtime calls.
+{-| `Visibility.fixedTypes` as a set.
 -}
-flagsRoots : Mono.MonoGraph -> List ( Mode, Mono.MonoType )
-flagsRoots (Mono.MonoGraph g) =
+fixedRefs : Set Visibility.TypeRef
+fixedRefs =
+    Set.fromList Visibility.fixedTypes
+
+
+maybeRef : Visibility.TypeRef
+maybeRef =
+    ( "elm/core:Maybe", "Maybe" )
+
+
+{-| Returns whether `t` is the custom type `ref`, at any type arguments.
+-}
+isCustom : Visibility.TypeRef -> Mono.MonoType -> Bool
+isCustom ref t =
+    case t of
+        Mono.MCustom home name _ ->
+            ( ModuleName.toComparableCanonical home, name ) == ref
+
+        _ ->
+            False
+
+
+{-| Returns whether `t` is a list of the custom type `ref`.
+-}
+isListOf : Visibility.TypeRef -> Mono.MonoType -> Bool
+isListOf ref t =
+    case t of
+        Mono.MList element ->
+            isCustom ref (Hash.value element)
+
+        _ ->
+            False
+
+
+{-| Returns, for each kernel function that `node` uses and for the effect manager it is a leaf of,
+an error for the user if the tables of `Visibility` do not list it.
+
+What it does with custom values is not known then, and no choice of their forms would be safe. The
+check of the tables, test/scripts/check-kernel-visibility.py, keeps this from happening with the
+packages this compiler was built with.
+
+-}
+unknownNative : Mono.MonoNode -> List String
+unknownNative node =
     let
-        hostRoots =
-            case g.flagsType of
-                Just t ->
-                    [ ( DenyAll, t ) ]
+        ofExpr : Mono.MonoExpr -> List String -> List String
+        ofExpr expr acc =
+            case expr of
+                Mono.MonoVarKernel _ _ home name _ ->
+                    if Dict.member ( home, name ) Visibility.kernelUse || Set.member ( home, name ) unlistedRefs then
+                        acc
 
-                Nothing ->
-                    []
+                    else
+                        unknown "kernel function" (home ++ "." ++ name) "the values it is given" :: acc
 
-        initRoots =
-            case g.flagsDecoder |> Maybe.andThen (\specId -> Array.get specId g.nodes |> Maybe.andThen identity) of
-                Just node ->
-                    [ ( DenyAll, Mono.nodeType node ) ]
+                _ ->
+                    List.foldl ofExpr acc (Traverse.childrenOf expr)
 
-                Nothing ->
-                    []
+        unknown : String -> String -> String -> String
+        unknown kind name what =
+            "The " ++ kind ++ " " ++ name ++ " is unknown to this version of eco, so I cannot tell how it reads " ++ what ++ ". Please report this."
     in
-    hostRoots ++ initRoots
-
-
-nodeRoots : Dict.Dict Int ( String, String ) -> Mono.MonoNode -> List ( Mode, Mono.MonoType )
-nodeRoots aliases node =
     case node of
+        Mono.MonoManagerLeaf (ModuleName.Canonical ( author, project ) home) _ ->
+            if Dict.member (ModuleName.toComparableCanonical (ModuleName.Canonical ( author, project ) home)) Visibility.managerUses then
+                []
+
+            else
+                [ unknown "effect manager" (home ++ " of " ++ author ++ "/" ++ project) "your messages" ]
+
         Mono.MonoDefine expr _ ->
-            exprRoots aliases expr []
+            ofExpr expr []
 
         Mono.MonoTailFunc _ expr _ ->
-            exprRoots aliases expr []
+            ofExpr expr []
 
-        Mono.MonoPortIncoming expr t ->
-            ( DenyAll, t ) :: exprRoots aliases expr []
+        Mono.MonoPortIncoming expr _ ->
+            ofExpr expr []
 
-        Mono.MonoPortOutgoing expr t ->
-            ( DenyAll, t ) :: exprRoots aliases expr []
-
-        Mono.MonoManagerLeaf home t ->
-            case Dict.get (ModuleName.toComparableCanonical home) Visibility.managerUses of
-                Just refs ->
-                    [ ( Declared (Set.fromList refs), t ) ]
-
-                Nothing ->
-                    [ ( DenyAll, t ) ]
+        Mono.MonoPortOutgoing expr _ ->
+            ofExpr expr []
 
         Mono.MonoCtor _ _ _ ->
             []
@@ -302,148 +290,56 @@ nodeRoots aliases node =
             []
 
 
-exprRoots : Dict.Dict Int ( String, String ) -> Mono.MonoExpr -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
-exprRoots aliases expr acc =
-    case expr of
-        Mono.MonoCall _ (Mono.MonoVarKernel _ _ home name _) args resultType _ ->
-            let
-                types =
-                    resultType :: List.map Mono.typeOf args
-
-                acc1 =
-                    case Dict.get ( home, name ) Visibility.kernelUse of
-                        Just Visibility.Transparent ->
-                            acc
-
-                        Just (Visibility.Inspects refs) ->
-                            List.map (\t -> ( Declared (Set.fromList refs), t )) types ++ acc
-
-                        Nothing ->
-                            List.map (\t -> ( DenyAll, t )) types ++ acc
-            in
-            List.foldl (exprRoots aliases) acc1 args
-
-        Mono.MonoVarKernel _ _ home name t ->
-            -- A kernel used as a value: its table entry applies to its own type as to a call's.
-            kernelValueRoots home name t acc
-
-        Mono.MonoVarGlobal _ specId t ->
-            -- A kernel alias, at this use's type (a call of it closes over the same parameter and
-            -- result types as the function type does).
-            case Dict.get specId aliases of
-                Just ( home, name ) ->
-                    kernelValueRoots home name t acc
-
-                Nothing ->
-                    acc
-
-        _ ->
-            List.foldl (exprRoots aliases) acc (Traverse.childrenOf expr)
-
-
-{-| The roots of the kernel `home.name` used as a value of type `t`.
+{-| The kernel functions of `Visibility.unlistedKernels`.
 -}
-kernelValueRoots : String -> String -> Mono.MonoType -> List ( Mode, Mono.MonoType ) -> List ( Mode, Mono.MonoType )
-kernelValueRoots home name t acc =
-    case Dict.get ( home, name ) Visibility.kernelUse of
-        Just Visibility.Transparent ->
-            acc
-
-        Just (Visibility.Inspects refs) ->
-            ( Declared (Set.fromList refs), t ) :: acc
-
-        Nothing ->
-            ( DenyAll, t ) :: acc
+unlistedRefs : Set ( String, String )
+unlistedRefs =
+    List.concatMap Tuple.second Visibility.unlistedKernels |> Set.fromList
 
 
-addCtor : ModuleName.Canonical -> String -> Mono.MonoType -> Acc -> Acc
-addCtor home name t acc =
-    { acc
-        | ctors = Set.insert ( ModuleName.toComparableCanonical home, name ) acc.ctors
-        , instances = Mono.layoutSetInsert t acc.instances
+{-| What the closure looks types up in: the declarations, and the graph's table of
+constructor shapes.
+-}
+type alias Env =
+    { typeEnv : TypeEnv.GlobalTypeEnv
+    , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
     }
 
 
-{-| Marks every custom type reachable from `t` by any path.
+{-| Returns the constructor shapes of the custom type `t`, from the graph's table if
+it holds `t`, and otherwise worked out from the declaration. It is `Nothing` when
+there is no declaration either.
 -}
-denyAll : Env -> Mono.MonoType -> Acc -> Acc
-denyAll env t acc =
-    case t of
-        Mono.MCustom home name args ->
-            if Mono.layoutSetMember t acc.seenDeny then
-                acc
+shapesOf : Env -> Mono.MonoType -> Maybe (List Mono.CtorShape)
+shapesOf env t =
+    case Mono.layoutMapGet t env.ctorShapes of
+        Just shapes ->
+            Just shapes
 
-            else
-                let
-                    acc1 =
-                        addCtor home name t { acc | seenDeny = Mono.layoutSetInsert t acc.seenDeny }
-
-                    acc2 =
-                        List.foldl (\child a -> denyAll env (Hash.value child) a) acc1 args
-                in
-                case shapesOf env t of
-                    Just shapes ->
-                        List.foldl (\s a -> List.foldl (denyAll env) a s.fieldTypes) acc2 shapes
-
-                    Nothing ->
-                        acc2
-
-        Mono.MList e ->
-            denyAll env (Hash.value e) acc
-
-        Mono.MTuple shape ->
-            List.foldl (\child a -> denyAll env (Hash.value child) a) acc (Mono.tupleToList shape)
-
-        Mono.MRecord fields ->
-            Dict.foldl (\_ ft a -> denyAll env (Hash.value ft) a) acc fields
-
-        Mono.MFunction _ params result ->
-            List.foldl (\child a -> denyAll env (Hash.value child) a) (denyAll env (Hash.value result) acc) params
-
-        _ ->
-            acc
+        Nothing ->
+            Analysis.ctorShapesOf env.typeEnv t
 
 
-{-| Marks the types of `refs` found anywhere in `t`, each closed by
-`fieldClosure`.
+{-| Marks the custom type `t`, whose type constructor is `home`.`name`, without looking
+inside it.
 -}
-declared : Env -> Set Visibility.TypeRef -> Mono.MonoType -> Acc -> Acc
-declared env refs t acc =
-    case t of
-        Mono.MCustom home name args ->
-            let
-                acc1 =
-                    if Set.member ( ModuleName.toComparableCanonical home, name ) refs then
-                        fieldClosure env t acc
+addCtor : ModuleName.Canonical -> String -> Mono.MonoType -> Acc -> Acc
+addCtor home name t acc =
+    if ( ModuleName.toComparableCanonical home, name ) == maybeRef && not (isFixed t) then
+        -- A `Maybe` in a field of a fixed type, whose form the kernels take from its type too.
+        acc
 
-                    else
-                        acc
-            in
-            List.foldl (\child a -> declared env refs (Hash.value child) a) acc1 args
-
-        Mono.MList e ->
-            declared env refs (Hash.value e) acc
-
-        Mono.MTuple shape ->
-            List.foldl (\child a -> declared env refs (Hash.value child) a) acc (Mono.tupleToList shape)
-
-        Mono.MRecord fields ->
-            Dict.foldl (\_ ft a -> declared env refs (Hash.value ft) a) acc fields
-
-        Mono.MFunction _ params result ->
-            List.foldl (\child a -> declared env refs (Hash.value child) a) (declared env refs (Hash.value result) acc) params
-
-        _ ->
-            acc
+    else
+        { acc
+            | ctors = Set.insert ( ModuleName.toComparableCanonical home, name ) acc.ctors
+            , instances = Mono.layoutSetInsert t acc.instances
+        }
 
 
-{-| Marks `t` and what a kernel that builds or reads `t` can see of it: the
+{-| Marks `t` and what a kernel that builds or reads `t` is taken to see of it: the
 fields of a custom type whose declared type is not a bare type variable, the
-parts of a list, tuple or record, and the parameters of a function. A
-kernel-owned type is looked into like any other: an effect manager's command
-type is kernel-owned and the kernel reads its fields, while an opaque type
-(`type Bytes = Bytes`, `type JsArray a = JsArray a`) has no field that is not a
-type variable.
+parts of a list, tuple or record, and the parameters of a function. The result
+of a function is left out. A kernel-owned type is looked into like any other.
 -}
 fieldClosure : Env -> Mono.MonoType -> Acc -> Acc
 fieldClosure env t acc =
@@ -498,8 +394,9 @@ fieldClosure env t acc =
             acc
 
 
-{-| The ( constructor name, field index ) pairs of the custom type
-`home`.`name` whose declared type is a bare type variable.
+{-| Returns the constructor fields of the custom type `home`.`name` whose declared type
+is a bare type variable, each as the constructor's name and the field's index. The set
+is empty when there is no declaration.
 -}
 declaredVarFields : Env -> ModuleName.Canonical -> String -> Set ( String, Int )
 declaredVarFields env home name =

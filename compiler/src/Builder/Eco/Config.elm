@@ -9,24 +9,23 @@ them into one `EcoConfig`. `Compiler.Config` owns that type: what each setting
 means, its default, and which settings put a token in the `Config.hash` cache
 key.
 
-The settings start from the build mode's defaults, `Config.default` for an
-optimized build and `Config.devDefaults` for a dev build (see `Terminal.Make`),
-and then come from three places, applied in this order, each overriding only
-the settings it names. The first is a JSON file, `eco-config.json` in the
-project root or a file named with `--config`, which can set every setting.
-Values read from the file go through `Config.clamp`, which brings out-of-range
-values back within bounds, and a warning is printed for each value it changed.
-The second is the environment, and the third the `eco make` command line, which
-set only the commonly used settings of `subset`, each under an `ECO_*` variable
-and a flag of the same meaning. The environment also sets the reports and
-validators of `diagnostics`, which change no generated code and have no flag.
+The settings start from the build mode's defaults, `Config.default` in
+optimized mode and `Config.devDefaults` in dev mode (see `Terminal.Make`),
+and then come from three places, applied in this order, a later one winning
+over an earlier one. The first is a JSON file, `eco-config.json` in the
+project root or a file named with `--config`, which can set any key that
+`Config.decoderWith` reads. Values read from the file go through `Config.clamp`,
+and its warnings are printed. The second is the environment, and the third is
+the command line. Both set the commonly used settings of `subset`, each through
+an `ECO_*` variable or a flag. The environment also sets the reports and
+validators of `diagnostics`, which have no flag.
 
-A variable that is set to a value its setting does not accept prints a warning
-on stderr and is ignored, and so is a blank one. A variable the compiler no
-longer reads, a setting moved to the file or a diagnostic renamed, prints a
-warning naming what replaced it. Words are matched after trimming whitespace and
-ignoring case, and numbers after trimming. A switch is on for `1`, `true`, `yes`
-or `on`, and off for `0`, `false`, `no` or `off`.
+A variable whose value is blank is ignored. One with a value its setting does
+not accept is ignored with a warning on stderr. A variable listed in `retired`
+is not read, and prints a warning that names what to use instead, even when its
+value is blank. Words are matched after trimming whitespace and ignoring case,
+and numbers after trimming. A switch is on for `1`, `true`, `yes` or `on`, and
+off for `0`, `false`, `no` or `off`.
 
 @docs load, loadForJar, Source
 @docs Setting, CliFlag, subset, diagnostics, retired
@@ -44,7 +43,7 @@ import Utils.Task.Extra as Task
 
 
 {-| Returns the configuration for a project rooted at `root`, built in four
-layers, each overriding only the settings it names: `modeDefaults`, the build
+layers, a later one winning over an earlier one: `modeDefaults`, the build
 mode's defaults (`Config.default` for optimized mode, `Config.devDefaults` for
 dev mode); the settings read from a configuration file; the environment's
 settings; and the command line's.
@@ -54,9 +53,9 @@ otherwise. A key the file leaves out keeps `modeDefaults`' value
 (`Config.decoderWith`). If the default file does not exist, `modeDefaults` is
 used without comment, but a missing explicit file fails with
 `Exit.MakeConfigNotFound`. A file that cannot be read fails with
-`Exit.MakeFileIO`, and one that cannot be decoded with `Exit.MakeBadConfig`. A
-decoded file has its out-of-range values clamped, with a warning on stderr for
-each. The environment's warnings are those the module docstring describes.
+`Exit.MakeFileIO`, and one that cannot be decoded with `Exit.MakeBadConfig`. The
+settings read go through `Config.clamp`, whose warnings are printed on stderr.
+The environment gives warnings too, as the module docstring describes.
 
 -}
 load : EcoConfig -> Source -> FilePath -> Task Exit.Make EcoConfig
@@ -65,7 +64,7 @@ load modeDefaults source root =
         |> Task.map Tuple.first
 
 
-{-| Returns the configuration of a `.jar` build (E11): `load`'s, with every
+{-| Returns the configuration of a `.jar` build: `load`'s, with every
 `Config.jvmProfile` setting forced to its value afterwards, so that nothing
 the user sets can switch one back and `Config.hash` sees the forced values.
 
@@ -119,8 +118,8 @@ loadForJar modeDefaults source root =
             )
 
 
-{-| `load`'s configuration, with the path and contents of the configuration
-file it read, if any.
+{-| Returns `load`'s configuration, with the path and contents of the
+configuration file it read, if any.
 -}
 loadWithFile : EcoConfig -> Source -> FilePath -> Task Exit.Make ( EcoConfig, Maybe ( FilePath, String ) )
 loadWithFile modeDefaults source root =
@@ -132,16 +131,16 @@ loadWithFile modeDefaults source root =
             )
 
 
-{-| A decoder for the Bool at the dotted `key` of a configuration file, or
-`Nothing` when the file does not set it.
+{-| Produces a decoder for the Bool at the dotted `key` of a configuration file,
+which gives `Nothing` when the file does not set it.
 -}
 keyProbe : String -> D.Decoder x (Maybe Bool)
 keyProbe key =
     nestedProbe (String.split "." key)
 
 
-{-| A decoder for the Bool at the path of object keys `names`, or `Nothing`
-when a key on the way is missing.
+{-| Produces a decoder for the Bool at the path of object keys `names`, which
+gives `Nothing` when a key on the way is missing.
 -}
 nestedProbe : List String -> D.Decoder x (Maybe Bool)
 nestedProbe names =
@@ -153,7 +152,7 @@ nestedProbe names =
             D.optionalField name (nestedProbe rest) Nothing
 
 
-{-| `true` or `false`, as JSON writes a Bool.
+{-| Returns `true` or `false`, as JSON writes `b`.
 -}
 boolText : Bool -> String
 boolText b =
@@ -202,9 +201,9 @@ loadBase modeDefaults maybeExplicit root =
             )
 
 
-{-| Where a build's settings come from besides the environment: the `--config`
-file, if one is named, and the settings given on the command line, each a
-function that sets one, applied in order after the environment.
+{-| What the command line says about a build's settings: the `--config` file, if
+one is named, and the settings given as flags, each as the change it makes.
+`load` applies those changes in order, after the environment's.
 -}
 type alias Source =
     { configPath : Maybe FilePath
@@ -215,12 +214,12 @@ type alias Source =
 {-| One setting that the environment, or both the environment and the command
 line, can set.
 
-`flag` is its `eco make` flag, or `Nothing` for an environment-only
-diagnostic, and `env` its variable. `key` is where it lives in
-`eco-config.json`, `expects` says in words what a value may be, and `examples`
-gives a few values, for warnings and for the flag's error message. `parse`
-turns a value into the change it makes, or `Nothing` when the value is not one
-it accepts.
+`flag` is its command-line flag, or `Nothing` for an environment-only
+diagnostic, and `env` its variable. `key` names the place it has in
+`eco-config.json`, or the places when it sets several keys. `expects` says in
+words what a value may be, and `examples` gives a few values. `parse` turns a
+value into the change it makes, or `Nothing` when the value is not one it
+accepts.
 
 -}
 type alias Setting =
@@ -233,10 +232,10 @@ type alias Setting =
     }
 
 
-{-| An `eco make` flag of a setting: its name without the leading `--`, whether
+{-| The command-line flag of a setting: its name without the leading `--`, whether
 it is a switch that takes no value and turns its setting on, a short name for
 its value (`level` in `--opt-level=<level>`, unused for a switch), and the
-sentence `--help` shows for it.
+text `--help` shows for it.
 -}
 type alias CliFlag =
     { name : String
@@ -260,8 +259,8 @@ switchFlag name help =
     Just { name = name, switch = True, value = "", help = help }
 
 
-{-| The commonly used settings, which the environment and the command line both
-set, with the same meaning (plans/native-options-tidy-up.md):
+{-| The commonly used settings, which the environment and the command line can
+both set:
 
   - `--opt-level` / `ECO_OPT_LEVEL`: `native.optLevel`, 0 to 3. `-O` is a
     short alias of the flag.
@@ -270,7 +269,8 @@ set, with the same meaning (plans/native-options-tidy-up.md):
     or `cgu`.
   - `--mono-engine` / `ECO_MONO_ENGINE`: `mono.engine`, `subst`, `solver` or
     `diff`.
-  - `--mono-lss` / `ECO_MONO_LSS`: `mono.lss.enabled`, a switch.
+  - `--mono-lss` / `ECO_MONO_LSS`: `mono.lss.enabled`, on or off. The flag takes
+    a value.
   - `--mono-lss-report` / `ECO_REPORT_LSS`: `mono.lss.report`. The flag is a
     switch that turns it on; the variable can also turn it off.
   - `--inline-threshold` / `ECO_INLINE_THRESHOLD`: `inline.preMonoThreshold`,
@@ -278,7 +278,11 @@ set, with the same meaning (plans/native-options-tidy-up.md):
   - `--inline-report` / `ECO_REPORT_INLINE`: `inline.report`, as
     `--mono-lss-report`.
   - `--borrow` / `ECO_BORROW`: `borrow.enabled`; `rc` turns it on with
-    `borrow.reify` `rc`, and on turns it on with `off`.
+    `borrow.reify` `rc`, on turns it on with `off`, and off turns it off and
+    leaves `borrow.reify` as it was.
+  - `--incremental` / `ECO_INCREMENTAL`: `incremental`, on or off. The flag takes
+    a value, because the default differs between builds and a switch could only
+    turn it on.
 
 -}
 subset : List Setting
@@ -330,16 +334,24 @@ subset =
                                     updateBorrow (\b -> { b | enabled = False })
                             )
       }
+    , boolSetting (valueFlag "incremental" "on-or-off" "Keep caches that make the next build faster, on or off (default off with --optimize, on in dev mode and for eco run). Off compiles everything once, fastest; the output is the same either way.")
+        "ECO_INCREMENTAL"
+        "incremental"
+        (\b cfg -> { cfg | incremental = b })
     ]
 
 
-{-| The reports and validators, which the environment sets and the command line
-does not: every report and census under `ECO_REPORT_<NAME>`, and every validator
-under `ECO_VALIDATE_<NAME>` (plans/native-options-tidy-up.md). Each is a switch,
-except `ECO_REPORT_CTOR`, which is the path `repr.census` writes its table to,
-and is unset by a blank value or `0`. `ECO_REPORT_BORROW` and
-`ECO_VALIDATE_BORROW` also switch borrow inference on when they switch on, since
-it runs only for them.
+{-| The reports and validators that the environment sets and the command line
+does not: a report or census has a variable `ECO_REPORT_<NAME>`, and a validator
+`ECO_VALIDATE_<NAME>`.
+
+Each is a switch, except `ECO_REPORT_CTOR`, which is the path that the table of
+`repr.census` is written to; `0` turns that census off. `ECO_REPORT_CTOR` and
+`ECO_REPORT_STAGING` also add tags to the MLIR, as `Config.ReprConfig` and
+`Config.MonoConfig` describe. Turning on `ECO_REPORT_BORROW` or
+`ECO_VALIDATE_BORROW` turns on `borrow.enabled` too, which they need, and
+turning one off leaves `borrow.enabled` as it was.
+
 -}
 diagnostics : List Setting
 diagnostics =
@@ -386,9 +398,9 @@ diagnostics =
     ]
 
 
-{-| The variables the compiler read before plans/native-options-tidy-up.md and
-reads no longer, each with what replaced it: a renamed variable, or the key to
-set in `eco-config.json`.
+{-| Names of variables that set nothing, each with the advice given when one of
+them is set: the variables to use instead, or the key to set in
+`eco-config.json`.
 -}
 retired : List ( String, String )
 retired =
@@ -564,7 +576,7 @@ parseBool raw =
         Nothing
 
 
-{-| A switch setting: `set` applies the value `parseBool` reads.
+{-| Builds a switch setting, in which `set` applies the value `parseBool` reads.
 -}
 boolSetting : Maybe CliFlag -> String -> String -> (Bool -> EcoConfig -> EcoConfig) -> Setting
 boolSetting flag env key set =
@@ -577,8 +589,8 @@ boolSetting flag env key set =
     }
 
 
-{-| An integer setting, accepting an integer from `low` to `high`, or with no
-upper bound when `high` is `Nothing`.
+{-| Builds an integer setting, which accepts an integer from `low` to `high`, or
+with no upper bound when `high` is `Nothing`.
 -}
 intSetting : Maybe CliFlag -> String -> String -> Int -> Maybe Int -> List String -> (Int -> EcoConfig -> EcoConfig) -> Setting
 intSetting flag env key low high examples set =
@@ -660,7 +672,8 @@ updateList f cfg =
     { cfg | list = f cfg.list }
 
 
-{-| Returns `cfg` with `f` applied to its pre-link collection settings.
+{-| Returns `cfg` with `f` applied to its settings of the garbage collection
+before linking.
 -}
 updateGc : (Config.GcConfig -> Config.GcConfig) -> EcoConfig -> EcoConfig
 updateGc f cfg =

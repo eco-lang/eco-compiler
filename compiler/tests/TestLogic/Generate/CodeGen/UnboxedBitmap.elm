@@ -3,19 +3,18 @@ module TestLogic.Generate.CodeGen.UnboxedBitmap exposing (expectUnboxedBitmap, c
 {-| Checks that the slot kinds in generated MLIR agree with the operand types
 of the ops that carry them, so that a heap object or closure whose kinds
 misdescribe the values stored in it is caught in the MLIR the code generator
-produces. (The module keeps its historical name: only the tuple ops still
-carry an integer bitmap.)
+produces. Despite the module's name, only the tuple ops carry an integer
+bitmap.
 
 A _slot kind_ is 0 for a boxed value (`!eco.value`), 1 for an Int (`i64`), 2
 for a Float (`f64`) and 3 for a Char (`i32`). The record and custom construct
-ops record one kind per field in a `slot_kinds` array (a dense `i8` array;
-wide-object Phase 3), and so do the closure ops `eco.papCreate` and
-`eco.papExtend` (one entry per captured operand or new argument; wide-object
-Phase 2). Only the tuple construct ops record their kinds in an integer
-attribute, their _unboxed bitmap_, with slot N in bits 2N and 2N+1; a tuple has
-at most three slots. The operand types
-compared against them are the ones the op records in its `_operand_types`
-attribute, read with `TestLogic.Generate.CodeGen.Invariants.extractOperandTypes`.
+ops record one kind per field in a `slot_kinds` array (a dense `i8` array), and
+so do the closure ops `eco.papCreate` and `eco.papExtend` (one entry per
+captured operand or new argument). Only the tuple construct ops record their
+kinds in an integer attribute, their _unboxed bitmap_, with slot N in bits 2N
+and 2N+1; a tuple has at most three slots. The operand types compared against
+them are the ones the op records in its `_operand_types` attribute, read with
+`TestLogic.Generate.CodeGen.Invariants.extractOperandTypes`.
 
 A Bool is `!eco.value` when it is stored in a heap object or captured by a
 closure, so an `i1` in any operand position that is compared (for a list cons,
@@ -28,9 +27,8 @@ nesting depth:
     `unboxed_bitmap` holds the kind of operand N, for every recorded operand.
   - `eco.construct.record` and `eco.construct.custom`: `slot_kinds` is present
     and has one entry per field (`field_count` / `size`), and entry N is the
-    kind of operand N. The
-    op carries no `unboxed_bitmap` (the backend rejects it as stale since
-    wide-object Phase 3D).
+    kind of operand N. The op carries no `unboxed_bitmap`, which the backend
+    rejects as stale.
   - `eco.papCreate`: `slot_kinds` has one entry per captured operand, and entry
     N is the kind of operand N.
   - `eco.papExtend`: `slot_kinds` has one entry per new argument, and entry N
@@ -41,24 +39,27 @@ nesting depth:
 
 A closure op without `slot_kinds` passes only when it has no compared
 operands. A missing tuple bitmap reads as 0 (every slot boxed) and a missing
-`head_unboxed` as false. An op with no `_operand_types` attribute is not
-checked.
+`head_unboxed` as false. An op with no `_operand_types` attribute is checked
+only for a stale `unboxed_bitmap`, and only if it constructs a record or a
+custom.
 
 `checkClosureKindLimits` checks a separate property of the closure ops: that
-their kind attributes have the post-Phase-2 form the backend expects. No
-`eco.papCreate`, `eco.papExtend` or `eco.papCreateGroup` carries a u64 kind
-bitmap (`unboxed_bitmap`, `newargs_unboxed_bitmap`, `unboxed_bitmaps`); every
-`slot_kinds` array (per sibling for a group) has at most 2047 entries
-(`HeapLimits.maxStageArity`, HEAP\_078); and a papExtend has at most 2047 real
-new arguments (operand 0, the closure, is not counted).
+their kind attributes have the form the backend expects and stay within the
+largest stage arity a closure may have, `HeapLimits.maxStageArity`. An
+`eco.papCreate` carries no `unboxed_bitmap`, an `eco.papExtend` no
+`newargs_unboxed_bitmap` and an `eco.papCreateGroup` no `unboxed_bitmaps`: a
+bitmap of 64 bits is too narrow for the kinds of a wide closure. Within the
+limit are the length of each `slot_kinds` array (one array per sibling for a
+group), the `arity` of a papCreate, and the number of real new arguments of a
+papExtend (operand 0, the closure, is not counted).
 
 Among what is not tested: the `head_kind` attribute of `eco.construct.list`,
 the kinds of `eco.papCreateGroup` siblings, the types of function parameters
 and results, and whether a recorded operand type matches the type of the SSA
 value actually passed.
 
-`expectSlotKinds` compiles a module and compares the `slot_kinds` of the one
-op of a given name with an expected list.
+`expectSlotKinds` compiles a module and compares the `slot_kinds` of each op
+of a given name with an expected list.
 
 @docs expectUnboxedBitmap, checkUnboxedBitmap, checkClosureKindLimits, expectSlotKinds
 
@@ -84,12 +85,10 @@ import TestLogic.TestPipeline exposing (runToMlir)
 
 
 {-| Returns an expectation that passes when `srcModule` compiles to MLIR and
-every op the module docstring lists has an unboxed bitmap, or for a list cons a
-`head_unboxed` flag, that agrees with its operand types under the rules set out
-there.
+`checkUnboxedBitmap` finds no violation in it.
 
-A compilation failure fails with its message. Otherwise the expectation fails
-with the first violation found, as
+A compilation failure fails with its message. Otherwise a failure has one line
+per violation, as
 `TestLogic.Generate.CodeGen.Invariants.violationsToExpectation` describes.
 
 -}
@@ -103,7 +102,8 @@ expectUnboxedBitmap srcModule =
             violationsToExpectation (checkUnboxedBitmap mlirModule)
 
 
-{-| Returns every violation in `mlirModule`: those of the tuple, record and
+{-| Returns the violations in `mlirModule` of the rules the module docstring
+sets out for `expectUnboxedBitmap`: those of the tuple, record and
 custom construct ops, then of the list cons ops, then of `eco.papCreate`, then
 of `eco.papExtend`.
 -}
@@ -182,7 +182,8 @@ checkContainerSlotKinds op =
         ++ checkContainerSlotKindsOnly op
 
 
-{-| `checkContainerSlotKinds` without the stale-bitmap check.
+{-| Returns the violations `checkContainerSlotKinds` describes, other than a
+stale `unboxed_bitmap`.
 -}
 checkContainerSlotKindsOnly : MlirOp -> List Violation
 checkContainerSlotKindsOnly op =
@@ -248,9 +249,9 @@ expectSlotKinds opName expected srcModule =
                     Expect.fail ("expected an " ++ opName ++ " op, found none")
 
                 ops ->
-                    -- Every copy: constant-thunk folding (CGEN_082) emits a
-                    -- constant's body again at each use, so one construction
-                    -- in the source can be several ops.
+                    -- Every copy: constant-thunk folding emits a constant's
+                    -- body again at each use, so one construction in the
+                    -- source can be several ops.
                     ops
                         |> List.map (getArrayAttr "slot_kinds" >> Maybe.map (List.filterMap extractKind))
                         |> Expect.equal (List.repeat (List.length ops) (Just expected))
@@ -266,8 +267,8 @@ checkBitmapBit op bitmap index operandType =
 
 {-| Returns the slot kind held in slot `index` of `bitmap`.
 
-Only tuple bitmaps (at most 3 slots) are still carried as integers. The slot
-is read with float arithmetic, which is exact for them.
+The slot is read with float arithmetic, which is exact for the bitmap of a
+tuple, as that has at most three slots.
 
 -}
 slotKind : Int -> Int -> Int
@@ -495,7 +496,7 @@ checkClosureKinds op operandLabel types =
                 ]
 
 
-{-| The integer held by one `slot_kinds` entry, or `Nothing` for an entry that
+{-| Returns the integer held by one `slot_kinds` entry, or `Nothing` for an entry that
 is not an integer.
 -}
 extractKind : MlirAttr -> Maybe Int
@@ -508,10 +509,11 @@ extractKind attr =
             Nothing
 
 
-{-| Returns the violation, if any, for operand `index` of a closure op, whose
-type is `operandType`, against its `slot_kinds` entry `kind`. An `i1` operand
-is reported whatever the entry holds; otherwise the operand is reported when
-the entry differs from the kind its type requires.
+{-| Returns the violation, if any, for the operand of `op` that `slot_kinds`
+entry `index` describes, whose type is `operandType` and whose entry is `kind`.
+For an `eco.papExtend` that is operand `index` + 1, after the closure. An `i1`
+operand is reported whatever the entry holds; otherwise the operand is reported
+when the entry differs from the kind its type requires.
 -}
 checkSlotKind : MlirOp -> Int -> Int -> MlirType -> String -> Maybe Violation
 checkSlotKind op index kind operandType operandLabel =
@@ -547,9 +549,9 @@ checkSlotKind op index kind operandType operandLabel =
         Nothing
 
 
-{-| Returns one violation for each closure-op kind attribute that breaks the
-post-Phase-2 form the module docstring sets out: the `eco.papExtend` ops
-first, then the `eco.papCreate` ops, then the `eco.papCreateGroup` ops.
+{-| Returns one violation for each breach of the form and limits the module
+docstring sets out for closure ops: the `eco.papExtend` ops first, then the
+`eco.papCreate` ops, then the `eco.papCreateGroup` ops.
 -}
 checkClosureKindLimits : MlirModule -> List Violation
 checkClosureKindLimits mlirModule =
@@ -558,8 +560,8 @@ checkClosureKindLimits mlirModule =
         ++ List.concatMap checkPapCreateGroupLimits (findOpsNamed "eco.papCreateGroup" mlirModule)
 
 
-{-| Returns the violation, if any, for a stale u64 kind bitmap `name` that
-`op` still carries (a closure op, or a record or custom construct op).
+{-| Returns the violation, if any, for a stale integer kind bitmap `name` that
+`op` carries (a closure op, or a record or custom construct op).
 -}
 checkNoLegacyBitmap : MlirOp -> String -> Maybe Violation
 checkNoLegacyBitmap op name =
@@ -596,14 +598,14 @@ checkSlotCount op label count =
         Nothing
 
 
-{-| The number of entries of the `slot_kinds` array of `op`; 0 when absent.
+{-| Returns the number of entries of the `slot_kinds` array of `op`; 0 when absent.
 -}
 slotKindsLength : MlirOp -> Int
 slotKindsLength op =
     getArrayAttr "slot_kinds" op |> Maybe.map List.length |> Maybe.withDefault 0
 
 
-{-| Returns the limit violations of one `eco.papExtend`: a legacy
+{-| Returns the limit violations of one `eco.papExtend`: a stale
 `newargs_unboxed_bitmap`, then its `slot_kinds` length, then its number of
 real new arguments, which leaves out operand 0 (the closure).
 -}
@@ -620,7 +622,7 @@ checkPapExtendLimits op =
         ]
 
 
-{-| Returns the limit violations of one `eco.papCreate`: a legacy
+{-| Returns the limit violations of one `eco.papCreate`: a stale
 `unboxed_bitmap`, then its `slot_kinds` length, then its `arity`.
 -}
 checkPapCreateLimits : MlirOp -> List Violation
@@ -632,7 +634,7 @@ checkPapCreateLimits op =
         ]
 
 
-{-| Returns the limit violations of one `eco.papCreateGroup`: a legacy
+{-| Returns the limit violations of one `eco.papCreateGroup`: a stale
 `unboxed_bitmaps`, then the length of each sibling's `slot_kinds` array.
 -}
 checkPapCreateGroupLimits : MlirOp -> List Violation
@@ -648,7 +650,7 @@ checkPapCreateGroupLimits op =
         |> List.filterMap identity
 
 
-{-| The number of items of an array attribute; 0 for any other attribute.
+{-| Returns the number of items of an array attribute; 0 for any other attribute.
 -}
 extractArrayLength : MlirAttr -> Int
 extractArrayLength attr =

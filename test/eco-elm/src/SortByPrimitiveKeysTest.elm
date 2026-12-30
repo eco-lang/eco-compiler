@@ -1,11 +1,12 @@
 module SortByPrimitiveKeysTest exposing (main)
 
-{-| `List.sortBy` and `List.sortWith` over Int, Float and Char elements with
-Int, Float and Char keys box nothing (plans/primitive-boxing-elimination.md
-step 1). The results are printed as Strings, because a `Debug.log` of a bare
-primitive boxes until step 7b. Equal keys keep their order (`by-mod`). NaN keys
-are covered by the kernel's unit test (test/kernel/ListSortKernelTest.cpp): the
-JS target orders them differently.
+{-| `List.sortBy` and `List.sortWith` on Int, Float and Char elements pass elements and keys raw. A
+sort that boxed them would still give the right order, so the order alone would not show it.
+
+The `BOXES` line allows the program no boxed Int, Float or Char. The results are logged as Strings,
+and the CHECK lines give the order of each. In `by-mod`, elements with equal keys keep their order.
+NaN keys are left out because the JS target orders them differently;
+`test/kernel/ListSortKernelTest.cpp` tests one with the native kernel.
 
 -}
 
@@ -24,26 +25,36 @@ JS target orders them differently.
 import Html exposing (text)
 
 
+{-| Five distinct Ints, out of order.
+-}
 ints : List Int
 ints =
     [ 3, 1, 2, 5, 4 ]
 
 
+{-| Three Floats, out of order, one of them negative.
+-}
 floats : List Float
 floats =
     [ 0.5, -1.5, 2.5 ]
 
 
+{-| Four distinct Chars, out of order.
+-}
 chars : List Char
 chars =
     [ 'c', 'a', 'z', 'b' ]
 
 
+{-| Returns the Ints in decimal, separated by commas.
+-}
 showInts : List Int -> String
 showInts xs =
     String.join "," (List.map String.fromInt xs)
 
 
+{-| Returns the Floats as `String.fromFloat` writes them, separated by commas.
+-}
 showFloats : List Float -> String
 showFloats xs =
     String.join "," (List.map String.fromFloat xs)

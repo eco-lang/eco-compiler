@@ -1,9 +1,10 @@
 //===- SocketEvents.cpp - Socket results to the eco thread ----------------===//
 //
-// The queue is a singleton that is never destroyed, so a post from the reactor thread during process exit does not
-// touch freed memory. The event deque is guarded by its mutex; `count` and `workPending` are atomics so the ready
-// predicate needs no lock. The dispatch table and the work list are touched on the eco thread only and are not
-// locked.
+// The event queue is shared by all threads and guarded by a mutex. Beside it are two atomics, the number of events and
+// a flag for requested work, from which the ready predicate answers without a lock: the Scheduler calls it with its own
+// lock held. The dispatch table and the list of requested work have no lock, because only the eco thread uses them.
+//
+// All of this is one object that is never destroyed, so the reactor thread may still post while the process exits.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,36 +25,39 @@
 namespace Eco::System {
 
 namespace {
-// The queue's state. `sched` caches `Scheduler::instance()`, the process-wide scheduler, so a post need not look it up.
-// The queue's state. `sched` is bound once, on the thread that first calls `queue()`.
+
+/// The event queue, with the dispatch table and the requested work.
 struct EventQueue {
     std::mutex m;
-    std::deque<SocketEvent> q;
-    std::atomic<size_t> count{0};          // the size of `q`, readable without `m`
-    std::atomic<bool> workPending{false};  // set by requestSocketWork, cleared by the drain
-    Scheduler* sched;
-    // Eco thread only.
+    std::deque<SocketEvent> q;             ///< Guarded by `m`.
+    std::atomic<size_t> count{0};          ///< The size of `q`, changed under `m` and read without it.
+    std::atomic<bool> workPending{false};  ///< Whether `work` holds a function the drain has yet to call.
+    Scheduler* sched;                      ///< The process's Scheduler, which is never destroyed. Not null.
+
+    // Used on the eco thread only.
     SocketEventDispatchFn dispatch[SocketEvent::kKinds] = {};
     std::vector<SocketWorkFn> work;
 
+    /// Creates an empty queue, and the Scheduler if there is none yet, so it must run on the eco thread.
     EventQueue() : sched(&Scheduler::instance()) {}
 };
 
-// Returns the queue, creating it on the first call. ensureSocketEvents() makes that first call on the eco thread,
-// before any reactor object exists.
+/// Returns the queue, creating it on the first call, which must be made on the eco thread. The reference is valid for
+/// the rest of the process's life.
 EventQueue& queue() {
     static auto* q = new EventQueue();   // never deleted
     return *q;
 }
 
-// The drain's ready predicate: true if an event is queued or socket work is requested. Takes no lock.
+/// Returns whether the drain has an event to take or work to call. This is the drain's ready predicate.
 bool socketEventsReady() {
     auto& q = queue();
     return q.count.load(std::memory_order_acquire) > 0 ||
            q.workPending.load(std::memory_order_acquire);
 }
 
-// Moves the oldest queued event into `out` and returns true, or returns false if the queue is empty.
+/// Moves the oldest queued event into `out` and returns true, or returns false, leaving `out` alone, if the
+/// queue is empty.
 bool tryPop(SocketEvent& out) {
     auto& q = queue();
     std::lock_guard<std::mutex> lk(q.m);
@@ -64,11 +68,11 @@ bool tryPop(SocketEvent& out) {
     return true;
 }
 
-// The scheduler stop hook: closes every reactor handler, so the program's listeners and connections do not stay
-// open after the scheduler loop stops.
+/// Closes the handlers registered with the reactor, and waits for that, as `IoReactor::closeAll` describes. It is the
+/// Scheduler stop hook that `ensureSocketEvents` registers.
 void socketStopHook() { IoReactor::instance().closeAll(); }
 
-// Releases the OS resources of an orphan: its connection, if any, is aborted on the reactor thread.
+/// Has the reactor thread abort the connection that the orphan `ev` carries, if any, and leaves `ev` without it.
 void releaseOrphan(SocketEvent& ev) {
     if (ev.conn) {
         std::shared_ptr<Conn> c = std::move(ev.conn);
@@ -82,12 +86,12 @@ uint64_t currentHeapGeneration() { return Allocator::instance().heapGeneration()
 
 void ensureSocketEvents() {
     (void)queue();
-    static bool done = false;   // eco thread only
+    static bool done = false;
     if (done) return;
     done = true;
     addDrainSource(&socketEventsDrain, &socketEventsReady);
     Scheduler::instance().addStopHook(&socketStopHook);
-    (void)IoReactor::instance();   // start the reactor from the eco thread
+    (void)IoReactor::instance();   // creates the reactor if there is none yet
 }
 
 void postSocketEvent(SocketEvent ev) {
@@ -97,7 +101,7 @@ void postSocketEvent(SocketEvent ev) {
         q.q.push_back(std::move(ev));
         q.count.fetch_add(1, std::memory_order_acq_rel);
     }
-    // Outside q.m, so q.m is never held while the Scheduler's mutex is taken.
+    // This takes the Scheduler's lock, so `q.m` has been released first and the two are never held together.
     q.sched->notifyWorkAvailableFromAsync();
 }
 
@@ -124,12 +128,12 @@ void socketEventsDrain() {
         if (q.workPending.exchange(false, std::memory_order_acq_rel)) {
             std::vector<SocketWorkFn> todo;
             todo.swap(q.work);
-            for (SocketWorkFn fn : todo) fn();   // they drain() themselves
+            for (SocketWorkFn fn : todo) fn();
         }
         SocketEvent ev;
         while (tryPop(ev)) {
             if (ev.gen != currentHeapGeneration()) {
-                releaseOrphan(ev);   // a dead heap's event: no resume, no count
+                releaseOrphan(ev);
                 continue;
             }
             SocketEventDispatchFn fn = q.dispatch[static_cast<int>(ev.kind)];
@@ -140,7 +144,7 @@ void socketEventsDrain() {
             if (fn(ev)) Scheduler::instance().drain();
         }
     } catch (const std::exception& e) {
-        ::Eco::Kernel::reportFatal(e.what());   // never unwind into the scheduler loop
+        ::Eco::Kernel::reportFatal(e.what());
     } catch (...) {
         ::Eco::Kernel::reportFatal("unknown native exception in the socket event drain");
     }

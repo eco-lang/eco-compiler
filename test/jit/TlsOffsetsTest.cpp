@@ -1,6 +1,33 @@
-// TlsOffsets (T1, plans/eco-run-jit-12-tls-fast-paths.md, CGEN_104): the host's thread-pointer
-// offsets of eco_tl_bump_state and eco_tl_root_sp, their check on a plain thread and on a 64 MiB
-// stack thread (how the program thread is made), and the decision's rules 1 and 2.
+// JIT code may reach two thread-local words of the runtime, `eco_tl_bump_state` and `eco_tl_root_sp`, by adding a
+// fixed offset to the thread pointer (inline TLS, which `EcoJitTls.h` describes). The offsets are read on one thread
+// and may be used on another. Where they do not hold, the code would read and write some other memory, so
+// `LazyEngine::stackMapsComplete`, which a host calls on the program's thread before the program runs, checks them
+// there and ends the process if they fail. These tests check the offsets, the function that checks them, the choice
+// between inline TLS and calls, and the check that the lowering and the engine made the same choice.
+//
+// The offsets are those of the test program itself, from `hostTlsOffsets`. The two words are written only on a new
+// thread that has no heap, and are restored before it ends.
+//
+// What the tests establish:
+//
+// - `hostOffsets`: on x86-64 with glibc there are offsets, they lead to the two words on the thread that runs the test,
+//   and they are negative. In a build that does not support inline TLS, `checkHostTlsOffsets` returns an error.
+// - `plainThread` and `bigStackThread`: on x86-64 with glibc, the offsets pass `checkHostTlsOffsets` on a `std::thread`
+//   and on a thread made with a 64 MiB stack, the size asked for a program's own thread. On each, a value written to a
+//   word by name is read back through its offset.
+// - `decision`: `decideHostTlsWith` gives no offsets for RuntimeDyld. On Linux it gives none for JITLink with
+//   `ECO_JIT_TLS` "0". On x86-64 with glibc it gives the host's offsets for "1", an empty value and no value.
+// - `wrongOffsetsFail`: `checkHostTlsOffsets` returns an error on a new thread if the offset of `eco_tl_bump_state` is
+//   8 too large.
+// - `agreement`: `checkInlineTlsAgreement` returns an error when only one side uses inline TLS, and none when
+//   both or neither do.
+//
+// Some of the tests pass without checking anything. `plainThread` and `bigStackThread` do so on any host but x86-64
+// with glibc, `wrongOffsetsFail` where there are no offsets, and `hostOffsets` in a static musl build that has them.
+//
+// Among what is not tested: a wrong offset of `eco_tl_root_sp` alone, the choice when the host's own offsets fail their
+// check, `decideHostTls` with the real environment variable, whether the 64 MiB stack size was accepted, and JIT code
+// that uses the offsets.
 
 #include "JitTests.hpp"
 #include "TlsTestSupport.hpp"
@@ -20,14 +47,19 @@ using TlsTestSupport::TlsWordGuard;
 
 namespace {
 
+/// Whether these tests require the host to have the offsets. It is false in a static musl build, even one configured
+/// with `ECO_JIT_TLS_MUSL`, where `hostTlsOffsets` does return them.
 #if defined(__x86_64__) && defined(__GLIBC__)
 constexpr bool kInlineHost = true;
 #else
 constexpr bool kInlineHost = false;
 #endif
 
-// On the calling thread (which has no heap): the offsets check, and a value written to each word
-// reads back through %fs:offset. Returns an empty string or what failed.
+/// Checks `o` on the calling thread, and returns an empty string or what failed.
+///
+/// `checkHostTlsOffsets` must accept `o`. On x86-64 ELF, a value written to each word by name must also be read back at
+/// its offset from the thread pointer. The words are restored before the function returns, but the calling thread must
+/// have no heap, because they hold false values in between.
 std::string checkOnThisThread(const eco::jit::HostTlsOffsets &o) {
     if (llvm::Error err = eco::jit::checkHostTlsOffsets(o))
         return "checkHostTlsOffsets: " + llvm::toString(std::move(err));
@@ -44,23 +76,26 @@ std::string checkOnThisThread(const eco::jit::HostTlsOffsets &o) {
     return "";
 }
 
+/// Checks the host's offsets against the addresses of the two words on the calling thread, on x86-64 with glibc. On any
+/// other host it checks only that `checkHostTlsOffsets` returns an error, and only if there are no offsets.
 void testHostOffsets() {
     auto o = eco::jit::hostTlsOffsets();
     if (!kInlineHost) {
-        if (o) return;   // a host with a form but no glibc: nothing more to say here
+        if (o) return;   // A static musl build that supports inline TLS: not checked here.
         if (!eco::jit::checkHostTlsOffsets({})) TEST_FAIL("checkHostTlsOffsets succeeded with no form");
         return;
     }
     if (!o) TEST_FAIL("hostTlsOffsets() is empty on Linux x86-64 glibc");
 #if defined(__x86_64__) && defined(__ELF__)
-    // Main thread: read only.
+    // This thread may have a heap, so the words are located but not written.
     const uintptr_t tp = TlsTestSupport::threadPointer();
     TEST_ASSERT(static_cast<int64_t>(reinterpret_cast<uintptr_t>(&eco_tl_bump_state) - tp) == o->bumpState);
     TEST_ASSERT(static_cast<int64_t>(reinterpret_cast<uintptr_t>(&Elm::eco_tl_root_sp) - tp) == o->rootSp);
-    TEST_ASSERT(o->bumpState < 0 && o->rootSp < 0);   // variant II: below the thread pointer
+    TEST_ASSERT(o->bumpState < 0 && o->rootSp < 0);   // x86-64 ELF puts this storage below the thread pointer.
 #endif
 }
 
+/// Checks the host's offsets on a `std::thread`. Does nothing if `kInlineHost` is false.
 void testPlainThread() {
     if (!kInlineHost) return;
     auto o = eco::jit::hostTlsOffsets();
@@ -72,17 +107,22 @@ void testPlainThread() {
 }
 
 #if !defined(_WIN32)
+/// What `testBigStackThread` shares with its thread: the offsets to check, and the result, which may be read once the
+/// thread has been joined.
 struct BigStackArgs {
     eco::jit::HostTlsOffsets offsets;
-    std::string failure = "not run";
+    std::string failure = "not run";   ///< Empty if the check passed.
 };
 
+/// Runs `checkOnThisThread` as the body of a pthread. `p` must point to a `BigStackArgs` that outlives the thread, and
+/// its `failure` receives the result. Always returns null.
 void *bigStackBody(void *p) {
     auto *a = static_cast<BigStackArgs *>(p);
     a->failure = checkOnThisThread(a->offsets);
     return nullptr;
 }
 
+/// Checks the host's offsets on a pthread that asks for a 64 MiB stack. Does nothing if `kInlineHost` is false.
 void testBigStackThread() {
     if (!kInlineHost) return;
     auto o = eco::jit::hostTlsOffsets();
@@ -100,9 +140,13 @@ void testBigStackThread() {
     if (!args.failure.empty()) TEST_FAIL("64 MiB stack thread: " + args.failure);
 }
 #else
-void testBigStackThread() {}   // kInlineHost is false on Windows, and there is no pthread_attr_setstacksize
+/// Does nothing. `kInlineHost` is false on Windows, and there is no `pthread_attr_setstacksize`.
+void testBigStackThread() {}
 #endif
 
+/// Checks `decideHostTlsWith` for each linker and for several values of `ECO_JIT_TLS`, which are passed as arguments,
+/// and the reason it gives for having no offsets. The JITLink cases run only on Linux, and those that expect offsets
+/// only if `kInlineHost` is true.
 void testDecision() {
     std::string r;
     eco::EcoJITOptions rtdyld;
@@ -116,7 +160,7 @@ void testDecision() {
     r.clear();
     TEST_ASSERT(!eco::jit::decideHostTlsWith(jitlink, "0", &r));
     TEST_ASSERT(r == "ECO_JIT_TLS=0");
-    // A reason is optional.
+    // The pointer that receives the reason may be null.
     TEST_ASSERT(!eco::jit::decideHostTlsWith(jitlink, "0", nullptr));
     if (kInlineHost) {
         auto host = eco::jit::hostTlsOffsets();
@@ -130,10 +174,11 @@ void testDecision() {
 #endif
 }
 
-// The 12 review's T3: offsets that are wrong for a thread fail the check on that thread.
+/// Checks that `checkHostTlsOffsets` returns an error on a new thread when the offset of `eco_tl_bump_state` is 8 too
+/// large. The error's text is not checked. Does nothing if the host has no offsets.
 void testWrongOffsetsFail() {
     auto host = eco::jit::hostTlsOffsets();
-    if (!host) return;   // no form here: hostOffsets covers it
+    if (!host) return;   // `testHostOffsets` covers a host without offsets.
     std::string failure = "not run";
     std::thread t([&] {
         eco::jit::HostTlsOffsets bad = *host;
@@ -149,7 +194,8 @@ void testWrongOffsetsFail() {
     if (!failure.empty()) TEST_FAIL(failure);
 }
 
-// The 12 review's T6: lowering and linking must agree on inline TLS (loadProgram's refusal).
+/// Checks `checkInlineTlsAgreement` for all four combinations of its two sides, and the text of the error for code
+/// lowered for inline TLS and an engine without the offsets. The offsets are made up, and are never used as offsets.
 void testAgreement() {
     eco::jit::HostTlsOffsets some{-16, -8};
     TEST_ASSERT(!eco::jit::checkInlineTlsAgreement(true, some));

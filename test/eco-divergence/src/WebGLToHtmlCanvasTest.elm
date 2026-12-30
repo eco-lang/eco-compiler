@@ -1,9 +1,11 @@
 module WebGLToHtmlCanvasTest exposing (main)
 
-{-| `WebGL.toHtml` natively and on the JVM is an empty `canvas` element with the caller's attributes
-(plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, decision D2): nothing renders, so
-`Html.Dom.htmlToString` writes `<canvas ...></canvas>`. In a browser Elm's WebGL.js draws the entities into
-a live canvas, or, without a WebGL context, shows an "Enable WebGL" link instead.
+{-| A native or JVM program has no WebGL context to draw into, so there `WebGL.toHtml` gives an
+empty `canvas` element with the caller's attributes, and the entities are not drawn.
+
+The program serialises a scene of one triangle with `Html.Dom.htmlToString` and checks that the
+canvas has its `width` and `height` and no content.
+
 -}
 
 -- DIVERGENCE: Elm renders a live WebGL canvas (or an "Enable WebGL" link without a context); eco renders an empty canvas element
@@ -19,20 +21,28 @@ import System
 import WebGL exposing (Shader)
 
 
+{-| The attributes of one vertex, which are its position alone.
+-}
 type alias Vertex =
     { position : Vec3 }
 
 
+{-| A vertex shader that uses the position unchanged.
+-}
 vertexShader : Shader Vertex {} {}
 vertexShader =
     [glsl| attribute vec3 position; void main () { gl_Position = vec4(position, 1.0); } |]
 
 
+{-| A fragment shader that colours every pixel white.
+-}
 fragmentShader : Shader {} {} {}
 fragmentShader =
     [glsl| precision mediump float; void main () { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); } |]
 
 
+{-| One triangle drawn with the two shaders.
+-}
 entity : WebGL.Entity
 entity =
     WebGL.entity vertexShader fragmentShader (WebGL.triangles [ ( Vertex (vec3 0 0 0), Vertex (vec3 1 1 0), Vertex (vec3 1 -1 0) ) ]) {}

@@ -1,6 +1,9 @@
 //===- EcoProgramManifest.cpp - The unit manifest of a program set ---------===//
 //
-// See EcoProgramManifest.h.
+// The encoded form is a line of text that names the format and its version, a 32-bit count of entries, and the entries.
+// Numbers and raw bytes are written as `EcoByteCodec.h` describes. An entry is its kind and its number, 32 bits each,
+// then the 32 bytes of the request digest and the 32 bytes of the entry key. An entry of kind `HotUnit` goes on with
+// one byte that is 1 if the request had feedback and 0 if not, and after a 1 the 32 bytes of the feedback's digest.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,8 +20,8 @@
 namespace eco::jit {
 
 namespace {
-// Version 2 (U21): a tier-1 entry is followed by its request's feedback, one byte (0 none, 1 a
-// digest) and the digest's 32 bytes when there is one; the other kinds have nothing more.
+/// The first bytes of an encoded manifest, which name the format and its version. Whoever changes the format must give
+/// it another version here, and must also raise the manifest's version in `kProgramItemVersions` of EcoProgramCache.h.
 constexpr llvm::StringLiteral kManifestMagic("eco-unit-manifest=2\n");
 } // namespace
 
@@ -96,6 +99,7 @@ std::string ProgramManifest::encode() const {
 llvm::Error ProgramManifest::decode(llvm::StringRef in) {
     bytes::Reader r(in);
     r.expect(kManifestMagic);
+    // 72 bytes is the smallest entry: kind, number and two digests.
     const uint32_t n = r.count(72);
     std::unordered_map<uint64_t, Entry> map;
     map.reserve(n);

@@ -1,0 +1,68 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm src/Compiler/MonoOpt/NullableMaybe.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-27 16:57:53.225294661 +0000
+@@ -167,10 +167,11 @@
+ above `Mono.nullWordMaxIndex`.
+ 
+ A dropped type is represented in the ordinary way, which changes the words of the
+-types that hold it, so the whole assignment starts again without it. Which
+-member of a cycle is dropped depends on where the walk enters the cycle. The
+-candidates are therefore walked in the order of their layout keys
+-(`Mono.toComparableLayoutType`), whatever their order in `cands`.
++types that hold it, so the whole assignment starts again without it. A candidate has one
++payload, so it is on at most one cycle, and the cycle does not depend on where the walk
++enters it. The member dropped is the one of the cycle with the least layout key
++(`Mono.toComparableLayoutType`). So whether a type is nullable depends only on the types its
++payload leads to, whatever else is in `cands`.
+ 
+ -}
+ assignNullWords :
+@@ -198,7 +199,7 @@
+ 
+                                 Nothing ->
+                                     if Mono.layoutSetMember t visiting then
+-                                        Err t
++                                        Err (leastOfCycle candMap t)
+ 
+                                     else
+                                         wordsOf (Mono.layoutSetInsert t visiting) memo c.payload
+@@ -228,7 +229,38 @@
+                 Err bad ->
+                     attempt (List.filter (\( k, _ ) -> not (Mono.eqKeyLayout k bad)) live) (bad :: dropped)
+     in
+-    attempt (List.sortBy (\( k, _ ) -> Mono.toComparableLayoutType k) cands) []
++    attempt cands []
++
++
++{-| Returns the member with the least layout key of the cycle that `start` is on, which its
++payloads lead round through the candidates `candMap`.
++-}
++leastOfCycle : Mono.LayoutMap { a | payload : Mono.MonoType } -> Mono.MonoType -> Mono.MonoType
++leastOfCycle candMap start =
++    let
++        go : Mono.MonoType -> Mono.MonoType -> String -> Mono.MonoType
++        go t least leastKey =
++            case Mono.layoutMapGet t candMap of
++                Just c ->
++                    if Mono.eqKeyLayout c.payload start then
++                        least
++
++                    else
++                        let
++                            key : String
++                            key =
++                                Mono.toComparableLayoutType c.payload
++                        in
++                        if key < leastKey then
++                            go c.payload c.payload key
++
++                        else
++                            go c.payload least leastKey
++
++                Nothing ->
++                    least
++    in
++    go start start (Mono.toComparableLayoutType start)
+ 
+ 
+ {-| Returns the null word of the candidate `c`, given the words `w` its payload can

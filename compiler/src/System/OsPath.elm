@@ -1,19 +1,18 @@
 module System.OsPath exposing (toPath, fromPath)
 
-{-| Converts between the compiler's paths, which are plain text with `/` as the
-separator (`System.IO.FilePath`), and eco/system's `Path`.
+{-| The compiler names files with plain text (`System.IO.FilePath`), and
+eco/system names them with parsed records (`Path`). This module converts between
+the two.
 
-eco/system parses every path it is given with `Path.fromPosixString` and prints
-every path it hands back with `Path.toPosixString`, so these two are all the
-conversion there is. Both are lexical, as the `Path` module describes: parsing
-drops repeated separators, `.` entries and a trailing separator or dot, and
-lets `..` cancel the entry before it. One more thing follows: `""` parses to
-the current directory, so a caller must deal with an empty path before
-converting it (plans/compiler-io-on-eco-system.md §6.1).
+Parsing is lexical, as the `Path` module describes, and two results of that
+matter here. `..` cancels the entry before it without looking at the disk, so a
+path that goes through a symbolic link can come to name something else. And `""`
+parses to the current directory, so code that means an empty path to be an error
+must check for it before converting.
 
-On Windows, a path the system hands back, such as the current directory or a
-resolved path, holds `\`; `fromPath` turns each into `/`, as the eco/kernel
-kernels did, because the compiler's `fp*` helpers split on `/` only.
+The `fp` functions of `Utils.Main`, which take path text apart, split it on `/`
+only. On Windows a path that eco/system gives back may hold `\`, so `fromPath`
+turns each `\` into `/` there.
 
 @docs toPath, fromPath
 
@@ -23,15 +22,15 @@ import Path exposing (Path)
 import System
 
 
-{-| The `Path` eco/system reads the text as.
+{-| Parses the text as a path in POSIX syntax, on every platform.
 -}
 toPath : String -> Path
 toPath =
     Path.fromPosixString
 
 
-{-| The text of a path eco/system gave, with every `\` turned into `/` on
-Windows.
+{-| Prints `path` with `/` between its entries. When `platform` is Windows, each
+`\` in the text becomes `/` too. Elsewhere a `\` is kept.
 -}
 fromPath : System.Platform -> Path -> String
 fromPath platform path =

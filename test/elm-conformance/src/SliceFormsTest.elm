@@ -1,11 +1,20 @@
 module SliceFormsTest exposing (main)
 
-{-| `String.slice`, `left`, `right`, `dropLeft` and `dropRight` (plans/native-vs-js-gaps-2.md M5: from a
-flat String a range is built inline, a copy of at most 31 bytes of a UTF-8 form as a leaf with a hash slot and
-a longer range as a view or slice): lengths around 31/32 and 128/129, slices of slices and of views (collapsed
-onto the root), UTF-16 sources and ropes, negative and clamped indices, results compared, appended, used as
-Dict keys, and taken in a loop of 300,000 slices so that collections fall between them. Recorded from Elm on
-node.
+{-| eco makes a slice of a String in several ways: at most 128 units are copied and a longer range
+shares the source, and a copy of at most 31 units from an ASCII String is built by inline code. A
+mistake at one of those limits, or in the offset of a slice of a slice, would give the wrong text.
+This program checks `String.slice`, `left`, `right`, `dropLeft` and `dropRight`:
+
+  - `lens` and `codes`: the length and the sum of codes of slices of 31, 32, 128, 129 and 600 units,
+    of one unit, of empty and reversed ranges, and of a `right` of a `left`.
+  - `nested`: slices of a slice that shares its source.
+  - `wide` and `rope`: a UTF-16 source, and a rope (a String kept as a tree of its pieces) sliced
+    across its join and inside one half.
+  - `neg`: negative indices and indices past the ends.
+  - `dict`: slices used as `Dict` keys.
+  - `loop`: 300,000 slices, meant to be enough for garbage collections to fall between them.
+
+The expected output is what Elm gives on node.
 
 -}
 
@@ -21,31 +30,44 @@ node.
 import Dict
 
 
+{-| The 26 lower-case letters.
+-}
 alphabet : String
 alphabet =
     "abcdefghijklmnopqrstuvwxyz"
 
 
+{-| An ASCII String of 10,400 units, flat in the native runtime.
+-}
 ascii : String
 ascii =
     String.repeat 400 alphabet
 
 
+{-| A UTF-16 String of 4,000 units, flat in the native runtime, with an `é` in every ten.
+-}
 wide : String
 wide =
     String.repeat 400 "abcdéfghij"
 
 
+{-| A rope of two halves of 18,200 units, each long enough for `++` not to copy it.
+-}
 rope : String
 rope =
     String.repeat 700 alphabet ++ String.repeat 700 alphabet
 
 
+{-| Returns the sum of the code points of `s`.
+-}
 sumCodes : String -> Int
 sumCodes s =
     String.foldl (\c a -> a + Char.toCode c) 0 s
 
 
+{-| Adds to `acc`, for each `i` up to 300,000, the length of a slice of `ascii` of 1 to 40 units and
+its first code modulo 3.
+-}
 loop : Int -> Int -> Int
 loop i acc =
     if i >= 300000 then

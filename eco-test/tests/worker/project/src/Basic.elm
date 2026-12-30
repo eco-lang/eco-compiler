@@ -1,6 +1,13 @@
 module Basic exposing (main)
 
-{-| Passing, failing, todo, skipped, fuzz and Debug.log-ing tests, and a small indexed suite.
+{-| The ordinary life of a worker: it announces its tests, runs them, and reports each kind of
+result.
+
+The plain tests are two passes, one of which writes a `Debug.log`, a failure, a todo, a fuzz test
+that passes and one that fails, beside a skipped test. Of the three indexed suites, `squares`
+passes, `odd` fails at its even indices, and `none` has size 0, which counts as one failing test,
+like an empty `Test.concat`.
+
 -}
 
 import Eco.Test.Worker

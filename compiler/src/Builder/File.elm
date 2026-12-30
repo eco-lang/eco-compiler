@@ -1,24 +1,27 @@
 module Builder.File exposing
     ( Time(..), getTime, zeroTime, timeEncoder, timeDecoder
-    , readBinary, writeBinary
+    , readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
     , readUtf8, readUtf8OrError, writeUtf8
+    , readHashed
     , writePackage, copyPackageSource, fingerprintPackageSource
     , exists, remove
     , withStreamingWriter
     )
 
-{-| The builder keeps caches on disk and decides what to rebuild by comparing
-files, and this module is the small set of file operations it does that with.
+{-| The builder keeps caches on disk and decides what to rebuild by the contents
+of the files. This module is the small set of file operations it does
+that with.
 
 Three facts shape the module. A cache file may be missing or damaged, and either
 way the builder should rebuild rather than stop, so `readBinary` treats both as
-absent. Every other read or write here is expected to succeed, and an IO error
-crashes the program instead of being returned. And a package's source is text,
-so it is copied as UTF-8 strings, and only the files a build needs are kept:
-`src/`, `elm.json`, `LICENSE` and `README.md`.
+absent. Most other reads and writes here are expected to succeed, and an IO error
+crashes the program; `readUtf8OrError` is the one that returns the error instead.
+And of a package's source only `src/`, `elm.json`, `LICENSE` and `README.md` are
+kept.
 
-A modification time (`Time`) is what staleness is judged by. It is stored in
-cache files as a count of milliseconds since the epoch.
+Whether a source file has changed is told by a hash of its bytes (`readHashed`,
+`fingerprintPackageSource`). A modification time (`Time`) takes no part in that: it
+only puts error messages in order.
 
 
 # File Modification Time
@@ -28,12 +31,17 @@ cache files as a count of milliseconds since the epoch.
 
 # Binary File Operations
 
-@docs readBinary, writeBinary
+@docs readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
 
 
 # UTF-8 File Operations
 
 @docs readUtf8, readUtf8OrError, writeUtf8
+
+
+# Reading with a Hash
+
+@docs readHashed
 
 
 # Package Management
@@ -52,6 +60,7 @@ cache files as a count of milliseconds since the epoch.
 
 -}
 
+import Bytes exposing (Bytes)
 import Bytes.Decode
 import Bytes.Encode
 import Codec.Archive.Zip as Zip
@@ -87,8 +96,8 @@ getTime path =
     Task.map Time (Utils.dirGetModificationTime path)
 
 
-{-| The modification time at the epoch, 0 milliseconds. It stands in where
-there is no file to take a time from.
+{-| The modification time at the epoch, 0 milliseconds, for use where no file's
+time is at hand.
 -}
 zeroTime : Time
 zeroTime =
@@ -114,21 +123,57 @@ writeBinary toEncoder path value =
 
 
 {-| Reads and decodes the file at `path`, giving `Nothing` when there is no
-file there, when it cannot be read, or when `decoder` fails on it.
+file there, when it cannot be read, or when `decoder` fails on it. The result
+does not tell a damaged file from a missing one.
 
-In the last two cases a "Corrupt File" box naming the path and the error is
-printed to stderr first. Its byte offset is always 0, because
-`Utils.Main.binaryDecodeFileOrFail` reports no position. A caller cannot tell a
-damaged file from a missing one.
+When there is a file but reading or decoding it fails, a "Corrupt File" box
+naming the path and the error is printed to stderr first. Its byte offset is
+always 0, the only position `Utils.Main.binaryDecodeFileOrFail` gives.
 
 -}
 readBinary : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
-readBinary decoder path =
+readBinary decoder =
+    readBytesWith (Bytes.Decode.decode decoder)
+
+
+{-| `readBinary`, but it prints nothing when `decoder` fails on a file that another
+version of the compiler wrote. `isOther` tells whether it did, from the versions of
+the formats in the file. If it fails itself, the file counts as damaged.
+-}
+readBinaryOfVersion : Bytes.Decode.Decoder Bool -> Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
+readBinaryOfVersion isOther decoder path =
+    readBytesWith
+        (\bytes ->
+            case Bytes.Decode.decode decoder bytes of
+                Just a ->
+                    Just (Just a)
+
+                Nothing ->
+                    if Bytes.Decode.decode isOther bytes == Just True then
+                        Just Nothing
+
+                    else
+                        Nothing
+        )
+        path
+        |> Task.map (Maybe.andThen identity)
+
+
+{-| `readBinary`, with the hash (`Eco.Hash.bytes128`) of the bytes that were
+decoded.
+-}
+readBinaryHashed : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe ( String, a ))
+readBinaryHashed decoder =
+    readBytesWith (\bytes -> Maybe.map (Tuple.pair (Eco.Hash.bytes128 bytes)) (Bytes.Decode.decode decoder bytes))
+
+
+readBytesWith : (Bytes -> Maybe a) -> FilePath -> Task Never (Maybe a)
+readBytesWith read path =
     Utils.dirDoesFileExist path
         |> Task.andThen
             (\pathExists ->
                 if pathExists then
-                    Utils.binaryDecodeFileOrFail decoder path
+                    Utils.binaryReadFileOrFail read path
                         |> Task.andThen
                             (\result ->
                                 case result of
@@ -202,18 +247,42 @@ readUtf8 path =
 
 
 {-| Reads the file at `path` as a UTF-8 string, failing with the `IOError` when it
-cannot be read. An invalid UTF-8 sequence reads as U+FFFD, as `Codec.Utf8.decode`
-describes.
+cannot be read. An empty `path` fails with `FileNotFound ""`.
+
+Invalid UTF-8 is not an error. `Codec.Utf8.decode` describes the text it gives.
+
 -}
 readUtf8OrError : FilePath -> Task IOError String
 readUtf8OrError path =
+    Task.map Utf8.decode (readBytesOrError path)
+
+
+{-| Reads the file at `path`, failing as `readUtf8OrError` does.
+-}
+readBytesOrError : FilePath -> Task IOError Bytes
+readBytesOrError path =
     if String.isEmpty path then
         Task.fail (IOErr.FileNotFound path)
 
     else
         FileSystem.readFile (OsPath.toPath path)
-            |> Task.map Utf8.decode
             |> Task.mapError (IOErr.fromFileSystem path)
+
+
+
+-- ====== READ WITH A HASH ======
+
+
+{-| Reads the file at `path` and gives the hash of its bytes
+(`Eco.Hash.bytes128`) with the bytes, which `Codec.Utf8.decode` turns into the text
+that `readUtf8` gives. The hash is of exactly those bytes, even if the file is being
+edited. The program crashes on an IO error, including when the file does not exist.
+-}
+readHashed : FilePath -> Task Never ( String, Bytes )
+readHashed path =
+    readBytesOrError path
+        |> Task.map (\bytes -> ( Eco.Hash.bytes128 bytes, bytes ))
+        |> IO.crashOnError
 
 
 
@@ -223,9 +292,10 @@ readUtf8OrError path =
 {-| Unpacks a package archive into `destination`, keeping only `src/`,
 `elm.json`, `LICENSE` and `README.md`.
 
-The first entry of the archive is taken to be its root directory, and its path
-is cut from the front of every other entry's path. The files are written as
-UTF-8 text. An empty archive writes nothing.
+The first entry of the archive is taken to be its root directory and is not
+written. As many characters as its path has are cut from the front of each other
+entry's path. The files are written as UTF-8 text. An empty archive writes
+nothing.
 
 -}
 writePackage : FilePath -> Zip.Archive -> Task Never ()
@@ -277,13 +347,12 @@ writeEntry destination root entry =
 
 {-| Copies a package's source from the directory `source` into
 `destination`, keeping the same files as `writePackage`: `elm.json`, `LICENSE`,
-`README.md` and everything under `src/`. Nothing else is copied, so build
-artifacts in `source` are left behind and the package is built afresh from the
-copy. This lets a package whose source may be read-only, such as an installed
-kernel, be built in a writable cache.
+`README.md` and the files under `src/`. Build artifacts beside them are left
+behind, so the copy can be built afresh, and `source` itself is not written to.
 
-Any of the four that does not exist is skipped. Files are copied as UTF-8 text,
-and the program crashes on an IO error.
+Any of the four that does not exist is skipped. The bytes of a file are copied as
+they are, so the copy has the fingerprint of `source` unless `source` was edited
+meanwhile. The program crashes on an IO error.
 
 -}
 copyPackageSource : FilePath -> FilePath -> Task Never ()
@@ -295,20 +364,15 @@ copyPackageSource source destination =
         [ "elm.json", "LICENSE", "README.md", "src" ]
 
 
-{-| Computes a short string that changes when the package source in `source`
-changes. It is built from the relative path, size and modification time of
-`elm.json` and of every file under `src/`, sorted by path, and records how many
-files there were and two hashes of that list. An edit that changes a file's size
-or modification time, an addition, a removal or a rename changes it, barring a
-hash collision. `LICENSE` and `README.md` are not part of it.
+{-| Computes a short string for telling whether the package source in `source`
+has changed: `v2:`, the number of files, `:` and a hash. The hash is of a list with
+the relative path of `elm.json` and of each file under `src/`, sorted by path, each
+with the hash of the file's bytes (`Eco.Hash.bytes128` both times). Changing a
+file's contents, or adding, removing or renaming a file, gives another string.
+Modification times take no part, and `LICENSE` and `README.md` are not read.
 
 A missing `elm.json` or `src/` is skipped rather than reported, so a directory
 with neither still gets a fingerprint.
-
-The hashes are the narrow `Eco.Hash.stringWithSeed`, whose results the
-`Eco.Hash` docstring says agree between the compiler's builds for strings with
-no character above U+FFFF, so for such paths a fingerprint written by one build
-matches the one another computes.
 
 -}
 fingerprintPackageSource : FilePath -> Task Never String
@@ -321,26 +385,23 @@ fingerprintPackageSource source =
                     rendered : String
                     rendered =
                         entries
-                            |> List.sortBy (\( path, _, _ ) -> path)
-                            |> List.map (\( path, size, mtime ) -> path ++ "\t" ++ String.fromInt size ++ "\t" ++ String.fromInt mtime ++ "\n")
+                            |> List.sortBy Tuple.first
+                            |> List.map (\( path, hash ) -> path ++ "\t" ++ hash ++ "\n")
                             |> String.concat
                 in
-                "v1:"
+                "v2:"
                     ++ String.fromInt (List.length entries)
                     ++ ":"
-                    ++ String.fromInt (Eco.Hash.stringWithSeed 23 rendered)
-                    ++ ":"
-                    ++ String.fromInt (Eco.Hash.stringWithSeed 7919 rendered)
+                    ++ Eco.Hash.bytes128 (Utf8.encode rendered)
             )
 
 
 {-| Adds the fingerprint entries of `relPath` (relative to `root`) to `acc`: one
-entry of path, size in bytes and modification time in milliseconds for a file,
-the entries of everything below it for a directory, and none when nothing is
-there. Existence is checked first because reading the size or modification time
-of a missing file crashes.
+entry of path and content hash for a file, the entries of everything below it for a
+directory, and none when nothing is there. Existence is checked first because
+reading a missing file crashes.
 -}
-fingerprintPath : FilePath -> FilePath -> List ( FilePath, Int, Int ) -> Task Never (List ( FilePath, Int, Int ))
+fingerprintPath : FilePath -> FilePath -> List ( FilePath, String ) -> Task Never (List ( FilePath, String ))
 fingerprintPath root relPath acc =
     let
         fullPath : FilePath
@@ -365,12 +426,8 @@ fingerprintPath root relPath acc =
                         |> Task.andThen
                             (\isFile ->
                                 if isFile then
-                                    Utils.dirGetFileSize fullPath
-                                        |> Task.andThen
-                                            (\size ->
-                                                Utils.dirGetModificationTime fullPath
-                                                    |> Task.map (\mtime -> ( relPath, size, Time.posixToMillis mtime ) :: acc)
-                                            )
+                                    readHashed fullPath
+                                        |> Task.map (\( hash, _ ) -> ( relPath, hash ) :: acc)
 
                                 else
                                     Task.succeed acc
@@ -378,8 +435,8 @@ fingerprintPath root relPath acc =
             )
 
 
-{-| Copies the file or directory tree at `source` to `destination`, reading
-and writing each file as UTF-8 text. Nothing is done when `source` does not
+{-| Copies the file or directory tree at `source` to `destination`, giving each
+new file the same bytes and not the same mode or times. Nothing is done when `source` does not
 exist, so an optional entry such as `LICENSE` may be absent.
 -}
 copyPath : FilePath -> FilePath -> Task Never ()
@@ -402,8 +459,9 @@ copyPath source destination =
                         |> Task.andThen
                             (\isFile ->
                                 if isFile then
-                                    readUtf8 source
-                                        |> Task.andThen (writeUtf8 destination)
+                                    readBytesOrError source
+                                        |> IO.crashOnError
+                                        |> Task.andThen (writeBinary Bytes.Encode.bytes destination)
 
                                 else
                                     Task.succeed ()
@@ -415,7 +473,8 @@ copyPath source destination =
 -- ====== EXISTS ======
 
 
-{-| Tells whether a file exists at `path`.
+{-| Tells whether a file exists at `path`. A directory is not a file here, and a
+path that cannot be examined counts as having none.
 -}
 exists : FilePath -> Task Never Bool
 exists path =
@@ -426,7 +485,8 @@ exists path =
 -- ====== REMOVE FILES ======
 
 
-{-| Removes the file at `path`, doing nothing when there is no file there.
+{-| Removes the file at `path`, doing nothing when there is no file there. The
+program crashes if a file that is there cannot be removed.
 -}
 remove : FilePath -> Task Never ()
 remove path =
@@ -445,11 +505,12 @@ remove path =
 -- ====== STREAMING ======
 
 
-{-| Opens `path` for writing, runs `callback` with a function that appends a
-string to the file, closes the file, and gives the callback's result.
+{-| Opens `path` for writing, emptying a file already there, runs `callback` with
+a function that appends a string to the file as UTF-8, closes the file, and gives
+the callback's result. The program crashes on an IO error.
 
-The program crashes on an IO error, and a crash inside `callback` leaves the
-file unclosed.
+The strings follow one another in the file when each append is started after the
+one before has finished.
 
 -}
 withStreamingWriter :

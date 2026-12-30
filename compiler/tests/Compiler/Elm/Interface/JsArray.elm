@@ -11,13 +11,13 @@ module that defines the `JsArray` type.
 
 It is a mock, and it differs from the elm/core source that
 `Compiler.PackageCompilation.JsArraySource` carries in one way: it declares only nine
-functions, `empty`, `push`, `length`, `slice`, `foldl`, `foldr`,
+values, `empty`, `push`, `length`, `slice`, `foldl`, `foldr`,
 `initializeFromList`, `map` and `unsafeGet`. Others in that source, such as
 `singleton` and `initialize`, are not in it. Its `JsArray a` union is the one
 compiling that source gives: `type JsArray a = JsArray a`, exposed without its
 constructor.
 
-Each function's annotation quantifies over every type variable in its type,
+Each value's annotation quantifies over every type variable in its type,
 which `mkAnnotation` finds with `collectFreeVars`.
 
 -}
@@ -46,7 +46,7 @@ jsArrayModuleName =
 -- ============================================================================
 
 
-{-| The mock interface of `Elm.JsArray`: the eight functions of `jsArrayValues`
+{-| The mock interface of `Elm.JsArray`: the nine values of `jsArrayValues`
 and the `JsArray` union, with no aliases or operators, in the `elm/core`
 package.
 -}
@@ -203,7 +203,7 @@ jsArrayUnions =
 -- ============================================================================
 
 
-{-| The annotations of the nine functions the mock module exposes, keyed by
+{-| The annotations of the nine values the mock module exposes, keyed by
 name.
 -}
 jsArrayValues : Dict Name (Can.Annotation Name)

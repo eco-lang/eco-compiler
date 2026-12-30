@@ -1,4 +1,8 @@
 //===- Report.cpp - The reporters' shared helpers and factory ---------------===//
+//
+// This file also defines those member functions of `Spool` that ReportFactories.hpp declares without a body.
+//
+//===----------------------------------------------------------------------===//
 
 #include "Report.hpp"
 
@@ -15,7 +19,7 @@ namespace Elm::EcoTest {
 
 namespace {
 
-// The buffer size of an OutputSink.
+/// The most bytes an `OutputSink` holds back. A longer text is written without being copied.
 constexpr std::size_t kSinkBuffer = 1024 * 1024;
 
 } // namespace
@@ -53,14 +57,14 @@ std::string jsNumberToString(double value) {
         return value > 0 ? "Infinity" : "-Infinity";
     }
     if (value == 0) {
-        return "0";  // Also -0, as String(-0) gives.
+        return "0";  // Also for -0.
     }
     std::string sign;
     if (value < 0) {
         sign = "-";
         value = -value;
     }
-    // The shortest digits that read back, in scientific form: "d[.ddd]e(+|-)XX".
+    // Without a precision, `to_chars` gives the shortest digits that read back, here as "d[.ddd]e(+|-)XX".
     char buf[64];
     const auto res = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::scientific);
     const std::string_view sci(buf, static_cast<std::size_t>(res.ptr - buf));
@@ -72,7 +76,8 @@ std::string jsNumberToString(double value) {
         }
     }
     const int exponent = std::atoi(std::string(sci.substr(e + 1)).c_str());
-    // ECMA-262 Number::toString: the value is 0.d1d2...dk x 10^n.
+    // With digits d1 to dk, the value is 0.d1d2...dk x 10^n. The cases below, and their limits 21 and -6, are
+    // JavaScript's.
     const int k = static_cast<int>(digits.size());
     const int n = exponent + 1;
     std::string out = sign;
@@ -112,7 +117,6 @@ std::string indentLines(std::string_view text) {
 }
 
 std::string debugToStringString(std::string_view text) {
-    // Elm's `_Debug_addSlashes(str, false)`.
     std::string out = "\"";
     for (char c : text) {
         switch (c) {
@@ -177,7 +181,7 @@ std::string xmlAttributeValue(std::string_view text) {
                 break;
             default:
                 if (static_cast<unsigned char>(c) < 0x20) {
-                    out += "\xEF\xBF\xBD";  // U+FFFD: XML 1.0 cannot hold the other control characters at all.
+                    out += "\xEF\xBF\xBD";  // U+FFFD
                 } else {
                     out.push_back(c);
                 }
@@ -198,7 +202,6 @@ std::string consoleFailureLabels(const std::vector<std::string>& labels, bool co
         return "";
     }
     std::string out;
-    // The descriptions outermost first, then the test (the innermost label).
     for (std::size_t i = kept.size(); i-- > 1;) {
         if (color) {
             out += Ansi::kDarkOn;
@@ -250,7 +253,7 @@ std::optional<long long> elmStringToInt(std::string_view text) {
             return std::nullopt;
         }
         if (value > (1LL << 53)) {
-            return std::nullopt;  // Beyond what a JavaScript number holds exactly; not a task id.
+            return std::nullopt;  // Stops well before `value` could overflow.
         }
         value = value * 10 + (c - '0');
     }
@@ -259,14 +262,16 @@ std::optional<long long> elmStringToInt(std::string_view text) {
 
 namespace {
 
-/**
- * Walks a UTF-8 (WTF-8) string as UTF-16 code units.
- */
+/// A reader that gives the UTF-16 code units of a UTF-8 string one after another.
+///
+/// It refers to the string's bytes, which must stay valid while it is used. A surrogate encoded on its own comes out as
+/// that code unit. Other malformed input gives unspecified units, but nothing is read past the end of the string.
 class Utf16Units {
 public:
+    /// Creates a reader at the start of `s`.
     explicit Utf16Units(std::string_view s) : s_(s) {}
 
-    // Returns the next code unit, or -1 at the end.
+    /// Returns the next code unit, or -1 at the end, however often it is called there.
     int next() {
         if (pendingLow_ >= 0) {
             const int u = pendingLow_;
@@ -310,7 +315,7 @@ public:
 private:
     std::string_view s_;
     std::size_t at_ = 0;
-    int pendingLow_ = -1;
+    int pendingLow_ = -1;  ///< The second half of a surrogate pair whose first half was just returned, or -1.
 };
 
 } // namespace
@@ -322,7 +327,7 @@ int compareUtf16(std::string_view a, std::string_view b) {
         const int x = ua.next();
         const int y = ub.next();
         if (x != y) {
-            return x < y ? -1 : 1;  // -1 (the end) sorts first.
+            return x < y ? -1 : 1;  // A string that ends first gives -1, so it comes first.
         }
         if (x < 0) {
             return 0;

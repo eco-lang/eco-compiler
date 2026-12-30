@@ -1,8 +1,9 @@
 module HashedIdentityGenericTest exposing (main)
 
-{-| HashedIdentityTest.elm's program with ECO_HASH_INLINE=0: every `Hash.Hashed` is hashed by the
-runtime walker (`eco_hash_value`, `eco_hash_walk`) instead of from its stored hash read inline. Its
-CHECK lines must stay identical to HashedIdentityTest.elm's.
+{-| Runs the program of HashedIdentityTest with `ECO_HASH_INLINE=0`, which makes compiled code call
+the runtime for the hash of a `Hash.Hashed` instead of reading the stored hash inline. The `CHECK`
+lines must stay identical to those of HashedIdentityTest: the two together show that both ways give
+the same numbers.
 
 -}
 
@@ -22,6 +23,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the hashes of `Hashed` values alone and as fields, and one value read back.
+-}
 report : () -> ()
 report () =
     let

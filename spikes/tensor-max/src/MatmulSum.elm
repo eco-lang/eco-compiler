@@ -1,21 +1,22 @@
 module MatmulSum exposing (main)
 
-{-| The acceptance program of sub-plan 13's spike
-(plans/eco-0.3.0-elm-explorations-13-tensor-max-study.md): `sum (matmul a b)`
-computed eagerly by `Tensor` and by MAX through `Tensor.Graph`, native, with
-MAX enabled.
+{-| Checks that `Tensor.Graph`, which runs tensor operations on the MAX inference engine, gives the
+results that `Tensor` computes itself. It is a program that runs a few cases and prints a line or
+more for each. It needs MAX to be available: otherwise one error line takes the place of the results
+of all cases but the last.
 
-  - Exact case: `a : [64,32]` and `b : [32,16]`, F32, entries
-    `(i*7 + j*3) mod 11 - 5` (row i, column j), so every product and partial
-    sum is a small integer, exact in f32 whatever the summation order: the two
-    results must be equal.
-  - Tolerance case: the same entries scaled by 0.1 and shifted by 0.03, so
-    neither is exact; the results must agree within a relative 1e-5.
-  - Broadcast case: `a + bias` with `bias : [32]`, the whole [64,32] result
-    compared with `Tensor.add` (exact: one rounding per element either way).
-  - The exact graph is run a second time; that run is served by the kernel's
-    process cache (the kernel prints its compile and run times on stderr).
-  - A graph with mismatched shapes is refused before MAX sees it.
+  - The exact case computes `sum (matmul a b)` from matrices of small integers. Every product and
+    partial sum is an integer that an `F32` holds exactly, so the order of the additions does not
+    matter and the two results must be equal.
+  - The tolerance case is the same with entries that an `F32` cannot hold exactly. The results must
+    agree to within a relative 1e-5.
+  - The broadcast case adds a vector to each row of a matrix. The whole tensors must be equal.
+  - The cached case runs the graph of the exact case again, for which `Tensor.Graph` can use the
+    graph it has already compiled. The result must equal the first one.
+  - The refused case multiplies matrices whose shapes do not fit, and must fail with `Refused`.
+
+The `CHECK` lines below are lines that a passing run prints, in this order. The program prints a few
+others between them.
 
 -}
 
@@ -34,11 +35,20 @@ import Tensor exposing (DType(..), Tensor)
 import Tensor.Graph as Graph
 
 
+{-| What the program is told as it runs.
+
+`Done` carries the text of the finished report.
+
+`Printed` says that writing the report to standard output has ended.
+
+-}
 type Msg
     = Done String
     | Printed
 
 
+{-| The program. It makes the report and writes it to standard output.
+-}
 main : Platform.Program System.Environment System.Environment Msg
 main =
     Platform.worker
@@ -48,6 +58,8 @@ main =
         }
 
 
+{-| Writes the report once it is done.
+-}
 update : Msg -> System.Environment -> ( System.Environment, Cmd Msg )
 update msg env =
     case msg of
@@ -58,11 +70,17 @@ update msg env =
             ( env, Cmd.none )
 
 
+{-| Returns the entry in row `i` and column `j` of the matrices of the exact case: an integer
+between -5 and 5, both included.
+-}
 entry : Int -> Int -> Float
 entry i j =
     toFloat (modBy 11 (i * 7 + j * 3) - 5)
 
 
+{-| Builds an `F32` matrix with `f` applied to each `entry`. Ends the program if `rows` and `cols`
+are not a valid shape.
+-}
 matrix : (Float -> Float) -> Int -> Int -> Tensor
 matrix f rows cols =
     let
@@ -72,12 +90,14 @@ matrix f rows cols =
     Tensor.fromList F32 [ rows, cols ] xs |> orCrash
 
 
+{-| Builds an `F32` tensor of rank 1 from its elements.
+-}
 vector : List Float -> Tensor
 vector xs =
     Tensor.fromList F32 [ List.length xs ] xs |> orCrash
 
 
-{-| The shapes above are valid, so a constructor never gives Nothing here.
+{-| Returns the tensor, or ends the program if there is none.
 -}
 orCrash : Maybe Tensor -> Tensor
 orCrash m =
@@ -89,16 +109,22 @@ orCrash m =
             Debug.todo "invalid tensor shape"
 
 
+{-| The graph of `sum (matmul a b)`, where `a` and `b` are the first and the second input.
+-}
 matmulSum : Graph.Node
 matmulSum =
     Graph.sum (Graph.matmul (Graph.input 0) (Graph.input 1))
 
 
+{-| Returns the first element of a tensor, or NaN if it is empty.
+-}
 first : Tensor -> Float
 first t =
     Tensor.toList t |> List.head |> Maybe.withDefault (0 / 0)
 
 
+{-| Returns the name of the constructor and its message in quotes.
+-}
 errorText : Graph.Error -> String
 errorText e =
     case e of
@@ -112,11 +138,15 @@ errorText e =
             "Failed " ++ quote m
 
 
+{-| Puts `s` in double quotes. It escapes nothing.
+-}
 quote : String -> String
 quote s =
     "\"" ++ s ++ "\""
 
 
+{-| Returns `True` or `False` as text.
+-}
 boolText : Bool -> String
 boolText b =
     if b then
@@ -126,7 +156,11 @@ boolText b =
         "False"
 
 
-{-| Runs every case and gives the lines to print; a MAX error becomes a line.
+{-| Runs the cases one after the other and gives the lines to print, joined into one text.
+
+If any graph but that of the refused case fails, one line with the error replaces the lines of all
+the other cases.
+
 -}
 report : Task Never String
 report =

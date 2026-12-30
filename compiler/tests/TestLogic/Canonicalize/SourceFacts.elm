@@ -6,19 +6,18 @@ module TestLogic.Canonicalize.SourceFacts exposing
     )
 
 {-| Reads two facts about a source program straight from its `Src.Module`,
-without the compiler, so that a check can compare them with what
+without running the compiler, so that a check can compare them with what
 canonicalization reports: the sizes over the runtime's limits, and the names
-bound twice. Each fact is what canonicalization must reject the program for,
+bound twice. Each fact is something canonicalization must reject the program for,
 so a check built on it predicts the rejection from the program itself (an
 _oracle_).
 
 
 # Size limits
 
-`sizeViolations` lists every size over a limit of
-`Compiler.IR.Runtime.HeapLimits`, as canonicalization counts it
-(`Compiler.Canonicalize.Expression`, `Type`, `LocalEnvironment`; HEAP\_019,
-HEAP\_044, HEAP\_078):
+`sizeViolations` lists the sizes over a limit of
+`Compiler.IR.Runtime.HeapLimits`, counted as canonicalization counts them (in
+`Compiler.Canonicalize.Module`, `Expression`, `Type` and `LocalEnvironment`):
 
   - a top-level function, a `let` function or a lambda with more parameters
     than `maxStageArity`;
@@ -44,8 +43,8 @@ message, such as "The function `big` has 2048 parameters".
 
 # Name clashes
 
-`nameClashes` lists every name canonicalization must reject as bound twice
-(CANON\_003), with the title of the report:
+`nameClashes` lists the names canonicalization must reject as bound twice, with
+the title of the report:
 
   - `NAME CLASH`: two top-level values, two types (custom types and aliases
     together), or two constructors (of custom types, and of the aliases whose
@@ -59,7 +58,9 @@ message, such as "The function `big` has 2048 parameters".
     it. An imported name may be bound again.
 
 Among what is not read: operators and their declarations, ports and effect
-managers, exports, and the type variables of annotations.
+managers, exports, the type variables of annotations, and the constructor of an
+alias whose record is inside a `Src.TParens`, which the parser makes for
+parentheses that hold a comment beside the type.
 
 -}
 
@@ -84,7 +85,7 @@ type alias SizeViolation =
     }
 
 
-{-| Every size of `srcModule` over a limit, as the module docstring lists.
+{-| Returns the sizes of `srcModule` over a limit that the module docstring lists.
 -}
 sizeViolations : Src.Module -> List SizeViolation
 sizeViolations (Src.Module data) =
@@ -93,6 +94,9 @@ sizeViolations (Src.Module data) =
         ++ List.concatMap aliasSizes data.aliases
 
 
+{-| Returns the sizes over a limit in one top-level value: its parameters, its
+annotation and its body.
+-}
 valueSizes : A.Located Src.Value -> List SizeViolation
 valueSizes (A.At _ (Src.Value v)) =
     let
@@ -114,6 +118,10 @@ valueSizes (A.At _ (Src.Value v)) =
         ++ exprSizes (patternsNames args) (Src.c1Value v.body)
 
 
+{-| Returns the sizes over a limit in one custom type. Each constructor gives at most
+one violation for its position and one for its field count, besides those of the
+record types in its fields.
+-}
 unionSizes : A.Located Src.Union -> List SizeViolation
 unionSizes (A.At _ (Src.Union _ _ ctor0 ctors)) =
     List.concat <|
@@ -148,6 +156,10 @@ unionSizes (A.At _ (Src.Union _ _ ctor0 ctors)) =
             (ctor0 :: ctors)
 
 
+{-| Returns the sizes over a limit in one type alias. A body that is a record, through
+parentheses, is reported by the name of the alias; any other record type in it is
+"This record".
+-}
 aliasSizes : A.Located Src.Alias -> List SizeViolation
 aliasSizes (A.At _ (Src.Alias a)) =
     let
@@ -174,7 +186,7 @@ aliasSizes (A.At _ (Src.Alias a)) =
             typeSizes tipe
 
 
-{-| The field count and field types of a record type, looking through
+{-| Returns the field count and field types of a record type, looking through
 parentheses, or `Nothing` when the type is not a record.
 -}
 recordBody : Src.Type -> Maybe ( Int, List Src.Type )
@@ -193,6 +205,8 @@ recordBody (A.At _ tipe) =
             Nothing
 
 
+{-| Returns the sizes over a limit in a definition's annotation, if it has one.
+-}
 maybeAnnotationSizes : Maybe (Src.C1 (Src.C2 Src.Type)) -> List SizeViolation
 maybeAnnotationSizes maybeType =
     case maybeType of
@@ -203,7 +217,8 @@ maybeAnnotationSizes maybeType =
             []
 
 
-{-| The records of more than `maxRecordFields` fields in `tipe`.
+{-| Returns a violation for each record type in `tipe` of more than
+`maxRecordFields` fields.
 -}
 typeSizes : Src.Type -> List SizeViolation
 typeSizes tipe =
@@ -218,7 +233,8 @@ typeSizes tipe =
         (recordSizes tipe)
 
 
-{-| The field count of every record type in `tipe`, outermost first.
+{-| Returns the field count of every record type in `tipe`, a record before those
+in its fields.
 -}
 recordSizes : Src.Type -> List Int
 recordSizes (A.At _ tipe) =
@@ -251,22 +267,30 @@ recordSizes (A.At _ tipe) =
             recordSizes t
 
 
+{-| Returns the violation of `subject`, a function, having `n` parameters.
+-}
 tooManyParams : String -> Int -> SizeViolation
 tooManyParams subject n =
     { title = "TOO MANY PARAMETERS", message = subject ++ " has " ++ String.fromInt n ++ " parameters" }
 
 
+{-| Returns the violation of `subject`, a closure, having `n` parameters and captured
+variables together.
+-}
 tooManySlots : String -> Int -> SizeViolation
 tooManySlots subject n =
     { title = "TOO MANY CAPTURED VARIABLES", message = subject ++ " has " ++ String.fromInt n ++ " parameters and captured variables" }
 
 
+{-| Returns the violation of a record type or literal, not directly the body of an
+alias, having `n` fields.
+-}
 tooManyFields : Int -> SizeViolation
 tooManyFields n =
     { title = "TOO MANY FIELDS", message = "This record has " ++ String.fromInt n ++ " fields" }
 
 
-{-| The sizes over a limit in `expr`, whose enclosing scopes bind `locals`
+{-| Returns the sizes over a limit in `expr`, whose enclosing scopes bind `locals`
 locally.
 -}
 exprSizes : Set String -> Src.Expr -> List SizeViolation
@@ -319,8 +343,8 @@ exprSizes locals (A.At _ expr) =
             List.concatMap (exprSizes locals) (children expr)
 
 
-{-| The sizes over a limit of one `let` definition, whose scope, the `let`'s
-own names included, is `scope`.
+{-| Returns the sizes over a limit of one `let` definition. `scope` holds the names
+bound locally around it, the `let`'s own names included.
 -}
 defSizes : Set String -> Src.Def -> List SizeViolation
 defSizes scope def =
@@ -349,9 +373,10 @@ defSizes scope def =
             exprSizes scope body
 
 
-{-| The violation of a closure of `n` parameters binding `bound`, with body
+{-| Returns the violation of a closure of `n` parameters binding `bound`, with body
 `body`, inside scopes binding `locals`, when its parameters plus captured
-variables are over the limit.
+variables are over the limit. A definition without parameters is no closure and
+gives none.
 -}
 closureSlots : String -> Set String -> Int -> Set String -> Src.Expr -> List SizeViolation
 closureSlots subject locals n bound body =
@@ -381,7 +406,7 @@ type alias Clash =
     }
 
 
-{-| Every name of `srcModule` bound twice, as the module docstring lists.
+{-| Returns the names of `srcModule` bound twice that the module docstring lists.
 -}
 nameClashes : Src.Module -> List Clash
 nameClashes (Src.Module data) =
@@ -413,8 +438,9 @@ nameClashes (Src.Module data) =
         ++ List.concatMap (valueClashes topLevel) data.values
 
 
-{-| The constructor a type alias defines: one named like the alias when its
-body is a closed record.
+{-| Returns the constructor a type alias defines: one named like the alias when its
+body is a closed record. A record inside a `Src.TParens` gives `Nothing`, though
+canonicalization gives such an alias a constructor too.
 -}
 aliasCtor : A.Located Src.Alias -> Maybe String
 aliasCtor (A.At _ (Src.Alias a)) =
@@ -426,17 +452,21 @@ aliasCtor (A.At _ (Src.Alias a)) =
             Nothing
 
 
+{-| Returns the `NAME CLASH` of `name`.
+-}
 nameClash : String -> Clash
 nameClash name =
     { title = "NAME CLASH", name = name }
 
 
+{-| Returns the `SHADOWING` of `name`.
+-}
 shadowing : String -> Clash
 shadowing name =
     { title = "SHADOWING", name = name }
 
 
-{-| The clashes of one top-level value, given the module's top-level value
+{-| Returns the clashes of one top-level value, given the module's top-level value
 names `topLevel`.
 -}
 valueClashes : Set String -> A.Located Src.Value -> List Clash
@@ -467,7 +497,7 @@ type alias Scope =
     }
 
 
-{-| The clashes of binding `names` together in `scope`: a name among them twice
+{-| Returns the clashes of binding `names` together in `scope`: a name among them twice
 is a `NAME CLASH`, and one already in scope is `SHADOWING`.
 -}
 bindingClashes : Scope -> List String -> List Clash
@@ -477,11 +507,15 @@ bindingClashes scope names =
             (List.filter (\n -> Set.member n scope.topLevel || Set.member n scope.locals) (unique names))
 
 
+{-| Returns `scope` with `names` bound locally too.
+-}
 withLocals : Set String -> Scope -> Scope
 withLocals names scope =
     { scope | locals = Set.union scope.locals names }
 
 
+{-| Returns the clashes in `expr`, whose enclosing bindings are `scope`.
+-}
 exprClashes : Scope -> Src.Expr -> List Clash
 exprClashes scope (A.At _ expr) =
     case expr of
@@ -534,7 +568,7 @@ exprClashes scope (A.At _ expr) =
             List.concatMap (exprClashes scope) (children expr)
 
 
-{-| The clashes of one `let` definition, in `scope`, which holds the `let`'s
+{-| Returns the clashes inside one `let` definition, in `scope`, which holds the `let`'s
 own names.
 -}
 defClashes : Scope -> Src.Def -> List Clash
@@ -561,7 +595,8 @@ defClashes scope def =
             exprClashes scope body
 
 
-{-| The field names repeated within one record type anywhere in `tipe`.
+{-| Returns the field names repeated within one record type, for each record type in
+`tipe`.
 -}
 typeFieldRepeats : Src.Type -> List String
 typeFieldRepeats (A.At _ tipe) =
@@ -602,7 +637,7 @@ typeFieldRepeats (A.At _ tipe) =
 -- ============================================================================
 
 
-{-| The names a `let` binds: each definition's name and the names each
+{-| Returns the names a `let` binds: each definition's name and the names each
 destructuring's pattern binds, in order, repeats kept.
 -}
 letNameList : List Src.Def -> List String
@@ -619,27 +654,35 @@ letNameList defs =
         defs
 
 
+{-| Returns the names a `let` binds, as a set.
+-}
 letNames : List Src.Def -> Set String
 letNames =
     letNameList >> Set.fromList
 
 
+{-| Returns the names a list of patterns binds, in order, repeats kept.
+-}
 patternsNameList : List Src.Pattern -> List String
 patternsNameList =
     List.concatMap patternNameList
 
 
+{-| Returns the names a list of patterns binds, as a set.
+-}
 patternsNames : List Src.Pattern -> Set String
 patternsNames =
     patternsNameList >> Set.fromList
 
 
+{-| Returns the names one pattern binds, as a set.
+-}
 patternNames : Src.Pattern -> Set String
 patternNames =
     patternNameList >> Set.fromList
 
 
-{-| The names `pattern` binds, in order, repeats kept.
+{-| Returns the names a pattern binds, in order, repeats kept.
 -}
 patternNameList : Src.Pattern -> List String
 patternNameList (A.At _ pattern) =
@@ -687,7 +730,7 @@ patternNameList (A.At _ pattern) =
             patternNameList inner
 
 
-{-| The unqualified lower-case names `expr` uses that it does not bind itself.
+{-| Returns the unqualified lower-case names an expression uses that it does not bind itself.
 -}
 freeNames : Src.Expr -> Set String
 freeNames ((A.At _ expr) as located) =
@@ -725,14 +768,15 @@ freeNames ((A.At _ expr) as located) =
             List.foldl (freeNames >> Set.union) Set.empty (childrenOf located)
 
 
-{-| The direct sub-expressions of an expression that binds nothing.
+{-| Returns the direct sub-expressions of an expression, as `children` does for the
+node inside it.
 -}
 childrenOf : Src.Expr -> List Src.Expr
 childrenOf (A.At _ expr) =
     children expr
 
 
-{-| The direct sub-expressions of `expr`. For a lambda, a `let` and a `case`,
+{-| Returns the direct sub-expressions of `expr`. For a lambda, a `let` and a `case`,
 which bind names, this is every sub-expression regardless of scope; the
 callers handle those three themselves.
 -}
@@ -798,7 +842,7 @@ children expr =
 -- ============================================================================
 
 
-{-| Each name that occurs more than once in `names`, once, in order of its
+{-| Returns each name that occurs more than once in `names`, once, in order of its
 second occurrence.
 -}
 repeats : List String -> List String
@@ -817,7 +861,7 @@ repeats names =
         |> List.reverse
 
 
-{-| `names` without repeats, in order of first occurrence.
+{-| Returns `names` without repeats, in order of first occurrence.
 -}
 unique : List String -> List String
 unique names =

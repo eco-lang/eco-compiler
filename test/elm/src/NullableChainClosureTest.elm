@@ -1,11 +1,15 @@
 module NullableChainClosureTest exposing (main)
 
-{-| A `case` on a pair of `Maybe { n : Int }`s, whose fallback branch holds a
-closure, under `NullableMaybe` (plans/constructor-representation-levels.md N1).
-The pass splits the pair's chain of two `Just` tests into nested one-test
-chains, each with the fallback; the fallback's closure is moved into a shared
-jump so that its lambda is not duplicated (MONO_019). Every combination of the
-pair is printed.
+{-| A `case` on a pair of `Maybe`s whose fallback branch holds a closure gives the right result for
+every combination of `Just` and `Nothing`.
+
+
+## eco
+
+`Maybe { n : Int }` can be nullable: `Just r` is `r` itself. `Compiler.MonoOpt.NullableMaybe` then
+splits the two `Just` tests of the first branch into nested tests, each with the fallback as its
+failure branch. The fallback here holds a lambda, which must not be in the program twice, so the
+pass moves it into a jump that both tests share.
 
 -}
 
@@ -17,6 +21,9 @@ pair is printed.
 import Html exposing (text)
 
 
+{-| Returns the sum of the two numbers when both are there, and otherwise 10, which it adds up with
+a lambda so that the fallback branch holds a closure.
+-}
 pairOr : ( Maybe { n : Int }, Maybe { n : Int } ) -> Int
 pairOr p =
     case p of

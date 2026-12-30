@@ -1,31 +1,31 @@
 #ifndef ECO_LIST_HPP
 #define ECO_LIST_HPP
 
-// A small C++ surface over Elm lists on the GC heap, for kernel code that builds a list.
+// This component holds a C++ function, in the namespace of Elm's `List` kernel, that prepends an element to a list.
 //
-// An Elm list is an HPointer to its first spine node, or the embedded Nil constant (`alloc::listNil()`)
-// for `[]`. A spine node is a cons cell, holding one element and the rest of the list, or a chunk view,
-// holding a run of elements stored in a backing; the runtime's `alloc::cons` and chunked-list builders in
-// `allocator/HeapHelpers.hpp` define both. An element ("head") is stored boxed, as an HPointer, or
-// unboxed, as a raw Int, Float or Char, and its node records which: the slot kind.
+// The function, `cons`, passes its arguments to the overload of `alloc::cons` that takes a `bool`, in
+// `allocator/HeapHelpers.hpp`. That header describes how a list is stored, and gives the rules for holding Elm
+// values in C++ variables across a call that allocates. This component adds no behaviour of its own.
 //
-// `cons` is the one function here; the `List` exports use it.
-//
-// It allocates and is a GC point: any raw pointer or unrooted HPointer held across a call may be stale
-// afterwards.
+// An element of a list is stored either boxed, as an `HPointer`, or as the raw bits of an Int, Float or Char, and
+// the list records which of the four it is. A `bool` can tell only two of them apart, so `cons` serves boxed
+// elements and Ints. A Float or Char needs the overload of `alloc::cons` that takes a slot kind.
 
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
 
 namespace Elm::Kernel::List {
 
-// ============================================================================
-// Construction
-// ============================================================================
-
-/// Returns the list `head :: tail` as one new cons cell. The head is stored with slot kind boxed when
-/// `headIsBoxed` is true and Int when it is false, so a Float or Char head would be given the wrong kind;
-/// the one caller, the boxed `List.cons` export, passes only boxed heads (`true`).
+/// Returns the list `head :: tail`, as one new list cell in front of `tail`.
+///
+/// If `headIsBoxed` is true, the live member of `head` must be `p`, and it must not refer to a boxed Int, Float or
+/// Char, as `allocator/HeapHelpers.hpp` defines them. If it is false, the live member must be `i`, an Int. Only the
+/// rule about boxed Ints, Floats and Chars is checked, and only in builds with `ECO_HEAP_VALIDATE`, as `alloc::cons`
+/// describes.
+///
+/// A GC point, in the terms that `allocator/HeapHelpers.hpp` defines. `tail` and a boxed `head` must be current. They
+/// are rooted while the cell is allocated, but that does not correct the caller's own variables, and the result is
+/// not rooted.
 HPointer cons(Unboxable head, HPointer tail, bool headIsBoxed);
 
 } // namespace Elm::Kernel::List

@@ -1,8 +1,13 @@
 module StringConsTest exposing (main)
 
-{-| `String.cons` and `String.fromChar`, inline for an ASCII Char on an empty or ASCII String of under 31
-units since plans/eco-span-06-eta-expand.md E6: ASCII and non-ASCII Chars (an astral one too) on ASCII,
-UTF-16, empty, 30-, 31- and 40-unit Strings and a rope, and `String.fromChar`. Recorded from Elm on node.
+{-| eco builds `String.cons c s` inline when `c` is ASCII and `s` is an empty or ASCII String of
+under 31 units, and calls the kernel otherwise. This program checks `String.cons` with ASCII and
+non-ASCII Chars, U+1F600 among them, on Strings that are ASCII, not ASCII, empty and, around the
+limit, of 30, 31 and 40 units. It also checks `String.fromChar`, and `String.cons` on a longer
+String with an `é`. The expected output is what Elm gives on node.
+
+Among what is not tested: a rope, a String kept as a tree of its pieces. The String named `rope` was
+meant to come from one, but its source of 801 units is short enough for `++` to copy.
 
 -}
 

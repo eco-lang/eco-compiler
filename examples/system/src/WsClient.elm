@@ -1,7 +1,7 @@
 module WsClient exposing (main)
 
-{-| A WebSocket client: connects to a URL, sends the messages given on the command line and prints
-every message it receives.
+{-| An example of a WebSocket client written with eco/system: it connects to a URL, sends the
+messages given on the command line and prints the messages it receives.
 
     eco make src/WsClient.elm --output=ws-client
     ./ws-client ws://127.0.0.1:9001/ hello world     # against src/WsEchoServer.elm
@@ -10,13 +10,20 @@ every message it receives.
 
     ws-client URL [--cacert FILE | --insecure] [--no-compression] [MESSAGE ...]
 
-Each `MESSAGE` is sent as a text message. With messages, the client closes the connection once it
-has received as many messages as it sent (handy against an echo server); without, it prints
-messages until the server closes the connection. Text messages are printed as they are, binary ones
-as `<binary N bytes>`; the last line tells how the connection ended.
+Each `MESSAGE` is sent as a text message, and all are sent before any answer is read. The client
+then closes the connection once it has printed as many messages as it sent, which suits an echo
+server. Without a `MESSAGE` it prints messages until the connection ends. Text messages are printed
+as they are, binary ones as `<binary N bytes>`. If nothing has failed, a last line tells how the
+connection ended.
 
-`--cacert FILE` trusts only the certificate authorities in the PEM file (for a test server);
-`--insecure` accepts any certificate. By default the system's certificate authorities are trusted.
+For a `wss` URL, `--cacert FILE` trusts only the certificate authorities in the PEM file (for a test
+server), and `--insecure` accepts any certificate. By default the system's certificate authorities
+are trusted. `--no-compression` does not offer the server permessage-deflate, the WebSocket
+compression extension.
+
+The program has no state and reacts to no events, so it is one task run by `System.simpleProgram`,
+and `run` is that task from connecting to closing. A failure is reported on standard error with exit
+code 1, and a missing URL or an unknown option with exit code 2.
 
 -}
 
@@ -32,6 +39,11 @@ import Task exposing (Task)
 import WebSocket
 
 
+{-| What the command line asked for.
+
+`url` is `Nothing` until `parseArgs` has met it. `caFile` is the path given with `--cacert`.
+
+-}
 type alias Options =
     { url : Maybe String
     , caFile : Maybe String
@@ -41,6 +53,9 @@ type alias Options =
     }
 
 
+{-| The program: it reads the arguments and does what they ask. The first of `env.args` is the program's
+own name, so it is dropped.
+-}
 main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram
@@ -64,12 +79,21 @@ main =
         )
 
 
+{-| Reports a mistake in the arguments on `stderr`, with the usage line, and sets exit code 2.
+-}
 usage : Stream.Writable Bytes -> String -> Task Never ()
 usage stderr problem =
     Stream.logLine ("ws-client: " ++ problem ++ "\nusage: ws-client URL [--cacert FILE | --insecure] [--no-compression] [MESSAGE ...]") stderr
         |> Task.andThen (\_ -> System.setExitCode 2)
 
 
+{-| Returns `options` with the arguments in `args` added, or a message about an unknown option.
+
+The first argument that is not an option is the URL, and the others are messages. A message that
+starts with `--` cannot be sent, because it is read as an option. `options.messages` is built up in
+reverse, and put in order at the end.
+
+-}
 parseArgs : List String -> Options -> Result String Options
 parseArgs args options =
     case args of
@@ -96,6 +120,9 @@ parseArgs args options =
                 parseArgs rest { options | messages = arg :: options.messages }
 
 
+{-| Connects to `url`, sends the messages, prints what arrives and then how the connection ended. Fails
+with a message for people to read.
+-}
 run : Stream.Writable Bytes -> String -> Options -> Task String ()
 run stdout url options =
     verification options
@@ -138,6 +165,12 @@ run stdout url options =
             )
 
 
+{-| Returns which server certificates to accept. If both `--cacert` and `--insecure` were given,
+`--cacert` counts.
+
+A file that cannot be decoded as text is treated as an empty one, which holds no certificates.
+
+-}
 verification : Options -> Task String Socket.Tls.Verification
 verification options =
     case options.caFile of
@@ -159,6 +192,8 @@ verification options =
                 Task.succeed Socket.Tls.SystemCertificates
 
 
+{-| Sends the messages in order, each as a text message, waiting for each write to finish.
+-}
 sendAll : List String -> WebSocket.WebSocket WebSocket.Whole -> Task String ()
 sendAll messages ws =
     case messages of
@@ -171,7 +206,11 @@ sendAll messages ws =
                 |> Task.andThen (\_ -> sendAll rest ws)
 
 
-{-| Print messages: `remaining` more (then close), or until the connection ends when negative.
+{-| Prints `remaining` more messages and then closes the connection. If `remaining` is negative it never
+reaches 0, so messages are printed for as long as they arrive.
+
+The task ends early, without failing, when the server has closed the connection.
+
 -}
 receive : Stream.Writable Bytes -> Int -> WebSocket.WebSocket WebSocket.Whole -> Task String ()
 receive stdout remaining ws =
@@ -202,6 +241,8 @@ receive stdout remaining ws =
                 )
 
 
+{-| Returns the line to print for a message: the text itself, or the size of binary data.
+-}
 showMessage : WebSocket.Message -> String
 showMessage message =
     case message of
@@ -212,6 +253,9 @@ showMessage message =
             "<binary " ++ String.fromInt (Bytes.width bytes) ++ " bytes>"
 
 
+{-| Returns what the opening handshake agreed on, to follow the URL in the first line printed: the
+subprotocol and the compression, each only if there is one.
+-}
 describe : WebSocket.WebSocket WebSocket.Whole -> String
 describe ws =
     (case WebSocket.protocol ws of
@@ -230,6 +274,9 @@ describe ws =
            )
 
 
+{-| Returns the line that tells how the connection ended: the close code, the reason if there is one,
+and whether the end was clean, meaning that the server's Close frame arrived.
+-}
 describeClose : WebSocket.CloseInfo -> String
 describeClose info =
     "closed: "
@@ -248,6 +295,8 @@ describeClose info =
            )
 
 
+{-| Returns the number of a close code, followed by its name if it has one.
+-}
 closeCodeName : WebSocket.CloseCode -> String
 closeCodeName code =
     case code of

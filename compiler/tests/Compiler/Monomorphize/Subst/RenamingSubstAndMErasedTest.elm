@@ -1,18 +1,24 @@
 module Compiler.Monomorphize.Subst.RenamingSubstAndMErasedTest exposing (suite)
 
-{-| Runs the substitution engine on three small programs and checks the types
-it gives them: no residual number variable anywhere, and the concrete types
-that the programs' annotations fix.
+{-| Guards against the substitution engine giving a definition or a call a type
+other than the one the program fixes, on three small programs: a polymorphic
+lambda called through a record field, a two-argument function returning a
+tuple, and a fold over an empty list.
 
 The programs are monomorphized with `TestLogic.TestPipeline.runToMonoStage5`,
 the bootstrap Stage 5 pipeline, which uses the substitution engine
-(`Compiler.Monomorphize.Subst.Monomorphize`), not the solver engine the compiler uses
-by default. A _number variable_ is an
-`MVar _ CNumber`, a type variable constrained to `number` that has not been
-resolved; it must not reach code generation. An `MVar _ CEcoValue` is an
-unconstrained one, which may survive monomorphization as a boxed value: the
-let-bound record `r` of the first program and the element type `a` of the
-third keep one, and that is not checked against.
+(`Compiler.Monomorphize.Subst.Monomorphize`), not the solver engine the compiler
+uses by default. The checks of concrete types read that graph.
+
+Each program is also checked for a residual _number variable_, an
+`MVar _ CNumber`: a type variable constrained to `number` that has not been
+resolved, which must not reach code generation. That check compiles the program
+again by itself, with `TestLogic.TestPipeline.runToMono`, so it reads the solver
+engine's graph and not the substitution engine's.
+
+An `MVar _ CEcoValue` is an unconstrained variable, which may survive
+monomorphization as a boxed value. The let-bound record `r` of the first program
+and the element type `a` of the third may keep one, and that is not an error.
 
 The fixtures are built with `makeModuleWithTypedDefs` as module `Test`, and
 every top-level definition is annotated. The test pipeline adds a `main` that
@@ -28,11 +34,12 @@ uses `testValue`, which is what makes the definitions reachable.
     `myFoldl (\entry acc -> acc + 1) 0 []` by `testValue : Int`. Nothing in
     the program fixes the element type `a`.
 
-Each test runs its fixture through `runToMono`, fails with the pipeline's
-message on `Err`, and checks with
+Each test fails with the pipeline's message if its fixture does not
+monomorphize, and checks with
 `TestLogic.Monomorphize.NoCEcoValueInUserFunctions` that no node type,
-expression type or parameter type in the graph holds a number variable. It
-then checks, ignoring lambda-set annotations:
+expression type or parameter type in the solver engine's graph holds a number
+variable. On the substitution engine's graph it checks, ignoring lambda-set
+annotations:
 
   - the first program's call through `r.fn` has result type `Int`;
   - `makeAdder` has one specialization, of type `Int -> Int -> ( Int, Int )`;
@@ -40,8 +47,8 @@ then checks, ignoring lambda-set annotations:
     `(a -> Int -> Int) -> Int -> List a -> Int` with `a` a `CEcoValue`
     variable: `b` is fixed to `Int` even though `a` is not fixed.
 
-Among what is not tested: the solver engine, and the types of anything other
-than the positions listed.
+Among what is not tested: number variables in the substitution engine's graph
+outside the positions listed, and the solver engine's concrete types.
 
 -}
 
@@ -131,9 +138,8 @@ identityInRecordModule =
         ]
 
 
-{-| The expectation that `identityInRecordModule` monomorphizes with no residual
-number variable and that every call in `testValue`'s body has result type
-`Int`.
+{-| The expectation that `identityInRecordModule` passes `withGraph`'s checks and
+that `testValue`'s body has at least one call, each with result type `Int`.
 -}
 checkIdentityInRecordField : Expectation
 checkIdentityInRecordField =
@@ -192,9 +198,8 @@ makeAdderModule =
         ]
 
 
-{-| The expectation that `makeAdderModule` monomorphizes with no residual number
-variable and that `makeAdder` has one specialization, of type
-`Int -> Int -> ( Int, Int )`.
+{-| The expectation that `makeAdderModule` passes `withGraph`'s checks and that
+`makeAdder` has one specialization, of type `Int -> Int -> ( Int, Int )`.
 -}
 checkMakeAdderCurried : Expectation
 checkMakeAdderCurried =
@@ -285,8 +290,8 @@ foldWithEmptyListModule =
         ]
 
 
-{-| The expectation that `foldWithEmptyListModule` monomorphizes with no residual
-number variable and that `myFoldl` has one specialization, of type
+{-| The expectation that `foldWithEmptyListModule` passes `withGraph`'s checks and
+that `myFoldl` has one specialization, of type
 `(a -> Int -> Int) -> Int -> List a -> Int` with one `CEcoValue` variable `a`.
 -}
 checkFoldWithEmptyList : Expectation
@@ -333,9 +338,10 @@ expectedFoldl a =
 -- ============================================================================
 
 
-{-| Monomorphizes `srcModule` with `runToMono` and passes when the graph holds no
-residual number variable and `check` passes on it. Fails with the pipeline's
-message if `runToMono` fails.
+{-| Monomorphizes `srcModule` with `runToMonoStage5`, failing with the pipeline's
+message if that fails, and passes when `check` passes on the graph and
+`expectNoResidualNumberVars` passes on `srcModule`. The latter does not see this
+graph: it compiles `srcModule` itself, with the solver engine.
 -}
 withGraph : Src.Module -> (Mono.MonoGraph -> Expectation) -> Expectation
 withGraph srcModule check =
@@ -435,7 +441,8 @@ expectOneSpecOfLayout name expected graph =
             Expect.fail ("expected one " ++ name ++ " specialization, got " ++ Debug.toString types)
 
 
-{-| Returns the element types of every list type in `t`, at any depth.
+{-| Returns the element types of the list types in `t`, looking inside functions
+and lists but not inside tuples, records or custom types.
 -}
 elementTypes : Mono.MonoType -> List Mono.MonoType
 elementTypes t =

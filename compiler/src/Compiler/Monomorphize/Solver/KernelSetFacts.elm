@@ -7,8 +7,9 @@ module Compiler.Monomorphize.Solver.KernelSetFacts exposing
 is the audited table that says, kernel by kernel, how function values move
 through one.
 
-A kernel is a runtime function written in C++ rather than Elm, referred to in
-Elm as `Elm.Kernel.Home.name` or `Eco.Kernel.Home.name`. Lambda-set
+A kernel is a function implemented outside Elm, referred to in Elm as
+`Elm.Kernel.Home.name` or `Eco.Kernel.Home.name`. The audits behind this table
+read its C++ implementation. Lambda-set
 specialization (LSS) records, for each function-typed position in the program,
 the set of function values that can reach it, its _members_. A position whose
 set has exactly one member can be called directly. Because a kernel's body is
@@ -19,18 +20,20 @@ skipped or narrowed.
 
 A _function-capable_ position is one that could hold a function value: an
 arrow, an extensible record, or a type variable, except one constrained to
-`number` or `comparable`, whose values never contain a function.
+`number` or `comparable`, whose values never contain a function. A custom type
+is judged by its type arguments alone, not by what its constructors hold.
 
 `factFor` looks a kernel up by its prefix, home module and name, and the answer is one
 of three:
 
   - A `TypeFaithful` row carries a _license_: an audited claim that function
     values cross the kernel only along the type variables its Elm type shares,
-    that the kernel keeps nothing from one call for a later one, and that it
-    creates no function values of its own. Under a license nothing is
-    poisoned. Instantiating the kernel's type and unifying it with the call
-    carries the members, because the shared type variables are the paths they
-    take. A license names no positions, so partial and over-applied calls need
+    that the kernel does not itself store a function value from one call for a
+    later one to hand back, and that it returns no function value of its own
+    making where its type shows one. Where a license applies nothing is poisoned. Instantiating the
+    kernel's type and unifying it with the call carries the members, because the
+    shared type variables are the paths they take.
+    A license names no positions, so partial and over-applied calls need
     no special treatment. Its `LicenseScope` says what must still be checked
     about the type at each occurrence, and `licenseApplies` checks it.
   - A `Positional` row gives, for a kernel that holds no license, a
@@ -38,33 +41,31 @@ of three:
     poisoned. `Bytes.decode` is the only one.
   - No row means a call to the kernel is fully poisoned.
 
-Removing poison is the safe direction. A lambda-set slot that nothing writes
-reads back as an unresolved set variable, never as an empty set
-(`Compiler.Monomorphize.Solver.Store` states the read-back rules), so a licensed
-position that receives no flow loses nothing. The one hazard is a set that is
-populated but incomplete: members flow in from the caller, the kernel adds or
-reroutes a function value its type does not account for, and a one-member set
-then names the wrong function, which becomes a wrong direct call. A wrong
-license therefore miscompiles, while a missing one only costs precision, and an
-audit in doubt gives the kernel a `Positional` row or none.
+A licensed position that receives no flow is harmless. A lambda-set slot that
+nothing writes reads back as an unresolved set variable, never as an empty set
+(`Compiler.Monomorphize.Solver.Store` states the read-back rules). The hazard is
+a set that is populated but incomplete: members flow in from the caller, the
+kernel adds or reroutes a function value its type does not account for, and a
+one-member set then names the wrong function, which can become a wrong direct
+call. A wrong license can therefore miscompile, while a missing one only costs
+precision, and an audit in doubt gives the kernel a `Positional` row or none.
 
-The licenses of `JsArray.map`, `indexedMap`, `initialize`, `foldl` and `foldr`
-also bind the span templates code generation emits in place of their saturated
-calls (plans/eco-span-03-jsarray.md, SPAN_008): `EcoSpanTemplate`'s loop must keep
-what the audit found in the C++ kernel, applying the function once per element,
-in the kernel's order, and keeping no function value past the call.
+Code generation can replace a saturated call of some of these kernels,
+`JsArray.map` and `JsArray.foldl` among them, by a loop of its own. The license
+speaks for that loop too, so the loop must only apply the function it is given,
+and must keep no function value past the call.
 
 
 ## What rules a license out
 
-Three properties of a kernel refuse it a license.
+Among the properties of a kernel that rule a license out are these.
 
-1.  **Retention across calls.** A value stored by one call is read by a
-    different call, so no type variable of either call names the path it
-    takes. `Platform.sendToApp` and `sendToSelf` put a message in a mailbox
-    that a later call delivers, and `MVar.read` and `take` return what an
-    earlier `put` stored. Storing a value in the result the same call returns
-    is not retention: `Scheduler.succeed f` returns a task holding `f`, the
+1.  **Flow outside the call.** A value given to one call reaches code that
+    the call's type does not mention, so no type variable names the path it
+    takes. `Platform.sendToApp` and `sendToSelf` pass a message on to the
+    program or to an effect manager, and `MVar.read` and `take` return what a
+    `put` stored. Storing a value in the result the same call returns is not
+    such a flow: `Scheduler.succeed f` returns a task holding `f`, the
     scheduler reads it back out of that task, and `a` in `a -> Task x a`
     carries the flow just as it does for `JsArray.singleton`.
 
@@ -76,9 +77,7 @@ Three properties of a kernel refuse it a license.
     hands back at a position its type can see has no member the analysis
     knows of.
 
-None of `VirtualDom`, `Browser` or `Debug` has a row: `VirtualDom` keeps
-nodes and taggers in runtime storage, and `Debug` is lowered specially by the
-compiler.
+No kernel of `VirtualDom`, `Browser` or `Debug` has a row.
 
 `Compiler.IR.Kernel.Facts` is a separate table about the same kernels,
 recording effects, allocation and borrow modes. Neither table is evidence for
@@ -92,20 +91,23 @@ the kernel's `Prefix.Home.name`:
 
   - `kernel-license-audit.csv` has one line per audit or re-audit of a row:
     `kernel,date,plan,note`, where `date` is a UTC stamp `YYYY-MM-DDTHH:MM:SS` or a
-    plain `YYYY-MM-DD` (midnight). The first audit's note records `class`, `entry`
-    (the C++ entry point), `type` (the Elm type audited), `B1` (how function
-    values move through the kernel), `B2` (what it stores outside its result)
+    plain `YYYY-MM-DD` (midnight). The note of a license's first audit records
+    `class`, `entry` (the C++ entry point), `type` (the Elm type audited), `B1`
+    (how function values move through the kernel), `B2` (what it stores outside its result)
     and `B3` (whether it allocates a closure). The class is `vacuous` when the
     type has no function-capable position. `cheap` and `full` are the auditor's
     recorded judgement of the rest, and do not follow from the arrows in the
     type. A license is `Inert` exactly when its class is `vacuous`.
-  - `kernel-license-files.csv` lists, for each license, the C++ files its
-    audit read: `kernel,file,sha256,audited`, where `audited` is the stamp of
-    the kernel's latest audit line.
+  - `kernel-license-files.csv` lists the C++ files pinned for each license:
+    `kernel,file,sha256,audited`, where `audited` is the stamp of the kernel's
+    latest audit line.
+
+The same two files also hold the audits of the type annotations in
+`Compiler.Type.KernelIntrinsics`, under the key `Prefix.Kernel.Home.name`.
 
 `test/scripts/check-kernel-license-manifest.sh` checks the two files against
-this table and the C++ tree, so an edit to an audited C++ file, or a license
-with no audit, fails the build. It reads this module as text to find each row's
+this table and the C++ tree, so an edit to a pinned C++ file, or a license
+with no audit, fails that check. It reads this module as text to find each row's
 key, kind and scope, so that part of the table's layout is part of the check.
 
 
@@ -118,8 +120,8 @@ key, kind and scope, so that part of the table's layout is part of the check.
     audit.
   - **One kernel at several types.** A kernel can be reached through several
     annotated definitions, as `String.fromNumber` is through both
-    `String.fromInt` and `String.fromFloat`, so a row is a claim about every
-    type the kernel can be used at, not only the one its audit quotes.
+    `String.fromInt` and `String.fromFloat`, so one row can speak for
+    a kernel used at more than one type.
   - **A duplicate key.** Two rows with the same prefix, home and name do not
     fail: `Dict.fromList` keeps the later one.
 
@@ -139,8 +141,8 @@ import Maybe.Extra as Maybe
 `PSFOpaque` means the kernel's handling of the value is not accounted for, so
 the arrows in its type are poisoned.
 
-`PSFApplies` means the kernel only applies the function it is given, so its
-arrows need no poison.
+`PSFApplies` means the kernel only applies the function it is given, so the
+arrows in the parameter's type are left as they are.
 
 -}
 type ParamSetFlow
@@ -192,11 +194,17 @@ type LicenseScope
 
 
 {-| A kernel's audited type, as a pattern that occurrence types are matched
-against: arrows, named type constructors and type variables.
+against.
+
+A `TsFun` matches a function type whose argument matches the first shape and
+whose result matches the second.
 
 A `TsVar` matches any type, but every repeat of the same variable must match
 the same type, because the repeated variables are the paths the license says
-function values take. A `TsCon` matches a type constructor by name and
+function values take. A repeat of a variable bound to a record type fails the
+match, even when the two record types are the same.
+
+A `TsCon` matches a type constructor by name and
 arguments, not by home module, and the unit type is a `TsCon` named `()` with
 no arguments.
 
@@ -207,8 +215,8 @@ type TypeShape
     | TsCon String (List TypeShape)
 
 
-{-| A kernel's license: its `LicenseScope`. The C++ files its audit read and the
-audit itself are kept outside this module, as the module docstring describes.
+{-| A kernel's license: its `LicenseScope`. The C++ files pinned for it and its
+audit are kept outside this module, as the module docstring describes.
 -}
 type alias License =
     { scope : LicenseScope
@@ -261,7 +269,8 @@ isInertType isScalarVar tipe =
 {-| Tells whether `tipe` has a function-capable position anywhere: an arrow, an
 extensible record, or a type variable for which `isScalarVar` is `False`. An
 alias counts if any of its arguments does, or if its body does with the
-alias's own parameters left out.
+alias's own parameters left out. Of any other named type only the arguments are
+looked at, not the declaration.
 -}
 hasFunctionCapable : (id -> Bool) -> Can.Type id -> Bool
 hasFunctionCapable isScalarVar tipe =
@@ -316,7 +325,7 @@ aliasBody real =
 {-| Tells whether `occurrence` is an instance of `shape`. Each `TsVar` is bound
 to the type at its first position, and every later position of the same
 variable must hold a type that `sameType` judges equal to it. Aliases in the
-occurrence are expanded before matching, arrow ids are ignored, and a record or
+occurrence are expanded before matching, arrow slots are ignored, and a record or
 a tuple in the occurrence matches only a `TsVar`.
 -}
 matchesShape : TypeShape -> Can.Type id -> Bool
@@ -394,16 +403,17 @@ lookupBinding name bindings =
 
 
 {-| Tells whether two types are the same, for the check that every repeat of a
-`TsVar` is bound to one type. Aliases are expanded at every level.
+`TsVar` is bound to one type. An alias is replaced by its body as `aliasBody`
+returns it, so the arguments of an unfilled (`Holey`) alias are not compared.
 
 Type variables are equal only when they are the same variable. If any two
 variables were taken as equal, a shape such as `(a -> b) -> a -> b` would
 accept an occurrence whose two `a` positions are unrelated, and the check would
 pass on a sharing it never tested.
 
-Arrow ids are ignored, and must stay ignored. Two positions bound to the same
-`TsVar` normally carry different arrow ids even when their types agree, so
-comparing the ids would refuse the license wherever a repeated variable is
+Arrow slots are ignored, and must stay ignored. Two positions bound to the same
+`TsVar` can carry different arrow slots even when their types agree, so
+comparing the slots could refuse the license where a repeated variable is
 bound to a function type.
 
 Type constructors are compared by name and arguments, not home module. Records
@@ -444,8 +454,14 @@ sameType a b =
             False
 
 
-{-| The audited fact about one kernel: a license, or a per-position row for a
-kernel that holds none. A kernel with no fact is fully poisoned.
+{-| The audited fact about one kernel. A kernel with no fact is fully poisoned.
+
+`TypeFaithful` carries a license: where `licenseApplies` accepts it, nothing at
+the call is poisoned.
+
+`Positional` is for a kernel that holds no license, and says parameter by
+parameter what is poisoned.
+
 -}
 type KernelSetFact
     = TypeFaithful License
@@ -454,9 +470,9 @@ type KernelSetFact
 
 {-| Returns the fact for the kernel `name` in module `prefix.Kernel.home`, or
 `Nothing` when it has no row and every function-typed position of a call to it
-is to be poisoned. The prefix, `Elm` or `Eco`, is part of the key, because
-the two kernels share some homes (`File`, `Http`, `Process`) and a row audits
-one kernel's C++.
+is to be poisoned. The prefix, `Elm` or `Eco`, is part of the key, so a row
+speaks for one kernel's function and not for one of the same home and name in
+the other.
 
 A `TypeFaithful` fact needs no alignment with the call, because partial and
 over-application are handled by unification, but `licenseApplies` must accept

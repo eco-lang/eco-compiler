@@ -1,17 +1,30 @@
-// Pins of the C and C++ library behaviour that the audit of the mutator's blocking calls relies on
-// (plans/eco-run-tiering-04-mutator-signals.md, tests T6 and T7; invariant SYS_013).
+// The runtime can send a real-time signal, `eco::platform::kSampleSignal`, to the thread that runs the Elm program,
+// and that thread may be in a blocking call at the time. Some of its calls have no retry of their own, because the
+// library or the kernel is relied on to carry on after the handler returns. If that were not so, a program that was
+// being signalled could sleep too briefly, lose output or misread the end of a child process, and nothing would point
+// to the signal.
 //
-// The tiering sampler signals the program thread with a real-time signal whose handler is installed
-// with SA_SIGINFO | SA_RESTART | SA_ONSTACK. The audit classes some of the calls that thread makes
-// as safe because a library loops for it: `sleep_for`, condition variables, `atomic::wait`, stdio
-// output after a short write, `posix_spawn` and `waitpid`, and LLVM's `ExecuteAndWait` (clang and
-// the linker of `eco make`). Each case here makes such a call while a second thread sends the
-// signal to the calling thread 10,000 times a second, with the handler installed as the sampler's
-// is, and checks that the call did all of its work.
+// The fixture is `Storm`. From its construction until it is stopped, a second thread sends the signal to the thread
+// under test, aiming at 10,000 times a second. The handler only counts, and is installed with
+// `eco::platform::kSampleSignalFlags`, which include `SA_RESTART`: the kernel then restarts some interrupted calls, but
+// not all. The signal is directed at the thread under test alone, and the helper threads that the tests start block
+// every signal that can be blocked.
 //
-// The storm is the subject, not a measurement: no case asserts a rate or an upper bound on time.
-// EA-1 is the control that shows the storm interrupts a call that nothing restarts.
-// Each case runs in a spawned child (the PlatformServices isolated suite). Linux only.
+// What the tests establish:
+// - EA-1 is the control: the storm interrupts `nanosleep`, which `SA_RESTART` does not restart.
+// - EA-2: `std::this_thread::sleep_for` lasts at least the time asked for.
+// - EA-3: `wait_for` and `wait` of a condition variable, each with a predicate, return with the predicate true, and
+//   `wait_for` reports that it is.
+// - EA-4: `std::atomic::wait` returns with the value changed.
+// - EA-5: 1 MiB written with `fwrite` to a pipe that is read slowly arrives complete and in order, and `fwrite`,
+//   `fflush`, `ferror` and `fclose` report no error. This is done with an unbuffered stream and with a buffered one.
+// - EA-6: 200 pairs of `posix_spawn` and `waitpid` succeed, and each child is seen to exit with status 0.
+// - EA-7: 20 calls of `llvm::sys::ExecuteAndWait` each report the exit status of their child, and no error.
+// EA-1 to EA-7 also check that at least one signal was sent and that as many were handled as were sent.
+//
+// Among what is not tested: the rate the storm reached, how long a call took beyond the time it needed, and, except in
+// EA-1, that a signal arrived while the call was blocked. EA-5 does not check that any write was cut short. The
+// runtime's own blocking calls are not made here. On systems other than Linux there are no tests.
 
 #include "EintrAuditTest.hpp"
 
@@ -52,15 +65,22 @@ extern char **environ;
 
 namespace {
 
+/// The number of storm signals handled since the latest `Storm` was constructed.
 std::atomic<uint64_t> g_handled{0};
+
+/// Counts one signal in `g_handled`. This is the handler that `Storm` installs.
 void stormHandler(int, siginfo_t *, void *) { g_handled.fetch_add(1, std::memory_order_relaxed); }
 
-/**
- * Signals the thread that constructs it with the sampler's signal, 10,000 times a second, from
- * construction to destruction. The handler only counts.
- */
+/// A stream of `eco::platform::kSampleSignal` sent to the thread that constructed it, from construction until `stop` or
+/// destruction, whichever comes first.
+///
+/// It aims at one signal every 100 microseconds, and the first is sent at once. It cannot be copied or moved. Only one
+/// may exist at a time, because the count of handled signals is shared by the whole process. The destructor stops the
+/// stream and waits for the sending thread to end. The signal handler stays installed afterwards.
 class Storm {
 public:
+    /// Installs the counting handler, sets the count of handled signals to 0 and starts the stream. The calling thread
+    /// must not have the signal blocked. Throws if the handler cannot be installed.
     Storm() {
         struct sigaction sa {};
         sa.sa_sigaction = &stormHandler;
@@ -69,7 +89,7 @@ public:
         TEST_ASSERT(::sigaction(eco::platform::kSampleSignal, &sa, nullptr) == 0);
         g_handled.store(0);
         target_ = static_cast<pid_t>(::syscall(SYS_gettid));
-        // The sender takes no asynchronous signal itself: it starts with every signal blocked.
+        // A new thread inherits the signal mask, so the sender starts with every signal blocked.
         sigset_t all, old;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &old);
@@ -79,28 +99,30 @@ public:
 
     ~Storm() { stop(); }
 
-    // Ends the storm and returns how many signals were sent. Every one of them has been handled
-    // when this returns: the sender has ended, and a signal pending for this thread is delivered
-    // before a system call it makes returns.
+    /// Ends the stream and returns how many signals were sent. Must be called on the thread that constructed the storm.
+    /// Every signal sent has been handled when this returns. Another call returns the same number.
     uint64_t stop() {
         if (sender_.joinable()) {
             stop_.store(true);
             sender_.join();
+            // A signal still pending for this thread is delivered before a system call it makes returns.
             (void)::syscall(SYS_gettid);
         }
         return sent_.load();
     }
 
+    /// Returns how many of the signals have been handled so far. The number is final once `stop` has returned.
     uint64_t handled() const { return g_handled.load(); }
 
 private:
+    /// Sends the signals until `stop_` is set, and at least tries to send one. The sending thread runs this.
     void send() {
         const pid_t pid = ::getpid();
         struct timespec next {};
         clock_gettime(CLOCK_MONOTONIC, &next);
         do {
-            // EAGAIN (the queue of pending real-time signals is full) only means the target is
-            // behind; that instance is not counted.
+            // A signal that could not be sent is not counted. EAGAIN, for one, means that the kernel could not queue
+            // the signal.
             if (::syscall(SYS_tgkill, pid, target_, eco::platform::kSampleSignal) == 0)
                 sent_.fetch_add(1, std::memory_order_relaxed);
             next.tv_nsec += 100000;
@@ -116,13 +138,14 @@ private:
         } while (!stop_.load());
     }
 
-    pid_t target_ = 0;
+    pid_t target_ = 0; ///< The kernel's thread id of the thread to signal.
     std::thread sender_;
     std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> sent_{0};
+    std::atomic<uint64_t> sent_{0}; ///< Counts only the signals that the kernel accepted.
 };
 
-// Ends `storm` and checks that it reached the thread: every signal sent was handled.
+/// Stops `storm`, prints its counts after the label `what`, and checks that at least one signal was sent and that as
+/// many were handled as were sent. Throws if not. Must be called on the thread that constructed `storm`.
 void finish(Storm &storm, const char *what) {
     const uint64_t sent = storm.stop();
     const uint64_t handled = storm.handled();
@@ -132,10 +155,12 @@ void finish(Storm &storm, const char *what) {
         TEST_FAIL(std::string(what) + ": sent " + std::to_string(sent) + ", handled " + std::to_string(handled));
 }
 
+/// The clock that measures how long a sleep lasted. It is never set back, so a change of the system time does not
+/// matter.
 using Clock = std::chrono::steady_clock;
 
-// EA-1 (control): the storm reaches a blocking call. `nanosleep` is never restarted, so under the
-// storm it returns EINTR; the loop ends at the first one, however long that takes.
+/// Checks that the storm interrupts a blocking call: `nanosleep`, called again and again, at some point fails with
+/// `EINTR`. If it never did, the test would not end by itself.
 void testStormInterruptsNanosleep() {
     Storm storm;
     uint64_t tries = 0;
@@ -148,7 +173,7 @@ void testStormInterruptsNanosleep() {
     finish(storm, "nanosleep");
 }
 
-// EA-2: `std::this_thread::sleep_for` sleeps its whole time (rows M3 and M4 of the audit).
+/// Checks that `std::this_thread::sleep_for`, asked for 50 ms, does not return sooner.
 void testSleepFor() {
     Storm storm;
     const auto t0 = Clock::now();
@@ -160,7 +185,8 @@ void testSleepFor() {
     finish(storm, "sleep_for");
 }
 
-// EA-3: a condition variable wait with a predicate returns once, when the predicate holds (M1, M2).
+/// Checks that a condition variable wait with a predicate returns with the predicate true, first for `wait_for`, which
+/// must also return true, and then for `wait`. Another thread makes the predicate true after 50 ms.
 void testConditionVariable() {
     Storm storm;
     std::mutex m;
@@ -177,14 +203,14 @@ void testConditionVariable() {
     bool got = false, readyAtReturn = false;
     {
         std::unique_lock<std::mutex> lk(m);
-        // The timeout is far beyond anything a loaded machine needs: it is not what is tested.
+        // The timeout is not what is tested, so it is far longer than even a loaded machine needs.
         got = cv.wait_for(lk, std::chrono::hours(1), [&] { return ready; });
         readyAtReturn = ready;
     }
     setter.join();
     TEST_ASSERT(got);
     TEST_ASSERT(readyAtReturn);
-    // And the untimed form.
+    // The same again, with the wait that has no timeout.
     ready = false;
     std::thread setter2([&] {
         sigset_t all;
@@ -204,7 +230,7 @@ void testConditionVariable() {
     finish(storm, "condition_variable");
 }
 
-// EA-4: `std::atomic::wait` returns only after the value changed (M3).
+/// Checks that `std::atomic::wait` returns with the value changed. Another thread changes it after 50 ms.
 void testAtomicWait() {
     Storm storm;
     std::atomic<int> value{0};
@@ -223,10 +249,13 @@ void testAtomicWait() {
     finish(storm, "atomic::wait");
 }
 
-// EA-5: stdio delivers every byte to a pipe whose reader is slow, in order, with no error
-// (M18, M26). The stream is unbuffered, as `initProgramProcess` makes stdout and stderr, and then
-// buffered: a write interrupted after part of it was taken returns a short count even with
-// SA_RESTART, and stdio must go on with the rest.
+/// Checks that 1 MiB written with `fwrite` under a storm reaches the other end of a pipe complete and in order, and
+/// that `fwrite`, `fflush`, `ferror` and `fclose` report no error. The stream has no buffer if `unbuffered` is true,
+/// and its default buffer otherwise.
+///
+/// The reader takes at most 4096 bytes at a time and pauses for 1 ms after each read, so that the pipe fills up and the
+/// writer blocks. A `write` interrupted after part of its data was taken returns a short count even with `SA_RESTART`,
+/// and stdio must then write the rest.
 void stdioToSlowPipe(bool unbuffered) {
     int fds[2];
     TEST_ASSERT(::pipe(fds) == 0);
@@ -258,7 +287,7 @@ void stdioToSlowPipe(bool unbuffered) {
         opened = out != nullptr;
         if (opened) {
             if (unbuffered) std::setvbuf(out, nullptr, _IONBF, 0);
-            // In pieces of several sizes, as a program's prints are; the large ones exceed the pipe's buffer.
+            // The largest piece is more than a pipe holds by default (64 KiB), so writing it has to block part way.
             const size_t sizes[] = {1, 7, 100, 4096, 65536, 200000};
             size_t at = 0, k = 0;
             while (at < kTotal) {
@@ -275,7 +304,8 @@ void stdioToSlowPipe(bool unbuffered) {
         sent = storm.stop();
         handled = storm.handled();
     }
-    // The checks come after the join: a failed check throws.
+    // The checks come after the join, because a failed check throws, and destroying a thread that has not been joined
+    // would end the process.
     reader.join();
     ::close(fds[0]);
     std::cout << "  fwrite (" << (unbuffered ? "unbuffered" : "buffered") << "): sent=" << sent
@@ -291,12 +321,15 @@ void stdioToSlowPipe(bool unbuffered) {
     TEST_ASSERT(got == data);
 }
 
+/// Runs `stdioToSlowPipe` with an unbuffered stream, as `eco::initProgramProcess` makes stdout and stderr, and then
+/// with a buffered one.
 void testStdioSlowPipe() {
     stdioToSlowPipe(true);
     stdioToSlowPipe(false);
 }
 
-// EA-6: `posix_spawn` and a plain `waitpid` (no EINTR loop: SA_RESTART restarts it) succeed (M12).
+/// Checks that `posix_spawn` starts `/bin/true` 200 times, and that one `waitpid` for each child returns it with exit
+/// status 0. There is deliberately no loop for `EINTR`: `SA_RESTART` is relied on to restart `waitpid`.
 void testPosixSpawn() {
     Storm storm;
     for (int i = 0; i < 200; ++i) {
@@ -314,8 +347,9 @@ void testPosixSpawn() {
     finish(storm, "posix_spawn");
 }
 
-// EA-7: `llvm::sys::ExecuteAndWait` with no timeout waits for its child and reports its exit
-// code (M17: `eco make` runs clang and the linker this way on the program thread).
+/// Checks that `llvm::sys::ExecuteAndWait` with no timeout returns the exit status of its child, 7, and reports no
+/// error, 20 times over. Each child sleeps for 0.3 s first, so that the wait blocks. The native compiler driver runs
+/// clang and the linker with this function.
 void testExecuteAndWait() {
     Storm storm;
     for (int i = 0; i < 20; ++i) {

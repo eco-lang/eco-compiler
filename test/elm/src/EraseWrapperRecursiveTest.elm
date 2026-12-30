@@ -1,11 +1,13 @@
 module EraseWrapperRecursiveTest exposing (main)
 
-{-| Wrappers on a cycle of wrapper types are not erased (erasing them would
-make the type infinite), and still behave: a self-recursive wrapper `type Tree
-= Tree (List Tree)`, and two mutually recursive wrappers `type A = A (List B)`
-and `type B = B (Maybe A)`. A wrapper whose field holds a non-wrapper type that
-refers back to it (`type Expr = Expr ExprNode` with `ExprNode` a custom type of
-several constructors) is not a cycle of wrappers and is erased.
+{-| Recursive wrapper types still work when the compiler holds other wrappers as their bare field.
+Erasing a wrapper that contains itself through wrappers would make its type infinite, so such a
+wrapper has to be left alone.
+
+`Tree` contains itself, and `A` and `B` contain each other, so none of them is erased. `Expr` is
+different: it refers back to itself through `ExprNode`, which has two constructors and so is not a
+wrapper, and it can be erased. The checks are on computed and printed values; none looks at how a
+type is held.
 
 -}
 
@@ -19,33 +21,47 @@ several constructors) is not a cycle of wrappers and is erased.
 import Html exposing (text)
 
 
+{-| A wrapper that contains itself through a list.
+-}
 type Tree
     = Tree (List Tree)
 
 
+{-| Returns the number of nodes in a tree.
+-}
 size : Tree -> Int
 size (Tree kids) =
     1 + List.sum (List.map size kids)
 
 
+{-| Returns the number of nodes on the longest path from the root.
+-}
 depth : Tree -> Int
 depth (Tree kids) =
     1 + (List.maximum (List.map depth kids) |> Maybe.withDefault 0)
 
 
+{-| One of two wrappers that contain each other.
+-}
 type A
     = A (List B)
 
 
+{-| The other of the two wrappers that contain each other.
+-}
 type B
     = B (Maybe A)
 
 
+{-| Returns how many `A` values there are in `A bs`, itself included.
+-}
 countA : A -> Int
 countA (A bs) =
     1 + List.sum (List.map countB bs)
 
 
+{-| Returns how many `A` values there are in a `B`.
+-}
 countB : B -> Int
 countB (B ma) =
     case ma of
@@ -56,15 +72,21 @@ countB (B ma) =
             0
 
 
+{-| A wrapper whose field is a type of several constructors that refers back to it.
+-}
 type Expr
     = Expr ExprNode
 
 
+{-| The two forms of an expression.
+-}
 type ExprNode
     = Lit Int
     | Add Expr Expr
 
 
+{-| Returns the value of an expression.
+-}
 eval : Expr -> Int
 eval (Expr node) =
     case node of

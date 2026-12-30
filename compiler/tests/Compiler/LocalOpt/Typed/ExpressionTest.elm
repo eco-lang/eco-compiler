@@ -1,6 +1,12 @@
 module Compiler.LocalOpt.Typed.ExpressionTest exposing (suite)
 
-{-| Regression test for a bug in
+{-| Tests of `Compiler.LocalOpt.Typed.Expression` on `let` definitions.
+
+One test is about `TOpt.Grouping`. In a `let` with two functions that call each other, one that calls
+only itself, and a second such pair, the first definition of each pair is marked `WithNext`, and the
+others are `Alone`. So the two pairs are told apart, although all five `Let`s are nested.
+
+The others are a regression test for a bug in
 `Compiler.LocalOpt.Typed.Expression.optimizePotentialTailCallDef`
 (recomment-bugs.txt, LocalOpt/Typed/Expression.elm lines 1290-1296).
 
@@ -45,14 +51,69 @@ import TestLogic.TestPipeline as Pipeline
 
 suite : Test
 suite =
-    Test.describe "Regression: annotated let rec keeps its whole function type"
-        [ Test.test "tail-recursive annotated let def is a TailDef typed Int -> Int -> Int" <|
+    Test.describe "Compiler.LocalOpt.Typed.Expression: let definitions"
+        [ Test.test "the definitions of a recursive group are marked, and those of two groups told apart" <|
+            \_ ->
+                case parse groupsSource |> Result.andThen Pipeline.runToTypedOpt of
+                    Err msg ->
+                        Expect.fail msg
+
+                    Ok result ->
+                        let
+                            found =
+                                groupings result.localGraph
+
+                            together names =
+                                List.filter (\( name, _ ) -> List.member name names) found |> List.map Tuple.second
+                        in
+                        Expect.equal ( List.length found, List.map together [ [ "even", "odd" ], [ "alone" ], [ "up", "down" ] ] )
+                            ( 5, [ [ TOpt.WithNext, TOpt.Alone ], [ TOpt.Alone ], [ TOpt.WithNext, TOpt.Alone ] ] )
+        , Test.test "tail-recursive annotated let def is a TailDef typed Int -> Int -> Int" <|
             \_ ->
                 expectDefArrows "go" 2 tailSource
         , Test.test "non-tail recursive annotated let def is typed Int -> Int" <|
             \_ ->
                 expectDefArrows "go" 1 nonTailSource
         ]
+
+
+groupsSource : String
+groupsSource =
+    """module Test exposing (..)
+
+
+testValue : Int
+testValue =
+    let
+        even n =
+            n == 0 || odd (n - 1)
+
+        odd n =
+            n /= 0 && even (n - 1)
+
+        alone n =
+            if even n then
+                n
+
+            else
+                1 + alone (n - 1)
+
+        up n =
+            if n > 9 then
+                n
+
+            else
+                1 + down (n + 2)
+
+        down n =
+            if odd n then
+                n
+
+            else
+                1 + up (n + 1)
+    in
+    alone 3 + up 1
+"""
 
 
 tailSource : String
@@ -138,6 +199,38 @@ arrows t =
             0
 
 
+{-| Returns the names that the `Let`s of the graph define, from the outside in, with the marks of the `Let`s.
+-}
+groupings : TOpt.LocalGraph Name -> List ( Name, TOpt.Grouping )
+groupings (TOpt.LocalGraph data) =
+    let
+        ofExpr expr =
+            case expr of
+                TOpt.Let grouping (TOpt.Def _ name _ _) body _ ->
+                    ( name, grouping ) :: ofExpr body
+
+                TOpt.Let grouping (TOpt.TailDef _ name _ _ _ _) body _ ->
+                    ( name, grouping ) :: ofExpr body
+
+                _ ->
+                    []
+    in
+    Data.Map.foldl
+        (\_ node acc ->
+            case node of
+                TOpt.Define expr _ _ ->
+                    ofExpr expr ++ acc
+
+                TOpt.TrackedDefine _ expr _ _ ->
+                    ofExpr expr ++ acc
+
+                _ ->
+                    acc
+        )
+        []
+        data.nodes
+
+
 findDefTypes : Name -> TOpt.LocalGraph Name -> List ( String, Can.Type Name )
 findDefTypes name (TOpt.LocalGraph data) =
     Data.Map.foldl
@@ -159,7 +252,7 @@ findDefTypes name (TOpt.LocalGraph data) =
 inExpr : Name -> TOpt.Expr Name -> List ( String, Can.Type Name )
 inExpr name expr =
     case expr of
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             inDef name def ++ inExpr name body
 
         TOpt.Destruct _ body _ ->

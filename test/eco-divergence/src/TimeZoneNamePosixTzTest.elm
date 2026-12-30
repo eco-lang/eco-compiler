@@ -1,12 +1,11 @@
 module TimeZoneNamePosixTzTest exposing (main)
 
-{-| TIME-06 (plans/kernel-lib-bug-fixes.md): `Time.getZoneName` with a POSIX-rule `TZ`.
-Before the fix `getTimezoneName` (elm-kernel/src/time/TimeExports.cpp) returned any non-empty `TZ` as the zone
-name, so eco answered `Name "CET-1CEST,M3.5.0,M10.5.0/3"`, which is not a zone name. Decision D30:
-`TZ` is a `Name` only when it is IANA-shaped (or names a file under the zoneinfo directory), else
-the `Offset` fallback, here the CET/CEST offset of the moment (60 or 120 minutes). Node gives
-`Name "UTC"` (ICU cannot resolve the rule), a documented divergence; the JS runner does not run
-this suite.
+{-| `TZ` may hold a POSIX rule, such as `CET-1CEST,M3.5.0,M10.5.0/3`, which gives offsets and the
+dates they change but names no zone. `Time.getZoneName` must not return such a rule as a `Name`.
+
+The program runs with that `TZ` and logs what `Time.getZoneName` gives, which must be an `Offset`:
+60 minutes, or 120 when daylight saving time is in effect on the day of the run. The rule is
+`zoneNameFromTz` in elm-kernel/src/time/TimeExports.cpp.
 
 -}
 
@@ -20,10 +19,14 @@ import Task
 import Time
 
 
+{-| The one message, which carries the answer of `Time.getZoneName`.
+-}
 type Msg
     = Got Time.ZoneName
 
 
+{-| Returns a zone name as text, with its constructor's name first.
+-}
 show : Time.ZoneName -> String
 show z =
     case z of

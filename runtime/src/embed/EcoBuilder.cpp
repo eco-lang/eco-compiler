@@ -1,8 +1,14 @@
-// The host's value builder (eco_embed.h "Building", plans/native-port-values.md steps 3 and 8): `eco_builder` over
-// the shared builder front end (DynamicBuilder.hpp), with one of two stores. A snapshot builder (the snapshot
-// store) runs on any thread and writes into heap-layout objects in snapshot space. A direct builder (the direct
-// store) runs only inside the delivery that made it, on the eco thread, and writes straight into the Elm heap; each
-// of its calls may collect (AllowCollectScope, HEAP_083), and it is expired when its delivery returns.
+// The builder functions of `EcoValue.hpp`, for both kinds of builder.
+//
+// The checking and assembling of a value is `dyn::BasicBuilder` (`DynamicBuilder.hpp`), a template over the store that
+// makes the objects. An `eco_builder` holds one of two instances of it, which this file calls the inner builder: one
+// over `snapshot::SnapshotStore` for a snapshot builder, or one over `dyn::DirectStore` for a direct builder. Each
+// function that adds a part is a lambda that makes the same call on either, and `run` picks the instance.
+//
+// The rest of the file is mostly about when a direct builder may be used. Its inner builder keeps heap values alive and
+// may collect, so `run` checks before each call that the delivery it belongs to is the current one and that a
+// collection may start. When a direct builder is spent, the inner one is destroyed at once, so that the collector no
+// longer scans its values, and the reason is kept in the `eco_builder`.
 
 #include "EcoValue.hpp"
 
@@ -19,27 +25,35 @@
 #include <string>
 #include <type_traits>
 
+/// A host's builder of one Elm value: a snapshot builder or a direct builder.
+///
+/// It has no lock, so one thread at a time may use it, and a direct builder is for the eco thread alone. `code` and
+/// `error` are used only for a direct builder, because a snapshot builder's failure stays in `snap`.
 struct eco_builder {
+    /// The inner builder of a snapshot builder, there for as long as the `eco_builder` is. Empty in a direct builder.
     std::optional<Elm::dyn::BasicBuilder<Elm::snapshot::SnapshotStore>> snap;
-    // A direct builder: its builder while its delivery runs, empty once the delivery has ended or the builder was
-    // sent (the builder's stacks are then no longer scanned).
+    /// The inner builder of a direct builder. Empty once that is spent, and in a snapshot builder.
     std::optional<Elm::dyn::BasicBuilder<Elm::dyn::DirectStore>> direct;
     bool isDirect = false;
-    eco_port* port = nullptr;        // a direct builder's port
-    uint64_t delivery = 0;           // a direct builder's delivery
-    Elm::embedapi::DeliveryFrame* frame = nullptr;   // the frame that lists it, while it does
-    int code = 0;                    // a spent direct builder's status, kept after `direct` is dropped
-    std::string error;               // and its error
+    eco_port* port = nullptr;        ///< The port a direct builder was made for. Not owned. Otherwise null.
+    uint64_t delivery = 0;           ///< The `currentDelivery` a direct builder was made in, or 0 if it was made spent.
+    Elm::embedapi::DeliveryFrame* frame = nullptr;   ///< The frame that lists it, or null. Not owned.
+    int code = 0;                    ///< The `ECO_BUILD_*` code that spent a direct builder, or 0.
+    std::string error;               ///< The reason that goes with `code`.
 };
 
 namespace Elm::embedapi {
 
 namespace {
+/// The code that `lastBuildStatus` returns: the calling thread's last build failure, or 0. Adding a part successfully
+/// leaves it alone.
 thread_local int t_buildStatus = 0;
 
+/// Returns the `ECO_BUILD_*` code for `e`. The enumeration has the same numbers.
 int codeOf(dyn::BuildError e) { return static_cast<int>(e); }
 
-// A direct builder's state goes into `code`/`error` when it is spent, so it outlives the builder itself.
+/// Copies the failure of the direct builder `b`'s inner builder, if it has one, into `b`, so that it outlasts the inner
+/// builder. A failure already recorded in `b` is kept instead.
 void keepError(eco_builder* b) {
     if (b->direct && b->code == 0) {
         b->code = codeOf(b->direct->errorCode());
@@ -47,7 +61,8 @@ void keepError(eco_builder* b) {
     }
 }
 
-// Spends the direct builder `b` with `code` and drops its builder, so nothing it built stays scanned.
+/// Spends the direct builder `b` with `code` and the reason `why`, unless `b` has a failure recorded already, and
+/// destroys its inner builder, so that the collector no longer scans its values.
 void spendDirect(eco_builder* b, dyn::BuildError code, const std::string& why) {
     if (b->code == 0) {
         b->code = codeOf(code);
@@ -56,7 +71,10 @@ void spendDirect(eco_builder* b, dyn::BuildError code, const std::string& why) {
     b->direct.reset();
 }
 
-// The status of `b`'s last call, recorded for `eco_last_build_status` and, on failure, `eco_last_error`.
+/// Returns the `ECO_BUILD_*` code of a call on `b`: 0 if `ok`, and otherwise the code that spent `b`.
+///
+/// A failure is also recorded as the thread's last build status and last error text, and a success changes neither. If
+/// `ok` is false, `b` must be spent, or its inner builder must have failed.
 int report(eco_builder* b, bool ok) {
     if (ok) return 0;
     if (b->isDirect) {
@@ -70,14 +88,13 @@ int report(eco_builder* b, bool ok) {
     return t_buildStatus;
 }
 
-// Runs `f` on `b`'s builder: the snapshot one, or the direct one inside its delivery with collections allowed for
-// the call. A direct builder used after its delivery, off the eco thread, or from inside a fill is spent with
-// EXPIRED, NOT_IN_CALLBACK or IN_FILL.
-// Tests only (ECO_TEST_DIRECT_COLLECT=N in the environment, or setDirectCollectForTest): a minor collection before
-// every allocation a direct builder makes and after every direct-builder call, and a major one every Nth, so that
-// every build runs with its values and the program's moving (DirectStore::setCollectForTest).
+/// The number that `setDirectCollectForTest` or the environment variable `ECO_TEST_DIRECT_COLLECT` gave, or -1 while
+/// neither has been read. Above 0, direct builders force minor collections, and a major one follows each whose count on
+/// its thread is a multiple of the number. Any negative number counts as not read.
 std::atomic<int> g_directCollect{-1};
 
+/// Returns the number in `g_directCollect`. If it is not known yet, takes it from the environment, 0 if the variable is
+/// not set, and passes it on to `DirectStore`.
 int directCollectEvery() {
     int n = g_directCollect.load(std::memory_order_relaxed);
     if (n < 0) {
@@ -89,6 +106,27 @@ int directCollectEvery() {
     return n;
 }
 
+/// Makes one call on `b`, which must not be null: runs `f` on its inner builder and returns the code, as `report` does.
+///
+/// `f` must accept either type of inner builder by reference, and return whether the call succeeded. If it returns
+/// false, it must have left the inner builder failed.
+///
+/// For a snapshot builder `f` always runs, and a spent inner builder refuses the call itself. For a direct builder
+/// these checks come first, in this order, and `f` runs only if they pass:
+///
+///   - `b` must not be spent. If it is, its first failure is reported again.
+///   - The delivery `b` was made in must be the calling thread's current one. Otherwise `b` is spent as expired. The
+///     current delivery is a fact about the thread, so use on another thread, which is not allowed, also ends here.
+///   - An `AllowCollectScope` must be granted, which lets `f` collect. Otherwise `b` is spent, with `InFill` if the
+///     thread is in a host's fill or segment callback, and else with `NotInCallback`.
+///
+/// A host callback that `f` calls must not build into `b`, or finish, send or free it. For a direct `b` each of these
+/// can destroy the inner builder, which `f` goes on using when the callback returns. For a snapshot `b`, finishing,
+/// sending and freeing do destroy it, and a part added there may take the place that `f` has already checked for its
+/// own part.
+///
+/// `collectAfter` says whether a collection may be forced after `f`, when a test has asked for that. It must be false
+/// if `f` gives the caller a heap word, which would be stale after it.
 template <class F>
 int run(eco_builder* b, F&& f, bool collectAfter = true) {
     if (!b->isDirect) return report(b, f(*b->snap));
@@ -110,8 +148,7 @@ int run(eco_builder* b, F&& f, bool collectAfter = true) {
     }
     const bool forced = directCollectEvery() > 0;
     const bool ok = f(*b->direct);
-    // After the call too, so the next call starts with every value moved; not after `finish`, whose caller holds
-    // the result in a plain local until it queues it.
+    // `DirectStore` forces collections only before it allocates. This one can also move what `f` has just made.
     if (forced && collectAfter) dyn::DirectStore::collectForTest();
     if (!ok) {
         keepError(b);
@@ -120,6 +157,10 @@ int run(eco_builder* b, F&& f, bool collectAfter = true) {
     return report(b, ok);
 }
 
+/// Returns whether the type that the inner builder `bb` gives as `expectedType` is that of a JSON value.
+///
+/// The `json*` functions that put a boolean, a number or a string check this first, because the inner builder's calls
+/// that they use also accept a plain Bool, Int, Float or String.
 template <class BB>
 bool jsonPosition(BB& bb) {
     const uint32_t e = bb.expectedType();
@@ -170,6 +211,7 @@ eco_builder* builderNewDirect(eco_port* port, uint32_t type, bool incomingPort) 
 void expireDirect(eco_builder* b) {
     keepError(b);
     spendDirect(b, dyn::BuildError::Expired, "the direct builder's delivery has ended");
+    // The frame empties its list itself, and may be gone when `b` is freed.
     b->frame = nullptr;
 }
 
@@ -261,8 +303,10 @@ int field(eco_builder* b, const char* name, size_t n) {
 }
 int beginCtor(eco_builder* b, const char* name, size_t n) {
     return run(b, [&](auto& bb) {
-        // A nullary constructor would need no end: refuse it here, so begin_ctor is always closed by end (put_ctor
-        // makes nullary ones).
+        // The inner builder would accept a constructor without arguments and complete it at once, so that the host's
+        // `eco_end` would try to close the container around it, or fail if there is none. Only the constructors of the
+        // expected type itself are looked at. If that type is erased, one without arguments of the type inside it is
+        // not refused here.
         const uint32_t t = bb.expectedType();
         const std::string nm(name ? name : "", name ? n : 0);
         if (tg::valid(t)) {
@@ -275,6 +319,7 @@ int beginCtor(eco_builder* b, const char* name, size_t n) {
 }
 int beginCtorIndex(eco_builder* b, uint32_t index) {
     return run(b, [&](auto& bb) {
+        // As in `beginCtor`, and with the same gap for an erased type.
         const uint32_t t = bb.expectedType();
         if (tg::valid(t) && index < typeCtorCount(t) && typeCtorArity(t, index) == 0)
             return bb.refuse(dyn::BuildError::Type, "the constructor takes no arguments: use eco_put_ctor");
@@ -331,7 +376,7 @@ int end(eco_builder* b) { return run(b, [&](auto& bb) { return bb.end(); }); }
 eco_owned_value* builderFinish(eco_builder* b) {
     if (!b) return nullptr;
     if (b->isDirect) {
-        // A direct builder's value is in the heap: it is sent, not finished.
+        // The value of a direct builder is in the heap, so it cannot be an owned value.
         if (b->direct) spendDirect(b, dyn::BuildError::DirectFinish, "a direct builder is sent, not finished");
         report(b, false);
         builderFree(b);
@@ -351,10 +396,10 @@ eco_owned_value* builderFinish(eco_builder* b) {
 }
 
 int finishDirect(eco_builder* b, HPointer* out) {
-    // Finishing may box the root, which may collect.
     return run(
         b,
         [&](auto& bb) {
+            // `run` compiles this for both stores. A snapshot builder has no heap value to give, so it is refused.
             if constexpr (std::is_same_v<std::decay_t<decltype(bb)>, dyn::BasicBuilder<dyn::DirectStore>>) {
                 return bb.finish(out);
             } else {
@@ -365,11 +410,10 @@ int finishDirect(eco_builder* b, HPointer* out) {
 }
 
 int finishDirectSlot(eco_builder* b, tg::Slot* out) {
-    // An Int, Float or Char root stays raw (no box, REP_BOX_001); anything else is the HPointer `finishDirect`
-    // gives. Nothing here allocates.
     return run(
         b,
         [&](auto& bb) {
+            // `run` compiles this for both stores. A snapshot builder has no heap value to give, so it is refused.
             if constexpr (std::is_same_v<std::decay_t<decltype(bb)>, dyn::BasicBuilder<dyn::DirectStore>>) {
                 return bb.finishSlot(out);
             } else {

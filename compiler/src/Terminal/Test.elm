@@ -3,17 +3,21 @@ module Terminal.Test exposing
     , Lookup(..), Decision(..), decide, binaryName
     )
 
-{-| `eco test`: hands the command line over to `eco-test`, the test runner that
-ships next to `eco` (`eco-test/`, plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md,
-Design 8).
+{-| The tests of a project are run by a separate program, `eco-test`, so
+`eco test` only has to find that program and hand the command line over to it.
+This module does the finding and decides whether to hand over.
 
-The hand-over is decided before `Terminal.Terminal.app` sees the arguments, by
-`System.IO.runOrHandOver`, because starting a process is a command and the
-compiler's commands are tasks. So `eco test --help` shows eco-test's help, and
-every argument after `test` reaches eco-test unchanged.
+The child process must share `eco`'s standard input, output and error. Of the ways
+to start a process, `ChildProcess.spawn` can share them, but it is a command, and
+the work of `eco` is a task, which cannot perform one. (`ChildProcess.run` is a
+task, but it collects the child's output instead.) So the hand-over is left to
+`System.IO.runOrHandOver`, and this module gives the task that it performs first,
+`forward`. The arguments after `test` are not looked at here, so
+`eco test --help` asks eco-test for its help.
 
-`eco-test` is `$ECO_TEST_BIN` when that is set, and otherwise `eco-test` (with
-`.exe` on Windows) in the directory that holds the running `eco`.
+`eco-test` is the file `$ECO_TEST_BIN` names when that is set, even to an empty
+string. Otherwise it is `eco-test` (with `.exe` on Windows) in the directory that
+holds the running `eco`.
 
 
 # Dispatch
@@ -34,9 +38,10 @@ import Task exposing (Task)
 import Utils.Main as Utils
 
 
-{-| The dispatch task of `eco`'s `main`: `Just ( eco-test, arguments )` when
-the first argument is `test`, and `Nothing` for every other command line, which
-`Terminal.Terminal.app` then runs.
+{-| A task that decides whether this run of `eco` is handed over, for
+`System.IO.runOrHandOver`. It gives the path of `eco-test` and the arguments after
+`test` when the first argument is `test`, and `Nothing` for every other command
+line.
 
 When the first argument is `test` and `eco-test` is not found, it prints where
 it looked to standard error and exits with code 1.
@@ -56,7 +61,7 @@ forward =
             )
 
 
-{-| Carries out a decision: hands over, does nothing, or reports a missing
+{-| Turns a decision into the result of `forward`, or reports a missing
 `eco-test` and exits with code 1.
 -}
 act : Decision -> Task Never (Maybe ( String, List String ))
@@ -73,8 +78,8 @@ act decision =
                 |> Task.andThen (\() -> Exit.exitFailure)
 
 
-{-| Where `eco-test` is: `$ECO_TEST_BIN` when that is set, else the directory
-of the running program.
+{-| A task that looks for `eco-test` in one place: the path in `$ECO_TEST_BIN`
+when that is set, and otherwise the directory of the running program.
 -}
 lookup : Task Never Lookup
 lookup =
@@ -95,7 +100,8 @@ lookup =
             )
 
 
-{-| `Found path` when a file is at `path`, else `NotFound [ path ]`.
+{-| Returns `Found path` when there is a file at `path`, and `NotFound [ path ]`
+otherwise. It does not check that the file can be executed.
 -}
 probe : String -> Task Never Lookup
 probe path =
@@ -114,17 +120,28 @@ probe path =
 -- ====== THE PURE PART ======
 
 
-{-| Where the search for `eco-test` ended: the executable found, or the places
-looked in.
+{-| The outcome of the search for `eco-test`.
+
+`Found` carries the path of the file found.
+
+`NotFound` carries the paths looked at.
+
 -}
 type Lookup
     = Found String
     | NotFound (List String)
 
 
-{-| What `eco` does with its command line: run it itself (`NotTest`), hand it
-over to `eco-test` with the arguments after `test` (`HandOver`), or report that
-`eco-test` is missing (`Missing`, with the places looked in).
+{-| What is to be done with a command line.
+
+`NotTest` means that it is not the test command, so `eco` runs it itself.
+
+`HandOver` means that the program it carries, `eco-test`, is to be run with the
+arguments it carries, those after `test`.
+
+`Missing` means that it is the test command but `eco-test` was not found. It
+carries the paths looked at.
+
 -}
 type Decision
     = NotTest
@@ -133,9 +150,9 @@ type Decision
 
 
 {-| Decides what to do with the arguments `args` (without the program name),
-given where `eco-test` was found. Only a first argument of exactly `test` is
-the test command; the arguments after it are handed over unchanged, `--help`
-included.
+given the outcome `found` of the search for `eco-test`. Only a first argument of
+exactly `test` is the test command; the arguments after it are handed over
+unchanged, `--help` included.
 -}
 decide : List String -> Lookup -> Decision
 decide args found =
@@ -152,8 +169,8 @@ decide args found =
             NotTest
 
 
-{-| The file name of `eco-test` on `platform`: `eco-test.exe` on Windows and
-`eco-test` elsewhere.
+{-| Returns the file name of `eco-test` on `platform`: `eco-test.exe` on Windows
+and `eco-test` elsewhere.
 -}
 binaryName : System.Platform -> String
 binaryName platform =

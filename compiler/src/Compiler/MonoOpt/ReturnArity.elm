@@ -1,14 +1,13 @@
 module Compiler.MonoOpt.ReturnArity exposing (collectStageArities)
 
-{-| The passes after monomorphization need one agreed reading of a function
-type as a list of stage arities, and this module supplies it.
+{-| How a function value can be applied depends on how its type groups the
+arguments, and this module reads that grouping off the type as a list.
 
 A function type is a chain of `MFunction` stages, each taking one or more
-arguments at once, as `Compiler.IR.Mono` describes. The _stage
-arity_ of a stage is how many arguments it takes, and the list of stage
-arities, outermost first, is what that module calls the type's
-segmentation. Code that applies a function stage by stage uses this list to
-decide where the arguments of one stage end and the next begin.
+arguments at once, as `Compiler.IR.Mono` describes. The _stage arity_ of a
+stage is how many arguments it takes, and the list of stage arities, outermost
+first, is what that module calls the type's segmentation. It shows where the
+arguments of one stage end and those of the next begin.
 
 @docs collectStageArities
 
@@ -22,9 +21,9 @@ import Hash
 it is not a function type.
 
 The type's stages are read as they stand, without regrouping. So
-`MFunction [ a, b ] (MFunction [ c ] r)` gives `[ 2, 1 ]`, while a curried
-`Int -> Int -> Int` gives `[ 1, 1 ]` only while it is still one argument per
-stage; once regrouped into `MFunction [ Int, Int ] Int` it gives `[ 2 ]`.
+`MFunction _ [ a, b ] (MFunction _ [ c ] r)` gives `[ 2, 1 ]` when `r` is not a
+function type, and the Elm type `Int -> Int -> Int` gives `[ 1, 1 ]` as two
+stages of one argument but `[ 2 ]` as one stage of two.
 
 -}
 collectStageArities : Mono.MonoType -> List Int

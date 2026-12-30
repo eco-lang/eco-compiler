@@ -2,17 +2,23 @@
 //
 // Each `Spawn` is carried out in five steps, by `handleSpawn`, on the eco thread:
 //   1. Start the child. For an External connection, wrap its three pipe ends in streams that own them. Insert a
-//      spawn job in the `childJobs()` table, with the router and the onExit tagger as encoded words, and, unless
-//      the connection is Detached, a Task hold. Ask for the child's exit to be reported, and arm its runDuration
-//      timer if it has one.
+//      spawn job in the `childJobs()` table, with the *router*, the value through which the manager sends the
+//      program messages, and the onExit function, both as encoded words, and, unless the connection is Detached, a
+//      *hold*, which keeps the program running until it is released. Ask for the child's exit to be reported, and
+//      arm its runDuration timer if it has one. The timer has a hold of its own, for a Detached child too.
 //   2. Create the Elm process that stands for the child, running `childBody`, and keep it rooted until it has been
 //      handed to onInit.
 //   3. Run the scheduler, so that `childBody` parks and installs its kill handle before the program can see the
 //      process's id and kill it.
 //   4. Apply onInit and send the result to the program, then run the scheduler again.
 //   5. If the child could not be started, apply onExit to `( -errno, 0 )` and send that too.
-// The rest of a child's life belongs to its job: when the child exits, `ChildProcess.cpp` resumes the Elm process,
-// sends the onExit message and releases the job's hold, if it has one.
+// The rest of a child's life belongs to its job: when the child's exit, or a failed wait for it, is reported,
+// `ChildProcess.cpp` resumes the Elm process, unless `Process.kill` has ended it, sends the onExit message and
+// releases the job's hold, if it has one.
+//
+// Steps 3 to 5 run other Elm code, the program's `update` included, from inside `onEffects`. Commands that `update`
+// returns meanwhile are queued by `PlatformRuntime`, so `handleSpawn` is not entered again for them until this
+// `onEffects` has returned.
 //
 //===----------------------------------------------------------------------===//
 
@@ -20,6 +26,7 @@
 
 #include "eco-system/ChildProcess/ChildProcess.hpp"
 #include "eco-system/Stream/Stream.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <cassert>
 #include <cerrno>
@@ -39,7 +46,8 @@ namespace {
 
 using namespace ChildProcessManager;
 
-/// Closes `fd`: `::close`, or the CRT's `::_close` on Windows, which has no POSIX `close`.
+/// Closes `fd` with `::close`, or on Windows with the CRT's `::_close`, and returns what that returns: 0, or -1 on
+/// failure.
 int closeFd(int fd) {
 #if defined(_WIN32)
     return ::_close(fd);
@@ -50,10 +58,13 @@ int closeFd(int fd) {
 
 // --- The Elm process that stands for a spawned child ------------------------
 
-// Runs the Elm process that stands for a spawned child: the `makeAsyncBinding` body whose `captured` is the job id,
-// a boxed Int. It parks `resume` under a new token, records the token in the job, and returns a kill handle that
-// kills the job as `cancelSpawnByToken` does. If there is no such job, as when the spawn failed, it completes at
-// once with `()`. The parked token acquires no hold, since the job holds the program alive.
+/// Runs the Elm process that stands for a spawned child: the `makeAsyncBindingRaw` body whose `captured` is the job
+/// id, a raw Int. It parks `resume` under a new token, records the token in the job, and returns a kill handle that
+/// kills the job as `cancelSpawnByToken` does. If there is no such job, as when the spawn failed and the id is 0, it
+/// completes at once with `()`. An exception ends the program.
+///
+/// Parking takes no hold, so the parked process does not keep the program running. The job's hold does that, and a
+/// Detached child's job has none.
 HPointer childBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -73,15 +84,16 @@ HPointer childBody(uint64_t captured, HPointer resume) {
 
 // --- Spawning ------------------------------------------------------------------
 
-// A `Spawn` command's spec, copied out of the heap. `connection` is the connection kind as Elm sent it, normally
-// one of the `CONN_*` values.
+/// A `Spawn` command's spec, copied out of the heap.
 struct SpawnCmd {
     SpawnSpec spec;
-    int64_t runDurationMs = 0;
-    int64_t connection = CONN_INTEGRATED;
+    int64_t runDurationMs = 0;              ///< 0 means no limit.
+    int64_t connection = CONN_INTEGRATED;   ///< As Elm sent it: normally a `CONN_*` value, but not checked.
 };
 
-// Copies the spec `specHP` of a `Spawn` command into `out`. It does not allocate on the Elm heap.
+/// Copies the spec `specHP` of a `Spawn` command into `out`. It does not allocate on the Elm heap. `specHP` must have
+/// the shape the header gives. An `assert`, which a Release build leaves out by default, checks the slot kinds of the
+/// third tuple; this function checks nothing else itself.
 void decodeSpawnSpec(HPointer specHP, SpawnCmd& out) {
     HPointer progHP, optsHP, tripleHP;
     {
@@ -110,8 +122,8 @@ void decodeSpawnSpec(HPointer specHP, SpawnCmd& out) {
     decodeEnv(envHP, out.spec);
 }
 
-// Returns how a child with connection kind `connection` has its stdin, stdout and stderr connected. An unknown kind
-// is treated as Integrated.
+/// Returns how a child with connection kind `connection` has its stdin, stdout and stderr connected. An unknown kind
+/// is treated as Integrated.
 StdioMode stdioFor(int64_t connection) {
     switch (connection) {
         case CONN_EXTERNAL: return StdioMode::Pipes;
@@ -121,10 +133,11 @@ StdioMode stdioFor(int64_t connection) {
     }
 }
 
-// Carries out one `Spawn` command, `cmd`, in the five steps the file comment lists. `router`, `onInit` and
-// `onExit` must be rooted by the caller; they are read through the references after each allocation. An exception
-// in step 1 after the child has started undoes the start (the child is ended and reaped, its job, hold and streams
-// dropped) before it goes on.
+/// Carries out one `Spawn` command, `cmd`, in the five steps the file comment lists. `router`, `onInit` and
+/// `onExit` must be rooted by the caller; they are read through the references after each allocation. An exception
+/// in step 1 after the child has started undoes the start (the child is ended and reaped, its job, hold and streams
+/// dropped) and is thrown on. One in a later step is thrown on without undoing the start. On Windows the
+/// function ends the program with a fatal error.
 void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPointer& onExit) {
 #ifdef _WIN32
     // A Cmd cannot fail, so an unsupported spawn ends the program.
@@ -161,10 +174,10 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
             jobId = childJobs().insert(std::move(job));
             startJobWatch(jobId, cmd.runDurationMs);   // may allocate (timer closure)
         } catch (...) {
-            // Until the watch is started nothing would ever complete the job (PROC-06's shape), so an exception
-            // here undoes the start before it goes on: the child is ended and reaped, its job erased, its hold
-            // released once (LIVE_003), and its pipe ends closed. A spawn that a Cmd started cannot fail, so the
-            // exception still ends the program; it leaves no child or hold behind.
+            // Nothing completes a job whose watch has not started: its hold would keep the program running for good,
+            // and the child would never be reaped. `abandonJob` leaves the hold to this code, so it is released once,
+            // below. A pipe end whose stream was being made when the exception came is already -1 in `fds`, and is
+            // not closed here.
             if (jobId != 0) {
                 abandonJob(jobId);
             } else {
@@ -198,16 +211,15 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
 
     // Step 4.
     if (external) {
-        streams = alloc::just(
-            alloc::boxed(alloc::tuple3(alloc::unboxedInt(ids[0]), alloc::unboxedInt(ids[1]),
-                                       alloc::unboxedInt(ids[2]), 0x15)),
-            /*is_boxed=*/true);
+        streams = alloc::shortJust(alloc::tuple3(alloc::unboxedInt(ids[0]), alloc::unboxedInt(ids[1]),
+                                                 alloc::unboxedInt(ids[2]), 0x15));
     } else {
-        streams = alloc::nothing();
+        streams = alloc::shortNothing();
     }
     arg = alloc::tuple2(alloc::boxed(proc), alloc::boxed(streams), 0);
     {
-        // The tagger's message, in its own kind (PLAT_MSG_001). An Elm call; may allocate.
+        // The message stays in the kind onInit returns it in: a message type of Int, Float or Char is raw, and
+        // boxing one aborts by default. Nothing may allocate between the two calls, since `msgSlot` is not rooted.
         const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
         const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(onInit, &taggerArg, 1);
         PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -219,7 +231,7 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
         arg = alloc::tuple2(alloc::unboxedInt(-static_cast<int64_t>(ch.err)),
                             alloc::unboxedInt(0), 0x5);
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // In the kind onExit returns it in, and unrooted, as in step 4.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(onExit, &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -230,15 +242,16 @@ void handleSpawn(HPointer& router, const SpawnCmd& cmd, HPointer& onInit, HPoint
 
 // --- Manager closures ------------------------------------------------------------
 
-// Returns the Task `Task.succeed ()`, which gives the manager's initial state `()`; `init : Task Never ()` as a
-// closure of no arguments.
+/// Returns the Task `Task.succeed ()`, which gives the manager's initial state `()`; `init : Task Never ()` as a
+/// closure of no arguments.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Carries out the `Spawn` commands in the list `args[1]` with the router `args[0]`, and returns
-// `Task.succeed ()`. Commands with another constructor are skipped. The four arguments are those of
-// `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`; the last two are not read.
+/// Carries out the `Spawn` commands in the list `args[1]`, in list order, with the router `args[0]`, and returns
+/// `Task.succeed ()`. The children are started during this call, not when the Task runs. Commands with another
+/// constructor are skipped. The four arguments are those of
+/// `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`; the last two are not read.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer cmds = dec(args[1]);
@@ -271,19 +284,19 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Returns `Task.succeed state`, `state` being `args[2]`; `onSelfMsg : Router -> Never -> () -> Task Never ()`.
-// The manager sends itself no messages.
+/// Returns `Task.succeed state`, `state` being `args[2]`; `onSelfMsg : Router -> Never -> () -> Task Never ()`.
+/// The manager sends itself no messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
-// Returns a new closure `\x -> f (tagger x)`, each call in its own kinds (`composeTaggers`). A GC point.
+/// Returns a new closure `\x -> f (tagger x)`, as `Elm::Platform::composeTaggers` does. A GC point.
 HPointer compose(HPointer& f, HPointer& tagger) {
     return Elm::Platform::composeTaggers(f, tagger);
 }
 
-// Returns the `Spawn` command `args[1]` with `f`, `args[0]`, applied after both its onInit and onExit; a command
-// with another constructor is returned as it is. `cmdMap : (a -> b) -> MyCmd a -> MyCmd b`.
+/// Returns a `Spawn` command like `args[1]` with `f`, `args[0]`, applied after both its onInit and onExit; a command
+/// with another constructor is returned as it is. `cmdMap : (a -> b) -> MyCmd a -> MyCmd b`.
 void* cmdMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer cmd = dec(args[1]);
@@ -314,8 +327,9 @@ using namespace Eco::System;
 
 namespace {
 
-// Registers the manager's closures under "ChildProcess". The closures are rooted while they are allocated and
-// encoded only after the last allocation. subMap is `[]`, since the manager has no subscriptions.
+/// Registers the manager's closures under "ChildProcess". The closures are rooted while they are allocated and
+/// encoded only after the last allocation. subMap is the Empty constant, which stands for no closure, since the
+/// manager has no subscriptions.
 void registerProcessManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();

@@ -1,11 +1,14 @@
 port module PortTypeTaskTest exposing (main)
 
-{-| PORT TYPE (native only): a port whose payload type holds a `Task`.
+{-| On the typed path (native and JVM output) a port may carry custom types and other named types,
+but not a type whose values hold functions, such as `Task`. The check made while a module is
+compiled lets this payload through, so without the later one, on the monomorphized program
+(`Compiler.Monomorphize.PortTypes`), the port would be accepted.
+The later check exists because whether a named type is made of data is known only once its
+constructors are, which is at monomorphization. It also rejects a function, a `Cmd` or a `Sub`
+anywhere in a payload.
 
-Native ports carry any value whose type is made of data (plans/native-port-values.md);
-whether a named type is data is known only once its constructors are, at
-monomorphization, which rejects a function, a `Task`, a `Cmd` or a `Sub`
-anywhere in a payload with a PORT TYPE error naming the port and the part.
+The build must fail with a PORT TYPE error that names the port.
 
 -}
 
@@ -18,6 +21,8 @@ import Platform
 import Task exposing (Task)
 
 
+{-| The rejected port. Its payload holds a `Task` inside a list.
+-}
 port jobs : List (Task Never Int) -> Cmd msg
 
 

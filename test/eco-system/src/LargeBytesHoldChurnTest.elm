@@ -1,14 +1,16 @@
 module LargeBytesHoldChurnTest exposing (main)
 
-{-| A running mark cycle's deferred large bodies stay bounded
-(plans/large-body-deferral-pacing.md, HEAP_084): one 64 MiB `Bytes` is held for
-the whole run while 2 GiB from `/dev/zero` streams through as fresh 64 KiB
-`Bytes`, each dropped (as `LargeBytesChurnTest`). The live body makes a major
-trigger fire, and while the cycle runs every dead young body is deferred to the
-handoff instead of freed (HEAP_063). Before the deferred-bytes finish the cycle
-ran its full schedule and held a whole cycle's churn, gigabytes; with it, the
-cycle ends once it has deferred about as much as the live heap. RSS is sampled
-after the held body is built and 64 MiB more has streamed.
+{-| Checks that memory stays bounded when many large `Bytes` are dropped while a major collection is
+marking. While a mark cycle runs, a dead young large body is not freed but deferred to the end of
+the cycle. A cycle that ran its full schedule however much it had deferred would hold a whole
+cycle's worth of dropped bodies, which here can be gigabytes. The runtime instead ends the cycle
+early once the deferred bytes reach a bound.
+
+One 64 MiB `Bytes` is held for the whole run, while 2 GiB from `/dev/zero` streams through as fresh
+`Bytes` of 64 KiB, each dropped after it is counted, as in LargeBytesChurnTest. The held body is
+there to make a major collection start. The resident set is sampled once 64 MiB have been read and
+the held body is built, and again at the end, and must grow by less than 512 MiB in between.
+
 -}
 
 -- CHECK: held: 67108864 bytes
@@ -27,33 +29,42 @@ import Task exposing (Task)
 import WebSocketTestHelp as W
 
 
+{-| The size of the `Bytes` held for the whole run.
+-}
 heldBytes : Int
 heldBytes =
     64 * 1024 * 1024
 
 
+{-| How many bytes are read before the first sample, so that warming up is not counted as growth.
+-}
 warmupBytes : Int
 warmupBytes =
     64 * 1024 * 1024
 
 
+{-| The growth of the resident set that fails the test, in KiB.
+-}
 limitKiB : Int
 limitKiB =
     512 * 1024
 
 
-{-| `heldBytes` of copies of `b`, built in one allocation: doubling would leave
-the intermediate bodies' blocks committed, and the major trigger compares the
-bytes in use with the committed bytes.
+{-| Returns `heldBytes` bytes of copies of `b`, built in one allocation. Doubling would leave the
+blocks of the intermediate bodies committed, and the major trigger compares the bytes in use with
+the committed bytes.
 -}
 grow : Bytes -> Bytes
 grow b =
     E.encode (E.sequence (List.repeat (heldBytes // Bytes.width b) (E.bytes b)))
 
 
-{-| Reads until the stream closes, counting bytes. The first chunk seeds the held
-`Bytes`, which is passed along so it stays live; RSS is sampled once the count
-first passes `warmupBytes` after that.
+{-| Reads until the stream closes. Returns the number of bytes read, the size of the held `Bytes`,
+and the first sample of the resident set, in KiB.
+
+The first chunk seeds the held `Bytes`, which is passed along so that it stays live. The sample is
+taken at the first later chunk with which the count reaches `warmupBytes`.
+
 -}
 drain : Stream.Readable Bytes -> Int -> Maybe Bytes -> Maybe Int -> Task String ( Int, Int, Maybe Int )
 drain r n held rss0 =
@@ -92,6 +103,9 @@ drain r n held rss0 =
             )
 
 
+{-| Streams 2 GiB of zeros through `drain`, and returns the lines to print. The last one, the growth
+itself, is not checked.
+-}
 run : a -> Task String (List String)
 run _ =
     file (File.readFileStream (File.Between { start = 0, end = 2147483647 }) (Path.fromPosixString "/dev/zero"))

@@ -1,7 +1,9 @@
 module DupMixed exposing (main)
 
-{-| A plain test named like an indexed suite's label ("sq #1"), and two suites with one name: duplicates across
-the plain tests and the suites, which only the worker can see.
+{-| Names that clash across the plain tests and the indexed suites: a plain test named like the
+label of an index (`sq #1`), and two suites with one name. `Test.concat` compares only the plain
+tests with each other, so the worker has to find these clashes itself. It must replace the whole run
+by one failing test that names `sq #1`, `twice #0` and `twice #1`.
 -}
 
 import Eco.Test.Worker

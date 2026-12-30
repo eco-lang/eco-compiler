@@ -19,6 +19,7 @@
 # usage: incremental-cache-check.sh [-e ECO] [-o OUT] [-m "root builddir"] [-n] [-k] [synth|stress|compiler]...
 # exit:  0 all equal | 1 an MLIR/cache mismatch | 2 a build failed | 3 usage/setup error
 set -u
+export ECO_INCREMENTAL=1   # an optimized build keeps caches only when it is asked to
 ulimit -c 0
 
 REPO=/work

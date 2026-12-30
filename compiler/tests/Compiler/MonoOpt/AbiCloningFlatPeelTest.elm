@@ -2,22 +2,22 @@ module Compiler.MonoOpt.AbiCloningFlatPeelTest exposing (suite)
 
 {-| Tests for `AbiCloning.peelStages`, which views a curried function type as
 one flat parameter list of a requested length. `AbiCloning` compares the peeled
-list against the parameter lists of the compiled instances of the function a
-call site calls, so without these tests a peel that collected the wrong
-parameters would give it the wrong list to compare.
+list against the parameter lists of the closures that can reach a call site, so
+without these tests a peel that collected the wrong parameters would give it the
+wrong list to compare.
 
 A function type is a chain of _stages_. Each `MFunction` carries a list of
 parameter types and a result, and the result may itself be an `MFunction`.
-`Compiler.Monomorphize.Solver.Store` turns each arrow of a source type into a stage of
-one parameter, so a type such as `Int -> Float -> Char -> Int` has a first stage
-of one parameter even when the closure called through it takes all three at
+`Compiler.Monomorphize.Solver.Store` turns each arrow of a source type into a
+stage of one parameter, so a type such as `Int -> Float -> Char -> Int` has a
+first stage of one parameter even when the closure called through it takes all three at
 once. `AbiCloning` uses `peelStages` when a call site passes more arguments than
 the first stage of its callee type takes.
 
 To _peel_ a type to `n` is to collect the parameters of successive stages until
 exactly `n` have been collected, and return them as one list together with the
 result of the last stage collected. A stage may carry several parameters
-(`MonoInlineSimplify.flattenArrowOnce` builds such stages), so collecting can
+(`flattenArrowOnce` in `Compiler.MonoOpt.InlineSimplify` builds such stages), so collecting can
 pass `n` without landing on it, and then `peelStages` returns `Nothing`.
 
 The fixture is types built from `MInt`, `MFloat` and `MChar` with

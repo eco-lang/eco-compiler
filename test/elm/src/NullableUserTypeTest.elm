@@ -1,10 +1,13 @@
 module NullableUserTypeTest exposing (main)
 
-{-| Maybe-shaped user types (one constructor without fields, one with one
-field) under `NullableMaybe` with user types
-(plans/constructor-representation-levels.md N1b): the nullary constructor
-declared first and declared second, with a record payload (made nullable) and
-with a payload that has a nullary constructor (kept on the heap, decision D2).
+{-| User types with the shape of `Maybe`, one constructor without fields and one with one field, are
+built, matched, compared and printed correctly.
+
+`Compiler.MonoOpt.NullableMaybe` can represent the constructor with the field as the field itself,
+and the other as a constant word. The program covers the constructor without fields declared first
+(`Opt`) and second (`Opt2`), both with a record payload, and a payload that has constructors without
+fields of its own (`OptDir`), whose words `NoDir` must differ from. `Opt` is also compared with
+`==`, and `Opt2` printed.
 
 -}
 
@@ -17,26 +20,36 @@ with a payload that has a nullary constructor (kept on the heap, decision D2).
 import Html exposing (text)
 
 
+{-| A type of the shape of `Maybe` with the constructor without fields first.
+-}
 type Opt
     = None
     | Some { x : Int }
 
 
+{-| The same with the constructor without fields second.
+-}
 type Opt2
     = Present { x : Int }
     | Absent
 
 
+{-| An enum, whose values are constant words.
+-}
 type Dir
     = Up
     | Down
 
 
+{-| A type of the shape of `Maybe` whose payload is an enum.
+-}
 type OptDir
     = NoDir
     | SomeDir Dir
 
 
+{-| Returns the payload's number, or -1 for `None`.
+-}
 optX : Opt -> Int
 optX o =
     case o of
@@ -47,6 +60,8 @@ optX o =
             -1
 
 
+{-| Returns the payload's number, or -1 for `Absent`.
+-}
 opt2X : Opt2 -> Int
 opt2X o =
     case o of
@@ -57,6 +72,8 @@ opt2X o =
             -1
 
 
+{-| Returns a different String for each of the three values.
+-}
 showDir : OptDir -> String
 showDir o =
     case o of

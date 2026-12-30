@@ -1,9 +1,49 @@
-/**
- * threaded-gc-07 Part B (plans/threaded-gc-07-concurrent-tenuring.md Step 9):
- * the tenure job on the heap's collector thread (tenure_mode 2). Mode 1 (the
- * job inside the hand-over pause) is mode 2's exact oracle at one minor
- * worker with the exact engine: every counter AND every old-gen placement.
- */
+// Tests that a tenure job gives the same result beside the running program as inside a pause.
+//
+// In the region nursery, objects reach the old generation in three steps. A minor collection, the hand-over, gives up a
+// whole generation of survivors. A tenure job copies the live ones that are in the nursery, normally into
+// old-generation cells reserved for it, its grant. The merge, at the start of the next minor or major collection,
+// returns the grant and puts the copies in place of the originals. With `tenure_mode` 1 the job runs inside the
+// hand-over pause. With mode 2 it normally runs on the heap's collector threads while the program carries on, and a job
+// still running when its results are needed is stopped and finished in the pause, which is called help. A job that
+// loses, duplicates or misplaces an object in mode 2 only would otherwise show as rare corruption in a running program,
+// so mode 1 is the reference that mode 2 is compared with.
+//
+// The fixture is `minortest::Workload`, a seeded mutator over a set of rooted slots. Its checksum covers part of what
+// is reachable from the slots, down to a fixed depth, and does not depend on addresses. `runScript` runs it and records
+// the checksum, the collector's counters, and the address of each copy that the exact engine made. The exact engine is
+// the single-threaded one. It is the only one that records copies and the only one that a forced stop or a sleep
+// affects. The workload holds boxed Ints and Floats, which compiled programs do not make, so each test opens a
+// `G1SyntheticHeapScope` to turn off the checks for them.
+//
+// What the tests establish:
+//   - `testTenureStopResumeSameLayout`: with one minor worker, mode 2 matches mode 1 in every figure `sameRun`
+//     compares, placement included, when each job is told to stop after 1, 13 or 5000 items.
+//   - `testTenureModesAgreeOnCounters`: the same with no forced stop, for two seeds. With four minor workers, the
+//     checksum and the counts match.
+//   - `testTenureLateHelpParallel`: the checksum and the counts match when the collector is slowed and four threads
+//     are configured to help.
+//   - `testTenureForkChild` and `testTenureExitWhileRunning`: a process that forks, or exits, just after a slowed job
+//     was launched does not fail, and neither does the forked child.
+//   - `testTenureDuringCycle`: the checksum matches when mark cycles of the old generation are forced as well.
+//   - `testTenureNegativeControls` and `testTenureBodyRemarkControl`: breaking a step of the collector on purpose makes
+//     the process abort.
+//   - `testTenureShrinkSkipsGranted`: in mode 1, no grant outlives a major collection.
+//   - `testTenureCollectorThreads`: the checksum and the counts match with two and four collector threads.
+//   - `testTenureRespawnAndForkStorm`: 100 heaps made and destroyed in turn leave at most two threads behind, and 100
+//     forked children collect and exit normally.
+//   - `testTenureFifoOrder`: breadth-first order places objects differently but promotes as many, and stopping keeps
+//     its placement too.
+//   - `testTenureYlosCellReuse`: a large young object placed where a dead one was is not mistaken for it.
+//
+// Some comparisons are weaker in some builds. Without `ENABLE_GC_STATS` the counts are 0 on both sides, so only the
+// checksum and, where compared, the byte totals and the layout can differ. On Windows, which has no `fork`, only
+// `testTenureLateHelpParallel`, `testTenureDuringCycle`, `testTenureShrinkSkipsGranted` and `testTenureYlosCellReuse`
+// check anything.
+//
+// Among what is not tested: that a forced stop, a mark cycle, or a job running at a fork or an exit really happened;
+// placement with more than one minor worker or collector thread; survivors that age for more than one minor collection;
+// and a grant that the old generation cannot make in full.
 
 #include "ConcurrentTenureTest.hpp"
 
@@ -35,8 +75,15 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// Short name for the access to a nursery's private state.
 using NTA = NurserySpaceTestAccess;
 
+/// Returns the tests' heap settings: a region nursery in tenure mode `mode`, with `threads` minor-collection workers
+/// and `help_threads` threads to finish a stopped job (0 means the minor's worker count).
+///
+/// The heap is small, and no space is too small to be collected or tenured by several threads. Objects that hold
+/// references and are larger than 8 KiB are allocated outside the nursery. A job still running when its results are
+/// needed is stopped and finished in the pause, not waited for.
 HeapConfig tenureConfig(uint32_t mode, uint32_t threads = 1, uint32_t help_threads = 1) {
     HeapConfig cfg;
     cfg.alloc_buffer_size          = 32 * 1024;
@@ -60,17 +107,32 @@ HeapConfig tenureConfig(uint32_t mode, uint32_t threads = 1, uint32_t help_threa
     return cfg;
 }
 
+/// Returns the calling thread's heap, or null if it has none. Valid until the heap is reset or destroyed.
 ThreadLocalHeap* heapOf(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a); }
+/// Returns the calling thread's nursery. The thread must have a heap, and the reference is valid as long as that is.
 NurserySpace& nurseryOf(Allocator& a) { return heapOf(a)->getNursery(); }
+/// Returns the calling thread's old generation, under the same conditions as `nurseryOf`.
 OldGenSpace& oldgenOf(Allocator& a) { return heapOf(a)->getOldGen(); }
 
+/// What one run of the script produced.
+///
+/// `survived`, `promoted`, `minors`, `late` and `stops` stay 0 without `ENABLE_GC_STATS`. `majors` is always 0.
 struct Run {
     uint64_t checksum = 0, survived = 0, promoted = 0, minors = 0, majors = 0;
+    /// The old generation's bytes in use and committed at the end; the jobs stopped in a pause because they were not
+    /// seen to have finished; and the times that a run of a job ended because it was told to stop.
     uint64_t allocated = 0, committed = 0, late = 0, stops = 0;
+    /// From `runScript`, the address of each copy the exact engine made, with a marker word before each job. From
+    /// `runInChild`, two numbers instead: a hash of those words and how many there were.
     std::vector<uintptr_t> layout;
 };
 
-// A deterministic workload with a major every 40 minors of mutator time.
+/// Runs the workload with `seed` on a new heap with settings `cfg`, and returns its figures.
+///
+/// There are 60 rounds of 1500 steps, with an explicit major collection after every 20th unless `majors` is false, then
+/// a last minor collection and the merge of its job. The collector may start other collections itself. If `stop_after`
+/// is not 0, each job on the exact engine is stopped once when it has done that many items, so a shorter job is not
+/// stopped. `sleep_us` is how many microseconds that engine sleeps after each item.
 Run runScript(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64_t sleep_us,
               bool majors = true) {
     auto& a = initAllocator(cfg);
@@ -109,6 +171,10 @@ Run runScript(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64_
     return r;
 }
 
+/// Returns whether `x` and `y` have the same checksum, counts, byte totals and layout. If not, it prints to stderr,
+/// after `what`, the counts, the byte totals and the number of `layout` elements of both, and whether the checksums and
+/// the layouts agree. `late`, `stops` and `majors` are neither compared nor printed. Both runs must come from the same
+/// function, `runScript` or `runInChild`, because the two fill `layout` differently.
 [[maybe_unused]] bool sameRun(const Run& x, const Run& y, const char* what) {
     const bool ok = x.checksum == y.checksum && x.survived == y.survived && x.promoted == y.promoted &&
                     x.minors == y.minors && x.allocated == y.allocated && x.committed == y.committed &&
@@ -127,11 +193,14 @@ Run runScript(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64_
     return ok;
 }
 
-#if !defined(_WIN32)   // fork()ed children: POSIX only; those tests are no-ops on Windows
-// Runs the script in a forked child and returns its figures (the layout as a
-// hash + length). Every child forks from the same parent state, so the
-// long-lived root set (an unordered_set of slot ADDRESSES, whose iteration
-// order is the start-set order) sees identical malloc placement in every arm.
+#if !defined(_WIN32)   // `fork` is POSIX only.
+/// Calls `runScript` with the same arguments in a forked child and returns its figures, with the layout as a hash and a
+/// length. Fails the test if the child does not deliver them and exit with status 0.
+///
+/// Each child starts from a copy of this process, so nothing that one run does to its heap reaches the next. The tests
+/// compare placement only between runs made here. Placement can depend on the order in which a job meets its start
+/// objects, which can depend on the iteration order of the root set, a hash set of slot addresses. `Workload` normally
+/// keeps its slots at the same addresses in every run made from one process.
 Run runInChild(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64_t sleep_us,
                bool majors = true) {
     int fds[2];
@@ -165,10 +234,12 @@ Run runInChild(const HeapConfig& cfg, uint64_t seed, uint64_t stop_after, uint64
 
 }  // namespace
 
+/// Asserts that each mode 2 run with forced stops equals, by `sameRun`, a mode 1 run whose layout is not empty and
+/// which, in statistics builds, promoted some objects. It does not assert that a stop happened.
 Testing::TestCase testTenureStopResumeSameLayout(
     "threaded-gc-07: a job stopped after k items and finished in the pause places every copy as mode 1",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         const Run ref = runInChild(tenureConfig(1), 31, 0, 0);
         TEST_ASSERT(ref.layout[1] > 0);
@@ -182,17 +253,18 @@ Testing::TestCase testTenureStopResumeSameLayout(
 #endif
     });
 
+/// Asserts that the modes agree by `sameRun` with one minor worker. With four, where placement depends on the schedule,
+/// it asserts only that the checksum and the numbers of survivors, promotions and minor collections agree.
 Testing::TestCase testTenureModesAgreeOnCounters(
     "threaded-gc-07: E2 in a unit test: modes 1 and 2 agree on every counter and placement (1 worker)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         for (uint64_t seed : {41ull, 42ull}) {
             const Run m1 = runInChild(tenureConfig(1), seed, 0, 0);
             const Run m2 = runInChild(tenureConfig(2), seed, 0, 0);
             if (!sameRun(m2, m1, "modes")) TEST_FAIL("tenure modes 1 and 2 differ");
         }
-        // With 4 minor workers: the object class still agrees.
         const Run a4 = runScript(tenureConfig(1, 4), 43, 0, 0);
         const Run b4 = runScript(tenureConfig(2, 4), 43, 0, 0);
         TEST_ASSERT(a4.checksum == b4.checksum && a4.survived == b4.survived &&
@@ -200,23 +272,28 @@ Testing::TestCase testTenureModesAgreeOnCounters(
 #endif
     });
 
+/// Asserts that a mode 2 run whose jobs sleep 20 microseconds after each item agrees with mode 1 in checksum and
+/// counts, and, in statistics builds, that a pause had to stop at least one job.
 Testing::TestCase testTenureLateHelpParallel(
     "threaded-gc-07: a slowed collector is stopped and its job finished by help (objects equal mode 1)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         const Run m1 = runScript(tenureConfig(1, 1), 51, 0, 0, /*majors=*/false);
         const Run slow = runScript(tenureConfig(2, 1, 4), 51, 0, 20, /*majors=*/false);
         TEST_ASSERT(slow.checksum == m1.checksum && slow.survived == m1.survived &&
                     slow.promoted == m1.promoted && slow.minors == m1.minors);
 #if ENABLE_GC_STATS
-        TEST_ASSERT(slow.late > 0);   // non-vacuous: help ran
+        TEST_ASSERT(slow.late > 0);
 #endif
     });
 
+/// Asserts that a child forked just after a slowed job was launched finds the parent's checksum unchanged, runs 20 more
+/// rounds and exits with status 0. The parent runs the same rounds, and there only a crash or an abort would show a
+/// fault: neither process compares the checksums it computes in those rounds.
 Testing::TestCase testTenureForkChild(
     "threaded-gc-07: fork while a tenure job runs: parent and child each finish it and continue",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         auto& a = initAllocator(tenureConfig(2));
         NurserySpace& ns = nurseryOf(a);
@@ -224,7 +301,7 @@ Testing::TestCase testTenureForkChild(
         w.run(5000);
         a.minorGC();
         w.run(5000);
-        ns.test_tenure_sleep_us_ = 200;   // the next job is still running at the fork
+        ns.test_tenure_sleep_us_ = 200;   // meant to keep the next job running at the fork
         a.minorGC();
         ns.test_tenure_sleep_us_ = 0;
         const uint64_t before = w.checksum();
@@ -250,10 +327,11 @@ Testing::TestCase testTenureForkChild(
 #endif
     });
 
+/// Asserts that a child which calls `std::exit(0)` just after a slowed job was launched ends with status 0.
 Testing::TestCase testTenureExitWhileRunning(
     "threaded-gc-07: process exit with a running tenure job (a child process) is clean",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         const pid_t pid = fork();
         if (pid == 0) {
@@ -264,10 +342,10 @@ Testing::TestCase testTenureExitWhileRunning(
                 w.run(3000);
                 a.minorGC();
             }
-            ns.test_tenure_sleep_us_ = 500;   // a long job at exit
+            ns.test_tenure_sleep_us_ = 500;   // meant to keep the job running at the exit
             w.run(3000);
             a.minorGC();
-            std::exit(0);                      // atexit + static destructors with the job running
+            std::exit(0);                      // not `_exit`: exit handlers and static destructors must run
         }
         int status = 0;
         TEST_ASSERT(waitpid(pid, &status, 0) == pid);
@@ -276,6 +354,11 @@ Testing::TestCase testTenureExitWhileRunning(
     });
 
 namespace {
+/// Runs the workload in tenure mode `mode` with `threads` minor workers while concurrent mark cycles are forced, and
+/// returns a checksum of the values it saw.
+///
+/// Every 12th round asks for a mark cycle if none is running. The cycles use two background markers and run in short
+/// steps. The last one is finished before the final checksum.
 uint64_t cycleScript(uint32_t mode, uint32_t threads) {
     HeapConfig cfg = tenureConfig(mode, threads);
     cfg.incremental_mark = true;
@@ -304,21 +387,27 @@ uint64_t cycleScript(uint32_t mode, uint32_t threads) {
 }
 }  // namespace
 
+/// Asserts that mode 2, with one and with four minor workers, gives the checksum that mode 1 gives. It does not assert
+/// that a job and a mark cycle overlapped.
 Testing::TestCase testTenureDuringCycle(
     "threaded-gc-07: tenure jobs (modes 1, 2) under running concurrent mark cycles keep every value",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         const uint64_t ref = cycleScript(1, 1);
         TEST_ASSERT(cycleScript(2, 1) == ref);
         TEST_ASSERT(cycleScript(2, 4) == ref);
     });
 
 // ============================================================================
-// Negative controls (P§3.19): each broken premise is caught by its validator.
-// Each runs in a forked child that must die by SIGABRT.
+// Negative controls: each breaks a step of the collector on purpose, in a forked child, and requires the child to die
+// by SIGABRT. Which check aborted is printed by the child but not tested.
 // ============================================================================
 namespace {
 #if !defined(_WIN32)
+/// Runs the workload in tenure mode `mode` in a forked child, after `arm` has set a test control on the child's
+/// allocator, and returns whether the child died by SIGABRT.
+///
+/// False covers every other end: a normal exit, any other signal, and a child that could not be waited for.
 bool childAbortsT(uint32_t mode, const std::function<void(Allocator&)>& arm) {
     const pid_t pid = fork();
     if (pid == 0) {
@@ -330,7 +419,7 @@ bool childAbortsT(uint32_t mode, const std::function<void(Allocator&)>& arm) {
             a.minorGC();
             (void)w.checksum();
         }
-        _exit(0);   // survived: the validator did not fire
+        _exit(0);   // no check aborted
     }
     int status = 0;
     if (waitpid(pid, &status, 0) != pid) return false;
@@ -339,28 +428,32 @@ bool childAbortsT(uint32_t mode, const std::function<void(Allocator&)>& arm) {
 #endif
 }  // namespace
 
+/// Asserts, in both modes, that a job which skips every third start object makes the process abort, and that the same
+/// run with nothing broken does not die by SIGABRT. In `ECO_HEAP_VALIDATE` builds it also asserts, in mode 1, that a
+/// merge which leaves one reference pointing at the original of a promoted object makes the process abort. It breaks
+/// nothing in the grants.
 Testing::TestCase testTenureNegativeControls(
     "threaded-gc-07: TV1 / TV7 / the body check / TV5 fire on a skipped start, heal, re-mark, grant",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         for (uint32_t mode : {1u, 2u}) {
-            // TV1 (every build): a skipped start entry leaves a live object untenured.
             TEST_ASSERT(childAbortsT(mode, [](Allocator& a) { nurseryOf(a).test_tenure_skip_start_every_ = 3; }));
-            // The unbroken control survives.
             TEST_ASSERT(!childAbortsT(mode, [](Allocator&) {}));
         }
 #if ECO_HEAP_VALIDATE
-        // A skipped heal slot leaves a slot pointing into the retired (poisoned) extent.
         TEST_ASSERT(childAbortsT(1, [](Allocator& a) { nurseryOf(a).test_heal_skip_one_ = true; }));
 #endif
 #endif
     });
 
+/// Asserts that the process aborts when minor collections do not mark the large bodies held by survivors that stay in
+/// place. The string here is long enough for its characters to be stored as such a body, outside the nursery. Unmarked,
+/// the body is freed while its header is waiting to be promoted, which the merge checks for.
 Testing::TestCase testTenureBodyRemarkControl(
     "threaded-gc-07: skipping the hand-over body re-mark is caught at the merge",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         const pid_t pid = fork();
         if (pid == 0) {
@@ -381,10 +474,13 @@ Testing::TestCase testTenureBodyRemarkControl(
 #endif
     });
 
+/// Asserts, in mode 1, that at most one grant is live after a minor collection and none after a major. At the end it
+/// calls `validateTenureBlocks`, which aborts if a block is still marked as granted. Despite the test's name, it
+/// asserts nothing about a shrink, and does not look at a block while it is granted.
 Testing::TestCase testTenureShrinkSkipsGranted(
     "threaded-gc-07: a granted block is never released, detached or reused before the merge",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(tenureConfig(1));
         OldGenSpace& og = oldgenOf(a);
         {
@@ -392,9 +488,9 @@ Testing::TestCase testTenureShrinkSkipsGranted(
             for (int g = 0; g < 10; ++g) {
                 w.run(3000);
                 a.minorGC();
-                // Between minors (mode 1): the job is Done and its grant live.
+                // The job is done, but its grant is returned only at the merge.
                 TEST_ASSERT(og.activeTenureGrants() <= 1);
-                a.majorGC();   // merges first: no grant survives into a mark
+                a.majorGC();   // merges the job before it marks
                 TEST_ASSERT(og.activeTenureGrants() == 0);
             }
         }
@@ -402,10 +498,13 @@ Testing::TestCase testTenureShrinkSkipsGranted(
     });
 
 
+/// Asserts that two and four collector threads, with one and with four minor workers, give mode 1's checksum and
+/// counts. Placement is not compared, because it depends on the schedule. Three further runs with four of each are
+/// asserted to give one checksum. That a job was stopped is not asserted.
 Testing::TestCase testTenureCollectorThreads(
     "threaded-gc-07 L3: B = 2 / 4 collector threads reproduce mode 1's objects (placement free)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         for (uint64_t seed : {101ull, 102ull}) {
             const Run m1 = runInChild(tenureConfig(1), seed, 0, 0);
@@ -426,7 +525,7 @@ Testing::TestCase testTenureCollectorThreads(
                 }
             }
         }
-        // Late help with B members: majors in the script stop running jobs.
+        // The script's major collections stop a job that is still running, and up to four threads then finish it.
         HeapConfig cfg = tenureConfig(2, 4, 0);
         cfg.tenure_collector_threads = 4;
         cfg.validate();
@@ -441,6 +540,7 @@ Testing::TestCase testTenureCollectorThreads(
 
 namespace {
 #if !defined(_WIN32)
+/// Returns the number of threads in this process, or 0 where `/proc/self/task` cannot be read.
 size_t threadCount() {
     size_t n = 0;
     if (DIR* d = opendir("/proc/self/task")) {
@@ -452,10 +552,14 @@ size_t threadCount() {
 #endif
 }  // namespace
 
+/// Asserts that 100 threads, which one after another make a heap, collect and destroy it, leave at most two more
+/// threads than there were before, and then that each of 100 children, forked just after a minor collection, runs three
+/// more rounds and exits with status 0. The thread count checks nothing where `threadCount` returns 0. No checksum is
+/// compared.
 Testing::TestCase testTenureRespawnAndForkStorm(
     "threaded-gc-07 E11: 100 spawned heaps and 100 forks in mode 2: no failure, no leaked collector threads",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         HeapConfig cfg = tenureConfig(2, 1, 0);
         cfg.tenure_collector_threads = 2;
@@ -467,18 +571,18 @@ Testing::TestCase testTenureRespawnAndForkStorm(
             a.minorGC();
         }
         const size_t threads0 = threadCount();
-        // CR-012 (HEAP_007): the spawned heaps run while this thread's heap is
-        // live, a second mutator, so this harness opts in (unsupported mode).
+        // The spawned heaps live beside this thread's heap. A second live heap makes `initThread` abort unless this
+        // is set.
         Allocator::instance().allowMultipleMutators(true);
-        // Spawn-heavy: each thread claims a region slot (Issue #40 reuse), runs
-        // mode-2 minors with jobs in flight, and exits with a job running.
+        // Each thread destroys its heap with no collection after the last minor one, so that one's job may still be
+        // running.
         for (int it = 0; it < 100; ++it) {
             std::thread t([&] {
                 Allocator& al = Allocator::instance();
                 al.initThread();
                 {
-                    // Small: a destroyed heap's old-gen blocks are not returned to
-                    // the allocator (pre-existing), so 100 heaps share one region.
+                    // Small, because `cleanupThread` does not release a heap's old-generation blocks: those of all
+                    // 100 heaps add up.
                     minortest::Workload w(al, 16, 100 + static_cast<uint64_t>(it));
                     for (int g = 0; g < 3; ++g) {
                         w.run(300);
@@ -495,7 +599,6 @@ Testing::TestCase testTenureRespawnAndForkStorm(
             std::fprintf(stderr, "threads before %zu after %zu\n", threads0, threads1);
             TEST_FAIL("collector threads leaked across spawned heaps");
         }
-        // Fork-heavy: every child finishes the inherited job and runs minors.
         int bad = 0;
         minortest::Workload w(a, 64, 6);
         for (int it = 0; it < 100; ++it) {
@@ -517,10 +620,13 @@ Testing::TestCase testTenureRespawnAndForkStorm(
 #endif
     });
 
+/// Asserts that breadth-first order, in mode 1, gives the checksum and counts of the default depth-first order with a
+/// different placement, and that mode 2 in breadth-first order with forced stops after 1 and 37 items equals mode 1 by
+/// `sameRun`.
 Testing::TestCase testTenureFifoOrder(
     "threaded-gc-07: breadth-first (FIFO) tenure order keeps objects, and stop/resume placement is exact",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         HeapConfig m1 = tenureConfig(1);
         m1.tenure_fifo_order = true;
@@ -532,7 +638,7 @@ Testing::TestCase testTenureFifoOrder(
         const Run ref = runInChild(m1, 131, 0, 0);
         TEST_ASSERT(ref.checksum == ref_lifo.checksum && ref.promoted == ref_lifo.promoted &&
                     ref.survived == ref_lifo.survived && ref.minors == ref_lifo.minors);
-        TEST_ASSERT(ref.layout != ref_lifo.layout);   // non-vacuous: a different order
+        TEST_ASSERT(ref.layout != ref_lifo.layout);   // or the setting had no effect
         for (uint64_t k : {1ull, 37ull}) {
             const Run r = runInChild(m2, 131, k, 0);
             if (!sameRun(r, ref, "fifo stop/resume")) TEST_FAIL("FIFO mode 2 with forced stops differs from FIFO mode 1");
@@ -540,19 +646,22 @@ Testing::TestCase testTenureFifoOrder(
 #endif
     });
 
-// HEAP_072 (2-gc-bugs.md bug 2): an extent's ylos_gen list names its
-// generation's YLOS objects by address. A major frees a dead member; a new
-// YLOS object reusing that cell before the next minor must NOT be taken for
-// the generation's member (it was: scanned read-only as hand-over, promoted in
-// place at the merge with its children still in the nursery -- an old->young
-// pointer the next major read as garbage, "HEAP_044 size-0 Custom").
+/// Asserts that a large young object which reuses the cell of a dead one is tenured as itself.
+///
+/// The nursery lists the large young objects of each generation by address. A major collection can free one, and a new
+/// object can be placed in its cell before the next minor collection. If the new object were taken for the dead member,
+/// it would be promoted with that member's generation while its children were still in the nursery, and an old object
+/// must not refer to a young one. The test arranges the reuse with two arrays, A and then B, and fails if B does not
+/// get A's cell. After each of four minor collections it asserts that B, if promoted by then, has no child in the
+/// nursery, and after a final major collection that B still holds its Ints. It does not assert that B was promoted.
 Testing::TestCase testTenureYlosCellReuse(
     "threaded-gc-07: a new YLOS object in a generation member's freed cell stays young (HEAP_072)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initAllocator(tenureConfig(1));
         OldGenSpace& og = oldgenOf(a);
-        constexpr size_t kElems = 1600;   // 12.8 KB > large_object_threshold: a YLOS array
+        constexpr size_t kElems = 1600;   // 12.8 KB of slots, above the 8 KiB limit for the nursery
+        // Returns an array of `kElems` boxed Ints counting up from `base`. The caller must root it.
         auto freshArray = [&](int64_t base) {
             HPointer tmp = alloc::listNil();
             a.getRootSet().addRoot(&tmp);
@@ -561,8 +670,7 @@ Testing::TestCase testTenureYlosCellReuse(
                 e[i] = alloc::allocInt(base + static_cast<i64>(i));
                 tmp = alloc::cons(alloc::boxed(e[i]), tmp, true);   // keeps the Ints alive
             }
-            // The cons list roots the Ints across the array allocation; re-read
-            // them from it (a GC may have moved them).
+            // Read back from the list, because a collection while it was being built may have moved the Ints.
             size_t i = kElems;
             for (HPointer c = tmp; c.ptr_ind == 0;) {
                 Cons* cell = static_cast<Cons*>(a.resolve(c));
@@ -574,7 +682,7 @@ Testing::TestCase testTenureYlosCellReuse(
             return arr;
         };
 
-        // A joins a generation at its first minor, then dies and a major frees it.
+        // A joins a generation at its first minor collection, and then dies. The major collection frees it.
         HPointer A = freshArray(0);
         a.getRootSet().addRoot(&A);
         void* a_obj = a.resolve(A);
@@ -585,7 +693,7 @@ Testing::TestCase testTenureYlosCellReuse(
         a.majorGC();
         TEST_ASSERT(!og.isYoungLarge(a_obj));
 
-        // B takes A's cell (same size class, LIFO reuse) before the next minor.
+        // B takes A's cell before the next minor collection.
         HPointer B = freshArray(100000);
         a.getRootSet().addRoot(&B);
         void* b_obj = a.resolve(B);
@@ -593,10 +701,9 @@ Testing::TestCase testTenureYlosCellReuse(
             a.getRootSet().removeRoot(&B);
             TEST_FAIL("B did not reuse A's cell: the scenario is not exercised");
         }
-        // Hand-over of A's generation, then its merge; then B's own tenure.
+        // Enough minor collections to hand over and merge A's generation, and then B's.
         for (int m = 0; m < 4; ++m) {
             a.minorGC();
-            // While B is young its children may be young; once promoted, none may be.
             if (!og.isYoungLarge(b_obj)) {
                 ElmArray* arr = static_cast<ElmArray*>(b_obj);
                 for (u32 i = 0; i < arr->length; ++i) {

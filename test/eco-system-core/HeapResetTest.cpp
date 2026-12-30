@@ -1,32 +1,40 @@
-// eco/system tables across a heap reset, in eco-system-core-test. The kernel state of the `test`
-// binary's kernels (Runtime saved state, Time / Http scanners, MVars) is covered by
-// test/platform/HeapResetKernelStateTest.cpp.
+// Tests that several eco/system tables which live outside the Elm heap start afresh after a heap reset.
 //
-// A heap reset (`Allocator::reset`, reachable only from tests through `AllocatorTestAccess::reset`) bumps
-// `heapGeneration`. Every eco/system table that outlives the heap resets itself on the first use in a new
-// generation. The holds the old tables owned are voided by the Scheduler's own reset (D21), and the OS resources
-// their entries own must be released. Each scenario checks one table (the bugs these were, now fixed):
+// A heap reset (`Allocator::reset`) destroys the heap and raises the heap generation. The eco/system tables survive it,
+// and what they hold then belongs to a program that is gone: open files, watches, sockets, signal listeners, and the
+// tokens of parked tasks. Each table tested here compares generations when it is next used, and empties itself if they
+// differ. If one did not, it would leak what its entries own, or let the new program reach the old one's entries. The
+// socket, HTTP and WebSocket event queues drop events of an old generation.
 //
-//   RESET-04  FileSystem: the open-handle table was never cleared, so an fd opened in the old heap stayed open
-//             (leaked) and a `close` of it in the new heap was accepted instead of failing with EBADF.
-//   RESET-05  FileSystemManager: `Registry::ensure` dropped the WatchEntry without `stopWatch`, so the inotify watch
-//             and its Subscription hold survived.
-//   RESET-06  SocketTables: the close tokens of a closing listener and the hold of a cancelled pending connect were
-//             not released.
-//   RESET-07  HttpTables: the hold of a respond task whose RespondDone is in flight, and the close tokens of a
-//             closing server, were not released.
-//   RESET-08  SocketEvents: an old-generation OpDone (and Connected) orphan was dropped without releasing its
-//             token's hold.
-//   RESET-09  WsTables: a socket's close-handshake hold, its parked `closed` waiters and cancelled dials kept their
-//             holds; an old-generation WsEvent orphan dropped its token's hold too.
-//   RESET-10  WsManager: `aux()` cleared its entries without releasing their subscription holds.
-//   RESET-11  SystemManager: the process-wide SIGINT listener survived with an empty state, so Ctrl-C was swallowed.
+// A *hold* is a token that keeps the Scheduler's event loop running, and `pendingAsync` is the number of live holds.
+// The Scheduler starts afresh too: at its first use after a reset it voids every old hold and sets that number to zero,
+// whatever the tables do. No scenario here has a hold before it takes its first reading, so a scenario that only
+// compares `pendingAsync` with that reading shows that the reset path ran without crashing and that no new hold was
+// left behind. It does not show that a table released anything.
 //
-// Each scenario resets the heap, so each runs in a child process (ChildScenario). A child exits 0 when it saw the
-// correct (fixed) behaviour, 1 when the defect reproduced, and 3 when a precondition failed; it prints what it saw
-// on stdout, which the parent puts in its failure message. RESET-11's child is instead expected to die of SIGINT.
+// Each scenario resets the heap, so each runs in a child process of its own (`ChildScenario`), limited to 30 s. The
+// child prints what it saw, which the parent puts in its failure message, and exits with one of the `k...` codes below.
+// The signal scenario differs: its child is expected to die of SIGINT. The labels `RESET-04` to `RESET-11` only name
+// the scenarios in failure messages.
 //
-// No scenario resumes a closure parked before its reset.
+// What each scenario checks after the reset:
+//
+//   filesystem-handles  The fd of a file opened before the reset is closed; closing its old handle fails with EBADF.
+//   watch               `pendingAsync` is back at its first reading. If an inotify watch was seen before the reset,
+//                       fewer are left afterwards; otherwise, as on a system without /proc, that is not checked.
+//   socket-tables       `pendingAsync` only, with a closing listener's close token and a pending connect in the tables.
+//   http-tables         `pendingAsync` only, with a closing server and a respond task whose RespondDone is queued.
+//   socket-orphans      `pendingAsync` only, with an OpDone and a failed Connected of the old generation in the queue.
+//   websocket-tables    `pendingAsync` only, with a close hold, a `closed` waiter, a pending dial and a queued OpDone.
+//   websocket-manager   `pendingAsync` only, with an `OnClose` subscription.
+//   sigint-listener     With an `OnSignalInterrupt` subscription from before the reset, two SIGINTs end the process.
+//                       The first may still be swallowed: the listener is removed when the manager is next used.
+//
+// Among what is not tested: that listening sockets are closed, that a connect or dial which had really started is
+// cancelled, that a file, watch, socket, server or subscription newly made after the reset works, SIGTERM, and resuming
+// a closure parked before the reset. Whether the tokens are still live is printed, not checked. The file handle, watch,
+// WebSocket manager and signal scenarios need the hooks of `ECO_TEST_HOOKS`, and fail in a build without them. The
+// kernels tested for the same fault in the `test` binary are in test/platform/HeapResetKernelStateTest.cpp.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -70,37 +78,47 @@ using namespace Eco::System;
 using Elm::Allocator;
 using Elm::AllocatorTestAccess;
 
+/// The exit status of a scenario whose checks after the reset all held.
 constexpr int kCorrect = 0;
+/// The exit status of a scenario in which a check after the reset did not hold.
 constexpr int kDefect = 1;
+/// The exit status of a scenario that could not set up what it tests, or, in the filesystem-handles scenario, whose use
+/// of an unknown handle after the reset did not fail with EBADF. The parent reports it as a failure.
 constexpr int kPrecondition = 3;
 
 // ---- Shared helpers ---------------------------------------------------------------------------------------
 
-// Resets the heap of this (the eco) thread: a new heap generation and a new RootSet.
+/// Resets the allocator and gives this thread, the eco thread, a new heap and root set in a new heap generation. Every
+/// reference to a heap object from before is then invalid.
 void resetHeap() {
     auto& a = Allocator::instance();
     AllocatorTestAccess::reset(a);
     a.initThread();
 }
 
-// A closure of arity 1 that ignores its argument; parked as the "resume" of injected tokens. It is never called.
+/// Evaluates a closure that ignores its argument and returns `()`.
 void* ignoreEval(void*[]) { return reinterpret_cast<void*>(enc(alloc::unit())); }
+/// Allocates a closure of one argument that does nothing, for use as a resume or a tagger. The result is not rooted.
 HPointer anyClosure() { return alloc::allocClosure(&ignoreEval, 1); }
 
-// Parks a fresh closure with a Task hold and returns its token.
+/// Parks a new do-nothing closure with a Task hold, as a waiting task would be, and returns its token. `site` names the
+/// hold in the Scheduler's reports; the pointer is kept, so it must be a string literal or live as long.
 uint64_t parkTask(const char* site) {
     HPointer r = anyClosure();
     return Scheduler::instance().parkResume(r, HoldKind::Task, site);
 }
 
-// "live"/"released"/"(no census)" for token `t`.
+/// Describes hold `t` for a scenario's output: "live", "released", or "(no census)" in a build that keeps no record of
+/// single holds. A hold voided by a heap reset reads as "released".
 std::string liveness(HoldToken t) {
     auto& s = Scheduler::instance();
     if (!s.holdCensusEnabled()) return "(no census)";
     return s.holdIsLive(t) ? "live" : "released";
 }
 
-// Calls the onEffects closure registered for `home` with `subs` (no commands, unit state, unit router).
+/// Calls the `onEffects` closure of the effect manager registered as `home` with the subscriptions `subs`, no commands,
+/// and `()` as router and state. The Task it returns is not run. Returns false, calling nothing, if there is no such
+/// manager or the build has no test hooks.
 bool callOnEffects(const char* home, HPointer subs) {
 #if ECO_TEST_HOOKS
     const auto* info = PlatformRuntime::instance().findManagerForTest(home);
@@ -115,7 +133,9 @@ bool callOnEffects(const char* home, HPointer subs) {
 #endif
 }
 
-// Runs scenario `name` and checks guard `id` from its exit status (see the file comment).
+/// Runs scenario `name` in a child process and records one check, which passes only if the child exits with `kCorrect`.
+/// `id` labels a `kDefect` failure. `ECO_SYSTEM_WATCH_POLL` is set to 0 so that, on Linux, the watch service uses
+/// inotify whatever the parent's environment says.
 void reportScenario(const char* id, const char* name) {
     std::printf("%s\n", name);
     auto r = ChildScenario::runChildScenario(name, {{"ECO_SYSTEM_WATCH_POLL", "0"}}, 30000);
@@ -131,17 +151,22 @@ void reportScenario(const char* id, const char* name) {
     }
 }
 
-// ---- RESET-04: FileSystem handle table ---------------------------------------------------------------------
+// ---- FileSystem handle table -------------------------------------------------------------------------------
 
-// The Task the last FileSystem resume was called with, as an encoded word.
+/// The Task the resume closure of `runFs` was last called with, as an encoded word, or 0 if it has not been called. It
+/// is not a root, so a collection may leave it stale.
 uint64_t g_fsTask = 0;
+/// Evaluates the resume closure of `runFs`: records its argument in `g_fsTask` and returns `()`.
 void* recordFsEval(void* args[]) {
     g_fsTask = reinterpret_cast<uint64_t>(args[0]);
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// Runs `op` of kind `kind` on payload `payload` to completion (event loop until quiescent); returns whether the
-// Task succeeded, and its unboxed Int value in `n` when it did, or the FErr code in `code` when it failed.
+/// Submits `op` with `payload`, runs the event loop until it returns, and returns whether the operation succeeded.
+///
+/// On success `n` is set to the result read as a raw Int, which means something only for an operation that succeeds
+/// with one, and `code` is left alone. On failure `code` is set to the error's code, or to "(no result)" if the resume
+/// was never called, and `n` is left alone.
 bool runFs(Fs::FsOp op, Fs::FsKind kind, HPointer payload, int64_t& n, std::string& code) {
     g_fsTask = 0;
     HPointer resume = alloc::listNil();
@@ -163,6 +188,8 @@ bool runFs(Fs::FsOp op, Fs::FsKind kind, HPointer payload, int64_t& n, std::stri
     return false;
 }
 
+/// Runs the filesystem-handles scenario. Opens a temporary file, resets the heap, and checks that the first use of the
+/// handle table closes the file's fd and that closing the old handle then fails with EBADF.
 int scenarioReset04() {
     initCoreRuntime();
     char path[] = "/tmp/eco-reset04-XXXXXX";
@@ -172,7 +199,7 @@ int scenarioReset04() {
         return kPrecondition;
     }
     ::close(tmp);
-    // `open` succeeds with a handle id (FS-01); the test hook gives the fd behind it.
+    // `open` succeeds with a handle id, not an fd; the test hook gives the fd behind it.
     int64_t handle = -1;
     std::string code;
     bool opened = runFs(&Fs::opOpen, Fs::FsKind::Open,
@@ -191,7 +218,8 @@ int scenarioReset04() {
 
     resetHeap();
 
-    // The first FileSystem call of the new generation: fstat of an fd that was never opened (EBADF at once).
+    // The first use of the handle table in the new generation, which makes it drop the old handles. The handle id was
+    // never given out, so the call itself fails with EBADF.
     int64_t ignored = 0;
     std::string fstatCode;
     (void)runFs(&Fs::opFstat, Fs::FsKind::Handle, Fs::packFsArgs(0, 0, 1 << 20), ignored, fstatCode);
@@ -211,10 +239,10 @@ int scenarioReset04() {
     return correct ? kCorrect : kDefect;
 }
 
-// ---- RESET-05: FileSystemManager watch after a reset -------------------------------------------------------
+// ---- FileSystemManager watches -----------------------------------------------------------------------------
 
-// Returns the number of inotify watches this process has ("inotify wd:" lines of every inotify fd), or -1 if it
-// has no inotify fd.
+/// Returns the number of inotify watches this process has, counted as the "inotify wd:" lines that /proc/self/fdinfo
+/// shows for its inotify fds. Returns -1 if it has no inotify fd or /proc/self/fd cannot be read.
 int inotifyWatchCount() {
     DIR* d = ::opendir("/proc/self/fd");
     if (!d) return -1;
@@ -238,6 +266,8 @@ int inotifyWatchCount() {
     return total;
 }
 
+/// Builds a list of one `FileSystem` subscription: a non-recursive watch of `dir` with a do-nothing tagger. The result
+/// is not rooted.
 HPointer watchSubs(const std::string& dir) {
     HPointer path = alloc::listNil(), tagger = alloc::listNil(), sub = alloc::listNil();
     Elm::StackRootGuard g({&path, &tagger, &sub});
@@ -248,6 +278,9 @@ HPointer watchSubs(const std::string& dir) {
     return alloc::cons(alloc::boxed(sub), alloc::listNil(), true);
 }
 
+/// Runs the watch scenario. Subscribes to a watch of a temporary directory, resets the heap, calls `onEffects` with no
+/// subscriptions, and checks the `pendingAsync` count and, if an inotify watch was seen, that fewer are left. The
+/// inotify check is the one that shows the manager stopped the watch.
 int scenarioReset05() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
@@ -272,7 +305,7 @@ int scenarioReset05() {
 
     resetHeap();
     (void)Eco_System_registerManager_FileSystem();   // the manager closures of the new heap
-    (void)callOnEffects("FileSystem", alloc::listNil());   // reaches state(): the registry is cleared here
+    (void)callOnEffects("FileSystem", alloc::listNil());   // first use of the registry: discards the old watch
 
     const int after = s.pendingAsync();
     const int wdAfter = inotifyWatchCount();
@@ -285,8 +318,11 @@ int scenarioReset05() {
     return correct ? kCorrect : kDefect;
 }
 
-// ---- RESET-06: SocketTables close tokens and pending connects ----------------------------------------------
+// ---- SocketTables close tokens and pending connects --------------------------------------------------------
 
+/// Runs the socket-tables scenario. Puts a closing listener with one close token and a connect that was never started
+/// into the tables by hand, resets the heap, empties the tables by using them, and checks only that `pendingAsync` is
+/// back at its first reading.
 int scenarioReset06() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
@@ -300,9 +336,9 @@ int scenarioReset06() {
     const int injected = s.pendingAsync();
 
     resetHeap();
-    (void)socketTables();   // runs resetTables
+    (void)socketTables();   // the first use in the new generation, which empties the tables
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    socketEventsDrain();    // a Connected for t2 would be an orphan here (the connect was never started)
+    socketEventsDrain();    // would drop a Connected for `t2`, but the connect was never started, so none is expected
 
     const int after = s.pendingAsync();
     std::printf("pendingAsync %d before injection, %d with a close token and a pending connect, %d after the "
@@ -311,9 +347,10 @@ int scenarioReset06() {
     return after == base ? kCorrect : kDefect;
 }
 
-// ---- RESET-07: HttpTables respond and close tokens ---------------------------------------------------------
+// ---- HttpTables respond and close tokens -------------------------------------------------------------------
 
-// A non-blocking TCP listener on 127.0.0.1, or -1.
+/// Opens a non-blocking TCP listening socket on a free port of 127.0.0.1 and returns its fd, which the caller must
+/// close or hand over, or returns -1.
 int loopbackListener() {
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -328,13 +365,15 @@ int loopbackListener() {
     return fd;
 }
 
+/// Runs the http-tables scenario. Starts a server and closes it, queues a RespondDone for a parked token, resets the
+/// heap, empties the tables by using them, drains, and checks only that `pendingAsync` is back at its first reading.
 int scenarioReset07() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
     HttpSrv::ensureHttpTables();
     const int base = s.pendingAsync();
 
-    // (b) a closing server whose ServerClosed is still to come.
+    // A closing server. The reactor thread posts its ServerClosed in its own time.
     int lfd = loopbackListener();
     if (lfd < 0) {
         std::printf("no loopback listener\n");
@@ -347,7 +386,7 @@ int scenarioReset07() {
         std::printf("httpTablesCloseServer refused\n");
         return kPrecondition;
     }
-    // (a) a respond task whose RespondDone is in flight.
+    // A respond task whose RespondDone is queued.
     const uint64_t tRespond = parkTask("reset07.respond");
     HttpSrv::HttpEvent ev;
     ev.kind = HttpSrv::HttpEvent::Kind::RespondDone;
@@ -357,10 +396,10 @@ int scenarioReset07() {
     const int injected = s.pendingAsync();
 
     resetHeap();
-    HttpSrv::httpTablesSubscriptionsChanged();   // reaches tables(): runs resetTables
-    // The reactor posts the old ServerClosed in its own time: drain until the count is back to the
-    // base, or give up after 5 s (a defect leaves it above the base for ever). A fixed sleep before a
-    // single drain raced the reactor thread under host load.
+    HttpSrv::httpTablesSubscriptionsChanged();   // uses the tables, which empties them
+    // Drains until the count is back at `base`, for at most 5 s, rather than once after a fixed sleep, because the
+    // reactor thread may be slow. The Scheduler voids the old holds whatever the tables do, so the loop normally ends
+    // without waiting, and the old ServerClosed may arrive after the check.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     runDrainSources();
     while (s.pendingAsync() != base && std::chrono::steady_clock::now() < deadline) {
@@ -375,16 +414,19 @@ int scenarioReset07() {
     return after == base ? kCorrect : kDefect;
 }
 
-// ---- RESET-08: SocketEvents orphans of an old generation ---------------------------------------------------
+// ---- SocketEvents of an old generation ---------------------------------------------------------------------
 
+/// Runs the socket-orphans scenario. Queues an OpDone and a failed Connected for two parked tokens, resets the heap,
+/// drains the queue, which drops events of an old generation, and checks only that `pendingAsync` is back at its first
+/// reading.
 int scenarioReset08() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
-    ensureSocketTables();   // the socket event queue and its dispatchers
+    ensureSocketTables();   // makes the event queue and sets its dispatchers
     const int base = s.pendingAsync();
     const uint64_t tOp = parkTask("reset08.opdone");
     {
-        SocketEvent ev;   // what UdpHandler::postOpDone posts
+        SocketEvent ev;   // as `UdpHandler` posts for a send that worked
         ev.kind = SocketEvent::Kind::OpDone;
         ev.gen = currentHeapGeneration();
         ev.token = tOp;
@@ -392,7 +434,7 @@ int scenarioReset08() {
     }
     const uint64_t tConn = parkTask("reset08.connected");
     {
-        SocketEvent ev;   // a connect whose cancel lost the race (RESET-06): its failed Connected is in flight
+        SocketEvent ev;   // a connect that failed before a cancel could win
         ev.kind = SocketEvent::Kind::Connected;
         ev.gen = currentHeapGeneration();
         ev.token = tConn;
@@ -413,8 +455,11 @@ int scenarioReset08() {
     return after == base ? kCorrect : kDefect;
 }
 
-// ---- RESET-09: WsTables holds -----------------------------------------------------------------------------
+// ---- WsTables holds ---------------------------------------------------------------------------------------
 
+/// Runs the websocket-tables scenario. Puts an open WebSocket with a close hold and a `closed` waiter, and a dial that
+/// was never started, into the tables by hand, and queues an OpDone. Then resets the heap, empties the tables by using
+/// them, drains the queue, and checks only that `pendingAsync` is back at its first reading.
 int scenarioReset09() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
@@ -425,15 +470,15 @@ int scenarioReset09() {
     {
         WsEntry& e = wsTables().sockets[1];
         e.closed = false;
-        e.core = nullptr;   // abortCore(null) does nothing
+        e.core = nullptr;   // so there is nothing for the reset to abort
         e.closeHold = closeHold;
         e.closedWaiters.push_back(waiter);
     }
     const uint64_t dialToken = parkTask("reset09.dial");
-    wsTables().pendingDials[dialToken] = std::make_shared<DialJob>(DialSpec{});   // never started: cancel wins
+    wsTables().pendingDials[dialToken] = std::make_shared<DialJob>(DialSpec{});   // never started, so the cancel wins
     const uint64_t opToken = parkTask("reset09.opdone");
     {
-        WsEvent ev;   // a close or reject operation whose OpDone is in flight
+        WsEvent ev;   // the OpDone of a finished close or reject
         ev.kind = WsEvent::Kind::OpDone;
         ev.gen = currentHeapGeneration();
         ev.token = opToken;
@@ -443,8 +488,8 @@ int scenarioReset09() {
     const int injected = s.pendingAsync();
 
     resetHeap();
-    (void)wsTables();   // runs resetTables
-    wsEventsDrain();    // the OpDone is an old-generation orphan
+    (void)wsTables();   // the first use in the new generation, which empties the tables
+    wsEventsDrain();    // drops the OpDone, which is of the old generation
 
     const int after = s.pendingAsync();
     std::printf("pendingAsync %d before, %d with a close hold, a closed waiter, a pending dial and an in-flight "
@@ -454,8 +499,10 @@ int scenarioReset09() {
     return after == base ? kCorrect : kDefect;
 }
 
-// ---- RESET-10: WsManager aux() holds ----------------------------------------------------------------------
+// ---- WsManager subscription holds -------------------------------------------------------------------------
 
+/// Builds a list of one `WebSocket` subscription: `OnClose` of WebSocket `wsId` with a do-nothing tagger. The result is
+/// not rooted.
 HPointer onCloseSubs(int64_t wsId) {
     HPointer tagger = alloc::listNil(), sub = alloc::listNil();
     Elm::StackRootGuard g(&tagger, &sub);
@@ -465,13 +512,16 @@ HPointer onCloseSubs(int64_t wsId) {
     return alloc::cons(alloc::boxed(sub), alloc::listNil(), true);
 }
 
+/// Runs the websocket-manager scenario. Subscribes to the close of an open WebSocket put into the tables by hand,
+/// resets the heap, calls `onEffects` with no subscriptions, and checks only that `pendingAsync` is back at its first
+/// reading.
 int scenarioReset10() {
     initCoreRuntime();
     auto& s = Scheduler::instance();
     ensureWsTables();
     (void)Eco_System_registerManager_WebSocket();
     {
-        WsEntry& e = wsTables().sockets[1];   // an open WebSocket with no readable: no reader is attached
+        WsEntry& e = wsTables().sockets[1];   // an open WebSocket with no readable, so no reader is attached
         e.closed = false;
         e.readableId = 0;
     }
@@ -488,7 +538,7 @@ int scenarioReset10() {
 
     resetHeap();
     (void)Eco_System_registerManager_WebSocket();         // the manager closures of the new heap
-    (void)callOnEffects("WebSocket", alloc::listNil());   // reaches aux(): its entries are discarded
+    (void)callOnEffects("WebSocket", alloc::listNil());   // no subscriptions in the new heap
 
     const int after = s.pendingAsync();
     std::printf("pendingAsync %d before, %d with an OnClose subscription, %d after the reset and an empty "
@@ -497,9 +547,10 @@ int scenarioReset10() {
     return after == base ? kCorrect : kDefect;
 }
 
-// ---- RESET-11: the System manager's SIGINT listener after a reset ------------------------------------------
+// ---- The System manager's SIGINT listener ------------------------------------------------------------------
 
-// Raises `signo` and runs the signal drain once the reader thread has queued it (or after 5 s).
+/// Raises `signo` on this thread, waits up to 5 s for the signal service to queue it, and then runs the signal drain
+/// either way. Does not return if the signal has its default action and that ends the process.
 void raiseAndDrainSignal(int signo) {
     (void)::raise(signo);
     auto& svc = SignalService::instance();
@@ -509,9 +560,14 @@ void raiseAndDrainSignal(int signo) {
     signalDrain();
 }
 
+/// Runs the sigint-listener scenario. Subscribes to SIGINT, resets the heap, and raises SIGINT twice.
+///
+/// The correct outcome is that the process dies of the signal. The first SIGINT may only reach the old listener, whose
+/// delivery uses the manager and so makes it remove the listener; the second then has its default action. Returning
+/// `kDefect` means that the process survived both.
 int scenarioReset11() {
     initCoreRuntime();
-    ::signal(SIGINT, SIG_DFL);   // the disposition a fresh CLI process starts with
+    ::signal(SIGINT, SIG_DFL);   // whatever this process inherited
     (void)Eco_System_registerManager_System();
     HPointer subs = alloc::listNil(), msg = alloc::listNil(), sub = alloc::listNil();
     {
@@ -532,7 +588,7 @@ int scenarioReset11() {
     }
     std::fflush(stdout);
 
-    resetHeap();   // the program and its subscriptions are gone with the heap
+    resetHeap();   // ends the subscription without telling the signal service
     raiseAndDrainSignal(SIGINT);
     raiseAndDrainSignal(SIGINT);
 
@@ -542,6 +598,8 @@ int scenarioReset11() {
     return kDefect;
 }
 
+/// Runs the sigint-listener scenario in a child process and records a failure unless the child died of SIGINT. A pass
+/// adds nothing to the count of checks.
 void testReset11() {
     const char* name = "heap-reset/sigint-listener";
     std::printf("%s\n", name);
@@ -549,7 +607,7 @@ void testReset11() {
     std::string out = r.out;
     while (!out.empty() && out.back() == '\n') out.pop_back();
     if (r.signaled && r.signal == SIGINT) {
-        // Correct: the child died of SIGINT after the reset (default action restored).
+        // The correct outcome, for which there is nothing to report.
     } else if (r.exited && r.exitCode == kDefect) {
         CHECK_MSG(false, "RESET-11: " + out);
     } else {

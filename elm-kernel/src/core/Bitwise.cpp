@@ -19,7 +19,8 @@ int64_t complement(int64_t a) {
 }
 
 int64_t shiftLeftBy(int64_t offset, int64_t a) {
-    // Masking keeps the count below 64: a larger shift is undefined behaviour in C++.
+    // Here and in the right shifts, masking keeps the count in 0 to 63. In C++ a shift of a 64-bit value by a
+    // negative count, or by 64 or more, is undefined behaviour.
     return static_cast<int64_t>(static_cast<uint64_t>(a) << (offset & 63));
 }
 

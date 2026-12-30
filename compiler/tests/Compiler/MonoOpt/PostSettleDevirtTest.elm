@@ -1,10 +1,11 @@
 module Compiler.MonoOpt.PostSettleDevirtTest exposing (suite)
 
-{-| Pins the post-settle devirtualization in `Compiler.MonoOpt.AbiCloning`:
-the rewrite of a call through a known top-level function or constructor into a
-direct call of one specialization of it. Without these tests, a rewrite that
-skipped its arity guard, or chose the wrong specialization, would turn a call
-into a direct call of the wrong code.
+{-| Pins the post-settle devirtualization in `Compiler.MonoOpt.AbiCloning`: the
+rewrite of a call through a function value known to be one top-level function,
+constructor, kernel function or record accessor into a direct call of one
+specialization. Without these tests, a rewrite that skipped its arity guard, or
+chose the wrong specialization, would turn a call into a direct call of the
+wrong code.
 
 A call's callee type carries a lambda-set annotation on its arrow. When that
 annotation is `LSet [m]`, the only function value that can reach the call is
@@ -15,22 +16,26 @@ sites that the pass neither rewrites nor stamps. To stamp a call is to fill in
 its dispatch information while leaving the callee as it is; no test here
 stamps one. A graph's `lssMemberOrigins` says what a member that is not a
 lambda stands for: `OriginGlobal` a top-level function, `OriginCtor` a
-constructor. `Mono.eqLayout` compares two MonoTypes ignoring their lambda-set
+constructor, `OriginKernel` a kernel function, `OriginAccessor` a record
+accessor. A kernel function has no specialization of its own; a call of one goes
+to the kernel. A _forwarder_ is a specialization whose body only calls a kernel
+with its own parameters. `Mono.eqLayout` compares two MonoTypes ignoring their lambda-set
 annotations, so two types are _layout-equal_ when they differ at most in
 those. How the pass chooses a specialization is stated in `AbiCloning`; these
 tests check its outcomes.
 
-Each test runs `AbiCloning.abiCloningPass True True` over a graph built by `run`.
-The two `True`s switch on the pass's census and its report tallies, extra
-diagnostic tallies that none of the counters asserted here depends on. The graph is one `MonoDefine` whose
-body is a list holding one call. The callee is the local variable `h`,
-annotated `LSet [member]`, applied to integer literals. No closure in any
-graph carries `member`, so every call is a no-instance site; one test puts a
-closure of another member in the list before the call, so the pass's closure
-index is not empty. The origin table maps `member` to `targetGlobal`, and the
-registry entries are listed in SpecId order.
-Registry types carry an unknown-set annotation, except `intFnMember`, which is
-the site's own type.
+Each test runs `AbiCloning.abiCloningPass False True True` over a graph built by
+`run` or `runNodes`. The two `True`s switch on the pass's census and its report
+tallies, extra diagnostic tallies that none of the counters asserted here
+depends on. The graph's first node is a `MonoDefine` whose body is a list
+holding one call; in the kernel tests, forwarders follow it. The callee is the
+local variable `h`, annotated `LSet [member]`, applied to integer literals. No
+closure in any graph carries `member`, so every call is a no-instance site; one
+test puts a closure of another member in the list before the call, so the pass's
+closure index is not empty. The origin table gives `member` the origin under
+test, which is `targetGlobal` for a function or constructor, and the registry
+entries are listed in SpecId order. Registry types carry an unknown-set
+annotation, except `intFnMember`, which is the site's own type.
 
   - An `OriginGlobal` member, a one-argument call, and one `Int -> Int` spec
     of the target: `devirtPost.fn` is 1, `devirtPost.ctor`,
@@ -53,28 +58,31 @@ the site's own type.
   - Two layout-equal specs of the target, the higher-numbered one equal to the
     site's type: `devirtPost.fn` is 1, `devirtPost.ambiguous` is 0, and the
     callee is SpecId 2, not the lower SpecId 1.
+  - The callee returns a list of functions, and the target's one spec is
+    layout-equal: `devirtPost.fn` is 0, `declinedNoInstance` is 1, and the callee
+    is not rewritten. Another module could add a spec that differs in the lambda
+    set of those functions alone, so one match is an accident.
   - The first case with a closure of another member in the list before the
     call: the same outcome, `devirtPost.fn` 1, `declinedNoInstance` 0, callee
     SpecId 0.
 
-plans/eco-span-06 D1.1-D1.2 add kernel and accessor members:
+For kernel and accessor members:
 
-  - An `OriginKernel` member, a two-argument call, and a forwarder at SpecId 1
-    (a closure whose body only calls the kernel with its parameters): the
-    callee becomes SpecId 1 and `devirtPost.fn` is 1.
-  - The same kernel with only a forwarder of another kernel: no rewrite, one
-    `g1kernelNoFwd` in `siteDeclines`.
+  - An `OriginKernel` member and a two-argument call: the callee becomes the
+    kernel, `devirtPost.fn` is 1 and `declinedNoInstance` is 0. A forwarder of that
+    kernel in the graph changes nothing: which ones there are depends on every
+    module of the program.
   - An under-applied kernel call (one argument, a two-parameter callee type): no
     rewrite, one `g1kernelUnpeelable`.
   - An `OriginAccessor` member with an accessor spec at SpecId 0: the callee
-    becomes SpecId 0.
+    becomes SpecId 0, `devirtPost.fn` is 1 and `declinedNoInstance` is 0.
 
 Among what is not tested: members of other origins (partial applications),
-over-application, a callee that is not a local variable,
-two specs both equal to the site's type, the type given to the rewritten
-callee, the pass with the census off or with no origins, and whether specs of
-another global are considered (`otherGlobal`'s spec at SpecId 0 would not
-change any outcome asserted here).
+over-application, a callee that is not a local variable, two specs both equal to
+the site's type, the type given to the rewritten callee, the pass with the
+census off or with no origins, and whether specs of another global are
+considered (`otherGlobal`'s spec at SpecId 0 would not change any outcome
+asserted here).
 
 -}
 
@@ -203,6 +211,27 @@ suite =
                     , \( g, _ ) -> Expect.equal (Just 2) (firstCalleeSpec g)
                     ]
                     ( graph, stats )
+        , Test.test "a callee that returns a function: declined fnPassesFunctions, with one matching spec too" <|
+            \() ->
+                let
+                    returnsFn =
+                        Mono.mFunction Mono.topLegacy [ Mono.MInt ] (Mono.mList intFnPlain)
+
+                    use =
+                        Mono.mFunction (Mono.LSet [ member ]) [ Mono.MInt ] (Mono.mList intFnPlain)
+
+                    ( graph, stats ) =
+                        run
+                            (origins [ ( member, Mono.OriginGlobal home "target" ) ])
+                            (registryOf [ Just ( targetGlobal, returnsFn ) ])
+                            [ callSiteTyped 1 use (Mono.mList intFnPlain) ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 0 s.devirtPost.fn
+                    , \( _, s ) -> Expect.equal 1 s.declinedNoInstance
+                    , \( g, _ ) -> Expect.equal Nothing (firstCalleeSpec g)
+                    ]
+                    ( graph, stats )
         , Test.test "a closure of ANOTHER member in the graph: the site is still no-instance and REWRITTEN" <|
             \() ->
                 let
@@ -219,38 +248,32 @@ suite =
                     , \( g, _ ) -> Expect.equal (Just 0) (firstCalleeSpec g)
                     ]
                     ( graph, stats )
-        , Test.test "k|-origin with a forwarder: REWRITTEN to the forwarder's spec" <|
+        , Test.test "k|-origin: REWRITTEN to call the kernel" <|
             \() ->
                 let
                     ( graph, stats ) =
+                        run
+                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
+                            (registryOf [ Nothing ])
+                            [ callSiteTyped 2 intFn2use intRet ]
+                in
+                Expect.all
+                    [ \( _, s ) -> Expect.equal 1 s.devirtPost.fn
+                    , \( _, s ) -> Expect.equal 0 s.declinedNoInstance
+                    , \( g, _ ) -> Expect.equal (Just "Elm.Basics.add") (firstCalleeKernel g)
+                    ]
+                    ( graph, stats )
+        , Test.test "k|-origin with a forwarder in the graph: the kernel all the same" <|
+            \() ->
+                let
+                    ( graph, _ ) =
                         runNodes
                             (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
                             (registryOf [ Nothing, Just ( Mono.Global home "add", intFn2 ) ])
                             [ forwarder "add" ]
                             [ callSiteTyped 2 intFn2use intRet ]
                 in
-                Expect.all
-                    [ \( _, s ) -> Expect.equal 1 s.devirtPost.fn
-                    , \( _, s ) -> Expect.equal 0 s.declinedNoInstance
-                    , \( g, _ ) -> Expect.equal (Just 1) (firstCalleeSpec g)
-                    ]
-                    ( graph, stats )
-        , Test.test "k|-origin with no forwarder of that kernel: declined g1kernelNoFwd" <|
-            \() ->
-                let
-                    ( graph, stats ) =
-                        runNodes
-                            (origins [ ( member, Mono.OriginKernel "Elm" "Basics" "add" ) ])
-                            (registryOf [ Nothing, Just ( Mono.Global home "sub", intFn2 ) ])
-                            [ forwarder "sub" ]
-                            [ callSiteTyped 2 intFn2use intRet ]
-                in
-                Expect.all
-                    [ \( _, s ) -> Expect.equal 0 s.devirtPost.fn
-                    , \( _, s ) -> Expect.equal (Just 1) (Dict.get "g1kernelNoFwd" s.siteDeclines)
-                    , \( g, _ ) -> Expect.equal Nothing (firstCalleeSpec g)
-                    ]
-                    ( graph, stats )
+                Expect.equal ( Nothing, Just "Elm.Basics.add" ) ( firstCalleeSpec graph, firstCalleeKernel graph )
         , Test.test "k|-origin under-applied: declined g1kernelUnpeelable" <|
             \() ->
                 let
@@ -297,15 +320,15 @@ member =
     99991
 
 
-{-| The module that the fixture globals and `otherClosure`'s lambda belong to.
+{-| The module that the fixture's globals and lambdas belong to.
 -}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
-{-| The global that `member` stands for in every test, whose specs the pass
-chooses among.
+{-| The global that `member` stands for in the function and constructor tests,
+whose specs the pass chooses among.
 -}
 targetGlobal : Mono.Global
 targetGlobal =
@@ -313,7 +336,7 @@ targetGlobal =
 
 
 {-| A second global, whose spec sits at SpecId 0 in the two tests with several
-specs.
+specs of `targetGlobal`.
 -}
 otherGlobal : Mono.Global
 otherGlobal =
@@ -359,8 +382,8 @@ intFn2 =
     Mono.mFunction Mono.topLegacy [ Mono.MInt, Mono.MInt ] Mono.MInt
 
 
-{-| The callee type of the under-application call: two parameters in one stage,
-annotated `LSet [member]`.
+{-| The callee type of the under-application call and of the kernel calls: two
+parameters in one stage, annotated `LSet [member]`.
 -}
 intFn2use : Mono.MonoType
 intFn2use =
@@ -422,6 +445,9 @@ registryOf entries =
     , mapping = Mono.specKeyMapEmpty
     , reverseMapping = Array.fromList entries
     , countByGlobal = Kv.empty
+    , lambdaPlaces = Dict.empty
+    , unitModules = Dict.empty
+    , symbols = Array.empty
     }
 
 
@@ -451,7 +477,31 @@ firstCalleeSpec (Mono.MonoGraph record) =
             Nothing
 
 
-{-| The forwarder the pass makes of `name = Elm.Kernel.Basics.<name>` at
+{-| Returns the first kernel called in the list body of the graph's first node, as
+`<prefix>.<home>.<name>`, or `Nothing` as `firstCalleeSpec` does.
+-}
+firstCalleeKernel : Mono.MonoGraph -> Maybe String
+firstCalleeKernel (Mono.MonoGraph record) =
+    case Array.get 0 record.nodes of
+        Just (Just (Mono.MonoDefine (Mono.MonoList _ exprs _) _)) ->
+            List.head
+                (List.filterMap
+                    (\e ->
+                        case e of
+                            Mono.MonoCall _ (Mono.MonoVarKernel _ prefix kernelHome name _) _ _ _ ->
+                                Just (String.join "." [ prefix, kernelHome, name ])
+
+                            _ ->
+                                Nothing
+                    )
+                    exprs
+                )
+
+        _ ->
+            Nothing
+
+
+{-| Builds a forwarder of the kernel `Elm.Kernel.Basics.<name>` at
 `Int -> Int -> Int`: a closure whose body only calls the kernel with its two
 parameters.
 -}
@@ -488,11 +538,12 @@ run memberOrigins registry exprs =
     runNodes memberOrigins registry [] exprs
 
 
-{-| `run` with `extra` nodes after the first, at SpecIds 1, 2, ....
+{-| Does what `run` does, with the nodes `extra` after the first, at SpecIds 1, 2
+and so on.
 -}
 runNodes : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 runNodes memberOrigins registry extra exprs =
-    AbiCloning.abiCloningPass True True
+    AbiCloning.abiCloningPass False True True
         (Mono.MonoGraph
             { nodes =
                 Array.fromList
@@ -516,7 +567,11 @@ runNodes memberOrigins registry extra exprs =
             , lssMemberOrigins = memberOrigins
             , lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , lssMemberHashes = Dict.empty
+            , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
+            , memberHomes = Dict.empty
+            , lambdaFacts = Mono.noLambdaFacts
             , repr = Mono.emptyReprInfo
             }
         )

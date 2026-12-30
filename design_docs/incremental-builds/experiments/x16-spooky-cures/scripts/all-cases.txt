@@ -1,0 +1,25 @@
+R27  maybe-untags      warm==clean True/True  before: A#0:CHANGED Make#0:CHANGED Pass#0:same T#0:CHANGED Take#0:CHANGED   after: -
+R28  rec-unerases-int  warm==clean True/True  before: A#0:CHANGED Make#0:CHANGED Pass#0:CHANGED core:Platform.Cmd#0:same core:Platform.Sub#0:same   after: -
+R28  rec-unerases-str  warm==clean True/True  before: A#0:CHANGED Make#0:CHANGED Pass#0:CHANGED core:Platform.Cmd#0:same core:Platform.Sub#0:same   after: -
+R29  port-unnulls      warm==clean True/True  before: Look#0:CHANGED core:Maybe#0:CHANGED   after: -
+R31  cycle-elect       warm==clean True/True  before: A#0:same Cyc#0:CHANGED   after: -
+R54  first-erased      warm==clean True/True  before: A#0:same Other#0:same core:Platform.Cmd#0:same core:Platform.Sub#0:same   after: -
+R37  papres            warm==clean True/True  before: Lib#0:CHANGED Mid#0:CHANGED   after: Lib#0:CHANGED
+R38  hof2              warm==clean True/True  before: Hof#0:CHANGED Mmm#0:same   after: Hof#0:CHANGED
+R42  rep6i             warm==clean True/True  before: Mid#0:CHANGED   after: -
+R52  rs-forwarder      warm==clean True/True  before: Mid#0:CHANGED core:List#0:CHANGED   after: core:List#0:CHANGED
+R53  rs-hoist          warm==clean True/True  before: Zed#0:CHANGED hoisted#1:CHANGED   after: -
+R19  sigord            warm==clean True/True  before: B#0:CHANGED G#0:CHANGED core:List#0:CHANGED   after: core:List#0:CHANGED
+R40  merge1            warm==clean True/True  before: B#0:CHANGED K#0:CHANGED   after: -
+R40  merge2            warm==clean True/True  before: B#0:CHANGED K#0:CHANGED   after: -
+R41  varctor6          warm==clean True/True  before: B#0:CHANGED   after: -
+R35  rename            warm==clean True/True  before: G#0:CHANGED core:List#0:CHANGED   after: G#0:CHANGED core:List#0:CHANGED
+R76  list1r            warm==clean True/True  before: C#0:CHANGED D#0:CHANGED E#0:CHANGED   after: -
+R76  listswap          warm==clean True/True  before: B#0:CHANGED C#0:CHANGED D#0:CHANGED E#0:CHANGED   after: -
+R29  meet3             warm==clean True/True  before: B#0:CHANGED core:Maybe#0:CHANGED   after: -
+R77  knownbytes        warm==clean True/True  before: A#0:CHANGED B#0:CHANGED   after: A#0:CHANGED
+R77  hollow            warm==clean True/True  before: A#0:CHANGED B#0:CHANGED   after: A#0:CHANGED
+R45  psplit_lost2      warm==clean True/True  before: F#0:CHANGED X#0:CHANGED   after: -
+R45  psplit_gained     warm==clean True/True  before: F#0:CHANGED H#0:CHANGED X#0:CHANGED   after: -
+R46  hashed_lost       warm==clean NORUN/NORUN  before: -   after: -
+R37  pap4              warm==clean True/True  before: Lib#0:CHANGED Mid#0:CHANGED   after: Lib#0:CHANGED

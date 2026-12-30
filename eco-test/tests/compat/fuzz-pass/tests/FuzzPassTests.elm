@@ -1,7 +1,12 @@
 module FuzzPassTests exposing (suite)
 
-{-| Fuzz tests of every kind of fuzzer, each true for every input, so that they pass whatever the seed and on every
-backend (ruling M2: native and JVM workers draw other inputs than JavaScript).
+{-| Fuzz tests over many of the fuzzers in `Fuzz`, each true for every input, so that they pass
+whatever the seed and on every backend. Native and JVM workers draw other inputs than JavaScript for
+the same seed.
+
+Among the fuzzers with no test here: `uniformInt`, `weightedBool`, `shuffledList`, `filterMap`,
+`sequence` and `lazy`.
+
 -}
 
 import Array
@@ -11,17 +16,24 @@ import Fuzz exposing (Fuzzer)
 import Test exposing (Test, describe, fuzz, fuzz2, fuzz3)
 
 
+{-| The values that the `oneOfValues` test draws from.
+-}
 type Colour
     = Red
     | Green
     | Blue
 
 
+{-| A fuzzer that draws any of the three colours.
+-}
 colour : Fuzzer Colour
 colour =
     Fuzz.oneOfValues [ Red, Green, Blue ]
 
 
+{-| Passing tests named after the function they use. The last is named for logging nothing instead,
+which neither it nor `compare.py` checks.
+-}
 suite : Test
 suite =
     describe "FuzzPass"

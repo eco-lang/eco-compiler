@@ -1,20 +1,40 @@
-/**
- * Wide Custom/Record objects, layout C (plans/wide-object-tail-kind-words-phase-3.md,
- * step 3A.9, T1-T14).
- *
- * A Custom (Record) of n fields carries its kinds for slots 0..23 (0..31) in the
- * header bitmap and K = extWords(n, CAP) extension kind words after values[n];
- * K is stored in header.unboxed (HEAP_019, HEAP_077). These tests build wide
- * objects through the runtime builders and drive them through every GC path:
- * serial and parallel minors, promotion, majors, compaction, YLOS, nursery-large
- * placement, region mode with concurrent tenuring, a concurrent mark cycle, the
- * CAF permanent copy, equality and the printer.
- *
- * Validate builds check K and the ext-word padding of every scanned
- * Custom/Record (validateExtKinds). T8 (the Phase 3A-3C inertness census) was
- * deleted with the test switch in Phase 3D. Death tests run in a fork()ed child
- * (ParallelMinorTest.cpp pattern).
- */
+// Tests of Customs and Records too wide for their header to hold the kinds of all their slots.
+//
+// A slot's *kind* says how to read it: 0 a heap word, 1 an Int, 2 a Float, 3 a Char. An object's own kind word covers
+// the first 24 slots of a Custom and the first 32 of a Record. The kinds of the rest are in K *extension words* after
+// the last slot, 32 to a word, and `header.unboxed` holds K. Code that sizes, copies, scans, compares or prints such
+// an object has to count those words. Code that does not goes wrong only for wide objects, so tests on narrow ones
+// would not show it.
+//
+// Most tests use `buildWide`, which makes an object whose contents follow from its tag and field count alone, and
+// `checkWideObj`, which works the same contents out again and compares every slot, kind and size. "Checks the contents"
+// below means that check. The field counts used take in one slot in an extension word, exactly one full extension word,
+// about 9 KiB, and the limits, 2040 fields for a Custom and 2047 for a Record. The objects hold boxed Ints in slots of
+// kind 0. Each test opens a `G1SyntheticHeapScope`, which turns off some slot checks of `ECO_HEAP_VALIDATE` builds, but
+// those checks do not look at the slots of the Customs and Records built here.
+//
+// In every configuration here an object of 1100 fields or more is a *YLOS* object: it is allocated outside the nursery,
+// in the young large-object space, and is promoted without being moved. The collector copies only the narrower ones.
+//
+// What the tests establish:
+//
+// - Splitting: `splitPhysicalSlots` inverts "slots plus extension words", and refuses a total that no slot count gives.
+// - Building: the contents are right just after `alloc::custom` and `alloc::record`.
+// - Collection: the contents survive minors and majors, with serial minors and with parallel ones, in the YLOS, and
+//   with a promotion age of 2 while half of the objects have been dropped.
+// - Placement: a 9 KiB object goes to the YLOS although the configured nursery bounds would admit it.
+// - Concurrent marking: a wide object that only a young tuple refers to keeps its contents through a mark cycle.
+// - Permanent copy: `eco_caf_promote` copies the kind word, the extension words and the slots.
+// - Equality of Customs: equal contents, one Int changed, and one boxed Int against a raw one.
+// - Printing: a Custom of 30 fields and a Record of 40.
+// - Limits: one field too many aborts, in the two `alloc` functions and in `eco_alloc_record`. POSIX only.
+// - Narrow objects: those within the header's reach have no extension word.
+//
+// The checks of collection and placement counters are compiled only with `ENABLE_GC_STATS`. With `ECO_HEAP_VALIDATE`
+// some of the collector's scans also check the extension words of each Custom and Record they reach.
+//
+// Among what is not tested: moving a wide object by compaction, `==` on Records, printing an object with more than one
+// extension word, and `eco_alloc_custom` past the limit.
 
 #include "WideObjectTest.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
@@ -49,17 +69,20 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// The access to the old generation's private members that tests are given.
 using OA = OldGenSpaceTestAccess;
+/// Where a mark cycle's background marking is.
 using BE = OldGenSpace::BgEpisode;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
+/// Returns how many slots have their kind in the object's own kind word: for a Custom if `isC`, else for a Record.
 u32 capOf(bool isC) { return isC ? CUSTOM_HDR_SLOTS : RECORD_HDR_SLOTS; }
 
-// k[i] = (i*7+3) % 4, forced boxed at cap-1, cap, cap+31, cap+32 and n-1, with
-// typed neighbours, so every kind sits on both sides of each word boundary.
+/// Returns the kinds of the `n` slots of a test object whose own kind word covers `cap` slots.
+///
+/// The kinds repeat 3, 2, 1, 0. On top of that, the slots on each side of the first two word boundaries (`cap - 1` and
+/// `cap`, `cap + 31` and `cap + 32`) and the last slot are boxed, and the slots next to those are Int, Float or Char
+/// unless they are among the boxed ones themselves. With one or two slots past `cap`, the extension word is therefore
+/// 0; with more, the first extension word is not.
 std::vector<u8> kindsPattern(u32 n, u32 cap) {
     std::vector<u8> k(n);
     for (u32 i = 0; i < n; ++i) k[i] = static_cast<u8>((i * 7 + 3) % 4);
@@ -75,6 +98,8 @@ std::vector<u8> kindsPattern(u32 n, u32 cap) {
     return k;
 }
 
+/// Returns what `buildWide` stores in slot `i` if its kind is `kind`: the Int `3 * i`, the Float `i + 0.5` or the Char
+/// at `i % 26` in the alphabet. For kind 0 it returns zero bits, which stand for nothing.
 Unboxable rawSlot(u32 i, u8 kind) {
     Unboxable u;
     u.i = 0;
@@ -87,21 +112,24 @@ Unboxable rawSlot(u32 i, u8 kind) {
     return u;
 }
 
+/// Returns `p` in the form that the C functions of the runtime and the kernels take.
 HPtr toHPtr(HPointer p) {
     HPtr h;
     std::memcpy(&h.bits, &p, sizeof(h.bits));
     return h;
 }
 
+/// Returns the 64 bits of `p`.
 uint64_t bitsOf(HPointer p) {
     uint64_t b;
     std::memcpy(&b, &p, sizeof(b));
     return b;
 }
 
-// Builds a wide Custom (ctor 7) or Record of n fields through alloc::custom /
-// alloc::record with kindsPattern(n, CAP): boxed slots hold fresh young Ints
-// 1000+i, Int slots i*3, Float slots i+0.5, Char slots 'a'+(i%26).
+/// Builds a Custom with constructor index 7 if `isC`, else a Record, with `n` fields of the kinds `kindsPattern` gives.
+///
+/// Slot `i` holds a new boxed Int `1000 + i` if its kind is 0, and otherwise what `rawSlot` returns. May collect. The
+/// result is not rooted.
 HPointer buildWide(bool isC, u32 n) {
     Allocator& a = Allocator::instance();
     const std::vector<u8> kinds = kindsPattern(n, capOf(isC));
@@ -123,12 +151,16 @@ HPointer buildWide(bool isC, u32 n) {
     return h;
 }
 
+/// Fails the test by throwing a `std::runtime_error` that names the check, `where`, and what was wrong, `what`.
 [[noreturn]] void failAt(const std::string& where, const std::string& what) {
     throw std::runtime_error("wide check (" + where + "): " + what);
 }
 
-// Checks one object word by word against what buildWide stored. `obj` may be a
-// permanent-space copy (resolve = identity on its word).
+/// Checks that the object at `obj` is what `buildWide(isC, n)` builds, and fails the test, naming `where`, if not.
+///
+/// It checks the tag, the field count, K, the size, the constructor index, the kind and value of every slot, and that
+/// the unused bits of the last extension word, if there is one, are 0. `obj` must not be null. It may be on the heap or
+/// in permanent space.
 void checkWideObj(const void* obj, bool isC, u32 n, const std::string& where) {
     Allocator& a = Allocator::instance();
     const Header* h = static_cast<const Header*>(obj);
@@ -156,7 +188,7 @@ void checkWideObj(const void* obj, bool isC, u32 n, const std::string& where) {
             if (std::memcmp(&vals[i], &want, 8) != 0) failAt(where, "raw slot " + std::to_string(i));
         }
     }
-    if (K) {   // padding past the last slot is zero (HEAP_077)
+    if (K) {
         const u64* ext = isC ? customExtWords(static_cast<const Custom*>(obj))
                              : recordExtWords(static_cast<const Record*>(obj));
         const u32 used = (n - cap) - (K - 1) * SLOTS_PER_EXT_WORD;
@@ -164,20 +196,28 @@ void checkWideObj(const void* obj, bool isC, u32 n, const std::string& where) {
     }
 }
 
+/// Does what `checkWideObj` does for the object `hp` refers to, which must not be an embedded constant.
 void checkWide(HPointer hp, bool isC, u32 n, const std::string& where) {
     void* obj = Allocator::instance().resolve(hp);
     if (obj == nullptr) failAt(where, "null");
     checkWideObj(obj, isC, n, where);
 }
 
+/// The arguments of `buildWide` for one object: a Custom or a Record, and its field count.
 struct Spec { bool isC; u32 n; };
+/// For Customs and then Records: one slot past the object's own kind word, one full extension word, an object of about
+/// 9 KiB, and the most fields allowed.
 const std::vector<Spec> kAllSpecs = {
     {true, 25}, {true, 56}, {true, 1100}, {true, 2040},
     {false, 33}, {false, 64}, {false, 1100}, {false, 2047},
 };
+/// Returns a name for the object `s` describes, such as "Custom 25", for failure messages.
 std::string nameOf(const Spec& s) { return std::string(s.isC ? "Custom " : "Record ") + std::to_string(s.n); }
 
-// Builds every spec, rooted in `roots` (pre-sized; caller removes the roots).
+/// Builds the object for each of `specs` and stores them in `roots`, in the same order.
+///
+/// `roots` is resized first, and then each element is registered as a GC root by its address. So the vector must not be
+/// resized or destroyed until the caller has called `unroot` on it.
 void buildRooted(const std::vector<Spec>& specs, std::vector<HPointer>& roots) {
     Allocator& a = Allocator::instance();
     roots.assign(specs.size(), HPointer{});
@@ -186,32 +226,46 @@ void buildRooted(const std::vector<Spec>& specs, std::vector<HPointer>& roots) {
         a.getRootSet().addRoot(&roots[s]);
     }
 }
+/// Checks each of `roots` against the entry of `specs` at the same index, as `checkWide` does.
 void checkAll(const std::vector<Spec>& specs, const std::vector<HPointer>& roots, const std::string& where) {
     for (size_t s = 0; s < specs.size(); ++s) checkWide(roots[s], specs[s].isC, specs[s].n, where + ", " + nameOf(specs[s]));
 }
+/// Removes every element of `roots` from the GC roots.
 void unroot(std::vector<HPointer>& roots) {
     for (auto& r : roots) Allocator::instance().getRootSet().removeRoot(&r);
 }
 
+/// Allocates `n` Ints of 16 bytes and keeps none. The default number fills a 64 KiB nursery extent several times over,
+/// so it causes minors under every configuration below except `wideRegion`, whose extents are 1 MiB.
 void churn(int n = 20000) {
     for (int i = 0; i < n; ++i) (void)alloc::allocInt(0x5A5A0000 + i);
 }
 
 #if ENABLE_GC_STATS
+/// Returns the number of minors so far, over every heap the process has had.
 uint64_t minorCount() { return Allocator::instance().getCombinedStats().minor_gc_count; }
+/// Returns the number of majors so far, counted in the same way.
 uint64_t majorCount() { return Allocator::instance().getCombinedStats().major_gc_count; }
 #else
-// No counters in this build; every assertion that reads them is compiled out.
+// This build has no counters, and the assertions that would read them are compiled out.
+
+/// Returns 0.
 uint64_t minorCount() { return 0; }
+/// Returns 0.
 uint64_t majorCount() { return 0; }
 #endif
 
+/// Returns the calling thread's heap, which lasts until the next `initAllocator`. Null only if the thread has none.
 ThreadLocalHeap* tlh(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a); }
+/// Returns the old generation of the calling thread's heap, which must exist. It lasts as long as that heap.
 OldGenSpace& og(Allocator& a) { return tlh(a)->getOldGen(); }
 
-// ---- heap configs (unit tests ignore ECO_HEAP_CONFIG) ----
-// = LargePtrPlacementTest.cpp smallConfig: 64 KiB per side; divisor 0 = every
-// pointer-bearing large object is a YLOS. Serial minors (threads 0, lab pinned).
+/// Returns a configuration with a nursery of 64 KiB extents that cannot grow, and objects of 8 KiB and more counted as
+/// large.
+///
+/// `divisor` becomes `large_ptr_nursery_divisor`; 0 sends every large object that can hold references to the YLOS.
+/// Minors are serial: 0 threads means a number chosen from the available CPUs, but this nursery is below
+/// `minor_parallel_min_bytes`. Setting `minor_lab_bytes` keeps `ECO_TEST_MINOR_THREADS` from changing that.
 HeapConfig wideSmall(u32 divisor) {
     HeapConfig c;
     c.alloc_buffer_size = 32 * 1024;
@@ -228,12 +282,15 @@ HeapConfig wideSmall(u32 divisor) {
     c.validate();
     return c;
 }
+/// Returns `wideSmall(2)` with the fixed bound on large objects in the nursery at 64 KiB. Its two settings would admit
+/// an object of up to 32 KiB; the old generation's largest size class, 8 KiB, still keeps it out.
 HeapConfig wideNurseryLarge() {
     HeapConfig c = wideSmall(2);
     c.large_ptr_nursery_max_size = 64 * 1024;
     c.validate();
     return c;
 }
+/// Returns `wideSmall(2)` with four minor workers, and no size below which a minor has to be serial.
 HeapConfig wideParallel() {
     HeapConfig c = wideSmall(2);
     c.old_gen_bitmap_alloc = true;
@@ -242,7 +299,8 @@ HeapConfig wideParallel() {
     c.validate();
     return c;
 }
-// = ConcurrentTenureTest.cpp tenureConfig(2) with the tenure age k = 2.
+/// Returns a configuration for the region nursery with 1 MiB extents, a promotion age of 2, serial minors, and tenure
+/// jobs that normally run on a collector thread beside the test.
 HeapConfig wideRegion() {
     HeapConfig cfg;
     cfg.alloc_buffer_size          = 32 * 1024;
@@ -266,8 +324,7 @@ HeapConfig wideRegion() {
     cfg.validate();
     return cfg;
 }
-// Concurrent mark t0 (ConcurrencyRegisterTest.cpp cr017ConcConfig settings) over
-// the wideSmall(0) placement.
+/// Returns `wideSmall(0)` with concurrent mark cycles of 8 steps, one foreground marker and one background marker.
 HeapConfig wideConc() {
     HeapConfig c = wideSmall(0);
     c.incremental_mark = true;
@@ -281,10 +338,16 @@ HeapConfig wideConc() {
     return c;
 }
 
-// Pins the concurrent-mark mode: the ECO_GC_CONC_MARK* variables would otherwise win.
+/// Removes `ECO_GC_CONC_MARK` and `ECO_GC_CONC_MARK_THREADS` from the environment while it lives, and its destructor
+/// puts back those that were set.
+///
+/// Whatever the process's first `Allocator::initialize` reads from them, `initAllocator` then installs the test's own
+/// configuration, so they do not choose the mark mode of a test's heap. It must not be copied, because each copy would
+/// restore the variables.
 struct EnvGuard {
-    std::string m, t;
-    bool hm = false, ht = false;
+    std::string m, t;               ///< The saved values: of the mode, and of the thread count.
+    bool hm = false, ht = false;    ///< Whether each of the two was set.
+    /// Saves the two variables and removes them.
     EnvGuard() {
         if (const char* v = std::getenv("ECO_GC_CONC_MARK")) { m = v; hm = true; }
         if (const char* v = std::getenv("ECO_GC_CONC_MARK_THREADS")) { t = v; ht = true; }
@@ -297,22 +360,28 @@ struct EnvGuard {
     }
 };
 
-// = ConcurrentMarkTest.cpp runToHandoff / holdNextCycle / startCycle / waitBackground.
+/// Runs minors until no mark cycle is active. Throws if one still is after about 100,000.
 void runToHandoff(Allocator& a) {
     for (int g = 0; OA::cycleActive(og(a)); ++g) {
         if (g > 100000) throw std::runtime_error("cycle never handed off");
         a.minorGC();
     }
 }
+/// Finishes any running mark cycle, and then makes background markers wait before they mark, until `test_bg_hold_` is
+/// cleared or they are told to stop. A cycle's closing step can clear it too, which is why a running cycle is finished
+/// first.
 void holdNextCycle(Allocator& a) {
     runToHandoff(a);
     og(a).test_bg_hold_.store(true);
 }
+/// Finishes any running mark cycle, and then runs a minor whose end starts a new one.
 void startCycle(Allocator& a) {
     runToHandoff(a);
     tlh(a)->test_force_major_trigger_ = true;
     a.minorGC();
 }
+/// Waits until the background marking looks finished, and returns whether that happened within about `ms` milliseconds.
+/// Also returns true, at once, if no background marking is running.
 bool waitBackground(Allocator& a, int ms = 20000) {
     for (int i = 0; i < ms; ++i) {
         if (OA::bgEpisode(og(a)) != BE::Running || OA::bgFinishedApprox(og(a))) return true;
@@ -322,14 +391,19 @@ bool waitBackground(Allocator& a, int ms = 20000) {
 }
 
 #if ENABLE_GC_STATS
-// Placement counters (noteLargeAlloc) live in the thread heap's stats; the
-// YLOS promote/free counters in the old gen's (LargePtrPlacementTest.cpp).
+/// Returns the old generation's counters of large objects, which count promotions and frees in the YLOS. Valid while
+/// the heap lives.
 const LargePtrStats& ogLp(Allocator& a) { return og(a).getStats().lp; }
+/// Returns the heap's own counters of large objects, which count placements. Valid while the heap lives.
 const LargePtrStats& tlhLp(Allocator& a) { return tlh(a)->getStats().lp; }
 #endif
 
-#if !defined(_WIN32)   // fork()ed children: POSIX only; the death tests are no-ops on Windows
-// Runs `f` in a forked child with stderr captured. Returns the wait status.
+#if !defined(_WIN32)
+/// Runs `f` in a forked child, appends what the child writes to stderr to `err`, and returns the child's wait status,
+/// as `waitpid` gives it.
+///
+/// The child exits with 0 if `f` returns. `f` must not throw, or the child would go on running the test program. Throws
+/// if no pipe can be made.
 template <class F> int runInChildCapture(F f, std::string& err) {
     int fds[2];
     if (pipe(fds) != 0) throw std::runtime_error("pipe failed");
@@ -351,12 +425,13 @@ template <class F> int runInChildCapture(F f, std::string& err) {
     return st;
 }
 
+/// Returns whether the wait status `st` is that of a process killed by a signal, or that exited with a code but 0.
 bool abnormal(int st) { return WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0); }
 #endif
 
-// ---------------------------------------------------------------------------
-// T1
-// ---------------------------------------------------------------------------
+/// Checks, for both kind-word sizes, that `splitPhysicalSlots` recovers the slots and the extension words from their
+/// sum for 0 to 2047 slots, and that for each sum up to 2200 it succeeds exactly when some slot count gives that sum.
+/// Also checks at compile time that the largest objects need 63 extension words.
 void test_split_inverts() { G1SyntheticHeapScope g1Synthetic;
     for (u32 cap : {CUSTOM_HDR_SLOTS, RECORD_HDR_SLOTS}) {
         std::set<u32> image;
@@ -380,9 +455,7 @@ void test_split_inverts() { G1SyntheticHeapScope g1Synthetic;
     static_assert(extWords(RECORD_MAX_FIELDS, RECORD_HDR_SLOTS) == 63);
 }
 
-// ---------------------------------------------------------------------------
-// T2
-// ---------------------------------------------------------------------------
+/// Checks the contents of an object of every shape in `kAllSpecs` just after it is built.
 void test_builders_round_trip() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     for (const Spec& s : kAllSpecs) {
@@ -391,9 +464,11 @@ void test_builders_round_trip() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// ---------------------------------------------------------------------------
-// T3 / T4
-// ---------------------------------------------------------------------------
+/// Checks the contents of every shape in `kAllSpecs` when built and after each of three minors, two majors and a last
+/// minor. More minors run in between, during `churn`. `tag` names the scenario in failures.
+///
+/// Before the second major it asks for a compaction. At most that selects blocks: nothing here runs the slices that
+/// would move objects. Statistics builds also check that at least three minors and two majors were counted.
 void gcScenario(Allocator& a, const std::string& tag) {
     std::vector<HPointer> roots;
     buildRooted(kAllSpecs, roots);
@@ -421,8 +496,10 @@ void gcScenario(Allocator& a, const std::string& tag) {
     unroot(roots);
 }
 
+/// Runs `gcScenario` with serial minors.
 void test_serial_gc() { G1SyntheticHeapScope g1Synthetic; gcScenario(initAllocator(wideSmall(2)), "serial"); }
 
+/// Runs `gcScenario` with four minor workers. Statistics builds also check that at least one minor ran in parallel.
 void test_parallel_minor() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideParallel());
     gcScenario(a, "parallel");
@@ -431,9 +508,11 @@ void test_parallel_minor() { G1SyntheticHeapScope g1Synthetic;
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// T5
-// ---------------------------------------------------------------------------
+/// Checks that wide objects go to the YLOS, that each has left it, promoted, after three rounds of `churn` and a minor,
+/// and that the contents are right after each round and after a major.
+///
+/// Statistics builds also check that at least three objects were placed in the YLOS and at least one was promoted
+/// there.
 void test_ylos_forced() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideSmall(0));
 #if ENABLE_GC_STATS
@@ -444,14 +523,14 @@ void test_ylos_forced() { G1SyntheticHeapScope g1Synthetic;
     for (size_t s = 0; s < specs.size(); ++s) {
         roots[s] = buildWide(specs[s].isC, specs[s].n);
         a.getRootSet().addRoot(&roots[s]);
-        TEST_ASSERT(og(a).isYoungLarge(a.resolve(roots[s])));   // >= 8 KiB with divisor 0
+        TEST_ASSERT(og(a).isYoungLarge(a.resolve(roots[s])));
     }
     for (int k = 0; k < 3; ++k) {
         churn();
         a.minorGC();
         checkAll(specs, roots, "YLOS minor " + std::to_string(k));
     }
-    for (auto& r : roots) TEST_ASSERT(!og(a).isYoungLarge(a.resolve(r)));   // promoted in place
+    for (auto& r : roots) TEST_ASSERT(!og(a).isYoungLarge(a.resolve(r)));
     a.majorGC();
     checkAll(specs, roots, "YLOS major");
 #if ENABLE_GC_STATS
@@ -461,12 +540,11 @@ void test_ylos_forced() { G1SyntheticHeapScope g1Synthetic;
     unroot(roots);
 }
 
-// ---------------------------------------------------------------------------
-// T6
-// ---------------------------------------------------------------------------
-// plans/large-object-space.md D3: nursery placement of a pointer-bearing large
-// object is capped at the largest uniform class (8 KiB) in both nursery modes,
-// so a wide object of ~9 KiB goes to the YLOS even with a 64 KiB nursery cap.
+/// Checks that a Custom and a Record of about 9 KiB are kept out of the nursery although the configured bounds would
+/// admit them, and that their contents are right after each of three minors and a major.
+///
+/// They are kept out because they are larger than the old generation's largest size class, 8 KiB. Statistics builds
+/// also check that at least two objects were placed in the YLOS.
 void test_nursery_large() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideNurseryLarge());
 #if ENABLE_GC_STATS
@@ -492,9 +570,13 @@ void test_nursery_large() { G1SyntheticHeapScope g1Synthetic;
     unroot(roots);
 }
 
-// ---------------------------------------------------------------------------
-// T7
-// ---------------------------------------------------------------------------
+/// Checks the contents of wide objects under `wideRegion`, after a first minor, after each of five more and after a
+/// major.
+///
+/// There are three each of four shapes. After the first minor the Records of 64 fields and the Customs of 1100 are
+/// dropped, so that later collections meet dead wide objects, in the nursery and in the YLOS, that have survived a
+/// minor. What becomes of those is not checked. Statistics builds also check that at least four minors were counted and
+/// that something was tenured.
 void test_region_k2() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator(wideRegion());
 #if ENABLE_GC_STATS
@@ -507,9 +589,11 @@ void test_region_k2() { G1SyntheticHeapScope g1Synthetic;
     std::vector<HPointer> roots;
     buildRooted(specs, roots);
     churn();
-    a.minorGC();   // first age
+    a.minorGC();
     checkAll(specs, roots, "region age 1");
-    // Drop every other object: dead ageing survivors are zapped at the merge (CR-038 path).
+    // When a minor merges a tenure job's results, the gaps between live objects in an ageing nursery extent become
+    // filler, and a dead YLOS object of an ageing generation has its references cleared. The first depends on the sizes
+    // of the live objects, and the second on the slot kinds of the dead one.
     std::vector<Spec> keepSpecs;
     std::vector<HPointer> keep;
     keep.reserve(specs.size());
@@ -532,9 +616,11 @@ void test_region_k2() { G1SyntheticHeapScope g1Synthetic;
     unroot(keep);
 }
 
-// ---------------------------------------------------------------------------
-// T9
-// ---------------------------------------------------------------------------
+/// Checks the contents of a Custom of 2040 fields, reachable only through a young tuple, across a concurrent mark
+/// cycle: after some minors with the background marker told to wait, after the cycle has ended, and after a major.
+///
+/// It checks that a cycle started, but not that a background marker ran, nor that it was still waiting at the first of
+/// those checks. Statistics builds also check that a major was counted, which the explicit one alone satisfies.
 void test_conc_mark_wide_ylos() { G1SyntheticHeapScope g1Synthetic;
     EnvGuard env;
     auto& a = initAllocator(wideConc());
@@ -544,12 +630,12 @@ void test_conc_mark_wide_ylos() { G1SyntheticHeapScope g1Synthetic;
     HPointer t;
     {
         StackRootRangeGuard sg(&w, 1, 1);
-        t = alloc::tuple2(alloc::boxed(w), alloc::unboxedInt(42), 0x4);   // b: Int
+        t = alloc::tuple2(alloc::boxed(w), alloc::unboxedInt(42), 0x4);   // the mask makes the second slot an Int
     }
-    a.getRootSet().addRoot(&t);   // the YLOS is reachable only through the young tuple
+    a.getRootSet().addRoot(&t);   // `w` itself is no longer rooted
     auto wOf = [&]() { return static_cast<Tuple2*>(a.resolve(t))->a.p; };
     holdNextCycle(a);
-    startCycle(a);   // t0 walks the young tuple
+    startCycle(a);
     TEST_ASSERT(OA::cycleActive(og(a)));
     churn();
     a.minorGC();
@@ -568,11 +654,15 @@ void test_conc_mark_wide_ylos() { G1SyntheticHeapScope g1Synthetic;
     a.getRootSet().removeRoot(&t);
 }
 
-// ---------------------------------------------------------------------------
-// T10
-// ---------------------------------------------------------------------------
+/// Checks that `eco_caf_promote` returns a copy of a wide Record and of a wide Custom with the right contents, that the
+/// second word (kinds and, in a Custom, constructor index) and the extension words are those of the original, and that
+/// the original is unchanged.
+///
+/// It does not check that the boxed Ints were copied too. It fails if `ECO_CAF_PERMANENT` is set to a value that starts
+/// with 0, which turns promotion off.
 void test_caf_permanent_copy() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
+    // Static because `eco_caf_promote` registers the slot as a root when it declines to promote a heap value.
     static uint64_t slots[2] = {0, 0};
     const std::vector<Spec> specs = {{false, 64}, {true, 56}};
     for (size_t s = 0; s < specs.size(); ++s) {
@@ -580,8 +670,8 @@ void test_caf_permanent_copy() { G1SyntheticHeapScope g1Synthetic;
         Allocator::instance().getRootSet().addRoot(&h);
         const uint64_t bits = bitsOf(h);
         const uint64_t out = eco_caf_promote(bits, &slots[s]);
-        TEST_ASSERT(out != bits);   // promoted: a permanent copy (ECO_CAF_PERMANENT unset = on)
-        const void* copy = reinterpret_cast<const void*>(out);   // permanent word = address
+        TEST_ASSERT(out != bits);
+        const void* copy = reinterpret_cast<const void*>(out);   // a permanent object's word is its address
         checkWideObj(copy, specs[s].isC, specs[s].n, "permanent copy " + nameOf(specs[s]));
         const u32 K = extWords(specs[s].n, capOf(specs[s].isC));
         const void* orig = Allocator::instance().resolve(h);
@@ -596,14 +686,15 @@ void test_caf_permanent_copy() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// ---------------------------------------------------------------------------
-// T11
-// ---------------------------------------------------------------------------
+/// Returns whether Elm's `==` finds `x` and `y` equal.
 bool elmEqual(HPointer x, HPointer y) {
     return Elm_Kernel_Utils_equal(toHPtr(x), toHPtr(y)).toBits() ==
            Elm::Kernel::Export::encodeBoxedBool(true);
 }
 
+/// Checks `==` on two Customs of 2040 fields: equal when built alike, unequal when one Int whose kind is in an
+/// extension word differs, equal when it is put back, and equal when a boxed Int in one is a raw Int of the same value
+/// in the other.
 void test_equality() { G1SyntheticHeapScope g1Synthetic;
     auto& a = initAllocator();
     const u32 n = CUSTOM_MAX_FIELDS;
@@ -614,7 +705,6 @@ void test_equality() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(elmEqual(x, y));
     const std::vector<u8> kinds = kindsPattern(n, CUSTOM_HDR_SLOTS);
     Custom* cy = static_cast<Custom*>(a.resolve(y));
-    // Flip the value of the last Int slot (an ext-word slot).
     u32 lastInt = 0;
     for (u32 i = 0; i < n; ++i) if (kinds[i] == 1) lastInt = i;
     TEST_ASSERT(lastInt >= CUSTOM_HDR_SLOTS);
@@ -622,8 +712,7 @@ void test_equality() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(!elmEqual(x, y));
     cy->values[lastInt].i -= 1;
     TEST_ASSERT(elmEqual(x, y));
-    // Kind only: a boxed Int slot past the header becomes a raw Int of the same
-    // value (eqUnboxableSlot compares mixed kinds by value).
+    // Turn the last boxed slot into a raw Int of the same value. Its kind bits are 0, so setting the low one gives 1.
     u32 lastBoxed = 0;
     for (u32 i = CUSTOM_HDR_SLOTS; i < n; ++i) if (kinds[i] == 0) lastBoxed = i;
     TEST_ASSERT(lastBoxed >= CUSTOM_HDR_SLOTS);
@@ -636,9 +725,7 @@ void test_equality() { G1SyntheticHeapScope g1Synthetic;
     a.getRootSet().removeRoot(&x);
 }
 
-// ---------------------------------------------------------------------------
-// T12
-// ---------------------------------------------------------------------------
+/// Returns what `eco_print_value` prints for `v`.
 std::string printed(HPointer v) {
     std::ostringstream out;
     void* prev = eco_set_output_stream(&out);
@@ -647,6 +734,7 @@ std::string printed(HPointer v) {
     return out.str();
 }
 
+/// Returns the text that slot `i` of a `buildWide` object should print as, if its kind is `kind`.
 std::string expectedSlot(u32 i, u8 kind) {
     char buf[64];
     switch (kind) {
@@ -658,6 +746,8 @@ std::string expectedSlot(u32 i, u8 kind) {
     return buf;
 }
 
+/// Checks the exact text `eco_print_value` prints for a Custom of 30 fields and a Record of 40, each with one extension
+/// word. It does not call the kernel function behind `Debug.toString`.
 void test_debug_to_string() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     {
@@ -680,9 +770,8 @@ void test_debug_to_string() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// ---------------------------------------------------------------------------
-// T13
-// ---------------------------------------------------------------------------
+/// Checks that `body`, run in a forked child, ends it abnormally with the wide-object limit message on stderr. On
+/// Windows it does nothing.
 void expectLimitAbort(void (*body)()) {
 #if defined(_WIN32)
     (void)body;
@@ -694,6 +783,8 @@ void expectLimitAbort(void (*body)()) {
 #endif
 }
 
+/// Checks that a Custom of 2041 fields and a Record of 2048 made by the `alloc` functions, and a Record of 2048 made by
+/// `eco_alloc_record`, end the process with the limit message. Checks nothing on Windows.
 void test_release_abort_past_limits() { G1SyntheticHeapScope g1Synthetic;
     expectLimitAbort([] {
         initAllocator();
@@ -713,9 +804,8 @@ void test_release_abort_past_limits() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
-// ---------------------------------------------------------------------------
-// T14
-// ---------------------------------------------------------------------------
+/// Checks the field count, K and the size of Customs of 1 to 24 fields and Records of 1 to 32, all Ints: K is 0, and
+/// the size is 16 bytes and 8 for each field. Also checks that `wideByteSize` gives that size.
 void test_small_unchanged() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     for (u32 n = 1; n <= RECORD_HDR_SLOTS; ++n) {

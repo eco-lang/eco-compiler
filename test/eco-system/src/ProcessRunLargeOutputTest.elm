@@ -1,14 +1,20 @@
 module ProcessRunLargeOutputTest exposing (main)
 
-{-| PROC-07 (plans/kernel-lib-bug-fixes.md, group 07): a `ChildProcess.run` whose child writes
-more than a pipe buffer must still complete. On Windows `startCollector`
-(system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp) started no collector and dropped
-the pipe read ends without closing them, so the child blocked in its write once the buffer was
-full; with the 20 s limit below the run then ended killed with no output (`bytes: 0`), and each
-run leaked two CRT fds. Fixed by inspection with a Windows collector (blocking reads on two
-threads). On POSIX the collector reads both pipes, so the test passes there: it is a regression
-guard for the collector, and checks PROC-07 only on a Windows host (not run here; Windows fixes
-may stay unverified, per project policy).
+{-| A pipe holds a limited amount, so a child that writes more than that blocks until somebody
+reads. `ChildProcess.run` must therefore read both of the child's pipes while the child runs. If it
+did not, the child here would hang in its write until the 20 second limit ended the run, and the
+line would report a failed run with `bytes: 0`. The thread that reads the pipes is the collector
+(`startCollector` in system-kernel/src/eco-system/ChildProcess/ChildProcess.cpp).
+
+The child writes 200,000 bytes to standard output and 4 to standard error, and the check is that
+both arrive whole and the run succeeds.
+
+The collector has separate code for Windows, where a pipe cannot be polled and two threads make
+blocking reads. A run that reads nothing must close its ends of the pipes, or each run leaks two
+descriptors; that is not tested. The fault this test is written for is one of the Windows collector,
+so on POSIX the test guards only the POSIX collector, and the Windows code is checked only when the
+test runs on a Windows host.
+
 -}
 
 -- CHECK: bytes: 200000 stderr: 4 result: ok
@@ -21,6 +27,9 @@ import System exposing (Platform(..))
 import Task
 
 
+{-| Returns a program and its arguments that write 200,000 bytes to standard output and 4 to
+standard error: `powershell` on Windows and `sh` elsewhere.
+-}
 command : Platform -> ( String, List String )
 command platform =
     case platform of

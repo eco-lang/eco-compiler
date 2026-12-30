@@ -1,0 +1,11 @@
+--- a/Compiler/Type/ErrorType.elm
++++ b/Compiler/Type/ErrorType.elm
+@@ -836,7 +836,7 @@
+                     isString h n || isList h n
+ 
+                 CompAppend ->
+-                    isString h n || isList h n && isSuper Comparable (Prelude.head args)
++                    isString h n || isList h n && isSuper Comparable (Prelude.last args)
+ 
+         Tuple a b cs ->
+             case super of

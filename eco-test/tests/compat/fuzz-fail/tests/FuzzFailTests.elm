@@ -1,7 +1,9 @@
 module FuzzFailTests exposing (suite)
 
-{-| Properties false for every input, whose shrunk counterexample is the fuzzer's simplest value, so that the status
-and the minimum do not depend on the seed or on the backend's inputs (ruling M2).
+{-| Five properties false for every input, beside one that is true. The shrunk counterexample of
+each false one is the fuzzer's simplest value, so that neither the outcome nor the counterexample
+depends on the seed or on the inputs drawn. Native and JVM workers draw other inputs than JavaScript
+for the same seed. `compare.py` compares the outcomes only, not the counterexamples.
 -}
 
 import Compat
@@ -10,6 +12,8 @@ import Fuzz
 import Test exposing (Test, describe, fuzz, fuzz2)
 
 
+{-| Five fuzz tests that fail, and one that passes beside them.
+-}
 suite : Test
 suite =
     describe "FuzzFail"

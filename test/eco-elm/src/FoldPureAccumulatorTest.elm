@@ -12,14 +12,14 @@ string's length to `n`, so `[ "a", "bb", "ccc" ]` gives 0+1 + 1+2 + 2+3 = 9;
 
 ## eco
 
-Guards a lambda-set completeness bug in the solver monomorphizer
-(compiler/tests/Compiler/Monomorphize/Solver/LambdaArgOrderTest.elm,
-plans/lss-capture-qualified-members.md §9.2). The step lambda is `List.foldl`'s first
-argument and `pure ()` its second; when the lambda was translated first, the
-accumulator's lambda set lacked `pure ()`'s member, `andThen`'s call `ma s`
-was stamped as a direct call to the step lambda, and the first iteration ran
-that code on `pure ()`'s closure, which crashed natively. Lambda literals are
-now translated after the call's other arguments.
+Guards the lambda set of the fold's accumulator, which is the monomorphizer's record of the
+functions the accumulator can be. It must hold the function `pure ()` returns as well as the one
+each step returns. If the step lambda were translated before its sibling argument `pure ()`, with
+the set read as complete, the call `ma s` in `andThen` could become a direct call to a step's
+function, and the first iteration would run that code on the closure of `pure ()`, which crashes
+natively. `traverseByTier` in `Compiler.Monomorphize.Solver.Translate` gives the order of
+translation. compiler/tests/Compiler/Monomorphize/Solver/LambdaArgOrderTest.elm tests the same rule
+on the monomorphized program.
 
 -}
 
@@ -28,19 +28,27 @@ now translated after the call's other arguments.
 import Html exposing (text)
 
 
+{-| The state the actions change: a running total and a list of entries, newest first.
+-}
 type alias State =
     { n : Int, log : List String }
 
 
+{-| An action that takes a state and returns the new state with a result.
+-}
 type alias IO a =
     State -> ( State, a )
 
 
+{-| Returns the action that leaves the state alone and gives `a`.
+-}
 pure : a -> IO a
 pure a =
     \s -> ( s, a )
 
 
+{-| Runs `ma`, then the action `f` returns for its result.
+-}
 andThen : (a -> IO b) -> IO a -> IO b
 andThen f ma =
     \s ->
@@ -51,6 +59,8 @@ andThen f ma =
         f a s1
 
 
+{-| Runs `ma` and applies `f` to its result.
+-}
 map : (a -> b) -> IO a -> IO b
 map f ma =
     \s ->
@@ -61,6 +71,8 @@ map f ma =
         ( s1, f a )
 
 
+{-| Runs `action` on each element and its index, first to last, and discards the results.
+-}
 imapM_ : (Int -> String -> IO b) -> List String -> IO ()
 imapM_ action xs =
     List.foldl
@@ -73,11 +85,15 @@ imapM_ action xs =
         (List.indexedMap Tuple.pair xs)
 
 
+{-| Adds `i` and the length of `x` to `n`, and gives `i`.
+-}
 count : Int -> String -> IO Int
 count i x =
     \s -> ( { s | n = s.n + i + String.length x }, i )
 
 
+{-| Puts `i` followed by `x` at the front of `log`.
+-}
 record : Int -> String -> IO ()
 record i x =
     \s -> ( { s | log = (String.fromInt i ++ x) :: s.log }, () )

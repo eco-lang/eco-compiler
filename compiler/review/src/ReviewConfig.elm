@@ -1,13 +1,19 @@
 module ReviewConfig exposing (config)
 
-{-| Do not rename the ReviewConfig module or the config function, because
+{-| Tells `elm-review` which rules the compiler's sources must obey.
+
+Do not rename the ReviewConfig module or the config function, because
 `elm-review` will look for these.
 
-To add packages that contain rules, add them to this review project using
+Most of the rules come from published packages. Two are defined beside this
+module and hold the compiler to its architecture. `EnforceBoundaries` puts the
+modules into layers, lowest first, and reports an import of a module in a higher
+layer. `NoCrossBranchImports` keeps two branches of the compiler from importing
+each other. The layers and the branches themselves are given here, as
+`moduleLayerRule` and `branchSeparation`.
 
-    `elm install author/packagename`
-
-when inside the directory containing this file.
+To add a package that contains rules, run `elm install author/packagename` in
+the folder that holds this review project's `elm.json`.
 
 -}
 
@@ -36,13 +42,19 @@ import Review.Rule as Rule exposing (Rule)
 import Simplify
 
 
+{-| The rules `elm-review` runs, which are `rules` with errors in `src-stage1/`
+ignored. The modules there are generated from the sources of eco/system and
+eco/kernel by `compiler/scripts/make-stage1-kernels.js`, so a fix belongs in
+those sources.
+-}
 config : List Rule
 config =
-    -- src-stage1/ is generated from eco/system's and eco/kernel's sources for stock-Elm builds
-    -- (compiler/scripts/make-stage1-kernels.js); it is reviewed with those packages, not here.
     List.map (Rule.ignoreErrorsForDirectories [ "src-stage1/" ]) rules
 
 
+{-| The rules in force, some with folders or files whose errors are ignored.
+Those paths are relative to the `compiler/` folder.
+-}
 rules : List Rule
 rules =
     [ NoConfusingPrefixOperator.rule
@@ -116,6 +128,10 @@ rules =
     ]
 
 
+{-| The layers of the compiler's modules, lowest first. A module may import from
+its own layer and the ones before it. A module that matches no layer is not
+checked, and importing one is not reported.
+-}
 moduleLayerRule : Stack
 moduleLayerRule =
     LayerStack
@@ -145,7 +161,8 @@ moduleLayerRule =
         ]
 
 
-{-| The generic libraries, which know nothing of the compiler.
+{-| The generic libraries. As the lowest layer they may import nothing from the
+compiler or the driver.
 -}
 libraries : Layer
 libraries =
@@ -161,7 +178,7 @@ libraries =
         ]
 
 
-{-| One top-level folder of `Compiler/`, a shared foundation or a pass.
+{-| Returns the layer of the module `Compiler.<folder>` and every module below it.
 -}
 compilerLayer : String -> Layer
 compilerLayer folder =
@@ -169,7 +186,8 @@ compilerLayer folder =
         [ [ "Compiler", folder ] ]
 
 
-{-| The build driver and the command line, which may use any part of the
+{-| The build driver, the command line, the source formatter (`Common.Format`)
+and the `API` modules. As the highest layer they may import any part of the
 compiler.
 -}
 driver : Layer
@@ -182,10 +200,11 @@ driver =
         ]
 
 
-{-| The JavaScript back end and the typed branch (pre-mono, monomorphization,
-mono-opt and MLIR generation) both follow `Compiler.LocalOpt`; neither may
-import the other. The layer stack cannot say this, since it orders
-`Compiler.GenerateJs` below the typed branch.
+{-| The two branches of the compiler that follow `Compiler.LocalOpt`, neither of
+which may import the other: the JavaScript back end, and the typed branch of
+pre-mono, monomorphization, mono-opt and MLIR generation. The layers forbid only
+one direction. They place `Compiler.GenerateJs` below the typed branch, and so
+would let the typed branch import it.
 -}
 branchSeparation : NoCrossBranchImports.Branches
 branchSeparation =

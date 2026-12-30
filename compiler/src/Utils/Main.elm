@@ -3,12 +3,14 @@ module Utils.Main exposing
     , fpSplitFileName, fpSplitDirectories, fpJoinPath, fpMakeRelative, fpAddTrailingPathSeparator
     , fpPathSeparator, fpIsRelative, fpTakeFileName, fpTakeExtension, fpTakeDirectory
     , dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirListDirectory
-    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirGetFileSize, dirCanonicalizePath, dirTouch
+    , dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+    , dirEntriesIfPossible, FileInfo, dirFileInfo, dirRemoveEmptyDirectory, dirTouchIfPossible
+    , dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirCanonicalizePath, dirTouch
     , appDataDirFor
     , envLookupEnv, envGetProgName, envGetArgs
     , lockWithFileLock
-    , binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
+    , readBytesIfPossible, writeBytesAtomicUnsynced
+    , binaryDecodeFileOrFail, binaryReadFileOrFail, binaryEncodeFile, builderHPutBuilder
     , ThreadId, forkIO
     , newMVar, newEmptyMVar, readMVar, takeMVar, putMVar, dropMVar
     , mVarEncoder, mVarDecoder
@@ -25,44 +27,47 @@ module Utils.Main exposing
     , dictFromListWith, dictInsertWith, dictIntersectionWith, dictIntersectionWithKey, dictMapMaybe, dictSequenceResult, dictSequenceMaybe, dictTraverse, dictTraverseWithKey, dictTraverseResult, dictTraverseWithKeyResult, dictUnionWith, dictMapM__, dictFromKeysA
     )
 
-{-| Stands in for the parts of Haskell's libraries that the compiler was ported
-from, so that code written in their shape runs on eco/system, which does this
-program's IO, and on the `Eco.*` modules of eco/kernel that the compiler still
-uses (MVars).
+{-| The compiler is written in the shape of a Haskell program, and this module
+supplies counterparts of the Haskell library functions that such code calls.
+Most of those that do IO are built on eco/system. The MVars are those of
+`Eco.MVar` in eco/kernel.
 
-Most names here are a Haskell name with a prefix saying where it comes from:
-`fp` for file paths, `dir` for directories, `env` for the environment, `repl`
-for line input, `http` for HTTP errors, and `dict`, `map`, `list` and so on for
-helpers over those structures. Such a name says which Haskell function a value
-stands in for, not that it behaves the same way. Where one differs from what
-its name suggests, its docstring says so.
+Many names here are a Haskell name with a prefix saying what it works on: `fp`
+for file paths, `dir` for directories and files, `env` for the environment, and
+`dict`, `map`, `list` and so on for those structures. Such a name says which
+Haskell function a value stands in for, not that it behaves the same way.
 
 File paths are plain strings, and the `fp` functions work on their text alone:
-they never ask the file system anything. They take `/` as the only separator.
-`fpIsRelative`, which `fpCombine` uses, is the one place that also recognises
-the Windows forms of an absolute path.
+they never ask the file system anything. They split a path at `/` only. Among
+them `fpIsRelative`, and `fpCombine` through it, also recognise the Windows
+forms of an absolute path.
 
 The `dir` and `env` functions and the binary file functions are tasks over
-eco/system's `FileSystem` and `System`, and none of them can fail. Where the operation underneath
-can fail, the failure, as a `System.IOError.IOError`, crashes the program
-through `System.IO.crashOnError`. `binaryDecodeFileOrFail` is the exception:
-there, a failure to read the file becomes an `Err`. Paths are converted with
-`System.OsPath`, and an empty path, which eco/system would read as the current
-directory, fails as a missing file does (or is no file, for the existence
-queries).
+eco/system's `FileSystem` and `System`. Most have the type `Task Never`, which
+does not mean that nothing can go wrong: unless its docstring says otherwise, a
+failure of the operation underneath, as a `System.IOError.IOError`, crashes the
+program through `System.IO.crashOnError`. Some turn a failure into a value
+instead, such as `dirDoesFileExist`, `readBytesIfPossible` and
+`binaryDecodeFileOrFail`, and `writeBytesAtomicUnsynced` fails with the
+`IOError`. An empty path is not taken for the current directory, as eco/system
+would take it.
 
-An _MVar_ is a cell, held outside the program, that is either empty or holds
-one value, as `Eco.MVar` describes. The MVar functions here take an encoder or
-a decoder for what the MVar holds because `Eco.MVar`'s operations do. A
-_channel_ (`Chan`) is an unbounded first-in, first-out queue built from MVars,
+`lockWithFileLock` takes no lock, so it does not keep two processes from working
+on the same files. `binaryEncodeFile`, `writeBytesAtomicUnsynced` and
+`dirPublishDirectory` prepare their result under a temporary name and then
+rename it, so that another process does not find it half made.
+
+An _MVar_ is a cell that is either empty or holds one value, as `Eco.MVar`
+describes. The MVar holds the value itself. Some of the MVar functions here take
+an encoder or a decoder because `Eco.MVar`'s operations do, and it is not used.
+A _channel_ (`Chan`) is an unbounded first-in, first-out queue built from MVars,
 through which concurrent tasks hand values to one another.
 
-The rest are pure helpers over `Dict`, `Data.Map`, `List`, `Maybe`, `Result`,
-non-empty lists and `Compiler.Reporting.Result`, most of them traversals. Those
-that take a function giving a `Task` perform the tasks one after another, in
-the order each docstring gives. `find`, `dictFind`, `mapFindMin`, `foldl1_`
-and `foldr1` crash the program, through `System.Crash.crash`, on a missing key
-or an empty input.
+The rest are helpers over `Dict`, `Data.Map`, `List`, `Maybe`, `Result` and
+non-empty lists, most of them traversals. Those that take a function giving a
+`Task` perform the tasks one after another, in the order each docstring gives.
+`find`, `dictFind`, `mapFindMin`, `foldl1_` and `foldr1` crash the program,
+through `System.Crash.crash`, on a missing key or an empty input.
 
 The types `FilePath`, `MVar`, `ChItem`, `Stream` and `LockSharedExclusive` used
 here are defined in `System.IO`.
@@ -78,8 +83,9 @@ here are defined in `System.IO`.
 # Directory Operations
 
 @docs dirDoesFileExist, dirDoesDirectoryExist, dirCreateDirectoryIfMissing
-@docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirListDirectory
-@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirGetFileSize, dirCanonicalizePath, dirTouch
+@docs dirGetCurrentDirectory, dirGetAppUserDataDirectory, dirGetModificationTime, dirModifiedBefore, dirListDirectory
+@docs dirEntriesIfPossible, FileInfo, dirFileInfo, dirRemoveEmptyDirectory, dirTouchIfPossible
+@docs dirRemoveFile, dirRemoveDirectoryRecursiveIfExists, dirPublishDirectory, dirCreateIfPossible, dirRemoveFileIfPossible, dirCanonicalizePath, dirTouch
 @docs appDataDirFor
 
 
@@ -95,7 +101,8 @@ here are defined in `System.IO`.
 
 # Binary Serialization
 
-@docs binaryDecodeFileOrFail, binaryEncodeFile, builderHPutBuilder
+@docs readBytesIfPossible, writeBytesAtomicUnsynced
+@docs binaryDecodeFileOrFail, binaryReadFileOrFail, binaryEncodeFile, builderHPutBuilder
 
 
 # Concurrency Primitives
@@ -114,7 +121,7 @@ here are defined in `System.IO`.
 @docs Chan, newChan, readChan, writeChan
 
 
-# Node.js Integration
+# Program Directory
 
 @docs nodeGetDirname
 
@@ -354,8 +361,8 @@ maybeMapM =
 {-| Returns a core `Dict` holding each entry of a `Data.Map` dictionary under its
 key as `f` turns it into a `comparable`.
 
-The ordering function is ignored. When `f` gives two keys the same result, the
-entry whose key comes first in the dictionary's order is kept.
+When `f` gives two keys the same result, the entry whose key comes first in the
+dictionary's order is kept.
 
 -}
 dictMapKeys : (k1 -> comparable) -> Map.Dict c k1 a -> Dict.Dict comparable a
@@ -365,7 +372,7 @@ dictMapKeys f =
 
 {-| Returns a task that performs the task `f` gives for each value of a `Data.Map`
 dictionary, in the dictionary's order, and succeeds with a dictionary of the
-results under the same keys. The ordering function is ignored.
+results under the same keys.
 -}
 mapTraverse : (k -> comparable) -> (a -> Task Never b) -> Map.Dict comparable k a -> Task Never (Map.Dict comparable k b)
 mapTraverse toComparable f =
@@ -374,8 +381,7 @@ mapTraverse toComparable f =
 
 {-| Returns a task that performs the task `f` gives for each key and value of a
 `Data.Map` dictionary, in the dictionary's order, and succeeds with a
-dictionary of the results under the same keys. The ordering function is
-ignored.
+dictionary of the results under the same keys.
 -}
 mapTraverseWithKey : (k -> comparable) -> (k -> a -> Task Never b) -> Map.Dict comparable k a -> Task Never (Map.Dict comparable k b)
 mapTraverseWithKey toComparable f =
@@ -890,10 +896,9 @@ fpDropExtension =
 {-| Returns the directory part of a path, which is everything before its last
 component.
 
-A path with no `/` gives `"."`, and `"/"` gives `"/"`. A path ending in `/`
-loses its last named component as well, so `"a/b/"` gives `"a"` and `"a/"`
-gives `""`. A component directly under the root gives `""`, not `"/"`, so
-`"/foo"` gives `""`.
+A path with no `/` gives `"."`, and `"/"` gives `"/"`. With a `/` at the end,
+`"a/b/"` gives `"a"` and `"a/"` gives `""`. A component directly under the root
+gives `""`, not `"/"`, so `"/foo"` gives `""`.
 
 -}
 fpTakeDirectory : FilePath -> FilePath
@@ -909,11 +914,8 @@ fpTakeDirectory filename =
             String.join "/" (List.reverse other)
 
         _ :: other ->
-            -- A bare file name has no `/`, so `other` is empty and joining it
-            -- would give "". "." is returned instead, so that a caller that
-            -- creates the directory does not ask for "". This is an `if`
-            -- rather than a separate `_ :: []` arm because the current
-            -- self-hosted Eco compiler miscompiles such an arm.
+            -- An `if` rather than a separate `_ :: []` arm, to avoid a suspected
+            -- miscompilation of such an arm when eco compiles itself.
             if List.isEmpty other then
                 "."
 
@@ -925,13 +927,11 @@ fpTakeDirectory filename =
 -- System.FileLock
 
 
-{-| Returns a task that performs `ioFunc` and succeeds with what it gave.
+{-| Returns a task that performs the task `ioFunc` gives and succeeds with its
+result.
 
-No lock is taken, whatever `path` and the mode: the compiler's native and
-JavaScript builds never locked anything here (eco/kernel's `Eco.File.lock` did
-nothing), and the operation was dropped with eco/kernel's file IO
-(plans/compiler-io-on-eco-system.md §10). Exclusion between concurrent `eco`
-processes would need a lock on eco/system's `FileSystem.Handle`.
+No lock is taken. The path is ignored, so this keeps no other task or process
+out while the task runs.
 
 -}
 lockWithFileLock : String -> LockSharedExclusive -> (() -> Task Never a) -> Task Never a
@@ -946,7 +946,7 @@ lockWithFileLock _ mode ioFunc =
 
 
 {-| Runs the file system task `toTask` on the path `path`, as eco/system reads it,
-with a failure as an `IOError` about `path`. An empty `path` fails with
+with a failure as an `IOError`. An empty `path` fails with
 `FileNotFound ""` instead, since eco/system would read it as the current
 directory.
 -}
@@ -1000,7 +1000,7 @@ dirCreateDirectoryIfMissing createParents filename =
 
 
 {-| A task that gives the current working directory, and crashes the program if
-it cannot be read (for instance after the directory was removed).
+it cannot be read.
 -}
 dirGetCurrentDirectory : Task Never String
 dirGetCurrentDirectory =
@@ -1031,13 +1031,11 @@ currentDirectory =
 {-| Returns the directory where the application called `filename` keeps its data
 for the current user. The directory need not exist.
 
-It is `<home>/.<filename>` on Linux and other POSIX systems,
-`<home>/Library/Application Support/<filename>` on macOS, and
-`<APPDATA>/<filename>` on Windows, or `<home>/<filename>` there when `APPDATA`
-is not set. `<home>` is `FileSystem.homeDirectory`: `HOME` when it is set and
-not empty, otherwise the user's home directory as the system records it.
-Crashes the program, with the error `FileNotFound ""`, when there is no home
-directory.
+It is `<APPDATA>/<filename>` on Windows, or `<home>/<filename>` there when
+`APPDATA` is not set or empty, `<home>/Library/Application Support/<filename>`
+on macOS, and `<home>/.<filename>` on any other platform. `<home>` is
+`FileSystem.homeDirectory`. Crashes the program, with the error
+`FileNotFound ""`, when the home directory is needed and there is none.
 
 -}
 dirGetAppUserDataDirectory : FilePath -> Task Never FilePath
@@ -1064,9 +1062,10 @@ dirGetAppUserDataDirectory filename =
         |> IO.crashOnError
 
 
-{-| The application data directory of `name` on `platform`, given the
-environment variables and the home directory (`""` for none), as
-`dirGetAppUserDataDirectory` describes it.
+{-| Returns the application data directory of `name` on `platform`, given the
+environment variables and the home directory (`""` or `"."` for none), as
+`dirGetAppUserDataDirectory` describes it. Gives `FileNotFound ""` when it needs
+a home directory and there is none.
 -}
 appDataDirFor : System.Platform -> Dict String String -> String -> String -> Result IOError String
 appDataDirFor platform vars home name =
@@ -1111,9 +1110,20 @@ dirGetModificationTime filename =
         |> IO.crashOnError
 
 
-{-| Sets the access and modification times of the file at `path` to now,
-creating an empty file there first if there is none. Crashes the program if
-that fails.
+{-| Returns whether `filename` was last modified before the time `millis`, in
+milliseconds since the epoch, following symbolic links. Anything whose time
+cannot be read, such as nothing at all, was not.
+-}
+dirModifiedBefore : Int -> FilePath -> Task Never Bool
+dirModifiedBefore millis filename =
+    onPath filename (FileSystem.metadata { resolveLink = True })
+        |> Task.map (\meta -> Time.posixToMillis meta.lastModified < millis)
+        |> Task.onError (\_ -> Task.succeed False)
+
+
+{-| Sets the access and modification times of the file at `path` to now, in whole
+seconds as `FileSystem.changeTimes` sets them, creating an empty file there
+first if there is none. Crashes the program if that fails.
 -}
 dirTouch : FilePath -> Task Never ()
 dirTouch path =
@@ -1150,6 +1160,91 @@ dirRemoveFile path =
         |> IO.crashOnError
 
 
+{-| Creates the directory `path` and its missing parents, and returns whether it
+is there afterwards. It never crashes the program.
+-}
+dirCreateIfPossible : FilePath -> Task Never Bool
+dirCreateIfPossible path =
+    onPath path (FileSystem.makeDirectory { recursive = True })
+        |> Task.map (\_ -> True)
+        |> Task.onError (\_ -> dirDoesDirectoryExist path)
+
+
+{-| Removes the file at `path` if that can be done. It never crashes the program.
+-}
+dirRemoveFileIfPossible : FilePath -> Task Never ()
+dirRemoveFileIfPossible path =
+    onPath path (FileSystem.remove { recursive = False })
+        |> Task.map (\_ -> ())
+        |> Task.onError (\_ -> Task.succeed ())
+
+
+{-| Makes the directory `path` with the contents `fill` gives it, so that the
+directory appears under that name only once it is filled.
+
+`fill` is given a new directory next to `path`, `<path>.tmp-<n>`, which is then
+renamed to `path`. When the rename fails and there is a directory at `path`, that
+one is kept, the new one is removed, and the task succeeds. Any other failure
+crashes the program. A crash while `fill` runs leaves the new directory behind.
+
+-}
+dirPublishDirectory : FilePath -> (FilePath -> Task Never ()) -> Task Never ()
+dirPublishDirectory path fill =
+    let
+        makeStaging : Int -> Int -> Task IOError FilePath
+        makeStaging n triesLeft =
+            let
+                staging : FilePath
+                staging =
+                    path ++ ".tmp-" ++ String.fromInt n
+            in
+            onPath staging (FileSystem.makeDirectory { recursive = False })
+                |> Task.map (\_ -> staging)
+                |> Task.onError
+                    (\err ->
+                        case err of
+                            IOErr.AlreadyExists _ ->
+                                if triesLeft > 1 then
+                                    makeStaging (n + 1) (triesLeft - 1)
+
+                                else
+                                    Task.fail err
+
+                            _ ->
+                                Task.fail err
+                    )
+
+        publish : FilePath -> Task IOError ()
+        publish staging =
+            onPath path (\target -> FileSystem.move target (OsPath.toPath staging))
+                |> Task.map (\_ -> ())
+                |> Task.onError
+                    (\err ->
+                        neverFails (dirDoesDirectoryExist path)
+                            |> Task.andThen
+                                (\taken ->
+                                    neverFails (dirRemoveDirectoryRecursiveIfExists staging)
+                                        |> Task.andThen
+                                            (\_ ->
+                                                if taken then
+                                                    Task.succeed ()
+
+                                                else
+                                                    Task.fail err
+                                            )
+                                )
+                    )
+
+        neverFails : Task Never a -> Task IOError a
+        neverFails =
+            Task.mapError never
+    in
+    dirCreateDirectoryIfMissing True (fpDropFileName path)
+        |> Task.andThen (\_ -> Time.now)
+        |> Task.andThen (\now -> IO.crashOnError (makeStaging (Time.posixToMillis now) 1000))
+        |> Task.andThen (\staging -> fill staging |> Task.andThen (\_ -> IO.crashOnError (publish staging)))
+
+
 {-| Removes the directory at `path` together with everything in it, if there is
 anything at `path`. Nothing there is not a failure; any other failure crashes
 the program.
@@ -1170,17 +1265,8 @@ dirRemoveDirectoryRecursiveIfExists path =
         |> IO.crashOnError
 
 
-{-| Returns the size in bytes of the file at `path`. Crashes the program if it
-cannot be read, so check that it exists first.
--}
-dirGetFileSize : FilePath -> Task Never Int
-dirGetFileSize path =
-    onPath path (FileSystem.metadata { resolveLink = True })
-        |> Task.map .byteSize
-        |> IO.crashOnError
-
-
-{-| Returns whether `path` names a directory, following symbolic links.
+{-| Returns whether `path` names a directory, following symbolic links. Anything
+that cannot be read is not one.
 -}
 dirDoesDirectoryExist : FilePath -> Task Never Bool
 dirDoesDirectoryExist path =
@@ -1188,16 +1274,17 @@ dirDoesDirectoryExist path =
         |> Task.map (\t -> t == Just FileSystem.Directory)
 
 
-{-| Returns `path` made absolute, with its symbolic links resolved, as GHC's
-`canonicalizePath` does. A path whose end does not exist is resolved as far as
-it exists, and the rest is appended as written, without `.` entries. Crashes
-the program for an empty path, when the current directory is needed and cannot
-be read, and when resolving fails for any other reason, as a loop of links.
+{-| Returns `path` made absolute, with its symbolic links resolved. A path whose
+end does not exist is resolved as far as it exists, and the rest is appended
+without its `.` entries. Crashes the program for an empty path, when the
+current directory is needed and cannot be read, and when resolving fails for
+another reason, such as a lack of permission.
 
 The path is resolved one entry at a time, from its root: eco/system's `Path`
 cancels `..` against the entry before it as text, so a path holding `..` never
-reaches it. A `..` takes the parent of what is resolved so far, which has no
-links left in it, so `link/../x` names the `x` beside the link's target.
+reaches it. A `..` takes the parent of what is resolved so far, so `link/../x`
+names the `x` beside the link's target. A link whose target does not exist is
+not resolved.
 
 -}
 dirCanonicalizePath : FilePath -> Task Never FilePath
@@ -1228,9 +1315,9 @@ dirCanonicalizePath path =
         |> IO.crashOnError
 
 
-{-| Resolves `entries` one by one below `resolved`, a path with no links or `..`
-left in it, as `dirCanonicalizePath` describes. An entry that does not exist,
-or that is under a file, is appended as written.
+{-| Resolves `entries` one by one below `resolved`, the path resolved so far, as
+`dirCanonicalizePath` describes. An entry that does not exist, or that is under
+a file, is appended as written.
 -}
 canonicalizeEntries : System.Platform -> FilePath -> List String -> Task IOError FilePath
 canonicalizeEntries platform resolved entries =
@@ -1301,8 +1388,8 @@ splitRoot platform absolute =
                 ( "/", entriesOf text )
 
 
-{-| The parent of `resolved`, a path from `canonicalizeEntries`; a root is its
-own parent.
+{-| Returns the parent of `resolved`, a path from `canonicalizeEntries`. A root is
+its own parent.
 -}
 parentOfResolved : FilePath -> FilePath
 parentOfResolved resolved =
@@ -1334,7 +1421,7 @@ parentOfResolved resolved =
                 before
 
 
-{-| `dir` and `entry` joined by one separator.
+{-| Joins `dir` and `entry` with a `/`, adding none when `dir` ends in one.
 -}
 joinEntry : FilePath -> String -> FilePath
 joinEntry dir entry =
@@ -1345,14 +1432,84 @@ joinEntry dir entry =
         dir ++ "/" ++ entry
 
 
-{-| Returns the names of the entries in the directory at `path`, sorted, and
-crashes the program if it cannot be listed.
+{-| Returns the names of the entries in the directory at `path`, and crashes the
+program if it cannot be listed. `FileSystem.listDirectory` describes their order,
+and which names come back changed.
 -}
 dirListDirectory : FilePath -> Task Never (List FilePath)
 dirListDirectory path =
     onPath path FileSystem.listDirectory
         |> Task.map (List.map (\entry -> Path.toPosixString entry.path))
         |> IO.crashOnError
+
+
+{-| Returns the names of the entries of the directory at `path`, each with whether
+it is a directory itself (a symbolic link is not), sorted by name. It is empty
+when the directory cannot be listed.
+-}
+dirEntriesIfPossible : FilePath -> Task Never (List ( String, Bool ))
+dirEntriesIfPossible path =
+    onPath path FileSystem.listDirectory
+        |> Task.map (List.map (\entry -> ( Path.toPosixString entry.path, entry.entityType == FileSystem.Directory )))
+        |> Task.onError (\_ -> Task.succeed [])
+
+
+{-| A file's size in bytes, and when it was last modified, in milliseconds since
+the epoch.
+-}
+type alias FileInfo =
+    { bytes : Int
+    , modified : Int
+    }
+
+
+{-| Returns the size and time of the file at `path`, or `Nothing` if they cannot be
+read. A symbolic link is not followed.
+-}
+dirFileInfo : FilePath -> Task Never (Maybe FileInfo)
+dirFileInfo path =
+    onPath path (FileSystem.metadata { resolveLink = False })
+        |> Task.map (\meta -> Just { bytes = meta.byteSize, modified = Time.posixToMillis meta.lastModified })
+        |> Task.onError (\_ -> Task.succeed Nothing)
+
+
+{-| Removes the directory at `path` if it can be listed and is empty, and returns
+whether it did. It never crashes the program.
+
+eco/system removes a directory only together with what is in it, so a file that
+another process adds between the listing and the removal is lost: use it only
+where that does no harm, as in a cache.
+
+-}
+dirRemoveEmptyDirectory : FilePath -> Task Never Bool
+dirRemoveEmptyDirectory path =
+    onPath path FileSystem.listDirectory
+        |> Task.andThen
+            (\entries ->
+                if List.isEmpty entries then
+                    onPath path (FileSystem.remove { recursive = True })
+                        |> Task.map (\_ -> True)
+
+                else
+                    Task.succeed False
+            )
+        |> Task.onError (\_ -> Task.succeed False)
+
+
+{-| Sets the access and modification times of the file at `path` to `millis`, in
+milliseconds since the epoch, if that can be done. It never creates a file and
+never crashes the program.
+-}
+dirTouchIfPossible : Int -> FilePath -> Task Never ()
+dirTouchIfPossible millis path =
+    let
+        time : Time.Posix
+        time =
+            Time.millisToPosix millis
+    in
+    onPath path (FileSystem.changeTimes { lastAccessed = time, lastModified = time, resolveLink = True })
+        |> Task.map (\_ -> ())
+        |> Task.onError (\_ -> Task.succeed ())
 
 
 
@@ -1377,7 +1534,7 @@ envGetProgName =
 
 
 {-| A task that gives the command-line arguments, without the program's own
-name (on the JavaScript backend, without the script).
+name, which is the first of `System.Environment`'s `args`.
 -}
 envGetArgs : Task Never (List String)
 envGetArgs =
@@ -1410,7 +1567,7 @@ forkIO =
 -- Control.Concurrent.MVar
 
 
-{-| Returns a task that creates an MVar holding `value`, written with `toEncoder`.
+{-| Returns a task that creates an MVar holding `value`. The encoder is not used.
 -}
 newMVar : (a -> Bytes.Encode.Encoder) -> a -> Task Never (MVar a)
 newMVar toEncoder value =
@@ -1422,8 +1579,9 @@ newMVar toEncoder value =
             )
 
 
-{-| Returns the MVar's value, read with `decoder`, and leaves the MVar full. Waits
-while the MVar is empty. Crashes the program if the MVar was dropped.
+{-| Returns the MVar's value and leaves it there. Waits while the MVar is empty.
+Crashes the program if the MVar was dropped before the read began. The decoder
+is not used.
 -}
 readMVar : Bytes.Decode.Decoder a -> MVar a -> Task Never a
 readMVar decoder (MVar ref) =
@@ -1434,8 +1592,6 @@ readMVar decoder (MVar ref) =
 
 {-| Returns a task that takes the MVar's value, gives it to `io`, puts the first
 part of `io`'s result back into the MVar, and succeeds with the second part.
-While `io` runs the MVar is empty, so another task that reads or takes it
-waits.
 -}
 modifyMVar : Bytes.Decode.Decoder a -> (a -> Bytes.Encode.Encoder) -> MVar a -> (a -> Task Never ( a, b )) -> Task Never b
 modifyMVar decoder toEncoder m io =
@@ -1448,8 +1604,9 @@ modifyMVar decoder toEncoder m io =
             )
 
 
-{-| Returns the MVar's value, read with `decoder`, and leaves the MVar empty.
-Waits while the MVar is empty. Crashes the program if the MVar was dropped.
+{-| Takes the value out of the MVar and returns it. Waits while the MVar is empty.
+Crashes the program if the MVar was dropped before the take began. The decoder
+is not used.
 -}
 takeMVar : Bytes.Decode.Decoder a -> MVar a -> Task Never a
 takeMVar decoder (MVar ref) =
@@ -1458,8 +1615,8 @@ takeMVar decoder (MVar ref) =
         |> IO.crashOnError
 
 
-{-| Puts `value`, written with `encoder`, into the MVar. Waits while the MVar is
-full. Crashes the program if the MVar was dropped.
+{-| Puts `value` into the MVar. Waits while the MVar is full. Crashes the program
+if the MVar was dropped before the put began. The encoder is not used.
 -}
 putMVar : (a -> Bytes.Encode.Encoder) -> MVar a -> a -> Task Never ()
 putMVar encoder (MVar ref) value =
@@ -1476,7 +1633,8 @@ newEmptyMVar =
 
 
 {-| Discards the MVar, together with any value it holds. Use it only when nothing
-will use the MVar again.
+will use the MVar again: a later read, take or put crashes the program, and one
+that is already waiting never completes.
 -}
 dropMVar : MVar a -> Task Never ()
 dropMVar (MVar ref) =
@@ -1491,16 +1649,16 @@ dropMVar (MVar ref) =
 values to one another.
 
 A channel is made by `newChan`. Writing to it does not wait for a reader, and
-reading waits until there is a value to read. Each value written is returned
-by one `readChan`, in the order the values were written.
+reading waits until there is a value to read. Values are read in the order they
+were written, and each is read at most once.
 
 -}
 type Chan a
     = Chan (MVar (Stream a)) (MVar (Stream a))
 
 
-{-| Returns a task that creates an empty channel. `toEncoder` writes the channel's
-own references to MVars, and `mVarEncoder` is such an encoder.
+{-| Returns a task that creates an empty channel. The encoder, for which
+`mVarEncoder` has the right type, is not used.
 -}
 newChan : (MVar (ChItem a) -> Bytes.Encode.Encoder) -> Task Never (Chan a)
 newChan toEncoder =
@@ -1519,18 +1677,17 @@ newChan toEncoder =
             )
 
 
-{-| Returns the oldest value in the channel that no `readChan` has yet returned,
-read with `decoder`. Waits while there is none.
+{-| Takes the oldest value out of the channel and returns it. Waits while the
+channel is empty. The decoder is not used.
 
 A channel is a chain of MVars called holes. A hole, once filled, holds a value
 and the next hole. The channel keeps the hole to be read next and the hole to
 be filled next. A read takes the value out of the first, drops that hole, and
 moves on to the next.
 
-The hole is dropped because an MVar keeps its value until it is dropped, so a
-hole left behind would keep its value for as long as the program runs. Nothing
-else refers to it: only one read takes from a given hole, and a write fills
-each hole once.
+The hole is dropped because an MVar, even an empty one, exists until it is
+dropped. Nothing uses it again: one read takes from a given hole, and one write
+fills it.
 
 -}
 readChan : Bytes.Decode.Decoder a -> Chan a -> Task Never a
@@ -1545,8 +1702,8 @@ readChan decoder (Chan readVar _) =
                     )
 
 
-{-| Adds `val`, written with `toEncoder`, to the end of the channel. It does not
-wait for a reader.
+{-| Adds `val` to the end of the channel. It does not wait for a reader. The
+encoder is not used.
 -}
 writeChan : (a -> Bytes.Encode.Encoder) -> Chan a -> a -> Task Never ()
 writeChan toEncoder (Chan _ writeVar) val =
@@ -1588,11 +1745,19 @@ over after the value are ignored.
 
 -}
 binaryDecodeFileOrFail : Bytes.Decode.Decoder a -> FilePath -> Task Never (Result ( Int, String ) a)
-binaryDecodeFileOrFail decoder filename =
+binaryDecodeFileOrFail decoder =
+    binaryReadFileOrFail (Bytes.Decode.decode decoder)
+
+
+{-| `binaryDecodeFileOrFail` with a function of the file's bytes in place of a
+decoder.
+-}
+binaryReadFileOrFail : (Bytes -> Maybe a) -> FilePath -> Task Never (Result ( Int, String ) a)
+binaryReadFileOrFail read filename =
     onPath filename FileSystem.readFile
         |> Task.map
             (\bytes ->
-                case Bytes.Decode.decode decoder bytes of
+                case read bytes of
                     Just value ->
                         Ok value
 
@@ -1611,25 +1776,58 @@ binaryEncodeFile toEncoder path value =
         |> IO.crashOnError
 
 
+{-| Reads the file at `path`, giving `Nothing` when there is none or it cannot be
+read.
+-}
+readBytesIfPossible : FilePath -> Task Never (Maybe Bytes)
+readBytesIfPossible path =
+    onPath path FileSystem.readFile
+        |> Task.map Just
+        |> Task.onError (\_ -> Task.succeed Nothing)
+
+
+{-| Writes `bytes` to a new temporary file next to `path` and moves that over
+`path`, so that a reader sees either the old file or the whole new one. Fails
+with an `IOError`, whose path can be the temporary file's.
+
+The bytes are not flushed to the storage device, so a power failure can leave
+the file damaged. It suits a file whose reader checks what it reads.
+
+-}
+writeBytesAtomicUnsynced : FilePath -> Bytes -> Task IOError ()
+writeBytesAtomicUnsynced path bytes =
+    writeBytesAtomicWith False path bytes
+
+
 {-| Writes `bytes` to the file at `path` so that a reader sees either the old file
 or the whole new one, never part of it.
 
 The bytes go to a new temporary file next to it, `<path>.tmp-<n>`, created only
-if nothing is there (so two processes never share one) and flushed to the
-storage device, which is then moved over `path`. `n` starts from the program's
-start time and goes up past any name already taken. If the move fails, the
-temporary file is removed.
+if nothing is there, so that two processes do not share one. The file is flushed
+to the storage device and then moved over `path`. The first `n` comes from the
+clock, and it goes up past names already taken, giving up after 100 tries. If
+the move fails, the temporary file is removed if possible. If writing it fails,
+it can be left behind.
 
 -}
 writeBytesAtomic : FilePath -> Bytes -> Task IOError ()
 writeBytesAtomic path bytes =
+    writeBytesAtomicWith True path bytes
+
+
+{-| Writes the file as `writeBytesAtomic` does, but flushes the bytes to the
+storage device only when `sync` is `True`.
+-}
+writeBytesAtomicWith : Bool -> FilePath -> Bytes -> Task IOError ()
+writeBytesAtomicWith sync path bytes =
     IO.environment
         |> Task.andThen
             (\env ->
                 Time.now
                     |> Task.andThen
                         (\now ->
-                            writeBytesAtomicFrom path
+                            writeBytesAtomicFrom sync
+                                path
                                 bytes
                                 (Time.posixToMillis env.startTime * 1000 + modBy 1000 (Time.posixToMillis now))
                                 100
@@ -1640,14 +1838,14 @@ writeBytesAtomic path bytes =
 {-| Tries `writeBytesAtomic` with the temporary name number `n`, and up to
 `triesLeft - 1` higher numbers while the name is taken.
 -}
-writeBytesAtomicFrom : FilePath -> Bytes -> Int -> Int -> Task IOError ()
-writeBytesAtomicFrom path bytes n triesLeft =
+writeBytesAtomicFrom : Bool -> FilePath -> Bytes -> Int -> Int -> Task IOError ()
+writeBytesAtomicFrom sync path bytes n triesLeft =
     let
         tmp : FilePath
         tmp =
             path ++ ".tmp-" ++ String.fromInt n
     in
-    onPath tmp (FileSystem.writeFileWith { createNew = True, sync = True } bytes)
+    onPath tmp (FileSystem.writeFileWith { createNew = True, sync = sync } bytes)
         |> Task.andThen
             (\_ ->
                 onPath path (\target -> FileSystem.move target (OsPath.toPath tmp))
@@ -1664,7 +1862,7 @@ writeBytesAtomicFrom path bytes n triesLeft =
                 case err of
                     IOErr.AlreadyExists _ ->
                         if triesLeft > 1 then
-                            writeBytesAtomicFrom path bytes (n + 1) (triesLeft - 1)
+                            writeBytesAtomicFrom sync path bytes (n + 1) (triesLeft - 1)
 
                         else
                             Task.fail err
@@ -1675,15 +1873,13 @@ writeBytesAtomicFrom path bytes n triesLeft =
 
 
 
--- System.Console.Haskeline
 -- ====== NODE ======
 
 
 {-| A task that gives the directory that holds the running program, standing in
-for Node's `__dirname`: the directory of the executable on the native backend,
-and of the compiled JavaScript file on the JavaScript backend (with symbolic
-links resolved). Crashes the program, with the error `FileNotFound ""`, when the
-program's path cannot be read.
+for Node's `__dirname`. It is the directory part of `applicationPath`, which
+`System.Environment` describes. Crashes the program, with the error
+`FileNotFound ""`, when that path cannot be read.
 -}
 nodeGetDirname : Task Never String
 nodeGetDirname =

@@ -1,8 +1,13 @@
 module MarkdownHeadingSlugTest exposing (main)
 
-{-| The id of a heading with inline markup (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked derives the id from the heading's raw source (`*` included, so a trailing `-`); eco derives it from the heading's plain text (M2).
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| The `id` of a heading that has inline markup. Eco makes it from the heading's plain text, so
+`Hello *World*` must give `hello-world`.
+
+`marked` makes it from the raw source, where the closing `*` leaves a `-` at the end.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><h1 id="hello-world-">Hello <em>World</em></h1>\n</div>
@@ -16,6 +21,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

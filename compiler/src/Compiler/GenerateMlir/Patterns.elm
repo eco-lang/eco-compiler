@@ -12,23 +12,35 @@ position: the scrutinee itself, an index into a list cell, tuple or
 constructor, a record field, or the one field of a single-constructor type.
 `generateMonoPath` emits the projections that walk a path and returns the
 value at the caller's _target type_, the MLIR type the caller wants it in.
-The value may be stored in a different form from the target: Int, Float and
-Char fields can be stored unboxed while every other field, Bool included, is
-an `!eco.value` (see `Compiler.GenerateMlir.Types` for the layouts). Most of
-this module is therefore the matching of stored form to target type, adding
-an `eco.box` or an `eco.unbox` where they differ.
+The value may be stored in a different form from the target: an Int, Float or
+Char field is stored unboxed, and any other field, Bool included, is an
+`!eco.value` (see `Compiler.GenerateMlir.Types` for the layouts). Much of
+this module is therefore the matching of stored form to target type. Some
+differences are converted, such as a constructor's Bool field read as an `i1`.
+Some others crash the compiler, because they mean that two parts of the compiler
+disagree about a layout.
 
 The second question is "does that value pass this decision-tree test?".
-`generateMonoTest` returns an `i1` for one test, and `testToTagInt`,
-`caseKindFromTest`, `scrutineeTypeFromCaseKind` and `computeFallbackTag`
-supply the attributes of an `eco.case` that dispatches on several tests at
-once. A constructor's tag is the one `Compiler.IR.Runtime.CtorTag` assigns.
+`generateMonoTest` returns an `i1` for one test. For an `eco.case` that
+dispatches on several tests at once, `testToTagInt`, `caseKindFromTest`,
+`scrutineeTypeFromCaseKind` and `computeFallbackTag` supply the integers of the
+alternatives, the kind of case and the scrutinee's type.
 
-A path may also start at a _scalar-split_ loop parameter, a tuple or
-constructor that a tail-recursive loop holds as one SSA variable per field
-(`Ctx.SplitParamInfo`). A projection of such a root reads the field's
-variable directly. A path never reads the whole value or tests its shape;
-`materializeSplitParam` rebuilds it on the heap for the expression code.
+How a constructor is told from the others depends on how its type is
+represented. Ordinarily `eco.get_tag` reads a tag, the one
+`Compiler.IR.Runtime.CtorTag` assigns. A _nullable_ type (`Mono.NullableInfo`)
+has a constructor that is a fixed word, so the test compares the whole word, and
+the other constructor is the value of its field. A _tagged union_
+(`Mono.TagForm`) carries the constructor's index in the word, where
+`eco.word_tag` reads it, and the index must be cleared before a field is read. A
+dispatch on a tagged union takes its scrutinee from `generateWordTagScrutinee`
+and its integers from `tagIndexOfTest` and `firstUnusedIndex`.
+
+A path may also start at a _scalar-split_ value, a tuple or constructor held as
+one SSA variable per field (`Ctx.SplitParamInfo`), such as a parameter of a
+tail-recursive loop. A projection of such a root reads the field's variable
+directly. A path cannot read the whole value, which has no variable;
+`materializeSplitParam` builds it on the heap.
 
 @docs generateMonoPath, generateMonoDtPath, generateMonoTest, generateWordTagScrutinee, tagIndexOfTest, firstUnusedIndex, testToTagInt, caseKindFromTest, scrutineeTypeFromCaseKind, computeFallbackTag, resolvePathResultType
 @docs materializeSplitParam
@@ -41,6 +53,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Intrinsics as Intrinsics
+import Compiler.GenerateMlir.Layouts as Layouts
 import Compiler.GenerateMlir.Ops as Ops
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.DecisionTree.Test as Test
@@ -58,8 +71,7 @@ import System.Crash
 -- ====== HELPERS ======
 
 
-{-| Returns the fields of a record type. A `MonoField` step reads a record
-(MONO\_001), so any other type crashes the compile.
+{-| Returns the fields of a record type. Any other type crashes the compiler.
 -}
 getRecordFields : Mono.MonoType -> Dict.Dict Name.Name (Hashed Mono.MonoType)
 getRecordFields monoType =
@@ -86,9 +98,14 @@ findFieldInfoByName targetName fields =
 {-| Returns the ops that read the value at `path`, the variable holding it at
 `targetType`, and the updated context.
 
-A read whose target disagrees with how the heap layout stores the value,
-boxed against unboxed, crashes the compiler (`layoutDisagreement`, MONO_029);
-a stored `!eco.value` read at `i1` is unboxed.
+A path that is only a variable gives that variable, boxed or unboxed to suit the
+target. A tuple element or a constructor's field is unboxed when it is stored as
+an `!eco.value` and wanted at `i1`. A constructor's field reached by an index is
+unboxed also when it is wanted at a primitive type.
+
+A tuple element, a record field or a constructor's field that is stored unboxed
+and wanted as an `!eco.value` crashes the compiler. The head of a list is read at
+the target type without a check.
 
 -}
 generateMonoPath : Ctx.Context -> Mono.MonoPath -> MlirType -> ( List MlirOp, String, Ctx.Context )
@@ -126,12 +143,22 @@ dtPathToMonoPath monoDt =
 {-| Returns the ops that compute an `i1` saying whether the value at `dtPath`
 passes `test`, and the variable holding it.
 
-A constructor, cons or nil test compares the value's `eco.get_tag` with the
-constructor's `ctorTagInt`, with 1 for cons, or with `CtorTag.constantTag` for
-nil. An Int or Char test compares the unboxed value with the literal. A String
-test uses `eco.value.eq` (with the String type's `type_id` under
-`valueEqTypes`) when `ecoConfig.valueEq` is on and otherwise calls
-`Elm_Kernel_Utils_equal` and unboxes its result. A Bool test is the value
+A constructor test depends on the representation of the value's type:
+
+  - For a nullable type (`Mono.NullableInfo`) it asks whether the value is the
+    type's null word. Only the null constructor can be tested for: a test of
+    the other one crashes the compiler.
+  - For a tagged union (`Mono.TagForm`) it compares the index that `eco.word_tag`
+    reads with the constructor's.
+  - Otherwise it compares the value's `eco.get_tag` with the constructor's tag:
+    `CtorTag.constantTag` for `Maybe.Nothing`, `Basics.True` and `Basics.False`,
+    and `CtorTag.effective` for any other.
+
+A cons or nil test compares `eco.get_tag` with 1 for cons, or with
+`CtorTag.constantTag` for nil. An Int or Char test compares the unboxed value
+with the literal. A String test uses `eco.value.eq` when `ecoConfig.valueEq` is
+on, recording the String type on it if `valueEqTypes` is on too, and otherwise
+calls `Elm_Kernel_Utils_equal` and unboxes its result. A Bool test is the value
 itself, or its negation.
 
 -}
@@ -166,14 +193,14 @@ generateMonoTest ctx ( dtPath, test ) =
     in
     case test of
         Test.IsCtor home ctorName index _ _ ->
-            case Ctx.nullableInfo ctx1 (Mono.dtPathType dtPath) of
+            case Ctx.nullableInfo "Patterns.generateMonoTest" ctx1 (Mono.dtPathType dtPath) of
                 Just info ->
                     if ctorName /= info.nullCtor then
                         System.Crash.crash ("N1: unrewritten test of the field constructor " ++ ctorName ++ " on a nullable value (NullableMaybe rewrites it)")
 
                     else
                         -- The nullary constructor is exactly the type's null word, which no value of
-                        -- the field type can be (MONO_033, HEAP_085).
+                        -- the field type can be.
                         let
                             ( resVar, ctx2 ) =
                                 Ctx.freshVar ctx1
@@ -184,7 +211,7 @@ generateMonoTest ctx ( dtPath, test ) =
                         ( pathOps ++ [ isWordOp ], resVar, ctx3 )
 
                 Nothing ->
-                    case Ctx.tagFormOf ctx1 (Mono.dtPathType dtPath) ctorName of
+                    case Ctx.tagFormOf "Patterns.generateMonoTest" ctx1 (Mono.dtPathType dtPath) ctorName of
                         Just ( tagIndex, _ ) ->
                             generateWordTagTest ctx1 pathOps valVar tagIndex
 
@@ -198,8 +225,8 @@ generateMonoTest ctx ( dtPath, test ) =
             generateMonoTestRest ctx1 pathOps valVar test
 
 
-{-| The `eco.get_tag` comparison that tests whether `valVar` is the
-constructor `ctorName`, with the tag an `eco.case` dispatch uses.
+{-| Returns `pathOps` followed by the ops that test, by `eco.get_tag`, whether
+`valVar` is the constructor `ctorName`, and the `i1` variable holding the answer.
 -}
 generateCtorTagTest : Ctx.Context -> List MlirOp -> String -> ModuleName.Canonical -> Name.Name -> Index.ZeroBased -> ( List MlirOp, String, Ctx.Context )
 generateCtorTagTest ctx1 pathOps valVar home ctorName index =
@@ -229,8 +256,9 @@ generateCtorTagTest ctx1 pathOps valVar home ctorName index =
             ( pathOps ++ [ tagOp, constOp, cmpOp ], resVar, ctx7 )
 
 
-{-| The test of a constructor of a tagged union (HEAP_086): whether the index
-`eco.word_tag` reads from `valVar`'s word is `tagIndex`.
+{-| Returns `pathOps` followed by the ops that test whether the index
+`eco.word_tag` reads from `valVar`, a value of a tagged union, is `tagIndex`, and
+the `i1` variable holding the answer.
 -}
 generateWordTagTest : Ctx.Context -> List MlirOp -> String -> Int -> ( List MlirOp, String, Ctx.Context )
 generateWordTagTest ctx1 pathOps valVar tagIndex =
@@ -256,9 +284,9 @@ generateWordTagTest ctx1 pathOps valVar tagIndex =
     ( pathOps ++ [ tagOp, constOp, cmpOp ], resVar, ctx7 )
 
 
-{-| The ops that compute the dispatch value of a fan-out on a tagged union at
-`path` (HEAP_086): the value at the path, then the constructor index
-`eco.word_tag` reads from its word, as the `i64` scrutinee of an `int` case.
+{-| Returns the ops that read the tagged union (`Mono.TagForm`) at `path` and then
+the constructor index in its word, and the `i64` variable holding that index. It
+is the scrutinee of an `eco.case` of kind `"int"`.
 -}
 generateWordTagScrutinee : Ctx.Context -> Mono.MonoDtPath -> ( List MlirOp, String, Ctx.Context )
 generateWordTagScrutinee ctx path =
@@ -275,8 +303,9 @@ generateWordTagScrutinee ctx path =
     ( pathOps ++ [ tagOp ], tagVar, ctx3 )
 
 
-{-| The constructor's declaration index of a constructor fan-out test, the
-alternative a tagged union's `int` dispatch uses (HEAP_086).
+{-| Returns the integer that the alternative for `test` has in a dispatch on a
+tagged union: the constructor's declaration index. For a test that is not of a
+constructor it returns what `testToTagInt` does.
 -}
 tagIndexOfTest : Test.FanTest -> Int
 tagIndexOfTest test =
@@ -288,16 +317,17 @@ tagIndexOfTest test =
             testToTagInt test
 
 
-{-| The smallest non-negative integer not among `used`: the fallback
-alternative of a tagged union's dispatch.
+{-| Returns the smallest non-negative integer not among `used`. In a dispatch on
+a tagged union it numbers the fallback alternative.
 -}
 firstUnusedIndex : List Int -> Int
 firstUnusedIndex used =
     firstUnusedTag 0 (List.sort used)
 
 
-{-| The tests other than a constructor test, on the value `valVar` that
-`pathOps` read.
+{-| Returns `pathOps`, which read `valVar`, followed by the ops of `test` on it, and
+the `i1` variable holding the answer. A constructor test compares the ordinary tag
+(`generateCtorTagTest`), whatever the representation of the type.
 -}
 generateMonoTestRest : Ctx.Context -> List MlirOp -> String -> DT.Test -> ( List MlirOp, String, Ctx.Context )
 generateMonoTestRest ctx1 pathOps valVar test =
@@ -448,9 +478,8 @@ generateMonoTestRest ctx1 pathOps valVar test =
 {-| Returns the ops that build a scalar-split value on the heap from its
 current field variables, and the variable holding the new `!eco.value`.
 
-This is how the whole value is read. Elm values are immutable and compared by
-structure, so the copy cannot be told apart from the original. A split tuple
-with other than two or three fields crashes the compiler.
+Each call builds a new object. A split tuple with other than two or three fields
+crashes the compiler.
 
 -}
 materializeSplitParam : Ctx.Context -> Ctx.SplitParamInfo -> ( List MlirOp, String, Ctx.Context )
@@ -505,7 +534,7 @@ coerceSlotToTarget ctx slotVar storedType targetType =
 
 
 {-| Returns the split information when `sub` is itself the root and names a
-scalar-split parameter, and `Nothing` for any longer path.
+scalar-split value, and `Nothing` for any other path.
 -}
 splitRootOf : Ctx.Context -> Mono.MonoPath -> Maybe Ctx.SplitParamInfo
 splitRootOf ctx sub =
@@ -518,7 +547,7 @@ splitRootOf ctx sub =
 
 
 {-| Returns field `index` of a scalar-split value at `targetType`. The field
-is already a variable, so the only ops are any box or unbox. An index past
+is already a variable, so the only op there can be is an unbox. An index past
 the last field crashes the compiler.
 -}
 splitSlotRead : Ctx.Context -> Ctx.SplitParamInfo -> Int -> MlirType -> ( List MlirOp, String, Ctx.Context )
@@ -538,8 +567,8 @@ generateMonoPathHelper : Ctx.Context -> Mono.MonoPath -> MlirType -> List MlirOp
 generateMonoPathHelper ctx path targetType revAcc =
     case path of
         Mono.MonoRoot name _ ->
-            -- A scalar-split name is never read whole by a path: the escape
-            -- walk that admits a split refuses a bare root.
+            -- No split check: a scalar-split name has no variable of its own,
+            -- so `Ctx.lookupVar` crashes on one read whole.
             generateMonoRootOnHeap ctx name targetType revAcc
 
         Mono.MonoIndex index containerKind resultType subPath ->
@@ -556,18 +585,19 @@ generateMonoPathHelper ctx path targetType revAcc =
 
         Mono.MonoUnbox _ subPath ->
             -- No split check: an unbox reads the field of a one-field
-            -- constructor, and a split constructor has two to six fields.
+            -- constructor, and a split constructor has at least two.
             generateMonoUnboxOnHeap ctx targetType revAcc subPath
 
         Mono.MonoField fieldName _ subPath ->
-            -- No split check: a split value is a tuple or constructor, never
-            -- a record, and a split root reached by the descent is handled
-            -- there.
+            -- No split check: a split value is a tuple or constructor, not a
+            -- record. One further down `subPath` is handled by the descent.
             generateMonoFieldOnHeap ctx targetType revAcc fieldName subPath
 
 
 {-| Returns the variable bound to the root `name`, unboxed first when it is
-an `!eco.value` and the target is `i1` or an unboxed primitive.
+an `!eco.value` and the target is `i1` or a primitive, and boxed first when it is
+an `i1` or a primitive and the target is `!eco.value`. In any other case the
+variable is returned as it is.
 -}
 generateMonoRootOnHeap : Ctx.Context -> Name.Name -> MlirType -> List MlirOp -> ( List MlirOp, String, Ctx.Context )
 generateMonoRootOnHeap ctx name targetType revAcc =
@@ -604,6 +634,11 @@ index is its tail. A tuple element is stored unboxed when the ABI type of
 `resultType` is a primitive. A constructor field's storage comes from the
 shape registry (`lookupCtorFieldInfo`).
 
+There is nothing to project from a constructor that is represented by its field
+alone: that of a nullable type, or a bare one of a tagged union (`Mono.TagBare`).
+The field is then the container's own word, with the index cleared for a tagged
+union.
+
 -}
 generateMonoIndexOnHeap : Ctx.Context -> MlirType -> List MlirOp -> Int -> Mono.ContainerKind -> Mono.MonoType -> Mono.MonoPath -> ( List MlirOp, String, Ctx.Context )
 generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType subPath =
@@ -613,12 +648,13 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
         ( revAcc0, subVar0, ctx0 ) =
             generateMonoPathHelper ctx subPath Types.ecoValue revAcc
 
-        -- A constructor of a tagged union (HEAP_086): the container word is untagged first. A `Bare`
-        -- constructor's field is then the untagged word itself; a `Boxed` one is projected from it.
+        -- A constructor of a tagged union: the container word is untagged first. A `TagBare`
+        -- constructor's field is then the untagged word itself; a `TagBoxed` one's is projected
+        -- from it.
         tagForm =
             case containerKind of
                 Mono.CustomContainer ctorName ->
-                    Ctx.tagFormOf ctx0 (Mono.getMonoPathType subPath) ctorName |> Maybe.map Tuple.second
+                    Ctx.tagFormOf "Patterns.generateMonoIndexOnHeap" ctx0 (Mono.getMonoPathType subPath) ctorName |> Maybe.map Tuple.second
 
                 _ ->
                     Nothing
@@ -654,7 +690,7 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
                 _ ->
                     Nothing
 
-        -- The layout of the object read (JVM_CGEN_009): a tuple's from its type, a
+        -- The layout of the object read: a tuple's from its type, a
         -- constructor's from the registered shape that gives the field.
         tupleKinds () =
             Ops.projectionLayout ctx1 (\_ -> pathTupleKinds subPath)
@@ -801,15 +837,15 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
                             lookupCtorFieldInfo ctx2 containerType ctorName index
                     in
                     if tagForm == Just Mono.TagBare then
-                        -- The one field of a bare constructor is the untagged word (HEAP_086).
+                        -- The one field of a bare constructor is the untagged word.
                         if targetType == I1 || Types.isUnboxable targetType then
                             Intrinsics.unboxToType ctx2 subVar targetType
 
                         else
                             ( [], subVar, ctx2 )
 
-                    else if Ctx.nullableInfo ctx2 containerType /= Nothing then
-                        -- The field of a nullable value is the value itself (REP_CONSTANT_003).
+                    else if Ctx.nullableInfo "Patterns.generateMonoIndexOnHeap" ctx2 containerType /= Nothing then
+                        -- The field of a nullable value is the value itself.
                         if targetType == I1 || Types.isUnboxable targetType then
                             Intrinsics.unboxToType ctx2 subVar targetType
                                 |> (\( unboxOps, unboxedVar, ctxU ) -> ( unboxOps, unboxedVar, ctxU ))
@@ -872,8 +908,8 @@ generateMonoIndexOnHeap ctx targetType revAcc index containerKind resultType sub
 `subPath` reaches, at `targetType`.
 
 The field's slot and stored form come from `Types.computeRecordLayout` of the
-record's type, and the target must be the stored form (CGEN\_001, MONO\_029). A
-field missing from that layout crashes the compiler.
+record's type. The compiler crashes if the target is not the stored form, or if
+the field is missing from that layout.
 
 -}
 generateMonoFieldOnHeap : Ctx.Context -> MlirType -> List MlirOp -> Name.Name -> Mono.MonoPath -> ( List MlirOp, String, Ctx.Context )
@@ -914,8 +950,8 @@ generateMonoFieldOnHeap ctx targetType revAcc fieldName subPath =
         ( projectOp :: revAcc1, resultVar, ctx3 )
 
     else
-        -- A record field is read only by a destructuring `let`, at the ABI
-        -- type of the field's type, which is the type its slot stores.
+        -- No conversion, not even of a Bool to an `i1`: a slot stores the ABI
+        -- type of its field, and that is the type to ask for.
         layoutDisagreement "record field read at a type other than its stored type"
 
 
@@ -923,9 +959,8 @@ generateMonoFieldOnHeap ctx targetType revAcc fieldName subPath =
 that `subPath` reaches, at `targetType`.
 
 The field's stored form comes from the first registered shape for the
-container's type. Every unboxed wrapper type has a registered one-field shape
-(MONO\_026), so a container type with no shape, or whose shape has no fields,
-crashes the compile.
+container's type. A container type with no shape, or whose first shape has no
+fields, crashes the compiler, as does a tagged union.
 
 -}
 generateMonoUnboxOnHeap : Ctx.Context -> MlirType -> List MlirOp -> Mono.MonoPath -> ( List MlirOp, String, Ctx.Context )
@@ -934,9 +969,9 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
         containerType =
             Mono.getMonoPathType subPath
 
-        -- An unbox reads the field of a one-constructor type, which is never tagged (MONO_035).
+        -- An unbox reads the field of a one-constructor type, and a tagged union has at least two.
         _ =
-            if Ctx.isTagged ctx containerType then
+            if Ctx.isTagged "Patterns.generateMonoUnboxOnHeap" ctx containerType then
                 System.Crash.crash "generateMonoUnboxOnHeap: an unbox step on a tagged union (HEAP_086)"
 
             else
@@ -963,12 +998,12 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
                 _ ->
                     Nothing
 
-        -- The layout of the one-field constructor read (JVM_CGEN_009), from the
+        -- The layout of the one-field constructor read, from the
         -- same registered shape as `fieldInfo`.
         unboxKinds ctxP =
             Ops.projectionLayout ctxP
                 (\_ ->
-                    case Mono.layoutMapGet containerType ctxP.typeRegistry.ctorShapes of
+                    case Layouts.ctorShapes "Patterns.generateMonoUnboxOnHeap" containerType ctxP.layouts of
                         Just (shape :: _) ->
                             Types.ctorSlotKinds (Types.computeCtorLayout shape)
 
@@ -985,7 +1020,7 @@ generateMonoUnboxOnHeap ctx targetType revAcc subPath =
                     Ops.ecoProjectCustom ctxP rv 0 (unboxKinds ctxP) rt subVar
 
         fieldInfo =
-            case Mono.layoutMapGet containerType ctx1.typeRegistry.ctorShapes of
+            case Layouts.ctorShapes "Patterns.generateMonoUnboxOnHeap" containerType ctx1.layouts of
                 Just (shape :: _) ->
                     case (Types.computeCtorLayout shape).fields of
                         info :: _ ->
@@ -1040,9 +1075,9 @@ variable.
 A specialized polymorphic constructor such as `Done a` at `a = Int` can reach
 here with its path type still holding `a`, while the field is stored as an
 unboxed `i64`. Only a constructor-field index is resolved this way, from the
-shape registered for the container's own type (`lookupCtorFieldInfo`), and
-only to a field type with no type variable; in every other case the path's own
-type is returned.
+shape registered for the container's own type, and only to a field type with no
+type variable; otherwise the path's own type is returned. The compiler crashes
+if it needs that shape and there is none with the field.
 
 -}
 resolvePathResultType : Ctx.Context -> Mono.MonoPath -> Mono.MonoType
@@ -1078,12 +1113,9 @@ resolvePathResultType ctx path =
 {-| Returns the layout entry of field `fieldIndex` of constructor `ctorName`,
 from the shapes registered for `containerType` itself.
 
-The entry is the container's own answer even when its type still contains a
-type variable: such a field is boxed in every view of the value (MONO\_003,
-MONO\_029), so no other specialization of the union is consulted. Every
-custom type reaching code generation has its constructors' shapes registered
-(MONO\_013), so a container type with no shapes, or none with that field,
-crashes the compile.
+The shapes of other specializations of the union are not consulted, even when
+`containerType` still contains a type variable. A container type with no shapes,
+or none with that field, crashes the compiler.
 
 -}
 lookupCtorFieldInfo : Ctx.Context -> Mono.MonoType -> Name.Name -> Int -> Types.FieldInfo
@@ -1091,7 +1123,7 @@ lookupCtorFieldInfo ctx containerType ctorName fieldIndex =
     let
         shapes : List Mono.CtorShape
         shapes =
-            Mono.layoutMapGet containerType ctx.typeRegistry.ctorShapes
+            Layouts.ctorShapes "Patterns.lookupCtorFieldInfo" containerType ctx.layouts
                 |> Maybe.withDefault []
     in
     case ctorFieldFromShapes ctorName fieldIndex shapes of
@@ -1109,16 +1141,15 @@ lookupCtorFieldInfo ctx containerType ctorName fieldIndex =
 
 {-| Returns the slot kinds (`Types.ctorSlotKinds`) of constructor `ctorName`,
 from the first shape of that name registered for `containerType`, the shape
-`lookupCtorFieldInfo` reads a field of: the `layout` of a projection from it
-(JVM\_CGEN\_009). A container type with no such shape crashes the compile, as
-it does in `lookupCtorFieldInfo` (MONO\_013).
+`lookupCtorFieldInfo` reads a field of. They are the `layout` of a projection
+from it. A container type with no such shape crashes the compiler.
 -}
 lookupCtorSlotKinds : Ctx.Context -> Mono.MonoType -> Name.Name -> List Int
 lookupCtorSlotKinds ctx containerType ctorName =
     let
         shapes : List Mono.CtorShape
         shapes =
-            Mono.layoutMapGet containerType ctx.typeRegistry.ctorShapes
+            Layouts.ctorShapes "Patterns.lookupCtorSlotKinds" containerType ctx.layouts
                 |> Maybe.withDefault []
     in
     case List.filter (\shape -> shape.name == ctorName) shapes of
@@ -1130,8 +1161,8 @@ lookupCtorSlotKinds ctx containerType ctorName =
 
 
 {-| Returns the slot kinds of the tuple that `path` reaches, one per element
-by `Types.slotKindOf` of its type: the `layout` of a projection from it
-(JVM\_CGEN\_009). A path whose type is not a tuple crashes the compile.
+by `Types.slotKindOf` of its type: the `layout` of a projection from it. A path
+whose type is not a tuple crashes the compiler.
 -}
 pathTupleKinds : Mono.MonoPath -> List Int
 pathTupleKinds path =
@@ -1161,8 +1192,8 @@ ctorFieldFromShapes ctorName fieldIndex shapes =
             Nothing
 
 
-{-| Crashes the compile on a `MonoUnbox` step whose container type has no
-registered shape with a field (MONO\_026).
+{-| Crashes the compiler, for a `MonoUnbox` step whose container type has no
+registered shape with a field.
 -}
 unboxWithoutField : () -> a
 unboxWithoutField () =
@@ -1176,10 +1207,8 @@ fieldIsConcrete info =
     not (Mono.containsAnyMVar info.monoType)
 
 
-{-| Crashes the compile on a layout disagreement (MONO\_029): a path reads a
-value at a type other than the one the heap layout stores it as, boxed
-against unboxed. The two views come from different passes, so codegen cannot
-repair it. `what` names the read.
+{-| Crashes the compiler on a layout disagreement: a path reads a value at a type
+other than the one it is stored as. `what` names the read.
 -}
 layoutDisagreement : String -> a
 layoutDisagreement what =
@@ -1189,8 +1218,10 @@ layoutDisagreement what =
 {-| Returns the integer an `eco.case` alternative uses for the fan-out edge
 test `test`.
 
-A constructor test gives `ctorTagInt` of the constructor, an Int test its
-literal and a Char test its code point. A String test gives 0.
+A constructor test gives the constructor's tag: `CtorTag.constantTag` for
+`Maybe.Nothing`, `Basics.True` and `Basics.False`, and `CtorTag.effective` for any
+other. A dispatch on a tagged union uses `tagIndexOfTest` instead. An Int test
+gives its literal and a Char test its code point. A String test gives 0.
 
 -}
 testToTagInt : Test.FanTest -> Int
@@ -1224,11 +1255,10 @@ ctorTagInt home ctorName index =
         CtorTag.effective home ctorName index
 
 
-{-| Returns the code point of a Char pattern's text. The text is written by
-the parser (`Compiler.IR.Source.StringLiteral`): one character, or an escape
-such as `\n` or `\uXXXX`, where a code point above `0xFFFF` is a surrogate
-pair of two `\uXXXX` escapes. So it always denotes exactly one code point;
-any other text crashes the compiler.
+{-| Returns the code point of a Char pattern's text, which is in the escaped form
+of `Compiler.IR.Source.StringLiteral`: one character, or an escape such as `\n` or
+`\uXXXX`, or two `\uXXXX` escapes that make a surrogate pair. Text that does not
+denote exactly one code point crashes the compiler.
 -}
 decodeChrPatternCode : String -> Int
 decodeChrPatternCode c =

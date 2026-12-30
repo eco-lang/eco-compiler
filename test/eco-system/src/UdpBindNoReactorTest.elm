@@ -1,13 +1,16 @@
 module UdpBindNoReactorTest exposing (main)
 
-{-| SOCK-15 (plans/kernel-lib-bug-fixes.md, fix group 17): a UDP socket the reactor refused never reads.
+{-| A UDP bind must fail when the runtime has no event loop for sockets. If it succeeded, nothing
+would ever watch the socket and a `receive` on it would wait forever.
 
-`ECO_IOR_FAIL_INIT_FOR_TEST=1` (a test hook in system-kernel/src/eco-system/Core/IoReactor.cpp,
-debug/test builds only) makes the IoReactor singleton's construction fail as though the event
-loop could not be created, so `ok` stays false for the life of the process. The UDP bind
-(`udpBindBody`, Socket/Udp.cpp) checks `socketIoAvailable` and fails at once with ENOSYS ("bind
-failed: ..."), so the program exits 0. Before the fix the bind succeeded, the socket's handler was
-never watched, and a `receive` parked forever (the watchdog logged "receive parked" and exited 3).
+`ECO_IOR_FAIL_INIT_FOR_TEST=1` is a test hook of the native runtime's `IoReactor`
+(system-kernel/src/eco-system/Core/IoReactor.cpp), compiled only into builds with test hooks. It
+makes the reactor's construction fail as though the event loop could not be created, for the life
+of the process. The bind must then fail at once with ENOSYS, and the program exits with status 0.
+
+If the bind succeeds instead, the program logs that, sends itself a datagram and waits for it. A
+watchdog ends a wait of 2 seconds with "receive parked" and status 3.
+
 -}
 
 -- LINUX-ONLY: the reactor hook is POSIX-only (on Windows the UDP bind already fails with ENOTSUP)
@@ -27,6 +30,18 @@ import System
 import Task
 
 
+{-| The steps of the program.
+
+`Bound` is the answer to the bind; an `Err` is the expected one.
+
+`Received` is the text of the datagram the socket sent to itself, or why sending or receiving
+failed.
+
+`Watchdog` arrives 2 seconds after a bind that succeeded.
+
+`Exit` ends the program with its code, once the last line has been logged.
+
+-}
 type Msg
     = Bound (Result Socket.Error Udp.Socket)
     | Received (Result String String)

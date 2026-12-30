@@ -1,10 +1,15 @@
 module DomLayoutTest exposing (main)
 
-{-| `Html.Dom.fromNode` / `fromAttribute` see every `Node` and `Fact` shape
-that `Html`, `Html.Keyed`, `Html.map`, `Html.Attributes` and `VirtualDom.nodeNS`
-build (plans/elm-html-native-kernel.md P5, VDOM_001). Natively this pins the
-heap layout of the VirtualDom kernel to the `Html.Dom` declaration; on JS it
-pins the twin's calibration of VirtualDom's objects.
+{-| `Html.Dom.fromHtml` and `fromAttribute` show an opaque value as a `Node` or a `Fact`, and
+would show the wrong thing if they misread what the VirtualDom kernel builds. Natively the kernel's
+heap objects are read directly as those types, so their layout must match the declarations in
+`Html.Dom`; under JavaScript `Eco/Kernel/Dom.js` finds the fields of elm/virtual-dom's objects by
+probing.
+
+The fixtures give each constructor of `Node` and of `Fact` at least once, and a lazy node, which
+must appear as the node it computes. The last two facts must have had their unsafe names prefixed
+with `data-`. The functions in `Mapped` and the handlers in `Event` are not checked.
+
 -}
 
 -- BOXES: 0
@@ -38,11 +43,15 @@ import System
 import VirtualDom
 
 
+{-| The SVG namespace.
+-}
 svgNs : String
 svgNs =
     "http://www.w3.org/2000/svg"
 
 
+{-| The trees whose `Node` view is printed.
+-}
 nodes : List (Html ())
 nodes =
     [ Html.text "hello"
@@ -57,6 +66,8 @@ nodes =
     ]
 
 
+{-| The attributes whose `Fact` view is printed.
+-}
 facts : List (Html.Attribute ())
 facts =
     [ A.attribute "data-x" "y"
@@ -72,11 +83,15 @@ facts =
     ]
 
 
+{-| Returns the namespace, or `-` for an HTML element, which has none.
+-}
 maybeNs : Maybe String -> String
 maybeNs ns =
     Maybe.withDefault "-" ns
 
 
+{-| Returns a node as text, with its children, but with only the number of its facts.
+-}
 describe : Node -> String
 describe node =
     case node of
@@ -102,6 +117,8 @@ describe node =
             "Mapped (" ++ describe inner ++ ")"
 
 
+{-| Returns a fact as text. For an event that is its name alone.
+-}
 describeFact : Fact -> String
 describeFact fact =
     case fact of
@@ -121,6 +138,8 @@ describeFact fact =
             "Event " ++ name
 
 
+{-| Returns `items` in square brackets, separated by commas.
+-}
 list : List String -> String
 list items =
     "[" ++ String.join ", " items ++ "]"

@@ -856,3 +856,10 @@ call `installExitStatistics` and for a program that calls `exit`, which no scope
 
 MAPPING.md's row of other `std::atexit` handlers now names the three. No atomic step, lock, shared location of a
 modelled protocol or memory order changes; no model was re-run. **Verdict: no model change needed.**
+
+## 2026-12-24: comments rewritten — census Allocator.hpp `0fbe5d0215e1`
+
+Change: only comments in `runtime/src/allocator/Allocator.hpp` changed; with comments removed, the file is
+identical to the version pinned before, checked by script. The census had counted two lines of an old block
+comment that mention a mutex; that comment has been rewritten. No atomic step, lock, shared location or
+memory order is added, removed or reordered. **Verdict: no model change needed.**

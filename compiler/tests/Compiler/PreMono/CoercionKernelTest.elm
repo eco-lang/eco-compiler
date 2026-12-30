@@ -1,21 +1,39 @@
 module Compiler.PreMono.CoercionKernelTest exposing (suite)
 
-{-| Tests for coercion kernels (plans/eco-0.3.0-elm-exp-issue-fixes.md F5,
-option (c) of D2; MONO\_037's exception): a kernel whose first argument already
-is the Elm closure it stands for, `HtmlAsJson.taggerFunction : Tagger -> a ->
-msg`, applied to that one argument, is not eta-expanded by
-`Compiler.PreMono.TypedKernelValues`, and code generation lowers the call to the
-argument itself. A saturated call stays a call of the two-argument kernel.
+{-| Tests for _coercion kernels_: kernels whose first argument already is the
+Elm function that a call with that argument alone stands for. The one these tests
+use is `HtmlAsJson.taggerFunction : Tagger -> (a -> msg)`.
 
-The fixture is `Test.Html.Internal.Inert`'s event decoding from
+`Compiler.PreMono.TypedKernelValues` can turn a polymorphic kernel called with too
+few arguments into a lambda (_eta-expansion_). Expanded, `taggerFunction tagger`
+would be `\_kv -> taggerFunction tagger _kv`, whose parameter has the type `a` has
+at that place. Nothing ties that type to the tagger's own parameter: it can be
+undetermined, or wrong, and the generated code would then call the kernel with an
+`Int` message boxed. So the call must be left alone, and code generation must
+use the argument itself as its value.
+
+The main fixture is the event decoding of `Test.Html.Internal.Inert` in
 elm-explorations/test, cut down as in
-`Compiler.Monomorphize.KernelFreeTypeVariableTest`, used at an unresolved number
-message (`Int` after `Prune`) and at a custom type.
+`Compiler.Monomorphize.KernelFreeTypeVariableTest`. It is used at the message `42`,
+a `number` that becomes an `Int` only at the end of monomorphization, and at a
+message of a custom type. Two smaller fixtures use the kernel as a function value
+and with both arguments.
 
-Before the fix the one-argument call became the lambda
-`\_kv -> taggerFunction tagger _kv` (one partial rewritten), whose parameter is
-`taggedEventDecoder`'s erased or wrongly static `a`, and the generated code
-called `Elm_Kernel_HtmlAsJson_taggerFunction` with the message boxed.
+What the tests establish:
+
+  - `KernelAbi.isCoercionKernel` holds for `HtmlAsJson.taggerFunction`, and not for
+    `HtmlAsJson.eventHandler` or `Json.succeed`.
+  - `TypedKernelValues` makes no lambda in the main fixture, and one where the
+    kernel is a function value.
+  - The MLIR of the main fixture does not mention the kernel's symbol, under the
+    solver engine, the substitution engine, and `EngineDiff`, which runs both and
+    fails when `Compiler.Monomorphize.Diff` finds a difference.
+  - With both arguments, the MLIR has a call of the kernel and no closure over it,
+    under the solver and the substitution engine.
+
+Among what is not tested: the number of operands of that call, and what a compiled
+program does. `test/elm-explorations/src/TestHtmlEventMixedMsgTest.elm` and
+`TestHtmlEventPrimitiveMsgTest.elm` beside it run the library's own code.
 
 -}
 
@@ -30,6 +48,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "coercion kernels (MONO_037 exception, F5)"
@@ -62,8 +82,9 @@ suite =
 -- ====== HELPERS ======
 
 
-{-| The production configuration (without the representation passes, as the
-other fixture tests run it) under `engine`.
+{-| Returns the production configuration with `engine` as its engine and without the
+representation passes, as `Compiler.Monomorphize.KernelFreeTypeVariableTest` runs
+this fixture.
 -}
 withEngine : Config.MonoEngine -> Config.EcoConfig
 withEngine engine =
@@ -77,6 +98,10 @@ withEngine engine =
     { d | mono = { mono | engine = engine } }
 
 
+{-| Parses `source` and applies `run` to the module. It is parsed as part of
+elm/core because a reference to an `Elm.Kernel` module needs a package that
+`Pkg.isKernel` accepts.
+-}
 onFixture : String -> (Src.Module -> Result String a) -> Result String a
 onFixture source run =
     case Parse.fromByteString (Parse.Package Pkg.core) source of
@@ -87,6 +112,10 @@ onFixture source run =
             Err "fixture failed to parse"
 
 
+{-| Checks the metrics of `TypedKernelValues.run` on `source`: `values` counts the
+kernels used as function values that became lambdas, and `partials` the calls with
+too few arguments that did. No other pre-monomorphization pass runs first.
+-}
 expectKernelMetrics : String -> TypedKernelValues.Metrics -> Expectation
 expectKernelMetrics source expected =
     case Pipeline.runToAssigned |> onFixture source of
@@ -101,13 +130,15 @@ expectKernelMetrics source expected =
             metrics |> Expect.equal expected
 
 
+{-| The C++ symbol of `Elm.Kernel.HtmlAsJson.taggerFunction`.
+-}
 kernelSymbol : String
 kernelSymbol =
     "Elm_Kernel_HtmlAsJson_taggerFunction"
 
 
-{-| Every mention of the kernel's symbol in the MLIR (a declaration, a call, a
-closure over it).
+{-| Checks how many times the MLIR text mentions the kernel's symbol, whether in a
+declaration, a call or a closure over it.
 -}
 expectKernelSymbolCount : Int -> Result String { a | mlirOutput : String } -> Expectation
 expectKernelSymbolCount expected result =
@@ -120,7 +151,8 @@ expectKernelSymbolCount expected result =
                 |> Expect.equal expected
 
 
-{-| The kernel is called with two operands and never made a closure.
+{-| Checks that the MLIR text has at least one call of the kernel and no closure made
+from it. The number of operands is not checked.
 -}
 expectSaturatedKernelCall : Result String { a | mlirOutput : String } -> Expectation
 expectSaturatedKernelCall result =
@@ -145,6 +177,9 @@ expectSaturatedKernelCall result =
 -- ====== FIXTURES ======
 
 
+{-| The start of each fixture: its imports and types, and `expect`, which ties a message
+to the message type of a handler.
+-}
 fixtureHeader : String
 fixtureHeader =
     """module Test exposing (..)
@@ -180,7 +215,7 @@ expect _ _ =
 """
 
 
-{-| Inert's `taggerFunction`, whose body applies the kernel to its one argument,
+{-| `Inert`'s `taggerFunction`, whose body applies the kernel to its one argument,
 and `taggedEventDecoder`, which uses it in both of its tagger cases.
 -}
 fixture : String
@@ -225,8 +260,9 @@ testValue =
 """
 
 
-{-| The kernel used as a function value, not applied, at a type with type
-variables: an ordinary eta-expanded lambda around the saturated call.
+{-| The kernel passed to `List.map` as a function value, at a type with type
+variables. No argument is there to stand for the result, so it is eta-expanded like
+another kernel, into a lambda around the call with both arguments.
 -}
 valueUseFixture : String
 valueUseFixture =
@@ -243,8 +279,8 @@ testValue =
 """
 
 
-{-| The kernel applied to the tagger and a message: the kernel applies the
-tagger.
+{-| The kernel called with a tagger and a message. Here the kernel has work to do: it
+applies the tagger to the message.
 -}
 saturatedFixture : String
 saturatedFixture =

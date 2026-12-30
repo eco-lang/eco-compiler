@@ -12,10 +12,10 @@ module holds them in pure Elm so that they can be tested without one.
 A WebSocket connection begins as an HTTP request. Over HTTP/1.1 the client sends a `GET` with
 `Upgrade: websocket`, a `Sec-WebSocket-Key` and `Sec-WebSocket-Version: 13`, and a server that
 agrees answers with status 101 and a `Sec-WebSocket-Accept` value made from the key. Over HTTP/2
-(RFC 8441) the request is a `CONNECT` and the answer a 2xx status; `Upgrade`, `Connection`, the
-key and the accept value play no part. In both, the client may list the subprotocols it can
-speak and offer extensions, and the server picks at most one subprotocol and answers the
-extensions it takes up.
+the request is a `CONNECT` and the answer a 2xx status; `Upgrade`, `Connection`, the key and the
+accept value play no part. The key and the accept value are not made here; they are passed in.
+In both, the client may list the subprotocols it can speak and offer extensions, and the server
+picks at most one subprotocol and answers the extensions it takes up.
 
 The module has four parts, in this order.
 
@@ -28,10 +28,10 @@ The module has four parts, in this order.
     side: the check of a request, and the headers of the answer that accepts it. Both builders
     refuse a malformed or reserved header among those their caller supplies.
   - Extensions: the `Sec-WebSocket-Extensions` grammar, which `parseExtensions` reads, and the
-    negotiation of permessage-deflate (RFC 7692), the one extension this module knows.
+    negotiation of permessage-deflate, the one extension this module knows.
 
-permessage-deflate compresses each message with DEFLATE, and each end compresses what it sends
-with its own compressor. Four terms describe how the ends agree on it.
+permessage-deflate compresses messages with DEFLATE, and each end compresses what it sends with
+its own compressor. Four terms describe how the ends agree on it.
 
 An _offer_ is a `permessage-deflate` element in a client's `Sec-WebSocket-Extensions` header;
 `clientOffer` writes one, and a client may send several. A _policy_ is what a server is willing
@@ -41,8 +41,8 @@ settings agreed as a `Negotiated`.
 
 _Context takeover_ is a compressor keeping what it has seen from one message to the next, so that
 a message can refer back into earlier ones. The `server_no_context_takeover` and
-`client_no_context_takeover` parameters turn it off for one end, which then compresses every
-message on its own.
+`client_no_context_takeover` parameters turn it off for one end, which then compresses its
+messages independently of one another.
 
 _Window bits_ is the size of a compressor's window, the distance back it may refer, as a power of
 two: from 8 (256 bytes) to 15 (32 KiB). The `server_max_window_bits` and `client_max_window_bits`
@@ -91,13 +91,13 @@ wrong with it.
 
 The scheme is matched without regard to case. Every character after it must be printable ASCII
 other than space. A fragment (`#`) or user information (an `@` before the path or query) is an
-error, and so is any other scheme.
+error, and so is any other scheme or none.
 
 The host is one of three things. An IPv6 address must be in brackets, and may carry a scope
-written `%25`, as in `ws://[fe80::1%25eth0]/` (RFC 6874); a bare `%` is accepted too. Brackets
-around anything but an IPv6 address are an error, and so is unbracketed text with more than one
-`:`. Unbracketed text that `Socket.Address.fromString` reads as an address is an IPv4 `Literal`.
-Anything else is a `Name`, and may hold only ASCII letters and digits, `%` and
+written `%25`, as in `ws://[fe80::1%25eth0]/`; a bare `%` is accepted too. Brackets around
+anything but an IPv6 address are an error, and so is unbracketed text with more than one `:`.
+Unbracketed text that `Socket.Address.fromString` reads as an address is an IPv4 `Literal`.
+Other text is a `Name`; it must not be empty, and may hold only ASCII letters and digits, `%` and
 `-._~!$&'()*+,;=`. A port after a `:` is 1 to 5 digits with a value from 0 to 65535; a `:` with
 no digits after it means the default port.
 
@@ -164,9 +164,8 @@ firstIndex needles text =
         |> List.minimum
 
 
-{-| Tells whether `parseUrl` accepts a character in a URL: printable ASCII other than space,
-from `!` to `~`. This admits some characters that a URL should percent-encode, such as `"`, `<`
-and `{`.
+{-| Tells whether a character is printable ASCII other than space, from `!` to `~`. This admits
+some characters that a URL should percent-encode, such as `"`, `<` and `{`.
 -}
 isUrlChar : Char -> Bool
 isUrlChar c =
@@ -383,7 +382,7 @@ headerValues name headers =
         |> List.map Tuple.second
 
 
-{-| Tells whether text is an HTTP token (RFC 9110): one or more ASCII letters, digits, or
+{-| Tells whether text is an HTTP token: one or more ASCII letters, digits, or
 characters from `` !#$%&'*+-.^_`|~ ``.
 -}
 isToken : String -> Bool
@@ -650,7 +649,7 @@ checkRequest r =
 
 
 {-| Tells whether an HTTP version written as `major.minor`, such as `"1.1"`, is 1.1 or later.
-Text of any other shape, such as `"2"`, is not.
+Text without exactly one `.`, such as `"2"`, is not.
 -}
 atLeastHttp11 : String -> Bool
 atLeastHttp11 version =
@@ -750,12 +749,12 @@ A value is a comma-separated list of extensions. An extension is a token, its na
 any number of parameters, each written `;` and a token, optionally followed by `=` and a value,
 which is a token or a quoted string. Spaces and tabs are allowed between any two of these parts,
 including on either side of `=`. Empty list elements are skipped, so an empty value, or no
-header at all, gives no extensions, where RFC 6455 requires at least one.
+header at all, gives an empty list.
 
-A quoted string may not hold a control character other than tab, nor run on from one occurrence
-of the header into the next. Its backslash escapes are removed, and what remains must be a
-token. Extension and parameter names are lower-cased; values keep their case. Repeated or
-unknown parameters are not checked here.
+What a quoted string holds, once its backslash escapes are removed, must be a token, and the
+string may not run on from one occurrence of the header into the next. Extension and parameter
+names are lower-cased; values keep their case. Repeated or unknown parameters are not checked
+here.
 
 -}
 parseExtensions : List String -> Maybe (List Extension)
@@ -944,12 +943,13 @@ combine list =
 
 
 {-| The permessage-deflate settings the two ends have agreed on: for each end's compressor,
-whether it takes over context from one message to the next, and how large its window may be.
+whether it may take over context from one message to the next, and how large its window may be.
 
-`serverNoContextTakeover` and `clientNoContextTakeover` are `True` when that end compresses every
-message on its own. `serverMaxWindowBits` and `clientMaxWindowBits` are the largest window that
-end compresses with, as window bits. Every value this module produces is from 8 to 15, but a field
-is a plain `Int` and the compiler accepts any.
+`serverNoContextTakeover` and `clientNoContextTakeover` are `True` when that end compresses its
+messages independently of one another. `serverMaxWindowBits` and `clientMaxWindowBits` limit, in
+window bits, how far back what that end sends may refer. The window its compressor is set to can
+differ. Every value this module produces is from 8 to 15, but a field is a plain `Int` and the
+compiler accepts any.
 
 The same record is declared as `WebSocket.Negotiated` and as `WebSocket.Internal.Negotiated`.
 The three are interchangeable only because record aliases are structural, so they must be kept
@@ -966,12 +966,12 @@ type alias Negotiated =
 
 {-| What a client asks for in its permessage-deflate offer. Any record with these fields will do.
 
-`contextTakeover = False` asks for both ends to compress every message on its own.
-`serverMaxWindowBits` is `Just n` to ask the server to compress with at most `n` window bits.
-`clientMaxWindowBits` is `Nothing` to leave that parameter out, `Just Nothing` to send it without
-a value, and `Just (Just n)` to send `n`, the largest window the client compresses with; the
-server may answer with a limit for the client's window only when the parameter is sent. Window
-sizes outside 8 to 15 are clamped into that range.
+`contextTakeover = False` asks for both ends to compress their messages independently of one
+another. `serverMaxWindowBits` is `Just n` to ask the server to keep to a window of at most `n`
+window bits. `clientMaxWindowBits` is `Nothing` to leave that parameter out, `Just Nothing` to
+send it without a value, and `Just (Just n)` to send `n` as the limit of the client's own
+window; the server may answer with a limit for the client's window only when the parameter is
+sent. Window sizes outside 8 to 15 are clamped into that range.
 
 -}
 type alias ClientOffer r =
@@ -985,9 +985,9 @@ type alias ClientOffer r =
 {-| What a server is willing to agree to when it answers a permessage-deflate offer. Any record
 with these fields will do.
 
-`maxWindowBits` is the largest window the server compresses with, clamped to 8 to 15.
-`contextTakeover = False` makes the server answer that both ends compress every message on its
-own, whatever the offer asked.
+`maxWindowBits` is the largest window the server agrees to for what it sends, clamped to 8 to 15.
+`contextTakeover = False` makes the server answer that both ends compress their messages
+independently of one another, whatever the offer asked.
 
 -}
 type alias ServerPolicy r =
@@ -1131,10 +1131,9 @@ error.
 
 In the settings, the server's end takes over context unless the answer says
 `server_no_context_takeover`, and its window is the answer's `server_max_window_bits`, or 15. The
-client's end compresses every message on its own when the answer says
-`client_no_context_takeover` or the offer had `contextTakeover = False`, and its window is the
-offer's own value (clamped to 8 to 15, or 15 when the offer gave none), or the answer's
-`client_max_window_bits` when that is smaller.
+client's end does not take over context when the answer says `client_no_context_takeover` or the
+offer had `contextTakeover = False`, and its window is the offer's own value (clamped to 8 to 15,
+or 15 when the offer gave none), or the answer's `client_max_window_bits` when that is smaller.
 
 -}
 negotiateClient : Maybe (ClientOffer r) -> List Extension -> Result String (Maybe Negotiated)

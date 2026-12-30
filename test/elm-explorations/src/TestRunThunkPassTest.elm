@@ -1,8 +1,9 @@
 module TestRunThunkPassTest exposing (main)
 
-{-| Passing tests run through `Test.Runner` and the `Elm.Kernel.Test.runThunk`
-kernel (plans/eco-0.3.0-elm-explorations-05-test-kernels.md, step 5): each
-runner's expectations are all passes.
+{-| A passing test must be reported as passing when `Test.Runner` runs it through the kernel
+`Elm.Kernel.Test.runThunk`. Each test here passes, and the program checks that its runner returns
+one expectation, a pass. The tests compare primitives, a record, custom type values and a list, and
+two of them are in a nested `describe`, whose name must appear in the label.
 -}
 
 -- CHECK: pass / int: ["pass"]
@@ -20,11 +21,15 @@ import Test exposing (Test, describe, test)
 import TestRunnerHelp
 
 
+{-| A custom type with a Float and an Int payload, for values to compare.
+-}
 type Shape
     = Circle Float
     | Square Int
 
 
+{-| The passing tests.
+-}
 suite : Test
 suite =
     describe "pass"

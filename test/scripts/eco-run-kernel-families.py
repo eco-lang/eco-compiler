@@ -28,7 +28,7 @@ import sys
 # test/aot_e2e_main.cpp, aot_test_packages(): same order.
 PACKAGES = [
     "elm", "elm-bytes", "eco-kernel", "eco-system", "elm-core", "elm-html", "elm-http",
-    "elm-json", "elm-parser", "elm-regex", "elm-time", "elm-url", "elm-conformance", "eco-divergence",
+    "elm-json", "elm-parser", "elm-random", "elm-regex", "elm-time", "elm-url", "elm-conformance", "eco-divergence",
     "eco-mlir", "eco-elm", "eco-elm-bytes", "eco-elm-core", "eco-elm-json", "eco-elm-regex",
     "eco-elm-conformance", "elm-explorations", "eco-elm-explorations",
 ]

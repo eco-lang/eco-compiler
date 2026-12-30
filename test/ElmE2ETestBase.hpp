@@ -1,5 +1,48 @@
 #pragma once
 
+// The compiler, the back end, the runtime and the kernels each have tests of their own. Those do not show that an Elm
+// program, compiled by the one and run by the others, does what it should. The end-to-end suites do, and this header
+// is their machinery. A suite names a directory of Elm programs through `buildTestSuite`, and everything else happens
+// here: finding the programs, compiling them to MLIR, running each one through the JIT, and checking what it did.
+//
+// The fixture of a suite is the directory `<BUILD_DIR>/test/<dirName>`, in the build tree. Each file directly in its
+// `src` that declares a top-level `main`, or has a `-- COMPILE-ERROR:` line, is one test. What the test expects is
+// written in the file, as directives: comment lines such as `-- CHECK: <text>`. `CheckPatterns.hpp` parses them and
+// says what each one means, except for `-- FLAGS:`, which `extractFlagsDirective` below reads. The compiled programs
+// are kept in the fixture directory, in `eco-stuff/mlir`, and used again until the test's own file is newer
+// (`needsRecompile`).
+//
+// The process that runs the suites, the parent, compiles the programs and then spawns a new process, the child, for
+// each. A program that crashes or hangs therefore fails one test. The child is the test binary itself, started in a
+// mode in which it calls `runElmChild`. It discards any heap the process has, runs one program, and reports through a
+// file that both processes see as an `ElmSharedTestResult`.
+//
+// What makes a test pass depends on its kind:
+//
+// - A test with a `-- COMPILE-ERROR:` line is only compiled. The compiler must refuse it, and what the compiler prints
+//   must match the CHECK lines, of which there must be at least one.
+// - A test in *test mode*, the usual one, must run to the end of `main`. The child matches the CHECK lines against the
+//   output that the runtime printed for the program, such as the text of `Debug.log`. A program that ends its process
+//   itself, by `std::exit` for example, fails.
+// - A test in *process mode* is one in a suite made with `checkProcessOutput`, or one with a well-formed `-- EXIT:`
+//   line. The program may end its process with `std::exit`. The parent matches the CHECK lines against the start of
+//   that same output, as much as `ElmSharedTestResult::output` holds, followed by everything the process wrote to
+//   stdout and stderr, and compares the exit status with that of the EXIT line, or with 0 if there is none.
+// - In both modes the child matches the CHECK-MLIR lines, where `mlirChecksApply`, against the text of the compiled
+//   MLIR before it runs the program.
+// - A test that `-- JS-ONLY:` or, on another system, `-- LINUX-ONLY:` excludes is listed as skipped, and counts as
+//   neither a pass nor a failure.
+// - A `-- BOXES:` line limits how many Ints, Floats and Chars the child may put in heap objects of their own. In a
+//   build with `ECO_FORBID_PRIMITIVE_BOXES`, which is the default, the first such object aborts the child instead,
+//   whatever the limit, and `-- XFAIL-BOXES:` does not excuse that.
+// - An `-- XFAIL-NATIVE:` line turns a failed run into a pass, a crash or a timeout included, and a successful run into
+//   a failure. `runMlirTestsParallel` lists the failures it does not excuse, and a test that does not compile still
+//   fails. `-- XFAIL-BOXES:` does the same for the BOXES limit alone.
+//
+// Among what is not tested: the order of the output, except where a CHECK-SAME or CHECK-NEXT line ties a match to the
+// one before it; the exit code of a program in test mode; the output of a program with neither CHECK lines nor an
+// `Expected output:` text; and anything at all on Windows, where `buildTestSuite` makes suites with no tests.
+
 #include "CheckPatterns.hpp"
 #include "ChildStdin.hpp"
 #include "TestPort.hpp"
@@ -16,7 +59,8 @@
 #include "support/EcoJsonDriver.hpp"
 #include "support/DirectHarness.hpp"
 
-// test/support/NoCfiThunk.cpp
+/// Subscribes a host function to the outgoing port `directNoCfiOut`. On Linux x86-64 the function's frame has no unwind
+/// information, so that a stack walk cannot unwind through it. Defined in `test/support/NoCfiThunk.cpp`.
 void ecoTestInstallNoCfiHost();
 #include <eco/eco_embed.hpp>
 
@@ -51,8 +95,8 @@ void ecoTestInstallNoCfiHost();
 
 namespace ElmE2EBase {
 
-// How many bytes of a failing test's output its failure message shows: ECO_TEST_OUTPUT_LIMIT when set
-// to a positive number, else 500.
+/// Returns how many bytes of a program's output the message of a failed CHECK or exit status check shows:
+/// `ECO_TEST_OUTPUT_LIMIT` if that is set to a positive number, otherwise 500. The variable is read once.
 inline size_t e2eOutputLimit() {
     static const size_t limit = [] {
         const char* env = std::getenv("ECO_TEST_OUTPUT_LIMIT");
@@ -65,18 +109,19 @@ inline size_t e2eOutputLimit() {
     return limit;
 }
 
-// Test-harness flags for stress-elm programs (`Program StressFlags ...`).
-// Serialized to JSON and decoded by the program's compiler-generated flags
-// decoder — PlatformRuntime has no knowledge of this shape (Phase 5,
-// plans/native-ports-and-embedding.md).
+/// The flags given to the programs of the stress suite, which take a record with these fields as their flags.
+///
+/// The programs decide what most of the fields mean. This header uses two of them: it adds `timeoutMs` to the time a
+/// child may run, and sets `startMs` when a suite is run.
 struct StressFlags {
     int64_t numLoops = 0;
     int64_t maxSize = 0;
-    int64_t timeoutMs = 0;
+    int64_t timeoutMs = 0;  ///< In milliseconds.
     int64_t seed = 0;
-    int64_t startMs = 0;
+    int64_t startMs = 0;    ///< The time the programs were started, in milliseconds since the Unix epoch.
     bool    verbose = false;
 
+    /// Returns the flags as a JSON object with one field for each member, under the member's name.
     std::string toJson() const {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -93,33 +138,45 @@ struct StressFlags {
 };
 
 // ============================================================================
-// Parallel Compilation Constants
+// Limits
 // ============================================================================
 
+/// Returns how many compiler processes may run at once: the number of hardware threads, or 4 if that is not known.
 inline size_t getMaxParallelCompilations() {
     unsigned int cores = std::thread::hardware_concurrency();
     return cores > 0 ? static_cast<size_t>(cores) : 4;
 }
 
 // ============================================================================
-// Elm-Specific Shared Memory Extension
+// What a child reports to its parent
 // ============================================================================
 
+/// What a child process reports about the program it ran.
+///
+/// The parent makes a file of this size filled with zeros. The child maps it and writes to it directly, so what it
+/// wrote before a crash is kept. The parent reads the record once the child has ended, as raw bytes, so every member
+/// must be trivially copyable.
+///
+/// The statistics are a selection of the members of `Elm::GCStats`, under the same names. They are zero in a build
+/// without GC statistics, and if the process ended before the child could copy them, as when the program calls
+/// `std::exit`.
 struct ElmSharedTestResult {
+    /// Whether the child got to its verdict, which is `passed`. False if the process ended early, also when a program
+    /// in process mode ended it on purpose.
     bool completed;
-    bool passed;
-    char error[4096];
-    char output[8192];
+    bool passed;            ///< In process mode, only that the program ran; the parent does the checks.
+    char error[4096];       ///< Why `passed` is false, cut to fit. Ends with a null character.
+    char output[8192];      ///< What the program printed through the runtime, cut to fit. Ends with a null character.
 
-    // checkProcessOutput suites only (plans/eco-system-library.md Phase 1
-    // step 8b). Written by the child when the Elm program ends, either
-    // normally (eco_main returned; code = eco_get_exit_code()) or through
-    // std::exit (atexit hook; the parent's WEXITSTATUS is authoritative).
-    // `output` then holds the program's eco-thread output (Debug.log etc.).
+    // The end of the program, in process mode only. `output` belongs to this group.
+
+    /// Whether the program ended, either by returning from `main` or by calling `std::exit`. Until it is true, the rest
+    /// of the group is not filled in.
     bool programExited;
-    int  programExitCode;
-    bool outputTruncated;
+    int  programExitCode;   ///< The code the runtime recorded. The parent checks the process's exit status instead.
+    bool outputTruncated;   ///< Whether `output` was cut.
 
+    // Counts, sizes and times of the collections and allocations.
     uint64_t objects_allocated;
     uint64_t bytes_allocated;
     uint64_t minor_gc_count;
@@ -144,12 +201,8 @@ struct ElmSharedTestResult {
     uint64_t nursery_alloc_size_histogram[Elm::GCStats::NURSERY_ALLOC_BUCKETS];
     uint64_t oldgen_alloc_size_histogram[Elm::GCStats::OLDGEN_ALLOC_BUCKETS];
 
-    // Old-gen page residency histogram. Cumulative across every major-GC
-    // end snapshot in the child process; the parent merges it into the
-    // run-wide accumulator so the final printout shows residency totals
-    // for the entire test run. The garbage/free byte arrays carry the
-    // four-way breakdown (live / free / garbage / unallocated-tail)
-    // sampled before transitionToSweeping clears free lists.
+    // How full the blocks of the old generation were, summed over the snapshots that the child's major collections
+    // took. The bytes of a block are divided into live, garbage and free ones.
     uint64_t residency_pages[Elm::GCStats::RESIDENCY_BUCKETS];
     uint64_t residency_page_bytes[Elm::GCStats::RESIDENCY_BUCKETS];
     uint64_t residency_live_bytes[Elm::GCStats::RESIDENCY_BUCKETS];
@@ -161,33 +214,36 @@ struct ElmSharedTestResult {
     uint64_t residency_pinned_garbage_bytes;
     uint64_t residency_pinned_free_bytes;
     uint64_t residency_snapshots;
-    Elm::IncrMarkStats im;   // threaded-gc-05a (POD)
-    Elm::ParMarkStats pm;    // threaded-gc-05b (POD)
-    Elm::ConcMarkStats cm;   // threaded-gc-05c (POD)
-    Elm::ParMinorStats pmin; // threaded-gc-06 (POD)
-    Elm::RegionTenureCounters rg;   // threaded-gc-07 (POD)
+    Elm::IncrMarkStats im;    ///< Incremental marking.
+    Elm::ParMarkStats pm;     ///< Parallel marking.
+    Elm::ConcMarkStats cm;    ///< Concurrent marking.
+    Elm::ParMinorStats pmin;  ///< Parallel minor collections.
+    Elm::RegionTenureCounters rg;  ///< Tenuring out of the region nursery, without the samples `Elm::GCStats` also has.
 
-    // Free-list size-class histogram. Cells parked on each per-class
-    // free list at major-GC end, plus the aggregate `free_large_blocks_`
-    // count/bytes; the parent merges these so the printout shows the
-    // shape of unused old-gen bytes across the whole run.
+    // The free memory of the old generation by size class, summed over the same kind of snapshots. Whole free blocks,
+    // which have no size class, are counted separately.
     uint64_t freelist_cells_by_class[Elm::GCStats::FREELIST_CLASS_BUCKETS];
     uint64_t freelist_bytes_by_class[Elm::GCStats::FREELIST_CLASS_BUCKETS];
     uint64_t freelist_large_block_count;
     uint64_t freelist_large_block_bytes;
     uint64_t freelist_snapshots;
 
-    // The box census's counters (`-- BOXES:`, plans/primitive-boxing-elimination.md step 0): Int, Float, Char.
-    // Written by the child when the census is on (ECO_BOX_CENSUS_OUT in its environment).
+    // The box census: how many Ints, Floats and Chars, in that order, the child put in heap objects of their own.
+
+    /// Whether `boxes` was filled in, which needs the census to be on in the child (`ECO_BOX_CENSUS_OUT`).
     bool boxesRecorded;
     uint64_t boxes[3];
 };
 
+/// Returns the GC statistics of the children whose reports have been added so far, over all suites in this process. The
+/// reference is valid for the rest of the process. Nothing here is synchronised.
 inline Elm::GCStats& getAccumulatedStats() {
     static Elm::GCStats accumulated;
     return accumulated;
 }
 
+/// Copies the GC statistics of this process's heaps, those already destroyed included, to `shared`. Does nothing in a
+/// build without GC statistics. `shared` must not be null.
 inline void copyStatsToShared(ElmSharedTestResult* shared) {
 #if ENABLE_GC_STATS
     Elm::GCStats stats = Elm::Allocator::instance().getCombinedStats();
@@ -250,6 +306,8 @@ inline void copyStatsToShared(ElmSharedTestResult* shared) {
 #endif
 }
 
+/// Adds the GC statistics in `shared`, which must not be null, to `getAccumulatedStats()`. Members of `Elm::GCStats`
+/// that the record does not have are not added.
 inline void accumulateFromShared(const ElmSharedTestResult* shared) {
     Elm::GCStats childStats;
     childStats.objects_allocated = shared->objects_allocated;
@@ -316,6 +374,10 @@ inline void accumulateFromShared(const ElmSharedTestResult* shared) {
 // Helper Functions
 // ============================================================================
 
+/// Runs `cmd` in a shell and returns its exit code and output. Blocks until it has ended.
+///
+/// The output is what it wrote to stdout, together with the stderr of the last command in `cmd`. Except on Windows, the
+/// exit code is -1 if the shell was ended by a signal. Throws `std::runtime_error` if the shell cannot be started.
 inline std::pair<int, std::string> executeCommand(const std::string& cmd) {
     std::array<char, 4096> buffer;
     std::string result;
@@ -351,6 +413,7 @@ inline std::pair<int, std::string> executeCommand(const std::string& cmd) {
     return {exitCode, result};
 }
 
+/// Returns the contents of the file at `path`. Throws `std::runtime_error` if it cannot be opened.
 inline std::string readFile(const std::string& path) {
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -361,6 +424,7 @@ inline std::string readFile(const std::string& path) {
     return buffer.str();
 }
 
+/// Prints the lines of the compiler output `output` that start with `Registry:`, indented, and drops the rest.
 inline void printCompilerDiagnostics(const std::string& output) {
     std::istringstream stream(output);
     std::string line;
@@ -371,10 +435,11 @@ inline void printCompilerDiagnostics(const std::string& output) {
     }
 }
 
-// Gate A runs the JIT E2E suite through Stage 1's compiler:
-// `compiler/bin/index.js` loads `guida.js` (the stock-Elm-compiled eco
-// compiler, with eco's JS kernels linked in by
-// compiler/scripts/post-process-stock-elm.js), so no Stage 2+ build is needed.
+/// Returns the absolute path of `compiler/bin/index.js`, the script that runs the Stage 1 compiler under node.
+///
+/// Stage 1 is the eco compiler compiled to JavaScript by the stock Elm compiler, so these suites need no eco compiler
+/// that eco itself has built. The script is looked for relative to the working directory and the two directories above
+/// it. If it is in none of them, the result is a fixed path under `/work`, which may not exist.
 inline std::string getGuidaPath() {
     std::vector<std::string> candidates = {
         "compiler/bin/index.js",
@@ -391,8 +456,9 @@ inline std::string getGuidaPath() {
     return "/work/compiler/bin/index.js";
 }
 
-// index.js loads `guida.js` from GUIDA_JS_PATH, or else from the `build/` preset's tree. Point it at
-// this build tree's Stage 1 output, so a runner built in another directory tests its own compiler.
+/// Returns the shell assignment, with a space after it, that makes `compiler/bin/index.js` load the compiler built in
+/// this build tree. Without it the script could load the one in the `build` directory of the source tree, so a test
+/// binary built elsewhere could test another compiler. Empty if `BUILD_DIR` was not defined for the build.
 inline std::string getGuidaEnv() {
 #ifdef BUILD_DIR
     return "GUIDA_JS_PATH=\"" + std::string(BUILD_DIR) + "/compiler/build-xhr/bin/guida.js\" ";
@@ -401,6 +467,8 @@ inline std::string getGuidaEnv() {
 #endif
 }
 
+/// Returns the text between the quotes of the first `Expected output: "..."` in `content`, or an empty string if there
+/// is none. It stands in for a CHECK line in a test that has no CHECK lines.
 inline std::string extractExpectedOutput(const std::string& content) {
     std::regex pattern(R"(Expected output:\s*\"([^\"]+)\")");
     std::smatch match;
@@ -410,46 +478,43 @@ inline std::string extractExpectedOutput(const std::string& content) {
     return "";
 }
 
-// CHECK / CHECK-NOT machinery lives in /work/test/CheckPatterns.hpp.
-// Elm uses `--` as the line-comment marker, so directives are
-// `-- CHECK:` and `-- CHECK-NOT:` — the shared `extractCheckPatterns`
-// is parameterised on the prefix strings to handle this.
 using eco_test::CheckPattern;
 using eco_test::trimCheckPattern;
 using eco_test::patternMatches;
 
-// The Elm E2E fixtures were written against the order-insensitive matcher
-// and have not been audited for output order, so they keep it
-// (CheckOrder::Unordered); the codegen harnesses use FileCheck order.
+/// Matches `patterns` against `output` and returns the first failure, or an empty string if there is none.
+///
+/// The patterns may match in any order, except that a CHECK-SAME or CHECK-NEXT must match after the match before it, on
+/// the same or the next line. The Elm programs' CHECK lines have not been checked for order, so a failure to match in
+/// order would not show a fault.
 inline std::string verifyE2EPatterns(const std::string& output,
                                      const std::vector<CheckPattern>& patterns) {
     return eco_test::verifyPatterns(output, patterns, eco_test::CheckOrder::Unordered);
 }
 
+/// Returns the patterns of the CHECK lines in the Elm source `content`: `-- CHECK:`, `-- CHECK-NOT:` and the other
+/// forms that `CheckPatterns.hpp` lists. Throws `std::runtime_error` on an unknown form.
 inline std::vector<CheckPattern> extractCheckPatterns(const std::string& content) {
     return eco_test::extractCheckPatterns(content,
                                            "-- CHECK:",
                                            "-- CHECK-NOT:");
 }
 
-// `-- CHECK-MLIR:` / `-- CHECK-MLIR-NOT:` directives assert patterns
-// against the textual MLIR produced by the compiler for the test's
-// `.elm` source. Used by the bytes-fusion smoke tests to prove that
-// specific `bf.*` / `scf.while` ops appear in the lowered MLIR — these
-// are otherwise invisible to a JIT-output `-- CHECK:` directive
-// because both the fused and the fall-back kernel path produce the
-// same observable program output.
+/// Returns the patterns of the CHECK-MLIR lines in the Elm source `content`: `-- CHECK-MLIR:`, `-- CHECK-MLIR-NOT:` and
+/// the other forms. They are for the MLIR the compiler makes of the test, not for the program's output. A test can use
+/// them to show that an optimisation was applied, when the program prints the same with and without it. Throws
+/// `std::runtime_error` on an unknown form.
 inline std::vector<CheckPattern> extractCheckMlirPatterns(const std::string& content) {
     return eco_test::extractCheckPatterns(content,
                                            "-- CHECK-MLIR:",
                                            "-- CHECK-MLIR-NOT:");
 }
 
-// Locate the `ecoc` MLIR-text dumper. The CHECK-MLIR machinery uses
-// it to re-render the (bytecode) `.mlir` file as text so substring /
-// regex CHECK directives can match. Mirrors `getGuidaPath`'s search
-// strategy so the test binary works from any reasonable CWD inside
-// the build tree.
+/// Returns the path of `ecoc`, the tool that `readMlirAsText` prints MLIR with.
+///
+/// It is looked for in the working directory's build tree, taking the directory and the two above it as the tree's root
+/// in turn, and then in this build's tree. If it is in none of them, the result is where this build puts it, so that an
+/// error message can name the place.
 inline std::string getEcocPath() {
     std::vector<std::string> candidates = {
         "runtime/src/codegen/ecoc",
@@ -466,9 +531,6 @@ inline std::string getEcocPath() {
         }
     }
 
-    // Last-resort fallback: BUILD_DIR is a compile-time constant pointing at
-    // CMAKE_BINARY_DIR. If the binary somehow got moved we still return a
-    // best-effort absolute path so the error message is informative.
 #ifdef BUILD_DIR
     return std::string(BUILD_DIR) + "/runtime/src/codegen/ecoc";
 #else
@@ -476,10 +538,9 @@ inline std::string getEcocPath() {
 #endif
 }
 
-// Read the compiled `.mlir` (bytecode or text) back as a single text
-// string for CHECK-MLIR matching. Bytecode is the default emit form,
-// so we always pipe through `ecoc --emit=mlir` — text input is
-// idempotent under that pass.
+/// Returns the MLIR module in the file at `mlirPath` as text, whether the file holds bytecode or text.
+///
+/// The text is what `ecoc` prints, anything it writes to stderr included. Throws `std::runtime_error` if `ecoc` fails.
 inline std::string readMlirAsText(const std::string& mlirPath) {
     std::string ecoc = getEcocPath();
     std::string cmd = "\"" + ecoc + "\" --emit=mlir \"" + mlirPath + "\"";
@@ -493,16 +554,22 @@ inline std::string readMlirAsText(const std::string& mlirPath) {
 }
 
 // ============================================================================
-// Parameterized Two-Phase Compilation
+// Compilation
 // ============================================================================
 
+/// The outcome of compiling one test to MLIR. If `success`, the MLIR is in the file at `mlirPath`.
 struct CompileResult {
     std::string elmPath;
     std::string mlirPath;
     bool success;
-    std::string errorMessage;
+    std::string errorMessage;  ///< Empty if `success`.
 };
 
+/// Returns whether the MLIR file at `mlirPath` is missing or older than the Elm file at `elmPath`.
+///
+/// Nothing but the two times is looked at. A change to a module that the test imports, to the compiler, or to the flags
+/// or environment of the compile goes unnoticed, and the old MLIR is used until it is deleted, which the build's
+/// `clean` target does.
 inline bool needsRecompile(const std::string& elmPath, const std::string& mlirPath) {
     if (!std::filesystem::exists(mlirPath)) {
         return true;
@@ -512,38 +579,51 @@ inline bool needsRecompile(const std::string& elmPath, const std::string& mlirPa
     return elmTime > mlirTime;
 }
 
+/// Returns where the MLIR of the test at `elmPath` is kept under the fixture directory `testDir`. Only the name of the
+/// Elm file matters, not its directory.
 inline std::string getMlirPath(const std::string& testDir, const std::string& elmPath) {
     std::string filename = std::filesystem::path(elmPath).stem().string();
     return testDir + "/eco-stuff/mlir/" + filename + ".mlir";
 }
 
+/// Creates the directory that `getMlirPath` puts files in, if it does not exist.
 inline void ensureMlirDirExists(const std::string& testDir) {
     std::string mlirDir = testDir + "/eco-stuff/mlir";
     std::filesystem::create_directories(mlirDir);
 }
 
-// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode: set, not empty and not `0`.
+/// Returns whether `ECO_E2E_DEV_MODE` asks for dev mode, by being set to something other than an empty string or `0`.
 inline bool e2eDevMode() {
     const char* e = std::getenv("ECO_E2E_DEV_MODE");
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-// Returns the build-mode flags of every E2E compile. By default optimized mode, with Debug
-// allowed, since the test programs print through Debug.log: the suites test the compiler as
-// standard builds use it, so a change to dev mode's defaults cannot change what they compile
-// (plans/dev-and-optimized-modes.md, phase 2). With `ECO_E2E_DEV_MODE` set, dev mode instead (no
-// flag; Debug is allowed there), which is dev mode's own coverage (phase 3). The MLIR caches under
-// build/test do not record the mode: wipe them when switching.
+/// Returns the build-mode flags of a compile, with a space before each. The string is a literal.
+///
+/// They normally select optimized mode, so that the suites test what standard builds use whatever the defaults of dev
+/// mode are, and allow `Debug`, which the test programs print with. If `e2eDevMode()`, there are no flags, which
+/// selects dev mode; `Debug` is allowed there. The kept MLIR files do not record the mode, so delete them when changing
+/// it.
 inline const char* e2eModeFlags() {
     return e2eDevMode() ? "" : " --optimize --debug";
 }
 
-// Returns whether the CHECK-MLIR lines of the test with source `content` apply in this run: always,
-// except for a test marked `-- CHECK-MODE: optimized` when dev mode is asked for (CheckPatterns.hpp).
+/// Returns whether the CHECK-MLIR lines of the test with source `content` apply in this run. They do unless dev mode is
+/// asked for and the test has the line `-- CHECK-MODE: optimized`. In dev mode, throws `std::runtime_error` if a
+/// `-- CHECK-MODE:` line has another value.
 inline bool mlirChecksApply(const std::string& content) {
     return !(e2eDevMode() && eco_test::checkModeOptimizedDirective(content));
 }
 
+/// Compiles the test at `elmPath`, in the fixture directory `testDir`, to MLIR with the Stage 1 compiler, unless
+/// `needsRecompile` says that the MLIR it has is current.
+///
+/// `buildDir` names a cache directory of the compiler's own. Compiles that run at the same time must have different
+/// ones. `extraFlags` is added to the command line as it is, and must start with a space unless it is empty. The test's
+/// `-- TEXT-MLIR:` and `-- CONFIG:` lines add the flags they call for.
+///
+/// A failed compile is reported in the result, and so is a malformed `-- CONFIG:` line. Throws `std::runtime_error` if
+/// the compiler's shell cannot be started, and may do so if the test cannot be read.
 inline CompileResult compileElmToMlir(const std::string& testDir, const std::string& elmPath, const std::string& buildDir = "", const std::string& extraFlags = "") {
     CompileResult result;
     result.elmPath = elmPath;
@@ -556,14 +636,25 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     }
 
     std::string guidaPath = getGuidaPath();
-    // `-- TEXT-MLIR:` (CheckPatterns.hpp): this test is compiled to MLIR text whatever ECO_TEXT_MLIR says.
     std::string textMlirFlag = getTextMlirFlag();
     if (textMlirFlag.empty() && eco_test::textMlirDirective(readFile(elmPath))) textMlirFlag = " --text-mlir";
 
-    // Big stack (NodeBigStack.hpp): the Stage-1 JS compiler recurses deeply on very wide
-    // programs and otherwise overflows, writing a truncated .mlir while still exiting 0.
+    std::string configFlag;
+    try {
+        if (auto json = eco_test::configDirective(readFile(elmPath))) {
+            const std::string configPath = result.mlirPath + ".config.json";
+            std::ofstream(configPath, std::ios::binary) << *json << "\n";
+            configFlag = " --config=\"" + configPath + "\"";
+        }
+    } catch (const std::exception& e) {
+        result.errorMessage = std::string("bad test directive: ") + e.what();
+        return result;
+    }
+
+    // The script gives node a big stack. The compiler recurses deeply on very wide programs, and with the usual stack
+    // it can overflow, write a truncated file and still exit with 0.
     std::string compileCmd = "cd \"" + testDir + "\" && " + getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + guidaPath +
-                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + e2eModeFlags() + textMlirFlag;
+                             "\" make \"" + elmPath + "\" --output=\"" + result.mlirPath + "\"" + e2eModeFlags() + textMlirFlag + configFlag;
     if (!buildDir.empty()) {
         compileCmd += " --builddir=\"" + buildDir + "\"";
     }
@@ -597,10 +688,11 @@ inline CompileResult compileElmToMlir(const std::string& testDir, const std::str
     return result;
 }
 
-// The compiler command a `-- COMPILE-ERROR:` test runs: Stage 1 (`compiler/bin/index.js` under node,
-// as every other E2E compile) by default, or the executable that `ECO_E2E_COMPILER` names, such as the
-// bootstrapped native `eco` (target `native-compile-errors`). The run tests' compiles always use Stage 1:
-// their MLIR cache is keyed on mtimes only and would mix the two compilers' output.
+/// Returns the start of the shell command that compiles a `-- COMPILE-ERROR:` test: the executable that
+/// `ECO_E2E_COMPILER` names, such as a native `eco`, or by default the Stage 1 compiler.
+///
+/// The variable has no effect on the tests that are run. Their MLIR is kept by file time alone, so the output of two
+/// compilers would be mixed.
 inline std::string compileErrorCompilerCommand() {
     if (const char* c = std::getenv("ECO_E2E_COMPILER"); c && *c) {
         return "\"" + std::string(c) + "\"";
@@ -608,10 +700,12 @@ inline std::string compileErrorCompilerCommand() {
     return getGuidaEnv() + "sh -c '" + kNodeBigStackScript + "' sh \"" + getGuidaPath() + "\"";
 }
 
-// A `-- COMPILE-ERROR:` test (CheckPatterns.hpp): compile it, expecting the compiler to reject
-// it, and match its CHECK lines against the compiler's output (order-insensitive, as the other
-// fixtures and the JS runners; CHECK-NEXT pins adjacent lines). Returns the failure
-// message, empty on a pass. Nothing is cached: the compile is the test.
+/// Compiles the `-- COMPILE-ERROR:` test at `elmPath` and returns why it fails, or an empty string if it passes.
+///
+/// It passes if the compiler exits with a code other than 0, leaves no MLIR file, and prints something that matches the
+/// test's CHECK lines, as `verifyE2EPatterns` matches them. A test without CHECK lines fails. The compile is made each
+/// time. `buildDir` and `extraFlags` are as for `compileElmToMlir`, but `buildDir` must not be empty. `-- CONFIG:` and
+/// `-- TEXT-MLIR:` lines have no effect.
 inline std::string runCompileErrorTest(const std::string& testDir, const std::string& elmPath,
                                        const std::string& buildDir, const std::string& extraFlags) {
     std::vector<CheckPattern> patterns;
@@ -639,8 +733,11 @@ inline std::string runCompileErrorTest(const std::string& testDir, const std::st
     return err;
 }
 
-// Runs the given COMPILE-ERROR tests: the first alone (it may fill the package caches), the rest
-// getMaxParallelCompilations() at a time. Returns one failure message per test, empty on a pass.
+/// Runs the `-- COMPILE-ERROR:` tests at `elmPaths` and returns what `runCompileErrorTest` gives for each, in the same
+/// order.
+///
+/// The first runs alone, because it may have to fill the package caches that the compiles share. The rest run in groups
+/// of `getMaxParallelCompilations()`, each group starting when the one before has ended.
 inline std::vector<std::string> runCompileErrorTests(const std::string& testDir,
                                                      const std::vector<std::string>& elmPaths,
                                                      const std::string& extraFlags) {
@@ -663,6 +760,12 @@ inline std::vector<std::string> runCompileErrorTests(const std::string& testDir,
     return errors;
 }
 
+/// Compiles the tests at `elmPaths` whose MLIR is not current, printing progress, and returns a result for each test in
+/// `elmPaths`, in the same order. `suiteName` is only printed.
+///
+/// The first compile runs alone, because it may have to fill the package caches that the compiles share. The rest run
+/// up to `getMaxParallelCompilations()` at a time, each with a compiler cache directory named after its test. An
+/// exception from `compileElmToMlir` is passed on.
 inline std::vector<CompileResult> compileAllElmTests(const std::string& testDir,
                                                        const std::string& suiteName,
                                                        const std::vector<std::string>& elmPaths,
@@ -725,6 +828,7 @@ inline std::vector<CompileResult> compileAllElmTests(const std::string& testDir,
         std::cout << "  Compiling remaining " << (needsCompile.size() - 1)
                   << " tests (max " << getMaxParallelCompilations() << " parallel)..." << std::endl;
 
+        // A compile that is running.
         struct ActiveCompile {
             std::future<CompileResult> future;
             size_t resultIdx;
@@ -797,23 +901,21 @@ inline std::vector<CompileResult> compileAllElmTests(const std::string& testDir,
 }
 
 // ============================================================================
-// EcoRunner-based Test Execution
+// Running a program in the child
 // ============================================================================
 
+/// Returns the calling thread's JIT runner, made on the first call. The reference is valid until the thread ends.
 inline eco::EcoRunner& getRunner() {
     static thread_local eco::EcoRunner runner;
     return runner;
 }
 
-// Generic port-bounce for E2E port tests: payloads sent through the outgoing `echoOut` port are fed straight back
-// into the incoming `echoIn` port (a send queues; the scheduler drains on the eco thread). Subscribing to a port
-// that a given test never declares is harmless: the subscription sits on a placeholder registry entry, made before
-// any program registers its ports.
-//
-// When the two ports have the same payload type the value is kept and sent back as it is. When they differ, as in
-// tests of what a wrong value does, the value goes through the JSON a JS host would see (the test JSON driver,
-// test/support/EcoJsonDriver.hpp), and a value `echoIn` refuses ends the program as the JS backend's port does: the
-// message on stderr and exit status 1.
+/// Sends a payload of the outgoing port `echoOut` back to the program on the incoming port `echoIn`. It is the
+/// subscriber of `echoOut`, called on the program's thread. The value is queued, and the program receives it later.
+///
+/// If the two ports have the same payload type, the value goes back as it is. If they differ, as in a test of what a
+/// wrong value does, it goes through JSON text, as it would with a JavaScript host. A value that `echoIn` refuses ends
+/// the process with status 1 and the reason on stderr, to match what a port does in a program compiled to JavaScript.
 inline void portEchoBounce(const eco_value* payload, void* /*user*/) {
     eco_port* in = eco_port_get("echoIn");
     const eco_type want = eco_port_type(in);
@@ -836,14 +938,18 @@ inline void portEchoBounce(const eco_value* payload, void* /*user*/) {
     }
 }
 
-// The flags producer of the JIT harness (PlatformRuntime::setFlagsProducer): the flags text of this run, built
-// by the test JSON driver once the program has registered its flags type. A refusal ends the run as the JS
-// backend's init does, with the message on stderr and exit status 1.
+/// Returns the text that `setRunFlags` was last given, for `produceFlags` to read. The reference is valid for the rest
+/// of the process.
 inline std::string& pendingFlagsText() {
     static std::string text;
     return text;
 }
 
+/// Builds the program's flags, of the type `flagsType`, from the JSON of `pendingFlagsText()`, and returns them with
+/// one reference for the caller. Returns null, meaning no flags, if the text is empty.
+///
+/// This is the `PlatformRuntime::FlagsProducer` of these tests. JSON that does not fit the type ends the process with
+/// status 1 and the reason on stderr, to match what the start of a program compiled to JavaScript does.
 inline Elm::snapshot::Snapshot* produceFlags(uint32_t flagsType, void* /*user*/) {
     const std::string& text = pendingFlagsText();
     if (text.empty()) return nullptr;
@@ -857,7 +963,9 @@ inline Elm::snapshot::Snapshot* produceFlags(uint32_t flagsType, void* /*user*/)
     return reinterpret_cast<Elm::snapshot::Snapshot*>(o);
 }
 
-// Gives this run's flags, JSON text (empty for none), to the program through the flags producer.
+/// Makes the JSON in `text` the flags of the programs this process runs from now on. An empty string means none.
+///
+/// The value is built when a program starts, because only then is the type of its flags known.
 inline void setRunFlags(const std::string& text) {
     pendingFlagsText() = text;
     auto& platform = Elm::Platform::PlatformRuntime::instance();
@@ -865,33 +973,39 @@ inline void setRunFlags(const std::string& text) {
     platform.setFlagsProducer(&produceFlags, nullptr);
 }
 
-// The emit harness of PortBytesEmitTest (plans/native-bytes-ports-2.md §4 step 5), written against the C++ layer
-// so that the layer is tested in-process. Each `emitOut` payload is `[op] ++ body`; the harness answers with a
-// result on `emitIn` and a verdict on `emitVerdict`: 1 if the emit took the path the op expects, read from the
-// runtime's emit counters, and 0 if not. The test's doc comment lists the ops.
+// The host side of `eco-divergence/src/PortBytesEmitTest.elm`, which tests emits: a host sending Bytes on a port by
+// writing them into memory that the runtime gives it. The program sends requests on `emitOut`. The host answers each
+// one on `emitIn` with the Bytes that the request asks for, and on `emitVerdict` with 1 or 0: whether the emit did what
+// was expected of it, on the path that was expected. The paths are told apart by the runtime's emit counters.
+// `onRequest` lists the requests.
 namespace emit_harness {
 
-// The thread of the last op 5 or 6, joined by the next request.
+/// Returns the thread that answers the last request of kind 6, or a thread object with no thread. The reference is
+/// valid for the rest of the process.
 inline std::thread& worker() {
     static std::thread t;
     return t;
 }
 
+/// Waits until `worker()` has ended, if there is one.
 inline void joinWorker() {
     if (worker().joinable()) worker().join();
 }
 
+/// Returns the port `emitIn`. The reference is valid for the rest of the process.
 inline const eco::Port& emitIn() {
     static const eco::Port port{"emitIn"};
     return port;
 }
 
+/// Returns the port `emitVerdict`. The reference is valid for the rest of the process.
 inline const eco::Port& emitVerdict() {
     static const eco::Port port{"emitVerdict"};
     return port;
 }
 
-// Emits `body` reversed into `emitIn` with the given capacity.
+/// Emits the bytes of `body` on `emitIn` in reverse order, asking for `capacity` bytes, which must be at least the size
+/// of `body`.
 inline eco::EmitResult emitReversed(std::span<const std::byte> body, std::size_t capacity) {
     return emitIn().emit(capacity, [body](std::span<std::byte> out) {
         const std::size_t n = body.size();
@@ -900,6 +1014,7 @@ inline eco::EmitResult emitReversed(std::span<const std::byte> body, std::size_t
     });
 }
 
+/// Emits the one byte `b` on `port`, ignoring any failure.
 inline void emitByte(const eco::Port& port, std::uint8_t b) {
     port.emit(1, [b](std::span<std::byte> out) {
         out[0] = std::byte{b};
@@ -907,22 +1022,29 @@ inline void emitByte(const eco::Port& port, std::uint8_t b) {
     });
 }
 
+/// The runtime's emit counters at one moment, named as in `PortRuntime::EmitStats`. They count since the process
+/// started.
 struct Counts {
     std::uint64_t direct, offHeap, fallback, shrunk;
 };
 
+/// Returns the emit counters now. Each is read separately, so an emit on another thread may show in only some.
 inline Counts counts() {
     const auto& s = Elm::Platform::PortRuntime::instance().emitStats();
     return Counts{s.direct.load(), s.offHeap.load(), s.fallback.load(), s.shrunk.load()};
 }
 
-// The paths an emit can take, for `tookPath`.
+/// The ways an emitted value can be made, for `tookPath`. `Direct` is in the program's heap, during a delivery.
+/// `OffHeap` is off the heap, outside a delivery or on another thread. `Fallback` is off the heap in a delivery,
+/// because the heap could not supply the memory. `DirectOrFallback` is not a way of its own but accepts either of the
+/// two.
 enum Path { Direct, OffHeap, Fallback, DirectOrFallback };
 
-// Whether exactly one emit, by `path`, was made since `before`. An emit inside a callback goes direct unless the
-// nursery happens to be at its limit, when it falls back, which is correct too: the ops that only need an emit
-// made inside a callback accept either (`DirectOrFallback`), and op 8, whose drain check needs a heap value,
-// insists on `Direct`.
+/// Returns whether the counters show exactly one emit since `before` was taken, made by `path`.
+///
+/// An emit during a delivery is direct unless the heap cannot supply the memory without a collection, or is made to
+/// refuse it, when falling back is correct too. A request that only needs an emit during a delivery should therefore
+/// ask for `DirectOrFallback`.
 inline bool tookPath(const Counts& before, Path path) {
     const Counts now = counts();
     const std::uint64_t d = now.direct - before.direct, o = now.offHeap - before.offHeap,
@@ -936,6 +1058,27 @@ inline bool tookPath(const Counts& before, Path path) {
     }
 }
 
+/// Answers one request from the program. It is the subscriber of `emitOut`, called on the program's thread.
+///
+/// The first byte of a request says what is asked for, and the rest is its body. The answer is the reversed body,
+/// unless said otherwise, and the verdict is 1 if the emit is queued and is made as described:
+///
+/// - 0: an emit with exactly the capacity needed, direct or fallen back.
+/// - 1: the same with more than half as much capacity again. If the body has 20000 bytes or more and the emit is
+///   direct, the runtime must also have kept the large value and shortened it in place.
+/// - 2: the same with more than four times the capacity needed.
+/// - 3: an emit whose fill function cancels. It must be reported as cancelled and not be counted. The answer is the
+///   result code.
+/// - 4: an emit whose fill function emits again. The inner one must be refused as nested. The answer is its result
+///   code.
+/// - 5: an emit from another thread, off the heap, while this function waits for it.
+/// - 6: an emit from another thread, off the heap, which reads the body from a retained copy of the request. The thread
+///   starts it when this function is about to return, or later, and sends the verdict itself.
+/// - 7: an emit for which the heap is made to supply no memory. It must fall back.
+/// - 8: as 0, but the emit must be direct, and a collection is forced before the value is delivered. The runtime aborts
+///   the process if that does not move the value.
+///
+/// Any other first byte gets the verdict 0 and no answer. An empty request gets neither.
 inline void onRequest(const eco::Value& request) {
     joinWorker();
     const std::span<const uint8_t> raw = request.asBytes();
@@ -956,7 +1099,6 @@ inline void onRequest(const eco::Value& request) {
             break;
         case 1: {
             ok = emitReversed(body, len + len / 2 + 1) == eco::EmitResult::Queued && tookPath(before, DirectOrFallback);
-            // A large body kept, shrunk in place, when the emit went direct (PORT_010).
             const Counts now = counts();
             if (len >= 20000 && now.direct != before.direct) ok = ok && now.shrunk == before.shrunk + 1;
             break;
@@ -994,8 +1136,6 @@ inline void onRequest(const eco::Value& request) {
             break;
         }
         case 6: {
-            // The thread emits the result and the verdict itself, after this callback has returned, from a
-            // retained copy of the request.
             eco::Owned owned = request.retain();
             static std::atomic<bool> returned{false};
             returned.store(false);
@@ -1008,7 +1148,7 @@ inline void onRequest(const eco::Value& request) {
                 const bool good = emitReversed(b, b.size()) == eco::EmitResult::Queued && tookPath(mine, OffHeap);
                 emitByte(emitVerdict(), good ? 1 : 0);
             });
-            returned.store(true);  // The last statement of the callback that touches its own state.
+            returned.store(true);  // Everything this function needs has been done.
             return;
         }
         case 7: {
@@ -1026,27 +1166,29 @@ inline void onRequest(const eco::Value& request) {
 
 }  // namespace emit_harness
 
+/// Subscribes the hosts of the port tests to their outgoing ports: the echo from `echoOut` to `echoIn`, the direct
+/// builders and lent buffers of `DirectHarness.hpp`, the host without unwind information, and the emit host. Only the
+/// first call in a process does anything.
+///
+/// A program that has none of these ports is not affected. It is called before the program has registered its ports,
+/// which also tests that a host may subscribe that early.
 inline void installPortEchoBounce() {
     static bool installed = false;
     if (!installed) {
         installed = true;
         eco_port_subscribe_value(eco_port_get("echoOut"), portEchoBounce, nullptr, nullptr);
-        // The direct-builder hosts (plans/native-port-values.md step 8), and one reached through a frame with no
-        // unwind information (test/support/NoCfiThunk.cpp).
         directharness::install();
         ecoTestInstallNoCfiHost();
-        // Made before any program registers its ports, which exercises the unregistered handles.
         static const eco::Port emitOut{"emitOut"};
         static eco::Subscription emitSub = emitOut.subscribe(&emit_harness::onRequest);
         (void)emitSub;
     }
 }
 
-// Extract a `-- FLAGS: {...}` directive from a test's Elm source: the JSON
-// passed to the program's flags decoder for this run.
+/// Returns the JSON after the first `-- FLAGS:` in the Elm source `elmContent` that is at the start of a line, without
+/// the spaces around it, or an empty string if there is none. The JSON is not checked.
 inline std::string extractFlagsDirective(const std::string& elmContent) {
-    // The marker must start a line so prose mentioning the directive
-    // (e.g. in a module doc comment) is not picked up.
+    // Elsewhere in a line it may be prose that mentions the directive, as in a module's doc comment.
     const std::string marker = "-- FLAGS:";
     size_t pos = 0;
     while (true) {
@@ -1059,18 +1201,16 @@ inline std::string extractFlagsDirective(const std::string& elmContent) {
     size_t end = elmContent.find('\n', start);
     if (end == std::string::npos) end = elmContent.size();
     std::string json = elmContent.substr(start, end - start);
-    // trim
     size_t b = json.find_first_not_of(" \t\r");
     size_t e = json.find_last_not_of(" \t\r");
     if (b == std::string::npos) return std::string();
     return json.substr(b, e - b + 1);
 }
 
-// The runner options of every program the suite runs: `main` on the program's 64 MiB thread, as a
-// native executable runs it (EcoRunner::Options::programThread, plans/eco-run-jit-02-program-start.md),
-// and eager lowering when ECO_JIT_EAGER=1 asks for it. 05's loader reads ECO_JIT_EAGER as well; the
-// harness sets the same value so the mode it runs in is stated here (plans/eco-run-jit-10-parity-gate.md,
-// step 7, Design 9a).
+/// Returns `opts` with the changes made for each program that is run: `main` runs on a new thread with the big stack
+/// that a native executable gives it, and `eager` is on if `ECO_JIT_EAGER` is `1`.
+///
+/// The JIT loader obeys that variable itself. Setting the option too states the mode the tests run in.
 inline eco::EcoRunner::Options programRunOptions(eco::EcoRunner::Options opts) {
     opts.programThread = true;
     if (const char* e = std::getenv("ECO_JIT_EAGER"); e && std::string(e) == "1")
@@ -1078,6 +1218,17 @@ inline eco::EcoRunner::Options programRunOptions(eco::EcoRunner::Options opts) {
     return opts;
 }
 
+/// Runs a test in test mode, in this process, and returns if it passes. Throws `std::runtime_error` with the reason if
+/// it does not, or if a file cannot be read.
+///
+/// The test at `elmPath` was compiled to `mlirPath`. It passes if its CHECK-MLIR lines match the MLIR, where they
+/// apply; the program is loaded and runs to the end of `main`; and its CHECK lines match what it printed through the
+/// runtime. Without CHECK lines, an `Expected output:` text must appear in the output instead. A test with neither
+/// passes when `main` returns. The program's exit code is not checked. The test also fails if the heap does not use the
+/// region nursery, unless the environment asks for the legacy one (`eco_test::requireRegionNursery`).
+///
+/// The program's flags are its `-- FLAGS:` line, or else `flags`, or else none. The call discards every heap in the
+/// process, so no program may be running. A program that ends the process does not return here.
 inline void runElmTestFromMlir(const std::string& mlirPath,
                                const std::string& elmPath,
                                const std::optional<ElmE2EBase::StressFlags>& flags = std::nullopt) {
@@ -1087,8 +1238,6 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
     std::string expectedOutput = extractExpectedOutput(elmContent);
 
     if (checkPatterns.empty() && !expectedOutput.empty()) {
-        // Synthesise a positive CHECK from the legacy `expected output`
-        // block so `verifyPatterns` can consume it uniformly.
         checkPatterns.push_back({expectedOutput, /*negated=*/false});
     }
 
@@ -1097,9 +1246,8 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
                                  " (should have been compiled in Phase 1)");
     }
 
-    // CHECK-MLIR runs before JIT execution so an MLIR-shape regression
-    // surfaces with a precise diagnostic instead of being lost behind
-    // a runtime crash or a wrong-output failure.
+    // Checked before the program runs, so that wrong MLIR is reported as such and not as the crash or the wrong output
+    // that it may lead to.
     if (!checkMlirPatterns.empty() && mlirChecksApply(elmContent)) {
         std::string mlirText = readMlirAsText(mlirPath);
         std::string error = verifyE2EPatterns(mlirText, checkMlirPatterns);
@@ -1111,21 +1259,17 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
         }
     }
 
-    // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
-    // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
-    // suite-level stress flags, else none.
     {
         std::string flagsDirective = extractFlagsDirective(elmContent);
         setRunFlags(!flagsDirective.empty() ? flagsDirective : flags.has_value() ? flags->toJson() : std::string());
     }
 
-    // Wire the generic echo bounce for port E2E tests (echoOut -> echoIn).
     installPortEchoBounce();
 
-    // The reset comes after the host data above: setting the flags and the port hooks gives this thread a heap
-    // (PlatformRuntime and PortRuntime register their root scanners), which the reset destroys, so the program's
-    // thread is the process's only mutator (HEAP_007). The flags, the hooks and the subscriptions are host data
-    // and survive it; both runtimes register their scanners again on the program's heap (heap generation).
+    // The reset must come after the two calls above. They register GC roots, which gives this thread a heap, and only
+    // one thread of a process may have one. The reset destroys that heap, so the program's own thread can have the only
+    // one. The flags, the hosts and their subscriptions are kept across a reset, and the runtime registers its roots
+    // again on the program's heap.
     auto& runner = getRunner();
     runner.reset();
     eco_test::requireRegionNursery();
@@ -1155,29 +1299,28 @@ inline void runElmTestFromMlir(const std::string& mlirPath,
 }
 
 // ============================================================================
-// Process-output mode (checkProcessOutput suites, Phase 1 step 8b)
+// Running a program in process mode
 // ============================================================================
-//
-// The child does not verify CHECK patterns. It records the program's
-// eco-thread output and exit into the shared block (both at a normal end and,
-// through an atexit hook, when the program calls std::exit), and the parent
-// verifies CHECK / CHECK-NOT / EXIT against shared->output + the child's raw
-// stdout/stderr text (its output file) after the child ends.
-
 namespace detail {
 
+/// What the exit handler of a child in process mode needs to report the program's end.
 struct ProcessOutputState {
+    /// The child's report, mapped for the rest of the process, or null before a program is run.
     ElmSharedTestResult* shared = nullptr;
-    // Leaked on purpose: std::exit destroys thread_locals (the runner's own
-    // capture buffer included) before atexit handlers run.
+    /// What the program has printed through the runtime, or null before a program is run. Never freed, because the
+    /// exit handler reads it. A thread-local buffer, such as the runner's own, would not do: `std::exit` destroys those
+    /// of the thread that calls it before it runs the handlers.
     std::ostringstream* stream = nullptr;
 };
 
+/// Returns the process's state, which is never destroyed, so an exit handler may use it.
 inline ProcessOutputState& processOutputState() {
     static ProcessOutputState* st = new ProcessOutputState();
     return *st;
 }
 
+/// Writes the program's output so far and `exitCode` to the child's report, and marks the program as ended. Does
+/// nothing if there is no report or this has been done.
 inline void publishProcessOutput(int exitCode) {
     auto& st = processOutputState();
     if (!st.shared || st.shared->programExited) return;
@@ -1193,8 +1336,12 @@ inline void publishProcessOutput(int exitCode) {
     st.shared->programExited = true;
 }
 
-// Copies the box census's counters into `shared` and writes its stack table to ECO_BOX_CENSUS_OUT, when the census
-// is on: a test child ends with std::_Exit, which runs no exit handler, so the child does it itself.
+/// Copies the counts of the box census to `shared` and, if any box was counted, writes the census's table to the file
+/// that `ECO_BOX_CENSUS_OUT` names, except on Windows. A file that cannot be opened is reported on stderr only. Does
+/// nothing if the census is off or `shared` is null.
+///
+/// The runtime would write the table when the process exits, but a child normally ends with `std::_Exit`, which runs no
+/// exit handlers.
 inline void recordBoxCensus(ElmSharedTestResult* shared) {
     if (!shared || !eco_box_census_on) return;
     eco_box_census_totals(shared->boxes);
@@ -1202,6 +1349,8 @@ inline void recordBoxCensus(ElmSharedTestResult* shared) {
     (void)eco_box_census_write(std::getenv("ECO_BOX_CENSUS_OUT"));
 }
 
+/// Reports the end of the program from an exit handler, for a program that calls `std::exit`. GC statistics are not
+/// copied.
 inline void processOutputAtExit() {
     std::cout.flush();
     std::cerr.flush();
@@ -1212,10 +1361,15 @@ inline void processOutputAtExit() {
 
 } // namespace detail
 
-// Runs one program in the current (spawned child) process for a
-// checkProcessOutput suite. Throws on harness errors (missing MLIR,
-// CHECK-MLIR mismatch, JIT failure); returns the program's exit code on a
-// normal end. A program that calls std::exit never returns here.
+/// Runs a test in process mode, in this process, and returns the program's exit code if `main` returns. If the program
+/// calls `std::exit`, this never returns, and an exit handler makes the report.
+///
+/// The program's output and exit code are written to `shared`, which must not be null and must last as long as the
+/// process. CHECK and EXIT lines are left to the parent (`verifyProcessOutcome`). Throws `std::runtime_error` if a file
+/// is missing, the CHECK-MLIR lines do not match, or the program cannot be loaded or started. It also throws if the
+/// heap does not use the region nursery, unless the environment asks for the legacy one
+/// (`eco_test::requireRegionNursery`). The flags, and what the call does to the process's heaps, are as for
+/// `runElmTestFromMlir`. May be called once in a process.
 inline int runElmProgramForProcessCheck(const std::string& mlirPath,
                                         const std::string& elmPath,
                                         ElmSharedTestResult* shared,
@@ -1236,21 +1390,16 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
         }
     }
 
-    // Flags reach the program as JSON text built into a value of its flags type by the test JSON driver
-    // (setRunFlags). Sources, in priority order: a `-- FLAGS: {...}` directive in the test source, then the
-    // suite-level stress flags, else none.
     {
         std::string flagsDirective = extractFlagsDirective(elmContent);
         setRunFlags(!flagsDirective.empty() ? flagsDirective : flags.has_value() ? flags->toJson() : std::string());
     }
     installPortEchoBounce();
 
-    // After the host data, as in runElmTestFromMlir: the program's thread is the only mutator (HEAP_007).
+    // After the two calls above, for the reason given in `runElmTestFromMlir`.
     auto& runner = getRunner();
     runner.reset();
     eco_test::requireRegionNursery();
-    // Capture into our own leaked stream instead of the runner's thread-local
-    // buffer, so the atexit hook can still read it.
     eco::EcoRunner::Options opts = programRunOptions(runner.getOptions());
     opts.captureOutput = false;
     runner.setOptions(opts);
@@ -1275,9 +1424,14 @@ inline int runElmProgramForProcessCheck(const std::string& mlirPath,
     return result.exitCode;
 }
 
-// Parent-side verdict for a checkProcessOutput child that exited (not
-// signalled). Returns "" on pass, else the failure message. `combinedOut`
-// receives shared->output + the child's raw output text.
+/// Checks, in the parent, the outcome of a test in process mode whose process ended by exiting. Returns the reason why
+/// the test fails, or an empty string if it passes.
+///
+/// `pipeOutput` is what the process wrote to stdout and stderr, and `exitStatus` its exit status. `combinedOut` is set
+/// to the program's output in `shared` followed by `pipeOutput`. The CHECK lines of the test at `elmPath`, or else its
+/// `Expected output:` text, must match that, and the exit status must be that of its EXIT line, or 0 if it has none. A
+/// failure that the child reported is returned as it is. Throws `std::runtime_error` if the test cannot be read or has
+/// a malformed CHECK or EXIT line. `shared` must not be null.
 inline std::string verifyProcessOutcome(const std::string& elmPath,
                                         const ElmSharedTestResult* shared,
                                         const std::string& pipeOutput,
@@ -1321,10 +1475,10 @@ inline std::string verifyProcessOutcome(const std::string& elmPath,
 }
 
 // ============================================================================
-// Parallel Test Execution with GCStats
+// The child process and the parent
 // ============================================================================
 
-// StressFlags across the child's command line ("-" = none).
+/// Returns `flags` as one command line argument for a child, which `decodeStressFlags` reads. `-` stands for no flags.
 inline std::string encodeStressFlags(const std::optional<ElmE2EBase::StressFlags>& flags) {
     if (!flags.has_value()) return "-";
     const auto& f = *flags;
@@ -1333,6 +1487,8 @@ inline std::string encodeStressFlags(const std::optional<ElmE2EBase::StressFlags
            std::to_string(f.startMs) + "," + (f.verbose ? "1" : "0");
 }
 
+/// Returns the flags that `encodeStressFlags` wrote as `s`, or no value if `s` is `-`. Numbers missing from a malformed
+/// `s` are 0.
 inline std::optional<ElmE2EBase::StressFlags> decodeStressFlags(const std::string& s) {
     if (s == "-") return std::nullopt;
     ElmE2EBase::StressFlags f;
@@ -1347,21 +1503,20 @@ inline std::optional<ElmE2EBase::StressFlags> decodeStressFlags(const std::strin
     return f;
 }
 
-// Child side of the `-- UNSETENV:` / `-- RLIMIT-FSIZE:` / `-- STDIN:` /
-// `-- STDIN-DELAY-MS:` directives (CheckPatterns.hpp), applied in the spawned
-// child before it runs the program. (`-- ENV:` is applied by the parent, in
-// the spawn environment.) Throws std::runtime_error on a malformed directive
-// or a failed call.
 namespace detail {
 
 #if !defined(_WIN32)
-// stdin becomes the read end of a pipe whose writer, a detached thread, waits
-// until the program starts, then `delayMs`, writes `text` and closes it. "The
-// program starts" is EcoRunner resetting the exit code to 0 just before it
-// calls `main` (after the JIT compile, which can take longer than the delay):
-// the exit code is set to a sentinel here and the thread polls for the reset.
+/// The exit code that is set while the program has not started, for `redirectChildStdinDelayed` to recognise. It must
+/// not be one that a program sets, and it is not 0, to which the runtime resets the code just before `main`.
 inline constexpr int kStdinDelayExitSentinel = -0x5eed1e;
 
+/// Makes stdin a pipe that is empty at first, and into which a new thread writes `text`, `delayMs` milliseconds after
+/// the program starts. The thread then closes the pipe, so the program reads the text and then the end of the input.
+/// Returns an empty string, or a message if a system call fails.
+///
+/// The delay is not counted from this call, because loading the program can take longer than the delay. The thread
+/// recognises the start by the exit code, which this function sets to `kStdinDelayExitSentinel` and the runtime resets
+/// to 0. So nothing else may set the exit code in between. The thread is detached and ends when the text is written.
 inline std::string redirectChildStdinDelayed(std::string text, long long delayMs) {
     int p[2];
 #if defined(__linux__)
@@ -1385,7 +1540,7 @@ inline std::string redirectChildStdinDelayed(std::string text, long long delayMs
     const int wfd = p[1];
     eco_set_exit_code(kStdinDelayExitSentinel);
     std::thread([wfd, text = std::move(text), delayMs] {
-        // At most 10 min for the compile; the child's watchdog is shorter.
+        // The limit, ten minutes or more, is longer than a child may run unless its time limit was raised.
         for (int i = 0; i < 600000 && eco_get_exit_code() == kStdinDelayExitSentinel; i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
@@ -1394,7 +1549,7 @@ inline std::string redirectChildStdinDelayed(std::string text, long long delayMs
         while (left > 0) {
             ssize_t n = ::write(wfd, data, left);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;   // reader gone (EPIPE; SIGPIPE is ignored)
+            if (n <= 0) break;   // Nobody reads the pipe any more. SIGPIPE is ignored, so the write just fails.
             data += n;
             left -= static_cast<size_t>(n);
         }
@@ -1404,6 +1559,13 @@ inline std::string redirectChildStdinDelayed(std::string text, long long delayMs
 }
 #endif
 
+/// Carries out the lines of the Elm source `elmContent` that set up the child's process before the program runs:
+/// `-- UNSETENV:`, `-- RLIMIT-FSIZE:`, `-- STDIN:` and `-- STDIN-DELAY-MS:`. The parent has carried out `-- ENV:` by
+/// starting the process with those variables.
+///
+/// Except on Windows, stdin is always set in process mode, to the null device if no line asks for more. In test mode it
+/// is changed only if a line asks for it. Throws `std::runtime_error` if a line is malformed or a system call fails,
+/// and on Windows if there is any of the last three lines.
 inline void applyChildDirectives(const std::string& elmContent, bool processMode) {
     for (const auto& name : eco_test::extractUnsetenvDirectives(elmContent)) {
 #if defined(_WIN32)
@@ -1427,8 +1589,6 @@ inline void applyChildDirectives(const std::string& elmContent, bool processMode
         if (::setrlimit(RLIMIT_FSIZE, &rl) != 0)
             throw std::runtime_error(std::string("setrlimit(RLIMIT_FSIZE): ") + std::strerror(errno));
     }
-    // stdin: the null device, the `-- STDIN:` text, or the delayed pipe. In
-    // test mode it stays the spawn's null device unless a directive asks.
     std::string err;
     if (delay) {
         err = redirectChildStdinDelayed(stdinText.value_or(std::string()), *delay);
@@ -1441,9 +1601,15 @@ inline void applyChildDirectives(const std::string& elmContent, bool processMode
 
 } // namespace detail
 
-// Child side of runMlirTestsParallel (plans/spawn-not-fork.md Phase 3):
-// `--isolated-child <result> elm <test|process> <mlir> <elm> <flags>`, in a
-// freshly spawned process. Returns the child's exit status.
+/// Runs one test in this process, a child that `runMlirTestsParallel` spawned, and returns the exit status the process
+/// should end with. The binary's `main` must call it when it is started as such a child.
+///
+/// `args` holds `elm`, then `test` or `process` for the mode, the path of the MLIR, the path of the Elm file, and the
+/// flags as `encodeStressFlags` writes them. The report goes to the file at `resultPath`, which must have the size of
+/// an `ElmSharedTestResult`.
+///
+/// The status is 2 if there are too few arguments or the file cannot be mapped, and 1 if the test failed. Otherwise it
+/// is 0 in test mode and the program's own exit code in process mode, where the parent still has checks to make.
 inline int runElmChild(const std::string& resultPath, const std::vector<std::string>& args) {
     eco_test::childProcessSetup();
     if (args.size() < 5) {
@@ -1468,8 +1634,6 @@ inline int runElmChild(const std::string& resultPath, const std::vector<std::str
     };
     int status = 1;
     if (processMode) {
-        // stdin: the null device, or the `-- STDIN:` text (step 8c). The
-        // program's exit status becomes the child's.
         int programExit = 1;
         try {
             detail::applyChildDirectives(readFile(elmPath), /*processMode=*/true);
@@ -1505,9 +1669,30 @@ inline int runElmChild(const std::string& resultPath, const std::vector<std::str
     return status;
 }
 
-// Runs each compiled Elm program in its own spawned child (up to
-// MAX_PARALLEL_TESTS at once), verifies it, and accumulates the children's
-// GCStats into the suite banner.
+/// Runs each compiled test in a child process of its own, up to `IsolatedTestRunner::MAX_PARALLEL_TESTS` at a time,
+/// prints each result as it comes, and returns the totals. Blocks until all have ended.
+///
+/// The first three arguments must have the same length; element `i` of each belongs to test `i`. A test runs in process
+/// mode if `checkProcessOutput` or if it has a well-formed `-- EXIT:` line. Without `checkProcessOutput`, a malformed
+/// one is ignored. `flags` are the flags of the programs without a `-- FLAGS:` line.
+///
+/// A child is killed, which counts as a failed run, after `ECO_TEST_TIMEOUT_SECONDS` seconds, or `TEST_TIMEOUT_SECONDS`
+/// if that is not set to a positive number. The variable is for builds and heap settings that make the programs slow.
+/// The time in `flags->timeoutMs` is added, because a stress program may loop for that long on purpose. Except on
+/// Windows, a child finds a TCP port that was free a moment before in `ECO_TEST_PORT`, if one was found.
+///
+/// The file comment says when a test passes. A malformed line that the parent finds while it starts the child fails
+/// the test even if it has an `-- XFAIL-NATIVE:` line, and so does a child that could not be started, or was
+/// interrupted with Ctrl+C. The BOXES limit is checked only for a test that has otherwise passed. It is checked before
+/// `-- XFAIL-NATIVE:` is applied, so without an `-- XFAIL-BOXES:` line, exceeding it counts as that expected failure
+/// too.
+///
+/// If `ECO_TEST_BOX_CENSUS_DIR` is set, it names a directory, which must exist, for the box censuses of the tests
+/// without a BOXES line. Their counts are not checked. The census of a test with a BOXES line goes beside its MLIR. A
+/// child writes no census if it counted no boxes, if it crashes or is killed first, or on Windows.
+///
+/// Only GC statistics from complete reports are added to `getAccumulatedStats()`. A child whose program ended the
+/// process itself is left out.
 inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
     const std::vector<std::string>& mlirPaths,
     const std::vector<std::string>& elmPaths,
@@ -1522,11 +1707,6 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
         return {};
     }
 
-    // The child watchdog: TEST_TIMEOUT_SECONDS, or ECO_TEST_TIMEOUT_SECONDS
-    // when set (slow trees such as ECO_HEAP_VALIDATE with gc-pressure configs
-    // need more). A stress run given `--timeout T` lets its programs loop for
-    // up to T (StressFlags.timeoutMs), so the watchdog allows T on top; a fixed
-    // 60 s would kill every long-running scenario before its own deadline.
     int64_t baseTimeoutSeconds = TEST_TIMEOUT_SECONDS;
     if (const char* env = std::getenv("ECO_TEST_TIMEOUT_SECONDS")) {
         long long v = std::atoll(env);
@@ -1537,21 +1717,17 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
             ? flags->timeoutMs / 1000 + baseTimeoutSeconds
             : baseTimeoutSeconds);
 
-    // Process-output mode for each test: the suite's mode, or a test with an
-    // `-- EXIT:` directive in any suite (an EcoSystem* stress program that
-    // must end with System.exit because a listening server keeps it alive;
-    // plans/eco-system-library.md Phase 7).
     std::vector<bool> processMode(numTests, checkProcessOutput);
     if (!checkProcessOutput) {
         for (size_t i = 0; i < numTests; i++) {
             try {
                 processMode[i] = eco_test::extractExitDirective(readFile(elmPaths[i])).has_value();
             } catch (...) {
-                processMode[i] = false;   // reported when the test runs
+                processMode[i] = false;   // Malformed: in test mode the line has no effect.
             }
         }
     }
-    // `-- XFAIL-NATIVE: <reason>` (CheckPatterns.hpp): the run is expected to fail.
+    // The reasons on the `-- XFAIL-NATIVE:` lines; no value for a test that is expected to pass.
     std::vector<std::optional<std::string>> xfail(numTests);
     for (size_t i = 0; i < numTests; i++) {
         try {
@@ -1560,7 +1736,7 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
             xfail[i] = std::nullopt;
         }
     }
-    // An expected failure becomes a pass with a note; an unexpected pass, a failure.
+    // Turns an expected failure into a pass with a note, and an unexpected pass into a failure.
     auto applyXfail = [&](size_t i, const eco_test::ChildOutcome& o, eco_test::ChildVerdict& v) {
         if (!xfail[i] || o.interrupted) return;
         if (!v.passed) {
@@ -1572,8 +1748,7 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
             v.error = "XPASS: the test passes natively; remove its -- XFAIL-NATIVE line";
         }
     };
-    // `-- BOXES: <n>` and `-- XFAIL-BOXES:` (CheckPatterns.hpp): the box census's limit and its expected failure.
-    // With ECO_TEST_BOX_CENSUS_DIR set every child runs with the census (corpus mode, no check).
+    // The `-- BOXES:` limits, the reasons on the `-- XFAIL-BOXES:` lines, and what is wrong with either line.
     std::vector<std::optional<long long>> boxesLimit(numTests);
     std::vector<std::optional<std::string>> xfailBoxes(numTests);
     std::vector<std::string> boxesDirectiveError(numTests);
@@ -1588,14 +1763,17 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
         }
     }
     const char* corpusBoxDir = std::getenv("ECO_TEST_BOX_CENSUS_DIR");
+    // Returns the file for the census of test `i`. The test must have a limit, or `corpusBoxDir` must not be null.
     auto boxCensusPath = [&](size_t i) -> std::string {
         if (boxesLimit[i]) return mlirPaths[i] + ".boxes.tsv";
         std::string name = testNames[i];
         std::replace(name.begin(), name.end(), '/', '_');
         return std::string(corpusBoxDir) + "/" + name + ".tsv";
     };
-    // A BOXES failure (the limit exceeded, or no census recorded), with the census file and the test MLIR's boxes;
-    // an expected one (XFAIL-BOXES) becomes a pass with a note, an unexpected pass a failure.
+    // Checks the BOXES limit of a test that has passed so far, and changes the verdict to a failure if it is exceeded
+    // or there are no counts. If the limit is exceeded, the message names the census file and, where they can be read,
+    // its first stack and up to 10 boxing operations in the MLIR. If the test has an `-- XFAIL-BOXES:` line, that
+    // failure is a pass with a note, and keeping the limit fails.
     auto applyBoxes = [&](size_t i, const eco_test::ChildOutcome& o, eco_test::ChildVerdict& v) {
         if (!boxesLimit[i] || o.interrupted || o.timedOut || o.exit.signaled || !v.passed) return;
         const auto rec = eco_test::resultRecord<ElmSharedTestResult>(o);
@@ -1641,8 +1819,7 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
         v.error = err;
     };
     const std::string flagsArg = encodeStressFlags(flags);
-    // A malformed child-environment directive (`-- ENV:` and friends,
-    // CheckPatterns.hpp): found in makeJob, reported by the verdict.
+    // What is wrong with the lines that set up the child, found as it is started and reported when it has ended.
     std::vector<std::string> directiveError(numTests);
 
     auto run = eco_test::runSpawnedChildren(
@@ -1650,14 +1827,12 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
         [&](size_t i) {
             eco_test::ChildJob job;
             job.args = {"elm", processMode[i] ? "process" : "test", mlirPaths[i], elmPaths[i], flagsArg};
-            // A free port for the child, as ECO_TEST_PORT (TestPort.hpp,
-            // plans/eco-system-library.md Phase 7 step 7.4).
 #if !defined(_WIN32)
             const int testPort = eco_test::pickFreeTcpPort();
             if (testPort > 0) job.env.push_back({"ECO_TEST_PORT", std::to_string(testPort)});
 #endif
-            // `-- ENV:` lines, set at spawn so the child sees them from its
-            // start; `${VAR}` from the port above or our environment.
+            // The variables of `-- ENV:` lines are set as the child is spawned, so that they are there from its start.
+            // A line may use the port above, or replace it.
             try {
                 const std::string content = readFile(elmPaths[i]);
                 std::vector<std::pair<std::string, std::string>> known(job.env.begin(), job.env.end());
@@ -1667,10 +1842,9 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
                         if (e.first == kv.first) { e.second = kv.second; replaced = true; }
                     if (!replaced) job.env.push_back(kv);
                 }
-                // Parsed here too so a malformed one is reported precisely.
+                // The child carries these out. They are parsed here so that a malformed one is reported as such.
                 (void)eco_test::extractRlimitFsizeDirective(content);
                 (void)eco_test::extractStdinDelayMsDirective(content);
-                // The box census: the variables the child lowers and counts under (BOXES, or corpus mode).
                 if (!boxesDirectiveError[i].empty()) throw std::runtime_error(boxesDirectiveError[i]);
                 if (boxesLimit[i] || corpusBoxDir) {
                     for (const auto& e : job.env)
@@ -1682,6 +1856,8 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
                     const std::string path = boxCensusPath(i);
                     std::error_code ec;
                     std::filesystem::remove(path, ec);
+                    // The census does not need `ECO_INLINE_ALLOC=0`: compiled code calls the runtime to box an Int,
+                    // Float or Char with inline allocation on or off.
                     job.env.push_back({"ECO_INLINE_ALLOC", "0"});
                     job.env.push_back({"ECO_BOX_CENSUS_OUT", path});
                 }
@@ -1732,14 +1908,14 @@ inline IsolatedTestRunner::ParallelTestSummary runMlirTestsParallel(
 }
 
 // ============================================================================
-// Test Discovery
+// Finding the tests
 // ============================================================================
 
-// A runnable test file declares a top-level `main`. Library/helper modules
-// imported by tests (e.g. stress-elm/Gen.elm, stress-elm/Xorshift32.elm) have
-// no `main` and must be skipped — otherwise the Elm compiler's "NO MAIN" error
-// surfaces as a spurious test failure. A `-- COMPILE-ERROR:` test is a test
-// with or without one.
+/// Returns whether the file at `elmFile` is a test: whether one of its lines starts with `main`, followed by a space, a
+/// tab, `:` or `=`, or with `-- COMPILE-ERROR:`. Returns false if it cannot be opened.
+///
+/// A module without `main` that the tests import must not be compiled as a program, because the compiler would refuse
+/// it.
 inline bool hasTopLevelMain(const std::filesystem::path& elmFile) {
     std::ifstream f(elmFile);
     if (!f) return false;
@@ -1758,6 +1934,8 @@ inline bool hasTopLevelMain(const std::filesystem::path& elmFile) {
     return false;
 }
 
+/// Returns the paths of the tests directly in the `src` directory of the fixture directory `testDir`, sorted, or
+/// nothing if there is no such directory.
 inline std::vector<std::string> discoverTests(const std::string& testDir) {
     std::vector<std::string> tests;
 
@@ -1778,17 +1956,23 @@ inline std::vector<std::string> discoverTests(const std::string& testDir) {
 }
 
 // ============================================================================
-// Parameterized Test Suite
+// The suite
 // ============================================================================
 
+/// One test of an `ElmE2EParallelTestSuite`, by name and path, for listing and filtering.
+///
+/// It cannot run itself: `run` does nothing, and `runWithResult` reports a pass without running anything. The suite
+/// runs the test.
 class ElmE2ETestEntry : public Testing::Test {
 public:
+    /// Creates the entry for the test called `name` in the Elm file at `path`.
     ElmE2ETestEntry(std::string name, std::string path)
         : name_(std::move(name)), path_(std::move(path)) {}
 
     void run() const override {}
     bool runWithResult() const override { return true; }
     const std::string& getName() const override { return name_; }
+    /// Returns the path of the Elm file. The reference is valid until the entry is destroyed.
     const std::string& getPath() const { return path_; }
     size_t countTests() const override { return 1; }
 
@@ -1804,8 +1988,19 @@ private:
     std::string path_;
 };
 
+/// A suite of end-to-end tests: the Elm programs of one fixture directory, compiled and run as the file comment
+/// describes.
+///
+/// The tests are found once, when the suite is constructed. A run covers those whose names contain the current filter,
+/// and prints their results. The counts and the failed names of the last run are kept until the next.
 class ElmE2EParallelTestSuite : public Testing::Test {
 public:
+    /// Creates a suite called `suiteName` of the tests in the fixture directory `testDir`. It has no tests if the
+    /// directory does not exist.
+    ///
+    /// The name of a test is `testPrefix` followed by the name of its file. `extraCompileFlags` is added to each
+    /// compiler command as it is, and must start with a space unless it is empty. `stressFlags` are the flags of the
+    /// programs that have no `-- FLAGS:` line. With `checkProcessOutput` the tests run in process mode.
     ElmE2EParallelTestSuite(const std::string& testDir,
                              const std::string& suiteName,
                              const std::string& testPrefix,
@@ -1848,6 +2043,11 @@ public:
         }
     }
 
+    /// Runs the tests whose names contain `filter`, all of them if it is empty, and returns whether none failed. A run
+    /// of no tests succeeds.
+    ///
+    /// The COMPILE-ERROR tests come first. Then the other tests are compiled, and those that compiled are run. A test
+    /// that does not compile fails.
     bool runFiltered(const std::string& filter) const {
         std::vector<std::string> pathsToRun;
         std::vector<std::string> namesToRun;
@@ -1857,7 +2057,6 @@ public:
             if (filter.empty() || name.find(filter) != std::string::npos) {
                 const std::string& path =
                     static_cast<const ElmE2ETestEntry*>(entry.get())->getPath();
-                // `-- LINUX-ONLY:` on another host: listed, neither run nor counted.
                 if (auto why = eco_test::hostSkipReason(readFile(path))) {
                     std::cout << "  SKIP " << name << "  (" << *why << ")" << std::endl;
                     continue;
@@ -1878,7 +2077,6 @@ public:
         lastFailCount_ = 0;
         lastFailedTests_.clear();
 
-        // PHASE 0: `-- COMPILE-ERROR:` tests, which only compile (and must fail to).
         {
             std::vector<std::string> errorPaths, errorNames, runPaths, runNames;
             for (size_t i = 0; i < pathsToRun.size(); i++) {
@@ -1906,7 +2104,6 @@ public:
         const size_t compileErrorPassed = lastPassCount_;
         const size_t compileErrorFailed = lastFailCount_;
 
-        // PHASE 1: Compile all Elm files to MLIR
         auto compileResults = compileAllElmTests(testDir_, name_, pathsToRun, extraCompileFlags_);
 
         std::vector<std::string> mlirPaths;
@@ -1928,13 +2125,11 @@ public:
             }
         }
 
-        // PHASE 2: Run MLIR tests in parallel
         std::cout << "\nRunning " << mlirPaths.size() << " MLIR tests in parallel...\n";
 
         IsolatedTestRunner::ParallelTestSummary summary;
         if (!mlirPaths.empty()) {
-            // Refresh startMs per-run so each child sees a near-current zero
-            // point for wall-clock timeouts.
+            // Set for each run, because the programs measure their time limit from it.
             auto flagsPerRun = stressFlags_;
             if (flagsPerRun.has_value()) {
                 flagsPerRun->startMs = static_cast<int64_t>(
@@ -1968,32 +2163,37 @@ private:
     std::string testPrefix_;
     std::string extraCompileFlags_;
     std::optional<ElmE2EBase::StressFlags> stressFlags_;
-    // Phase 1 step 8b: CHECK sees eco-thread output + raw fd 1/2 output and is
-    // verified by the parent; EXIT is enforced; stdin is /dev/null or STDIN.
     bool checkProcessOutput_ = false;
     std::vector<std::unique_ptr<ElmE2ETestEntry>> testEntries_;
 
+    // The results of the last run. Mutable because the framework's functions that run tests are `const`.
     mutable size_t lastPassCount_ = 0;
     mutable size_t lastFailCount_ = 0;
     mutable std::vector<std::string> lastFailedTests_;
 };
 
 // ============================================================================
-// Factory Function
+// Making a suite
 // ============================================================================
 
-// BUILD_DIR is plumbed in via target_compile_definitions in test/CMakeLists.txt
-// and resolves to ${CMAKE_BINARY_DIR}. The per-package shadow under
-// ${BUILD_DIR}/test/<dirName>/ holds the elm.json the compiler walks up to
-// find, so eco-stuff/ and elm-stuff/ land inside the build tree.
 #ifndef BUILD_DIR
+/// The root of the build tree, which holds the fixture directories. The build normally defines it; this is the value
+/// when it does not.
 #define BUILD_DIR "/work/build"
 #endif
 
+/// Returns the fixture directory called `dirName`, which need not exist.
+///
+/// It is in the build tree and has an `elm.json` of its own, so that the compiler, which is run there, puts its caches
+/// in the build tree too and not beside the sources.
 inline std::string findTestDir(const std::string& dirName) {
     return std::string(BUILD_DIR) + "/test/" + dirName;
 }
 
+/// Creates the suite of the fixture directory called `dirName`. The other parameters are those of the constructor of
+/// `ElmE2EParallelTestSuite`. If the directory does not exist, prints a warning to stderr, and the suite has no tests.
+///
+/// On Windows the suite has no tests, and its name says that it is skipped, so nothing is checked there.
 inline std::unique_ptr<ElmE2EParallelTestSuite> buildTestSuite(
     const std::string& dirName,
     const std::string& suiteName,
@@ -2002,13 +2202,8 @@ inline std::unique_ptr<ElmE2EParallelTestSuite> buildTestSuite(
     std::optional<ElmE2EBase::StressFlags> stressFlags = std::nullopt,
     bool checkProcessOutput = false) {
 #if defined(_WIN32)
-    // Windows v1: the Elm → MLIR → JIT pipeline trips the same
-    // Allocator::resolve "Pointer above heap end" assertion the codegen
-    // suite hits (see test/main.cpp's `_WIN32` gate). The Elm suites all
-    // share that JIT path, so point them at a non-existent directory; the
-    // parallel suite finds zero .mlir files and reports a zero-test pass.
-    // Re-enabling these once the Win64 HPtr-return ABI issue is fixed is
-    // W5 follow-up.
+    // Programs run through the JIT have failed on Windows, in `Allocator::resolve`. Because of that this names a
+    // directory that does not exist, in which the suite finds no tests.
     (void)dirName;
     return std::make_unique<ElmE2EParallelTestSuite>(
         "win-skipped/" + dirName,

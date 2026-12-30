@@ -1,14 +1,13 @@
 module Compiler.ConfigModeDefaultsTest exposing (suite)
 
 {-| Tests that a build mode's defaults are a layer under the file, the
-environment and the command line (plans/dev-and-optimized-modes.md, phase 1):
-`Config.decoderWith base` fills every key `eco-config.json` leaves out from
-`base`, and a setting the file, an `ECO_*` variable or a flag names overrides
-`base` for that setting alone.
+environment and the command line: `Config.decoderWith base` fills the keys
+`eco-config.json` leaves out from `base`, and a setting that the file, an
+`ECO_*` variable or a flag names overrides `base` for that setting alone.
 
 Without these tests, a dev-mode default could be lost whenever a project has an
-`eco-config.json` (if omitted keys came from `Config.default` again), or
-override the file's own settings (if dev mode were applied after decoding).
+`eco-config.json` (if omitted keys came from `Config.default`), or override the
+file's own settings (if dev mode were applied after decoding).
 
 The layering tests use a test-only base, `testBase`, that differs from
 `Config.default` in a top-level switch, a nested block, a doubly nested block,
@@ -17,19 +16,23 @@ documents written inline.
 
 What the tests establish:
 
-  - An empty document, and documents that set other keys of the same blocks,
-    decode to `testBase`'s values for every key they leave out, including
+  - An empty document decodes to `testBase`. A document that sets other keys
+    of the same blocks keeps the values in which `testBase` differs, including
     `mono.engine` and `borrow.reify`.
-  - A key the document sets wins over `testBase`.
-  - `Config.decoder` is `decoderWith Config.default`.
-  - An environment or command-line setting applied to `testBase` changes that
-    setting alone.
-  - Dev mode's defaults are `Config.default` with `native.optLevel` 0 and the
-    optimization-only front-end passes off (LSS, eta-expansion, bytes fusion,
-    aggregate promotion, constructor inlining, sret/psplit/sretFresh, CAF
-    hoisting of constant data), and nothing else; `inline.postMono` stays on. The cache key differs between the
-    modes. A value from the file, the environment or the command line wins over
-    either mode's default.
+  - A key the document sets wins over `testBase`, but an unrecognized engine
+    or `reify` word keeps `testBase`'s value.
+  - `Config.decoder` and `decoderWith Config.default` agree on an empty
+    document.
+  - `ECO_OPT_LEVEL` applied to `testBase` changes `native.optLevel` alone.
+  - Dev mode's defaults are `Config.default` with `native.optLevel` 0, the
+    nine switches of `frontEndSwitches` off and `incremental` on, and nothing
+    else, so `inline.postMono` stays on. The cache key differs between the modes.
+  - `incremental` has no part in the cache key, since a build with it off must not
+    throw away the list of modules of a build with it on. The file sets it, and
+    `ECO_INCREMENTAL` or the flag sets it both ways.
+  - For those switches and `native.optLevel`, a value from the file wins over
+    either mode's default. So does one from the environment or the command
+    line, tested for `mono.lss.enabled` and `native.optLevel`.
 
 -}
 
@@ -72,6 +75,9 @@ testBase =
     }
 
 
+{-| Returns what `Config.decoderWith base` reads from the JSON text `src`, or an
+error message quoting `src`.
+-}
 decodeWith : Config.EcoConfig -> String -> Result String Config.EcoConfig
 decodeWith base src =
     let
@@ -83,8 +89,9 @@ decodeWith base src =
         |> Result.mapError (\_ -> "eco-config did not decode: " ++ src)
 
 
-{-| Applies the environment or command-line setting read from variable `var`
-with value `raw` to `cfg`.
+{-| Returns `cfg` changed by the setting whose variable is `var`, given the value
+`raw`, or `Nothing` when `subset` has no such setting or the value is refused. A
+flag that takes a value is the same `Setting` as its variable.
 -}
 applySetting : String -> String -> Config.EcoConfig -> Maybe Config.EcoConfig
 applySetting var raw cfg =
@@ -95,6 +102,8 @@ applySetting var raw cfg =
         |> Maybe.map (\set -> set cfg)
 
 
+{-| The layering tests, then the tests of dev mode's defaults.
+-}
 suite : Test
 suite =
     describe "Config mode defaults"
@@ -170,9 +179,35 @@ suite =
                     Config.devDefaults
                         |> withOptLevel Config.default.native.optLevel
                         |> withFrontEndSwitches True
+                        |> withIncremental False
                         |> Expect.equal Config.default
             , test "the cache keys of the two modes differ" <|
                 \_ -> Config.hash Config.devDefaults |> Expect.notEqual (Config.hash Config.default)
+            , test "dev mode keeps caches for the next build, optimized mode does not" <|
+                \_ ->
+                    ( Config.devDefaults.incremental, Config.default.incremental )
+                        |> Expect.equal ( True, False )
+            , test "incremental has no part in the cache key" <|
+                \_ ->
+                    [ Config.default, Config.devDefaults ]
+                        |> List.map (\cfg -> Config.hash (withIncremental True cfg) == Config.hash (withIncremental False cfg))
+                        |> Expect.equal [ True, True ]
+            , test "a file's incremental wins in either mode" <|
+                \_ ->
+                    [ decodeWith Config.default """{ "incremental": true }"""
+                    , decodeWith Config.devDefaults """{ "incremental": false }"""
+                    ]
+                        |> List.map (Result.map .incremental)
+                        |> Expect.equal [ Ok True, Ok False ]
+            , test "ECO_INCREMENTAL or --incremental wins in either mode" <|
+                \_ ->
+                    [ applySetting "ECO_INCREMENTAL" "1" Config.default
+                    , applySetting "ECO_INCREMENTAL" "on" Config.default
+                    , applySetting "ECO_INCREMENTAL" "0" Config.devDefaults
+                    , applySetting "ECO_INCREMENTAL" "off" Config.devDefaults
+                    ]
+                        |> List.map (Maybe.map .incremental)
+                        |> Expect.equal [ Just True, Just True, Just False, Just False ]
             , test "a file's switches win in dev mode" <|
                 \_ ->
                     decodeWith Config.devDefaults
@@ -223,6 +258,8 @@ suite =
         ]
 
 
+{-| Returns `cfg` with `native.optLevel` set to `level`.
+-}
 withOptLevel : Int -> Config.EcoConfig -> Config.EcoConfig
 withOptLevel level cfg =
     let
@@ -232,7 +269,14 @@ withOptLevel level cfg =
     { cfg | native = { native | optLevel = level } }
 
 
-{-| The nine optimization-only front-end switches dev mode turns off, in a
+{-| Returns `cfg` with `incremental` set to `on`.
+-}
+withIncremental : Bool -> Config.EcoConfig -> Config.EcoConfig
+withIncremental on cfg =
+    { cfg | incremental = on }
+
+
+{-| Returns the nine front-end optimization switches that dev mode turns off, in a
 fixed order.
 -}
 frontEndSwitches : Config.EcoConfig -> List Bool
@@ -249,6 +293,8 @@ frontEndSwitches cfg =
     ]
 
 
+{-| Returns `cfg` with the nine settings of `frontEndSwitches` all set to `on`.
+-}
 withFrontEndSwitches : Bool -> Config.EcoConfig -> Config.EcoConfig
 withFrontEndSwitches on cfg =
     let
@@ -283,6 +329,8 @@ withFrontEndSwitches on cfg =
     }
 
 
+{-| Returns `b` as JSON writes it.
+-}
 boolJson : Bool -> String
 boolJson b =
     if b then

@@ -13,53 +13,57 @@ of that store, taken after solving, and records those answers in data that
 does outlive it.
 
 The store and its terms, _point_, _class_ and _root_, are described in
-`Compiler.IR.Typed.TypeVars`, and the snapshot in `Compiler.Type.SolverSnapshot`. Two
-variables the solver unified are in one class and resolve to one root, so
-replacing every variable by its root gives each class one identity. A root is a
-point of the store the snapshot was taken from, and means nothing apart from
-it.
+`Compiler.IR.Typed.TypeVars`, and the snapshot in `Compiler.Type.SolverSnapshot`.
+Unifying two variables usually puts them in one class, but one holding an alias,
+for example, can stay in a class of its own. The variables of a class resolve to
+one root, so replacing every variable by its root gives each class one identity.
+A root is a point of the store the snapshot was taken from, so roots of
+different stores cannot be compared.
 
-The module produces three things from a snapshot.
+The module produces three kinds of result from a snapshot.
 
   - Variables replaced by their roots, by `normalizeNodeVars` and
     `normalizeAnnotationVars`.
-  - _Scheme roots_: for one definition, each type variable name of its
-    annotation mapped to a `Vars.RootedVar`, which is the variable's root
-    together with the super-type read from that root's content.
+  - _Scheme roots_: for one definition, type variable names of its
+    annotation, each mapped to a `Vars.RootedVar`, which is a root together
+    with the super-type read from that root's content.
     `normalizeAllSchemeRoots` builds them from variables already known by
     name, and `extractBinderRootsFromInferred` finds them by walking an
     annotation's type.
-  - _Arrow root stamps_: `stampArrowRoots` writes into the slot of each
-    function arrow the lockstep walk reaches the index of the root of the
-    variable that arrow is matched with, as a `TypeIds.SolverRoot`. Arrows
-    matched with variables of the same root get the same index. An arrow
-    matched with a variable whose root holds an alias gets the alias's root,
-    not that of the function type the alias expands to, so two arrows the
-    solver unified can get different indices.
+  - _Arrow root stamps_: where the lockstep walk matches a function arrow with
+    a function type of the solver, `stampArrowRoots` writes into the arrow's
+    slot the index of the root of the variable the arrow is matched with, as a
+    `TypeIds.SolverRoot`. Arrows stamped from variables of the same root get
+    the same index. A stamped arrow whose variable's root holds an alias gets
+    the alias's root, not that of the function type the alias expands to, so
+    two arrows the solver unified can get different indices.
     `Compiler.Core.TypeIds.ArrowSlot` says what the index means, and that it
     means something only together with its module.
     `stampAndInternNodes` stamps a module's node types the same way and
-    interns each stamped type (`Compiler.IR.Typed.TypeIntern`), so that the
-    typed-graph encoder finds their type-table rows by interned id.
+    interns each stamped type (`Compiler.IR.Typed.TypeIntern`), giving the ids
+    that `Compiler.IR.Typed.TypeTable.fromIds` can start a type table from.
 
-The last two rest on a _lockstep walk_, which descends a `Can.Type` and a
-solver variable together, matching the type's children with the children of
-the structure at the variable's root. It can follow only where the type has the
-shape of the solver's structure. Where the two differ, for example because
-the kinds of type differ, a record field is missing from the structure, a
-child of the type has no counterpart among the structure's children, or the
-root holds no structure, the walk goes no further down that branch: it records no scheme
-roots there, and the stamp leaves that part of the type as it was, so its
-arrows keep the slot they had. The one exception, a `Holey` alias whose
-arguments do not match the solver's in number, is given at `stampArrowRoots`.
-A `Filled` alias is walked through with the alias's own variable. Of a `Holey`
-alias only the arguments are walked, against the arguments of the solver's
-alias.
+`extractBinderRootsFromInferred` and the stamping rest on a _lockstep walk_,
+which descends a `Can.Type` and a solver variable together, matching the type's
+children with the children of the structure at the variable's root, or, where
+that root holds an alias, of the structure the alias expands to. A type variable
+is matched with whatever root it meets. A type that is not an alias can otherwise
+be followed only where it has the shape of the solver's structure; the names of
+types are not compared. Where the two differ, for example because the kinds of
+type differ, a record field is missing from the structure, a child of the type has no
+counterpart among the structure's children, or there is no structure, the walk
+goes no further down that branch: it records no scheme roots there, and the
+stamp leaves that part of the type as it was, so its arrows keep the slot they
+had. An exception, a `Holey` alias whose arguments do not match the solver's in
+number, is given at `stampArrowRoots`. Of a `Filled` alias only the body is
+walked, with the alias's own variable. Of a `Holey` alias only the arguments are
+walked, against the arguments of the solver's alias.
 
 @docs AllSchemeRoots, SchemeRootsForDef
 @docs normalizeNodeVars, normalizeAnnotationVars, normalizeAllSchemeRoots
 @docs extractBinderRootsFromInferred
 @docs stampArrowRoots, stampArrowRootsInAnnotation
+@docs stampAndInternNodes
 
 -}
 
@@ -73,9 +77,9 @@ import Compiler.Type.SolverSnapshot as SolverSnapshot exposing (SolverState)
 import Dict exposing (Dict)
 
 
-{-| The scheme roots of one definition: each type variable name of its
-annotation, mapped to the root of the variable's class and that root's
-super-type.
+{-| The scheme roots of one definition: type variable names of its annotation,
+each mapped to a root and that root's super-type. A name can be missing, such as
+one the lockstep walk did not reach.
 
 This is a name for a `Dict`, not a new type, so nothing checks that its keys are
 the variables of any annotation or that its roots come from one store.
@@ -160,10 +164,13 @@ normalizeAllSchemeRoots state allRoots =
 annotation's type against `annotVar`, the solver variable whose structure that
 type is expected to share.
 
-Each `TVar` the walk reaches is mapped to its root. The extension name of each
-record type it reaches is mapped to the root of the extension point of the
-solver's record structure. A variable the walk cannot reach is missing from the
-result, and the result is empty when the annotation quantifies no variables.
+A `TVar` the walk reaches maps its name to the root it is matched with. A record
+type matched with a `Record1` maps its extension name, if it has one, to the root
+of the `Record1`'s extension point. Where that extension is itself a record, this
+is the root of that record and not of the variable at the end of the chain. A
+name met more than once keeps the root met last. A variable the walk cannot reach
+is missing from the result, and the result is empty when the annotation
+quantifies no variables.
 
 -}
 extractBinderRootsFromInferred :
@@ -186,9 +193,8 @@ extractBinderRootsFromInferred state (Can.Forall freeVars tipe) annotVar =
 {-| Adds to `acc` the scheme roots found by a lockstep walk of `canType`
 against `var`.
 
-A record is matched only against the fields of the `Record1` at the root, by
-name, so a field the solver holds further along the record's extension chain
-is not walked.
+A record is matched only against the fields of one `Record1`, by name, so a
+field the solver holds further along the record's extension chain is not walked.
 
 -}
 walkTypeForBinders :
@@ -296,19 +302,20 @@ walkTypeForBinders state canType var acc =
 
 
 {-| Returns `canType` with the slot of each function arrow that a lockstep walk
-against `var` reaches set to `TypeIds.SolverRoot` of the index of the arrow's
-root.
+against `var` matches with a `Fun1` set to `TypeIds.SolverRoot` of the index of
+the arrow's root.
 
-An arrow's index is that of the root of the variable it is matched with, so
-arrows matched with variables of the same root get the same index. Where that
+A stamped arrow's index is that of the root of the variable it is matched with,
+so arrows stamped from variables of the same root get the same index. Where that
 root holds an alias, the `Fun1` is found by following the alias, but the index
 is still the alias's root, so two arrows the solver unified can get different
-indices. An arrow the walk does not reach keeps the slot it had. Within a
-record, only the fields of the `Record1` at the root are matched, by name, so a
-field the solver holds further along the record's extension chain is not
-stamped. Of a `Holey` alias only the arguments are stamped, paired by position
-with the arguments of the solver's alias; if the two lists differ in length,
-the arguments beyond the shorter one are dropped from the result.
+indices. An arrow not matched with a `Fun1` keeps the slot it had. Within a
+record, only the fields of one `Record1` are matched, by name, so a field the
+solver holds further along the record's extension chain is not stamped. Of a
+`Filled` alias only the body is stamped, not the arguments. Of a `Holey` alias
+only the arguments are stamped, paired by position with the arguments of the
+solver's alias; if the two lists differ in length, the arguments beyond the
+shorter one are dropped from the result.
 
 The index means something only together with the module whose solve produced
 it, as `Compiler.Core.TypeIds.ArrowSlot` describes.
@@ -483,10 +490,13 @@ lookupFlatType state rootIdx =
 -- STAMPING AND INTERNING
 
 
-{-| The state of `stampAndInternNodes`: the module's interned types, and for
-each root variable, indexed by the variable, every `( input, stamped, id )` it
-has been stamped with: the type given, the stamped type made from it, and that
+{-| The state of `stampAndInternNodes`: the module's interned types, and what has
+been stamped so far.
+
+`memo` is indexed by root variable. Each entry `( input, stamped, id )` holds a
+type given for that variable, the stamped type made from it, and the stamped
 type's interned id.
+
 -}
 type alias StampIntern =
     { types : TypeIntern.Types
@@ -496,15 +506,14 @@ type alias StampIntern =
 
 {-| Returns the node types with each one that has a variable stamped as
 `stampArrowRoots` stamps it, and the `TypeIds` the typed-graph encoder interns
-into: every stamped type interned bottom-up, and the stamped types of each
-root variable with their ids.
+into. That holds the interned stamped types, and for each root variable the
+types stamped against it with their ids, the parts of a node's type included. A
+type without a variable is returned as it is and is not interned.
 
-A variable met again with a type equal to one it was already stamped from
-gives back that stamped type, the same object, and its id, without walking it
-again. The solver's conversion shares one type object between the nodes of a
-variable, so the `==` that finds it is usually one pointer compare. Stamping
-depends only on the type and the variable, so the result is the one
-`stampArrowRoots` would give, and nodes of one variable share it.
+A type equal to one already stamped against the same root of `state` is not
+stamped again: it gets the stamped type and the id made then. Stamping depends
+only on the type and the variable's root, so the result is the one
+`stampArrowRoots` would give.
 
 -}
 stampAndInternNodes : SolverState -> Array (Maybe (Can.Type Name.Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name.Name)), TypeIntern.TypeIds )
@@ -550,7 +559,7 @@ memoFind t entries =
 
 
 {-| Returns `stampArrowRoots state canType var`, its interned id, and the state
-with it interned and remembered for the variable's root.
+with it interned and, where the variable's root has a cell, remembered for it.
 -}
 stampIntern : SolverState -> Can.Type Name.Name -> Vars.Variable -> StampIntern -> ( Can.Type Name.Name, Int, StampIntern )
 stampIntern state canType var st =
@@ -602,8 +611,7 @@ row r out st =
 
 {-| Stamps and interns `canType` against the variable `var`, whose root has
 index `rootIdx` and nothing remembered for `canType`: each case stamps as the
-same case of `stampArrowRoots` does, its children against the variables the
-root's content pairs them with, and interns the stamped node from its
+same case of `stampArrowRoots` does, and interns the stamped node from its
 children's ids. A part `stampArrowRoots` leaves as it is is interned
 structurally.
 -}

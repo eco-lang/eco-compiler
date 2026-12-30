@@ -1,13 +1,17 @@
 module GcChurnRun exposing (main)
 
-{-| Allocates many short-lived records, so a small nursery collects often
-(plans/eco-run-jit-07-host-binary.md).
+{-| Allocation that keeps little alive, for the tests that eco-run survives garbage collections
+while JIT-compiled frames are on the stack. test/eco-run/run-eco-run-tests.sh runs it with the small
+nursery of test/eco-run/small-nursery.json, where collections are frequent, and compares the printed
+total. The tiering tests run it too, as a program with hot loops.
 -}
 
 import Stream
 import System
 
 
+{-| Adds the fields of 10,000 freshly built records, which depend on the round `r`, to the sum `s`.
+-}
 churnRound : Int -> Int -> Int
 churnRound r s =
     List.range 1 10000

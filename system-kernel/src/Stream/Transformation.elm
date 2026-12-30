@@ -12,7 +12,7 @@ unchanged, ones driven by an Elm function, and built-in ones for text and compre
     Stream.Transformation.gunzip
         |> Task.andThen (\gunzip -> Stream.pipeThrough gunzip compressed)
 
-Everything here that makes a transformation is a `Task`, not a `Transformation`. Each run of the
+Everything here that makes a transformation gives a `Task`, not a `Transformation`. Each run of the
 task creates a new transformation with nothing in it. [`readable`](#readable) and
 [`writable`](#writable) give its two sides: values written into the writable side come out,
 transformed, on the readable side. Reading, writing, closing, cancelling and piping work on those
@@ -27,9 +27,10 @@ the writable side, after which a write waits for room, as [`Stream.write`](Strea
 describes. A [`Stream.write`](Stream#write) into a transformation succeeds once its value has
 been transformed, not once the results have been read.
 
-A transformation can end early in two ways, and both act on both sides: results not yet read
-are dropped, and writes still waiting, later writes, a close and later reads fail, apart from
-bytes [`Stream.readLine`](Stream#readLine) has kept, which can still be read.
+A custom transformation whose step returns [`Close`](#CustomAction) ends early, but the results not
+yet read are kept. There are two other ways for a transformation to end itself early, and in both
+the results not yet read are dropped, and writes still waiting, later writes, a close and later
+reads fail, apart from bytes [`Stream.readLine`](Stream#readLine) has kept, which can still be read.
 
   - A custom transformation whose step returns `Cancel` is cancelled, and these fail with
     `Stream.Cancelled` and the step's reason.
@@ -229,7 +230,7 @@ writable (Stream.Internal.Transformation id) =
 {-| A task that creates a transformation from `String`s to their UTF-8 encoding as `Bytes`.
 
 A surrogate pair split across two strings is encoded as the one character it stands for. A lone
-surrogate becomes U+FFFD, on both backends, unlike [`Stream.writeString`](Stream#writeString).
+surrogate becomes the replacement character U+FFFD.
 
 -}
 textEncoder : Task x (Transformation String Bytes)
@@ -275,11 +276,10 @@ deflateRaw =
 
 {-| A task that creates a transformation that decompresses gzip-format `Bytes`.
 
-The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, or when
-the writable side is closed before the compressed data is complete. Data after the end of the
-compressed data is treated differently by the two backends: the native backend fails the
-transformation; on the JavaScript backend, whether such data is decompressed, ignored or fails
-the transformation depends on the data and on how it was split into written values.
+The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, when more
+data follows the end of the compressed data, or when the writable side is closed before the
+compressed data is complete. A second gzip member, as in concatenated gzip files, counts as
+such extra data.
 
 -}
 gunzip : Task x (Transformation Bytes Bytes)
@@ -289,9 +289,9 @@ gunzip =
 
 {-| A task that creates a transformation that decompresses deflate data in the zlib format.
 
-The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, or when
-the writable side is closed before the compressed data is complete. Data after the end of the
-compressed data fails it on the native backend, and is ignored on the JavaScript backend.
+The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, when more
+data follows the end of the compressed data, or when the writable side is closed before the
+compressed data is complete.
 
 -}
 inflate : Task x (Transformation Bytes Bytes)
@@ -302,9 +302,9 @@ inflate =
 {-| A task that creates a transformation that decompresses raw deflate data, which has no header
 or checksum.
 
-The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, or when
-the writable side is closed before the compressed data is complete. Data after the end of the
-compressed data fails it on the native backend, and is ignored on the JavaScript backend.
+The transformation fails, with `Stream.Failed`, when the data cannot be decompressed, when more
+data follows the end of the compressed data, or when the writable side is closed before the
+compressed data is complete.
 
 -}
 inflateRaw : Task x (Transformation Bytes Bytes)
@@ -324,8 +324,8 @@ codec kernel =
 
 
 -- KERNELS
--- The annotations fix the kernel ABI: both kernels rely on exactly these argument and result
--- shapes.
+-- The annotations fix the kernel ABI: the C++, Java and JavaScript kernels rely on these argument
+-- and result shapes.
 
 
 {-| Creates an identity pair whose readable side has the first number as its capacity and whose
@@ -361,8 +361,8 @@ kTextDecoder =
 
 
 {-| Creates a compressor pair, whose sides each have capacity one, and gives its id. The algorithm
-is 0 for gzip, 1 for deflate in the zlib format and 2 for raw deflate; any other number is raw
-deflate in both kernels.
+is 0 for gzip, 1 for deflate in the zlib format and 2 for raw deflate; any other number is taken
+as raw deflate.
 -}
 kCompressor : Int -> Task Never Int
 kCompressor =

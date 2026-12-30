@@ -26,6 +26,7 @@ set(ELM_TEST_PACKAGES
     elm-http
     elm-json
     elm-parser
+    elm-random
     elm-regex
     elm-time
     elm-url
@@ -171,6 +172,7 @@ add_executable(test
         codegen/StatepointFramePointerTest.cpp
         jit/EcoSplitUnitModuleTest.cpp
         jit/JitStartupTest.cpp
+        jit/JitPartsTest.cpp
         jit/JitObjectsTest.cpp
         jit/UnitSchedulerTest.cpp
         jit/JitStubTest.cpp
@@ -206,6 +208,7 @@ add_executable(test
         allocator/TensorObjectTest.cpp
         allocator/RootedSlotsTest.cpp
         allocator/TypeGraphTest.cpp
+        allocator/TypeDescTest.cpp
         allocator/SnapshotTest.cpp
         allocator/StackUnwindTest.cpp
         allocator/StackUnwindFpTest.cpp
@@ -255,10 +258,13 @@ add_executable(test
         kernel/BrowserKernelTest.cpp
         kernel/BytesKernelTest.cpp
         kernel/DebugKernelTest.cpp
+        kernel/ExecutableHashTest.cpp
         kernel/IntArithTest.cpp
         kernel/ListSortKernelTest.cpp
         kernel/JsArrayKernelTest.cpp
         kernel/KernelExportsTest.cpp
+        kernel/KernelMaybeTest.cpp
+        kernel/RandomEffectManagerTest.cpp
         kernel/RegexKernelTest.cpp
         kernel/TaskEffectManagerTest.cpp
         kernel/UtilsAppendEqualityTest.cpp
@@ -384,6 +390,10 @@ target_link_libraries(test LLVMOrcDebugging)
 # JitTooling/* (plans/eco-run-jit-15-tooling-and-release.md): the code map, the crash reporter and
 # eco-run's tooling functions (JitTooling.cpp, in EcoRunDriver).
 target_link_libraries(test EcoRunDriver EcoRunCrashReport)
+# ExecutableHash reads the test binary's own build id.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test PRIVATE "LINKER:--build-id=sha1")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     # HEAP_101 (plans/eco-run-jit-08-jit-frame-walk.md): stand-ins for JIT frames (frame
@@ -695,6 +705,137 @@ if(ECO_JVM_BACKEND AND NOT WIN32)
     cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_jvm_fixtures_deps)
 endif()
 
+# The type-descriptor oracle (test/scripts/check-type-descs-oracle.sh; plans/incremental-front-end-02-
+# type-descriptors.md, T8): ~100 Debug, Dynamic, Json.Auto, port and flags programs compiled with
+# names.typeDescs off and on, their registered type graphs and outputs compared under the JIT, as
+# executables, through the table fallback, under the port host and on the JVM. About 3 minutes; local
+# only, not part of check or full. ORACLE_MODES, ORACLE_FILTER, ORACLE_ECO and JOBS pass through.
+if(ECO_NATIVE_BACKEND AND NOT WIN32)
+    add_custom_target(type-descs-oracle
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-type-descs-oracle.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        DEPENDS aot-port-host
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the type-descriptor oracle (names.typeDescs off against on)"
+    )
+    function(_eco_type_descs_oracle_deps)
+        foreach(_t guida ecoc eco-boot-native eco-jvmc jvm-runtime jvm-jdk)
+            if(TARGET ${_t})
+                add_dependencies(type-descs-oracle ${_t})
+            endif()
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_type_descs_oracle_deps)
+endif()
+
+# The order-shuffle gate (test/scripts/check-order-shuffle.sh; plans/incremental-front-end-03-order-free-
+# output.md, B1, and -05-skip-global-phase.md, M-1): every E2E program compiled to MLIR text by default and with
+# the ids and the solver's work order shuffled by six seeds, the outputs compared byte for byte. Local only, not
+# part of check or full. SHUFFLE_ECO (a native eco; Stage 1 otherwise), SHUFFLE_SEEDS, SHUFFLE_FILTER,
+# SHUFFLE_SELF, SHUFFLE_ALLOW, SHUFFLE_SOLVER, SHUFFLE_PROBES, SHUFFLE_MODE and JOBS pass through.
+if(NOT WIN32)
+    add_custom_target(order-shuffle
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-order-shuffle.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the order-shuffle gate (default order against shuffled orders)"
+    )
+    function(_eco_order_shuffle_deps)
+        if(TARGET guida)
+            add_dependencies(order-shuffle guida)
+        endif()
+    endfunction()
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _eco_order_shuffle_deps)
+endif()
+
+# The gate of the solver's work loop (test/scripts/check-loop.sh; plans/incremental-front-end-05-skip-global-
+# phase.md, R1 to R3 and S1): every E2E program compiled with `test.loopCheck`, which marks the live specs along the
+# logged demands, translates each spec again on its own, stopping at a read of the program that the spec's record does not name,
+# and rebuilds the run-wide tables from each spec's part. The back end stops at a read of a type's layout that the key of the unit
+# does not cover (CGEN_118; plans/incremental-build-costs-05-layout-in-slices.md).
+# Local only, not part of check or full. Needs LOOP_ECO (a native eco); LOOP_SEEDS, LOOP_CHECKS, LOOP_FILTER,
+# LOOP_SELF, LOOP_SAMPLE, LOOP_MODE and JOBS pass through.
+if(NOT WIN32)
+    add_custom_target(loop-check
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-loop.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the work-loop gate (demand edges, specs translated alone, contributions)"
+    )
+endif()
+
+# The gate of what each spec's translation read (test/scripts/check-read-set.py; the same plan, S1): one edit of
+# the program below test/read-set for each kind of fact, which must change that fact and the read-set hash of the
+# specs whose record names it, and of no other; in optimized and in development mode. Local only, seconds. Needs
+# LOOP_ECO (a native eco), as loop-check does.
+if(NOT WIN32)
+    set(_read_set ${CMAKE_SOURCE_DIR}/test/scripts/check-read-set.py --eco $$LOOP_ECO --out ${CMAKE_BINARY_DIR}/test/read-set)
+    add_custom_target(read-set
+        COMMAND ${_read_set} --mode optimized
+        COMMAND ${_read_set} --mode dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the read-set gate (an edit for each kind of fact)"
+    )
+endif()
+
+# The gate of the MLIR fragment cache on disk (test/scripts/check-unit-cache.py; plans/incremental-front-end-04-
+# mlir-fragment-cache.md, C4 and C5): programs compiled with the cache cold, warm and with its files damaged, whose output must
+# be that of a build without the cache, and the programs of test/read-set and test/layout-set edited with a warm cache; in optimized
+# and in development mode. Local only. Needs CACHE_ECO (a native eco).
+if(NOT WIN32)
+    set(_unit_cache ${CMAKE_SOURCE_DIR}/test/scripts/check-unit-cache.py --eco $$CACHE_ECO)
+    # The sweep of the store both caches are kept in; part of state-file too.
+    set(_store_sweep ${CMAKE_SOURCE_DIR}/test/scripts/check-store-sweep.py)
+    add_custom_target(unit-cache
+        COMMAND ${_unit_cache} --mode verify --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-optimized
+        COMMAND ${_unit_cache} --mode verify --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/verify-dev
+        COMMAND ${_unit_cache} --mode on --edits --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-optimized
+        COMMAND ${_unit_cache} --mode on --edits --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/on-dev
+        COMMAND ${_store_sweep} --eco $$CACHE_ECO --build optimized --out ${CMAKE_BINARY_DIR}/test/unit-cache/sweep-optimized
+        COMMAND ${_store_sweep} --eco $$CACHE_ECO --build dev --out ${CMAKE_BINARY_DIR}/test/unit-cache/sweep-dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the MLIR fragment cache gate"
+    )
+endif()
+
+# The gate of the solver's state file (test/scripts/check-state-file.py; plans/incremental-front-end-05-skip-global-phase.md,
+# S5 to S7): programs compiled with the file missing, whole and damaged, and with a shuffled work order, whose output must be
+# that of a build without it, and a program edited with a state file from before the edit; in optimized and in
+# development mode. Local only. Needs STATE_ECO (a native eco).
+if(NOT WIN32)
+    set(_state_file ${CMAKE_SOURCE_DIR}/test/scripts/check-state-file.py --eco $$STATE_ECO --edits)
+    # The definitions file, which is kept beside the state file.
+    set(_definitions ${CMAKE_SOURCE_DIR}/test/scripts/check-definitions.py --eco $$STATE_ECO)
+    add_custom_target(state-file
+        COMMAND ${_state_file} --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/optimized
+        COMMAND ${_state_file} --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/dev
+        COMMAND ${_store_sweep} --eco $$STATE_ECO --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/sweep-optimized
+        COMMAND ${_store_sweep} --eco $$STATE_ECO --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/sweep-dev
+        COMMAND ${_definitions} --build optimized --out ${CMAKE_BINARY_DIR}/test/state-file/definitions-optimized
+        COMMAND ${_definitions} --build dev --out ${CMAKE_BINARY_DIR}/test/state-file/definitions-dev
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the solver state file gate"
+    )
+endif()
+
+# The object-level locality gate (test/scripts/check-jit-locality.sh; plans/incremental-front-end-03-
+# order-free-output.md, Gates, B7 and B8): the probes of design_docs/incremental-builds/experiments/
+# object-locality built, run under eco-run on a warm object cache after each edit, every code-unit miss
+# classified. About a minute; local only, not part of check or full. LOCALITY_ECO and LOCALITY_OUT pass
+# through.
+if(ECO_NATIVE_BACKEND AND NOT WIN32)
+    add_custom_target(jit-locality
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-jit-locality.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+        DEPENDS eco-run ecoc
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the object-level locality gate (JIT cache misses after an edit)"
+    )
+endif()
+
 # Weak-memory companions W1-W5 of the GC's TLA+ models: the genmc-check target
 # (test/genmc/CMakeLists.txt; option ECO_GENMC).
 if(ECO_NATIVE_BACKEND)
@@ -732,4 +873,14 @@ add_custom_target(jit-tier-tsan
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLLVM_DIR=${LLVM_DIR} -G ${CMAKE_GENERATOR}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-tier-tsan
     COMMENT "Building jit-tier-tsan with g++ and ThreadSanitizer"
+    VERBATIM)
+
+# Function bodies that several compile threads read when they need them, under ThreadSanitizer (CGEN_106). Standalone, as
+# jit-scheduler-tsan, with this build's MLIR; not in ALL.
+add_custom_target(jit-bodies-tsan
+    COMMAND ${CMAKE_COMMAND} -S ${CMAKE_CURRENT_SOURCE_DIR}/jit-bodies-tsan
+            -B ${CMAKE_CURRENT_BINARY_DIR}/jit-bodies-tsan -DCMAKE_CXX_COMPILER=g++
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMLIR_DIR=${MLIR_DIR} -DLLVM_DIR=${LLVM_DIR} -G ${CMAKE_GENERATOR}
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_CURRENT_BINARY_DIR}/jit-bodies-tsan
+    COMMENT "Building jit-bodies-tsan with g++ and ThreadSanitizer"
     VERBATIM)

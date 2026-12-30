@@ -188,9 +188,15 @@ EOF
 # spy.sh records its signal state, then hands over to spy.py, which records its argv and open
 # descriptors and execs the real eco-run. The shell's own script descriptor is close-on-exec, so
 # after `exec python3` the descriptors left are exactly those eco handed over.
+# The state is read with builtins only, before the spy has forked anything: a forked reader (grep)
+# races dash, which blocks every signal around its vfork and unblocks them only once the child has
+# exec'd, so under load the reader saw SigBlk fffffffe7ffbfeff, dash's own mask, not eco's
+# (plans/incremental-front-end-03-order-free-output.md, "B7 and B8 as built").
 cat > "$P/spy.sh" <<EOF
 #!/bin/sh
-grep -E '^Sig(Blk|Ign):' /proc/\$\$/status > "\$SPY_OUT.sig"
+while read -r key value; do
+    case \$key in SigBlk:|SigIgn:) echo "\$key \$value" ;; esac
+done < /proc/\$\$/status > "\$SPY_OUT.sig"
 exec python3 -I "$P/spy.py" "\$@"
 EOF
 cat > "$P/spy.py" <<EOF

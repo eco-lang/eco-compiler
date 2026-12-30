@@ -1,10 +1,20 @@
 module StringAffixTest exposing (main)
 
-{-| `String.startsWith` and `String.endsWith`, inline since plans/eco-span-06-eta-expand.md E2: ASCII
-(UTF-8 forms) and non-ASCII (UTF-16) Strings on either side, so all four width pairs; `""` on either side; an
-affix longer than the String; equal Strings; an affix ending in half of a surrogate pair; ropes (long `++`
-results) on either side, which call the kernel; and `List.filter (String.startsWith p)`. Recorded from Elm
-on node.
+{-| eco compiles `String.startsWith` and `String.endsWith` to inline code that compares units, with
+a separate reading for ASCII Strings (UTF-8) and for others (UTF-16) on each side. It calls the
+kernel for an affix of more than 32 units. This program checks:
+
+  - `starts` and `ends`: `""` on either side, an affix longer than the String, equal Strings, and
+    Strings that differ only in the second half of a surrogate pair. `starts` has each of the four
+    pairs of widths. `ends` lacks an ASCII affix of a UTF-16 String.
+  - `ropes`: affixes of a longer UTF-16 String, short ones and two of more than 32 units. The ASCII
+    affix that `ends` lacks is here.
+  - `filtered`: a partial application of each function passed to `List.filter`.
+
+The expected output is what Elm gives on node.
+
+Among what is not tested: a rope, a String kept as a tree of its pieces. The String named `rope` was
+meant to be one, but at 649 units it is short enough for `++` to copy.
 
 -}
 
@@ -14,11 +24,15 @@ on node.
 -- CHECK: filtered: (["item-1","item-10"],2)
 
 
+{-| Returns `String.startsWith` for each pair of an affix and a String.
+-}
 starts : List ( String, String ) -> List Bool
 starts pairs =
     List.map (\( p, s ) -> String.startsWith p s) pairs
 
 
+{-| Returns `String.endsWith` for each pair of an affix and a String.
+-}
 ends : List ( String, String ) -> List Bool
 ends pairs =
     List.map (\( p, s ) -> String.endsWith p s) pairs

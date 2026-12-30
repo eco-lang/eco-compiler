@@ -19,16 +19,20 @@ namespace eco::jit {
 
 namespace {
 
+/// Returns the size of a page in bytes.
 uint64_t pageSize() {
     static const uint64_t p = llvm::sys::Process::getPageSizeEstimate();
     return p;
 }
 
+/// Returns the smallest multiple of `a` that is at least `n`.
 uint64_t roundUp(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
+/// Returns the largest multiple of `a` that is at most `n`.
 uint64_t roundDown(uint64_t n, uint64_t a) { return n / a * a; }
 
-// Sets the protection of the whole pages of [lo, hi): read-write, or
-// read-execute.
+/// Makes every page that [lo, hi) touches readable, and executable if `exec` is
+/// set or else writable. Returns false if the system refuses. An empty range
+/// succeeds.
 bool protect(uint8_t *lo, uint8_t *hi, bool exec) {
     if (lo >= hi)
         return true;
@@ -36,6 +40,8 @@ bool protect(uint8_t *lo, uint8_t *hi, bool exec) {
     uint64_t b = roundUp(reinterpret_cast<uint64_t>(hi), pageSize());
 #if defined(_WIN32)
     DWORD old;
+    // A reserved page must be committed before it can be given a protection.
+    // Pages that are committed already may be in the range too.
     if (!VirtualAlloc(reinterpret_cast<void *>(a), b - a, MEM_COMMIT, PAGE_READWRITE))
         return false;
     return VirtualProtect(reinterpret_cast<void *>(a), b - a,
@@ -176,8 +182,8 @@ bool CodeSlab::sealCode(uint8_t *p, uint64_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!makeExecutable(p, p + bytes))
         return false;
-    // Outside a link window the range is finished code from here on; inside
-    // one, `endLink` says so for the whole window.
+    // Inside a link window the pages are not marked yet: `endLink` marks the
+    // code of the whole window if it succeeds.
     if (codeWritableHi_ == 0)
         markPages((uint64_t)(p - base_), (uint64_t)(p - base_) + bytes, &PageState::code);
     llvm::sys::Memory::InvalidateInstructionCache(p, bytes);
@@ -194,7 +200,6 @@ uint8_t *CodeSlab::allocateData(uint64_t bytes, unsigned align) {
     uint64_t start = roundDown(top - bytes, align);
     if (start < roundUp(low_, pageSize()))
         return nullptr;
-    // New pages at the top become writable once; data stays writable.
     uint64_t newHigh = size_ - start;
     if (newHigh > dataMapped_) {
         uint64_t mappedLo = size_ - roundUp(newHigh, pageSize());
@@ -209,18 +214,17 @@ uint8_t *CodeSlab::allocateData(uint64_t bytes, unsigned align) {
 
 std::string CodeSlab::prepareLink(uint64_t bytes, LinkPlacement placement) {
     std::lock_guard<std::mutex> lock(mutex_);
-    // FreshPages (HEAP_105): the code end moves to a page boundary, so the
-    // window below starts on a page that holds nothing, and no page holding
-    // code handed out before changes protection until `endLink` returns. The
-    // boundary is never above the data's lowest page (`allocateData` keeps
-    // data above `roundUp(low_, page)`), so a full slab stays full.
+    // Rounding the code end up to a page boundary cannot pass the lowest page of
+    // data, because the allocating functions keep code and data on separate pages.
+    // So a full slab stays full, and no check for room is needed.
     if (placement == LinkPlacement::FreshPages)
         low_ = roundUp(low_, pageSize());
     const uint64_t gapLo = roundUp(low_, pageSize());
     const uint64_t gapHi = size_ - roundUp(high_, pageSize());
     if (bytes == 0 || gapLo >= gapHi)
         return "";
-    // Code: from the page holding the current end up to `bytes` beyond it.
+    // The link may put all of `bytes` into code or all of it into data, so each
+    // side gets pages for the whole amount, and the two may overlap in the gap.
     const uint64_t codeLo = roundDown(low_, pageSize());
     const uint64_t codeHi = std::min(roundUp(low_ + bytes, pageSize()), gapHi);
     if (codeHi > codeLo && !makeWritable(base_ + codeLo, base_ + codeHi))
@@ -228,7 +232,6 @@ std::string CodeSlab::prepareLink(uint64_t bytes, LinkPlacement placement) {
                " bytes of the JIT code slab writable (out of memory?)";
     codeWritableLo_ = low_;
     codeWritableHi_ = codeHi;
-    // Data: `bytes` below the current top, made writable once (as allocateData does).
     const uint64_t dataLo = std::max(gapLo, roundDown(size_ - high_ - std::min(bytes, size_ - high_), pageSize()));
     const uint64_t newMapped = size_ - dataLo;
     if (newMapped > dataMapped_) {
@@ -244,9 +247,8 @@ bool CodeSlab::endLink() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (codeWritableHi_ == 0)
         return true;
-    // Every page from the one that held the code end at `prepareLink` to the
-    // code end now holds code: executable again, whether or not this link
-    // allocated or sealed any of it (a data-only object allocates no code).
+    // The first page is included even if the link allocated no code:
+    // `prepareLink` made it writable, and it may hold earlier code.
     const uint64_t lo = roundDown(codeWritableLo_, pageSize());
     const uint64_t hi = roundUp(low_, pageSize());
     const uint64_t codeLo = codeWritableLo_;

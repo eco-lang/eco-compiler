@@ -1,8 +1,24 @@
-// The runtime's before-exit hook (plans/eco-run-jit-06-speculative-lowering.md, step 1):
-// `eco_set_before_exit_hook` and `eco_run_before_exit_hook`. The hook runs at most once per
-// process (a concurrent caller waits for it), so each case runs in a forked child
-// (ForkedChild.hpp); no case calls an exit function (the exit order is covered by
-// test/codegen/jit_spec_system_exit.mlir). See JitTests.hpp.
+// The runtime lets a host set one function to run before the process exits, the before-exit hook. If it ran twice, or
+// if a second thread's exit went on while it was still running, work that must finish before the exit could be repeated
+// or cut short. These tests check `eco_set_before_exit_hook` and `eco_run_before_exit_hook` for that.
+//
+// A process has one run of the hook, and the first call of `eco_run_before_exit_hook` uses it up. So each case runs in
+// a forked child, which starts with the run unused as long as nothing in the test process has called that function. The
+// hooks record what happened in global counters and flags, and the child's exit status reports the result.
+//
+// - `testNoHook`: a call of `eco_run_before_exit_hook` with no hook set uses up the one run, so a hook set afterwards
+//   is not called.
+// - `testRunsOnce`: setting a hook does not call it, the first call of `eco_run_before_exit_hook` does, and two more
+//   calls do not.
+// - `testCleared`: a hook that was set and then cleared is not called.
+// - `testConcurrentCallerWaits`: a call from a second thread returns only after the hook has finished, a call from
+//   inside the hook returns, and the hook runs once.
+//
+// Among what is not tested: the hook's place in a real exit, before the flushes and `atexit` handlers, because no case
+// calls an exit function; and replacing one hook with another. `test/codegen/jit_spec_system_exit.mlir` does end a
+// program through `eco_terminate_process`, but checks only its exit status and output.
+//
+// On Windows there is no `fork`, and no case is registered.
 
 #include "JitTests.hpp"
 
@@ -18,11 +34,14 @@
 
 namespace {
 
+/// How many times `countingHook` has run in this process.
 std::atomic<int> gHookCalls{0};
+/// A hook that only counts its calls.
 void countingHook() { ++gHookCalls; }
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs `scenario` in a forked child, and fails the test with the child's wait status and stderr if the child ends in
+/// any way other than by exiting with 0. There is no time limit: a child that hangs hangs the test.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
@@ -30,6 +49,8 @@ void inChild(const std::function<int()> &scenario) {
 }
 #endif
 
+/// Makes the enclosing function return 1, after printing the condition and line to stderr, if `cond` is false. It is a
+/// macro so that it can return from the scenario and print the condition's text.
 #define HOOK_CHECK(cond)                                                                       \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -38,9 +59,9 @@ void inChild(const std::function<int()> &scenario) {
         }                                                                                      \
     } while (0)
 
-// With no hook set, running the hook does nothing (and a hook set afterwards never runs: the one
-// run is spent).
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `eco_run_before_exit_hook` uses up the one run even with no hook set: the next call does not call a hook
+/// set in between.
 void testNoHook() {
     inChild([] {
         eco_run_before_exit_hook();
@@ -52,8 +73,9 @@ void testNoHook() {
 }
 #endif
 
-// A counting hook runs once on the first call; later calls do nothing.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that setting a hook does not call it, that the first `eco_run_before_exit_hook` calls it once, and that two
+/// more do not call it.
 void testRunsOnce() {
     inChild([] {
         eco_set_before_exit_hook(&countingHook);
@@ -68,8 +90,8 @@ void testRunsOnce() {
 }
 #endif
 
-// A cleared hook is not called.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a hook cleared before `eco_run_before_exit_hook` is first called is not called.
 void testCleared() {
     inChild([] {
         eco_set_before_exit_hook(&countingHook);
@@ -81,19 +103,27 @@ void testCleared() {
 }
 #endif
 
+/// Whether `slowHook` has started, and whether it has got to its end.
 std::atomic<bool> gSlowBegun{false}, gSlowDone{false};
+/// How many times the nested call in `slowHook` has returned.
 std::atomic<int> gNestedReturned{0};
+/// A hook that calls `eco_run_before_exit_hook` from inside itself, then sleeps so that another thread has time to call
+/// it while the hook still runs.
 void slowHook() {
     gSlowBegun = true;
-    eco_run_before_exit_hook();   // a nested call on the hook's own thread returns at once
+    eco_run_before_exit_hook();
     ++gNestedReturned;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     gSlowDone = true;
 }
 
-// A second thread that exits while the hook runs on the first waits for it to finish before it
-// goes on (06 review S9); the hook still runs once, and a nested call from the hook returns.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that a call made while another thread runs the hook returns only after the hook has finished, that the call
+/// from inside the hook returns, and that the hook runs once.
+///
+/// The second call is made once the hook has begun, and the hook's sleep gives this thread time to make it while the
+/// hook runs. If this thread is delayed for longer than the sleep, the case still passes, but has not tested the wait.
+/// If the nested call waited for the hook instead of returning, the child would hang.
 void testConcurrentCallerWaits() {
     inChild([] {
         eco_set_before_exit_hook(&slowHook);

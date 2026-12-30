@@ -2,9 +2,9 @@ module Compiler.Canonicalize.LocalEnvironment exposing (LResult, add)
 
 {-| Before the bodies of a module can be canonicalized, the module's own
 top-level values, types and constructors have to be in scope, and this module
-puts them there. Adding them is also where a module's declarations are checked
-against each other: names declared twice, badly formed type parameters,
-recursive type aliases, and types too large for the runtime's heap objects.
+puts them there. Adding them is also where a module's declarations are checked:
+for names declared twice, badly formed type parameters, recursive type aliases,
+and types too large for the runtime.
 
 `add` extends an environment, which already holds whatever the imports bring
 in (see `Compiler.Canonicalize.Environment`), in three steps.
@@ -17,26 +17,28 @@ are canonicalized and entered in dependency order, so an alias can refer to one
 declared after it; the order comes from the strongly connected components of
 the graph in which an alias points at each unqualified type name in its body.
 A component holding more than one alias, or an alias that names itself, is
-reported as `RecursiveAlias`. An alias's parameters must be exactly the type
-variables its body uses, and an alias of a record type may have at most
-`HeapLimits.maxRecordFields` fields.
+refused as a `RecursiveAlias`, once the parameters of the alias named in the
+error have been checked. An alias's parameters must be exactly the type
+variables its body uses, and an alias whose body is a record type may have at
+most `HeapLimits.maxRecordFields` fields.
 
 Values come second: the top-level values, plus the ports of a port module or
 the `command` and `subscription` names of an effect module.
 
-Constructors come last: those of every union, and one for each alias of a
-closed record type, which is a function from the record's fields to the record.
-A union constructor may have at most `HeapLimits.maxCtorFields` arguments, and
-one with no arguments must be among the first 1024 of its union
-(`HeapLimits.maxNullaryCtorIndex`).
-Each union also gets its _constructor options_ (`Can.CtorOpts`) here: `Unbox`
-for exactly one constructor with exactly one argument, `Enum` when every
-constructor has no arguments, and `Normal` otherwise.
+Constructors come last: those of every union, and one for each alias whose own
+body is a closed record type, which takes the record's fields as arguments and
+gives the record. An alias of such an alias has none. A union constructor may
+have at most `HeapLimits.maxCtorFields` arguments. Its index in the union,
+counted from zero, may be at most `HeapLimits.maxCtorIndex`, or
+`HeapLimits.maxNullaryCtorIndex` if it has no arguments. Each union also gets
+its _constructor options_ (`Can.CtorOpts`) here: `Unbox` for exactly one
+constructor with exactly one argument, `Enum` when no constructor has an
+argument, and `Normal` otherwise.
 
 Values, types and constructors are three separate namespaces, each checked
 for duplicates on its own, so a type and a constructor may share a name. A
-local value or constructor replaces an imported one of the same name rather
-than making it ambiguous.
+local value, type or constructor replaces an imported one of the same name
+rather than making it ambiguous.
 
 @docs LResult, add
 
@@ -88,10 +90,9 @@ type alias Aliases =
 `module_` declares, together with the module's canonical unions and aliases, or
 the errors of the first step that fails.
 
-Types are added first, then values, then constructors, and a local value or
-constructor replaces an imported one of the same name. The checks made on the
-way are the ones the module documentation lists: duplicate types, values and
-constructors, type parameters, recursive aliases, and the field limits.
+Types are added first, then values, then constructors, and a local name replaces
+an imported one of the same kind. The module documentation describes the checks
+made on the way. A type that does not canonicalize is an error too.
 
 -}
 add : Src.Module -> Env.Env -> LResult i w ( Env.Env, Unions, Aliases )
@@ -235,7 +236,7 @@ addUnion home types ((A.At _ (Src.Union ( _, A.At _ name ) _ _ _)) as union) =
 
 {-| Returns `env` with every alias in `aliases` added, taken in the order of
 the strongly connected components of their dependency graph, so that each alias
-is canonicalized after the aliases it names.
+is canonicalized after the other local aliases it names.
 -}
 addAliases : List (A.Located Src.Alias) -> Env.Env -> LResult i w Env.Env
 addAliases aliases env =
@@ -358,7 +359,7 @@ recordFieldCount (A.At _ tipe) =
 
 
 {-| Returns an alias as a node of the alias dependency graph: the alias, its
-name as the key, and the type names its body uses as edges.
+name as the key, and the unqualified type names its body uses as edges.
 -}
 toNode : A.Located Src.Alias -> ( A.Located Src.Alias, Name.Name, List Name.Name )
 toNode ((A.At _ (Src.Alias aliasData)) as alias) =
@@ -374,9 +375,8 @@ toNode ((A.At _ (Src.Alias aliasData)) as alias) =
 
 {-| Returns `edges` with every unqualified type name used in a type added.
 
-Qualified names are left out, because a module cannot name its own types
-qualified. Names that are not local aliases are kept, and the graph ignores
-them.
+Qualified names are left out: they refer to imported types. Names that are not
+local aliases are kept, and `Graph.stronglyConnComp` ignores them.
 
 -}
 getEdges : Src.Type -> List Name.Name -> List Name.Name
@@ -493,7 +493,7 @@ checkAliasFreeVars (A.At aliasRegion (Src.Alias aliasData)) =
 
 
 {-| Returns `freeVars` with every type variable in a type added, including a
-record's extension variable, each mapped to the region of an occurrence.
+record's extension variable, each mapped to the region of one occurrence.
 -}
 addFreeVars : Src.Type -> Dict Name.Name A.Region -> Dict Name.Name A.Region
 addFreeVars (A.At region tipe) freeVars =
@@ -607,8 +607,8 @@ canonicalizeAlias ({ home } as env) (A.At _ (Src.Alias aliasData)) =
             )
 
 
-{-| Returns the constructor of a record alias. Its type is a curried function
-taking the record's fields in `Can.fieldsToList` order and returning the alias
+{-| Returns the constructor of a record alias. Its type has one arrow for each
+of the record's fields, in `Can.fieldsToList` order, and ends in the alias
 applied to its own parameters, with the record as its body.
 -}
 toRecordCtor : ModuleName.Canonical -> Name.Name -> List Name.Name -> Dict Name.Name (Can.FieldType Name) -> Env.Ctor
@@ -666,8 +666,8 @@ canonicalizeUnion ({ home } as env) (A.At _ (Src.Union ( _, A.At _ name ) avars 
 its position in the union, or fails with `TooLarge` at the constructor when it
 has more than `HeapLimits.maxCtorFields` arguments, has none and an `index`
 over `HeapLimits.maxNullaryCtorIndex`, or has an `index` over
-`HeapLimits.maxCtorIndex`. The position and limit of the second
-are counted from one, as the report gives them.
+`HeapLimits.maxCtorIndex`. For the two index limits, the error gives the
+position and the limit counted from one.
 -}
 canonicalizeCtor : Env.Env -> Index.ZeroBased -> ( A.Located Name.Name, List Src.Type ) -> LResult i w (A.Located Can.Ctor)
 canonicalizeCtor env index ( A.At region ctor, tipes ) =
@@ -676,11 +676,11 @@ canonicalizeCtor env index ( A.At region ctor, tipes ) =
         ReportingResult.throw (Error.TooLarge region (Error.TooManyCtorFields ctor) (List.length tipes) HeapLimits.maxCtorFields)
 
     else if List.isEmpty tipes && Index.toMachine index > HeapLimits.maxNullaryCtorIndex then
-        -- A nullary constructor is a constant word holding its index in 10 bits (HEAP_044).
+        -- A constant word has 10 bits for a nullary constructor's index.
         ReportingResult.throw (Error.TooLarge region (Error.NullaryCtorTooLate ctor) (Index.toHuman index) (HeapLimits.maxNullaryCtorIndex + 1))
 
     else if Index.toMachine index > HeapLimits.maxCtorIndex then
-        -- A heap Custom's constructor tag holds the index; the tags above maxCtorIndex are reserved.
+        -- The runtime reserves the constructor tags above maxCtorIndex.
         ReportingResult.throw (Error.TooLarge region (Error.CtorIndexTooLarge ctor) (Index.toHuman index) (HeapLimits.maxCtorIndex + 1))
 
     else

@@ -4,8 +4,9 @@
 namespace Elm {
 namespace BytesOps {
 
-// The list is walked twice: once to count, with no allocation, and again after the buffer is allocated to fill
-// it, from the list head as rooted across the allocation.
+// The list is walked twice: once to count its elements, and again to write them, from the head as corrected by any
+// collection that the allocation ran. Neither walk collects, so the new value is written in full before the next GC
+// point.
 HPointer fromList(HPointer list) {
     auto& allocator = Allocator::instance();
 
@@ -20,8 +21,7 @@ HPointer fromList(HPointer list) {
     total_size = (total_size + 7) & ~static_cast<size_t>(7);
 
     if (total_size >= allocator.getLargeObjectThreshold()) {
-        // The header and the body are separate allocations, either of which may collect. The body is pinned, so
-        // `dst` stays valid while the list is walked.
+        // A value this large has a separate body. The call may collect, and roots nothing for its caller.
         HPointer hp;
         {
             StackRootRangeGuard guard(&list, 1, 0x1);
@@ -55,9 +55,9 @@ HPointer fromString(void* str) {
     return encodeUtf8(str);
 }
 
-// Pass 1 checks the bytes and counts the UTF-16 units they decode to, so that the String can be allocated at its
-// exact size. Pass 2 decodes again, from the source re-resolved through its rooted handle, straight into the
-// String's units.
+// Pass 1 checks the bytes and counts the UTF-16 units to allocate. Pass 2 decodes them straight into the String,
+// reading the source at its address after the allocation. The two disagree on an overlong four-byte sequence, for
+// which pass 1 counts two units and pass 2 writes one.
 HPointer decodeUtf8(void* buf) {
     auto& allocator = Allocator::instance();
     auto src_view = alloc::byteBufferView(buf);
@@ -86,7 +86,7 @@ HPointer decodeUtf8(void* buf) {
             if ((src_view.data[i + 1] & 0xC0) != 0x80 ||
                 (src_view.data[i + 2] & 0xC0) != 0x80 ||
                 (src_view.data[i + 3] & 0xC0) != 0x80) return alloc::nothing();
-            // A four-byte sequence becomes a surrogate pair.
+            // Counted as a surrogate pair, without a look at the value.
             units += 2; i += 4;
         } else {
             return alloc::nothing();
@@ -100,8 +100,8 @@ HPointer decodeUtf8(void* buf) {
         bs = alloc::allocStringBlank(units);
     }
 
-    // Nothing allocates in this loop, so both src2.data and bs.chars stay valid. Pass 1 has checked every
-    // sequence, so the continuation bytes read here exist.
+    // Nothing in this loop collects, so `src2.data` and `bs.chars` stay good, and every write comes before the next
+    // GC point, which is `alloc::just`. Pass 1 has checked that the continuation bytes read here exist.
     auto src2 = alloc::byteBufferView(Allocator::resolveFast(srcHP));
     size_t dst = 0;
     for (size_t i = 0; i < len; ) {
@@ -135,8 +135,8 @@ HPointer decodeUtf8(void* buf) {
     return alloc::just(alloc::boxed(bs.hp), true);
 }
 
-// A UTF-16 String is copied into C++ memory, which no collection moves. Pass 1 counts the UTF-8 bytes, so the
-// buffer can be allocated at its exact size, and pass 2 encodes straight into it.
+// The units of a String that is not in a UTF-8 form are copied into C++ memory, which no collection moves. Pass 1
+// counts the UTF-8 bytes, so that the result can be allocated at its exact size, and pass 2 encodes straight into it.
 HPointer encodeUtf8(void* str) {
     if (!str) return empty();
 
@@ -170,7 +170,7 @@ HPointer encodeUtf8(void* str) {
         else out_bytes += 4;
     }
 
-    // Nothing allocates after allocByteBufferBlank, so bb.bytes stays valid for the whole loop.
+    // Nothing after this allocation collects, so `bb.bytes` stays good until every byte is written.
     alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(out_bytes);
     size_t off = 0;
     for (size_t i = 0; i < len; ++i) {
@@ -203,8 +203,8 @@ HPointer encodeUtf8(void* str) {
 }
 
 HPointer toList(void* buf) {
-    // Each `alloc::cons` may collect and move `buf`, so its bytes are copied to C++ memory first, and the list is
-    // built from the last byte back.
+    // Each `alloc::cons` may collect, which may make the view stale, so the bytes are copied to C++ memory first.
+    // `cons` roots the tail it is given, so `result` needs no guard.
     auto v = alloc::byteBufferView(buf);
     std::vector<u8> snap(v.data, v.data + v.length);
 
@@ -215,8 +215,9 @@ HPointer toList(void* buf) {
     return result;
 }
 
-// The list is walked twice: once to total the lengths, with no allocation, and again after the result is
-// allocated to copy, from the list head as rooted across the allocation.
+// The list is walked twice: once to total the lengths, and again to copy the bytes, from the head as corrected by any
+// collection that the allocation ran. Neither walk collects, so the views stay good, and the new value is written in
+// full before the next GC point.
 HPointer concat(HPointer bufferList) {
 
     size_t total_len = 0;
@@ -248,7 +249,7 @@ HPointer concat(HPointer bufferList) {
     return dst.hp;
 }
 
-// The 64 Base64 digits, indexed by the 6-bit value each stands for.
+/// The 64 Base64 digits, indexed by the 6-bit value each stands for.
 static const char base64_chars[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "abcdefghijklmnopqrstuvwxyz"
@@ -285,7 +286,7 @@ HPointer toBase64(void* buf) {
     return alloc::allocString(result);
 }
 
-// Returns the 6-bit value of the Base64 digit `c`, -1 for the padding `=`, or -2 for any other unit.
+/// Returns the 6-bit value of the Base64 digit `c`, -1 for the padding `=`, or -2 for any other unit.
 static int base64_decode_char(char16_t c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -306,7 +307,7 @@ HPointer fromBase64(void* str) {
     if (len == 0) return alloc::just(alloc::boxed(empty()), true);
     if (len % 4 != 0) return alloc::nothing();
 
-    // Only a capacity hint; the bytes pushed below decide the result's length.
+    // Only the capacity to reserve. The bytes pushed below decide the length of the result.
     size_t output_len = (len / 4) * 3;
     if (len >= 1 && buf[len - 1] == '=') output_len--;
     if (len >= 2 && buf[len - 2] == '=') output_len--;
@@ -320,7 +321,7 @@ HPointer fromBase64(void* str) {
         int c = base64_decode_char(buf[i + 2]);
         int d = base64_decode_char(buf[i + 3]);
 
-        // `c` and `d` may be padding (-1); only an invalid unit (-2) fails here.
+        // Padding (-1) passes this test. The next one refuses it for `a` and `b` only.
         if (a == -2 || b == -2 || (c == -2 && c != -1) || (d == -2 && d != -1)) {
             return alloc::nothing();
         }
@@ -339,7 +340,7 @@ HPointer fromBase64(void* str) {
     return alloc::just(alloc::boxed(hpResult), true);
 }
 
-// The 16 hexadecimal digits in lowercase, indexed by the 4-bit value each stands for.
+/// The 16 hexadecimal digits in lowercase, indexed by the 4-bit value each stands for.
 static const char hex_chars[] = "0123456789abcdef";
 
 HPointer toHex(void* buf) {
@@ -360,7 +361,7 @@ HPointer toHex(void* buf) {
     return alloc::allocString(result);
 }
 
-// Returns the 4-bit value of the hexadecimal digit `c`, in either case, or -1 for any other unit.
+/// Returns the 4-bit value of the hexadecimal digit `c`, in either case, or -1 for any other unit.
 static int hex_decode_char(char16_t c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;

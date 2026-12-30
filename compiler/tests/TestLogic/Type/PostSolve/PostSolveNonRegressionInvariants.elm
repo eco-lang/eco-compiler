@@ -8,8 +8,8 @@ module TestLogic.Type.PostSolve.PostSolveNonRegressionInvariants exposing
     )
 
 {-| Checks that PostSolve leaves alone the node types the solver had already
-worked out, so that a PostSolve that overwrites a solved type is caught, within
-the exemptions and the matching described below.
+worked out. A PostSolve that overwrote one could otherwise hand a wrong type to
+the phases after it without any report.
 
 Expressions and patterns in a canonical module carry node ids, and the two
 share one id space. The solver records an optional type per id, held in a
@@ -18,7 +18,7 @@ rewrites some of those entries. Here the array before PostSolve gives each
 node's _pre-type_ and the array after it gives its _post-type_. A pre-type is
 _structured_ when it is anything other than a bare `Can.TVar`. A _node kind_
 (`NodeKind`) sorts each id into a kernel reference, a record accessor, or
-anything else, because the checks exempt some of them, as described below.
+anything else, because the checks exempt some of them.
 
 There are two checks, and each returns a list of `Violation`s, empty when the
 check passes.
@@ -34,7 +34,7 @@ this check; one that only renames them consistently passes it.
 `checkPost006` looks at every node with a structured pre-type and a post-type,
 except kernel references and record accessors, and requires that every type
 variable name in the post-type also occurs in the pre-type. A `Can.Type` has no
-binders, so every variable name counts, including record extension variables
+binders, so every variable name counts, including record extension variables,
 the variables of an alias's arguments, and those of a `Filled` alias's body.
 
 `collectNodeKinds` builds the node kinds both checks take, and
@@ -55,11 +55,10 @@ import Maybe.Extra as Maybe
 
 {-| One node that failed one of the two checks.
 
-`invariant` is `"POST_005"` for a failure of `checkPost005` and `"POST_006"`
-for one of `checkPost006`. `kind` is the node's kind as text, `"Unknown"` when
-the check's `nodeKinds` has no entry for the id. When the node has no post-type
-at all, `postType` is `Can.TUnit` as a stand-in and `details` says the node
-disappeared.
+`invariant` is the label of the check that failed, which starts the violation's
+failure message. `kind` is the node's kind as text, `"Unknown"` when the check's
+`nodeKinds` has no entry for the id. When the node has no post-type at all,
+`postType` is `Can.TUnit` as a stand-in and `details` says the node disappeared.
 
 -}
 type alias Violation =
@@ -90,7 +89,7 @@ type NodeKind
 
 Kernel references in `nodeKinds` are skipped, and a node with no recorded kind
 is checked. Types are compared up to alpha-equivalence, as `alphaEq`
-describes, so only a consistent renaming of type variables is not reported.
+describes, so a consistent renaming of type variables is not reported.
 The violations come highest node id first.
 
 -}
@@ -258,8 +257,8 @@ alphaEq a b =
     alphaEqWith ( StdDict.empty, StdDict.empty ) a b /= Nothing
 
 
-{-| Extends `renaming` to cover `v1` standing for `v2`, or gives `Nothing` when
-either is already paired with something else.
+{-| Returns `renaming` with `v1` paired with `v2`, or `Nothing` when either is
+already paired with another name.
 -}
 bindVar : Name.Name -> Name.Name -> Renaming -> Maybe Renaming
 bindVar v1 v2 (( forward, backward ) as renaming) =
@@ -278,7 +277,8 @@ bindVar v1 v2 (( forward, backward ) as renaming) =
             Nothing
 
 
-{-| `alphaEq`, threading the renaming built so far.
+{-| Returns `renaming` extended by the pairs that make the two types
+alpha-equivalent, as `alphaEq` describes, or `Nothing` when no extension does.
 -}
 alphaEqWith : Renaming -> Can.Type Name -> Can.Type Name -> Maybe Renaming
 alphaEqWith renaming a b =
@@ -341,8 +341,8 @@ alphaEqWith renaming a b =
             Nothing
 
 
-{-| Returns the renaming under which two lists of types have the same length
-and match element by element, if there is one.
+{-| Returns `renaming` extended so that the two lists of types match element by
+element, or `Nothing` when no extension does or their lengths differ.
 -}
 alphaEqList : Renaming -> List (Can.Type Name) -> List (Can.Type Name) -> Maybe Renaming
 alphaEqList renaming xs ys =
@@ -358,8 +358,9 @@ alphaEqList renaming xs ys =
             Nothing
 
 
-{-| Returns the renaming under which two records have the same field names,
-with each field's type matching. Field indices are ignored.
+{-| Returns `renaming` extended so that the types of the fields of two records
+match, or `Nothing` when no extension does or the field names differ. Field
+indices are ignored.
 -}
 alphaEqFields :
     Renaming

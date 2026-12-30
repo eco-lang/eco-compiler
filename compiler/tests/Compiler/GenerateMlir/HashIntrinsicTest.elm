@@ -1,9 +1,9 @@
 module Compiler.GenerateMlir.HashIntrinsicTest exposing (suite)
 
-{-| Tests that a call of eco/system's value hash (`Eco.Kernel.FNV.hash`) at a
-known type is emitted as the `eco.hash` op while `hashIntrinsic` is on, and as a
-call of the kernel while it is off (plans/seq-data-structures-performance.md D1,
-`hashIntrinsic`).
+{-| Tests that a call of eco/system's value hash (`Eco.Kernel.FNV.hash`) on an Int
+or a String is emitted as the `eco.hash` op while the setting `hashIntrinsic` is on,
+and that on an Int it is a call of the kernel while the setting is off. Both forms are
+meant to give the same hash, so a program's results would not show which was emitted.
 
 Each fixture is a graph whose static main is `Main.main`, defined as the hash of
 one literal, printed with `Compiler.GenerateMlir.BackendModule.generateProgram`;
@@ -14,9 +14,9 @@ the tests read the printed MLIR text.
   - With `hashIntrinsic` off, the Int argument gives a call of
     `Eco_Kernel_FNV_hash` and no `eco.hash`.
 
-Among what is not tested: the typed chains of tuples and records (the E2E test
-`test/eco-system/src/HashTypedTest.elm` covers them) and the values the ops
-compute (`test/codegen/hash_inline_matches_runtime.mlir`).
+Among what is not tested: arguments of other types, such as tuples and records, which
+`test/eco-system/src/HashTypedTest.elm` covers, and the hashes that the ops compute, which
+`test/codegen/hash_inline_matches_runtime.mlir` compares with the runtime's.
 
 -}
 
@@ -34,6 +34,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The three tests, two with `hashIntrinsic` on and one with it off.
+-}
 suite : Test
 suite =
     Test.describe "Compiler.GenerateMlir: FNV.hash at a known type is eco.hash"
@@ -63,6 +65,9 @@ suite =
         ]
 
 
+{-| The default configuration, as a local name because record update syntax does not take
+a qualified one.
+-}
 default : Config.EcoConfig
 default =
     Config.default
@@ -118,7 +123,11 @@ generate cfg literal argType =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
+                , memberHomes = Dict.empty
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
     in

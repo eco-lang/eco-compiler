@@ -1,11 +1,22 @@
 //===- PlatformExports.cpp - C-linkage exports for Platform module ---------===//
 //
-// Each export decodes its arguments, then either builds a node of an effect bag or forwards to
-// `PlatformRuntime` or `PortRuntime`. A bag node is a Custom whose constructor is an `FxBagTag` value:
-// `Fx_Leaf` holds the home and the value, `Fx_Node` the list of bags, and `Fx_Map` the tagger and the inner
-// bag. Every field is boxed except an `Fx_Leaf` value made by `leaf_Int`, `leaf_Float` or `leaf_Char`: an
-// outgoing port's Int, Float or Char payload, kept raw with its slot kind (PORT_002, REP_BOX_001). The
-// registration exports return Unit.
+// A `Cmd` or `Sub` does nothing by itself: it is a value that describes effects, which `PlatformRuntime` reads later.
+// This file defines the kernel functions of the `Platform` module that `KernelExports.h` declares: those that build
+// such values, those that send messages, the one that runs a program, and those that register its ports and flags.
+//
+// A `Cmd` or `Sub` is a tree called an *effect bag*. Each node built here is a `Custom` whose constructor is an
+// `FxBagTag`:
+//
+// - `Fx_Leaf` holds a *home*, the String that names an effect manager, and the value meant for that manager;
+// - `Fx_Node` holds a list of bags;
+// - `Fx_Map` holds a *tagger*, the function to apply to the messages of a bag, and then that bag.
+//
+// Every field is a heap word, except the value of a leaf made by `leaf_Int`, `leaf_Float` or `leaf_Char`. That one is
+// raw, held as the bits of the number itself, and the leaf records its slot kind. These variants exist for an outgoing
+// port whose payload is an Int, a Float or a Char, which `leaf` could hold only boxed.
+//
+// The rest of the functions pass their arguments on to `PlatformRuntime` or `PortRuntime`. The two that send a message
+// return a Task, and the message goes out each time the Task runs, not when the function is called.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -26,19 +37,19 @@ using Export::decode;
 
 namespace {
 
-// Returns a copy of the port name `name`, "" for an embedded constant. Taken before a registration, which
-// may collect; toStdString itself does not allocate on the Elm heap.
+/// Returns the text of the String `name` as UTF-8, or "" if `name` is an embedded constant, as the empty String is.
+///
+/// The result is a copy, so it stays good when the registration it is passed to collects. Making it does not allocate
+/// on the Elm heap.
 std::string portNameOf(HPtr name) {
     HPointer nameHP = decode(name.toBits());
     void* namePtr = (nameHP.ptr_ind != 0) ? nullptr : Allocator::resolveFast(nameHP);
     return namePtr ? Elm::StringOps::toStdString(namePtr) : std::string();
 }
 
-// `Platform.sendToApp` and `sendToSelf` return Tasks, as in elm/core: a call builds a Task over
-// `( router, msg )` and sends nothing; the message goes out each time the Task runs (KERNEL_TASK_IO_001).
-// Until 2026-11-06 both sent at once, when called.
-
-// Returns the `( router, msg )` a send Task captures. Allocates.
+/// Returns the pair `( router, msg )`, the payload that the Task of a send captures. The router is the value through
+/// which an effect manager sends messages to the program or to itself. Both halves are stored as heap words. A GC
+/// point; the arguments are rooted for it.
 HPointer captureSend(HPtr router, HPtr msg) {
     Unboxable r;
     Unboxable m;
@@ -47,17 +58,20 @@ HPointer captureSend(HPtr router, HPtr msg) {
     return alloc::tuple2(r, m, 0);
 }
 
-// Reads the router and the message out of a send Task's captured tuple.
+/// Sets `router` and `msg` to the two halves of `captured`, a pair made by `captureSend`. It allocates nothing and
+/// roots nothing.
 void unpackSend(HPointer captured, HPointer& router, HPointer& msg) {
     Tuple2* t = static_cast<Tuple2*>(Allocator::resolveFast(captured));
     router = t->a.p;
     msg = t->b.p;
 }
 
-// The body of a `sendToApp` Task: sends the message to the program, then succeeds with `()`. The kernel's ABI is
-// boxed, so the message is converted to the program's message kind (PLAT_MSG_001). Natively this kernel is called
-// by no effect manager: the eco/system managers' Elm `onSelfMsg` bodies that call `Platform.sendToApp` are the JS
-// target's, replaced natively by C++ managers (plans/primitive-boxing-zero.md §6.1).
+/// Sends the message in `captured`, a pair made by `captureSend`, to the program, and returns a Task that succeeds with
+/// `()`. This is the body of the Task that `Platform.sendToApp` returns, called on each run.
+///
+/// The kernel receives every message as a heap word, but a program whose message kind is Int, Float or Char takes its
+/// messages raw, so the message is first converted to the program's message kind. Effect managers written in C++ do not
+/// send through this kernel. They call `PlatformRuntime` themselves, which takes a raw message as it is.
 HPointer sendToAppBody(HPointer captured) {
     HPointer router;
     HPointer msg;
@@ -67,7 +81,9 @@ HPointer sendToAppBody(HPointer captured) {
     return Elm::Platform::Scheduler::instance().taskSucceed(alloc::unit());
 }
 
-// The body of a `sendToSelf` Task: puts the message in the manager's mailbox, then succeeds with `()`.
+/// Puts the message in `captured`, a pair made by `captureSend`, in the mailbox of the effect manager its router
+/// belongs to, and returns a Task that succeeds with `()`. The message is dropped if the manager's process has ended.
+/// This is the body of the Task that `Platform.sendToSelf` returns, called on each run.
 HPointer sendToSelfBody(HPointer captured) {
     HPointer router;
     HPointer msg;
@@ -129,12 +145,15 @@ HPtr Elm_Kernel_Platform_leaf(HPtr home, HPtr value) {
     return HPtr::fromBits(encode(bag));
 }
 
-// An `Fx_Leaf` of `home` and the raw value `v` of slot kind `kind` (1 Int, 2 Float, 3 Char), the router's encoding
-// (slot 1's kind at bits 2-3 of the mask).
+/// Returns an `Fx_Leaf` for the effect manager named by the String `home`, holding `v` raw. A GC point; `home` is
+/// rooted for it.
+///
+/// `kind` is the slot kind of `v` and must be 1 for an Int, 2 for a Float or 3 for a Char, which is not checked.
 static HPtr leafRaw(HPtr home, Unboxable v, u8 kind) {
     std::vector<Unboxable> fields(2);
     fields[0].p = decode(home.toBits());
     fields[1] = v;
+    // The kind of field 1 is in bits 2 and 3 of the mask.
     HPointer bag = alloc::custom(alloc::Fx_Leaf, fields, static_cast<u64>(kind) << 2);
     return HPtr::fromBits(encode(bag));
 }
@@ -147,11 +166,6 @@ HPtr Elm_Kernel_Platform_leaf_Char(HPtr home, uint64_t c_raw) {
     return leafRaw(home, alloc::unboxedChar(static_cast<uint32_t>(c_raw & 0xFFFFFFFFu)), 3);
 }
 
-// The port and flags registrations are called from the generated @__eco_register_ports preamble before
-// Platform.worker runs (CGEN_101). A port name is the bare port name; PortRuntime rejects a duplicate (PORT_001).
-// A name that is an embedded constant (the empty String) registers as "". A type id names an entry of the
-// program's type graph (plans/native-port-values.md).
-
 HPtr Elm_Kernel_Platform_registerIncomingPort(HPtr name, int64_t typeId) {
     Elm::Platform::PortRuntime::instance().registerIncoming(portNameOf(name), static_cast<uint32_t>(typeId));
     return HPtr::fromBits(encode(alloc::unit()));
@@ -162,13 +176,11 @@ HPtr Elm_Kernel_Platform_registerOutgoingPort(HPtr name, int64_t typeId) {
     return HPtr::fromBits(encode(alloc::unit()));
 }
 
-// The type of the flags a host gives the program (PORT_007).
 HPtr Elm_Kernel_Platform_registerFlagsType(int64_t typeId) {
     Elm::Platform::PlatformRuntime::instance().setFlagsType(static_cast<uint32_t>(typeId));
     return HPtr::fromBits(encode(alloc::unit()));
 }
 
-// The closure `() -> flags` an eco/system Environment program's flags come from; initWorker calls it with unit.
 HPtr Elm_Kernel_Platform_registerFlagsInit(HPtr thunk) {
     Elm::Platform::PlatformRuntime::instance().setFlagsInit(decode(thunk.toBits()));
     return HPtr::fromBits(encode(alloc::unit()));

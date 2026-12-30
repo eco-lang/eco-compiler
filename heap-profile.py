@@ -1378,6 +1378,8 @@ def run_once(*, name: str, rep: int, change: str, cfg_path: Path,
         *budget,
         str(ECO_COMPILER), "make",
         "--optimize",
+        # The same work in every run, whatever an earlier one left in the front end's caches.
+        "--config", f"{REPO_ROOT}/compiler/cmake/bootstrap/caches-off.json",
         "--kernel-package", "eco/compiler",
         "--local-package", f"eco/kernel={REPO_ROOT}/eco-kernel",
         "--output=bin/eco-compiler-boot.mlir",

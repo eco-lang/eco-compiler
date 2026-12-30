@@ -1,14 +1,17 @@
 module Compiler.IR.MonoTest exposing (suite)
 
-{-| Tests for `Compiler.IR.Mono`. Mostly, that two types `Compiler.IR.Mono.eqLayout` calls equal always get the
-same `Mono.shallowLayoutKey`. `Compiler.MonoOpt.AbiCloning` files each layout
-group of a member's closure instances in a bucket keyed by such a key, so a call
-site whose type matches a group's representative under `eqLayout` must look in
-that group's bucket; if the implication failed, a site could miss a matching
-group and be declined, or stamped with a later group's code.
+{-| Tests for the relations between the type equalities, keys and maps of
+`Compiler.IR.Mono`, which the compiler relies on and which no type error would
+show to be broken.
+
+One is that two types `Mono.eqLayout` calls equal get the same
+`Mono.shallowLayoutKey`. `Compiler.MonoOpt.AbiCloning` files closure instances
+in buckets keyed by such strings, and looks for an instance with the layout of
+some calls in one bucket only. If the implication failed, it could miss a
+matching instance.
 
 `eqLayout` compares types ignoring the lambda-set annotations on their arrows
-(and the hash every compound type carries), and `shallowLayoutKey` writes the
+(and the hash a compound type can carry), and `shallowLayoutKey` writes the
 outer levels of a type without those annotations, so the implication should
 hold at every depth; it is checked at depth 4, AbiCloning's `fingerprintDepth`.
 
@@ -20,7 +23,7 @@ or two parameters, each arrow carrying one of a few annotations.
 
 What the tests establish:
 
-  - A fuzzed type and the same type with every arrow annotation and every hash
+  - A fuzzed type and the same type rebuilt with every arrow annotation
     replaced are `eqLayout`, and their keys at depth 4 are equal.
 
   - For two independently fuzzed types, either they are not `eqLayout` or their
@@ -32,20 +35,24 @@ What the tests establish:
     universe are single lower-case letters, so no two record types here share
     a string, the one conflation `specKeyType` does not map.
 
-  - `Mono.peelArgs` rebuilds a stage it cuts with `mFunction`, so its result is
-    `==` to the shorter stage built directly, stored hash included.
+  - When `Mono.peelArgs` cuts a stage of a function type, the first or a later
+    one, the result is `==` to the shorter stage built with `mFunction`.
 
   - For two independently fuzzed types, a spec-keyed map holding one finds the
     other exactly when `Mono.eqKeySpec` holds between them, and a layout-keyed
-    map exactly when `Mono.eqKeyLayout` does; the maps key a `Kv` by a
-    projection of the type, which must agree with those equalities.
+    map exactly when `Mono.eqKeyLayout` does. The maps look a type up by a
+    normalized form of it, which must agree with those equalities.
 
-  - The maps iterate in insertion order, and replacing the value of a key
-    already present keeps the key first stored and its place.
+  - A spec-keyed map lists its entries in insertion order. Replacing the value
+    of a key already present keeps the key first stored and its place, and a key
+    removed and inserted again goes last.
+
+  - `Mono.monoTypeToElm` writes a type as Elm source does, with parentheses only
+    where they are needed.
 
 Among what is not tested: that types that are not `eqLayout` get different
-keys, which the bucketing does not need and which fails by design below the
-cut.
+keys, which the bucketing does not need and which `shallowLayoutKey` does not
+promise; and the iteration order of a layout-keyed map.
 
 -}
 
@@ -60,12 +67,14 @@ import Hash
 import Test exposing (Test)
 
 
-{-| The two properties the module docstring lists.
+{-| The tests of the layout keys, the spec-key representatives, the maps and
+`peelArgs`.
 -}
 suite : Test
 suite =
     Test.describe "Compiler.IR.Mono"
         [ eqLayoutKeys
+        , elmText
         , specKeyTypes
         , mapKeys
         , Test.test "peelArgs rebuilds a cut stage with its own stored hash" <|
@@ -82,6 +91,33 @@ suite =
                     , Mono.mFunction (Mono.LTop 7) [ Mono.MFloat ] Mono.MString
                     ]
         ]
+
+
+{-| The test of `Mono.monoTypeToElm`.
+-}
+elmText : Test
+elmText =
+    let
+        custom : String -> List Mono.MonoType -> Mono.MonoType
+        custom =
+            Mono.mCustom (ModuleName.Canonical ( "eco", "example" ) "Main")
+
+        function : List Mono.MonoType -> Mono.MonoType -> Mono.MonoType
+        function =
+            Mono.mFunction Mono.topSynth
+    in
+    Test.test "monoTypeToElm writes Elm source" <|
+        \_ ->
+            [ custom "Box" [ custom "Box" [ Mono.MString ], custom "Id" [], Mono.mList Mono.MInt ]
+            , function [ function [ Mono.MInt ] Mono.MFloat, Mono.mList (function [ Mono.MChar ] Mono.MUnit) ] (function [ Mono.MInt ] Mono.MBool)
+            , Mono.mRecord (Dict.fromList [ ( "a", Mono.mTuple (Mono.T2 Mono.MInt (custom "Id" [])) ), ( "b", Mono.MVar (Id.fromComparable 12) Mono.CEcoValue ) ])
+            ]
+                |> List.map Mono.monoTypeToElm
+                |> Expect.equal
+                    [ "Main.Box (Main.Box String) Main.Id (List Int)"
+                    , "(Int -> Float) -> List (Char -> ()) -> Int -> Bool"
+                    , "{ a : ( Int, Main.Id ), b : a12 }"
+                    ]
 
 
 {-| `eqLayout` types share their `shallowLayoutKey` at depth 4.
@@ -129,8 +165,8 @@ specKeyTypes =
         ]
 
 
-{-| The `MonoType`-keyed maps match keys exactly as the key equalities do, and
-iterate in insertion order.
+{-| The `MonoType`-keyed maps match keys exactly as the key equalities do, and a
+spec-keyed map lists its entries in insertion order.
 -}
 mapKeys : Test
 mapKeys =
@@ -170,15 +206,15 @@ mapKeys =
         ]
 
 
-{-| The key AbiCloning buckets by, at its depth of 4.
+{-| Returns the `shallowLayoutKey` of a type at depth 4, the depth AbiCloning uses.
 -}
 key : Mono.MonoType -> String
 key =
     Mono.shallowLayoutKey 4
 
 
-{-| Types from the universe of the module docstring, nested at most `depth`
-levels.
+{-| Produces a fuzzer for types from the universe of the module docstring, nested
+at most `depth` levels.
 -}
 monoType : Int -> Fuzzer Mono.MonoType
 monoType depth =
@@ -219,7 +255,8 @@ leaf =
         ]
 
 
-{-| A few arrow annotations of each form.
+{-| Arrow annotations of all four forms: three `LTop`s with different provenance
+codes, one `LVar`, two `LSet`s and two `LPartial`s.
 -}
 anno : Fuzzer Mono.LambdaSetAnno
 anno =

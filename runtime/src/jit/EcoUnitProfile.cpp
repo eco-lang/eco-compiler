@@ -1,4 +1,4 @@
-//===- EcoUnitProfile.cpp - The profile arena and its reader (CGEN_112) ---===//
+//===- EcoUnitProfile.cpp - Call-target counts and the feedback from them -===//
 
 #include "EcoUnitProfile.h"
 
@@ -62,7 +62,9 @@ const std::string *DescriptorNames::find(uint64_t address) const {
 
 namespace {
 
-// The arms of one site from its words (P4; the rule of kTierArmShareMin).
+/// Returns the descriptor symbols of the arms of `site`, in order, by the rules of
+/// `quantiseProfile`. Sets `fed` to whether the site has enough counted calls to be
+/// given arms, which can be true although the result is empty.
 std::vector<std::string> siteArms(const ProfileSite &site, const std::vector<uint64_t> &words,
                                   uint64_t minSamples, const DescriptorNames *names, bool &fed) {
     fed = false;
@@ -70,6 +72,8 @@ std::vector<std::string> siteArms(const ProfileSite &site, const std::vector<uin
     const size_t w = (size_t)site.word;
     if (site.lost || site.word < 0 || w + kProfileSiteWords > words.size())
         return out;
+    // The site's words from 2 on are pairs of a descriptor and its count, and word 10
+    // counts the calls whose target got no pair.
     uint64_t total = words[w + 10];
     for (uint32_t e = 0; e < kProfileSiteEntries; ++e)
         total += words[w + 3 + 2 * e];
@@ -78,6 +82,7 @@ std::vector<std::string> siteArms(const ProfileSite &site, const std::vector<uin
     fed = true;
     if (!names)
         return out;
+    // A target that may become an arm. `name` points into `names`.
     struct Cand {
         const std::string *name;
         uint64_t count;
@@ -92,7 +97,9 @@ std::vector<std::string> siteArms(const ProfileSite &site, const std::vector<uin
             continue;
         cands.push_back({n, c});
     }
-    // A target above half the table first, then by name.
+    // Candidates at or below half of the total are not ordered by count: near-equal
+    // counts could change places from run to run, and with them the digest that is
+    // part of the cache key.
     std::sort(cands.begin(), cands.end(), [&](const Cand &a, const Cand &b) {
         const bool ma = a.count * 2 > total, mb = b.count * 2 > total;
         if (ma != mb)

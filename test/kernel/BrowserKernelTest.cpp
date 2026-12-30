@@ -1,11 +1,22 @@
-// Unit tests of the native elm/browser and elm/file kernel stubs (BROWSER-01).
+// Many kernels of elm/browser and elm/file need a browser, and a native program has none. A kernel that fails for that
+// reason must do so in a way the program or its user can understand. One that aborted would leave a bare crash, and one
+// that returned the word 0, which is not an Elm value, would leave the fault to appear somewhere else. These tests call
+// a few of the kernels directly, as C++ functions.
 //
-// Every stub was `assert(false && ...); return HPtr::fromBits(0);`: an abort with asserts on, the word 0
-// escaping under NDEBUG. Decision D9: a kernel whose Task can fail (Browser.Dom getElement, getViewportOf,
-// setViewportOf, focus/blur) fails it with `NotFound id`; every other one reports "<Elm function> is not
-// supported natively" and exits 1, as Debug.todo does. No E2E suite depends directly on elm/browser or elm/file
-// (adding one edits a shared elm.json), so the cases call `Elm_Kernel_Browser_load` and
-// `Elm_Kernel_File_uploadOne` in a forked child and check its exit status and output.
+// The kernels tested fail in one of two ways. The `Browser.Dom` ones return a Task that fails with the error
+// `NotFound id`, where the id is the one asked for. The others print "<Elm function> is not supported natively" and end
+// the process with status 1. A test of the second kind calls the kernel in a forked child and examines its exit
+// status and output.
+//
+// What the tests establish:
+//
+// - The kernels behind `Browser.Navigation.load` and `File.Select.file` each end the process with status 1 after
+//   printing the message with that name. These two tests are not registered on Windows.
+// - `getElement`, `getViewportOf`, `setViewportOf`, and `call` given "focus" each return a Task that fails,
+//   with an error that has the shape of `NotFound id` and holds the id passed in.
+//
+// Among what is not tested: every other kernel of the two packages, `call` given "blur", running the Tasks in the
+// scheduler, and whether the shape expected of `NotFound` agrees with its declaration in Elm.
 
 #include "BrowserKernelTest.hpp"
 
@@ -33,7 +44,8 @@ namespace Export = Elm::Kernel::Export;
 
 namespace {
 
-// Returns the UTF-8 text of an encoded Elm string ("" for the Empty constant / non-pointers).
+/// Returns the text of the Elm String whose word is `enc`, as UTF-8. The empty String, any other embedded constant and
+/// the word 0 all give an empty result.
 std::string elmText(uint64_t enc) {
     HPointer hp = Export::decode(enc);
     if (alloc::isEmptyString(hp)) return "";
@@ -42,6 +54,7 @@ std::string elmText(uint64_t enc) {
     return StringOps::toStdString(p);
 }
 
+/// Returns `w` in hexadecimal, with a leading `0x`.
 std::string hex(uint64_t w) {
     std::ostringstream o;
     o << "0x" << std::hex << w;
@@ -49,12 +62,15 @@ std::string hex(uint64_t w) {
 }
 
 // ---------------------------------------------------------------------------
-// BROWSER-01: browser-only stubs abort / return word 0 instead of a clear exit 1
+// Kernels that end the process
 // ---------------------------------------------------------------------------
 
 #if !defined(_WIN32)
-// Runs `call` in a forked child (stdout joined to the captured stderr) and fails
-// unless the child exited with status 1 after printing "<elmName> is not supported natively".
+/// Runs `call` in a forked child, and fails the test unless the child exits with status 1 and its output contains
+/// "<elmName> is not supported natively".
+///
+/// The output is what the child writes to stdout and stderr together. If `call` returns, the child prints the word it
+/// returned and exits with status 0, so the test fails. The failure message quotes at most 300 bytes of the output.
 void checkStubExitsClearly(const char* elmName, HPtr (*call)()) {
     ForkedChild::ChildResult r = ForkedChild::runInChild([call]() -> int {
         dup2(2, 1);
@@ -75,14 +91,26 @@ void checkStubExitsClearly(const char* elmName, HPtr (*call)()) {
     }
 }
 
+/// Calls the kernel of `Browser.Navigation.load` with the empty String as the URL.
 HPtr callBrowserLoad() { return Elm_Kernel_Browser_load(HPtr::fromBits(Export::encode(alloc::emptyString()))); }
+/// Calls the kernel of `File.Select.file` with an empty list of MIME types.
 HPtr callFileUploadOne() { return Elm_Kernel_File_uploadOne(HPtr::fromBits(Export::encode(alloc::listNil()))); }
 
+/// Checks that the kernel of `Browser.Navigation.load` ends the process with status 1 and the message naming it.
 void testBrowserLoadUnsupported() { checkStubExitsClearly("Browser.Navigation.load", callBrowserLoad); }
+/// Checks that the kernel of `File.Select.file` ends the process with status 1 and the message naming it.
 void testFileSelectUnsupported() { checkStubExitsClearly("File.Select.file", callFileUploadOne); }
 #endif
 
-// Fails unless `task` is a Task that fails with `Browser.Dom.NotFound "<id>"` (ctor 0, one boxed String field).
+// ---------------------------------------------------------------------------
+// Kernels that return a failed Task
+// ---------------------------------------------------------------------------
+
+/// Fails the test unless `task` is a Task that fails with `NotFound id`.
+///
+/// `NotFound` is recognised by its shape, a `Custom` of constructor 0 with one boxed field, and the text of that field
+/// must equal `id`. `what` names the kernel in some of the failure messages. `task` is not rooted, so nothing here may
+/// allocate on the Elm heap.
 void checkFailsNotFound(const char* what, HPtr task, const std::string& id) {
     HPointer hp = Export::decode(task.toBits());
     if (hp.ptr_ind != 0 || Export::toPtr(task.toBits()) == nullptr) {
@@ -100,7 +128,11 @@ void checkFailsNotFound(const char* what, HPtr task, const std::string& id) {
     TEST_ASSERT(elmText(Export::encode(err->values[0].p)) == id);
 }
 
-// The Browser.Dom kernels whose Task can fail (decision D9) fail it with `NotFound id`.
+/// Checks that `getElement`, `getViewportOf`, `setViewportOf`, and `call` with "focus" each return a Task that fails
+/// with `NotFound` and the id given to that call.
+///
+/// The words passed to the kernels are not rooted. The test relies on its few allocations not filling the nursery that
+/// `initAllocator` has just reset.
 void testBrowserDomFailsNotFound() {
     initAllocator();
     auto str = [](const char* t) { return HPtr::fromBits(Export::encode(alloc::allocStringFromUTF8(t))); };

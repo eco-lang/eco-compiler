@@ -1,12 +1,16 @@
 module SeqDictReprKeysTest exposing (main)
 
-{-| SeqDict with keys and values of every heap representation the compiler may choose: an erased
-one-constructor wrapper, a Maybe-shaped user type, a tagged union, records, tuples, `Maybe` of a
-tuple, Strings in each form (literal, concatenation, slice, rope, from a list), Floats including
-±0 and the infinities. For each key type, `exercise` builds a dict, reads every key, removes every
-other key, updates the rest, and compares with a freshly built dict both in order (`==`) and
-ignoring order (`unorderedEquals`); every result must be `True`. `crossForms` looks keys up with
-equal keys built another way.
+{-| The compiler can choose a different heap representation for a type according to its shape, and
+SeqDict's code is generic in its keys and values. If that code misread one representation, only
+dictionaries of such keys or values would go wrong.
+
+The key types here are a one-constructor wrapper, a user type shaped like `Maybe`, a tagged union, a
+record, a tuple, a `Maybe` of a tuple, Strings (literal, concatenated, sliced, from a list, and long
+ones meant to be ropes) and Floats, infinities included. `wrapperValues` has the wrapper as the type
+of the values. `exercise` says what is checked for each.
+
+`crossForms` looks keys up with equal keys built another way: a String as a concatenation, a slice
+or from a list, and 0 as -0.
 
 -}
 
@@ -27,15 +31,21 @@ import System
 import Task
 
 
+{-| A wrapper of one Int, which the compiler may erase to the Int itself.
+-}
 type Id
     = Id Int
 
 
+{-| A user type with the shape of `Maybe`: one empty constructor and one with a field.
+-}
 type Opt
     = None
     | Some ( Int, Int )
 
 
+{-| A union with an empty constructor, a Float field and a record field.
+-}
 type Shape
     = Dot
     | Circle Float
@@ -47,7 +57,17 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
-{-| Distinct `keys`, each mapped to `value i` for its position `i`.
+{-| Returns the results of the checks on a SeqDict of `keys`, which must be distinct, each mapped to
+`value i` for its position `i`. The first key and every second one after it are removed, and `bump`
+is then applied to the values that are left. In order:
+
+  - every key of the full SeqDict is found with its value;
+  - the entries left after the removals are the right ones, in order;
+  - so are those after `bump`, which does not bring a removed key back;
+  - the SeqDict with the removals equals one built without the removed keys;
+  - `unorderedEquals` holds with one built in the reverse order;
+  - `foldr` visits the entries in the order `toList` gives them, from last to first.
+
 -}
 exercise : (Int -> v) -> (v -> v) -> List k -> List Bool
 exercise value bump keys =
@@ -77,11 +97,15 @@ exercise value bump keys =
     ]
 
 
+{-| Returns the 41 keys that `f` gives for 0 to 40.
+-}
 intKeys : (Int -> k) -> List k
 intKeys f =
     List.map f (List.range 0 40)
 
 
+{-| Logs one line for each group of checks.
+-}
 report : () -> ()
 report () =
     let

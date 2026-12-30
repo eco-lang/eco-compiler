@@ -176,7 +176,11 @@ test("a --local-package seen for the first time is copied into the package cache
       [ECO, "make", "src/Main.elm", "--output=out.js", `--local-package=${name}=${lib}`],
       { cwd: app, encoding: "utf8", timeout: 300000 });
     assert.strictEqual(r.status, 0, clean((r.stdout || "") + (r.stderr || "")));
-    assert.ok(fs.existsSync(path.join(cacheDir, "1.0.0/src/Lib.elm")), "no cache copy at " + cacheDir);
+    // A local package's copy is kept by content, in `<version>-<fingerprint>`, and nothing else is left.
+    const copies = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : [];
+    assert.strictEqual(copies.length, 1, "copies in " + cacheDir + ": " + JSON.stringify(copies));
+    assert.match(copies[0], /^1\.0\.0-./);
+    assert.ok(fs.existsSync(path.join(cacheDir, copies[0], "src/Lib.elm")), "no source in " + copies[0]);
   } finally {
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }

@@ -16,27 +16,27 @@ entry, split into a filename and an extension.
 
 Because nothing here looks at a disk, paths are a lexical model, and two facts follow.
 
-Parsing normalizes the text alone. `..` cancels the entry before it as text, so `"a/../b"` gives
-the same path as `"b"` whether or not `a` exists or is a link. Repeated separators are dropped,
-and so are `.` entries, except a leading `./` in POSIX syntax.
+Parsing normalizes the text alone. `..` cancels the name before it as text, so `"a/../b"` gives
+the same path as `"b"` whether or not `a` exists or is a link. Repeated separators between
+entries are dropped, and so are `.` entries, except a leading `./` in POSIX syntax.
 
-Parsing loses information. A trailing separator and a trailing dot are dropped (`"a."` prints as
-`"a"`), and [toPosixString](#toPosixString) prints any Windows root as `/`. Printing a parsed
-path does not always give back the text it came from.
+Parsing loses information. `"a/"` and `"a."` both print as `"a"`, and
+[toPosixString](#toPosixString) prints any Windows root as `/`. Printing a parsed path does not
+always give back the text it came from.
 
 A third fact is about the type: a `Path` is a record alias, so any record of its shape is a
-path, and only the paths that [fromPosixString](#fromPosixString) and
-[fromWin32String](#fromWin32String) return are sure to be normalized, apart from a last entry
-`...`, which [fromPosixString](#fromPosixString) describes.
+path, normalized or not. [fromPosixString](#fromPosixString) and
+[fromWin32String](#fromWin32String) normalize what they parse, with the exceptions they
+describe.
 
-Elsewhere in this package a path reaches the operating system only as text printed by
-[toPosixString](#toPosixString), and paths coming back are parsed with
-[fromPosixString](#fromPosixString). A path parsed from Windows syntax therefore reaches the
-file system with its drive or share printed as `/`.
+To act on a path, [FileSystem](FileSystem) passes on the text that
+[toPosixString](#toPosixString) prints, and it parses the paths it reads from the system, such as
+the entries of a directory, with [fromPosixString](#fromPosixString). The text passed on for a
+path with a Windows root, such as a drive or a share, therefore has `/` in place of that root.
 
 [append](#append), [prepend](#prepend) and [join](#join) combine paths by their entries. The
-result keeps the root of the path whose entries come first in it and discards the other root, so
-adding an absolute path onto another does not start over from its root.
+result has the root of the path put in front, even when that is `""`, and the other root is
+discarded, so adding an absolute path onto another does not start over from its root.
 
 Most of this file is the Windows parser. Windows syntax has more kinds of root than POSIX: drives,
 drive-relative paths (`C:foo`), UNC shares and device paths (`\\?\C:\x`, `\\.\COM1:`). It also
@@ -68,17 +68,16 @@ leading `.\`; [fromWin32String](#fromWin32String) says which.
 `root` is what the path starts from: `""` for a path relative to the current directory, `"/"`
 for an absolute POSIX path, and for a Windows path its prefix together with the separator after
 it, such as `C:\`, `\` or `\\server\share\`. A Windows path relative to a drive's current
-directory, such as `C:foo`, has the root `C:`. A device path with a single entry, such as
-`\\.\x`, is all root, with no separator after it.
+directory, such as `C:foo`, has the root `C:`. Some device paths, such as `\\.\x`, are all root,
+with no separator after it.
 
 `filename` and `extension` together are the last entry, which may name a directory as well as a
 file. The extension is stored without its dot. Both are empty when the path has no last entry,
 as for a path that is only a root.
 
-Any record of this shape is a `Path`, since this is a record alias. Only the paths that
-[fromPosixString](#fromPosixString) and [fromWin32String](#fromWin32String) return are sure to
-be normalized, apart from a last entry `...`, which [fromPosixString](#fromPosixString)
-describes.
+Any record of this shape is a `Path`, normalized or not, since this is a record alias.
+[fromPosixString](#fromPosixString) and [fromWin32String](#fromWin32String) normalize what they
+parse, with the exceptions they describe.
 
 -}
 type alias Path =
@@ -107,9 +106,9 @@ empty =
 {-| Parses a path in POSIX syntax, where only `/` separates entries and a leading `/` is the root.
 
 The result is normalized, except for the last case below. Repeated separators, a trailing
-separator and `.` entries are dropped, and each `..` cancels the entry before it, so `"a/../b"`
-gives the same path as `"b"`. A `..` with nothing before it to cancel is dropped from an absolute
-path (`"/../a"` gives `"/a"`) and kept in a relative one (`"../a"`). `""`, `"."` and
+separator and `.` entries are dropped, and a `..` cancels the name before it, so `"a/../b"`
+gives the same path as `"b"`. A `..` with no name before it to cancel is dropped from an absolute
+path (`"/../a"` gives `"/a"`) and kept in a relative one (`"../a"`, `"../../a"`). `""`, `"."` and
 `"a/.."` give [empty](#empty).
 
 A leading `./` is the one `.` entry that is kept, as a `"."` directory entry, so `"./a"` prints
@@ -172,20 +171,24 @@ toPosixString path =
 
 The root is the path's prefix with the separator after it: a drive (`C:\`, or `C:` in the
 drive-relative `C:foo\bar.txt`), a lone `\`, a UNC share (`\\server\share\`) or a device path
-(`\\?\C:\`). A device path with a single entry, such as `\\.\x`, is all root, with no separator
-after it.
+(`\\?\C:\`). Some device paths, such as `\\.\x`, are all root, with no separator after it, and
+some whose entries all cancel lose their prefix: `\\?\C:\..` has the root `\`.
 
 The result is normalized as [fromPosixString](#fromPosixString) normalizes, except that a leading
-`.\` is dropped too (`.\a\b` gives `a\b`), and the extension is split off the same way.
+`.\` is dropped too (`.\a\b` gives `a\b`), and the extension is split off the same way. When the
+path starts with a reserved device name and a colon, only the text after the colon is normalized,
+and it then follows the colon directly: `CON:\x` gives `.\CON:x`, and `CON:..\..\x` gives
+`.\CON:..\..\x`.
 
-A path with no root gets a `"."` first directory entry, so that it prints with a leading `.\`,
-when a colon ends an entry (`foo:`), when the normalized path would start with a drive
-(`x\..\c:`), when the text before the first colon, as written, is a reserved device name in any
+A path with no root gets a `"."` first directory entry, so that it prints with a leading `.\`
+(or as `.` when no other entry is left, as for `foo:\..`), when a colon ends an entry (`foo:`,
+but not the one-character path `:`), when the normalized path would start with a drive
+(`x\..\c:foo`), when the text before the first colon, as written, is a reserved device name in any
 mix of upper and lower case (`CON:`, `COM1:x`), and, in a path with no colon, when the text as
 written without its last character is a reserved name (`NULL`, `COM10`, `CONx`), unless that last
-character lies outside the Basic Multilingual Plane, as an emoji does. These checks come before
-`..` is resolved, so `x\..\CON:a` gives the unmarked `CON:a`. A bare `CON` or `CON.txt` is not
-marked.
+character lies outside the Basic Multilingual Plane, as an emoji does. Reserved names are looked
+for before `..` is resolved, so `x\..\CON:a` gives the unmarked `CON:a`. A bare `CON` or
+`CON.txt` is not marked.
 
 -}
 fromWin32String : String -> Path
@@ -425,8 +428,8 @@ splitExtension base =
                 ( String.left lastDot base, String.dropLeft lastDot base )
 
 
-{-| Normalizes a list of entries as text: drops empty and `.` entries and lets each `..` cancel
-the entry before it. A `..` with nothing left to cancel is kept when `allowAboveRoot` is `True`,
+{-| Normalizes a list of entries as text: drops empty and `.` entries and lets a `..` cancel
+the name before it. A `..` with no name left to cancel is kept when `allowAboveRoot` is `True`,
 as for a relative path, and dropped otherwise.
 -}
 normalizeSegments : Bool -> List String -> List String
@@ -637,8 +640,9 @@ finished normalized text (`\\server\share\`).
 `Win32Root` is any other path. Its `device` is the prefix written in front of the entries: a
 drive such as `C:` or a reserved device name with its colon, as typed; a UNC share or device
 prefix, rebuilt with `\` separators (`\\.\COM1:` becomes `\\?\COM1:`); or `Nothing` for none.
-`rootEnd` is how many characters of the original text come before the entries, and
-`isAbsolute` is whether the path starts from a root rather than from a current directory.
+`rootEnd` is how many characters of the original text to skip before splitting the rest into
+entries, and `isAbsolute` is whether the path starts from a root rather than from a current
+directory.
 
 -}
 type Win32Root
@@ -656,8 +660,8 @@ noDevice isAbsolute =
 
 {-| Returns the normalized Windows text of a path. Every separator becomes `\`, the entries are
 normalized as `normalizeSegments` does, a trailing separator is kept, and a path with no root is
-prefixed with `.\` in the cases `win32NormalizeTail` lists. The empty string gives `"."`, and a
-single `/` gives `\`.
+prefixed with `.\` in the cases `win32NormalizeTail` lists. The empty string gives `"."`, a
+single `/` gives `\`, and any other single character is returned as it is.
 -}
 win32Normalize : String -> String
 win32Normalize path =
@@ -903,8 +907,8 @@ win32Parse normalized =
 
 
 {-| Returns how many characters at the start of a normalized Windows path form its root: a UNC or
-device prefix with the separator after it, a drive with its separator if it has one, a lone
-leading separator, or 0 for a relative path.
+device prefix or a drive, with the separator after it if there is one, a leading separator that
+starts no such prefix, or 0 for a relative path.
 -}
 win32ParseRootEnd : List Char -> Int
 win32ParseRootEnd chars =

@@ -5,19 +5,17 @@ module Compiler.LocalOpt.Error exposing
     )
 
 {-| A module's `main` value is where a program starts, and not every value can
-be one. This module names the ways a `main` can be unusable and turns each into
-a report for the user.
+be one. This module names the problems local optimization finds in a `main`, and
+turns each into a report for the user.
 
 A `main` must be a plain value, not part of a cycle of definitions, and its type
 must be a virtual DOM node or a `Platform.Program`. A program's flags are the
-value it is given by JavaScript when it starts, so the flags type must be one
-that can cross from JavaScript into Elm. Which types can cross is decided by the
-checks that raise these errors; the reasons a type cannot are the
+value it is given when it starts. A flags type is reported here only after
+`Compiler.Canonicalize.Effects.checkPayload` has refused it, and what that
+refuses depends on the target the program is compiled for. Its reasons are the
 `InvalidPayload` of `Compiler.Canonicalize.Error`, shared with ports.
 
-Native code adds limits of its own on what a port or the flags may carry, and
-the errors for those are here too, since the typed optimizer that finds them
-reports through this type.
+The text of a report about flags speaks of JavaScript whatever the target is.
 
 Errors can also be written to and read from bytes.
 
@@ -67,9 +65,9 @@ carries the region of the name `main` where it is defined.
 definition in the cycle and the names of the others, in the order the report
 draws them.
 
-`BadFlags` is a `Program` whose flags type cannot come from JavaScript. It
-carries the part of the flags type that was rejected and why it was rejected.
-The report shows only the reason, not the type.
+`BadFlags` is a `Program` whose flags type `checkPayload` refuses. It carries
+the part of the flags type that was rejected and why it was rejected. The report
+takes its wording from the reason.
 
 -}
 type Error
@@ -162,7 +160,7 @@ toReport localizer source err =
 
 
 {-| Builds an encoder that writes `error` as a one-byte tag, 0 to 2 in
-constructor order, followed by its fields. `errorDecoder` reads it back.
+constructor order, followed by its fields, for `errorDecoder` to read.
 -}
 errorEncoder : Error -> Bytes.Encode.Encoder
 errorEncoder error =

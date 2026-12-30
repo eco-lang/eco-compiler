@@ -1125,3 +1125,10 @@ collector decision reads. The pre-walk adds only reads in the pause. No atomic s
 any modelled protocol or memory order is added, removed or reordered. **Verdict: no model change needed**
 (MAPPING.md T1 row amended). Covered by `test/allocator/StringHashSlotTest.cpp` (fill, minor and major
 collections keep the slot, every allocation route zeroes it).
+
+## 2026-12-24: comments rewritten — file TenureWork.hpp `4298537748ab`
+
+Change: only comments in `runtime/src/allocator/TenureWork.hpp` changed. With comments removed, the file is
+identical to the version pinned before, checked by script. The whole file is pinned byte for byte, so its
+hash changes. No atomic step, lock, shared location or memory order is added, removed or reordered.
+**Verdict: no model change needed.**

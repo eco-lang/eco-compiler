@@ -1,0 +1,21 @@
+--- a/Builder/Eco/Config.elm
++++ b/Builder/Eco/Config.elm
+@@ -554,7 +554,7 @@
+         t =
+             String.toLower (String.trim raw)
+     in
+-    if List.member t [ "1", "true", "yes", "on" ] then
++    if isTruthy t then
+         Just True
+ 
+     else if List.member t [ "0", "false", "no", "off" ] then
+@@ -701,3 +701,9 @@
+         (Task.succeed ())
+         warnings
+         |> Task.map (\_ -> clamped)
++
++
++{-| Whether an environment flag value reads as "on". -}
++isTruthy : String -> Bool
++isTruthy t =
++    List.member t [ "1", "true", "yes", "on" ]

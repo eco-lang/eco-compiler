@@ -1,8 +1,16 @@
 module HashedSetTest exposing (main)
 
-{-| `HashedSet` (plans/hashed-values-and-hash-consing.md H6): `find` and `intern` hand back the stored
-element, `intern` inserts a missing one, and the rest of the API behaves as `SeqSet` on the unwrapped
-elements. A 10,000-node tree interned twice gives one element.
+{-| Checks `HashedSet`. `intern` is what keeps one copy of each distinct value, so a miss on a
+value that is present would let the table fill with duplicates.
+
+  - `intern` adds a missing element, and gives back an equal one for an element that is present
+    without adding to the set.
+  - `find` returns the element that equals its argument, or `Nothing`.
+  - `api` compares the rest of the functions, for the most part, with `SeqSet` on the same elements
+    unwrapped, order included.
+  - `tree` interns two separately built trees of 10,000 leaves, which must be one element.
+
+Whether an element given back is the same object as the stored one is not checked.
 
 -}
 
@@ -18,6 +26,8 @@ import System
 import Task
 
 
+{-| A binary tree, for a value too large to be hashed whole.
+-}
 type Tree
     = Leaf Int
     | Node Tree Tree
@@ -28,6 +38,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Builds a balanced tree with the leaves `lo` to `hi` in order.
+-}
 tree : Int -> Int -> Tree
 tree lo hi =
     if lo >= hi then
@@ -41,11 +53,15 @@ tree lo hi =
         Node (tree lo mid) (tree (mid + 1) hi)
 
 
+{-| Returns the elements in order, unwrapped.
+-}
 elems : HashedSet a -> List a
 elems s =
     List.map value (HashedSet.toList s)
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

@@ -1,35 +1,39 @@
 module Compiler.GenerateJs.Generate exposing (generate)
 
-{-| Turns an optimized program into one JavaScript text.
+{-| A program's definitions are compiled module by module, but it runs as one
+JavaScript text, which has to hold the definitions it uses in an order in which
+they can be evaluated. This module chooses them, orders them and writes that
+text.
 
-The input is the _global graph_ of `Compiler.IR.Optimized`: every top-level
-definition of the program and its packages, each a node keyed by its global
-(module and name) and listing the globals it uses. Most of the graph is not
-needed. Generation starts from the entry points, the `main` of each root
-module, and walks the graph depth first. Each node is added to the state once,
-after the nodes it depends on; kernel text and the members of a cycle are the
-exceptions. A `State` records the text so far and the globals already visited. Dependencies are visited in
-`Opt.compareGlobal` order, which makes the output the same on every run.
+The input is the _global graph_ of `Compiler.IR.Optimized`, whose nodes are
+keyed by global (a module and a name). Generation starts from the entry points,
+the `main` of each root module, and walks the graph depth first, so a node that
+no `main` leads to is left out. A node's dependencies are visited before its own
+code is added, and a global that has been visited is not visited again. The
+dependencies a node lists are taken in `Opt.compareGlobal` order, so that the
+order of the output does not rest on how a set happens to be ordered. A `State`
+holds the text so far and the globals already visited.
 
-A node becomes a `var`, a constructor, a group of mutually recursive
-definitions, an effect manager registration, a port, or the text of a _kernel
-module_, which is hand-written JavaScript from a package, split into chunks by
-`Compiler.Parse.Kernel`. Kernel text is collected apart from the rest and placed
-before all other generated code, followed by the kernel overrides of
-`Compiler.GenerateJs.KernelOverride` that the program's kernel modules call for.
+The code of a node, if it has any, is, depending on its kind, a `var`, a
+constructor, a group of mutually recursive definitions, an effect manager
+registration, a port, or the text of a _kernel module_, which is hand-written
+JavaScript from a package, split into chunks by `Compiler.Parse.Kernel`. Kernel
+text is collected apart from the rest and placed before it, followed by the
+kernel overrides of `Compiler.GenerateJs.KernelOverride` that the program's
+kernel modules call for.
 
-`generate` wraps the program in a function that is called at once with
-`this`, after the `F`/`A` helpers of `Compiler.GenerateJs.Functions`.
-The program's `main`s are exported as a nested object following the dots of
-their module names, so the `main` of `Page.Home` is the `init` field of the
-`Home` field of the `Page` field. The _trie_ at the end of this file is that
-nesting, one level per module-name segment.
+`generate` puts all of this inside one function that is called at once with
+`this`, and that begins with the `F` and `A` helpers of
+`Compiler.GenerateJs.Functions`. The program's `main`s are exported as a nested
+object following the dots of their module names, so the `main` of `Page.Home` is
+the `init` field of the `Home` field of the `Page` field. The _trie_ at the end
+of this file is that nesting, one level per module-name segment.
 
-The mode decides how much is kept for development. In production, a type
-whose constructors all take no arguments has them as integers, a type with a
-single one-argument constructor has it as `identity`, and cycles of values are
-not guarded. In development a cycle of values that loops throws an error that
-draws the cycle.
+The mode decides how much is kept for development. In production, the
+constructors of a type are integers when none of them takes an argument, the
+constructor of a type that has only one, with one argument, is `identity`, and
+cycles of values are not guarded. In development, an exception thrown while a
+cycle of values is computed is replaced with an error that draws the cycle.
 
 
 # Code Generation
@@ -66,7 +70,7 @@ import Utils.Main as Utils
 -- ====== Main Code Generation ======
 
 
-{-| The nodes of the global graph, keyed by the global each defines.
+{-| The nodes of the global graph, keyed by global.
 -}
 type alias Graph =
     DataMap.Dict String Opt.Global Opt.Node
@@ -81,7 +85,7 @@ firstGeneratedLineNumber mode =
 
 
 {-| Returns the opening of a program: the start of the wrapping function, the
-runtime helpers, and the development-mode warning.
+runtime helpers, and the warning `perfNote` gives for `mode`.
 -}
 prelude : Mode.Mode -> String
 prelude mode =
@@ -90,12 +94,12 @@ prelude mode =
         ++ perfNote mode
 
 
-{-| Generates the JavaScript program that runs `mains`, from `graph`.
+{-| Generates the JavaScript program that exports `mains`, from the global graph.
 
-The text is one function called at once with `this`. Inside it are
-the runtime helpers, a console warning unless `mode` is production, the kernel
-code, the kernel overrides it calls for (`kernelSection`), every global
-reachable from a `main` in dependency order, and the export of the `main`s.
+The text is one function called at once with `this`. Inside it are the runtime
+helpers, a console warning unless `mode` is production, the kernel code, the
+kernel overrides it calls for (`kernelSection`), the code of the definitions the
+`main`s lead to, and the export of the `main`s.
 
 With source maps the text ends with a source map comment. `leadingLines` is
 the number of lines that will come before this text in the file it is written
@@ -166,7 +170,7 @@ perfNote mode =
 
 
 {-| Generation in progress: the JavaScript built so far, and the globals already
-visited, so that each is emitted once.
+visited, so that none is visited twice.
 -}
 type State
     = State JS.Builder (EverySet String Opt.Global)
@@ -190,8 +194,8 @@ stateToBuilder ((State (JS.Builder b) _) as state) =
 
 {-| Returns the text that goes before the Elm code: the kernel code in the order
 it was added, then the kernel overrides (`Compiler.GenerateJs.KernelOverride`)
-whose required kernel modules were all added. `stateToBuilder` emits it and
-`generateSourceMaps` counts its lines, so the two cannot disagree.
+whose required kernel modules `isKernelPresent` accepts. `stateToBuilder` emits
+it and `generateSourceMaps` counts its lines, so the two cannot disagree.
 -}
 kernelSection : State -> String
 kernelSection (State (JS.Builder b) seen) =
@@ -200,9 +204,9 @@ kernelSection (State (JS.Builder b) seen) =
 
 
 {-| Returns whether the kernel module of `prefix` and `home`, such as ( "Elm",
-"Bytes" ), was added to the state. A kernel module's global is in `seen` once
-its text is added, except the debugger's in a build that is not for debugging,
-which no override needs.
+"Bytes" ), is among the visited globals `seen`. A debugger kernel counts as
+present once visited, even in a build that leaves its text out because it is not
+for debugging.
 -}
 isKernelPresent : EverySet String Opt.Global -> ( String, String ) -> Bool
 isKernelPresent seen ( prefix, home ) =
@@ -230,8 +234,8 @@ addGlobal mode graph ((State builder seen) as state) global =
 
 {-| Adds the code for the node of `global`, after its dependencies.
 
-A `Link` adds the global it links to instead. A debugger kernel is skipped
-unless `mode` is debug. A kernel's dependencies are resolved as
+A `Link` adds the global it links to instead. A debugger kernel is skipped, with
+its dependencies, unless `mode` is debug. A kernel's dependencies are resolved as
 `resolveKernelGlobal` describes. The global is looked up with `Utils.find`, so
 one missing from the graph crashes.
 
@@ -341,12 +345,13 @@ isDebugger (Opt.Global (ModuleName.Canonical _ home) _) =
 that refer to each other.
 
 The `functions` are defined first, as ordinary `var`s; a function body does not
-run when it is defined, so their order does not matter. Each of the `values` is
-then defined as a function of no arguments that computes it, and called in turn.
-After the call, that function is replaced with one returning the value. A value
-that needs itself while being computed calls its function again and recurses
-without end. In development, any exception thrown while the values are computed
-is replaced with an error message that draws the cycle `names`.
+run when it is defined, so their order does not matter. Each of the `values`
+then gets a function of no arguments that computes it. Once all of these are
+defined, they are called in turn, and after its call each is replaced with one
+that returns the value. A value that needs itself while being computed calls its
+function again and recurses without end. In development, any exception thrown
+while the values are computed is replaced with an error message that draws the
+cycle `names`.
 
 -}
 generateCycle : Mode.Mode -> Opt.Global -> List Name.Name -> List ( Name.Name, Opt.Expr ) -> List Opt.Def -> JS.Stmt
@@ -449,12 +454,12 @@ drawCycle names =
 
 An `Eco` kernel's values are named `_Eco_Home_name` (`JsName.fromEcoKernel`)
 so that they cannot clash with an `Elm` kernel of the same home. An `Elm`
-kernel's text is emitted as written. A kernel's source, though, spells its own
-values `_Home_name` in its plain JavaScript text, and can read another kernel
-module's values that way. So in the text of
-an `Eco` kernel each identifier `_Home_...` whose `Home` is an `Eco` kernel of
-the program becomes `_Eco_Home_...` (`qualifyEcoKernelNames`), and the rest of
-its text is left alone.
+kernel's plain JavaScript text is emitted as written. A kernel's source, though,
+spells its own values `_Home_name` in that text, and can read another kernel
+module's values that way. So in the text of an `Eco` kernel each identifier
+`_Home_...` whose `Home` is an `Eco` kernel in the graph becomes
+`_Eco_Home_...` (`qualifyEcoKernelNames`), and the rest of its text is left
+alone.
 
 A value imported with a kernel import (`JsVar`) is named the way
 `resolveKernelGlobal` resolves its module, which is how `resolveKernelDeps`
@@ -481,7 +486,7 @@ generateKernel mode graph global chunks =
 
 
 {-| Returns one kernel chunk's JavaScript followed by `builder`. `isEcoHome`
-tells whether the program has an `Eco` kernel of a home, and `qualifyText`
+tells whether the graph has an `Eco` kernel of a home, and `qualifyText`
 rewrites plain JavaScript text, as `generateKernel` describes.
 -}
 addChunk : Mode.Mode -> (Name -> Bool) -> (String -> String) -> K.Chunk -> String -> String
@@ -559,8 +564,8 @@ resolveKernelDeps graph deps =
 `Home` satisfies `isEcoHome` to `_Eco_Home_rest`, the name
 `JsName.fromEcoKernel` gives the values of `Eco` kernel `Home`.
 
-An identifier here is a `_` that does not follow a letter, digit, `_` or `$`,
-then a capital letter followed by any number of ASCII letters and digits
+An identifier here is a `_` that does not follow an ASCII letter or digit, `_`
+or `$`, then an ASCII capital followed by any number of ASCII letters and digits
 (`Home`), then `_`. The start of `js` counts as such a boundary. The scan
 does not tell code from strings and comments, so it rewrites `_Home_` there
 too.
@@ -671,8 +676,8 @@ identity_ =
 
 
 {-| Returns the `var` statement defining a port as a call of the platform
-kernel's `makePort` with the port's name and `converter`, its decoder or
-encoder.
+kernel's function named by `makePort`, with the port's name and `converter`, its
+decoder or encoder.
 -}
 generatePort : Mode.Mode -> Opt.Global -> Name.Name -> Opt.Expr -> JS.Stmt
 generatePort mode (Opt.Global home name) makePort converter =

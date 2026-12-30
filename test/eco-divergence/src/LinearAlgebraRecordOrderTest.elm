@@ -1,14 +1,16 @@
 module LinearAlgebraRecordOrderTest exposing (main)
 
-{-| `Debug.toString` of the records `Math.Vector4.toRecord` and `Math.Matrix4.toRecord` return. Under
-Elm they are JavaScript objects that MJS.js builds field by field, and `_Debug_toAnsiString` prints an
-object's fields in insertion order: `x, y, z, w` for a Vec4 and `m11, m21, m31, m41, m12, ...` (column
-by column) for a Mat4. eco builds every record in its layout order, fields sorted by name
-(`computeRecordLayout`; elm-explorations-kernel/src/linear-algebra/MJSExports.cpp), and prints it in
-that order: `w, x, y, z` and `m11, m12, m13, m14, m21, ...`. The field values are the same; only the
-printed order differs. Records Elm code builds print sorted under both (the Vec2 and Vec3 records are
-sorted in MJS.js too). The CHECK lines are eco's output; the `-- ELM:` lines are stock Elm 0.19.1's,
-recorded on node.
+{-| `Debug.toString` prints the fields of the records from `Math.Vector4.toRecord` and
+`Math.Matrix4.toRecord` in a different order natively and under Elm. The field values are the same.
+
+Elm prints a JavaScript object's fields in insertion order, and `MJS.js` builds these objects as `x,
+y, z, w` and as `m11, m21, m31, m41, m12, ...`, column by column. Natively eco prints the fields
+sorted by name: `w, x, y, z` and `m11, m12, m13, m14, m21, ...`.
+
+Two rows are the same under both: the Vec3 record, whose fields `MJS.js` inserts in sorted order,
+and a record built by Elm code. The CHECK lines are eco's output, and the `-- ELM:` lines are stock
+Elm 0.19.1's, recorded on node.
+
 -}
 
 -- DIVERGENCE: Elm prints a kernel-built record's fields in the JavaScript object's insertion order (x, y, z, w; m11, m21, m31, ...); eco prints every record's fields sorted by name (design_docs/elm-divergence.md 4.10)
@@ -35,6 +37,8 @@ main =
         }
 
 
+{-| Logs the four records when the worker starts.
+-}
 report : ()
 report =
     let

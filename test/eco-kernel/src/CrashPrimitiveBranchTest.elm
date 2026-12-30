@@ -1,10 +1,13 @@
 module CrashPrimitiveBranchTest exposing (main)
 
-{-| `if bad then Eco.Crash.crash msg else n` at Int, Float and Char, the shape of
-the compiler's `assertStageArity` (plans/primitive-boxing-elimination.md step
-2): the call selects `Eco_Kernel_Crash_crash_Int` (`_Float`, `_Char`), whose
-result is the primitive itself, so neither the crash's result nor the other
-branch is boxed. Each assertion runs many times with the crash untaken.
+{-| An `if` with `Eco.Crash.crash` in one branch and an Int, a Float or a Char in the other. If the
+crash call had a boxed result, the other branch might be boxed to match it, on every call, although
+the crash is never reached.
+
+The CHECK-MLIR lines assert that the crash kernel's `_Int`, `_Float` and `_Char` variants are
+declared with raw results, and the CHECK-MLIR-NOT line that the variant with a boxed result is not
+called. The `BOXES` line allows no boxed Int, Float or Char. The other CHECK lines give the results,
+with the crash branches not taken.
 
 -}
 
@@ -21,6 +24,8 @@ import Eco.Crash
 import Html
 
 
+{-| Returns `n`, or crashes when it is negative.
+-}
 assertI : Int -> Int
 assertI n =
     if n < 0 then
@@ -30,6 +35,8 @@ assertI n =
         n
 
 
+{-| Returns `x`, or crashes when it is negative.
+-}
 assertF : Float -> Float
 assertF x =
     if x < 0 then
@@ -39,6 +46,8 @@ assertF x =
         x
 
 
+{-| Returns `c`, or crashes when it is `'!'`.
+-}
 assertC : Char -> Char
 assertC c =
     if c == '!' then

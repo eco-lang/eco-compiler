@@ -1,28 +1,31 @@
 module Compiler.MonoOpt.AbiCloningCallbackTest exposing (suite)
 
-{-| Tests for the callback stamp of `Compiler.MonoOpt.AbiCloning`
-(plans/eco-span-03-jsarray.md D3): a saturated call of a JsArray kernel that
-calls back into Elm gets `callbackStamp`, the code its callback argument can
-only be, under the same rules that make the pass decline at a call site.
+{-| Code generation can replace a call of some kernel functions, such as `JsArray.map`, by code that
+calls the function argument directly. `Compiler.MonoOpt.AbiCloning` names the code that argument
+must be, in the `callbackStamp` of the kernel call. A stamp is trusted without a check at run time,
+so a wrong one would run the wrong function, and a missing one would only make the program slower.
 
-Each test runs `AbiCloning.abiCloningPass` over a graph of one `MonoDefine`
-node whose body is a list of expressions: closures carrying member 77001 with
-distinct lambda ids, each taking one `Int` parameter `x`, and a call of
-`Elm.Kernel.JsArray.map` whose callback is a local `f` of type `Int -> Int`
-with the singleton set {77001} on its arrow. The graph is not a runnable
-program: the list is typed `List Int` whatever it holds, and `f` and `arr` are
-bound nowhere. The tests establish:
+Each test runs `AbiCloning.abiCloningPass` over a graph whose one node is a list of expressions:
+one or two closures of the lambda-set member `member`, each taking an `Int` called `x`, and a
+kernel call. Where the call has a callback, it is a local `f` whose type names that member alone.
+The graph is not a runnable program: the list is typed `List Int` whatever it holds, and nothing
+binds `f`, `arr` or `s`. The tests establish:
 
-  - Two verbatim closures: the call is stamped with the first one, a
-    `CallbackLambda` with no captures, and `callbackStamped` is 1.
-  - Two closures whose bodies differ only in an inner annotation: the
-    fingerprints disagree, so nothing is stamped and `callbackDeclined` is 1.
-  - A closure with a `Char` capture: stamped, with the `Char` capture type. A call site declines it
-    (`emitFastClosureCall`'s capture load); a template projects captures with `eco.project.closure`,
-    which reads a `Char` (plans/eco-span-06 D1.5).
-  - A call of `JsArray.length`, which takes no callback: left alone, counted
-    nowhere.
-  - A `map` call with one argument (under-applied): left alone.
+  - `JsArray.map` with two closures that have the same body: the call is stamped with the first, as
+    a `CallbackLambda` with no captures, and `callbackStamped` is 1.
+  - `JsArray.map` with two closures whose bodies differ only in the lambda set of an inner type:
+    there is no stamp, and `callbackDeclined` is 1.
+  - `JsArray.map` with a closure that captures a `Char`: the call is stamped, and the stamp lists
+    the `Char`. The rule that a closure with a `Char` capture is not stamped at an ordinary call
+    does not hold for callbacks. A stamped call loads such a capture as a 64-bit integer
+    (`emitFastClosureCall` in the runtime), which is not how a `Char` is passed, while the code
+    that replaces a kernel call reads it with `eco.project.closure`, which gives a `Char`.
+  - `JsArray.length`, which takes no callback: the three callback counts are 0.
+  - `String.map` with two closures that have the same body: stamped as `JsArray.map` is.
+  - `JsArray.map` given only its callback: the three callback counts are 0.
+
+Among what is not tested: callbacks that are globals, kernel functions or partial applications,
+and the `List` functions whose stamps go in the graph's `listCallbacks`.
 
 -}
 
@@ -38,6 +41,8 @@ import Kv
 import Test exposing (Test)
 
 
+{-| The six tests the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "Callback stamp (AbiCloning, plans/eco-span-03 D3)"
@@ -109,34 +114,45 @@ suite =
 -- ====== FIXTURE MACHINERY ======
 
 
+{-| The lambda-set member that the closures carry and the callback's type names.
+-}
 member : Int
 member =
     77001
 
 
+{-| The module named in the closures' lambda ids.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "proj" ) "M"
 
 
+{-| Returns the type `Int -> Int` with `anno` on its arrow.
+-}
 intFn : Mono.LambdaSetAnno -> Mono.MonoType
 intFn anno =
     Mono.mFunction anno [ Mono.MInt ] Mono.MInt
 
 
+{-| A closure body that returns the parameter `x`.
+-}
 plainBody : Mono.MonoExpr
 plainBody =
     Mono.MonoVarLocal "x" Mono.MInt
 
 
-{-| A body that is a variable `k` of type `Int -> Int` whose arrow carries the
-singleton set {`mid`}, typed `Int` for the closure's return layout check.
+{-| Returns the closure body `k x`, where the arrow of `k : Int -> Int` carries the singleton set
+{`mid`}. The body has type `Int`, so the closure's return layout matches the callback's.
 -}
 annoBody : Int -> Mono.MonoExpr
 annoBody mid =
     Mono.MonoCall A.zero (Mono.MonoVarLocal "k" (intFn (Mono.LSet [ mid ]))) [ Mono.MonoVarLocal "x" Mono.MInt ] Mono.MInt Mono.defaultCallInfo
 
 
+{-| Builds a closure of `member` with lambda id `uid`, one `Int` parameter `x`, and the given
+captures and body.
+-}
 closure : Int -> List ( String, Mono.MonoExpr, Bool ) -> Mono.MonoExpr -> Mono.MonoExpr
 closure uid captures body =
     Mono.MonoClosure
@@ -152,26 +168,38 @@ closure uid captures body =
         (intFn (Mono.LSet [ member ]))
 
 
+{-| The type `JsArray Int`.
+-}
 arrType : Mono.MonoType
 arrType =
     Mono.mCustom (ModuleName.Canonical ( "elm", "core" ) "Elm.JsArray") "JsArray" [ Mono.MInt ]
 
 
+{-| A local `arr` of type `JsArray Int`.
+-}
 arrRef : Mono.MonoExpr
 arrRef =
     Mono.MonoVarLocal "arr" arrType
 
 
+{-| The callback: a local `f` of type `Int -> Int`, whose arrow carries the singleton set
+{`member`}.
+-}
 callbackRef : Mono.MonoExpr
 callbackRef =
     Mono.MonoVarLocal "f" (intFn (Mono.LSet [ member ]))
 
 
+{-| Builds a call of a `JsArray` kernel function, as `kernelCallIn` does.
+-}
 kernelCall : String -> List Mono.MonoExpr -> Mono.MonoType -> Mono.MonoExpr
 kernelCall =
     kernelCallIn "JsArray"
 
 
+{-| Builds a call of the function `name` of the kernel module `kernelHome`, with the default
+`CallInfo`, which holds no stamp.
+-}
 kernelCallIn : String -> String -> List Mono.MonoExpr -> Mono.MonoType -> Mono.MonoExpr
 kernelCallIn kernelHome name args resultType =
     Mono.MonoCall A.zero
@@ -181,20 +209,22 @@ kernelCallIn kernelHome name args resultType =
         Mono.defaultCallInfo
 
 
-{-| `String.map f s`, with `f : Int -> Int` standing in for a Char function: the stamp reads only
-the callback's set and its instances.
+{-| The call `String.map f s`. Its callback is `Int -> Int` where a real one is `Char -> Char`; the
+pass does not compare the callback's type with the kernel's.
 -}
 stringMapCall : Mono.MonoExpr
 stringMapCall =
     kernelCallIn "String" "map" [ callbackRef, Mono.MonoVarLocal "s" Mono.MString ] Mono.MString
 
 
+{-| The call `JsArray.map f arr`.
+-}
 mapCall : Mono.MonoExpr
 mapCall =
     kernelCall "map" [ callbackRef, arrRef ] arrType
 
 
-{-| The `callbackStamp` of every call in the graph's one node, in order.
+{-| Returns the `callbackStamp` of each call that is an item of the graph's list, in order.
 -}
 callbackStamps : Mono.MonoGraph -> List (Maybe Mono.CallbackStamp)
 callbackStamps (Mono.MonoGraph g) =
@@ -215,9 +245,13 @@ callbackStamps (Mono.MonoGraph g) =
             []
 
 
+{-| Runs the pass, with its census and report switches off, over a graph whose one node is a list of
+`exprs`.
+-}
 run : List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run exprs =
     AbiCloning.abiCloningPass
+        False
         False
         False
         (Mono.MonoGraph
@@ -235,6 +269,9 @@ run exprs =
                 , mapping = Mono.specKeyMapEmpty
                 , reverseMapping = Array.empty
                 , countByGlobal = Kv.empty
+                , lambdaPlaces = Dict.empty
+                , unitModules = Dict.empty
+                , symbols = Array.empty
                 }
             , ctorShapes = Mono.layoutMapEmpty
             , nextLambdaIndex = 100
@@ -247,7 +284,11 @@ run exprs =
             , lssMemberOrigins = Dict.empty
             , lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , lssMemberHashes = Dict.empty
+            , nameCensus = Dict.empty
             , listCallbacks = Dict.empty
+            , memberHomes = Dict.singleton member 0
+            , lambdaFacts = Mono.noLambdaFacts
             , repr = Mono.emptyReprInfo
             }
         )

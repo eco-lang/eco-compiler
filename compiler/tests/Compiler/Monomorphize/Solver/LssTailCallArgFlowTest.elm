@@ -1,29 +1,39 @@
 module Compiler.Monomorphize.Solver.LssTailCallArgFlowTest exposing (suite)
 
-{-| Checks that a function passed by a self tail call joins the lambda set of
-the loop parameter it is passed into (plans/eco-0.3.0-elm-exp-issue-fixes.md
-F1).
+{-| Checks that the lambda set of a loop's function parameter allows for the functions that the
+loop's own tail calls pass into it. Without these tests such a parameter could keep a set naming
+only the function the loop was entered with, and the program would silently compute the wrong
+answer.
 
-Each fixture is a tail-recursive global whose function parameter `cont` is
-`identity` on entry, from `testValue`, and is replaced by another function at
-each tail call. With lambda-set specialization (LSS) on, the parameter's set in
-every specialization of the global must therefore name more than `identity`:
-the solver once read the parameter's type from the loop's demand before
-translating the body, so a function only a tail call passes was missing from
-it, the parameter kept the singleton set of `identity`, and every call through
-it was made a direct call of `identity`. The compiler's own type checker
-(`Compiler.Type.Solve.solveGo`, whose continuation is such a parameter)
-skipped its occurs checks when compiled that way.
+Under lambda-set specialization (LSS) each arrow of a `MonoType` carries a
+`Compiler.IR.Mono.LambdaSetAnno`, which says which functions can be the value there. A _singleton_,
+an `LSet` of one member, lets a call through the arrow become a direct call of that member. The
+types of a loop's parameters are read from the loop's demand before its body is translated, so a
+function that only a tail call passes is not in them by itself.
+`Compiler.Monomorphize.Solver.Translate.poisonTailCallChangedParams` therefore makes such a
+parameter's sets unknown (`LTop`) first. If a parameter kept the singleton of its entry value, the
+calls through it could all go to that function, and the functions passed by the tail calls would
+never run. The compiler has such a loop itself: `Compiler.Type.Solve.solveGo` carries its occurs
+checks in a continuation parameter, and a compiler built with that fault skips them.
 
-The fixtures pass, in the tail call: an annotated `let`-bound composition (a
-partial application of `>>`), an annotated `let`-bound lambda, an annotated
-`let`-bound `if` choosing between two functions, and the loop's other function
-parameter. A test passes when the parameter's annotation in every registry row
-of the loop is not a singleton set (`LSet [ _ ]`); an empty registry for the
-loop fails as a broken fixture.
+Each fixture is a module with a tail-recursive global that `testValue` calls. It is parsed from
+source text and monomorphized by the solver engine with LSS on.
 
-E2E: test/elm/src/TailCallFunctionArgLambdaSetTest.elm runs the same shapes
-natively.
+  - In the first three tests the loop is `go`, whose parameter `cont` is `identity` on entry. Its
+    tail call passes `newCont`, an annotated `let`-bound value: a composition (a partial
+    application of `>>`), a lambda, or an `if` choosing between two functions.
+  - In the fourth the loop is `swap`, entered with `identity` and a lambda, whose tail call passes
+    each of its two function parameters in the other's place.
+
+A test passes when no annotation read for those parameters, across the loop's specializations in
+the registry, is a singleton. It fails as a broken fixture when there is no annotation to read.
+
+`test/elm/src/TailCallFunctionArgLambdaSetTest.elm` runs these four shapes, among others, as a
+program and checks what it prints.
+
+Among what is not tested: that the parameter's set is `LTop`, since any annotation but a singleton
+passes; that a parameter every tail call passes on unchanged keeps its set; and a loop that is
+itself `let`-bound, which that program covers.
 
 -}
 
@@ -39,7 +49,7 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| The four fixtures the module docstring lists.
+{-| The four tests the module docstring lists.
 -}
 suite : Test
 suite =
@@ -55,8 +65,9 @@ suite =
         ]
 
 
-{-| A loop over a list whose `let` binds `newCont : Int -> Int` to `rhs` and
-tail-calls itself with it.
+{-| Builds the source of a module whose loop `go` binds `newCont : Int -> Int` to the expression
+`rhs` at each step and passes it to itself as `cont`. `rhs` can use `x`, the current list element,
+and `cont`.
 -}
 loop : String -> String
 loop rhs =
@@ -88,7 +99,8 @@ testValue =
 """
 
 
-{-| A loop that swaps its two function parameters at each tail call.
+{-| The source of a module whose loop `swap` exchanges its two function parameters at each tail
+call.
 -}
 swapSource : String
 swapSource =
@@ -113,8 +125,9 @@ testValue =
 """
 
 
-{-| Passes when, in every registry row of the global `name`, the parameters at
-`indices` have head arrows whose annotations are not singleton sets.
+{-| Compiles the module source `src` and passes when none of the annotations `paramAnnos` reads for
+the parameters of `name` at `indices` is a singleton. Fails when it reads none, or when `src` does
+not parse or compile.
 -}
 expectNotSingleton : String -> List Int -> String -> Expect.Expectation
 expectNotSingleton name indices src =
@@ -140,8 +153,8 @@ expectNotSingleton name indices src =
                                 Expect.pass
 
 
-{-| Compiles a fixture with the solver engine, LSS on and default
-specialization limits, to the monomorphized graph.
+{-| Monomorphizes a fixture with the solver engine, after the pre-monomorphization passes, with LSS
+on and the default specialization limits. An `Err` carries the pipeline's message.
 -}
 run : Src.Module -> Result String Mono.MonoGraph
 run srcModule =
@@ -152,8 +165,8 @@ run srcModule =
     Pipeline.runSolverMonoWithLimits Config.defaultLimits { defaults | enabled = True } srcModule
 
 
-{-| The head annotations of the parameters at `indices` of every registry row
-whose global is named `name` (matched by name alone).
+{-| Returns the head annotations of the parameters at `indices`, counted from 0, of each
+function-typed specialization in the registry whose global is named `name`, whatever its module.
 -}
 paramAnnos : String -> List Int -> Mono.MonoGraph -> List Mono.LambdaSetAnno
 paramAnnos name indices (Mono.MonoGraph g) =
@@ -178,8 +191,8 @@ paramAnnos name indices (Mono.MonoGraph g) =
         g.registry.reverseMapping
 
 
-{-| The parameter types of a function type, its result's own parameters
-included (a curried type's arrows, flattened).
+{-| Returns the parameter types of a function type followed by those of the function it returns, and
+so on, and `[]` for a type that is not a function.
 -}
 flatParams : Mono.MonoType -> List Mono.MonoType
 flatParams t =
@@ -191,7 +204,8 @@ flatParams t =
             []
 
 
-{-| Tells whether an annotation is a set of exactly one member.
+{-| Tells whether an annotation is an `LSet` of exactly one member. An `LPartial` of one member does
+not count, because other functions may reach its arrow too.
 -}
 isSingleton : Mono.LambdaSetAnno -> Bool
 isSingleton anno =
@@ -203,7 +217,8 @@ isSingleton anno =
             False
 
 
-{-| An annotation as the failure message shows it.
+{-| Renders an annotation for a failure message: its form, with the provenance code of an `LTop`,
+the number of an `LVar`, or the member ids of an `LSet` or `LPartial`.
 -}
 annoToString : Mono.LambdaSetAnno -> String
 annoToString anno =
@@ -221,7 +236,8 @@ annoToString anno =
             "partial [" ++ String.join "," (List.map String.fromInt ms) ++ "]"
 
 
-{-| Every registry row's global name and type, for a broken fixture's message.
+{-| Renders the name and type of each global's specialization in the registry, for the message of a
+broken fixture.
 -}
 registryNames : Mono.MonoGraph -> String
 registryNames (Mono.MonoGraph g) =

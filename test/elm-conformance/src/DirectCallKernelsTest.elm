@@ -1,18 +1,24 @@
 module DirectCallKernelsTest exposing (main)
 
-{-| The kernels that call one closure many times, which eco calls through a `DirectCall` when the
-closure fits it and through the general apply otherwise (plans/direct-call-more-kernels.md):
-`String.map`/`filter`/`any`/`all`, `Array.initialize`/`map`/`indexedMap`, `List.sortWith`/`sortBy`,
-`List.map2` to `map5`. The `Json.Decode` `mapN`/`andThen` callbacks under `list`, `array` and `dict`
-are checked too: hoisting them through a `DirectCall` was measured and dropped (under the plan's 5 %
-bar), so these cases cover the general path the plan left in place.
+{-| Functions that call one closure many times: `String.map`, `filter`, `any` and `all`,
+`Array.initialize`, `map` and `indexedMap`, `List.sortWith` and `sortBy`, `List.map2` to `map5`, and
+the `Json.Decode` callbacks of `map`, `map2`, `map5` and `andThen` under `list`, `array` and `dict`.
 
-Each is called with closures of every argument and result kind (Int, Float, Char, a String, a
-record), with captures, partially applied and curried over several stages (which take the general
-path), and with more than 16 captured values (likewise). Sorts check stability and Float keys
-`-0.0`/`0.0` (equal, so kept in order); a list with a NaN key is sorted twice, by the raw Float and by
-a boxed key ordering it the same way, and the two orders must agree. The CHECK lines are elm/core's,
-recorded from the JavaScript backend.
+eco's native kernels for the String, Array and List functions work out once how to call the closure
+(`DirectCall` in elm-kernel/src/DirectCall.hpp) when it fits, and use the general closure call when
+it does not. A closure fits only if its captures and arguments together are at most 16. An argument
+or a result passed in the wrong kind would give a wrong value on one path only, so the closures here
+differ in kind (Int, Float, Char, String and record arguments and results between them), in having
+captures, and in being partially applied or returned by another function, and `sumCaptures` is
+written with 17 captures so as not to fit. Where compiled code expands one of these functions in
+place, no kernel is called. The Json decoders use the general call on purpose, as `DirectCall` gains
+them too little; their rows cover that path.
+
+The sorts also check stability. `sortByZero` has the keys `-0.0` and `0.0`, which are equal, so the
+order is kept. `sortByNaN` sorts a list with NaN keys by the raw Float and by a boxed key that
+orders it the same way, and checks only that the two orders agree.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -47,27 +53,37 @@ import ConformanceHelp exposing (worker)
 import Json.Decode as D
 
 
+{-| A small boxed value with an Int and a String, for the closures that take or return a record.
+-}
 type alias KS =
     { k : Int, s : String }
 
 
+{-| Returns the character `n` code points after `c`. It is used partially applied.
+-}
 shiftBy : Int -> Char -> Char
 shiftBy n c =
     Char.fromCode (Char.toCode c + n)
 
 
-{-| Curried over two stages: the closure `String.map` gets takes one argument and returns a function.
+{-| Returns what `shiftBy` does, but is written as a function that returns a function, so the
+closure `String.map` gets is the one `stage` returned.
 -}
 stage : Int -> Char -> Char
 stage n =
     \c -> Char.fromCode (Char.toCode c + n)
 
 
+{-| Compares `a` and `b` by what `f` gives for each. It is used partially applied to `f`.
+-}
 compareOn : (a -> comparable) -> a -> a -> Order
 compareOn f a b =
     compare (f a) (f b)
 
 
+{-| Returns the number whose digits are `a`, `b` and `c`, so that arguments passed in the wrong
+order show.
+-}
 add3 : Int -> Int -> Int -> Int
 add3 a b c =
     100 * a + 10 * b + c
@@ -78,10 +94,12 @@ main =
     worker report
 
 
+{-| Runs the cases, logging one line for each group.
+-}
 report : ()
 report =
     let
-        -- seventeen captured values, more than a DirectCall takes
+        -- Seventeen values for `sumCaptures` to capture, more than a `DirectCall` takes.
         ( c1, c2, c3 ) =
             ( 1, 2, 3 )
 

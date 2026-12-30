@@ -1,8 +1,8 @@
 module Compiler.Monomorphize.Subst.Monomorphize exposing (monomorphizeWithLimitsAssigned)
 
-{-| Code generation needs every function at one concrete type, and Elm code is
-polymorphic, so this module turns a typed optimized graph into a monomorphized
-graph in which each polymorphic definition appears once per type it is used at.
+{-| Elm definitions can be polymorphic, and code generation works from definitions
+at one `MonoType` each, so this module turns a typed optimized graph into a
+monomorphized graph with a copy of a definition for each type it is used at.
 It is the driver of the substitution engine, one of the compiler's two
 monomorphizers.
 
@@ -10,16 +10,18 @@ A _specialization_ (spec) is one global at one `MonoType`. The registry gives
 each spec a `SpecId`, and the graph's nodes are indexed by it. The _worklist_
 is the stack of `SpecializeGlobal` items still to build, each naming a `SpecId`.
 It starts with the entry point and, when the entry is a `Program` whose flags
-are eco/system's `Environment`, the synthetic flags-init global. One item is taken from the front at a time and
-handed to `Compiler.Monomorphize.Subst.Specialize`, which builds its node and pushes
-an item for every spec the body refers to that has not been scheduled before.
-Draining stops when the worklist is empty.
+are eco/system's `Environment`, the synthetic flags-init global. Items are taken
+from the front, one at a time. For a global with a definition,
+`Compiler.Monomorphize.Subst.Specialize` builds the node and pushes items for the
+specs the body needs that have not been scheduled before. The nodes of record
+accessors, and of globals with no definition in the graph, are built here.
 
-Because annotated mutually recursive functions may recurse at ever larger types,
-which is legal Elm, the number and size of specs can grow without bound. After
-each item the specs it created are checked against `Config.SpecLimits`, and the
-first one over a limit ends the run with an `Err`. One item may create several
-specs past a limit before the check runs; the `Err` names the first of them.
+Because annotated recursive functions may recurse at ever larger types, which is
+legal Elm, the number and size of specs can grow without bound. After each item
+the specs it created are checked against `Config.SpecLimits`, and the first one
+over a limit ends the run with an `Err`. A limit of zero or less is off, and the
+specs the worklist starts with are not checked. One item may create several specs
+past a limit before the check runs.
 
 When the worklist is empty the nodes are assembled into a `MonoGraph`, with its
 call edges, effect set and value-used set computed from the bodies, and
@@ -42,11 +44,15 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
+import Compiler.Monomorphize.Solver.MemberNames as MemberNames
 import Compiler.Monomorphize.State as State exposing (WorkItem(..))
+import Compiler.Monomorphize.Subst.BindingTypes as BindingTypes
 import Compiler.Monomorphize.Subst.Specialize as Specialize
 import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -70,15 +76,23 @@ type alias MonoState =
 through `EntryPrep`, which assigned its type-variable ids, classified the
 entry's flags and synthesized the flags init of an `Environment` program.
 
-Returns `Err ("No " ++ name ++ " function found")` when the graph has no
-`Define` or `TrackedDefine` of that name.
+Returns `Err ("No " ++ name ++ " function found")` when the entry's home module
+has no `Define` or `TrackedDefine` of that name, and an `Err` naming the global
+when a spec created while the worklist is drained breaks a limit.
+
+With `stableNames` (`names.stable`), a spec that survives pruning gets a stable
+symbol, made from its global and the type recorded for it before pruning
+(`MemberNames.nameSpecsWithoutMembers`).
 
 -}
-monomorphizeWithLimitsAssigned : Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
-monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
+monomorphizeWithLimitsAssigned : Bool -> Config.SpecLimits -> Name -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Result String Mono.MonoGraph
+monomorphizeWithLimitsAssigned stableNames limits entryPointName globalTypeEnv assigned =
     let
-        (TOpt.GlobalGraph nodesWithIds _ annotationsWithIds _) =
+        (TOpt.GlobalGraph nodesAtUse _ annotationsWithIds _) =
             assigned.graph
+
+        nodesWithIds =
+            DMap.map (\_ -> BindingTypes.usesAtBindingType) nodesAtUse
 
         mvarEnv =
             State.initMVarEnv assigned.mvarState.nextId assigned.mvarState.superVars
@@ -88,7 +102,7 @@ monomorphizeWithLimitsAssigned limits entryPointName globalTypeEnv assigned =
             Err ("No " ++ entryPointName ++ " function found")
 
         Just ( mainGlobal, mainType ) ->
-            monomorphizeFromEntryWith limits assigned.flags mainGlobal mainType globalTypeEnv nodesWithIds annotationsWithIds mvarEnv
+            monomorphizeFromEntryWith stableNames limits assigned.flags mainGlobal mainType globalTypeEnv nodesWithIds annotationsWithIds mvarEnv
 
 
 {-| Seeds the worklist with `mainGlobal` and, for an `Environment` program, the
@@ -96,13 +110,13 @@ flags-init global, drains it, and returns the assembled and pruned graph. A
 program whose flags come from the host records their type, the first argument
 of `main`'s `Program` type, as the graph's `flagsType`.
 
-Both seeded specs get their `MonoType` from their annotation with no
-substitution, so a type variable left in either stays a variable. They are
-created before draining starts and are never checked against the limits.
+The seeded specs get their `MonoType`s from the types of their definitions with
+no substitution, so a type variable left in one stays a variable. They are
+created before draining starts and are not checked against the limits.
 
 -}
-monomorphizeFromEntryWith : Config.SpecLimits -> EntryPrep.Flags -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
-monomorphizeFromEntryWith limits flags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
+monomorphizeFromEntryWith : Bool -> Config.SpecLimits -> EntryPrep.Flags -> TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> Result String Mono.MonoGraph
+monomorphizeFromEntryWith stableNames limits flags mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
     let
         ( stateWithMain, mainSpecIdVal ) =
             initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv
@@ -156,13 +170,19 @@ monomorphizeFromEntryWith limits flags mainGlobal mainType globalTypeEnv nodes a
 
                 -- Prune also closes residual number variables, using the final MVarEnv.
                 prunedGraph =
-                    Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv rawGraph
+                    case rawGraph of
+                        Mono.MonoGraph raw ->
+                            Prune.pruneUnreachableSpecs finalState.ctx.mvarEnv finalState.ctx.globalTypeEnv (Contribution.ofNodes raw.nodes) rawGraph
             in
-            Ok prunedGraph
+            if stableNames then
+                Ok (MemberNames.nameSpecsWithoutMembers { nodes = nodes, freeLocals = Array.empty, annotations = annotations, typeEnv = globalTypeEnv } (FreeLocals.lambdaHolders nodes) rawGraph prunedGraph)
+
+            else
+                Ok prunedGraph
 
 
-{-| Creates the initial state with the spec for `mainGlobal` at its annotated
-type registered, scheduled and alone on the worklist, and returns that spec's id.
+{-| Creates the initial state with the spec for `mainGlobal` at type `mainType`
+registered, scheduled and alone on the worklist, and returns that spec's id.
 -}
 initSpecialization : TOpt.Global -> Can.Type TypeIds.MVarId -> TypeEnv.GlobalTypeEnv -> DMap.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId) -> TOpt.AnnotationsByGlobal TypeIds.MVarId -> State.MVarEnv -> ( MonoState, Mono.SpecId )
 initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
@@ -206,10 +226,10 @@ initSpecialization mainGlobal mainType globalTypeEnv nodes annotations mvarEnv =
 The node array is padded with `Nothing` up to the registry's `nextId`. A spec's
 call edges are every `SpecId` its body refers to through `MonoVarGlobal`, and
 the value-used set is all of those plus `mainSpecIdVal`. A spec is in the
-effect set only when its body refers to a `Debug` kernel. The registry keeps
-only `reverseMapping`: the forward `mapping` and `countByGlobal` are emptied.
-`ctorShapes` and the LSS fields are left empty, since this engine computes no
-LSS members.
+effect set only when its body refers to a `Debug` kernel. The registry's forward
+`mapping` and `countByGlobal` are emptied, and the rest of it is kept.
+`ctorShapes` is left empty for `Compiler.Monomorphize.Prune` to compute, and the
+LSS fields are empty because this engine computes no LSS members.
 
 -}
 assembleRawGraphFrom : State.SpecAccum -> Int -> Mono.SpecId -> Maybe Mono.SpecId -> Maybe Mono.MonoType -> Mono.MonoGraph
@@ -279,7 +299,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
     in
     Mono.MonoGraph
         { nodes = nodesArray
-        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty }
+        , registry = { nextId = finalAccum.registry.nextId, mapping = Mono.specKeyMapEmpty, reverseMapping = finalAccum.registry.reverseMapping, countByGlobal = Kv.empty, symbols = finalAccum.registry.symbols, lambdaPlaces = finalAccum.registry.lambdaPlaces, unitModules = finalAccum.registry.unitModules }
         , main = mainInfo
         , ctorShapes = Mono.layoutMapEmpty
         , nextLambdaIndex = lambdaCounter
@@ -292,7 +312,11 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
         , lssMemberOrigins = Dict.empty
         , lssMemberKinds = Dict.empty
         , lssBlockedMembers = Dict.empty
+        , lssMemberHashes = Dict.empty
+        , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
+        , memberHomes = Dict.empty
+        , lambdaFacts = Mono.noLambdaFacts
         , repr = Mono.emptyReprInfo
         }
 
@@ -373,10 +397,10 @@ and stores the spec's node.
 
 A record accessor gets a one-parameter function projecting the field, a global
 with no definition in the graph becomes `MonoExtern`, and any other global is
-specialized by `Specialize.specializeNode` with accessor values then resolved.
-For a node other than a constructor, the registry's type for the spec is
-replaced with the node's own type. An id with no registry entry is dropped
-without a node.
+specialized by `Specialize.specializeNode` and then rewritten by
+`ResolveAccessorValues.rewriteNode`. In that last case, unless the node is a
+constructor, the registry's type for the spec is replaced with the node's own
+type. An id with no registry entry is dropped without a node.
 
 -}
 processOneWorkItem : Mono.SpecId -> List WorkItem -> MonoState -> MonoState
@@ -549,10 +573,10 @@ type alias Substitution =
     State.Substitution
 
 
-{-| Returns the `MonoType` of a seeded spec's annotation under `subst`.
+{-| Returns the `MonoType` of `canType`, a seeded spec's type, under `subst`.
 
-The conversion uses a fresh `MVarEnv` with no constraint information, so a
-variable not bound by `subst` stays a variable.
+A type variable not bound by `subst` stays a variable. The conversion uses an `MVarEnv`
+with no constraint information, so even a number variable is marked `CEcoValue`.
 
 -}
 entryPointMonoType : Substitution -> Can.Type TypeIds.MVarId -> Mono.MonoType

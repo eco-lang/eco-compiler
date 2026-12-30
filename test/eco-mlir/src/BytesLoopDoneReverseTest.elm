@@ -1,20 +1,20 @@
 module BytesLoopDoneReverseTest exposing (main)
 
-{-| A count-based `Bytes.Decode.loop` whose `Done` reverses the accumulator gives the items in read order.
+{-| A count-based `Bytes.Decode.loop` whose `Done` reverses the accumulator gives the items in read
+order.
 
 The loop reads three unsigned bytes, `1 2 3`, consing each onto the
-accumulator, so `Done (List.reverse acc)` yields `[1,2,3]`. Sibling tests run
-the same loop with `Done acc` and `Done (List.length acc)`.
+accumulator, so `Done (List.reverse acc)` yields `[1,2,3]`. `BytesLoopDoneAccTest` and
+`BytesLoopDoneLengthTest` run the same loop with `Done acc` and `Done (List.length acc)`.
 
 ## eco
 
-Exercises the soundness of `Bytes.Decode.loop` fusion: `reifyLoop` in
-compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm must honour the `Done` expression, so that `Done acc`,
-`Done (List.reverse acc)` and `Done (List.length acc)` are fused to distinct, correct forms or
-not fused at all. An earlier recogniser looked only at the item decoder and would have fused all
-three to the same list. This one is fused to a loop whose list is reversed into read order; the CHECK-MLIR line asserts the fused `eco.span.read`. The siblings are
-test/eco-mlir/src/BytesLoopDoneAccTest.elm, test/eco-mlir/src/BytesLoopDoneReverseTest.elm and
-test/eco-mlir/src/BytesLoopDoneLengthTest.elm.
+`Bytes.Decode.loop` is fused into a fixed loop that builds a list, which is right only for the forms
+that `reifyLoop` in `compiler/src/Compiler/GenerateMlir/BytesFusion/Reify.elm` recognises. It must
+look at the `Done` result as well as at the item decoder: a fusion that ignored it would give the
+same list for `Done acc`, `Done (List.reverse acc)` and `Done (List.length acc)`.
+
+This form is fused, and the CHECK-MLIR line asserts that the fused read is there.
 
 -}
 

@@ -1,22 +1,30 @@
 module BenchListInt exposing (main)
 
-{-| RA-shapes micro-benchmark 2: a List Int of 1,000,000 elements mapped, filtered and
-summed repeatedly. Every cons cell holds an Int head (kind 1 natively, a Long on the JVM today).
+{-| A small benchmark for `jvm-box-census-programs.sh`, which counts the boxed numbers a program
+allocates on the JVM. A `List Int` of 1,000,000 elements is mapped, filtered and summed repeatedly.
+Each list cell has an `Int` head, which both the native runtime and the JVM's
+(`eco.runtime.shape.ConsJ`) can hold raw, so it shows what numbers in list cells cost.
 -}
 
 import Html exposing (text)
 
 
+{-| The number of elements in the list that each round maps.
+-}
 size : Int
 size =
     1000000
 
 
+{-| The number of turns `loop` takes.
+-}
 rounds : Int
 rounds =
     120
 
 
+{-| Returns the sum of the even numbers among `3 * x + r`, for `x` in `xs`.
+-}
 oneRound : Int -> List Int -> Int
 oneRound r xs =
     xs
@@ -25,6 +33,8 @@ oneRound r xs =
         |> List.foldl (+) 0
 
 
+{-| Runs the rounds from `r` on, adding each round's sum to `acc` modulo a prime.
+-}
 loop : Int -> List Int -> Int -> Int
 loop r xs acc =
     if r >= rounds then

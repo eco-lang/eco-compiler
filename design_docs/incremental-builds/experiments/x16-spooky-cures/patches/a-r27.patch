@@ -1,0 +1,220 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm src/Compiler/MonoOpt/NullableMaybe.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/NullableMaybe.elm	2026-12-27 17:00:21.047026589 +0000
+@@ -91,9 +91,14 @@
+ {-| Returns the words a value of `t` can be, for a `t` that `admissiblePayload`
+ accepts and that is not nullable itself. A custom type that `shapesOf` does not
+ know may be Empty or a null-cons word.
++
++A tagged union with `n` constructors (`taggedCtors`) has the index of a constructor in each
++word, so a bare constructor over the Empty constant is the word of level 0 to `n - 1`: Empty
++or a spare word.
++
+ -}
+-plainWords : (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Mono.MonoType -> Words
+-plainWords shapesOf t =
++plainWords : (Mono.MonoType -> Maybe Int) -> (Mono.MonoType -> Maybe (List Mono.CtorShape)) -> Mono.MonoType -> Words
++plainWords taggedCtors shapesOf t =
+     case t of
+         Mono.MString ->
+             { noWords | empty = True }
+@@ -120,11 +125,14 @@
+                 { noWords | empty = True, nullCons = True }
+ 
+             else
+-                case shapesOf t of
+-                    Just shapes ->
++                case ( shapesOf t, taggedCtors t ) of
++                    ( Just shapes, Just n ) ->
++                        { empty = True, nullCons = List.any (\s -> List.isEmpty s.fieldTypes) shapes, maxSpare = n - 1 }
++
++                    ( Just shapes, Nothing ) ->
+                         { noWords | nullCons = List.any (\s -> List.isEmpty s.fieldTypes) shapes }
+ 
+-                    Nothing ->
++                    ( Nothing, _ ) ->
+                         { noWords | empty = True, nullCons = True }
+ 
+         _ ->
+@@ -174,10 +182,11 @@
+ 
+ -}
+ assignNullWords :
+-    (Mono.MonoType -> Maybe (List Mono.CtorShape))
++    (Mono.MonoType -> Maybe Int)
++    -> (Mono.MonoType -> Maybe (List Mono.CtorShape))
+     -> List ( Mono.MonoType, { payload : Mono.MonoType, isMaybe : Bool, nullIndex : Int } )
+     -> ( Mono.LayoutMap Mono.NullWord, List Mono.MonoType )
+-assignNullWords shapesOf cands =
++assignNullWords taggedCtors shapesOf cands =
+     let
+         attempt live dropped =
+             let
+@@ -188,7 +197,7 @@
+                 wordsOf visiting memo t =
+                     case Mono.layoutMapGet t candMap of
+                         Nothing ->
+-                            Ok ( plainWords shapesOf t, memo )
++                            Ok ( plainWords taggedCtors shapesOf t, memo )
+ 
+                         Just c ->
+                             case Mono.layoutMapGet t memo of
+@@ -281,7 +290,7 @@
+     else
+         let
+             w =
+-                plainWords shapesOf t
++                plainWords (\_ -> Nothing) shapesOf t
+         in
+         if (isMaybe && w.empty) || (not isMaybe && w.nullCons) then
+             "spare"
+@@ -386,7 +395,7 @@
+ run opts kv meets (Mono.MonoGraph g) =
+     let
+         choice =
+-            choose opts kv meets g.ctorShapes
++            choose opts kv meets (\t -> Mono.layoutMapGet t g.repr.tagged |> Maybe.map List.length) g.ctorShapes
+ 
+         ( nodes1, rewritten ) =
+             if Mono.layoutMapIsEmpty choice.nullable then
+@@ -460,9 +469,12 @@
+ without fields for another type. Where the payload can be such a word, it is a
+ spare word instead, one level above the highest the payload can be.
+ 
++`taggedCtors` gives the number of constructors of a tagged union. It bears on the null words,
++and on which types are nullable only where a word would need too high a level.
++
+ -}
+-choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
+-choose opts kv meets ctorShapes =
++choose : { userTypes : Bool } -> KernelVisible.KvSet -> List RepresentationMeets.Meet -> (Mono.MonoType -> Maybe Int) -> Mono.LayoutMap (List Mono.CtorShape) -> Choice
++choose opts kv meets taggedCtors ctorShapes =
+     let
+         shapesOf t =
+             Mono.layoutMapGet t ctorShapes
+@@ -550,7 +562,7 @@
+             List.filter (\( key, _ ) -> not (Mono.layoutSetMember key excluded)) notKv
+ 
+         ( nullWords, recursive ) =
+-            assignNullWords shapesOf (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
++            assignNullWords taggedCtors shapesOf (List.map (\( key, ( _, c ) ) -> ( key, c )) unexcluded)
+ 
+         chosen =
+             List.filterMap
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm src/Compiler/MonoOpt/RepresentationChoice.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/RepresentationChoice.elm	2026-12-27 17:00:21.051026847 +0000
+@@ -209,10 +209,40 @@
+             else
+                 ( kernelVisible, meets )
+ 
++        -- Which types are nullable is decided first, then the tagged unions, which leave those out, and then
++        -- the null words, which differ from every word of a tagged payload. So a type depends on the types in
++        -- it, and never on a type that holds it.
++        nullableWith : (Mono.MonoType -> Maybe Int) -> Maybe NullableMaybe.Choice
++        nullableWith taggedCtors =
++            if config.repr.nullableMaybe then
++                Just (NullableMaybe.choose { userTypes = config.repr.nullableUser } kernelVisibleErased meetsErased taggedCtors plan.ctorShapes)
++
++            else
++                Nothing
++
+         nullable : Maybe NullableMaybe.Choice
+         nullable =
+-            if config.repr.nullableMaybe then
+-                Just (NullableMaybe.choose { userTypes = config.repr.nullableUser } kernelVisibleErased meetsErased plan.ctorShapes)
++            case ( config.repr.taggedUnions, tagged ) of
++                ( True, Just choice ) ->
++                    let
++                        forms : Mono.LayoutMap (List ( String, Mono.TagForm ))
++                        forms =
++                            TaggedUnions.taggedForms choice
++                    in
++                    nullableWith (\t -> Mono.layoutMapGet t forms |> Maybe.map List.length)
++
++                _ ->
++                    nullableWith (\_ -> Nothing)
++
++        tagged : Maybe TaggedUnions.TagChoice
++        tagged =
++            if tagNeeded then
++                Just
++                    (TaggedUnions.choose kernelVisibleFinal
++                        meetsErased
++                        (Maybe.map NullableMaybe.chosenInfos (nullableWith (\_ -> Nothing)) |> Maybe.withDefault Mono.layoutMapEmpty)
++                        plan.ctorShapes
++                    )
+ 
+             else
+                 Nothing
+@@ -231,17 +261,7 @@
+     in
+     { plan = plan
+     , nullable = nullable
+-    , tagged =
+-        if tagNeeded then
+-            Just
+-                (TaggedUnions.choose kernelVisibleFinal
+-                    meetsErased
+-                    (Maybe.map NullableMaybe.chosenInfos nullable |> Maybe.withDefault Mono.layoutMapEmpty)
+-                    plan.ctorShapes
+-                )
+-
+-        else
+-            Nothing
++    , tagged = tagged
+     , kernelVisible = kernelVisible
+     , kernelVisibleErased = kernelVisibleErased
+     , kernelVisibleFinal = kernelVisibleFinal
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm src/Compiler/MonoOpt/TaggedUnions.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/TaggedUnions.elm	2026-12-27 17:00:21.047026589 +0000
+@@ -29,7 +29,6 @@
+   - `too-many-ctors`: it has more constructors than the bits can number, which is
+     1,024.
+   - `nullable`: `Compiler.MonoOpt.NullableMaybe` chose it already.
+-  - `nullable-payload`: it is the field of a nullable type.
+   - `meets`: one of the given meets pairs it with a type of another layout. A
+     _meet_ is a place where one value is seen at two types
+     (`Compiler.Monomorphize.RepresentationMeets`).
+@@ -104,30 +103,6 @@
+     -> TagChoice
+ choose kv meets nullable ctorShapes =
+     let
+-        nullablePayloads : Mono.LayoutSet
+-        nullablePayloads =
+-            Mono.layoutMapFoldl
+-                (\key _ acc ->
+-                    case Mono.layoutMapGet key ctorShapes of
+-                        Just shapes ->
+-                            List.foldl
+-                                (\s a ->
+-                                    case s.fieldTypes of
+-                                        [ f ] ->
+-                                            Mono.layoutSetInsert f a
+-
+-                                        _ ->
+-                                            a
+-                                )
+-                                acc
+-                                shapes
+-
+-                        Nothing ->
+-                            acc
+-                )
+-                Mono.layoutSetEmpty
+-                nullable
+-
+         meetsOther : Mono.LayoutSet
+         meetsOther =
+             List.foldl
+@@ -160,9 +135,6 @@
+                     else if Mono.layoutMapMember key nullable then
+                         Just "nullable"
+ 
+-                    else if Mono.layoutSetMember key nullablePayloads then
+-                        Just "nullable-payload"
+-
+                     else if Mono.layoutSetMember key meetsOther then
+                         Just "meets"
+ 

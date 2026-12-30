@@ -1,21 +1,18 @@
 //===- JitTooling.cpp - eco-run's profiling and debugging switches --------===//
 //
-// The code-map listener (and the perf map it writes) and the JITLink plugins
-// of plans/eco-run-jit-15-tooling-and-release.md, D1-D5. The listener is fed
-// by the engine's linker-neutral object events (05's JitObjectListener, which
-// 11 implements on JITLink): the stub block once, the data unit, then each
-// unit when it links, before any slot points into it (M33f), and each tier-1
-// object before its slots are redirected (HEAP_105). Every named code symbol
-// is taken, whatever its prefix. Links are
-// serialised, so calls never overlap; the mutexes keep the map and the file
-// correct for any host.
+// The largest part of this file is `CodeMapListener`, which turns the symbols of a linked object into address ranges
+// and gives the same ranges to the code map and to the perf map. The two are independent: an object that the full code
+// map refuses is still written to the perf map.
+//
+// The files written here are the user's diagnostics, not the program's output, so a file-size limit that one of them
+// reaches must not end the run. `XfszBlocked` is there for that reason.
 //
 //===----------------------------------------------------------------------===//
 
 #include "JitTooling.h"
 
-#include "EcoLazyEngine.h"   // eco::jit::absorbSpeculativeFatal, currentLoweringReason (06)
-#include "EcoStubBlock.h"    // eco::jit::kStubObjectName (05)
+#include "EcoLazyEngine.h"   // eco::jit::absorbSpeculativeFatal
+#include "EcoStubBlock.h"    // eco::jit::kStubObjectName
 #include "JitCrashReport.h"  // eco::run::noteCrashReporterParked
 
 #include "llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h"
@@ -49,27 +46,30 @@
 namespace eco::run {
 namespace {
 
-// The next code-map key, shared by every listener of the process.
+/// The next code map key. It is shared by all listeners of the process, so that the destructor of one retires only its
+/// own segments.
 std::atomic<uint64_t> gNextKey{1};
 
-// The end given to a code symbol without a size: the next code symbol of the
-// same object, but at most this far (D2).
+/// The most bytes a code symbol without a size is taken to cover when another code symbol of its object starts above
+/// it. It covers fewer if that symbol starts sooner.
 constexpr uint64_t kUnsizedMaxBytes = 64;
-// The end of the last unsized code symbol of an object: a stub is 8 bytes and
-// a lazy entry 16 on x86-64, 16 each on arm64 (05 Design 7).
+/// The bytes a code symbol without a size is taken to cover when no code symbol of its object starts above it. It is
+/// short because nothing then shows where the code ends.
 constexpr uint64_t kUnsizedLastBytes = 16;
 
 #if !defined(_WIN32)
-/**
- * Blocks SIGXFSZ on the calling thread while a tooling file is written. Under
- * RLIMIT_FSIZE a write past the limit then fails with EFBIG instead of ending
- * the run: the perf map and the jitdump file are the user's diagnostics, not
- * the program's output, and the guest's own writes keep the default action
- * (as the object cache's writes, JITC_003). The SIGXFSZ such a write raised
- * is taken before the mask is restored.
- */
+/// A block on SIGXFSZ for the calling thread, held from construction until destruction, for use while a tooling file is
+/// written.
+///
+/// A write past the process's file-size limit (`RLIMIT_FSIZE`) raises that signal, whose default action ends the
+/// process. While it is blocked, the write only fails, with `EFBIG`. Other threads are not affected, so the program's
+/// own writes keep whatever action the signal has.
+///
+/// The destructor restores the thread's earlier signal mask. If that mask lets SIGXFSZ through, it first discards one
+/// that is pending, which would otherwise be delivered at that moment. It must run on the thread that made the object.
 class XfszBlocked {
 public:
+    /// Blocks the signal on the calling thread.
     XfszBlocked() {
         sigemptyset(&xfsz_);
         sigaddset(&xfsz_, SIGXFSZ);
@@ -98,15 +98,17 @@ private:
 };
 #endif
 
-// True when `name` is set to exactly `value`.
+/// Returns whether the environment variable `name` is set to exactly `value`.
 bool envIs(const char *name, const char *value) {
     const char *v = std::getenv(name);
     return v && std::strcmp(v, value) == 0;
 }
 
-// True when a tracer (a debugger) is attached to this process: the
-// `TracerPid:` line of /proc/self/status is not 0. Read with open/read, not
-// a stdio stream (13's environment check counts those). Linux only.
+/// Returns whether a tracer, such as a debugger, is attached to this process now: whether `TracerPid:` in
+/// `/proc/self/status` is other than 0. Returns false if that cannot be read, and on platforms other than Linux.
+///
+/// It reads the file with plain system calls. `check-run-cache-env.py` counts the calls in this file that can read
+/// files, so another way of reading would need that count checked.
 bool tracedAtStart() {
 #if defined(__linux__)
     const int fd = ::open("/proc/self/status", O_RDONLY | O_CLOEXEC);
@@ -139,24 +141,31 @@ bool tracedAtStart() {
 }
 
 #if defined(__linux__)
-// LLVM's three jitdump writers, each run with SIGXFSZ blocked (XfszBlocked).
-// The plugin is given these addresses; they have the writers' signature.
+// The next three functions stand in for LLVM's jitdump writers, whose signature they have, so that a write made during
+// one of these calls cannot end the process with SIGXFSZ.
+
+/// Calls LLVM's function that starts the jitdump file, with SIGXFSZ blocked.
 llvm::orc::shared::CWrapperFunctionBuffer jitdumpStart(const char *data, size_t size) {
     XfszBlocked blocked;
     return llvm_orc_registerJITLoaderPerfStart(data, size);
 }
+/// Calls LLVM's function that writes jitdump records, with SIGXFSZ blocked.
 llvm::orc::shared::CWrapperFunctionBuffer jitdumpRecords(const char *data, size_t size) {
     XfszBlocked blocked;
     return llvm_orc_registerJITLoaderPerfImpl(data, size);
 }
+/// Calls LLVM's function that ends the jitdump file, with SIGXFSZ blocked.
 llvm::orc::shared::CWrapperFunctionBuffer jitdumpEnd(const char *data, size_t size) {
     XfszBlocked blocked;
     return llvm_orc_registerJITLoaderPerfEnd(data, size);
 }
 
-// The directory LLVM's jitdump writer creates its files under:
-// $JITDUMPDIR/.debug/jit, else $HOME/.debug/jit, else ./.debug/jit. Created
-// here, so a path that cannot be written is an error naming it.
+/// Creates the directory that is checked before LLVM's jitdump writer starts, and returns an error that names it if it
+/// cannot be created or written. It is `.debug/jit` under `$JITDUMPDIR`, or under `$HOME` if that is unset or empty, or
+/// under the current directory if both are.
+///
+/// LLVM's writer makes its own choice, which is the same if `JITDUMPDIR` is set and not empty, or if it is unset and
+/// `HOME` is set and not empty.
 llvm::Error checkJitdumpDirectory() {
     std::string base;
     if (const char *d = std::getenv("JITDUMPDIR"); d && *d)
@@ -177,11 +186,18 @@ llvm::Error checkJitdumpDirectory() {
 }
 #endif
 
-/**
- * Keeps the code map (JitCodeMap.h) and, on request, the perf map.
- */
+/// A listener that names JIT code for the crash report, through the code map, and optionally for perf, through the perf
+/// map.
+///
+/// It names each code symbol that has a name, whatever the name looks like, so stubs, lazy entries and function bodies
+/// are all included.
+///
+/// The destructor retires every segment the listener published and closes the perf map, which stays on disk. The
+/// published ranges and names are never freed.
 class CodeMapListener final : public eco::jit::JitObjectListener {
 public:
+    /// Creates a listener that has published nothing. With `perfMap` it also writes the perf map, which it opens at the
+    /// first object that has named code.
     explicit CodeMapListener(bool perfMap) : perfMap_(perfMap) {}
 
     ~CodeMapListener() override {
@@ -194,13 +210,18 @@ public:
 #endif
     }
 
+    /// Publishes the object's named code symbols as one segment, and writes them to the perf map if that is on. An
+    /// object without any, such as one that holds only data, is ignored.
+    ///
+    /// The stub block's ranges are marked `kJitCodeNoFrame`. Calls may overlap. The end of a symbol without a size is a
+    /// guess, limited by `kUnsizedMaxBytes` and `kUnsizedLastBytes`.
     void objectLinked(const eco::jit::JitObject &object) override {
         std::vector<const eco::jit::JitSymbol *> code;
         for (const eco::jit::JitSymbol &s : object.symbols)
             if (s.code && !s.name.empty())
                 code.push_back(&s);
         if (code.empty())
-            return;   // the data unit, or an object without named code
+            return;
         std::stable_sort(code.begin(), code.end(),
                          [](const auto *a, const auto *b) { return a->address < b->address; });
         const bool noFrame = object.name == eco::jit::kStubObjectName;
@@ -223,8 +244,6 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(mu_);
-            // Keys are unique in the process, so that one listener's destructor retires only its
-            // own segments (review round 2026-12-17, R8).
             const uint64_t key = gNextKey.fetch_add(1, std::memory_order_relaxed);
             if (publishCodeSegment(key, ranges, code.size())) {
                 keys_.push_back(key);
@@ -238,12 +257,13 @@ public:
     }
 
 private:
-    // Opens /tmp/perf-<pid>.map for writing, empty, or returns -1 with a
-    // warning. /tmp is shared and the pid is predictable, so a name planted
-    // there is never followed or written through (review round 2026-12-17,
-    // R6): no symlink (O_NOFOLLOW), and an existing file must be a regular file
-    // of this user's with one link. One left by an earlier process of the same
-    // user with this pid is emptied, as perf expects.
+    /// Opens the file `path` for writing and empties it, creating it if there is none. Returns its descriptor, which
+    /// the caller must close, or prints a warning and returns -1. On Windows it only returns -1.
+    ///
+    /// The name of a perf map can be predicted and `/tmp` is shared, so another user may have put something there
+    /// first. A symbolic link is therefore not followed, and an existing file is used only if it is a regular file
+    /// with one link that belongs to this user. Such a file can be left from an earlier process that had the same
+    /// process id.
     static int openPerfMap(const std::string &path) {
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
@@ -272,9 +292,14 @@ private:
 #endif
     }
 
-    // Appends one "start size name" line per range to /tmp/perf-<pid>.map
-    // (D3), opened at the first object. perf looks only in /tmp and reads the
-    // file after the process ended, so it is never deleted.
+    /// Appends a line `<start> <size> <name>` to the perf map, with both numbers in hexadecimal, for each of the
+    /// `count` ranges at `ranges`. Opens the file if this is the first call.
+    ///
+    /// After a failure to open or write the file it prints a warning, and later calls do nothing. A failed write can
+    /// leave part of the object's lines in the file. Calls may overlap. Does nothing on Windows.
+    ///
+    /// The file goes in `/tmp`, whatever `TMPDIR` says, because that is where perf looks for it. perf reads it after
+    /// the process has ended, so nothing deletes it.
     void writePerfMap(const JitCodeRange *ranges, size_t count) {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lock(perfMu_);
@@ -297,7 +322,6 @@ private:
             text += ranges[i].name;
             text += '\n';
         }
-        // One object's lines in one write where the kernel takes it whole.
         XfszBlocked blocked;
         const char *p = text.data();
         size_t left = text.size();
@@ -321,12 +345,12 @@ private:
     }
 
     const bool perfMap_;
-    std::mutex mu_;
-    std::vector<uint64_t> keys_;
-    bool fullWarned_ = false;
-    std::mutex perfMu_;
-    int perfFd_ = -1;
-    bool perfFailed_ = false;
+    std::mutex mu_;                ///< Guards `keys_` and `fullWarned_`, and is held while a segment is published.
+    std::vector<uint64_t> keys_;   ///< The keys of the segments this listener published.
+    bool fullWarned_ = false;      ///< The warning that the code map is full has been printed.
+    std::mutex perfMu_;            ///< Guards the two members below, and keeps each object's lines together.
+    int perfFd_ = -1;              ///< The open perf map, or -1.
+    bool perfFailed_ = false;      ///< Opening or writing failed, so nothing more is written.
 };
 
 } // namespace
@@ -339,7 +363,7 @@ ToolingOptions ToolingOptions::fromEnvironment() {
     if (t.debuggerExplicit)
         t.debugger = true;
     else if (!envIs("ECO_RUN_DEBUGGER", "0") && !envIs("ECO_RUN_DEBUGGER", "1"))
-        t.debugger = tracedAtStart();   // unset, or any other value: automatic (D5, U12)
+        t.debugger = tracedAtStart();
     t.crashReport = !envIs("ECO_RUN_CRASH_REPORT", "0");
     return t;
 }
@@ -352,15 +376,13 @@ std::vector<eco::jit::LinkPluginFactory> toolingLinkPlugins(const ToolingOptions
     std::vector<eco::jit::LinkPluginFactory> out;
 #if defined(__linux__)
     if (options.jitdump)
-        // D4: jitdump records per link graph. The plugin is given the three
-        // process-side writers by address, so no JITDylib holds them and JIT
-        // code can never resolve against them (CGEN_102). It honours
-        // JITDUMPDIR.
+        // The plugin gets the writers by address. `PerfSupportPlugin::Create` would take a JITDylib to find them in,
+        // and JIT code could then resolve references against them.
         out.push_back([](llvm::orc::LLJIT &j, llvm::orc::ObjectLinkingLayer &)
                           -> llvm::Expected<std::shared_ptr<llvm::orc::LinkGraphLinkingLayer::Plugin>> {
             using llvm::orc::ExecutorAddr;
-            // LLVM's plugin ignores a failed start, and every later link then fails with
-            // "PerfState not initialized"; refuse at start-up instead (D4: the user asked for it).
+            // Checked first, because the plugin has no way to report that its start failed: its constructor returns no
+            // error, and the trouble would show only in later links, if at all.
             if (llvm::Error err = checkJitdumpDirectory())
                 return std::move(err);
             auto &epc = j.getExecutionSession().getExecutorProcessControl();
@@ -381,9 +403,8 @@ std::vector<eco::jit::LinkPluginFactory> toolingLinkPlugins(const ToolingOptions
 }
 
 void parkSpeculativeFatal(const ToolingOptions &options, const char *reason) {
-    // The slot is marked only where 06 really parks the thread: a speculative job's fatal error
-    // before the backend stage is not absorbed (06 review S1), and the run then ends as for a
-    // demand job.
+    // The mark is made by a callback, not before the call, because only `absorbSpeculativeFatal` knows whether the
+    // thread will be stopped, and a mark cannot be taken back.
     eco::jit::absorbSpeculativeFatal(reason, options.crashReport ? &noteCrashReporterParked : nullptr);
 }
 

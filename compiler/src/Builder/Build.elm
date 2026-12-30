@@ -9,54 +9,68 @@ module Builder.Build exposing
 {-| Compiles a project's own modules, reusing what earlier builds left on disk
 wherever it can. Packages are compiled elsewhere: this module starts from the
 project details that `Builder.Deps.Details` loads, which hold the dependencies'
-interfaces and an entry for each project module recording what the last build
-that compiled it saw.
+interfaces and entries for project modules, each recording what the build that
+saved it saw.
 
-A build is asked for in one of two ways. `fromExposed` names modules and
-produces their documentation, or nothing; it always uses the erased pipeline
-and always writes caches. `fromPaths` and `fromPathsWith` name `.elm` files and
+A build is asked for in one of two ways. `fromExposed` names modules, and can
+return their documentation or write it to a file; it uses the erased pipeline
+and writes caches. `fromPaths` and `fromPathsWith` name `.elm` files and
 produce `Artifacts` for code generation. A file named this way is a _root_. An
 _inside root_ lies in one of the project's source directories and is the module
-its path there names. An _outside root_ lies outside every source directory: it
-is compiled on its own in every build, and nothing about it is cached.
+its path there names. An _outside root_ lies outside every source directory. It
+is never reused from an earlier build, and nothing about it is cached.
 
-Every build has two phases, and each forks one thread per module.
+A build has two phases, and both work on many modules at once, on threads of
+their own.
 
-The _crawl_ discovers the modules. Starting from the roots, it finds each
-module's file in the source directories, decides the module's `Status`, and
-crawls the modules it imports. A module that no source directory has is looked
-for among the _foreign_ modules, those a direct dependency exposes, and, in a
-kernel project, among kernel `.js` files. Between the phases the build stops on
-an import cycle, or when the dependency interfaces could not be loaded.
+The _crawl_ discovers the modules. Starting from the named modules or files, it
+finds each module's file in the source directories, decides the module's
+`Status`, and crawls the modules it imports. A module that no source directory
+has is looked for among the _foreign_ modules, those a direct dependency
+exposes, and, in a project that may contain kernel code
+(`Compiler.Parse.Module.isKernel`), among kernel `.js` files. Between the phases
+the build stops if it finds an import cycle, or one of certain clashes between a
+root's module name and another module's.
 
 The _check_ decides each module's `BResult` once its imports have theirs. A
-module's details entry records its file's path and modification time, and two
-`BuildID`s, which number builds: `lastChange`, the build at which its interface
-last changed, and `lastCompile`, the build at which it was last compiled. A
-module is reused from disk when all of these hold:
+module's details entry records, among other things, the hash of its source, the
+hash of its interface (its `.eci` file), and for each import from the project the
+hash of its interface and the hash of the part of it that the module asks for. A
+module is compiled against those parts only, not against the whole interfaces
+(CANON\_007). A module is reused from disk when all of these hold:
 
-  - its file has the recorded path and the recorded modification time,
-    compared for equality, so an older file counts as changed too;
+  - the crawl found one file for it, wherever it is, and the hash of its bytes is
+    the recorded one;
   - no documentation is needed for it;
-  - no import's `lastChange` is later than its `lastCompile`;
+  - none of its imports is missing or ambiguous, has errors, or is blocked;
+  - the interface of each of its imports from the project has the hash its entry
+    records, whichever build compiled it, or else the part the module asks for has;
   - the artifact this kind of build reads is on disk: the `.ecot` file for a
     typed build, the `.eco` file for an untyped one.
 
-Otherwise it is compiled. If its new interface differs from its `.eci` file on
-disk, its `lastChange` becomes the current build. If not, it keeps its
-`lastChange`, except that a module whose file had not changed is compiled with
-a `lastChange` of 0 and records that. A module is _blocked_, and not compiled,
-when one of its imports failed or a cached import's interface could not be
-read.
+Otherwise an Elm module of the project is compiled, unless the crawl found a
+problem with it or its imports prevent it.
 
-A build that writes caches writes each compiled module's `.eci` file when its
-interface changed, then its `.eco` or `.ecot` file, and finally `d.dat` with
-the compiled modules' new entries. A `OneShot` build writes none of them.
+A module is _blocked_, and not compiled, when one of its imports has errors or
+is blocked, or when a cached import's interface was needed, to compile the module
+or to compare the part it asks for, and could not be read. If an import
+was not found or is ambiguous, the importing module has an error instead, whatever
+its other imports are.
 
-Threads hand values to each other through MVars (see `Utils.Main`). Every take,
-read and put passes a byte encoder or decoder for the value, which only the XHR
-runtime uses, and an MVar keeps its value alive until it is dropped, so the
-status, result and root MVars are dropped once their values have been read.
+For a module it compiles without errors that is not an outside root, a build that
+writes caches writes the `.eci` file when the interface changed, then the `.eco` or `.ecot`
+file. It finally writes `d.dat` with the new entries of those modules, and of the
+modules reused although an import's interface has another hash. The
+marker file `d.building` is beside `d.dat` from before the first of these files is
+written until `d.dat` is. A build that is killed leaves it, and
+`Builder.Deps.Details.load` then gives the next build no entries, so that it
+compiles every module. A `OneShot` build writes none of these files.
+
+Threads hand values to each other through MVars (see `Eco.MVar`). The functions
+that take, read and put a value ask for a byte encoder or decoder and do not use
+it; the codecs at the end of the file are for those arguments. An MVar keeps its
+value alive until the value is taken or the MVar is dropped, so the tables of
+status and result MVars are dropped once their values have been read.
 
 
 # Build Results
@@ -94,9 +108,12 @@ import Builder.Reporting as Reporting
 import Builder.Reporting.Exit as Exit
 import Builder.Reporting.ModuleError as ModuleError
 import Builder.Stuff as Stuff
+import Bytes exposing (Bytes)
 import Bytes.Decode
 import Bytes.Encode
+import Codec.Utf8 as Utf8
 import Compiler.Canonicalize.ImportError as Import
+import Compiler.Canonicalize.ImportUse as ImportUse
 import Compiler.Compile as Compile
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name exposing (Name)
@@ -123,6 +140,7 @@ import Data.NonEmptyList as NE
 import Data.OneOrMore as OneOrMore
 import Data.Set as EverySet
 import Dict exposing (Dict)
+import Eco.Hash
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar(..))
 import Task exposing (Task)
@@ -135,10 +153,11 @@ import Utils.Main as Utils
 -- ====== ENVIRONMENT ======
 
 
-{-| Everything the threads of one build share: where the project is, how it is
-laid out, what its details record, and the options the build was started with.
+{-| Settings and inputs that the threads of one build share: where the project is,
+how it is laid out, what its details record, and the options the build was
+started with.
 
-`projectType` is a `KernelApplication` when an application was built with a
+`projectType` is a `KernelApplication` when an application is built with a
 kernel package name. `needsTypedOpt` selects the typed pipeline, whose
 per-module artifact is `.ecot`, over the erased one, whose artifact is `.eco`.
 `locals` and `foreigns` are the details' entries for the project's modules and
@@ -151,7 +170,6 @@ type alias EnvData =
     , maybeBuildDir : Maybe String
     , projectType : Parse.ProjectType
     , srcDirs : List AbsoluteSrcDir
-    , buildID : Details.BuildID
     , locals : Dict ModuleName.Raw Details.Local
     , foreigns : Dict ModuleName.Raw Details.Foreign
     , needsTypedOpt : Bool
@@ -168,10 +186,11 @@ type Env
 
 {-| Whether a build writes its per-module caches.
 
-`WriteCaches` writes each compiled module's `.eci` when its interface changed,
-then its `.eco` or `.ecot`, and records the compiled modules in `d.dat`.
-`OneShot` writes none of these, so a later build finds the caches as they were
-before this one ran. The returned artifacts are the same in either mode.
+`WriteCaches` writes a compiled module's `.eci` when its interface changed, then
+its `.eco` or `.ecot`, and records the module in `d.dat`. It writes nothing for a
+root outside the source directories.
+`OneShot` writes none of these, so the build leaves them as they were. The
+returned artifacts are the same in either mode.
 
 -}
 type CacheMode
@@ -204,7 +223,6 @@ makeEnv cacheMode key root maybeBuildDir maybeKernelPackage (Details.Details det
                                     Just pkg ->
                                         Parse.KernelApplication pkg
                             , srcDirs = srcDirs
-                            , buildID = detailsData.buildID
                             , locals = detailsData.locals
                             , foreigns = detailsData.foreigns
                             , needsTypedOpt = needsTypedOpt
@@ -223,7 +241,6 @@ makeEnv cacheMode key root maybeBuildDir maybeKernelPackage (Details.Details det
                             , maybeBuildDir = maybeBuildDir
                             , projectType = Parse.Package pkg
                             , srcDirs = [ srcDir ]
-                            , buildID = detailsData.buildID
                             , locals = detailsData.locals
                             , foreigns = detailsData.foreigns
                             , needsTypedOpt = needsTypedOpt
@@ -273,8 +290,9 @@ addRelative (AbsoluteSrcDir srcDir) path =
 -- ====== FORK ======
 
 
-{-| Starts `work` on a thread of its own and returns at once with the MVar its
-result will be put into, written with `encoder`.
+{-| Starts `work` on a thread of its own and returns, without waiting for it, the
+MVar its result will be put into. `encoder` is the argument `Utils.putMVar` asks
+for.
 -}
 fork : (a -> Bytes.Encode.Encoder) -> Task Never a -> Task Never (MVar a)
 fork encoder work =
@@ -298,15 +316,17 @@ dictForkWithKey encoder func dict =
 -- ====== FROM EXPOSED ======
 
 
-{-| Compiles the named modules and everything they import, then produces what
-`docsGoal` asks for.
+{-| Builds the named modules and the project modules they import, directly or
+not, then produces what `docsGoal` asks for.
 
 Documentation is generated only for the named modules, and when the goal needs
-it each of them is compiled even if its cached artifacts could be reused. The
-build fails with `BP_MissingExposed` when a named module cannot be found, with
-an import cycle or a dependency loading failure, and otherwise with every
-module that has errors. It always uses the erased pipeline and always writes
-caches.
+it none of them is reused from the cache. The erased pipeline is used, and
+caches are written.
+
+The build fails, in this order, with an import cycle, with
+`BP_CannotLoadDependencies`, with the named modules that cannot be found or are
+ambiguous (`BP_MissingExposed`), with every module that has errors, or with
+`BuildCorruptCache` when a cached interface could not be read.
 
 -}
 fromExposed : Reporting.Style -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> DocsGoal docs -> FEStats.Handle -> NE.Nonempty ModuleName.Raw -> Task Never (Result Exit.BuildProblem docs)
@@ -318,9 +338,9 @@ fromExposed style root maybeBuildDir maybeKernelPackage details docsGoal stats (
                 |> Task.andThen (compileExposed root maybeBuildDir details docsGoal exposed)
 
 
-{-| Starts loading the dependency interfaces and crawls from `modules`, which
-need documentation when `docsGoal` does, and returns every crawled module's
-status with the MVar the interfaces will arrive in.
+{-| Crawls from `modules`, which need documentation when `docsGoal` does, and
+returns every crawled module's status with the MVar of the dependency
+interfaces.
 -}
 crawlExposed : Details.Details -> DocsGoal docs -> List ModuleName.Raw -> Env -> Task Never { dmvar : MVar (Maybe Dependencies), statuses : Dict ModuleName.Raw Status, env : Env }
 crawlExposed details docsGoal modules env =
@@ -348,7 +368,7 @@ module crawled, the named ones and all they import.
 
 The status dict MVar is still empty while the crawlers start, so any crawler
 that reaches an import waits until the named modules' own MVars are in the
-dict, and none of them is crawled a second time.
+dict, and no import starts a second crawl of one of them.
 
 -}
 crawlAndCollectStatuses : Env -> DocsNeed -> List ModuleName.Raw -> MVar StatusDict -> Task Never (Dict ModuleName.Raw Status)
@@ -371,14 +391,12 @@ waitForCrawlResults mvar roots =
 {-| Takes the status dict out of `smvar`, reads every status in it, then drops
 every status MVar and `smvar` itself, and returns the statuses.
 
-An `SChanged` status holds a module's source text and parsed module, and an
-MVar keeps its value alive until it is dropped, so without this they would stay
-alive for the rest of the run. The roots' MVars are in the dict too and are
-dropped with the rest.
+An `SChanged` status holds a module's source text and parsed module, which its
+MVar would otherwise keep alive.
 
-Call this only once every root's status has been read. Each crawler waits for
-the statuses of the crawlers it forks before putting its own, so by then no
-crawl is still running and nothing reads these MVars again.
+Call this only once the status of everything the crawl started from has been
+read. A crawler waits for the statuses of the crawlers it forks before putting
+its own, so the crawls they started have finished by then.
 
 -}
 takeAndDropStatuses : MVar StatusDict -> Task Never (Dict ModuleName.Raw Status)
@@ -403,9 +421,8 @@ buildCrawlResult env ( dmvar, statuses ) =
     { dmvar = dmvar, statuses = statuses, env = env }
 
 
-{-| Checks the crawl for an import cycle and for the dependency interfaces and,
-if neither fails, compiles every crawled module and produces the result for
-`exposed`.
+{-| Returns the problem `checkMidpoint` finds or, if there is none, checks every
+crawled module and produces the result for `exposed`.
 -}
 compileExposed : FilePath -> Maybe String -> Details.Details -> DocsGoal docs -> NE.Nonempty ModuleName.Raw -> { dmvar : MVar (Maybe Dependencies), statuses : Dict ModuleName.Raw Status, env : Env } -> Task Never (Result Exit.BuildProblem docs)
 compileExposed root maybeBuildDir details docsGoal exposed { dmvar, statuses, env } =
@@ -413,8 +430,8 @@ compileExposed root maybeBuildDir details docsGoal exposed { dmvar, statuses, en
         |> Task.andThen (handleExposedMidpoint root maybeBuildDir details docsGoal exposed statuses env)
 
 
-{-| Returns the problem the midpoint check found, or compiles every crawled
-module, writes the details, and produces the result for `exposed`.
+{-| Returns the problem the midpoint check found, or checks every crawled module,
+writes the details, and produces the result for `exposed`.
 -}
 handleExposedMidpoint : FilePath -> Maybe String -> Details.Details -> DocsGoal docs -> NE.Nonempty ModuleName.Raw -> Dict ModuleName.Raw Status -> Env -> Result Exit.BuildProjectProblem Dependencies -> Task Never (Result Exit.BuildProblem docs)
 handleExposedMidpoint root maybeBuildDir details docsGoal exposed statuses env midpoint =
@@ -427,13 +444,14 @@ handleExposedMidpoint root maybeBuildDir details docsGoal exposed statuses env m
                 |> Task.andThen (finalizeExposed root docsGoal exposed)
 
 
-{-| Compiles every crawled module, writes `d.dat` with the compiled modules'
-new entries, and returns every module's result. The details are written
+{-| Checks every crawled module, writes `d.dat` with the compiled modules' new
+entries, and returns every module's result. The details are written
 whatever the build's `CacheMode`.
 -}
 compileAndFinalize : FilePath -> Maybe String -> Details.Details -> Dependencies -> Dict ModuleName.Raw Status -> Env -> Task Never (Dict ModuleName.Raw BResult)
 compileAndFinalize root maybeBuildDir details foreigns statuses env =
-    Utils.newEmptyMVar
+    markBuilding (envCacheMode env) root maybeBuildDir
+        |> Task.andThen (\_ -> Utils.newEmptyMVar)
         |> Task.andThen (compileAllModules env foreigns statuses)
         |> Task.andThen (collectResultsAndWriteDetails root maybeBuildDir details)
 
@@ -481,11 +499,10 @@ to, the dependency interfaces, the roots in the order they were given, and the
 compiled modules.
 
 `pkg` is a placeholder name for an application that is not a kernel
-application. `modules` holds the project's modules and the outside roots, not
-foreign or kernel modules. `kernels` holds the kernel modules of the project's
-own source directories (only a kernel project has any) with their parsed code,
-which only the JavaScript backend needs: `Builder.Generate` adds them to the
-graph it links, as `Builder.Deps.Details` does for a package's kernel modules.
+application. `modules` holds the project's modules that the build reached and
+the outside roots, not foreign or kernel modules. `kernels` holds the kernel
+modules the build found in the project's own source directories, with their
+parsed code, for JavaScript output.
 
 -}
 type alias ArtifactsData =
@@ -506,13 +523,13 @@ type Artifacts
 {-| One compiled project module, as the artifacts carry it.
 
 `Fresh` is a module compiled in this build, including an outside root. It
-carries its interface and its erased graph, which on a typed build is the
-presence-only stub `Compiler.IR.Optimized` describes, and its typed graph and
-type environment together, `Nothing` on an untyped build.
+carries its interface; its erased graph, which on a typed build is the stub
+`Compiler.IR.Optimized.typedPathStub` returns; and its typed graph and type
+environment together, `Nothing` on an untyped build.
 
 `Cached` is a module reused from disk without compiling. Its `Bool` says
-whether it defines `main`, and its MVar holds its interface once some module
-has needed it read from the `.eci` file (see `CachedInterface`).
+whether it defines `main`, and its MVar holds what is known of its interface
+(see `CachedInterface`).
 
 -}
 type Module
@@ -520,28 +537,27 @@ type Module
     | Cached ModuleName.Raw Bool (MVar CachedInterface)
 
 
-{-| The interfaces of the modules the project's dependencies provide, keyed by
-canonical module name.
-
-Modules that a direct dependency does not expose, and every module of an
-indirect dependency, have private interfaces holding only their types;
-`Builder.Deps.Details` decides which. This is a name for a `Data.Map.Dict`, not
-a new type.
-
+{-| The interfaces of the dependencies' modules, keyed by canonical module name.
+This is the same type as `Builder.Deps.Details.Interfaces`, whose docstring says
+which modules have one and which of those are reduced to their types.
 -}
 type alias Dependencies =
     Data.Map.Dict String ModuleName.Canonical I.DependencyInterface
 
 
-{-| Compiles the modules at `paths` and everything they import, writing caches,
-and returns the artifacts. `needsTypedOpt` selects the typed pipeline over the
-erased one.
+{-| Builds the modules at `paths` and the project modules they import, directly
+or not, writing caches, and returns the artifacts. `needsTypedOpt` selects the
+typed pipeline over the erased one.
 
-The build fails when a path cannot be a root: there is no file at it, it does
-not end in `.elm`, it lies in two source directories, its path below a source
-directory is not a module name, or another source directory has the same
-module. It also fails on an import cycle, when the dependency interfaces cannot
-be loaded, and with every module and outside root that has errors.
+The build fails when a path cannot be a root: it does not lead to an `.elm`
+file, it lies in two source directories, its path below a source directory is
+not a module name, or another source directory has the same module. It fails
+when two paths lead to one file, on an import cycle, when an outside root has
+the module name of another root or of an Elm module the crawl found in the
+project, and when a direct dependency exposes a module with an inside root's
+name. It fails when the dependency interfaces cannot be loaded, with
+every module and outside root that has errors, and with `BuildCorruptCache` when
+a cached interface could not be read.
 
 -}
 fromPaths : Reporting.Style -> FilePath -> Maybe String -> Maybe Pkg.Name -> Details.Details -> Bool -> FEStats.Handle -> NE.Nonempty FilePath -> Task Never (Result Exit.BuildProblem Artifacts)
@@ -583,9 +599,9 @@ handleFoundRoots root maybeBuildDir details env elroots =
                 |> Task.andThen (compilePaths root maybeBuildDir details env)
 
 
-{-| What the crawl of a build from paths passes to its compile phase: the MVar
-the dependency interfaces will arrive in, every crawled module's status, and
-each root's status in the order the roots were given.
+{-| What the crawl of a build from paths passes on: the MVar of the dependency
+interfaces, every crawled module's status, and each root's status in the order
+the roots were given.
 -}
 type alias PathsBuildContext =
     { dmvar : MVar (Maybe Dependencies)
@@ -594,7 +610,8 @@ type alias PathsBuildContext =
     }
 
 
-{-| Starts loading the dependency interfaces and crawls from the roots.
+{-| Crawls from the roots, and returns the outcome with the MVar of the
+dependency interfaces.
 -}
 crawlPaths : Details.Details -> Env -> NE.Nonempty RootLocation -> Task Never PathsBuildContext
 crawlPaths details env lroots =
@@ -611,7 +628,7 @@ crawlPathRoots env lroots dmvar =
 
 
 {-| Forks a crawler for each root and returns the roots' statuses and every
-crawled module's status, dropping their MVars once read.
+crawled module's status.
 -}
 crawlRootsAndCollect : Env -> NE.Nonempty RootLocation -> MVar (Maybe Dependencies) -> MVar StatusDict -> Task Never PathsBuildContext
 crawlRootsAndCollect env lroots dmvar smvar =
@@ -643,9 +660,8 @@ collectPathStatuses dmvar smvar sroots =
         |> Task.map (\statuses -> { dmvar = dmvar, statuses = statuses, sroots = sroots })
 
 
-{-| Checks the crawl for an import cycle, for two roots with one module name and
-for the dependency interfaces and, if none fails, compiles and returns the
-artifacts.
+{-| Returns the problem `checkMidpointAndRoots` finds or, if there is none,
+finishes the build (see `compilePathModules`).
 -}
 compilePaths : FilePath -> Maybe String -> Details.Details -> Env -> PathsBuildContext -> Task Never (Result Exit.BuildProblem Artifacts)
 compilePaths root maybeBuildDir details env { dmvar, statuses, sroots } =
@@ -653,8 +669,8 @@ compilePaths root maybeBuildDir details env { dmvar, statuses, sroots } =
         |> Task.andThen (handlePathsMidpoint root maybeBuildDir details env statuses sroots)
 
 
-{-| Returns the problem the midpoint check found, or compiles every crawled
-module and root and returns the artifacts.
+{-| Returns the problem the midpoint check found, or finishes the build (see
+`compilePathModules`).
 -}
 handlePathsMidpoint : FilePath -> Maybe String -> Details.Details -> Env -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Result Exit.BuildProjectProblem Dependencies -> Task Never (Result Exit.BuildProblem Artifacts)
 handlePathsMidpoint root maybeBuildDir details env statuses sroots midpoint =
@@ -666,12 +682,13 @@ handlePathsMidpoint root maybeBuildDir details env statuses sroots midpoint =
             compilePathModules root maybeBuildDir details env foreigns statuses sroots
 
 
-{-| Compiles every crawled module and every outside root, writes the details
-unless the build is `OneShot`, and turns the results into artifacts.
+{-| Checks every crawled module and every root, writes the details unless the
+build is `OneShot`, and turns the results into the artifacts or a problem.
 -}
 compilePathModules : FilePath -> Maybe String -> Details.Details -> Env -> Dependencies -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Task Never (Result Exit.BuildProblem Artifacts)
 compilePathModules root maybeBuildDir details env foreigns statuses sroots =
-    Utils.newEmptyMVar
+    markBuilding (envCacheMode env) root maybeBuildDir
+        |> Task.andThen (\_ -> Utils.newEmptyMVar)
         |> Task.andThen (compilePathsWithMVar env foreigns statuses sroots)
         |> Task.andThen (finalizePathBuild root maybeBuildDir details env foreigns)
 
@@ -684,9 +701,8 @@ compilePathsWithMVar env foreigns statuses sroots rmvar =
         |> Task.andThen (checkRootsAndCollect env sroots rmvar)
 
 
-{-| The MVars the compile phase of a build from paths waits on: the one the
-checks read the result MVars from, each module's result MVar, and each root's
-result MVar.
+{-| The MVars of the check phase of a build from paths: the one the checks read
+the result MVars from, each module's result MVar, and each root's result MVar.
 -}
 type alias PathCompileState =
     { rmvar : MVar ResultDict
@@ -706,7 +722,7 @@ checkRootsAndCollect env sroots rmvar resultsMVars =
 
 {-| Waits for every module's result and every root's result, writes the details
 unless the build is `OneShot`, drops all those MVars and `rmvar`, and builds
-the artifacts.
+the artifacts or the problem.
 
 The module result MVars are dropped only after every root's result has been
 read, because the check of an outside root reads them and would fail to find
@@ -752,7 +768,7 @@ envCacheMode (Env envData) =
     envData.cacheMode
 
 
-{-| Builds the artifacts, or the errors, from the module results and the root
+{-| Builds the artifacts, or the problem, from the module results and the root
 results (see `toArtifacts`).
 -}
 toArtifactsFromResults : Env -> Dependencies -> ( Dict ModuleName.Raw BResult, NE.Nonempty RootResult ) -> Result Exit.BuildProblem Artifacts
@@ -791,8 +807,8 @@ getRootName root =
 its status will arrive in.
 
 A crawler takes the table's MVar, forks a crawl for each import not yet in it,
-and puts the table back with those imports added, so no import is forked twice.
-`crawlRoot` adds an inside root without that check.
+and puts the table back with those imports added, so two crawlers do not both
+fork a crawl for one import. `crawlRoot` adds an inside root without that check.
 
 -}
 type alias StatusDict =
@@ -801,22 +817,26 @@ type alias StatusDict =
 
 {-| What the crawl found out about one module.
 
-`SCached` is a module whose file has the path and modification time its
-details entry records, and which needs no documentation. It carries that entry.
+`SCached` is a module whose file has the contents its details entry records, by
+their hash, and which needs no documentation. It carries that entry.
 
-`SChanged` is a module that must be compiled. It carries a new details entry,
-the source text, the parsed module, and whether it needs documentation. The
-entry's `lastCompile` is the current build, and its `lastChange` is the old
-entry's, or the current build for a module with no entry.
+`SChanged` is a module that cannot be reused, because its details entry is
+missing or does not match its file, or because it needs documentation. It
+carries a new details entry, the source text, the parsed module, and whether it
+needs documentation. The entry's `interface` and `imports` are empty: the check
+fills them in.
+
+Both also carry the file's path and modification time in this build, which the
+entry does not have. They are for error messages.
 
 `SBadImport` is a module that cannot be found, or that is ambiguous: two
 source directories have it, a source directory has it and a direct dependency
 exposes it, or two direct dependencies expose it.
 
-`SBadSyntax` is a module that does not parse, or whose header names no module
-or a different module from the one its path names, or a kernel module whose
-`.js` file does not parse. It carries the file's path, modification time and
-text.
+`SBadSyntax` is a module that does not parse, that has no header, or whose
+header names a different module from the one its path names, or a kernel module
+whose `.js` file does not parse. It carries the file's path, modification time
+and text.
 
 `SForeign` is a module that one direct dependency exposes, the one named.
 
@@ -825,8 +845,8 @@ project has, with the file's code parsed into chunks.
 
 -}
 type Status
-    = SCached Details.Local
-    | SChanged Details.Local String Src.Module DocsNeed
+    = SCached FilePath File.Time Details.Local
+    | SChanged FilePath File.Time Details.Local String Src.Module DocsNeed
     | SBadImport Import.Problem
     | SBadSyntax FilePath File.Time String Syntax.Error
     | SForeign Pkg.Name
@@ -876,8 +896,8 @@ updateStatusDictAndWait mvar statusDict statuses =
 
 
 {-| Crawls the module `name`: finds its file in the source directories, decides
-its status, and crawls its imports. The time taken, including waiting for
-those imports, is recorded under the crawl stage of `FEStats`.
+its status, and crawls its imports. The time taken, including waiting for the
+crawls it starts, is recorded under the crawl stage of `FEStats`.
 -}
 crawlModule : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Task Never Status
 crawlModule ((Env envData) as env) mvar ((DocsNeed needsDocs) as docsNeed) name =
@@ -888,7 +908,7 @@ crawlModule ((Env envData) as env) mvar ((DocsNeed needsDocs) as docsNeed) name 
     in
     FEStats.withModuleStage envData.stats FEStats.Crawl name <|
         (findModulePaths envData.srcDirs elmFileName
-            |> Task.andThen (crawlFoundPaths env mvar docsNeed name needsDocs envData.root envData.projectType envData.buildID envData.locals envData.foreigns)
+            |> Task.andThen (crawlFoundPaths env mvar docsNeed name needsDocs envData.root envData.projectType envData.locals envData.foreigns)
         )
 
 
@@ -900,15 +920,15 @@ findModulePaths srcDirs elmFileName =
     Utils.filterM File.exists (List.map (flip addRelative elmFileName) srcDirs)
 
 
-{-| Returns the status of `name` given the files found for it. One file is
-crawled; two or more are an ambiguous import, with paths relative to `root`;
-none means the module is looked for among foreign and kernel modules.
+{-| Returns the status of `name` given the files found for it. One file is left to
+`crawlSinglePath`; two or more are an ambiguous import, with paths relative to
+`root`; none means the module is looked for among foreign and kernel modules.
 -}
-crawlFoundPaths : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> FilePath -> Parse.ProjectType -> Details.BuildID -> Dict ModuleName.Raw Details.Local -> Dict ModuleName.Raw Details.Foreign -> List FilePath -> Task Never Status
-crawlFoundPaths env mvar docsNeed name needsDocs root projectType buildID locals foreigns paths =
+crawlFoundPaths : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> FilePath -> Parse.ProjectType -> Dict ModuleName.Raw Details.Local -> Dict ModuleName.Raw Details.Foreign -> List FilePath -> Task Never Status
+crawlFoundPaths env mvar docsNeed name needsDocs root projectType locals foreigns paths =
     case paths of
         [ path ] ->
-            crawlSinglePath env mvar docsNeed name needsDocs buildID locals foreigns path
+            crawlSinglePath env mvar docsNeed name needsDocs locals foreigns path
 
         p1 :: p2 :: ps ->
             Import.AmbiguousLocal (Utils.fpMakeRelative root p1) (Utils.fpMakeRelative root p2) (List.map (Utils.fpMakeRelative root) ps) |> SBadImport |> Task.succeed
@@ -922,36 +942,41 @@ crawlFoundPaths env mvar docsNeed name needsDocs root projectType buildID locals
 
 
 {-| Returns the status of a module whose file is at `path`. When a direct
-dependency also exposes the name, the import is ambiguous; otherwise the file's
-modification time decides whether the module is cached.
+dependency also exposes the name, the import is ambiguous; otherwise
+`crawlSource` decides, given the file's bytes and their hash. The file's
+modification time is read for the messages about it.
 -}
-crawlSinglePath : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> Details.BuildID -> Dict ModuleName.Raw Details.Local -> Dict ModuleName.Raw Details.Foreign -> FilePath -> Task Never Status
-crawlSinglePath ((Env envData) as env) mvar docsNeed name needsDocs buildID locals foreigns path =
+crawlSinglePath : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> Dict ModuleName.Raw Details.Local -> Dict ModuleName.Raw Details.Foreign -> FilePath -> Task Never Status
+crawlSinglePath ((Env envData) as env) mvar docsNeed name needsDocs locals foreigns path =
     case Dict.get name foreigns of
         Just (Details.Foreign dep deps) ->
             Import.Ambiguous (Utils.fpMakeRelative envData.root path) [] dep deps |> SBadImport |> Task.succeed
 
         Nothing ->
-            File.getTime path
-                |> Task.andThen (crawlWithTime env mvar docsNeed name needsDocs buildID locals path)
+            File.readHashed path
+                |> Task.andThen
+                    (\( sourceHash, bytes ) ->
+                        File.getTime path
+                            |> Task.andThen (\time -> crawlSource env mvar docsNeed name needsDocs locals path time sourceHash bytes)
+                    )
 
 
 {-| Returns `SCached`, after crawling the recorded imports, when the module's
-details entry has `path` and `newTime` and no documentation is needed;
-otherwise reads and parses the file (see `crawlFile`).
+details entry has `sourceHash`, the hash of `bytes`, and no documentation is
+needed; otherwise parses `bytes`, the contents of the file (see `crawlFile`).
 -}
-crawlWithTime : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> Details.BuildID -> Dict ModuleName.Raw Details.Local -> FilePath -> File.Time -> Task Never Status
-crawlWithTime env mvar docsNeed name needsDocs buildID locals path newTime =
+crawlSource : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> Bool -> Dict ModuleName.Raw Details.Local -> FilePath -> File.Time -> String -> Bytes -> Task Never Status
+crawlSource env mvar docsNeed name needsDocs locals path time sourceHash bytes =
     case Dict.get name locals of
         Nothing ->
-            crawlFile env mvar docsNeed name path newTime buildID
+            crawlFile env mvar docsNeed name path time sourceHash bytes
 
         Just ((Details.Local localData) as local) ->
-            if path /= localData.path || localData.time /= newTime || needsDocs then
-                crawlFile env mvar docsNeed name path newTime localData.lastChange
+            if localData.source /= sourceHash || needsDocs then
+                crawlFile env mvar docsNeed name path time sourceHash bytes
 
             else
-                crawlDeps env mvar localData.deps (SCached local)
+                crawlDeps env mvar localData.deps (SCached path time local)
 
 
 {-| Returns the status of a module that no source directory has: `SForeign`
@@ -986,14 +1011,13 @@ crawlNoLocalPath name projectType foreigns srcDirs =
                 SBadImport Import.NotFound |> Task.succeed
 
 
-{-| Returns `SKernel` with the parsed code when one of `srcDirs` has the kernel
-module's `.js` file and it parses (`Compiler.Parse.Kernel.fromByteString`, which
-`Builder.Deps.Details` also parses a package's kernel modules with),
-`SBadSyntax` with the file's problem when it does not, and a not-found import
-when no source directory has it.
+{-| Looks for the kernel module's `.js` file in `srcDirs` and parses the first one
+found. Returns `SKernel` with the parsed code, `SBadSyntax` with the file's
+problem when it does not parse, and a not-found import when no source directory
+has the file.
 
-The file is read on every build: a kernel module has no details entry, so it is
-never `SCached`.
+A kernel module has no details entry, so its file is read again in each build
+that reaches it, and the modules it imports are not crawled.
 
 -}
 checkKernelExistsInDirs : ModuleName.Raw -> Pkg.Name -> Dict ModuleName.Raw Pkg.Name -> List AbsoluteSrcDir -> Task Never Status
@@ -1028,48 +1052,49 @@ checkKernelExistsInDirs name pkg foreignHomes srcDirs =
                     )
 
 
-{-| Reads and parses the module file at `path`. Returns `SChanged`, with a new
-details entry carrying `lastChange` and the current build as `lastCompile`,
-after crawling the module's imports. Returns `SBadSyntax` when the file does
-not parse or its header names no module or a module other than `expectedName`.
+{-| Parses `bytes`, the contents of the module file at `path`. Returns `SChanged`,
+with a new details entry that has their hash `sourceHash` and whose `interface`
+and `imports` are empty, after crawling the module's imports. Returns `SBadSyntax`
+when the file does not parse, has no header, or names a module other than
+`expectedName`.
 -}
-crawlFile : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> FilePath -> File.Time -> Details.BuildID -> Task Never Status
-crawlFile ((Env envData) as env) mvar docsNeed expectedName path time lastChange =
-    File.readUtf8 (Utils.fpCombine envData.root path)
-        |> Task.andThen
-            (\source ->
-                case Parse.fromByteString envData.projectType source of
-                    Err err ->
-                        SBadSyntax path time source err |> Task.succeed
+crawlFile : Env -> MVar StatusDict -> DocsNeed -> ModuleName.Raw -> FilePath -> File.Time -> String -> Bytes -> Task Never Status
+crawlFile ((Env envData) as env) mvar docsNeed expectedName path time sourceHash bytes =
+    let
+        source : String
+        source =
+            Utf8.decode bytes
+    in
+    case Parse.fromByteString envData.projectType source of
+        Err err ->
+            SBadSyntax path time source err |> Task.succeed
 
-                    Ok ((Src.Module srcData) as modul) ->
-                        case srcData.name of
-                            Nothing ->
-                                SBadSyntax path time source (Syntax.ModuleNameUnspecified expectedName) |> Task.succeed
+        Ok ((Src.Module srcData) as modul) ->
+            case srcData.name of
+                Nothing ->
+                    SBadSyntax path time source (Syntax.ModuleNameUnspecified expectedName) |> Task.succeed
 
-                            Just ((A.At _ actualName) as name) ->
-                                if expectedName == actualName then
-                                    let
-                                        deps : List Name.Name
-                                        deps =
-                                            List.map Src.getImportName srcData.imports
+                Just ((A.At _ actualName) as name) ->
+                    if expectedName == actualName then
+                        let
+                            deps : List Name.Name
+                            deps =
+                                List.map Src.getImportName srcData.imports
 
-                                        local : Details.Local
-                                        local =
-                                            Details.Local
-                                                { path = path
-                                                , time = time
-                                                , deps = deps
-                                                , hasMain = List.any isMain srcData.values
-                                                , lastChange = lastChange
-                                                , lastCompile = envData.buildID
-                                                }
-                                    in
-                                    crawlDeps env mvar deps (SChanged local source modul docsNeed)
+                            local : Details.Local
+                            local =
+                                Details.Local
+                                    { source = sourceHash
+                                    , deps = deps
+                                    , hasMain = List.any isMain srcData.values
+                                    , interface = ""
+                                    , imports = Dict.empty
+                                    }
+                        in
+                        crawlDeps env mvar deps (SChanged path time local source modul docsNeed)
 
-                                else
-                                    SBadSyntax path time source (Syntax.ModuleNameMismatch expectedName name) |> Task.succeed
-            )
+                    else
+                        SBadSyntax path time source (Syntax.ModuleNameMismatch expectedName name) |> Task.succeed
 
 
 {-| Tells whether a top-level value is named `main`.
@@ -1088,8 +1113,8 @@ isMain (A.At _ (Src.Value v)) =
 
 
 {-| For each crawled module, the MVar its check result will arrive in. The
-checks read this dict from an MVar that is filled only after every check has
-been forked.
+module checks read this dict from an MVar that is filled only after all of them
+have been forked.
 -}
 type alias ResultDict =
     Dict ModuleName.Raw (MVar BResult)
@@ -1099,12 +1124,17 @@ type alias ResultDict =
 
 `RNew` and `RSame` are modules compiled in this build. Each carries the new
 details entry, the interface, the erased graph, the typed graph and type
-environment together (`Nothing` on an untyped build) and the documentation (`Nothing`
-unless it was needed). `RNew` means the interface differs from the `.eci` file
-on disk, or none could be read; `RSame` means it is the same.
+environment together (`Nothing` on an untyped build), and the documentation
+(`Nothing` unless it was needed). The entry has the hashes of the module's
+interface and of those it was compiled against. `RNew` means the interface
+differs from the `.eci` file on disk, or none could be read; `RSame` means it is
+the same.
 
 `RCached` is a module reused from disk. It carries whether the module defines
-`main`, its `lastChange`, and the MVar its interface is read through.
+`main`, the hash of its interface, a new details entry if it needs one, and the
+MVar its interface is read through. It needs one when the interface of an import
+has another hash and the part it asks for has not: with the hash of now in the
+entry, the next build need not read that interface.
 
 `RNotFound` is a module that cannot be found or is ambiguous.
 
@@ -1112,19 +1142,19 @@ on disk, or none could be read; `RSame` means it is the same.
 
 `RBlocked` is a module that was not compiled because of its imports: one has
 errors or is blocked itself, or a cached interface could not be read. An import
-that cannot be found does not block a module but gives it an error.
+that cannot be found, or is ambiguous, does not block a module but gives it an
+error.
 
-`RForeign` is a module a direct dependency provides, with its interface.
+`RForeign` is a module a direct dependency exposes, with its interface.
 
-`RKernelLocal` is a kernel module of the project's own source directories (a
-kernel application's or a kernel package's), with its parsed code, which the
-JavaScript backend links (`Artifacts`' `kernels`).
+`RKernelLocal` is a kernel module of the project's own source directories, with
+its parsed code.
 
 -}
 type BResult
     = RNew Details.Local I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact) (Maybe Docs.Module)
     | RSame Details.Local I.Interface Opt.LocalGraph (Maybe TMod.TypedModuleArtifact) (Maybe Docs.Module)
-    | RCached Bool Details.BuildID (MVar CachedInterface)
+    | RCached Bool String (Maybe Details.Local) (MVar CachedInterface)
     | RNotFound Import.Problem
     | RProblem ModuleError.Module
     | RBlocked
@@ -1132,14 +1162,14 @@ type BResult
     | RKernelLocal (List Chunk.Chunk)
 
 
-{-| The interface of a cached module, as far as this build has needed it.
+{-| The interface of a cached module, as far as the checks have needed it.
 
-`Unneeded` means its `.eci` file has not been read. `Loaded` carries the
+`Unneeded` means no check has read its `.eci` file. `Loaded` carries the
 interface read from it. `Corrupted` means the file was missing or could not be
-decoded, and every module that needs it is blocked.
+decoded, and a module that is to be compiled against it is blocked.
 
-The MVar holding it is created full, and each reader takes it and puts it back,
-so the file is read at most once in a build.
+The MVar holding it is created full, and the checks of the importing modules take
+it and put it back, so together they read the file at most once.
 
 -}
 type CachedInterface
@@ -1159,11 +1189,11 @@ checkModule : Env -> Dependencies -> MVar ResultDict -> ModuleName.Raw -> Status
 checkModule ((Env envData) as env) foreigns resultsMVar name status =
     FEStats.withModuleStage envData.stats FEStats.Check name <|
         case status of
-            SCached (Details.Local localData) ->
-                checkCachedModule env envData.root envData.projectType resultsMVar name localData.path localData.time localData.deps localData.hasMain localData.lastChange localData.lastCompile
+            SCached path time (Details.Local localData) ->
+                checkCachedModule env envData.root envData.projectType resultsMVar name path time localData.source localData.deps localData.hasMain localData.interface localData.imports
 
-            SChanged ((Details.Local localData) as local) source ((Src.Module srcData) as modul) docsNeed ->
-                checkChangedModule env envData.root resultsMVar name localData.path localData.time localData.deps localData.lastCompile local source srcData.imports modul docsNeed
+            SChanged path time ((Details.Local localData) as local) source ((Src.Module srcData) as modul) docsNeed ->
+                checkChangedModule env envData.root resultsMVar name path time localData.deps local source srcData.imports modul docsNeed
 
             SBadImport importProblem ->
                 Task.succeed (RNotFound importProblem)
@@ -1183,9 +1213,8 @@ checkModule ((Env envData) as env) foreigns resultsMVar name status =
                 Task.succeed (RKernelLocal chunks)
 
 
-{-| Returns the result for a module whose file has not changed: reused if its
-imports allow it, otherwise compiled again from its file (see
-`handleCachedDepsStatus`).
+{-| Returns the result for a module the crawl found unchanged, once its imports
+have theirs (see `handleCachedDepsStatus`).
 -}
 checkCachedModule :
     Env
@@ -1195,30 +1224,32 @@ checkCachedModule :
     -> ModuleName.Raw
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
-    -> Details.BuildID
+    -> String
+    -> Dict ModuleName.Raw Details.Imported
     -> Task Never BResult
-checkCachedModule ((Env envData) as env) root projectType resultsMVar name path time deps hasMain lastChange lastCompile =
+checkCachedModule ((Env envData) as env) root projectType resultsMVar name path time crawledHash deps hasMain interface imports =
     Utils.readMVar resultDictDecoder resultsMVar
         |> Task.andThen
             (\resultDict ->
-                checkDeps root envData.maybeBuildDir resultDict deps lastCompile
-                    |> Task.andThen (handleCachedDepsStatus env resultDict root projectType name path time deps hasMain lastChange)
+                checkDeps root envData.maybeBuildDir resultDict deps (Just imports)
+                    |> Task.andThen (handleCachedDepsStatus env resultDict root projectType name path time crawledHash deps hasMain interface)
             )
 
 
-{-| Decides the result of a module whose file has not changed from its imports'
+{-| Decides the result of a module the crawl found unchanged from its imports'
 `DepsStatus`.
 
-With no import changed, the module is reused only if the artifact this build
-reads is on disk, `.ecot` on a typed build and `.eco` on an untyped one. A
-module last compiled for the other kind of build looks unchanged, but may lack
-that artifact, and is compiled again when it is missing. With a changed import
-the module is compiled again. A failed import blocks it. An import that cannot
-be found is reported against the module: its source is read and parsed for the
-import lines, as `makeImportError` does for a changed module.
+When every import still has the interface it was compiled against, or the part of
+it that the module asks for, the module is reused if the artifact this build reads
+is on disk, `.ecot` on a typed build and `.eco` on an untyped one. If that is
+missing, the module is compiled again, or blocked when an import's interface cannot
+be read. When something it asks an import for has changed, the module is compiled
+again.
+`DepsBlock` blocks it. An import that cannot be found is reported against the
+module, whose source is read and parsed to locate the import line.
 
 -}
 handleCachedDepsStatus :
@@ -1229,14 +1260,15 @@ handleCachedDepsStatus :
     -> ModuleName.Raw
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> String
     -> DepsStatus
     -> Task Never BResult
-handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name path time deps hasMain lastChange depsStatus =
+handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name path time crawledHash deps hasMain interface depsStatus =
     case depsStatus of
-        DepsSame same cached ->
+        DepsSame hashes refreshed same cached ->
             let
                 artifactPath : FilePath
                 artifactPath =
@@ -1247,11 +1279,11 @@ handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name p
                         Stuff.ecoWithBuildDir root envData.maybeBuildDir name
             in
             File.exists artifactPath
-                |> Task.andThen (handleCachedWithArtifactCheck env root projectType name path time deps hasMain lastChange same cached)
+                |> Task.andThen (handleCachedWithArtifactCheck env root projectType name path time crawledHash deps hasMain interface hashes refreshed same cached)
 
-        DepsChange ifaces ->
-            File.readUtf8 (Utils.fpCombine root path)
-                |> Task.andThen (recompileCachedModule env projectType name path time deps ifaces)
+        DepsChange hashes ifaces ->
+            File.readHashed (Utils.fpCombine root path)
+                |> Task.andThen (recompileCachedModule env projectType name path time crawledHash deps hashes ifaces)
 
         DepsBlock ->
             Task.succeed RBlocked
@@ -1271,7 +1303,8 @@ handleCachedDepsStatus ((Env envData) as env) resultDict root projectType name p
 
 {-| Returns `RCached` when `artifactExists`, with the interface MVar created
 full, holding `Unneeded`: `loadInterface` takes that MVar and puts it back, and
-would wait forever on an empty one. Otherwise loads the imports' interfaces and
+would wait forever on an empty one. It carries a new details entry with the imports
+`refreshed`, if there are any. Otherwise loads the imports' interfaces and
 compiles the module again, or blocks it when one cannot be read.
 -}
 handleCachedWithArtifactCheck :
@@ -1281,24 +1314,32 @@ handleCachedWithArtifactCheck :
     -> ModuleName.Raw
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> String
+    -> Dict ModuleName.Raw Details.Imported
+    -> Maybe (Dict ModuleName.Raw Details.Imported)
     -> List Dep
     -> List CDep
     -> Bool
     -> Task Never BResult
-handleCachedWithArtifactCheck ((Env envData) as env) root projectType name path time deps hasMain lastChange same cached artifactExists =
+handleCachedWithArtifactCheck ((Env envData) as env) root projectType name path time crawledHash deps hasMain interface hashes refreshed same cached artifactExists =
     if artifactExists then
+        let
+            newEntry : Dict ModuleName.Raw Details.Imported -> Details.Local
+            newEntry imports =
+                Details.Local { source = crawledHash, deps = deps, hasMain = hasMain, interface = interface, imports = imports }
+        in
         Utils.newMVar cachedInterfaceEncoder Unneeded
-            |> Task.map (\mvar -> RCached hasMain lastChange mvar)
+            |> Task.map (\mvar -> RCached hasMain interface (Maybe.map newEntry refreshed) mvar)
 
     else
         loadInterfaces root envData.maybeBuildDir same cached
-            |> Task.andThen (recompileIfInterfacesLoaded env root projectType name path time deps)
+            |> Task.andThen (recompileIfInterfacesLoaded env root projectType name path time crawledHash deps hashes)
 
 
-{-| Compiles a module whose file has not changed again, from its file, when its
+{-| Compiles a module the crawl found unchanged again, from its file, when its
 imports' interfaces were loaded, and blocks it otherwise.
 -}
 recompileIfInterfacesLoaded :
@@ -1308,25 +1349,30 @@ recompileIfInterfacesLoaded :
     -> ModuleName.Raw
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
+    -> Dict ModuleName.Raw Details.Imported
     -> Maybe (Dict ModuleName.Raw I.Interface)
     -> Task Never BResult
-recompileIfInterfacesLoaded env root projectType name path time deps maybeIfaces =
+recompileIfInterfacesLoaded env root projectType name path time crawledHash deps hashes maybeIfaces =
     case maybeIfaces of
         Nothing ->
             Task.succeed RBlocked
 
         Just ifaces ->
-            File.readUtf8 (Utils.fpCombine root path)
-                |> Task.andThen (recompileCachedModule env projectType name path time deps ifaces)
+            File.readHashed (Utils.fpCombine root path)
+                |> Task.andThen (recompileCachedModule env projectType name path time crawledHash deps hashes ifaces)
 
 
-{-| Parses `source` and compiles it, without documentation, for a module whose
-file has not changed.
+{-| Compiles the bytes of a module's file, without documentation, for a module the
+crawl found unchanged. `crawledHash` is the hash of the file that the crawl read,
+and `sourceHash` that of the bytes read now. `hashes` are those of the interfaces
+in `ifaces` that are the project's own.
 
-The new details entry starts with `lastChange` and `lastCompile` at 0, so if
-the interface turns out unchanged the module records a `lastChange` of 0 rather
-than the build at which its interface last changed.
+When the two hashes differ, the file was edited during the build, and the new entry
+records no hash, so that the next build parses the file again. `sourceHash` would
+be wrong beside `deps`, which are the imports the crawl followed, and `crawledHash`
+beside the artifact, which is made from the bytes read now.
 
 -}
 recompileCachedModule :
@@ -1335,11 +1381,18 @@ recompileCachedModule :
     -> ModuleName.Raw
     -> FilePath
     -> File.Time
-    -> List ModuleName.Raw
-    -> Dict ModuleName.Raw I.Interface
     -> String
+    -> List ModuleName.Raw
+    -> Dict ModuleName.Raw Details.Imported
+    -> Dict ModuleName.Raw I.Interface
+    -> ( String, Bytes )
     -> Task Never BResult
-recompileCachedModule env projectType name path time deps ifaces source =
+recompileCachedModule env projectType name path time crawledHash deps hashes ifaces ( sourceHash, bytes ) =
+    let
+        source : String
+        source =
+            Utf8.decode bytes
+    in
     case Parse.fromByteString projectType source of
         Err err ->
             Error.BadSyntax err |> ModuleError.Module name path time source |> RProblem |> Task.succeed
@@ -1348,15 +1401,19 @@ recompileCachedModule env projectType name path time deps ifaces source =
             let
                 local =
                     Details.Local
-                        { path = path
-                        , time = time
+                        { source =
+                            if sourceHash == crawledHash then
+                                sourceHash
+
+                            else
+                                ""
                         , deps = deps
                         , hasMain = List.any isMain srcData.values
-                        , lastChange = 0
-                        , lastCompile = 0
+                        , interface = ""
+                        , imports = hashes
                         }
             in
-            compile env (DocsNeed False) local source ifaces modul
+            compile env (DocsNeed False) path time local source ifaces modul
 
 
 {-| Returns the result for a module the crawl found changed: waits for its
@@ -1370,22 +1427,21 @@ checkChangedModule :
     -> FilePath
     -> File.Time
     -> List ModuleName.Raw
-    -> Details.BuildID
     -> Details.Local
     -> String
     -> List Src.Import
     -> Src.Module
     -> DocsNeed
     -> Task Never BResult
-checkChangedModule ((Env envData) as env) root resultsMVar name path time deps lastCompile local source imports modul docsNeed =
+checkChangedModule ((Env envData) as env) root resultsMVar name path time deps local source imports modul docsNeed =
     Utils.readMVar resultDictDecoder resultsMVar
-        |> Task.andThen (\resultDict -> checkDeps root envData.maybeBuildDir resultDict deps lastCompile |> Task.map (\status -> ( resultDict, status )))
+        |> Task.andThen (\resultDict -> checkDeps root envData.maybeBuildDir resultDict deps Nothing |> Task.map (\status -> ( resultDict, status )))
         |> Task.andThen (\( resultDict, depsStatus ) -> handleChangedDepsStatus env resultDict root name path time local source imports modul docsNeed depsStatus)
 
 
 {-| Compiles a changed module against its imports' interfaces, reading the
-cached ones when no import changed. It is blocked when an import failed, and
-an import that cannot be found is reported against its source.
+cached ones when no import changed. `DepsBlock` blocks it, and an import that
+cannot be found is reported against its source.
 -}
 handleChangedDepsStatus :
     Env
@@ -1403,12 +1459,12 @@ handleChangedDepsStatus :
     -> Task Never BResult
 handleChangedDepsStatus ((Env envData) as env) resultDict root name path time local source imports modul docsNeed depsStatus =
     case depsStatus of
-        DepsSame same cached ->
+        DepsSame hashes _ same cached ->
             loadInterfaces root envData.maybeBuildDir same cached
-                |> Task.andThen (compileIfInterfacesLoaded env local source modul docsNeed)
+                |> Task.andThen (compileIfInterfacesLoaded env path time (withImports hashes local) source modul docsNeed)
 
-        DepsChange ifaces ->
-            compile env docsNeed local source ifaces modul
+        DepsChange hashes ifaces ->
+            compile env docsNeed path time (withImports hashes local) source ifaces modul
 
         DepsBlock ->
             Task.succeed RBlocked
@@ -1417,24 +1473,34 @@ handleChangedDepsStatus ((Env envData) as env) resultDict root name path time lo
             makeImportError env resultDict name path time source imports problems
 
 
+{-| Records in a new details entry the hashes of the interfaces the module is to
+be compiled against. `compileAgainstAsked` adds the asked parts.
+-}
+withImports : Dict ModuleName.Raw Details.Imported -> Details.Local -> Details.Local
+withImports hashes (Details.Local localData) =
+    Details.Local { localData | imports = hashes }
+
+
 {-| Compiles the module when its imports' interfaces were loaded, and blocks it
 otherwise.
 -}
 compileIfInterfacesLoaded :
     Env
+    -> FilePath
+    -> File.Time
     -> Details.Local
     -> String
     -> Src.Module
     -> DocsNeed
     -> Maybe (Dict ModuleName.Raw I.Interface)
     -> Task Never BResult
-compileIfInterfacesLoaded env local source modul docsNeed maybeIfaces =
+compileIfInterfacesLoaded env path time local source modul docsNeed maybeIfaces =
     case maybeIfaces of
         Nothing ->
             Task.succeed RBlocked
 
         Just ifaces ->
-            compile env docsNeed local source ifaces modul
+            compile env docsNeed path time local source ifaces modul
 
 
 {-| Returns an `RProblem` reporting each import in `problems`, located at its
@@ -1458,38 +1524,45 @@ makeImportError env resultDict name path time source imports problems =
 -- ====== CHECK DEPS ======
 
 
-{-| What the results of a module's imports say about it, compared with the
-module's `lastCompile`.
+{-| What the results of a module's imports say about it, compared with what its
+entry records of them.
 
 `DepsNotFound` lists the imports that cannot be found or are ambiguous, in
 import order. It wins over everything else.
 
 `DepsBlock` means an import has errors or is blocked, or a cached import's
-interface could not be read.
+interface was needed and could not be read.
 
-`DepsSame` means no import was compiled with a new interface in this build and
-no import's `lastChange` is later than `lastCompile`. It carries the
-interfaces already in memory and the MVars of the cached ones, which are read
-only if the module is compiled after all.
+`DepsSame` means that every import offers what the module's entry records
+(`compareImports`) or, for a module that is compiled in any case, that no import
+was compiled with a new interface in this build. It carries the interfaces already
+in memory and the MVars of the cached ones, which are read only if the module is
+compiled after all. Before them it has the imports for a new entry of a module that
+is reused, or `Nothing` when the entry it has will do.
 
 `DepsChange` is the remaining case, and carries every import's interface.
 
-Kernel imports count for nothing, and foreign imports never make a change.
+Both also carry the hash of the interface that each import from the project has
+now, without an asked part, for the details entry of the module if it is compiled.
+An `RKernelLocal` or `RForeign` import is not there, and never makes a change. That
+is also how `compileAgainstAsked` tells the project's interfaces from those of
+packages.
 
 -}
 type DepsStatus
-    = DepsChange (Dict ModuleName.Raw I.Interface)
-    | DepsSame (List Dep) (List CDep)
+    = DepsChange (Dict ModuleName.Raw Details.Imported) (Dict ModuleName.Raw I.Interface)
+    | DepsSame (Dict ModuleName.Raw Details.Imported) (Maybe (Dict ModuleName.Raw Details.Imported)) (List Dep) (List CDep)
     | DepsBlock
     | DepsNotFound (NE.Nonempty ( ModuleName.Raw, Import.Problem ))
 
 
 {-| Waits for the result of each of `deps` and returns their `DepsStatus`
-against `lastCompile`.
+against `recorded`, the `imports` of the module's details entry. `Nothing` is for
+a module that is compiled whatever the answer.
 -}
-checkDeps : FilePath -> Maybe String -> ResultDict -> List ModuleName.Raw -> Details.BuildID -> Task Never DepsStatus
-checkDeps root maybeBuildDir results deps lastCompile =
-    checkDepsHelp root maybeBuildDir results deps [] [] [] [] False 0 lastCompile
+checkDeps : FilePath -> Maybe String -> ResultDict -> List ModuleName.Raw -> Maybe (Dict ModuleName.Raw Details.Imported) -> Task Never DepsStatus
+checkDeps root maybeBuildDir results deps recorded =
+    checkDepsHelp root maybeBuildDir results deps [] [] [] [] False Dict.empty recorded
 
 
 {-| An imported module with its interface in memory.
@@ -1507,7 +1580,7 @@ type alias CDep =
 {-| Sorts each import's result into the interfaces of imports compiled with a
 new interface (`new`), the other interfaces in memory (`same`), the cached
 ones, and the import problems, noting whether any import blocks the module and
-the latest `lastChange` among imports, then decides the `DepsStatus`.
+the hash of each project import's interface, then decides the `DepsStatus`.
 -}
 checkDepsHelp :
     FilePath
@@ -1519,10 +1592,10 @@ checkDepsHelp :
     -> List CDep
     -> List ( ModuleName.Raw, Import.Problem )
     -> Bool
-    -> Details.BuildID
-    -> Details.BuildID
+    -> Dict ModuleName.Raw String
+    -> Maybe (Dict ModuleName.Raw Details.Imported)
     -> Task Never DepsStatus
-checkDepsHelp root maybeBuildDir results deps new same cached importProblems isBlocked lastDepChange lastCompile =
+checkDepsHelp root maybeBuildDir results deps new same cached importProblems isBlocked hashes recorded =
     case deps of
         dep :: otherDeps ->
             Utils.readMVar bResultDecoder (Utils.dictFind dep results)
@@ -1530,28 +1603,28 @@ checkDepsHelp root maybeBuildDir results deps new same cached importProblems isB
                     (\result ->
                         case result of
                             RNew (Details.Local localData) iface _ _ _ ->
-                                checkDepsHelp root maybeBuildDir results otherDeps (( dep, iface ) :: new) same cached importProblems isBlocked (max localData.lastChange lastDepChange) lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps (( dep, iface ) :: new) same cached importProblems isBlocked (Dict.insert dep localData.interface hashes) recorded
 
                             RSame (Details.Local localData) iface _ _ _ ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new (( dep, iface ) :: same) cached importProblems isBlocked (max localData.lastChange lastDepChange) lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new (( dep, iface ) :: same) cached importProblems isBlocked (Dict.insert dep localData.interface hashes) recorded
 
-                            RCached _ lastChange mvar ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same (( dep, mvar ) :: cached) importProblems isBlocked (max lastChange lastDepChange) lastCompile
+                            RCached _ interface _ mvar ->
+                                checkDepsHelp root maybeBuildDir results otherDeps new same (( dep, mvar ) :: cached) importProblems isBlocked (Dict.insert dep interface hashes) recorded
 
                             RNotFound prob ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same cached (( dep, prob ) :: importProblems) True lastDepChange lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new same cached (( dep, prob ) :: importProblems) True hashes recorded
 
                             RProblem _ ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems True lastDepChange lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems True hashes recorded
 
                             RBlocked ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems True lastDepChange lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems True hashes recorded
 
                             RForeign iface ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new (( dep, iface ) :: same) cached importProblems isBlocked lastDepChange lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new (( dep, iface ) :: same) cached importProblems isBlocked hashes recorded
 
                             RKernelLocal _ ->
-                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems isBlocked lastDepChange lastCompile
+                                checkDepsHelp root maybeBuildDir results otherDeps new same cached importProblems isBlocked hashes recorded
                     )
 
         [] ->
@@ -1563,20 +1636,147 @@ checkDepsHelp root maybeBuildDir results deps new same cached importProblems isB
                     if isBlocked then
                         DepsBlock |> Task.succeed
 
-                    else if List.isEmpty new && lastDepChange <= lastCompile then
-                        DepsSame same cached |> Task.succeed
+                    else
+                        let
+                            loaded : List Dep
+                            loaded =
+                                new ++ same
+
+                            current : Dict ModuleName.Raw Details.Imported
+                            current =
+                                Dict.map (\_ interface -> { interface = interface, part = Nothing }) hashes
+                        in
+                        (case recorded of
+                            Just imports ->
+                                compareImports root maybeBuildDir (Dict.fromList loaded) (Dict.fromList cached) imports hashes
+
+                            Nothing ->
+                                Task.succeed
+                                    (if List.isEmpty new then
+                                        ImportsSame Nothing
+
+                                     else
+                                        ImportsChanged
+                                    )
+                        )
+                            |> Task.andThen
+                                (\comparison ->
+                                    case comparison of
+                                        ImportsSame refreshed ->
+                                            DepsSame current refreshed loaded cached |> Task.succeed
+
+                                        ImportsChanged ->
+                                            loadInterfaces root maybeBuildDir loaded cached
+                                                |> Task.map (Maybe.map (DepsChange current) >> Maybe.withDefault DepsBlock)
+
+                                        ImportsUnreadable ->
+                                            DepsBlock |> Task.succeed
+                                )
+
+
+
+-- ====== COMPARE IMPORTS ======
+
+
+{-| Whether a module's imports still offer what it was compiled against.
+
+`ImportsSame` carries the imports for a new entry when an interface has another hash
+and the same asked part, and `Nothing` when all the recorded hashes are those of now.
+
+`ImportsUnreadable` means that an interface had to be looked into and could not be
+read. That is never taken for "no change".
+
+-}
+type ImportsComparison
+    = ImportsSame (Maybe (Dict ModuleName.Raw Details.Imported))
+    | ImportsChanged
+    | ImportsUnreadable
+
+
+{-| Compares `recorded`, the imports of a module's details entry, with `hashes`, the
+hash that the interface of each import from the project has now. `loaded` and `cached`
+are where those interfaces are.
+
+They must be the same modules. An import whose hash is the recorded one is unchanged,
+and nearly every import is decided by that. Otherwise its interface is read, once in
+a build however many modules import it, and the import is unchanged if the part the
+module asks for has the recorded hash. Without a recorded part it has changed.
+
+-}
+compareImports :
+    FilePath
+    -> Maybe String
+    -> Dict ModuleName.Raw I.Interface
+    -> Dict ModuleName.Raw (MVar CachedInterface)
+    -> Dict ModuleName.Raw Details.Imported
+    -> Dict ModuleName.Raw String
+    -> Task Never ImportsComparison
+compareImports root maybeBuildDir loaded cached recorded hashes =
+    let
+        interfaceOf : ModuleName.Raw -> Task Never (Maybe I.Interface)
+        interfaceOf name =
+            case ( Dict.get name loaded, Dict.get name cached ) of
+                ( Just iface, _ ) ->
+                    Task.succeed (Just iface)
+
+                ( Nothing, Just mvar ) ->
+                    loadInterface root maybeBuildDir ( name, mvar ) |> Task.map (Maybe.map Tuple.second)
+
+                ( Nothing, Nothing ) ->
+                    Task.succeed Nothing
+
+        compareEach : Dict ModuleName.Raw Details.Imported -> Bool -> List ( ( ModuleName.Raw, Details.Imported ), String ) -> Task Never ImportsComparison
+        compareEach refreshed isRefreshed remaining =
+            case remaining of
+                [] ->
+                    Task.succeed
+                        (ImportsSame
+                            (if isRefreshed then
+                                Just refreshed
+
+                             else
+                                Nothing
+                            )
+                        )
+
+                ( ( name, imported ), hash ) :: rest ->
+                    if imported.interface == hash then
+                        compareEach refreshed isRefreshed rest
 
                     else
-                        loadInterfaces root maybeBuildDir same cached
-                            |> Task.map
-                                (\maybeLoaded ->
-                                    case maybeLoaded of
-                                        Nothing ->
-                                            DepsBlock
+                        case imported.part of
+                            Nothing ->
+                                Task.succeed ImportsChanged
 
-                                        Just ifaces ->
-                                            Dict.union (Dict.fromList new) ifaces |> DepsChange
-                                )
+                            Just part ->
+                                interfaceOf name
+                                    |> Task.andThen
+                                        (\maybeIface ->
+                                            case maybeIface of
+                                                Nothing ->
+                                                    Task.succeed ImportsUnreadable
+
+                                                Just iface ->
+                                                    if hashInterface (I.askedPart part.asked iface) == part.hash then
+                                                        compareEach (Dict.insert name { imported | interface = hash } refreshed) True rest
+
+                                                    else
+                                                        Task.succeed ImportsChanged
+                                        )
+    in
+    if Dict.keys recorded == Dict.keys hashes then
+        compareEach recorded False (List.map2 Tuple.pair (Dict.toList recorded) (Dict.values hashes))
+
+    else
+        Task.succeed ImportsChanged
+
+
+{-| Returns the hash of an interface, which is that of the `.eci` file it would be
+written to. It is taken of whole interfaces and of the parts that `I.askedPart` gives.
+-}
+hashInterface : I.Interface -> String
+hashInterface iface =
+    Eco.Hash.bytes128 (Bytes.Encode.encode (I.interfaceEncoder iface))
 
 
 
@@ -1584,8 +1784,9 @@ checkDepsHelp root maybeBuildDir results deps new same cached importProblems isB
 
 
 {-| Turns import problems into import errors located at their import lines.
-Each error carries the modules the project knows of that this module does not
-import, which the report uses for suggestions.
+Each error carries, for the report's suggestions, the names this module does not
+import among the foreign modules, the modules with a details entry, and the names
+in `results`, which can include names that were not found.
 -}
 toImportErrors : Env -> ResultDict -> List Src.Import -> NE.Nonempty ( ModuleName.Raw, Import.Problem ) -> NE.Nonempty Import.Error
 toImportErrors (Env envData) results imports problems =
@@ -1716,9 +1917,9 @@ checkMidpoint dmvar statuses =
                 |> Task.map (\_ -> Err (Exit.BP_Cycle name names))
 
 
-{-| Does what `checkMidpoint` does, and also checks for two roots with one
-module name (see `checkUniqueRoots`) and for an inside root whose name a
-dependency also exposes (see `checkAmbiguousRoots`) before taking the
+{-| Does what `checkMidpoint` does, and also checks for an outside root whose
+module name is taken (see `checkUniqueRoots`) and for an inside root whose name a
+direct dependency also exposes (see `checkAmbiguousRoots`) before taking the
 interfaces.
 -}
 checkMidpointAndRoots : MVar (Maybe Dependencies) -> Dict ModuleName.Raw Status -> NE.Nonempty RootStatus -> Task Never (Result Exit.BuildProjectProblem Dependencies)
@@ -1751,8 +1952,8 @@ checkMidpointAndRoots dmvar statuses sroots =
 -- ====== CHECK FOR CYCLES ======
 
 
-{-| Returns the modules of one import cycle among the crawled modules, if there
-is one. A module that imports itself is such a cycle.
+{-| Returns one group of crawled modules that all import one another, directly or
+not, if there is one. A module that imports itself is such a group.
 -}
 checkForCycles : Dict ModuleName.Raw Status -> Maybe (NE.Nonempty ModuleName.Raw)
 checkForCycles modules =
@@ -1801,10 +2002,10 @@ addToGraph name status graph =
         dependencies : List ModuleName.Raw
         dependencies =
             case status of
-                SCached (Details.Local localData) ->
+                SCached _ _ (Details.Local localData) ->
                     localData.deps
 
-                SChanged (Details.Local localData) _ _ _ ->
+                SChanged _ _ (Details.Local localData) _ _ _ ->
                     localData.deps
 
                 SBadImport _ ->
@@ -1827,7 +2028,7 @@ addToGraph name status graph =
 
 
 {-| Looks for an outside root whose module name another outside root, or a
-module the crawl found in a source directory, also has, and returns
+module the crawl found cached or changed, also has, and returns
 `BP_RootNameDuplicate` for it.
 
 The outside roots are grouped by name with `Utils.dictFromListWith`, in the
@@ -1901,8 +2102,8 @@ rootStatusToNamePathPair sroot =
         SInside _ ->
             Nothing
 
-        SOutsideOk (Details.Local localData) _ modul ->
-            Just ( Src.getName modul, OneOrMore.one localData.path )
+        SOutsideOk path _ _ _ modul ->
+            Just ( Src.getName modul, OneOrMore.one path )
 
         SOutsideErr _ ->
             Nothing
@@ -1922,16 +2123,16 @@ checkOutside name paths =
 
 
 {-| Fails with `BP_RootNameDuplicate` when the module `name`, which the outside
-root at `p1` also defines, is one the crawl found in a source directory.
+root at `p1` also defines, is one the crawl found cached or changed.
 -}
 checkInside : ModuleName.Raw -> FilePath -> Status -> Result Exit.BuildProjectProblem ()
 checkInside name p1 status =
     case status of
-        SCached (Details.Local localData) ->
-            Err (Exit.BP_RootNameDuplicate name p1 localData.path)
+        SCached p2 _ _ ->
+            Err (Exit.BP_RootNameDuplicate name p1 p2)
 
-        SChanged (Details.Local localData) _ _ _ ->
-            Err (Exit.BP_RootNameDuplicate name p1 localData.path)
+        SChanged p2 _ _ _ _ _ ->
+            Err (Exit.BP_RootNameDuplicate name p1 p2)
 
         SBadImport _ ->
             Ok ()
@@ -1955,8 +2156,8 @@ checkInside name p1 status =
 allows. The typed pipeline is used when the build needs it. The time taken is
 recorded under the build stage of `FEStats`.
 -}
-compile : Env -> DocsNeed -> Details.Local -> String -> Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never BResult
-compile (Env envData) docsNeed (Details.Local localData) source ifaces modul =
+compile : Env -> DocsNeed -> FilePath -> File.Time -> Details.Local -> String -> Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never BResult
+compile (Env envData) docsNeed path time (Details.Local localData) source ifaces modul =
     let
         pkg : Pkg.Name
         pkg =
@@ -1968,27 +2169,98 @@ compile (Env envData) docsNeed (Details.Local localData) source ifaces modul =
     in
     FEStats.withModuleStage envData.stats FEStats.Build modName <|
         if envData.needsTypedOpt then
-            compileWithTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.deps localData.hasMain localData.lastChange source ifaces modul
+            compileWithTypedOpt envData.stats envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg docsNeed path time localData.source localData.deps localData.hasMain localData.imports source ifaces modul
 
         else
-            compileWithoutTypedOpt envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg envData.buildID docsNeed localData.path localData.time localData.deps localData.hasMain localData.lastChange source ifaces modul
+            compileWithoutTypedOpt envData.stats envData.key envData.root envData.maybeBuildDir envData.cacheMode pkg docsNeed path time localData.source localData.deps localData.hasMain localData.imports source ifaces modul
+
+
+{-| Compiles `modul` with `attempt`, giving it of each import from the project only
+the part of the interface that the module asks for, and returns `imports` with those
+parts recorded (CANON\_007). `imports` has the imports from the project. The
+interfaces in `ifaces` that it does not have are of packages, and stay whole.
+
+What is recorded is the hash of the very interface that the module was given, so
+nothing can be used that a later build does not compare.
+
+If that fails, the module is compiled against the whole interfaces, and that result
+counts, so an error has all the names to suggest from. When the second attempt
+succeeds, the module asked for something that `ImportUse.asked` did not find. The
+case is counted, and no parts are recorded: the module is then reused only when the
+whole interfaces are the same.
+
+-}
+compileAgainstAsked :
+    FEStats.Handle
+    -> (Dict ModuleName.Raw I.Interface -> Task Never (Result e a))
+    -> Dict ModuleName.Raw Details.Imported
+    -> Dict ModuleName.Raw I.Interface
+    -> Src.Module
+    -> Task Never ( Dict ModuleName.Raw Details.Imported, Result e a )
+compileAgainstAsked stats attempt imports ifaces modul =
+    let
+        allAsked : Dict ModuleName.Raw I.Asked
+        allAsked =
+            ImportUse.asked modul
+
+        askedOf : ModuleName.Raw -> I.Asked
+        askedOf name =
+            Maybe.withDefault I.nothingAsked (Dict.get name allAsked)
+
+        given : Dict ModuleName.Raw I.Interface
+        given =
+            Dict.map
+                (\name iface ->
+                    if Dict.member name imports then
+                        I.askedPart (askedOf name) iface
+
+                    else
+                        iface
+                )
+                ifaces
+
+        withPart : ModuleName.Raw -> Details.Imported -> Details.Imported
+        withPart name imported =
+            { imported | part = Maybe.map (\iface -> { asked = askedOf name, hash = hashInterface iface }) (Dict.get name given) }
+    in
+    if Dict.isEmpty imports then
+        attempt ifaces |> Task.map (Tuple.pair imports)
+
+    else
+        attempt given
+            |> Task.andThen
+                (\first ->
+                    case first of
+                        Ok _ ->
+                            Task.succeed ( Dict.map withPart imports, first )
+
+                        Err _ ->
+                            attempt ifaces
+                                |> Task.andThen
+                                    (\second ->
+                                        case second of
+                                            Ok _ ->
+                                                FEStats.countAskedFallback stats |> Task.map (\_ -> ( imports, second ))
+
+                                            Err _ ->
+                                                Task.succeed ( imports, second )
+                                    )
+                )
 
 
 {-| Everything needed to write a compiled module's artifacts and build its
-result. `buildID` is the current build, `lastChange` the module's value before
-this compilation, and `main` whether it defines `main`.
+result. `source` is what the module's details entry is to record of its source
+(`Details.LocalData`), `imports` holds what it was compiled against in each project import, and `main` tells whether the module defines `main`.
 -}
 type alias CompileResultContext =
     { key : Reporting.BKey
     , root : FilePath
     , maybeBuildDir : Maybe String
     , cacheMode : CacheMode
-    , buildID : Details.BuildID
-    , path : FilePath
-    , time : File.Time
+    , source : String
     , deps : List ModuleName.Raw
     , main : Bool
-    , lastChange : Details.BuildID
+    , imports : Dict ModuleName.Raw Details.Imported
     , name : ModuleName.Raw
     , iface : I.Interface
     , objects : Opt.LocalGraph
@@ -2001,30 +2273,31 @@ type alias CompileResultContext =
 `handleCompileResult`).
 -}
 compileWithoutTypedOpt :
-    Reporting.BKey
+    FEStats.Handle
+    -> Reporting.BKey
     -> FilePath
     -> Maybe String
     -> CacheMode
     -> Pkg.Name
-    -> Details.BuildID
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> Dict ModuleName.Raw Details.Imported
     -> String
     -> Dict ModuleName.Raw I.Interface
     -> Src.Module
     -> Task Never BResult
-compileWithoutTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source ifaces modul =
-    Compile.compile pkg ifaces modul
-        |> Task.andThen (handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul)
+compileWithoutTypedOpt stats key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main imports source ifaces modul =
+    compileAgainstAsked stats (\given -> Compile.compile pkg given modul) imports ifaces modul
+        |> Task.andThen (\( compiledAgainst, result ) -> handleCompileResult key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main compiledAgainst source modul result)
 
 
 {-| Turns the outcome of compiling a module into its result. Errors, and
 documentation errors when documentation is needed, give `RProblem`; otherwise
-the artifacts are written (see `writeObjectsAndFinalizeCompile`).
+the result is the one `writeObjectsAndFinalizeCompile` returns.
 -}
 handleCompileResult :
     Reporting.BKey
@@ -2032,18 +2305,18 @@ handleCompileResult :
     -> Maybe String
     -> CacheMode
     -> Pkg.Name
-    -> Details.BuildID
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> Dict ModuleName.Raw Details.Imported
     -> String
     -> Src.Module
     -> Result Error.Error Compile.Artifacts
     -> Task Never BResult
-handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul result =
+handleCompileResult key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main imports source modul result =
     case result of
         Err err ->
             ModuleError.Module (Src.getName modul) path time source err |> RProblem |> Task.succeed
@@ -2060,12 +2333,10 @@ handleCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path t
                             , root = root
                             , maybeBuildDir = maybeBuildDir
                             , cacheMode = cacheMode
-                            , buildID = buildID
-                            , path = path
-                            , time = time
+                            , source = sourceHash
                             , deps = deps
                             , main = main
-                            , lastChange = lastChange
+                            , imports = imports
                             , name = Src.getName modul
                             , iface = I.fromModule pkg canonical annotations
                             , objects = objects
@@ -2082,9 +2353,8 @@ be read, and `RSame` otherwise.
 
 Nothing is written in `OneShot` mode, and otherwise the `.eci` file is written
 only when the interface changed. It is written before the `.eco` or `.ecot`
-file: a later build reuses the module once that file exists, so a crash in
-between may leave an interface without its object but never an object without
-its interface.
+file. A build interrupted between the two leaves the marker of `markBuilding`,
+so no later build relies on either.
 
 -}
 writeObjectsAndFinalizeCompile : CompileResultContext -> Task Never BResult
@@ -2094,32 +2364,48 @@ writeObjectsAndFinalizeCompile ctx =
         eciPath =
             Stuff.eciWithBuildDir ctx.root ctx.maybeBuildDir ctx.name
     in
-    File.readBinary I.interfaceDecoder eciPath
+    File.readBinaryHashed I.interfaceDecoder eciPath
         |> Task.andThen
             (\maybeOld ->
-                let
-                    changed : Bool
-                    changed =
-                        maybeOld /= Just ctx.iface
-                in
-                (if changed && ctx.cacheMode == WriteCaches then
-                    File.writeBinary I.interfaceEncoder eciPath ctx.iface
+                case maybeOld of
+                    Just ( hash, old ) ->
+                        if old == ctx.iface then
+                            Task.succeed (buildRSame hash ctx)
 
-                 else
-                    Task.succeed ()
-                )
-                    |> Task.andThen (\_ -> writeUntypedObjectsIfNeeded ctx)
+                        else
+                            writeInterface ctx eciPath |> Task.map (\newHash -> buildRNew newHash ctx)
+
+                    Nothing ->
+                        writeInterface ctx eciPath |> Task.map (\newHash -> buildRNew newHash ctx)
+            )
+        |> Task.andThen
+            (\bResult ->
+                writeUntypedObjectsIfNeeded ctx
                     |> Task.andThen (\_ -> writeTypedObjectsIfNeeded ctx)
                     |> Task.andThen (\_ -> Reporting.report ctx.key Reporting.BDone)
-                    |> Task.map
-                        (\_ ->
-                            if changed then
-                                buildRNew ctx
-
-                            else
-                                buildRSame ctx
-                        )
+                    |> Task.map (\_ -> bResult)
             )
+
+
+{-| Writes the module's interface to `eciPath`, unless the build is `OneShot`, and
+returns the hash of its bytes either way: the modules that import this one in
+the same build are compared with it.
+-}
+writeInterface : CompileResultContext -> FilePath -> Task Never String
+writeInterface ctx eciPath =
+    let
+        bytes : Bytes
+        bytes =
+            Bytes.Encode.encode (I.interfaceEncoder ctx.iface)
+    in
+    (case ctx.cacheMode of
+        WriteCaches ->
+            File.writeBinary Bytes.Encode.bytes eciPath bytes
+
+        OneShot ->
+            Task.succeed ()
+    )
+        |> Task.map (\_ -> Eco.Hash.bytes128 bytes)
 
 
 {-| Writes the module's `.eco` file on an untyped build that writes caches. A
@@ -2151,39 +2437,37 @@ writeTypedObjectsIfNeeded ctx =
             Task.succeed ()
 
 
-{-| Returns `RSame` with a details entry that keeps the module's `lastChange`
-and records the current build as `lastCompile`.
+{-| Returns `RSame` with a details entry that records `interface` as the hash of
+the module's interface.
 -}
-buildRSame : CompileResultContext -> BResult
-buildRSame ctx =
+buildRSame : String -> CompileResultContext -> BResult
+buildRSame interface ctx =
     let
         local =
             Details.Local
-                { path = ctx.path
-                , time = ctx.time
+                { source = ctx.source
                 , deps = ctx.deps
                 , hasMain = ctx.main
-                , lastChange = ctx.lastChange
-                , lastCompile = ctx.buildID
+                , interface = interface
+                , imports = ctx.imports
                 }
     in
     RSame local ctx.iface ctx.objects ctx.typed ctx.docs
 
 
-{-| Returns `RNew` with a details entry that records the current build as both
-`lastChange` and `lastCompile`.
+{-| Returns `RNew` with a details entry that records `interface` as the hash of
+the module's interface.
 -}
-buildRNew : CompileResultContext -> BResult
-buildRNew ctx =
+buildRNew : String -> CompileResultContext -> BResult
+buildRNew interface ctx =
     let
         local =
             Details.Local
-                { path = ctx.path
-                , time = ctx.time
+                { source = ctx.source
                 , deps = ctx.deps
                 , hasMain = ctx.main
-                , lastChange = ctx.buildID
-                , lastCompile = ctx.buildID
+                , interface = interface
+                , imports = ctx.imports
                 }
     in
     RNew local ctx.iface ctx.objects ctx.typed ctx.docs
@@ -2193,25 +2477,26 @@ buildRNew ctx =
 `handleTypedCompileResult`).
 -}
 compileWithTypedOpt :
-    Reporting.BKey
+    FEStats.Handle
+    -> Reporting.BKey
     -> FilePath
     -> Maybe String
     -> CacheMode
     -> Pkg.Name
-    -> Details.BuildID
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> Dict ModuleName.Raw Details.Imported
     -> String
     -> Dict ModuleName.Raw I.Interface
     -> Src.Module
     -> Task Never BResult
-compileWithTypedOpt key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source ifaces modul =
-    Compile.compileTyped pkg ifaces modul
-        |> Task.andThen (handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul)
+compileWithTypedOpt stats key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main imports source ifaces modul =
+    compileAgainstAsked stats (\given -> Compile.compileTyped pkg given modul) imports ifaces modul
+        |> Task.andThen (\( compiledAgainst, result ) -> handleTypedCompileResult key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main compiledAgainst source modul result)
 
 
 {-| Does what `handleCompileResult` does for the outcome of a typed compile,
@@ -2223,18 +2508,18 @@ handleTypedCompileResult :
     -> Maybe String
     -> CacheMode
     -> Pkg.Name
-    -> Details.BuildID
     -> DocsNeed
     -> FilePath
     -> File.Time
+    -> String
     -> List ModuleName.Raw
     -> Bool
-    -> Details.BuildID
+    -> Dict ModuleName.Raw Details.Imported
     -> String
     -> Src.Module
     -> Result Error.Error Compile.TypedArtifacts
     -> Task Never BResult
-handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed path time deps main lastChange source modul result =
+handleTypedCompileResult key root maybeBuildDir cacheMode pkg docsNeed path time sourceHash deps main imports source modul result =
     case result of
         Err err ->
             ModuleError.Module (Src.getName modul) path time source err |> RProblem |> Task.succeed
@@ -2251,12 +2536,10 @@ handleTypedCompileResult key root maybeBuildDir cacheMode pkg buildID docsNeed p
                             , root = root
                             , maybeBuildDir = maybeBuildDir
                             , cacheMode = cacheMode
-                            , buildID = buildID
-                            , path = path
-                            , time = time
+                            , source = sourceHash
                             , deps = deps
                             , main = main
-                            , lastChange = lastChange
+                            , imports = imports
                             , name = Src.getName modul
                             , iface = I.fromModule pkg typedArtifacts.canonical typedArtifacts.annotations
                             , objects = typedArtifacts.objects
@@ -2288,15 +2571,33 @@ projectTypeToPkg projectType =
 -- ====== WRITE DETAILS ======
 
 
-{-| Writes `d.dat` with the entries of the modules compiled in `results`
-replaced. Every other entry is kept as it was.
+{-| Creates the marker file `d.building`, unless the build is `OneShot`. It must
+be there before the first module file is written. `writeDetails` removes it, and
+`Builder.Deps.Details.load` says what it means to a later build.
+-}
+markBuilding : CacheMode -> FilePath -> Maybe String -> Task Never ()
+markBuilding cacheMode root maybeBuildDir =
+    case cacheMode of
+        WriteCaches ->
+            File.writeUtf8 (Stuff.buildingWithBuildDir root maybeBuildDir) ""
+
+        OneShot ->
+            Task.succeed ()
+
+
+{-| Writes `d.dat` with the new entries of the modules compiled in `results`,
+and the refreshed entries of modules that were reused, then removes the marker that
+`markBuilding` made. The other entries are kept as they were.
 -}
 writeDetails : FilePath -> Maybe String -> Details.Details -> Dict ModuleName.Raw BResult -> Task Never ()
 writeDetails root maybeBuildDir (Details.Details detailsData) results =
-    Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results } |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+    Details.Details { detailsData | locals = Dict.foldr addNewLocal detailsData.locals results }
+        |> File.writeBinary Details.detailsEncoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+        |> Task.andThen (\_ -> Utils.dirRemoveFileIfPossible (Stuff.buildingWithBuildDir root maybeBuildDir))
 
 
-{-| Records a module's new details entry when it was compiled in this build.
+{-| Records a module's new details entry when it was compiled in this build, or was
+reused and needs one (see `BResult`).
 -}
 addNewLocal : ModuleName.Raw -> BResult -> Dict ModuleName.Raw Details.Local -> Dict ModuleName.Raw Details.Local
 addNewLocal name result locals =
@@ -2307,7 +2608,10 @@ addNewLocal name result locals =
         RSame local _ _ _ _ ->
             Dict.insert name local locals
 
-        RCached _ _ _ ->
+        RCached _ _ (Just local) _ ->
+            Dict.insert name local locals
+
+        RCached _ _ Nothing _ ->
             locals
 
         RNotFound _ ->
@@ -2331,9 +2635,10 @@ addNewLocal name result locals =
 
 
 {-| Produces the result of a build from exposed modules: `BP_MissingExposed`
-for the named modules that cannot be found, else `BuildBadModules` with every
-module that has errors, else `BuildCorruptCache` when a module is blocked
-(see `isBlockedByCorruptCache`), else what the docs goal asks for.
+for the named modules that cannot be found or are ambiguous, else
+`BuildBadModules` with every module that has errors, else `BuildCorruptCache`
+when a module is blocked (see `isBlockedByCorruptCache`), else what the docs
+goal asks for.
 -}
 finalizeExposed : FilePath -> DocsGoal docs -> NE.Nonempty ModuleName.Raw -> Dict ModuleName.Raw BResult -> Task Never (Result Exit.BuildProblem docs)
 finalizeExposed root docsGoal exposed results =
@@ -2366,7 +2671,7 @@ addErrors result errors =
         RSame _ _ _ _ _ ->
             errors
 
-        RCached _ _ _ ->
+        RCached _ _ _ _ ->
             errors
 
         RNotFound _ ->
@@ -2397,7 +2702,7 @@ addImportProblems results name problems =
         RSame _ _ _ _ _ ->
             problems
 
-        RCached _ _ _ ->
+        RCached _ _ _ _ ->
             problems
 
         RNotFound p ->
@@ -2420,14 +2725,13 @@ addImportProblems results name problems =
 -- ====== DOCS ======
 
 
-{-| What a build from exposed modules does with documentation, which decides
-what the build returns: the documentation itself (`keepDocs`), the outcome of
-writing it to a file (`writeDocs`), or nothing, with no documentation
-generated (`ignoreDocs`). These three are the only ways to make one.
+{-| What a build from exposed modules does with documentation: return it
+(`keepDocs`), write it to a file (`writeDocs`), or generate none
+(`ignoreDocs`). Other modules can make one only with these three.
 
 Any goal but `ignoreDocs` makes the build generate documentation for the
-modules it names, and a module whose documentation cannot be generated fails
-the build.
+modules it names, and one whose documentation cannot be generated counts as a
+module with errors.
 
 -}
 type DocsGoal docs
@@ -2523,7 +2827,7 @@ toDocs result =
         RSame _ _ _ _ d ->
             d
 
-        RCached _ _ _ ->
+        RCached _ _ _ _ ->
             Nothing
 
         RNotFound _ ->
@@ -2560,8 +2864,8 @@ type RootLocation
     | LOutside FilePath
 
 
-{-| Locates every root path in parallel. Fails with the problem of an invalid
-path, or when two paths lead to the same file (see `checkRoots`).
+{-| Locates every root path in parallel. Fails with the problem of the last
+invalid path, or when two paths lead to the same file (see `checkRoots`).
 -}
 findRoots : Env -> NE.Nonempty FilePath -> Task Never (Result Exit.BuildProjectProblem (NE.Nonempty RootLocation))
 findRoots env paths =
@@ -2580,7 +2884,8 @@ findRoots env paths =
 same file (`BP_MainPathDuplicate`).
 
 The paths are grouped by absolute path with `Utils.dictFromListWith`, in the
-order given, so the error names the first two relative paths of that file.
+order given, so the error names the first two paths that lead to the file, as
+they were given.
 
 -}
 checkRoots : NE.Nonempty RootInfo -> Result Exit.BuildProjectProblem (NE.Nonempty RootLocation)
@@ -2762,9 +3067,9 @@ dropPrefix roots paths =
 `SInside` names an inside root, whose status is in the status dict like any
 other module's.
 
-`SOutsideOk` is an outside root that parsed. It carries a details entry whose
-`lastChange` and `lastCompile` are the current build, the source text, and the
-parsed module.
+`SOutsideOk` is an outside root that parsed. It carries the file's path and
+modification time, a details entry, which is never stored and whose hashes stay
+empty, the source text, and the parsed module.
 
 `SOutsideErr` is an outside root that did not parse, reported under the module
 name `???`.
@@ -2772,7 +3077,7 @@ name `???`.
 -}
 type RootStatus
     = SInside ModuleName.Raw
-    | SOutsideOk Details.Local String Src.Module
+    | SOutsideOk FilePath File.Time Details.Local String Src.Module
     | SOutsideErr ModuleError.Module
 
 
@@ -2816,15 +3121,14 @@ crawlRoot ((Env envData) as env) mvar root =
                                                 local : Details.Local
                                                 local =
                                                     Details.Local
-                                                        { path = path
-                                                        , time = time
+                                                        { source = ""
                                                         , deps = deps
                                                         , hasMain = List.any isMain srcData.values
-                                                        , lastChange = envData.buildID
-                                                        , lastCompile = envData.buildID
+                                                        , interface = ""
+                                                        , imports = Dict.empty
                                                         }
                                             in
-                                            crawlDeps env mvar deps (SOutsideOk local source modul)
+                                            crawlDeps env mvar deps (SOutsideOk path time local source modul)
 
                                         Err syntaxError ->
                                             ModuleError.Module "???" path time source (Error.BadSyntax syntaxError) |> SOutsideErr |> Task.succeed
@@ -2846,8 +3150,8 @@ untyped build).
 
 `ROutsideErr` is an outside root with errors.
 
-`ROutsideBlocked` is an outside root that was not compiled because an import
-failed or a cached interface could not be read.
+`ROutsideBlocked` is an outside root that was not compiled because an import has
+errors or is blocked, or a cached interface could not be read.
 
 -}
 type RootResult
@@ -2857,8 +3161,8 @@ type RootResult
     | ROutsideBlocked
 
 
-{-| Checks one root. An outside root is compiled whenever its imports allow,
-even if nothing changed, without documentation.
+{-| Checks one root. An outside root that parsed is compiled whenever its imports
+allow, even if nothing changed, without documentation.
 -}
 checkRoot : Env -> ResultDict -> RootStatus -> Task Never RootResult
 checkRoot ((Env envData) as env) results rootStatus =
@@ -2869,15 +3173,15 @@ checkRoot ((Env envData) as env) results rootStatus =
         SOutsideErr err ->
             Task.succeed (ROutsideErr err)
 
-        SOutsideOk ((Details.Local localData) as local) source ((Src.Module srcData) as modul) ->
-            checkDeps envData.root envData.maybeBuildDir results localData.deps localData.lastCompile
+        SOutsideOk path time (Details.Local localData) source ((Src.Module srcData) as modul) ->
+            checkDeps envData.root envData.maybeBuildDir results localData.deps Nothing
                 |> Task.andThen
                     (\depsStatus ->
                         case depsStatus of
-                            DepsChange ifaces ->
-                                compileOutside env local source ifaces modul
+                            DepsChange _ ifaces ->
+                                compileOutside env path time source ifaces modul
 
-                            DepsSame same cached ->
+                            DepsSame _ _ same cached ->
                                 loadInterfaces envData.root envData.maybeBuildDir same cached
                                     |> Task.andThen
                                         (\maybeLoaded ->
@@ -2886,22 +3190,22 @@ checkRoot ((Env envData) as env) results rootStatus =
                                                     Task.succeed ROutsideBlocked
 
                                                 Just ifaces ->
-                                                    compileOutside env local source ifaces modul
+                                                    compileOutside env path time source ifaces modul
                                         )
 
                             DepsBlock ->
                                 Task.succeed ROutsideBlocked
 
                             DepsNotFound problems ->
-                                Error.BadImports (toImportErrors env results srcData.imports problems) |> ModuleError.Module (Src.getName modul) localData.path localData.time source |> ROutsideErr |> Task.succeed
+                                Error.BadImports (toImportErrors env results srcData.imports problems) |> ModuleError.Module (Src.getName modul) path time source |> ROutsideErr |> Task.succeed
                     )
 
 
 {-| Compiles an outside root against `ifaces`, and reports one module done when
 it succeeds. Nothing is written to disk.
 -}
-compileOutside : Env -> Details.Local -> String -> Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never RootResult
-compileOutside (Env envData) (Details.Local localData) source ifaces modul =
+compileOutside : Env -> FilePath -> File.Time -> String -> Dict ModuleName.Raw I.Interface -> Src.Module -> Task Never RootResult
+compileOutside (Env envData) path time source ifaces modul =
     let
         pkg : Pkg.Name
         pkg =
@@ -2924,7 +3228,7 @@ compileOutside (Env envData) (Details.Local localData) source ifaces modul =
                                     )
 
                         Err errors ->
-                            ModuleError.Module name localData.path localData.time source errors |> ROutsideErr |> Task.succeed
+                            ModuleError.Module name path time source errors |> ROutsideErr |> Task.succeed
                 )
 
     else
@@ -2937,7 +3241,7 @@ compileOutside (Env envData) (Details.Local localData) source ifaces modul =
                                 |> Task.map (\_ -> ROutsideOk name (I.fromModule pkg canonical annotations) objects Nothing)
 
                         Err errors ->
-                            ModuleError.Module name localData.path localData.time source errors |> ROutsideErr |> Task.succeed
+                            ModuleError.Module name path time source errors |> ROutsideErr |> Task.succeed
                 )
 
 
@@ -2982,14 +3286,14 @@ toArtifacts (Env envData) foreigns results rootResults =
 
 {-| Returns the roots, in the order given, the modules of the build (as
 `gatherModule` collects them, then the outside roots that compiled) and its
-local kernel modules with their code, when no
-module and no root has errors and none is blocked. Otherwise it returns
-`BuildBadModules` with the errors of every module and root that has them, the
-first root's first, or, when nothing has errors but a module or an outside root
-is blocked, `BuildCorruptCache` (`isBlockedByCorruptCache`).
+local kernel modules with their code, when no module and no root has errors and
+none is blocked. Otherwise it returns `BuildBadModules` with the errors of every
+module and outside root that has them, the outside roots' first, or, when
+nothing has errors but a module or an outside root is blocked,
+`BuildCorruptCache` (`isBlockedByCorruptCache`).
 
-A module that was not found and gave no other module an error crashes the
-compiler, which expects such a module to have failed the build already.
+When nothing has errors and nothing is blocked, a module that was not found
+crashes the compiler, because it should have failed the build already.
 
 -}
 gatherProblemsOrMains : FilePath -> Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Result Exit.BuildProblem ( NE.Nonempty Root, List Module, List ( ModuleName.Raw, List Chunk.Chunk ) )
@@ -3037,12 +3341,12 @@ gatherProblemsOrMains root results rootResults =
                     Err Exit.BuildCorruptCache
 
 
-{-| Tells whether a module or an outside root of a build was blocked. Asked only
-when nothing in the build has errors, when the one way to be blocked is
-through a cached interface that could not be read (`Corrupted`): a module is
-blocked by a failed import only when that import has errors or is blocked
-itself, and by an import that cannot be found never, as that is reported as an
-error of the importing module.
+{-| Tells whether a module or an outside root of a build was blocked.
+
+When nothing in the build has errors, this means that a cached interface could
+not be read (`Corrupted`). The other causes of blocking are an import with
+errors and an import that is blocked itself.
+
 -}
 isBlockedByCorruptCache : Dict ModuleName.Raw BResult -> NE.Nonempty RootResult -> Bool
 isBlockedByCorruptCache results rootResults =
@@ -3074,11 +3378,12 @@ isBlockedModule result =
             False
 
 
-{-| What `gatherProblemsOrMains` collects from the module results in one pass:
-the errors of the modules that have them, the project modules (`Fresh` when
-compiled in this build, `Cached` when reused; foreign modules are skipped), the
-project's own kernel modules with their code, and the names of the modules
-that were not found.
+{-| What `gatherProblemsOrMains` collects in one pass over the module results,
+with the outside roots that compiled already in `modules`: the errors of the
+modules that have them, the project modules (`Fresh` when compiled in this
+build, `Cached` when reused; foreign modules are skipped), the project's own
+kernel modules with their code, and the names of the modules that were not
+found.
 -}
 type alias Gathered =
     { errors : List ModuleError.Module
@@ -3100,7 +3405,7 @@ gatherModule name result gathered =
         RSame _ iface objs typed _ ->
             { gathered | modules = Fresh name iface objs typed :: gathered.modules }
 
-        RCached main _ mvar ->
+        RCached main _ _ mvar ->
             { gathered | modules = Cached name main mvar :: gathered.modules }
 
         RNotFound _ ->
@@ -3173,11 +3478,12 @@ bResultEncoder bResult =
                 , BE.maybe Docs.bytesModuleEncoder docs
                 ]
 
-        RCached main lastChange (MVar ref) ->
+        RCached main interface newEntry (MVar ref) ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 2
                 , BE.bool main
-                , BE.int lastChange
+                , BE.string interface
+                , BE.maybe Details.localEncoder newEntry
                 , BE.int ref
                 ]
 
@@ -3234,9 +3540,10 @@ bResultDecoder =
                             (BD.maybe Docs.bytesModuleDecoder)
 
                     2 ->
-                        Bytes.Decode.map3 RCached
+                        Bytes.Decode.map4 RCached
                             BD.bool
-                            BD.int
+                            BD.string
+                            (BD.maybe Details.localDecoder)
                             (Bytes.Decode.map MVar BD.int)
 
                     3 ->
@@ -3278,15 +3585,19 @@ statusDictDecoder =
 statusEncoder : Status -> Bytes.Encode.Encoder
 statusEncoder status =
     case status of
-        SCached local ->
+        SCached path time local ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 0
+                , BE.string path
+                , File.timeEncoder time
                 , Details.localEncoder local
                 ]
 
-        SChanged local iface objects docs ->
+        SChanged path time local iface objects docs ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 1
+                , BE.string path
+                , File.timeEncoder time
                 , Details.localEncoder local
                 , BE.string iface
                 , Src.moduleEncoder objects
@@ -3330,10 +3641,15 @@ statusDecoder =
             (\idx ->
                 case idx of
                     0 ->
-                        Bytes.Decode.map SCached Details.localDecoder
+                        Bytes.Decode.map3 SCached
+                            BD.string
+                            File.timeDecoder
+                            Details.localDecoder
 
                     1 ->
-                        Bytes.Decode.map4 SChanged
+                        BD.map6 SChanged
+                            BD.string
+                            File.timeDecoder
                             Details.localDecoder
                             BD.string
                             Src.moduleDecoder
@@ -3371,9 +3687,11 @@ rootStatusEncoder rootStatus =
                 , ModuleName.rawEncoder name
                 ]
 
-        SOutsideOk local source modul ->
+        SOutsideOk path time local source modul ->
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 1
+                , BE.string path
+                , File.timeEncoder time
                 , Details.localEncoder local
                 , BE.string source
                 , Src.moduleEncoder modul
@@ -3398,7 +3716,9 @@ rootStatusDecoder =
                         Bytes.Decode.map SInside ModuleName.rawDecoder
 
                     1 ->
-                        Bytes.Decode.map3 SOutsideOk
+                        Bytes.Decode.map5 SOutsideOk
+                            BD.string
+                            File.timeDecoder
                             Details.localDecoder
                             BD.string
                             Src.moduleDecoder
@@ -3512,8 +3832,8 @@ depDecoder =
     BD.jsonPair ModuleName.rawDecoder I.interfaceDecoder
 
 
-{-| A decoder for the dependency interfaces, or their absence, as
-`Builder.Deps.Details.loadInterfaces` puts them into their MVar.
+{-| A decoder for the dependency interfaces, or their absence, the argument for
+taking them from the MVar `Builder.Deps.Details.loadInterfaces` returns.
 -}
 maybeDependenciesDecoder : Bytes.Decode.Decoder (Maybe Dependencies)
 maybeDependenciesDecoder =
@@ -3552,8 +3872,9 @@ cachedInterfaceEncoder cachedInterface =
             Bytes.Encode.unsignedInt8 2
 
 
-{-| A decoder for a `CachedInterface` as it is stored in its MVar: tag 0 is
-`Unneeded`, 1 is `Loaded` followed by the interface, and 2 is `Corrupted`.
+{-| A decoder for a `CachedInterface`, the argument for reading the MVar of a
+`Cached` module: tag 0 is `Unneeded`, 1 is `Loaded` followed by the interface,
+and 2 is `Corrupted`.
 -}
 cachedInterfaceDecoder : Bytes.Decode.Decoder CachedInterface
 cachedInterfaceDecoder =

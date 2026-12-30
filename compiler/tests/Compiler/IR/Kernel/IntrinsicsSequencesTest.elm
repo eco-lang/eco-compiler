@@ -1,18 +1,22 @@
 module Compiler.IR.Kernel.IntrinsicsSequencesTest exposing (suite)
 
-{-| Tests for the operations of the extension of plans/eco-span-06-eta-expand.md in
-`KernelIntrinsics.kernelIntrinsicOn`: which calls become `CompositeCompare`, `StringAffix`, `CharCase`,
-`StringCase`, `StringToInt` and `StringCons`, and that `mayCallKernel` marks them.
+{-| Some kernel calls are compiled to a sequence of inline ops, which can still call the kernel for
+inputs that they do not handle. A call that wrongly got none would only be slower, and one that
+wrongly got one could read values in the wrong form. These tests check for which calls
+`KernelIntrinsics.kernelIntrinsicOn` gives `CompositeCompare`, `StringAffix`, `CharCase`,
+`StringCase`, `StringToInt` and `StringCons`, and that `mayCallKernel` is True for these six and
+False for three single operations. They also check that `Char.toLocaleUpper` stays a kernel call.
 
-`CompositeCompare` is the one with a non-trivial gate, `compositeComparable`: a tuple or list whose leaves
-are Int, Float, Char or String, at most 8 leaves, lists nested at most 2 deep, and no type variable anywhere
-(in a polymorphic kernel forwarder a `List a` may hold unboxed elements, which a read at a static kind would
-misread). A declined call stays a kernel call. Scalars keep their own intrinsics (`CompareToOrder`,
-`IntComparison`).
+`CompositeCompare` is an ordering or `compare` on two tuples or lists. It is for types whose
+leaves are Int, Float, Char or String, with at most 8 leaves and lists nested at most 2 deep. A
+type with a type variable in it is declined, because a `List a` may hold unboxed elements, which
+code made for a boxed element would misread. The tests check both limits, a type variable, a Bool
+and a unit leaf, and operands of two different types. They also check that Ints keep their own
+intrinsics and that `==` on a pair is a `ValueEq`. A declined call stays a kernel call.
 
-The classifier is reached through `kernelIntrinsicOn`, the entry point code generation calls, with `()` for
-every operand; it classifies by types alone. `Compiler.GenerateMlir.Expr` then admits `CompositeCompare` only
-for operands that are already `!eco.value`, which is not exercised here.
+The operands are `()`, since the choice is made by types alone. `Compiler.GenerateMlir.Expr` then
+admits `CompositeCompare` only for operands that are already `!eco.value`, which is not exercised
+here.
 
 -}
 
@@ -23,17 +27,22 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| Returns the type `( a, b )`.
+-}
 pair : Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 pair a b =
     Mono.mTuple (Mono.T2 a b)
 
 
+{-| Returns the type `( a, b, c )`.
+-}
 triple : Mono.MonoType -> Mono.MonoType -> Mono.MonoType -> Mono.MonoType
 triple a b c =
     Mono.mTuple (Mono.T3 a b c)
 
 
-{-| The operation a `Utils` call of `name` on two values of types `x` and `y` becomes, or `Nothing`.
+{-| Returns the operation that a call of the `Utils` kernel function `name` on values of types `x`
+and `y` becomes, or `Nothing`.
 -}
 utils : String -> Mono.MonoType -> Mono.MonoType -> Maybe (KernelIntrinsics.Operation ())
 utils name x y =
@@ -45,12 +54,16 @@ utils name x y =
             Nothing
 
 
+{-| The answer expected for `op` (`"compare"`, `"lt"`, `"le"`, `"gt"` or `"ge"`) on two values of
+type `ty`.
+-}
 composite : String -> Mono.MonoType -> Maybe (KernelIntrinsics.Operation ())
 composite op ty =
     Just (KernelIntrinsics.CompositeCompare { op = op, ty = ty } () ())
 
 
-{-| The operation a call of the kernel `home`.`name` on arguments of `types` becomes, or `Nothing`.
+{-| Returns the operation that a call of the kernel function `home`.`name` on arguments of `types`
+becomes, or `Nothing`.
 -}
 kernel : String -> String -> List Mono.MonoType -> Maybe (KernelIntrinsics.Operation ())
 kernel home name types =
@@ -62,6 +75,8 @@ kernel home name types =
             Nothing
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "KernelIntrinsics sequences (plans/eco-span-06 extension)"

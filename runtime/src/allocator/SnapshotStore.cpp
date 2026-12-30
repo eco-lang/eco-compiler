@@ -1,7 +1,7 @@
 //===- SnapshotStore.cpp - Writing heap-layout objects into a snapshot -----===//
 //
-// See SnapshotStore.hpp. Each node is laid out as the HeapHelpers.hpp function of the same purpose lays it out on
-// the heap; the comments name it.
+// Where the comment at a definition names a function, that function builds the same kind of value in the heap, and the
+// two must agree, apart from any difference the comment gives.
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,13 +47,11 @@ void* SnapshotStore::alloc(size_t bytes) {
 
 void* SnapshotStore::bodyMemory(size_t bytes) {
     if (failed_) return nullptr;
-    // A body of kOwnChunkMin or more gets a chunk of its own, which materialize hands over instead of copying.
     void* p = bytes >= SnapshotSpace::kOwnChunkMin ? ownBody(snap_, bytes) : writer_->allocate(bytes);
     if (p == nullptr) failed_ = true;
     return p;
 }
 
-// A zeroed object of `size` bytes with its tag and (default) size field written, recorded in the snapshot.
 template <class T>
 T* SnapshotStore::object(Tag tag, size_t size) {
     size = (size + 7) & ~size_t(7);
@@ -62,12 +60,13 @@ T* SnapshotStore::object(Tag tag, size_t size) {
     std::memset(p, 0, size);
     Header* h = static_cast<Header*>(p);
     h->tag = tag;
-    h->size = static_cast<u32>(size);   // initHeaderForTag's default; the callers set the counted ones
+    h->size = static_cast<u32>(size);   // As `initHeaderForTag`, for a fixed size.
     appendObject(snap_, p);
     return static_cast<T*>(p);
 }
 
-// `cons`: header.size 0, the head's kind in header.unboxed.
+// As `alloc::cons`: `header.size` is 0 and the head's kind is in `header.unboxed`. Built from the last cell back, so
+// that each cell is listed after its tail.
 HPointer SnapshotStore::list(const Stack& s, size_t base, size_t n) {
     HPointer tail = alloc::listNil();
     for (size_t i = n; i > 0; --i) {
@@ -82,7 +81,7 @@ HPointer SnapshotStore::list(const Stack& s, size_t base, size_t n) {
     return tail;
 }
 
-// `tuple2`/`tuple3`: the kinds, 2 bits each, in header.unboxed.
+// As `alloc::tuple2` and `alloc::tuple3`: the kinds are in `header.unboxed`, two bits each, the first lowest.
 HPointer SnapshotStore::tuple(const Stack& s, size_t base, size_t n) {
     u32 mask = 0;
     for (size_t i = 0; i < n; ++i) mask |= static_cast<u32>(s.kind(base + i)) << (2 * i);
@@ -103,8 +102,9 @@ HPointer SnapshotStore::tuple(const Stack& s, size_t base, size_t n) {
     return word(t);
 }
 
-// `allocWideContainer`: header.size the field count, header.unboxed the extension kind words K (HEAP_019); the
-// first kinds in the object's bitmap, the rest in the K words after the values.
+// As `alloc::custom` and `alloc::record`: `header.size` is the number of fields and `header.unboxed` the number of
+// extension kind words. The first `cap` kinds are in the object's own bitmap, two bits each, and the rest in the
+// extension words, which follow the values.
 HPointer SnapshotStore::wide(Tag tag, u16 ctor, const Stack& s, size_t base, size_t n) {
     const bool isC = tag == Tag_Custom;
     if (n > (isC ? CUSTOM_MAX_FIELDS : RECORD_MAX_FIELDS)) ecoFatalWideObject(isC ? "builder custom" : "builder record", static_cast<u32>(n));
@@ -145,7 +145,7 @@ HPointer SnapshotStore::record(const Stack& s, size_t base, size_t n) {
 }
 
 HPointer SnapshotStore::custom(u16 ctor, const Stack& s, size_t base, size_t n) {
-    if (n == 0) return hpFromBits(nullConsWordFor(ctor));   // HEAP_044
+    if (n == 0) return hpFromBits(nullConsWordFor(ctor));
     return wide(Tag_Custom, ctor, s, base, n);
 }
 
@@ -155,7 +155,8 @@ HPointer SnapshotStore::custom1(u16 ctor, Unboxable v, u8 kind) {
     return wide(Tag_Custom, ctor, one, 0, 1);
 }
 
-// `allocArray`: header.size the capacity, the one element kind in header.unboxed.
+// As `alloc::allocArray`, filled: `header.size` is the capacity, here equal to the length, and `header.unboxed` the
+// kind of all the elements.
 HPointer SnapshotStore::jsArray(const Stack& s, size_t base, size_t n) {
     ElmArray* a = object<ElmArray>(Tag_Array, sizeof(ElmArray) + n * sizeof(Unboxable));
     if (!a) return hpFromBits(0);
@@ -166,8 +167,10 @@ HPointer SnapshotStore::jsArray(const Stack& s, size_t base, size_t n) {
     return word(a);
 }
 
-// `buildElmArray`, node for node.
+// As `alloc::buildElmArray`, node for node, except that an empty tail has the slot kind `kind` here and 0 there.
+// `nodes` holds the tail at 0 and then each level's nodes in turn.
 HPointer SnapshotStore::array(const Stack& s, size_t base, size_t n, u8 kind) {
+    // The most elements or nodes in one flat array of the tree: elm/core's `branchFactor`.
     constexpr size_t kBranch = 32;
     const size_t tailLen = n % kBranch;
     const size_t tailStart = n - tailLen;
@@ -203,6 +206,7 @@ HPointer SnapshotStore::array(const Stack& s, size_t base, size_t n, u8 kind) {
         levelEnd = nodes.size();
     }
     HPointer tree = jsArray(nodes, levelStart, levelEnd - levelStart);
+    // 5 * floor(log32(v)), but at least 5, where v is one less than the number of elements in leaves.
     size_t startShift = 5;
     if (numLeaves > 0) {
         size_t v = numLeaves * kBranch - 1;
@@ -221,7 +225,7 @@ HPointer SnapshotStore::array(const Stack& s, size_t base, size_t n, u8 kind) {
     return custom(/*Array_elm_builtin*/ 0, fields, 0, 4);
 }
 
-// `dictFromSorted`, node for node.
+// As `alloc::dictFromSorted`, node for node.
 void SnapshotStore::dictBuild(const Stack& kv, size_t lo, size_t hi, unsigned depth, unsigned redDepth,
                               std::vector<HPointer>& out) {
     if (lo >= hi) {
@@ -252,14 +256,16 @@ HPointer SnapshotStore::dict(const Stack& kv, size_t n) {
     unsigned maxDepth = 0;
     while ((size_t{2} << maxDepth) <= n) ++maxDepth;
     const bool perfect = ((size_t{2} << maxDepth) - 1) == n;
+    // The Red nodes are those of the deepest level, unless that level is full. `~0u` is a depth no node has.
     const unsigned redDepth = (perfect || maxDepth == 0) ? ~0u : maxDepth;
     std::vector<HPointer> out;
     dictBuild(kv, 0, n, 0, redDepth, out);
     return out.back();
 }
 
-// `allocString`: a flat UTF-16 String with header.size its length and a zeroed hash slot, or, from the large-object
-// threshold, a large String's header and body.
+// As `alloc::allocString`: a flat UTF-16 String, its hash slot empty if it is long enough to have one, or, if that
+// would reach the large-object threshold, a large String, whose units are in a separate body. `header.size` is the
+// number of units in both.
 HPointer SnapshotStore::stringUtf16(const u16* units, size_t n) {
     if (n == 0) return alloc::emptyString();
     const size_t total = flatStringByteSize(n, sizeof(u16));
@@ -315,7 +321,8 @@ HPointer SnapshotStore::stringUtf8(const char* utf8, size_t n) {
     return stringUtf16(reinterpret_cast<const u16*>(units.data()), units.size());
 }
 
-// `allocByteBuffer`: header.size the byte count, or from the large-object threshold a large Bytes's header and body.
+// As `alloc::allocByteBuffer`: a flat Bytes, or, if that would reach the large-object threshold, a large one, whose
+// bytes are in a separate body. `header.size` is the number of bytes in both.
 HPointer SnapshotStore::bytes(size_t n, u8** out) {
     *out = nullptr;
     if (n == 0) return alloc::emptyBytes();
@@ -340,7 +347,6 @@ HPointer SnapshotStore::bytes(size_t n, u8** out) {
 HPointer SnapshotStore::lent(bool isString, ext::Buffer* buf, size_t n) {
     const size_t total = isString ? flatStringByteSize(n, sizeof(u16)) : (sizeof(ByteBuffer) + n + 7) & ~size_t(7);
     if (n == 0 || total < Allocator::instance().getLargeObjectThreshold()) {
-        // Small: copied, and the lend is over.
         HPointer v;
         if (isString) {
             v = stringUtf16(static_cast<const u16*>(buf->data), n);
@@ -383,7 +389,8 @@ HPointer SnapshotStore::shrinkBytes(HPointer b, size_t n) {
 
 HPointer SnapshotStore::box(Unboxable v, u8 kind) {
     if ((kind & 3) != 0) ECO_ASSERT_NO_PRIMITIVE_BOX((kind & 3) == 1 ? Tag_Int : (kind & 3) == 2 ? Tag_Float : Tag_Char);
-    // The box census counts snapshot boxes made on the eco thread only: its counters are the mutator's (HEAP_007).
+    // The box census keeps its counters for the eco thread, which has a heap, so boxes made on other threads are not
+    // counted.
     if ((kind & 3) != 0 && __builtin_expect(eco_box_census_on, 0) &&
         Allocator::instance().getCurrentThreadHeap() != nullptr)
         eco_box_census_note((kind & 3) == 1 ? Tag_Int : (kind & 3) == 2 ? Tag_Float : Tag_Char);
@@ -410,8 +417,7 @@ HPointer SnapshotStore::box(Unboxable v, u8 kind) {
     }
 }
 
-// `dyn::makeDynamicSlot`: slot 0 the type id (Int), slot 1 the payload in its own kind (a raw Int, Float or Char
-// kept raw, HEAP_092).
+// As `dyn::makeDynamicSlot`: field 0 is the type id as a raw Int, and field 1 the value.
 HPointer SnapshotStore::dynamic(uint32_t typeId, Unboxable v, u8 kind) {
     PlainElems f(2);
     f.push(alloc::unboxedInt(static_cast<i64>(typeId)), 1);
@@ -425,6 +431,8 @@ bool SnapshotStore::copyValue(tg::Slot s, uint64_t* out, std::string* error) {
         return false;
     }
     if (!copyInto(snap_, *writer_, s, copied_, /*reserveFirst=*/false, out, error)) {
+        // The message is the only sign of which failure it was: a value that was declined leaves the store as usable as
+        // it was.
         failed_ = error && error->find("exhausted") != std::string::npos;
         return false;
     }

@@ -1,26 +1,23 @@
 //===- EcoToLLVMErrorDebug.cpp - Error and debug lowering patterns --------===//
 //
-// Debug printing and crashes in compiled code must become calls into the
-// runtime. This file holds the patterns, part of the eco-to-LLVM dialect
-// conversion, that do it for three eco operations:
+// Three eco operations report to a person or stop the program, and in native code the runtime does that work.
+// This file holds the patterns, part of the eco-to-LLVM dialect conversion, that lower them to calls into the
+// runtime:
 //
-// - `eco.dbg` prints its operands, through `eco_dbg_print_typed` when the op
-//   carries one type id per operand (`arg_type_ids`), and otherwise through
-//   one `eco_dbg_print*` call per operand chosen by the operand's type.
-// - `eco.crash` calls `eco_crash` with its message and ends the block with
-//   `llvm.unreachable`.
-// - `eco.expect` splits its block: when its condition is false, control goes
-//   to a new block that crashes as `eco.crash` does; otherwise it continues
-//   with the passthrough value as the op's result.
+// - `eco.dbg`, which a direct call of `Debug.log` is compiled to, prints its operands. An op that gives a type
+//   for each of its operands, so that values can be printed in Elm syntax, as numeric type ids (`arg_type_ids`)
+//   or as type descriptors (`arg_types`), becomes one call of `eco_dbg_print_typed`. Any other becomes one
+//   `eco_dbg_print*` call per operand, chosen by the operand's type.
+// - `eco.crash` calls `eco_crash` with its message and ends the block with `llvm.unreachable`.
+// - `eco.expect` tests a condition. If it is false, the program crashes as with `eco.crash`; otherwise it goes on,
+//   with the op's passthrough operand as the op's result.
 //
-// Every runtime function called here is declared gc-leaf by `EcoRuntime`, so
-// RewriteStatepointsForGC makes none of these calls a statepoint, and nothing
-// here emits a safepoint marker. That is what lets the `eco.dbg` lowering
-// store a heap pointer into a stack array as a bare `ptrtoint` word: no
-// collection can move the object before the call has read it.
+// `EcoRuntime` declares every runtime function called here gc-leaf, so none of the calls is a safepoint, a place
+// where a collection may run, and nothing here emits a safepoint of its own. That is what lets the `eco.dbg` lowering
+// store a heap pointer into a stack array as a bare `ptrtoint` word, which the collector does not know of: no
+// collection can move the object before the call has read the word.
 //
-// Because `eco.expect` adds blocks, an op that contains one must allow
-// more than one block in its region.
+// The lowering of `eco.expect` adds blocks, so the region that holds one must allow more than one block.
 //
 //===----------------------------------------------------------------------===//
 
@@ -40,31 +37,35 @@ namespace {
 // eco.dbg -> call eco_dbg_print variants
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.dbg` to calls that print its operands.
- *
- * When `arg_type_ids` has one entry per operand and there is at least one
- * operand, it emits a single `eco_dbg_print_typed(values, type_ids, count)`
- * call over two stack arrays: each i64 or ptr(1) operand as an i64 word
- * (other types are stored unconverted), and each type id truncated to i32.
- * Otherwise it emits one call per operand: an i64 operand goes to
- * `eco_dbg_print_int`, an f64 to `eco_dbg_print_float`, an i32 (a Char) to
- * `eco_dbg_print_char`, and any other type to `eco_dbg_print` as a
- * one-element i64 array. The type tested is the operand's type before
- * conversion. An `eco.dbg` with no operands lowers to nothing.
- */
+/// The pattern that lowers `eco.dbg` to calls that print its operands.
+///
+/// The typed form is used when `arg_type_ids` or `arg_types` has one entry per operand and there is at least one
+/// operand. It is a single call `eco_dbg_print_typed(values, type_ids, count)` over two stack arrays:
+///
+/// - `values` holds an i64 word per operand: an i64 (Int) as it is, the bits of an f64 (Float), an i32 (Char)
+///   zero-extended, or the word of a heap pointer.
+/// - `type_ids` holds an i32 per operand, with the type id in bits 29:0 and the operand's slot kind in bits 31:30:
+///   1 for an i64, 2 for an f64, 3 for an i32, and 0 for any other type. With `arg_type_ids` the word is a constant,
+///   made from the low 30 bits of the given id. With `arg_types` the id is loaded when the program runs, from the
+///   start of the type descriptor that the entry names: the runtime assigns those ids when it registers the
+///   descriptors, so they cannot be constants in the code.
+///
+/// The untyped form is one call per operand: `eco_dbg_print_int` for an i64, `eco_dbg_print_float` for an f64,
+/// `eco_dbg_print_char` for an i32, and for any other type `eco_dbg_print` with an array of one i64.
+///
+/// Both forms choose by the operand's type before conversion. An i1 operand is not supported, although the op allows
+/// it: it would fill only one byte of its word, and the runtime would read the whole word as a heap pointer. A Bool
+/// must be boxed first. An `eco.dbg` with no operands lowers to nothing.
 struct DbgOpLowering : public OpConversionPattern<DbgOp> {
-    // The runtime declarations the call targets come from. It must outlive
-    // the pattern.
+    /// The source of the runtime functions' declarations. Not owned; it must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; `runtime` is kept by reference.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     DbgOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                   const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Replaces `op` with the print calls described on the type. Always
-    // succeeds.
+    /// Replaces `op` with the print calls that the type's comment describes. Always succeeds.
     LogicalResult
     matchAndRewrite(DbgOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
@@ -79,7 +80,10 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
         auto args = adaptor.getArgs();
 
         auto argTypeIds = op.getArgTypeIds();
-        if (argTypeIds && argTypeIds->size() == args.size() && !args.empty()) {
+        ArrayAttr argTypes = op.getArgTypesAttr();
+        const bool typed = (argTypeIds && argTypeIds->size() == args.size()) ||
+                           (argTypes && argTypes.size() == args.size());
+        if (typed && !args.empty()) {
             auto func = runtime.getOrCreateDbgPrintTyped(rewriter);
             uint32_t numArgs = args.size();
 
@@ -91,11 +95,9 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
 
             for (size_t i = 0; i < numArgs; i++) {
                 Value arg = args[i];
-                int64_t typeId = (*argTypeIds)[i];
 
-                // The operand's slot kind, from its original type (plans/primitive-boxing-elimination.md step
-                // 7b): an Int (i64), Float (f64) or Char (i32) is passed raw, its kind in bits 31:30 of the type
-                // id word, so the runtime prints it without a box; anything else is a boxed word (kind 0).
+                // Int, Float and Char operands are passed raw. The kind tells the runtime how to read the word, so
+                // that it can print them without a box.
                 Type origType = origArgs[i].getType();
                 int64_t kind = 0;
                 Value valAsI64;
@@ -109,7 +111,6 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
                     kind = 3;
                     valAsI64 = LLVM::ZExtOp::create(rewriter, loc, i64Ty, arg);
                 } else {
-                    // `valueToI64` turns a ptr(1) into an i64 and passes an i64 through.
                     valAsI64 = valueToI64(rewriter, loc, arg);
                 }
 
@@ -119,10 +120,24 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
                                                           ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, valAsI64, valGep);
 
-                auto typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
-                                                          static_cast<int64_t>(static_cast<int32_t>(
-                                                              (static_cast<uint32_t>(kind) << 30) |
-                                                              (static_cast<uint32_t>(typeId) & 0x3FFFFFFFu))));
+                Value typeIdCst;
+                if (argTypes) {
+                    auto sym = cast<FlatSymbolRefAttr>(argTypes[i]);
+                    Value desc = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, sym.getValue());
+                    typeIdCst = LLVM::LoadOp::create(rewriter, loc, i32Ty, desc, /*alignment=*/8);
+                    if (kind != 0) {
+                        Value kindBits = LLVM::ConstantOp::create(
+                            rewriter, loc, i32Ty,
+                            static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(kind) << 30)));
+                        typeIdCst = LLVM::OrOp::create(rewriter, loc, typeIdCst, kindBits);
+                    }
+                } else {
+                    int64_t typeId = (*argTypeIds)[i];
+                    typeIdCst = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
+                                                         static_cast<int64_t>(static_cast<int32_t>(
+                                                             (static_cast<uint32_t>(kind) << 30) |
+                                                             (static_cast<uint32_t>(typeId) & 0x3FFFFFFFu))));
+                }
                 auto typeGep = LLVM::GEPOp::create(rewriter, loc, ptrTy, typeArrayTy, typesAlloca,
                                                            ValueRange{zero, idx});
                 LLVM::StoreOp::create(rewriter, loc, typeIdCst, typeGep);
@@ -171,22 +186,17 @@ struct DbgOpLowering : public OpConversionPattern<DbgOp> {
 // eco.crash -> call eco_crash + unreachable
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.crash` to a call to `eco_crash` with the
- * message, followed by `llvm.unreachable`.
- */
+/// The pattern that lowers `eco.crash` to a call of `eco_crash` with the message, followed by `llvm.unreachable`.
 struct CrashOpLowering : public OpConversionPattern<CrashOp> {
-    // The runtime declarations `eco_crash` comes from. It must outlive the
-    // pattern.
+    /// The source of the declaration of `eco_crash`. Not owned; it must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; `runtime` is kept by reference.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     CrashOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                     const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Replaces `op` with the call and the `llvm.unreachable`. Always
-    // succeeds.
+    /// Replaces `op` with the call and the `llvm.unreachable`. Always succeeds.
     LogicalResult
     matchAndRewrite(CrashOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
@@ -194,8 +204,6 @@ struct CrashOpLowering : public OpConversionPattern<CrashOp> {
 
         auto func = runtime.getOrCreateCrash(rewriter);
 
-        // The converted message is a ptr(1), which is the type `eco_crash`
-        // is declared to take.
         Value msg = adaptor.getMessage();
 
         LLVM::CallOp::create(rewriter, loc, func, ValueRange{msg});
@@ -212,26 +220,21 @@ struct CrashOpLowering : public OpConversionPattern<CrashOp> {
 // eco.expect -> conditional crash with passthrough
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.expect` to a conditional branch to a crash.
- *
- * The op's block is split at the op. The first half ends in a branch on the
- * condition: true goes on to the second half, false to a new block that
- * calls `eco_crash` with the message and ends in `llvm.unreachable`. The
- * op's result is replaced by the passthrough value.
- */
+/// The pattern that lowers `eco.expect` to a conditional branch to a crash.
+///
+/// The op's block is split at the op. The first half ends in a branch on the condition: true goes on to the second
+/// half, and false to a new block that calls `eco_crash` with the message and ends in `llvm.unreachable`. The
+/// passthrough value replaces the op's result.
 struct ExpectOpLowering : public OpConversionPattern<ExpectOp> {
-    // The runtime declarations `eco_crash` comes from. It must outlive the
-    // pattern.
+    /// The source of the declaration of `eco_crash`. Not owned; it must outlive the pattern.
     const EcoRuntime &runtime;
 
-    // Creates the pattern; `runtime` is kept by reference.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     ExpectOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                      const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Replaces `op` with the branch and crash block described on the type.
-    // Always succeeds.
+    /// Replaces `op` with the branch and the crash block that the type's comment describes. Always succeeds.
     LogicalResult
     matchAndRewrite(ExpectOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {

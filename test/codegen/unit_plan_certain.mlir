@@ -1,6 +1,7 @@
-// RUN: %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s
+// RUN: env ECO_JIT_UNIT_MAX_OPS=1024 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s
 //
-// The lazy JIT's unit plan (plans/eco-run-jit-05-lazy-engine.md, Design 3, CGEN_106): a unit is a
+// The lazy JIT's unit plan (plans/eco-run-jit-05-lazy-engine.md, Design 3, CGEN_106) with
+// larger units allowed: a unit is a
 // head plus the callees certain to run with it. A callee in a block every entry-to-return path
 // passes through joins the caller's unit (@a, @c); one in an `if` arm does not (@b); one in a loop
 // body that contains a certain block or is entered from one does (@d); one in a block that can

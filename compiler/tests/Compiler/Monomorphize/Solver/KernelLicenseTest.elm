@@ -3,8 +3,8 @@ module Compiler.Monomorphize.Solver.KernelLicenseTest exposing (suite)
 {-| Tests for the kernel license table in `Compiler.Monomorphize.Solver.KernelSetFacts`,
 where a wrong entry can miscompile a program. They check that a licensed call to
 `List.cons` can leave a function-typed position with a single known function,
-that the table refuses the kernels it must refuse, and that `licenseApplies` refuses an occurrence whose type the license
-does not fit.
+that the table has no row for the kernels listed as never to be licensed, and that
+`licenseApplies` refuses occurrences whose type the license does not fit.
 
 The solver's lambda-set specialization (LSS) records, for each function-typed
 position, the set of functions that can reach it, its _members_. A position
@@ -38,7 +38,8 @@ What the tests establish:
     member is one the graph records as standing for the global `inc`.
   - Test 2: the same, for `List.cons inc []`.
   - Test 3: no kernel in `neverLicensable` has a row.
-  - Test 4: `factFor` gives `Nothing` for a prefix, home and name that no kernel has.
+  - Test 4: `factFor` gives `Nothing` for a made-up kernel, `noSuchKernel` of
+    `NoSuchHome`.
   - Test 9: an `Inert` license is accepted for `String -> Int` and for
     `String -> Task Never ()`, and refused when an argument or the final result
     is or contains a type variable (`String -> a`, `String -> Task x ()`) or an
@@ -61,24 +62,25 @@ What the tests establish:
     is not an arrow.
   - Test 12: every `TransportsAs` shape is a function shape.
   - Test 13: every `TransportsAs` shape equals the shape of the kernel's
-    annotation in `Compiler.Type.KernelIntrinsics`, under each of the `Elm`
-    and `Eco` prefixes that has one; an annotation `shapeOfAnnotation` cannot
+    annotation in `Compiler.Type.KernelIntrinsics`, looked up under the row's
+    own prefix, when there is one; an annotation `shapeOfAnnotation` cannot
     express fails the test. At least one row has an annotation to compare
     with.
   - Test 14: a `TransportsAs` license with the shape `a -> a` accepts `p -> p`
     and refuses `p -> q`.
-  - Test 15: the kernel prefix is part of the key (SD-16,
-    plans/kernel-table-prefix-keys.md). `File.size` has a row for elm/file and
-    none under the `Eco` prefix, and `MVar.new` a row for eco/kernel and none
-    under the `Elm` prefix. (eco/kernel's own `File.size`, which shared the home
-    with elm/file, was removed: plans/compiler-io-on-eco-system.md.)
+  - Test 15: the kernel prefix is part of the key. `File.size` has a license
+    under the `Elm` prefix and no row under `Eco`, and `MVar.new` a license
+    under `Eco` and no row under `Elm`. An `Elm` and an `Eco` kernel may share
+    a home and a name, and must not share a row.
 
 The audit records and file pins kept beside the table
 (`kernel-license-audit.csv`, `kernel-license-files.csv`) are checked by
 `test/scripts/check-kernel-license-manifest.sh`, since Elm tests cannot read
-files: tests 5 to 8 and 16 moved there. It checks that every license pins at least one C++ file, only from its own
-kernel's tree; that every row has an audit carrying the required markers; and
-that a license is `Inert` exactly when its audit class is `vacuous`.
+files. Among other things it checks that every license pins at least one C++
+file and none from the other prefix's kernel tree, that every row has an audit
+carrying the required markers, and that a license is `Inert` exactly when its
+audit class is `vacuous`. Numbers 5 to 8 and 16 are not used here: they belong
+to checks that the script makes.
 
 Among what is not tested: the transport of a kernel with no
 license, since the test pipeline builds alias nodes only for `List.cons` and
@@ -398,8 +400,7 @@ suite =
                     ()
         , Test.test "15. the kernel prefix is part of the key (SD-16): a row is found only under its own prefix" <|
             \() ->
-                -- elm/file has a kernel `File.size` and eco/kernel a kernel `MVar.new`; neither
-                -- row is found under the other prefix.
+                -- `File.size` is a kernel of elm/file and `MVar.new` one of eco/kernel.
                 Expect.equal
                     ( ( isLicensed "Elm" "File" "size", KernelSetFacts.factFor "Eco" "File" "size" )
                     , ( isLicensed "Eco" "MVar" "new", KernelSetFacts.factFor "Elm" "MVar" "new" )
@@ -562,27 +563,27 @@ shapeLicense shape =
 -- ====== THE NEVER-LICENSE LIST ======
 
 
-{-| Kernels, as home and name, that must have no row in `KernelSetFacts`. Test
-3 fails if any of them has one. The comment above each group gives the reason
+{-| Kernels, as prefix, home and name, that must have no row in
+`KernelSetFacts`. Test 3 fails if any of them has one. The comment above each group gives the reason
 that group is refused.
 -}
 neverLicensable : List ( String, String, String )
 neverLicensable =
     [ -- `Scheduler.binding` builds a runtime closure that lands where no type
       -- variable names it; it has not been audited. `Platform.sendToApp` and
-      -- `sendToSelf` push a message into a process mailbox, and a different
-      -- call receives it.
+      -- `sendToSelf` pass a message on to the program or to an effect manager,
+      -- where no type variable of the call follows it.
       ( "Elm", "Scheduler", "binding" )
     , ( "Elm", "Platform", "sendToApp" )
     , ( "Elm", "Platform", "sendToSelf" )
 
-    -- Each stores a tagger or callback that is applied at a later, unconnected
-    -- call.
+    -- Each stores what it is given, a tagger or a task, to be run later, outside
+    -- the call.
     , ( "Elm", "Platform", "map" )
     , ( "Elm", "Time", "setInterval" )
 
-    -- The kernel's implementation takes a function argument that its Elm type,
-    -- `Task x Posix`, does not mention.
+    -- The kernel keeps a function it is given, `millisToPosix`, which the type of
+    -- `Time.now`, `Task x Posix`, does not mention.
     , ( "Elm", "Time", "now" )
 
     -- A value one call puts into an MVar is handed back by a different call,
@@ -591,8 +592,8 @@ neverLicensable =
     , ( "Eco", "MVar", "read" )
     , ( "Eco", "MVar", "take" )
 
-    -- The boundary with the embedding host. VirtualDom keeps its nodes, and
-    -- the taggers `map` is given, in runtime storage.
+    -- The boundary with the embedding host. `VirtualDom.map` keeps the tagger it
+    -- is given in the node it builds, and does not apply it.
     , ( "Elm", "Browser", "application" )
     , ( "Elm", "Browser", "element" )
     , ( "Elm", "VirtualDom", "node" )
@@ -627,16 +628,15 @@ run srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes: their alias forwarding and eta-expansion can
+    -- rewrite the calls of `List.cons` under test before the solver sees them.
     Pipeline.runSolverMonoWithLimitsNoPreMono
         Config.defaultLimits
         { defaults | enabled = True }
         srcModule
 
 
-{-| Renders a row's key as `Home.name`, for failure messages.
+{-| Renders a row's key as `Prefix.Kernel.Home.name`, for failure messages.
 -}
 keyName : ( String, String, String ) -> String
 keyName ( prefix, home, name ) =

@@ -1,25 +1,32 @@
 module Compiler.MonoOpt.NullableMaybeTest exposing (suite)
 
-{-| Tests for the payload rules and the null words of `Compiler.MonoOpt.NullableMaybe`
-(plans/constructor-representation-levels.md N1, plans/constructor-representation-followups.md
-F2, invariants MONO_033 and HEAP_085).
+{-| In a _nullable_ type, such as `Maybe Rec`, `Just x` is held as its payload `x` and `Nothing` as
+a constant word, the _null word_. If a payload could be that same word, `Just x` would be read as
+`Nothing`. These tests check how `Compiler.MonoOpt.NullableMaybe` refuses payloads and picks null
+words. The types are built by hand and nothing is compiled.
+
+`Mono.NullWord` describes the kinds of word. The ones chosen are all _spare words_, which are
+numbered by level.
 
 The tests establish:
 
-  - `admissiblePayload` refuses Int, Float, Char, a kernel-owned type (`Bytes`)
-    and a type variable, and accepts every other payload, String, lists, unit
-    and `Maybe` included;
-  - `censusClass` says "spare" for a payload that can be the word the type
-    would otherwise take (Empty for `Maybe`, a null-cons word for a user type);
-  - the null word `choose` gives each candidate (with no kernel-visible types
-    and no meets): Empty for `Maybe Rec`; the spare word of level 1 for
-    `Maybe String` and `Maybe (Maybe Rec)`; level 2 for `Maybe (Maybe String)`
-    and level 3 for `Maybe (Maybe (Maybe String))`; the null-cons word of
-    `None`'s index for `Opt Bool` and `Opt String` (neither payload can be a
-    null-cons word); level 1 for `Opt Color` (`Red` is a null-cons word) and for
-    `Maybe (Opt String)` (`Some ""` is Empty);
-  - a recursive candidate, `type Nat = Z | S Nat`, is dropped (`S Z` would be
-    `Z`'s word) and counted.
+  - `admissiblePayload` refuses `Int`, `Float`, `Char`, the kernel-owned type `Bytes` and a type
+    variable. It accepts `Bool`, `String`, unit, a list, a tuple, a function, two records, a custom
+    type and a `Maybe`.
+  - `censusClass` says "adm" for the admissible payloads tested and "inadm" for `Int`.
+  - `choose`, with no kernel-visible types, gives these null words:
+      - The spare word of the highest level, 1,023, for a `Maybe` or an `Opt` whose payload is not
+        nullable itself, whatever words the payload can be: `Maybe Rec`, `Maybe String`,
+        `Maybe Color`, `Opt Bool`, `Opt String` and `Opt Color`.
+      - One level less for each further layer: 1,022 for `Maybe (Maybe Rec)`,
+        `Maybe (Maybe String)` and `Maybe (Opt String)`, and 1,021 for
+        `Maybe (Maybe (Maybe String))`.
+  - A type has the same null word when it is the only one there is.
+  - Of 257 `Maybe`s round a String, each the payload of the next, the outermost is dropped and the
+    others are nullable.
+  - `choose` notes that `None` is declared before `Some`, and `Nothing` after `Just`.
+  - `choose` drops the recursive `type Nat = Z | S Nat`, where `S Z` would be the same word as `Z`,
+    and counts it. It gives `Maybe Int` no null word.
 
 -}
 
@@ -33,53 +40,70 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| The module that declares `Color`, `Opt` and `Nat`.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "author", "project" ) "Main"
 
 
+{-| The record type `{ x : Int }`, called `Rec` in the module docstring.
+-}
 rec : Mono.MonoType
 rec =
     Mono.mRecord (Dict.fromList [ ( "x", Mono.MInt ) ])
 
 
+{-| The type `Color`, declared as `type Color = Red | Rgb Int Int`.
+-}
 color : Mono.MonoType
 color =
     Mono.mCustom home "Color" []
 
 
+{-| Returns the type `Maybe t`.
+-}
 maybe : Mono.MonoType -> Mono.MonoType
 maybe t =
     Mono.mCustom ModuleName.maybe "Maybe" [ t ]
 
 
+{-| Returns the type `Opt t`, declared as `type Opt a = None | Some a`.
+-}
 opt : Mono.MonoType -> Mono.MonoType
 opt t =
     Mono.mCustom home "Opt" [ t ]
 
 
+{-| The type `Nat`, declared as `type Nat = Z | S Nat`.
+-}
 nat : Mono.MonoType
 nat =
     Mono.mCustom home "Nat" []
 
 
+{-| Returns the constructors of `Maybe payload`.
+-}
 maybeShapes : Mono.MonoType -> List Mono.CtorShape
 maybeShapes payload =
     [ { name = "Just", tag = 0, fieldTypes = [ payload ] }, { name = "Nothing", tag = 1, fieldTypes = [] } ]
 
 
+{-| Returns the constructors of `Opt payload`.
+-}
 optShapes : Mono.MonoType -> List Mono.CtorShape
 optShapes payload =
     [ { name = "None", tag = 0, fieldTypes = [] }, { name = "Some", tag = 1, fieldTypes = [ payload ] } ]
 
 
-{-| Every type the tests use, with its constructors.
+{-| The table of constructors that `choose` picks from.
 -}
 shapes : List ( Mono.MonoType, List Mono.CtorShape )
 shapes =
     [ ( color, [ { name = "Red", tag = 0, fieldTypes = [] }, { name = "Rgb", tag = 1, fieldTypes = [ Mono.MInt, Mono.MInt ] } ] )
     , ( maybe rec, maybeShapes rec )
     , ( maybe Mono.MString, maybeShapes Mono.MString )
+    , ( maybe color, maybeShapes color )
     , ( maybe (maybe rec), maybeShapes (maybe rec) )
     , ( maybe (maybe Mono.MString), maybeShapes (maybe Mono.MString) )
     , ( maybe (maybe (maybe Mono.MString)), maybeShapes (maybe (maybe Mono.MString)) )
@@ -92,29 +116,38 @@ shapes =
     ]
 
 
-shapesOf : Mono.MonoType -> Maybe (List Mono.CtorShape)
-shapesOf t =
-    List.filter (\( k, _ ) -> k == t) shapes |> List.head |> Maybe.map Tuple.second
-
-
+{-| The nullable types chosen among `shapes`, with user types allowed.
+-}
 choice : NullableMaybe.Choice
 choice =
+    choiceOf shapes
+
+
+{-| Returns the nullable types chosen among those given, with user types allowed.
+-}
+choiceOf : List ( Mono.MonoType, List Mono.CtorShape ) -> NullableMaybe.Choice
+choiceOf types =
     NullableMaybe.choose { userTypes = True }
         KernelVisible.empty
-        []
-        (List.foldl (\( k, s ) acc -> Mono.layoutMapInsert k s acc) Mono.layoutMapEmpty shapes)
+        (List.foldl (\( k, s ) acc -> Mono.layoutMapInsert k s acc) Mono.layoutMapEmpty types)
 
 
+{-| Returns the null word chosen for a type, or `Nothing` if the type is not nullable.
+-}
 nullWordOf : Mono.MonoType -> Maybe Mono.NullWord
 nullWordOf t =
     Mono.layoutMapGet t choice.nullable |> Maybe.map (\i -> i.info.nullWord)
 
 
+{-| Returns the spare word of the given level, in the form `nullWordOf` returns it.
+-}
 spare : Int -> Maybe Mono.NullWord
 spare level =
     Just { nullCons = False, index = level }
 
 
+{-| The tests of the module docstring.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.NullableMaybe payloads and null words"
@@ -145,28 +178,43 @@ suite =
                     |> Expect.equal True
         , test "census classes" <|
             \_ ->
-                [ NullableMaybe.censusClass shapesOf True rec
-                , NullableMaybe.censusClass shapesOf True Mono.MString
-                , NullableMaybe.censusClass shapesOf True color
-                , NullableMaybe.censusClass shapesOf False Mono.MString
-                , NullableMaybe.censusClass shapesOf False color
-                , NullableMaybe.censusClass shapesOf True Mono.MInt
-                ]
-                    |> Expect.equal [ "adm", "spare", "adm", "adm", "spare", "inadm" ]
-        , test "Maybe Rec keeps the Empty word" <|
-            \_ -> nullWordOf (maybe rec) |> Expect.equal (Just Mono.emptyNullWord)
-        , test "Maybe String and Maybe (Maybe Rec) take the level-1 spare word" <|
-            \_ -> [ nullWordOf (maybe Mono.MString), nullWordOf (maybe (maybe rec)) ] |> Expect.equal [ spare 1, spare 1 ]
-        , test "nested Maybe String takes one level per layer" <|
+                List.map NullableMaybe.censusClass [ rec, Mono.MString, color, Mono.MInt ]
+                    |> Expect.equal [ "adm", "adm", "adm", "inadm" ]
+        , test "a payload that is not nullable gives the highest level" <|
             \_ ->
-                [ nullWordOf (maybe (maybe Mono.MString)), nullWordOf (maybe (maybe (maybe Mono.MString))) ]
-                    |> Expect.equal [ spare 2, spare 3 ]
-        , test "Opt Bool and Opt String keep None's null-cons word" <|
+                List.map nullWordOf [ maybe rec, maybe Mono.MString, maybe color, opt Mono.MBool, opt Mono.MString, opt color ]
+                    |> Expect.equal (List.repeat 6 (spare 1023))
+        , test "each nullable layer takes one level less" <|
             \_ ->
-                [ nullWordOf (opt Mono.MBool), nullWordOf (opt Mono.MString) ]
-                    |> Expect.equal [ Just { nullCons = True, index = 0 }, Just { nullCons = True, index = 0 } ]
-        , test "Opt Color and Maybe (Opt String) take the level-1 spare word" <|
-            \_ -> [ nullWordOf (opt color), nullWordOf (maybe (opt Mono.MString)) ] |> Expect.equal [ spare 1, spare 1 ]
+                List.map nullWordOf [ maybe (maybe rec), maybe (maybe Mono.MString), maybe (opt Mono.MString), maybe (maybe (maybe Mono.MString)) ]
+                    |> Expect.equal [ spare 1022, spare 1022, spare 1022, spare 1021 ]
+        , test "the other types do not matter" <|
+            \_ ->
+                let
+                    alone t =
+                        (choiceOf (List.filter (\( k, _ ) -> k == t) shapes)).nullable
+                            |> Mono.layoutMapGet t
+                            |> Maybe.map (\i -> i.info.nullWord)
+                in
+                List.map alone [ maybe rec, maybe Mono.MString, opt color ]
+                    |> Expect.equal (List.map nullWordOf [ maybe rec, maybe Mono.MString, opt color ])
+        , test "one nesting too deep is dropped" <|
+            \_ ->
+                let
+                    layers : List Mono.MonoType
+                    layers =
+                        List.foldl (\_ acc -> maybe (List.head acc |> Maybe.withDefault Mono.MString) :: acc) [] (List.range 1 257)
+
+                    deep : NullableMaybe.Choice
+                    deep =
+                        choiceOf (List.map2 (\t payload -> ( t, maybeShapes payload )) layers (List.drop 1 layers ++ [ Mono.MString ]))
+                in
+                List.map (\t -> Mono.layoutMapMember t deep.nullable) layers
+                    |> Expect.equal (False :: List.repeat 256 True)
+        , test "which constructor is declared first" <|
+            \_ ->
+                List.map (\t -> Mono.layoutMapGet t choice.nullable |> Maybe.map (\i -> i.info.nullFirst)) [ opt color, maybe color ]
+                    |> Expect.equal [ Just True, Just False ]
         , test "a recursive candidate is dropped and counted" <|
             \_ ->
                 ( nullWordOf nat, choice.stats.excludedRecursive )

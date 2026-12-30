@@ -1,7 +1,15 @@
-//===- ReportConsoleDebug.cpp - elm-test-runner's ConsoleDebug reporter -------===//
+//===- ReportConsoleDebug.cpp - The consoleDebug report ---------------------===//
 //
-// elm-test-runner 6.0.0 `Reporter/ConsoleDebug.elm`: the banner, the worker's per-result text, crash records in its
-// `X name` / `| outer` layout with a `Debug.toString` dump, and the summary (printed even for zero tests).
+// This report shows the failures, todos and distribution reports of the tests that did not pass as `Debug.toString`
+// prints them, where the `console` report lays them out for people to read. Normally it is a banner that says how to
+// repeat the run, then the tests that have a failure or a todo, in the order they arrive, and at the end a summary.
+// No part of it is styled with colour, and `-v` adds nothing to it.
+//
+// The report is written in two languages. The workers, the processes that run the tests, render the text of the
+// results they report, with the Elm module `Eco.Test.Internal.Reporter.ConsoleDebug` of `eco-test/package`. The code
+// here writes the rest: the banner, the tests that crashed or ran out of time, and the end. The Elm module also
+// defines the layout of those parts, although the workers do not use it for them. The C++ code repeats that layout by
+// hand, apart from the differences in the banner that Report.hpp lists.
 //
 //===----------------------------------------------------------------------===//
 
@@ -14,11 +22,10 @@ namespace Elm::EcoTest {
 
 namespace {
 
-/**
- * The consoleDebug reporter.
- */
+/// The reporter for the `consoleDebug` format.
 class ConsoleDebugReporter final : public Reporter {
 public:
+    /// Creates a reporter that writes to `out`, which must outlive it.
     explicit ConsoleDebugReporter(OutputSink& out) : out_(out) {}
 
     void begin(const RunInfo& info) override {
@@ -29,8 +36,11 @@ public:
 
     void result(std::string_view text) override { out_.write(text); }
 
+    /// Lays the test out as the workers lay out a failed one, with the description as its only failure. The labels come
+    /// first, the outermost at the top: `| ` precedes that of a group and `X ` the test's own. Empty labels are kept.
+    /// The test's `Debug.log` output comes last, not in `Debug.toString` form. It is indented like the failure above
+    /// it, but the labels are not indented.
     void crash(const CrashReport& crash) override {
-        // onResult: String.join "\n" [ "", formatLabels labels, "", indent (displayFailureContent ...) ].
         std::string labels;
         if (!crash.labels.empty()) {
             for (std::size_t i = crash.labels.size(); i-- > 1;) {
@@ -42,7 +52,7 @@ public:
         for (const std::string& l : crash.logs) {
             logs += l;
         }
-        // A crash record is one Custom failure; Debug.toString shows a record's fields in name order.
+        // The text imitates `Debug.toString` of a list with one failure record, whose fields are in name order.
         const std::string content = "with todos: []\nwith failures: [{ description = " +
                                     debugToStringString(crash.description) +
                                     ", given = Nothing, reason = Custom }]\nwith distribution reports: []\n"
@@ -51,6 +61,11 @@ public:
         out_.write("\n" + labels + "\n\n" + indentLines(content));
     }
 
+    /// Writes the summary, even for a run without results. For an invalid run it writes the reason instead.
+    ///
+    /// The headline says that a run with a failure has failed. One without is incomplete, and the headline says why,
+    /// if `Test.only` or `Test.skip` was used or a todo remains. Any other run gets the headline `PASSED`, even one
+    /// without results, which eco-test does not count as passed. The number of todos is not given.
     bool end(const RunTotals& t) override {
         if (t.invalid) {
             out_.write("Your tests are invalid: " + *t.invalid + "\n");
@@ -78,7 +93,7 @@ public:
     }
 
 private:
-    OutputSink& out_;  // Where the report goes.
+    OutputSink& out_;  ///< Where the report goes. Not owned, and must outlive this object.
 };
 
 } // namespace

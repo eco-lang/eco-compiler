@@ -1,27 +1,31 @@
 //===- FileSystemOpsWin32.cpp - Windows worker operations of Eco.Kernel.FileSystem ===//
 //
-// The Windows definitions of the FileSystem worker operations declared in FileSystem.hpp, replacing
-// FileSystemOps.cpp there. Only the operations the eco compiler reaches are implemented (plans/compiler-io-on-
-// eco-system.md, D6): stat (following links or not), readFile, writeFile, appendFile, open, writeFromOffset,
-// fsync, close, rename, realpath, utimes, remove, listDirectory and makeDirectory. Every other operation fails
-// with errno ENOTSUP, giving "eco/system" as the failing call's name and the operation's `s1` slot as the path,
-// so the message ends ", eco/system '<s1>'", or ", eco/system" when `s1` is empty. This file also defines the
-// UTF-8 helpers FileSystem.cpp's directory getters use on Windows.
+// The Windows definitions of the FileSystem worker operations declared in FileSystem.hpp, compiled in place of
+// FileSystemOps.cpp, and of the two UTF-8 helpers that FileSystem.cpp's directory getters use on Windows.
 //
-// The implemented operations follow FileSystemOps.cpp: the same slots, results, entity codes, stat list and
-// names of failing calls. On top of that:
+// Only a subset does its work: stat (following links or not), readFile, writeFile, appendFile, open,
+// writeFromOffset, fsync, close, rename, realpath, utimes, remove, listDirectory and makeDirectory. Every other
+// operation is defined, because FileSystem.hpp declares it, but fails with errno ENOTSUP. It gives "eco/system" as
+// the failing call's name and the `s1` slot as the path, so the message ends ", eco/system '<s1>'", or
+// ", eco/system" when `s1` is empty.
+//
+// The subset follows FileSystemOps.cpp: the slots, the kinds of result and the names of failing calls are the same.
+// `opStat` in FileSystem.hpp lists the entity codes and the order of a stat list. The main differences are:
 // - Paths arrive as UTF-8 with '/' or '\' separators. They are converted to UTF-16 with '\' separators and
-//   passed to the W calls; a path of 240 or more UTF-16 units is made absolute and given the "\\?\" prefix,
-//   so it is not cut at MAX_PATH. Paths returned (realpath, the current and home directories, entry names)
-//   are UTF-8, with Windows' own '\' separators.
-// - A Win32 error becomes the errno `errnoFromWin32Error` (FdChannel.hpp) names. One it does not name becomes
-//   the code EIO with the system's text for it, as "EIO: <text> (Windows error <n>), <call> '<path>'".
-// - Files are opened sharing read, write and delete, so, as on POSIX, an open file can still be read, written,
-//   renamed or removed by others. A FileHandle's fd is a CRT fd made with `_open_osfhandle`, which
-//   FileSystem.cpp closes with `_close`.
-// - A stat gives uid and gid 0, blksize 4096, blocks from the allocation size in 512-byte units, ctime the
-//   change time, and birthtime the creation time. A symbolic link or a junction is a Symlink when links are
-//   not followed.
+//   passed to the W calls. A path of 240 or more UTF-16 units is made absolute and given the "\\?\" prefix, which
+//   lifts the MAX_PATH limit, unless it begins with "\\?\" or "\\.\" or cannot be made absolute. Paths returned
+//   (realpath, the current directory, entry names) are UTF-8, with Windows' own '\' separators.
+// - A Win32 error is reported as the errno `errnoFromWin32Error` (FdChannel.hpp) names, unless the operation gives
+//   it a meaning of its own. One it does not name becomes the code EIO with the system's text for it, as
+//   "EIO: <text> (Windows error <n>), <call> '<path>'", without the path for an operation on an fd.
+// - Files are opened sharing read, write and delete, so the share mode used here does not stop others from opening
+//   an open file for any of these. An opener that does not itself share the read or write access held here is still
+//   refused.
+// - The fd `opOpen` gives is a C runtime (CRT) fd made with `_open_osfhandle`. It owns the OS handle, so it must be
+//   closed with `_close`, which closes both.
+// - A stat gives the volume serial number as dev and the creation time as birthtime, both 0 for a character device or
+//   a pipe, uid and gid 0, blksize 4096, and blocks in 512-byte units. A symbolic link or a junction is a Symlink
+//   when links are not followed and its reparse tag can be read.
 //
 //===----------------------------------------------------------------------===//
 
@@ -50,21 +54,23 @@ namespace Eco::System::Fs {
 
 namespace {
 
-/// The size in bytes of the buffer used for each ReadFile call.
+/// The size in bytes of the buffer `opReadFile` passes to each ReadFile call.
 constexpr DWORD kChunk = 64 * 1024;
-/// The share mode of every file opened here: others may read, write, rename and delete it meanwhile.
+/// The share mode of every file opened here. It does not stop others from opening the file for reading, writing or
+/// deletion meanwhile, but an opener that does not itself share the read or write access held here is still refused.
 constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// The difference between the FILETIME epoch (1601) and the Unix epoch (1970), in 100 ns units.
 constexpr int64_t kEpochDiff100ns = 116444736000000000LL;
 
-// Returns the ENOTSUP failure every operation not implemented here gives, quoting `a.s1`.
+/// Returns the ENOTSUP failure that every operation not implemented here gives, quoting `a.s1`.
 FsRes unsupported(const FsArgs& a) {
     return FsRes::fail(ENOTSUP, "eco/system", a.s1);
 }
 
 // --- Strings and paths ---------------------------------------------------------
 
-/// Returns UTF-16 `w[0..n)` as UTF-8; unpaired surrogates become U+FFFD.
+/// Returns the `n` UTF-16 units at `w` as UTF-8, with U+FFFD for an unpaired surrogate, or "" if the conversion
+/// fails. `w` need not end in a NUL.
 std::string toUtf8(const wchar_t* w, size_t n) {
     if (n == 0) return std::string();
     int len = ::WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
@@ -74,7 +80,8 @@ std::string toUtf8(const wchar_t* w, size_t n) {
     return out;
 }
 
-/// Returns UTF-8 `s` as UTF-16 with every '/' turned into '\'; invalid UTF-8 becomes U+FFFD.
+/// Returns UTF-8 `s` as UTF-16 with every '/' turned into '\' and U+FFFD for invalid UTF-8, or "" if the
+/// conversion fails.
 std::wstring toWide(const std::string& s) {
     if (s.empty()) return std::wstring();
     int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -90,8 +97,8 @@ std::wstring toWide(const std::string& s) {
 bool isSep(wchar_t c) { return c == L'\\' || c == L'/'; }
 
 /// Returns `p` ready for a W call: unchanged when shorter than 240 units or already a "\\?\" or "\\.\" path,
-/// and otherwise made absolute with GetFullPathNameW and given the "\\?\" (or "\\?\UNC\") prefix, which
-/// lifts the MAX_PATH limit. Returns `p` unchanged if GetFullPathNameW fails.
+/// and otherwise made absolute and given the "\\?\" (or "\\?\UNC\") prefix, which lifts the MAX_PATH limit.
+/// Returns `p` unchanged if it cannot be made absolute.
 std::wstring longPath(const std::wstring& p) {
     if (p.size() < 240) return p;
     if (p.compare(0, 4, L"\\\\?\\") == 0 || p.compare(0, 4, L"\\\\.\\") == 0) return p;
@@ -105,7 +112,7 @@ std::wstring longPath(const std::wstring& p) {
     return L"\\\\?\\" + full;
 }
 
-/// Returns UTF-8 path `s` converted for a W call, as `toWide` and then `longPath` do.
+/// Returns UTF-8 path `s` in the form a W call takes: UTF-16 with '\' separators, prefixed if long.
 std::wstring widePath(const std::string& s) { return longPath(toWide(s)); }
 
 /// Returns `dir` followed by one '\', unless it already ends in a separator.
@@ -117,7 +124,7 @@ std::wstring withSep(const std::wstring& dir) {
 // --- Failures --------------------------------------------------------------------
 
 /// Returns the system's text for Win32 error `code` in node's style (first letter lower-cased, no final
-/// period), followed by " (Windows error <code>)".
+/// period), or "i/o error" when it has none, followed by " (Windows error <code>)".
 std::string systemMessage(DWORD code) {
     wchar_t* buf = nullptr;
     DWORD n = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
@@ -132,8 +139,9 @@ std::string systemMessage(DWORD code) {
     return s + " (Windows error " + std::to_string(code) + ")";
 }
 
-/// Returns the failure for Win32 error `code` from the call named `sc`, quoting `path`: the errno
-/// `errnoFromWin32Error` gives, or else the code EIO with the system's text for `code`.
+/// Returns the failure for Win32 error `code` from the call named `sc`, quoting `path` unless it is empty: the
+/// errno `errnoFromWin32Error` gives, or else the code EIO with the system's text for `code`. The result may keep
+/// the pointer `sc`, which must live as long as it, as a string literal does.
 FsRes winFail(DWORD code, const char* sc, const std::string& path = std::string()) {
     int e = errnoFromWin32Error(code);
     if (e) return FsRes::fail(e, sc, path);
@@ -149,8 +157,9 @@ FsRes winFail(DWORD code, const char* sc, const std::string& path = std::string(
 }
 
 /// Returns the failure for a CreateFileW of `p` (from UTF-8 `path`) that failed with `code`. Windows refuses
-/// to open a directory as a file with ERROR_ACCESS_DENIED; when `p` is a directory that becomes EISDIR,
-/// reported as `dirSc`, as POSIX reports it. Anything else is reported as `sc`.
+/// to open a directory as a file with ERROR_ACCESS_DENIED; when the attributes of `p` can be read and show a
+/// directory, that becomes EISDIR, reported as `dirSc`. Anything else is reported as `sc`. The result may keep
+/// either name's pointer, as for `winFail`.
 FsRes openFail(DWORD code, const std::wstring& p, const char* sc, const char* dirSc, const std::string& path) {
     if (code == ERROR_ACCESS_DENIED) {
         DWORD attrs = ::GetFileAttributesW(p.c_str());
@@ -170,18 +179,20 @@ FsRes stringRes(std::string s) {
 
 // --- Files -----------------------------------------------------------------------
 
-/// Returns a FILETIME count of 100 ns units as whole milliseconds since the Unix epoch, rounded down.
+/// Returns `t`, a time in 100 ns units since the FILETIME epoch, as whole milliseconds since the Unix epoch,
+/// rounded down.
 int64_t fileTimeMs(int64_t t) {
     int64_t d = t - kEpochDiff100ns;
     return d >= 0 ? d / 10000 : -((-d + 9999) / 10000);
 }
 
-/// Returns `ft` as a count of 100 ns units.
+/// Returns `ft` as a count of 100 ns units since the FILETIME epoch.
 int64_t fileTimeUnits(const FILETIME& ft) {
     return static_cast<int64_t>((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
 }
 
-/// Returns `sec` seconds since the Unix epoch as a FILETIME, clamped at the FILETIME epoch.
+/// Returns `sec` seconds since the Unix epoch as a FILETIME. A time before the FILETIME epoch gives
+/// that epoch. `sec` must be at most 910692730085, or the arithmetic overflows.
 FILETIME secondsToFileTime(int64_t sec) {
     int64_t t = sec < -kEpochDiff100ns / 10000000 ? 0 : sec * 10000000 + kEpochDiff100ns;
     FILETIME ft;
@@ -194,6 +205,7 @@ FILETIME secondsToFileTime(int64_t sec) {
 bool isLinkTag(DWORD tag) { return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT; }
 
 /// Returns whether the entry at `p` (not ending in a separator) is a symbolic link or a junction itself.
+/// Returns false when the entry cannot be read.
 bool isLinkPath(const std::wstring& p) {
     WIN32_FIND_DATAW fd;
     HANDLE f = ::FindFirstFileW(longPath(p).c_str(), &fd);
@@ -202,8 +214,13 @@ bool isLinkPath(const std::wstring& p) {
     return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && isLinkTag(fd.dwReserved0);
 }
 
-/// Sets `out` to the 11-Int stat list of open handle `h`. `follow` says whether `h` was opened through a
-/// final link; when it was not, a link is reported as a Symlink. Returns 0 or the Win32 error.
+/// Sets `out` to the 11-Int stat list of open handle `h`. `follow` says whether a final link was followed when `h`
+/// was opened; when it was not, a link whose reparse tag can be read is reported as a Symlink. Returns 0, or the
+/// Win32 error, leaving `out` unchanged.
+///
+/// A character device is reported as a Device and a pipe as a Pipe, with 0 for everything but the entity and
+/// blksize. For anything else, ctime is the change time, or the modification time when that cannot be read, and
+/// blocks comes from the allocation size, or from the file size when that cannot be read.
 DWORD statHandle(HANDLE h, bool follow, std::vector<int64_t>& out) {
     int64_t entity = 0, dev = 0, size = 0, blocks = 0, atime = 0, mtime = 0, ctime = 0, birth = 0;
     DWORD type = ::GetFileType(h);
@@ -239,10 +256,10 @@ DWORD statHandle(HANDLE h, bool follow, std::vector<int64_t>& out) {
     return 0;
 }
 
-/// Writes all `len` bytes at `data` to `h`, at byte `offset` when it is not negative and otherwise at the file
-/// pointer. Returns 0 or the Win32 error of the failing write, after which some bytes may have been written.
-/// A positioned write moves the file pointer, as WriteFile with an OVERLAPPED offset does on a synchronous
-/// handle.
+/// Writes all `len` bytes at `data` to `h`: at the end of the file if `h` has append access and no other write
+/// access, and otherwise at byte `offset`, or at the file pointer when `offset` is negative. Returns 0 or the Win32
+/// error of the failing write, after which some bytes may have been written. `h` must be a synchronous handle. A
+/// positioned write moves its file pointer too, as WriteFile with an OVERLAPPED offset does on such a handle.
 DWORD writeAllHandle(HANDLE h, const char* data, size_t len, int64_t offset) {
     size_t done = 0;
     while (done < len) {
@@ -267,8 +284,9 @@ DWORD writeAllHandle(HANDLE h, const char* data, size_t len, int64_t offset) {
 }
 
 /// Opens `a.s1` for writing with access `access` and disposition `disposition`, truncates it when `truncate`,
-/// writes all of `a.s2`, and closes it. A failing open is reported as `open`; a failing write or close as `sc`,
-/// quoting `a.s1`.
+/// writes all of `a.s2`, and closes it. A failing open or truncation is reported as `open`, and a failing write or
+/// close as `sc`, quoting `a.s1`. A failure after the open can leave the file truncated or partly written. The
+/// result may keep the pointer `sc`, as for `winFail`.
 FsRes writeWhole(const FsArgs& a, DWORD access, DWORD disposition, bool truncate, const char* sc) {
     std::wstring p = widePath(a.s1);
     HANDLE h = ::CreateFileW(p.c_str(), access, kShareAll, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -284,15 +302,17 @@ FsRes writeWhole(const FsArgs& a, DWORD access, DWORD disposition, bool truncate
     return FsRes{};
 }
 
-/// Returns the OS handle of CRT fd `fd`, which must be open.
+/// Returns the OS handle of CRT fd `fd`, which must be an open fd that `opOpen` gave, or INVALID_HANDLE_VALUE on
+/// failure. The handle is valid until `fd` is closed, and the caller must not close it.
 HANDLE handleOfFd(int64_t fd) {
     return reinterpret_cast<HANDLE>(::_get_osfhandle(static_cast<int>(fd)));
 }
 
 // --- Directories -------------------------------------------------------------------
 
-/// Returns whether `p` names a root a directory cannot be created at: a drive ("C:"), a UNC share
-/// ("\\server\share") or less, or a "\\?\" prefix alone.
+/// Returns whether `p`, a path cut before a separator, has the form of a root, which `mkdirRecursive` must not try
+/// to create: it is empty, ends in ':' as a drive does, or begins with "\\" and has at most one more '\', as
+/// "\\server\share" does. A share written "\\?\UNC\server\share" is not recognised.
 bool isRootPath(const std::wstring& p) {
     if (p.empty() || p.back() == L':') return true;
     if (p.compare(0, 2, L"\\\\") == 0) {
@@ -304,9 +324,9 @@ bool isRootPath(const std::wstring& p) {
     return false;
 }
 
-/// Creates directory `p` and any missing ancestors, as `mkdir -p` does. Returns 0 when `p` ends up a
-/// directory, including when it already was, ERROR_ALREADY_EXISTS when it exists as something else, and
-/// otherwise the Win32 error of the failing call. Ancestors created before a failure remain.
+/// Creates directory `p` and any missing ancestors, as `mkdir -p` does. Returns 0 when it creates `p` or finds that
+/// the attributes of `p` show a directory, as those of a directory link can even when its target is missing. Otherwise
+/// returns a Win32 error, which may be that of creating an ancestor. Ancestors created before a failure remain.
 DWORD mkdirRecursive(const std::wstring& p) {
     if (p.empty()) return ERROR_PATH_NOT_FOUND;
     if (::CreateDirectoryW(longPath(p).c_str(), nullptr)) return 0;
@@ -335,9 +355,9 @@ DWORD mkdirRecursive(const std::wstring& p) {
     return code;
 }
 
-/// Removes the entry `p` that is not a directory to descend into: a file, or a link (a directory link with
-/// RemoveDirectoryW). `attrs` are its attributes. A read-only file loses that attribute first, since POSIX
-/// unlink does not look at it. Returns 0 or the Win32 error.
+/// Removes the file or link `p`, whose attributes are `attrs`; a link to a directory is removed, not its target.
+/// Returns 0 or the Win32 error. A read-only file loses that attribute first, so that it can be removed as POSIX
+/// unlink would, and does not get it back if the removal then fails.
 DWORD removeEntry(const std::wstring& p, DWORD attrs) {
     std::wstring lp = longPath(p);
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) return ::RemoveDirectoryW(lp.c_str()) ? 0 : ::GetLastError();
@@ -349,10 +369,12 @@ DWORD removeEntry(const std::wstring& p, DWORD attrs) {
     return ::DeleteFileW(lp.c_str()) ? 0 : ::GetLastError();
 }
 
-/// Removes directory `dir` with its contents, without following links inside it. Returns 0 or the Win32 error
-/// of the first failure, after which some entries may be gone. Removing the emptied directory is retried a few
-/// times while it fails with ERROR_DIR_NOT_EMPTY, since a deleted file another process still has open lingers
-/// until that process closes it.
+/// Removes directory `dir` with its contents, without following links inside it. `dir` must not be a link itself,
+/// or its target's contents are removed. Returns 0 or the Win32 error of the first failure, after which some
+/// entries may be gone.
+///
+/// Removing each emptied directory is retried up to four times, after waits of 150 ms in all, while it fails with
+/// ERROR_DIR_NOT_EMPTY, since a deleted file that is still open elsewhere can linger until it is closed.
 DWORD removeTree(const std::wstring& dir) {
     std::wstring base = withSep(dir);
     WIN32_FIND_DATAW fd;
@@ -415,11 +437,12 @@ std::string win32EnvUtf8(const wchar_t* name) {
 // Path operations
 // ---------------------------------------------------------------------------
 
-// Follows a final link only when `i0` is not 0, and reports a failure as `stat` or `lstat` accordingly.
+// A failure is reported as `stat` when `i0` is not 0, and otherwise as `lstat`.
 FsRes opStat(const FsArgs& a) {
     const bool follow = a.i0 != 0;
     const char* sc = follow ? "stat" : "lstat";
     std::wstring p = widePath(a.s1);
+    // Without FILE_FLAG_BACKUP_SEMANTICS, CreateFileW does not open a directory.
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
     HANDLE h = ::CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) return winFail(::GetLastError(), sc, a.s1);
@@ -435,8 +458,7 @@ FsRes opAccess(const FsArgs& a) { return unsupported(a); }
 FsRes opChmod(const FsArgs& a) { return unsupported(a); }
 FsRes opChown(const FsArgs& a) { return unsupported(a); }
 
-// `i1` and `i2` are the access and modification times in whole seconds. Changes a link itself when `i0` is 0,
-// reporting a failure as `lutime`.
+// A failure is reported as `utime` when `i0` is not 0, and otherwise as `lutime`.
 FsRes opUtimes(const FsArgs& a) {
     const char* sc = a.i0 ? "utime" : "lutime";
     std::wstring p = widePath(a.s1);
@@ -451,7 +473,8 @@ FsRes opUtimes(const FsArgs& a) {
     return FsRes{};
 }
 
-// Replaces an existing `s2` (but not a directory, which Windows refuses with EACCES). A failure quotes `s2`.
+// Asks Windows to replace an existing `s2`. Windows can refuse, as it does with EACCES when `s2` is another
+// directory, even an empty one. A failure quotes `s2`.
 FsRes opRename(const FsArgs& a) {
     std::wstring from = widePath(a.s1);
     std::wstring to = widePath(a.s2);
@@ -460,8 +483,7 @@ FsRes opRename(const FsArgs& a) {
     return FsRes{};
 }
 
-// Succeeds with the absolute path, with every link resolved, as a `Str`, without the "\\?\" prefix the system
-// gives it ("\\?\UNC\" becomes "\\").
+// The result is without the "\\?\" prefix the system gives it ("\\?\UNC\" becomes "\\").
 FsRes opRealpath(const FsArgs& a) {
     std::wstring p = widePath(a.s1);
     HANDLE h = ::CreateFileW(p.c_str(), 0, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -488,13 +510,13 @@ FsRes opRealpath(const FsArgs& a) {
 
 FsRes opCopyFile(const FsArgs& a) { return unsupported(a); }
 
-// Appends the bytes `s2` to `s1`, creating it if needed. A failing write is reported as `write`.
+// The file is opened with append access and no other write access, which is what puts each write at its end. A failing
+// write or close is reported as `write`.
 FsRes opAppendFile(const FsArgs& a) {
     return writeWhole(a, FILE_APPEND_DATA | SYNCHRONIZE, OPEN_ALWAYS, false, "write");
 }
 
-// Succeeds with the whole contents of `s1` as `Bytes`. A failing read or close is reported as `read`, and so is
-// EISDIR for a directory.
+// A failing read or close is reported as `read`, and so is EISDIR for a directory.
 FsRes opReadFile(const FsArgs& a) {
     std::wstring p = widePath(a.s1);
     HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
@@ -521,16 +543,19 @@ FsRes opReadFile(const FsArgs& a) {
     return r;
 }
 
-// Replaces the contents of `s1` with the bytes `s2`, creating it if needed. The file is truncated rather than
-// recreated, so it keeps its identity and attributes, as with POSIX O_TRUNC.
+// The file is truncated rather than recreated, so an existing file keeps its identity, and attributes such as hidden,
+// as with POSIX O_TRUNC. A failing write or close is reported as `write`.
 FsRes opWriteFile(const FsArgs& a) {
     return writeWhole(a, GENERIC_WRITE, OPEN_ALWAYS, true, "write");
 }
 
 FsRes opTruncate(const FsArgs& a) { return unsupported(a); }
 
-// Removes `s1` without following a final link. A directory is removed with its contents when `i0` is not 0,
-// and otherwise fails with node's code `ERR_FS_EISDIR` rather than an errno. Failures are reported as `rm`.
+// A failure with an errno, or with EIO for an error that has none, is reported as `rm`. The attributes are read from
+// `s1` as given, but the check for a link and the removal use `s1` without its trailing separators, except the one of a
+// drive root. When `s1` has a trailing separator, or the check cannot read the entry, a directory link may be taken for
+// the directory it leads to, and the removal, when `i0` is not 0, then goes through the link and removes the target's
+// contents.
 FsRes opRemove(const FsArgs& a) {
     std::wstring raw = toWide(a.s1);
     if (raw.empty()) return FsRes::fail(ENOENT, "rm", a.s1);
@@ -555,9 +580,8 @@ FsRes opRemove(const FsArgs& a) {
     return FsRes{};
 }
 
-// Succeeds with the entries of directory `s1`, other than . and .., as `Dir` pairs of name and entity code,
-// sorted by name in UTF-8 byte order. A link is reported as Symlink, not as its target. A path that exists but
-// is not a directory fails with ENOTDIR.
+// Anything that is neither a link nor a directory is reported as File. If the listing cannot start, an `s1` whose
+// attributes can be read and do not show a directory gives ENOTDIR.
 FsRes opListDirectory(const FsArgs& a) {
     std::wstring raw = toWide(a.s1);
     if (raw.empty()) return FsRes::fail(ENOENT, "scandir", a.s1);
@@ -571,7 +595,7 @@ FsRes opListDirectory(const FsArgs& a) {
         DWORD attrs = ::GetFileAttributesW(longPath(raw).c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
             return FsRes::fail(ENOTDIR, "scandir", a.s1);
-        if (attrs != INVALID_FILE_ATTRIBUTES && code == ERROR_FILE_NOT_FOUND) return r;   // an empty root
+        if (attrs != INVALID_FILE_ATTRIBUTES && code == ERROR_FILE_NOT_FOUND) return r;   // as for an empty root
         return winFail(code, "scandir", a.s1);
     }
     DWORD code = 0;
@@ -591,8 +615,6 @@ FsRes opListDirectory(const FsArgs& a) {
     return r;
 }
 
-// Creates directory `s1`, with any missing ancestors when `i0` is not 0, in which case an existing directory
-// is not an error.
 FsRes opMakeDirectory(const FsArgs& a) {
     std::wstring raw = toWide(a.s1);
     if (raw.empty()) return FsRes::fail(ENOENT, "mkdir", a.s1);
@@ -613,8 +635,6 @@ FsRes opUnlink(const FsArgs& a) { return unsupported(a); }
 // File handles
 // ---------------------------------------------------------------------------
 
-// Opens `s1` with node flag string `s2` (one of r, r+, w, wx, w+, wx+; any other fails with EINVAL), and
-// succeeds with a CRT fd for it as an `Int`.
 FsRes opOpen(const FsArgs& a) {
     const std::string& f = a.s2;
     DWORD access, disposition;
@@ -646,7 +666,6 @@ FsRes opOpen(const FsArgs& a) {
     return r;
 }
 
-// Closes CRT fd `i0`, and with it its OS handle.
 FsRes opClose(const FsArgs& a) {
     if (::_close(static_cast<int>(a.i0)) != 0) return FsRes::fail(errno, "close");
     return FsRes{};
@@ -658,8 +677,8 @@ FsRes opFchown(const FsArgs& a) { return unsupported(a); }
 FsRes opFutimes(const FsArgs& a) { return unsupported(a); }
 FsRes opReadFromOffset(const FsArgs& a) { return unsupported(a); }
 
-// Writes all of the bytes `s2` to fd `i0` at offset `i1`, leaving the file pointer where it was (it is saved
-// and restored around the write), or at the file pointer, advancing it, when `i1` is negative (node's -1).
+// A write at an offset moves the file pointer, so it is saved before and restored after. The three steps are not
+// atomic: another operation on the same fd in between can use the moved pointer, or have its own advance undone.
 FsRes opWriteFromOffset(const FsArgs& a) {
     HANDLE h = handleOfFd(a.i0);
     if (h == INVALID_HANDLE_VALUE) return FsRes::fail(EBADF, "write");
@@ -675,8 +694,8 @@ FsRes opWriteFromOffset(const FsArgs& a) {
 
 FsRes opFtruncate(const FsArgs& a) { return unsupported(a); }
 
-// Flushes the data and metadata of fd `i0` to storage. A handle opened only for reading has nothing to flush,
-// and succeeds, as POSIX fsync does, although FlushFileBuffers refuses it with ERROR_ACCESS_DENIED.
+// ERROR_ACCESS_DENIED counts as success: FlushFileBuffers gives it for a handle opened only for reading, which has
+// nothing to flush and for which POSIX fsync succeeds.
 FsRes opFsync(const FsArgs& a) {
     HANDLE h = handleOfFd(a.i0);
     if (h == INVALID_HANDLE_VALUE) return FsRes::fail(EBADF, "fsync");

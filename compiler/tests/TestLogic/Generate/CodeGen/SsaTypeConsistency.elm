@@ -1,7 +1,7 @@
 module TestLogic.Generate.CodeGen.SsaTypeConsistency exposing (expectSsaTypeConsistency)
 
-{-| Checks that generated MLIR never gives one SSA name two different types
-within a function.
+{-| Checks that generated MLIR does not define an SSA name at one type where the
+same name is already in scope at another.
 
 An SSA value is a named value that is defined once and then read by name; in
 MLIR each one has a single type. A value is defined either as a block argument
@@ -49,12 +49,13 @@ import TestLogic.TestPipeline exposing (runToMlir)
 
 
 {-| Returns an expectation that compiles `srcModule` to MLIR with
-`TestLogic.TestPipeline.runToMlir` and passes when no SSA name has two types
-within one `func.func`.
+`TestLogic.TestPipeline.runToMlir` and passes when no top-level
+`func.func` defines an SSA name at a type other than that of a definition still in
+scope.
 
-It fails if compilation fails. When there are violations, the failure shows
-the first, as `TestLogic.Generate.CodeGen.Invariants.violationsToExpectation`
-describes.
+It fails if compilation fails. When there are violations, the failure lists
+them, at most one for each function, as
+`TestLogic.Generate.CodeGen.Invariants.violationsToExpectation` describes.
 
 -}
 expectSsaTypeConsistency : Src.Module -> Expectation
@@ -76,7 +77,7 @@ type alias TypeEnvResult =
 
 
 {-| Returns one violation for each top-level `func.func` of `mlirModule` in
-which some SSA name is defined with two different types.
+which some SSA name is defined with a type other than that of a definition in scope.
 -}
 checkSsaTypeConsistency : MlirModule -> List Violation
 checkSsaTypeConsistency mlirModule =
@@ -110,9 +111,9 @@ checkFunction funcOp =
 
 
 {-| Walks the regions of `op` from an empty scope and returns the first name
-defined with a type other than that of a definition in scope, or `Ok` with the
-last scope walked. `op`'s own results are not included. `funcName` is used
-only in the violation's message.
+defined with a type other than that of a definition in scope, or `Ok` with an
+empty scope when there is none. `op`'s own results are not included.
+`funcName` is used only in the violation's message.
 -}
 buildTypeEnvWithConflictCheck : String -> MlirOp -> TypeEnvResult
 buildTypeEnvWithConflictCheck funcName op =

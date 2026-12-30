@@ -22,6 +22,9 @@ main =
         )
 
 
+{-| Runs the wrapper that the command line `args` name. Any other arguments print a usage line and
+exit with a failure status.
+-}
 run : List String -> Task Never ()
 run args =
     case args of

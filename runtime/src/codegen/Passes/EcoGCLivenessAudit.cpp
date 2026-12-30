@@ -1,9 +1,10 @@
 //===- EcoGCLivenessAudit.cpp - Post-EcoGCPrepare purity audit pass -------===//
 //
-// The pipeline runs this pass directly after EcoGCPrepare, with no pass
-// between, so an `eco.call` still carrying `eco.cse_safe` here means
-// EcoGCPrepare failed to strip it. No other pass has run yet to add it back.
-// The pass checks nothing about liveness, despite its name.
+// EcoGCPrepare is meant to strip the attribute `eco.cse_safe` from every `eco.call`. A call that carries it reports
+// no memory effects, so an attribute left behind would let a later pass merge or erase the call with no sign that
+// anything was wrong. In a build with `ECO_LOWERING_VALIDATION`, this pass reports such an attribute as an error; in
+// other builds it does nothing. When it runs directly after EcoGCPrepare, no pass between them can have added the
+// attribute, so an error means that EcoGCPrepare did not strip it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,10 +20,7 @@ using namespace mlir;
 
 namespace {
 
-/**
- * The per-function pass that reports each `eco.call` still carrying
- * `eco.cse_safe` as an error and then fails.
- */
+/// The pass that `createEcoGCLivenessAuditPass` creates. It changes no IR.
 struct EcoGCLivenessAuditPass
     : public PassWrapper<EcoGCLivenessAuditPass, OperationPass<func::FuncOp>> {
 
@@ -34,8 +32,8 @@ struct EcoGCLivenessAuditPass
                "purity attr (debug-only)";
     }
 
-    // Skips external functions. Without `ECO_LOWERING_VALIDATION` it returns
-    // at once.
+    /// With `ECO_LOWERING_VALIDATION`, reports an error at each offending call in the function, those in nested regions
+    /// included, before it fails.
     void runOnOperation() override {
 #ifndef ECO_LOWERING_VALIDATION
         return;

@@ -1,11 +1,17 @@
 module TestHtmlQueryTest exposing (main)
 
-{-| `Test.Html.Query` over every kind of node and fact, through the kernel
-`Elm.Kernel.HtmlAsJson.toJson` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5): text, elements with attributes, styles and properties, `class`
-joining, a namespaced (svg) node, `Html.map`, `Html.Lazy.lazy` and
-`Html.Keyed`. The failing queries print the whole tree as `Test.Html` renders
-it, so the facts and children the kernel hands over are compared line by line.
+{-| `Test.Html.Query` reads an `Html` value through the kernel `Elm.Kernel.HtmlAsJson.toJson`. If
+the kernel lost or misplaced a child, an attribute or a style, queries would give wrong answers
+without any error.
+
+The queries run over one tree, `view`, which holds text, attributes, styles, properties, repeated
+`class` values that must be joined, svg nodes with a namespace, and nodes made by `Html.map`,
+`Html.Lazy.lazy` and `Html.Keyed`. Some queries fail on purpose. Their messages print the whole tree
+as `Test.Html` renders it, so the facts and children that rendering shows are compared line by line.
+An Int property is not among them: `Test.Html` cannot select by one, and the failure of
+`int property` is that of an invalid selector. The last test checks the error for a node that has
+both a `class` attribute and a `className` property.
+
 -}
 
 -- CHECK: query / classes joined: ["pass"]
@@ -45,21 +51,33 @@ import TestRunnerHelp
 import VirtualDom
 
 
+{-| The messages of `view`. No test simulates an event.
+-}
 type Msg
     = Click
     | Wrap Msg
 
 
+{-| The XML namespace of svg elements.
+-}
 svgNs : String
 svgNs =
     "http://www.w3.org/2000/svg"
 
 
+{-| Returns a `span` with the id `item-n`. `view` calls it through `Html.Lazy.lazy`.
+-}
 viewItem : Int -> Html Msg
 viewItem n =
     span [ id ("item-" ++ String.fromInt n) ] [ text ("item " ++ String.fromInt n) ]
 
 
+{-| The tree under test.
+
+The outer `div` has two `class` properties and the button two `class` attributes, and each pair must
+be joined. The last `div` sets `color` twice, and the later value must win.
+
+-}
 view : Html Msg
 view =
     div [ class "a", class "b", id "main", style "color" "red", style "margin" "0", attribute "data-x" "1" ]
@@ -73,11 +91,16 @@ view =
         ]
 
 
+{-| The root of `view`, as a query.
+-}
 query : Query.Single Msg
 query =
     Query.fromHtml view
 
 
+{-| The query tests. The five whose names are `int property`, `class vs className` or end in `fails`
+fail on purpose.
+-}
 suite : Test
 suite =
     describe "query"

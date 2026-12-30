@@ -1,10 +1,16 @@
 module TestHtmlSelectorTest exposing (main)
 
-{-| `Test.Html.Selector.attribute` over every kind of fact, through the kernel
-`Elm.Kernel.HtmlAsJson.attributeToJson` (plans/eco-0.3.0-elm-explorations-05-test-kernels.md,
-step 5): attributes, `class` attributes, properties (string, `className`,
-bool, a non-string, non-bool value), styles, a namespaced attribute and an
-event (both of which `Test.Html` treats as invalid selectors).
+{-| `Test.Html.Selector.attribute` turns an attribute into a selector by reading it through the
+kernel `Elm.Kernel.HtmlAsJson.attributeToJson`. The tests are meant to check this for each kind of
+fact: an attribute, a `class` attribute, a `className` property, String, Bool and Int properties, a
+style, a namespaced attribute and an event. `Test.Html` treats the Int property, the namespaced
+attribute and the event as invalid selectors.
+
+As written, the tests do not reach that comparison. The input in `view` has both a `class` attribute
+and a `className` property, which `Query.fromHtml` refuses, so each test fails with that one message
+whatever its selector is. What the program does establish is that the kernel accepts each of these
+facts without a crash, since the selectors are built first, and that the message is reported.
+
 -}
 
 -- CHECK: selector / attribute: ["fail: <U+25BC> Query.fromHtml\n\n    Found the `class` attribute and the `className` property used in the same HTML node. This would result in unspecified behaviour, and elm-test wouldn't be able to reliably query for classnames. Please only use one of the two. reason Custom"]
@@ -31,10 +37,15 @@ import TestRunnerHelp
 import VirtualDom
 
 
+{-| The message of the click handler in `view`.
+-}
 type Msg
     = Click
 
 
+{-| A tree with one input that carries a fact of each kind, including the `class` attribute and the
+`className` property that `Test.Html` refuses together.
+-}
 view : Html Msg
 view =
     div []
@@ -54,11 +65,15 @@ view =
         ]
 
 
+{-| Returns the body of a test that looks for `selector` on the input of `view`.
+-}
 has : Selector.Selector -> () -> Expect.Expectation
 has selector _ =
     Query.fromHtml view |> Query.find [ Selector.tag "input" ] |> Query.has [ selector ]
 
 
+{-| One test for each kind of fact, and one, `wrong value`, whose selector does not match the input.
+-}
 suite : Test
 suite =
     describe "selector"

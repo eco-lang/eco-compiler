@@ -5,10 +5,12 @@ module Compiler.Monomorphize.TypeSubst exposing
     , buildSchemeInfo, refreshSchemeInfo
     , applySubstFiltered
     , refreshConstraints
+    , collectMVarIds
     )
 
-{-| Monomorphization needs, at every use of a polymorphic value, the concrete
-type it is used at, and this module is the type algebra that works it out.
+{-| The substitution engine, one of the two monomorphizers, needs the concrete
+type a polymorphic value is used at, and this module is the type algebra it
+works that out with.
 
 Two kinds of type meet here. A _canonical type_ (`Can.Type MVarId`) is a type
 as the source declares it, with type variables. A _MonoType_ is a type as one
@@ -23,26 +25,27 @@ _Unification_ (`unify`, `unifyExtend`, `unifyArgsOnly`,
 `unifyCallSiteDirect`, `unifyCallSiteDirectWithExpected`) walks a canonical type
 and a MonoType side by side and records what each variable must be. It is
 lenient: there is no failure result, and a pair of shapes it does not recognise
-adds nothing; where argument or element lists differ in length, the common
-prefix is unified and the surplus ignored. A
-binding of a canonical type variable is skipped when the type contains a
-variable whose chain of variable-to-variable bindings leads back to the bound
-variable; containment through a variable bound to a non-variable type is not
-detected. Bindings made while re-unifying an old binding with a new type, and
-record extension bindings, are not checked. When a variable
-that is already bound meets a new type, the old and the new types are unified
-with each other and then the new type is stored, unless that binding is
-cyclic.
+adds nothing. A binding of a canonical type variable is skipped when the type
+contains a variable whose chain of variable-to-variable bindings ends at the
+bound variable; containment through a variable bound to a non-variable type is
+not detected. Bindings made while re-unifying an old binding with a new type, and
+record extension bindings, are not checked.
+
+What happens to a variable that is already bound depends on where it is met. For
+a type variable of the canonical type, the old and the new types are unified with
+each other and then the new type is stored, unless that binding is cyclic. For a
+record extension variable, and for an `MVar` met in a MonoType, a new binding
+replaces the old one and the two are not unified.
 
 _Application_ (`applySubstPure`, `applySubstPureRO`, `applySubstFiltered`)
-turns a canonical type into a MonoType by replacing each bound variable. Each
-arrow becomes a one-argument `MFunction`, so `a -> b -> c` becomes a function
-returning a function, never a two-argument one. The `elm/core` types `Int`,
-`Float`, `Bool`, `Char` and `String` become the primitive MonoTypes and `List`
-becomes `MList`. A variable with no binding stays an `MVar`. In particular an
-open number variable is not defaulted to `Int` here; that happens later, in
-`Compiler.Monomorphize.Prune`. Application reads the `MVarEnv` and never
-changes it.
+turns a canonical type into a MonoType under a substitution. Each arrow becomes
+a one-argument `MFunction`, so `a -> b -> c` becomes a function returning a
+function, never a two-argument one. The `elm/core` types `Int`, `Float`, `Bool`,
+`Char` and `String` become the primitive MonoTypes and `List` becomes `MList`. A
+type variable with no binding stays an `MVar`; a record extension variable with
+none is dropped. An open number variable is not defaulted to `Int` here; that
+happens later, in `Compiler.Monomorphize.Prune`. Application reads the `MVarEnv`
+and never changes it.
 
 One rule about constraints runs through unification. Each `MVar` carries a
 stamp, `CNumber` for a variable known to be a number and `CEcoValue` for any
@@ -56,12 +59,13 @@ before the taint still say `CEcoValue`; such a copy has a _stale stamp_, and
 meeting a number `MVar` is bound to it but not recorded as a number.
 
 A _scheme_ (`State.SchemeInfo`) is a callee's type prepared for unification at
-a call site. `buildSchemeInfo` and `refreshSchemeInfo` give every variable of it
-a fresh id, so bindings made at one call site do not reach another.
+a call site. `buildSchemeInfo` and `refreshSchemeInfo` give its type variables
+fresh ids, so bindings made at one call site do not reach another.
 
 
 # Substitution
 
+@docs collectMVarIds
 @docs applySubstPure, applySubstPureRO
 
 
@@ -312,9 +316,9 @@ findRootVarHelp env visited mvarId subst =
 
 {-| Returns `ty` with each `MVar` that is not its own root replaced by the root
 variable of its chain (`findRootVar`), stamped from the `MVarEnv`; a variable that
-is its own root keeps its stamp. A variable bound to a type other
-than a variable is left as it is; this replaces variables only by variables.
-Also returns the substitution with its chains shortened.
+is its own root keeps its stamp. A variable bound to a type other than a variable
+is left as it is; this replaces variables only by variables. Also returns the
+substitution with its chains shortened.
 -}
 normalizeMonoType : MVarEnv -> Substitution -> Mono.MonoType -> ( Mono.MonoType, Substitution, MVarEnv )
 normalizeMonoType env subst ty =
@@ -430,9 +434,9 @@ insertBinding env mvarId ty subst =
     ( Dict.insert (Id.toComparable mvarId) normalizedTy subst1, env1 )
 
 
-{-| Returns the substitution that makes `canType` match `monoType`, starting from
-an empty one, together with the `MVarEnv` with any number taints added.
-Mismatched shapes contribute nothing rather than failing.
+{-| Returns the bindings found by walking `canType` and `monoType` side by side,
+starting from an empty substitution, together with the `MVarEnv` with any number
+taints added. Types that do not match are not reported.
 -}
 unify : MVarEnv -> Can.Type MVarId -> Mono.MonoType -> ( Substitution, MVarEnv )
 unify env canType monoType =
@@ -446,9 +450,9 @@ unifyExtend env canType monoType baseSubst =
     unifyHelp env canType monoType baseSubst
 
 
-{-| Extends `subst` so that `canType` matches `monoType`, as `unify` describes.
+{-| Extends `subst` by walking `canType` and `monoType`, as `unify` describes.
 
-For a variable already bound, the old binding and `monoType` are unified with
+For a type variable already bound, the old binding and `monoType` are unified with
 each other (`unifyMonoMono`) and then `monoType` replaces the old binding,
 unless that binding would be cyclic, in which case the old binding stays. For
 an unbound number variable meeting a `CEcoValue` variable, the `CEcoValue`
@@ -591,9 +595,13 @@ unifyHelp env canType monoType subst =
             ( subst, env )
 
 
-{-| Extends `subst` so that MonoTypes `m1` and `m2` agree, binding the variables
-either one contains. This is how a variable that is re-bound passes what it
-learns on to the variables in its old binding.
+{-| Extends `subst` by walking MonoTypes `m1` and `m2` side by side and binding the
+variables either one contains to what the other has in the same place. This is
+how a variable that is re-bound passes what it learns on to the variables in its
+old binding.
+
+A variable bound here loses any binding it had before; the two bindings are not
+unified, and there is no occurs check.
 
 When two variables meet and one is a number and the other is not, the other is
 bound toward the number variable and tainted as a number, whichever side it is
@@ -674,7 +682,8 @@ unifyMonoMono env m1 m2 subst =
 {-| Extends `subst` by unifying the first argument type of `canFuncType` with the
 first of `argTypes`, the second with the second, and so on, ignoring the result
 type. It stops at the first position where `canFuncType` is no longer an arrow,
-so surplus arguments are ignored.
+and ignores the arguments from there on. An alias of a function type is not looked
+through.
 -}
 unifyArgsOnly : MVarEnv -> Can.Type MVarId -> List Mono.MonoType -> Substitution -> ( Substitution, MVarEnv )
 unifyArgsOnly env canFuncType argTypes subst =
@@ -710,9 +719,10 @@ extractParamTypes monoType =
             []
 
 
-{-| Returns `monoType` with every bound variable replaced by its binding, itself
-resolved in turn. An unbound variable, including an open number variable, is
-kept. Where nothing changes the input itself is returned.
+{-| Returns `monoType` with its bound variables replaced by their bindings,
+themselves resolved in turn. An unbound variable, including an open number
+variable, is kept, and so is a variable met again inside its own binding. Where
+no bound variable is met the input itself is returned.
 -}
 resolveMonoVars : Substitution -> Mono.MonoType -> Mono.MonoType
 resolveMonoVars subst monoType =
@@ -835,7 +845,8 @@ hash-consing.
 Each arrow becomes a one-argument function, so `a -> b -> c` becomes a function
 from `a` returning a function from `b`, not a two-argument function. A bound
 variable becomes its binding with the variables in it resolved; an unbound one
-stays an `MVar` stamped from `env`.
+stays an `MVar` stamped from `env`. A record's extension variable adds the fields
+of its binding when it is bound directly to a record, and nothing otherwise.
 
 -}
 applySubstPure : MVarEnv -> Substitution -> Can.Type MVarId -> Mono.MonoType
@@ -846,10 +857,10 @@ applySubstPure env subst canType =
 {-| Returns the same type as `applySubstPure`, sharing structure with the
 hash-cons table `intern` without adding to it.
 
-Each type built that is already in the table is replaced by the object there,
-and one that is not is kept as built and not registered. So the table is never
-changed and the caller has none to thread back. Passing `Intern.disabled` means
-no sharing.
+A type found in the table is replaced by the object there, and one that is not is
+kept as built and not registered. The resolved binding of a variable is not looked
+up. The table is never changed, so the caller has none to thread back. Passing
+`Intern.disabled` means no sharing.
 
 -}
 applySubstPureRO : Intern -> MVarEnv -> Substitution -> Can.Type MVarId -> Mono.MonoType
@@ -861,11 +872,12 @@ applySubstPureRO intern env subst canType =
 describes, offering every list, tuple, record, custom type and function it
 builds to `Intern.hashCons`, and returns the table after.
 
-Children are offered before their parent. The exception is a bound variable,
-whose resolved binding is returned without being offered.
+Children built here are offered before their parent. The resolved binding of a
+variable is returned without being offered.
 
 A record's extension variable contributes the fields of its binding only when it
-is bound directly to a record; otherwise only the record's own fields remain. A
+is bound directly to a record; otherwise only the record's own fields remain.
+The variables in the contributed fields are not resolved. A
 `Holey` alias is applied by binding each of its parameter ids to its applied
 argument and applying that to the body. The parameter ids are bound in order
 into one substitution, so parameters sharing an id resolve to the last argument.
@@ -1017,13 +1029,13 @@ applySubstListI env subst types intern =
             ( head :: tail, intern2 )
 
 
-{-| Returns the MonoType `canType` becomes under `subst`, as `applySubstPureI`
-describes, after dropping from a substitution of more than eight bindings every
-binding not reachable from the variables of `canType`.
+{-| Returns the MonoType `canType` becomes under `subst`, as `applySubstPure`
+describes, sharing structure with the hash-cons table `intern`, and the table to
+carry on with.
 
-Reachable means a variable of `canType`, or a variable in the binding of a
-reachable one. Bindings of variables from other schemes that share the
-substitution are therefore not consulted.
+A substitution of more than eight bindings is first cut down to the bindings
+reachable from `canType`: those of its own variables, and those of the variables
+in a reachable binding.
 
 -}
 applySubstFiltered :
@@ -1170,8 +1182,8 @@ applySubstLambdaChainI env subst argsAcc to intern =
                 argsAcc
 
 
-{-| Builds the scheme for `canType`, with every variable replaced by a fresh one
-from the `MVarEnv`, so its ids are shared with no existing substitution.
+{-| Builds the scheme for `canType`, with its type variables replaced by fresh ones
+from the `MVarEnv`, so that existing bindings of the old ones do not apply to it.
 
 Each fresh variable is a number exactly when the one it replaces is. The
 argument types are the arguments down the arrow chain, looking through `Filled`
@@ -1326,7 +1338,7 @@ buildSchemeRenaming env varIds =
 
 {-| Returns `canType` with each variable renamed by `renameMap`, including record
 extension variables and alias parameters. A variable the map lacks is kept.
-Arrow ids are copied unchanged.
+Arrow ids are copied unchanged, so the renamed type shares them with the original.
 -}
 renameMVarIdsInCanType :
     Dict.Dict Int MVarId
@@ -1347,9 +1359,6 @@ renameMVarIdsInCanType renameMap canType =
                     canType
 
         Can.TLambda aid from to ->
-            -- The arrow id is copied, so the original and the renamed copy
-            -- share it; a consumer keying on arrow ids would see all uses of a
-            -- scheme as one arrow.
             Can.TLambda aid
                 (renameMVarIdsInCanType renameMap from)
                 (renameMVarIdsInCanType renameMap to)
@@ -1522,8 +1531,9 @@ number taints added.
 
 Arguments are paired by position; those beyond the scheme's arity are ignored.
 Every argument type of the function MonoType, supplied or not, is the scheme's
-argument type under the final substitution, not the supplied type. Types are
-shared with the hash-cons table `intern` as `applySubstPureRO` describes.
+argument type under the final substitution, not the supplied type. Argument and
+result types are shared with the hash-cons table `intern` as `applySubstPureRO`
+describes.
 
 -}
 unifyCallSiteDirect :
@@ -1545,7 +1555,7 @@ The part of the scheme a call leaves unapplied, its residual, is the arrow chain
 of the argument types not supplied ending in the scheme's result type. That
 residual is unified with the expected result type under the substitution so far.
 This lets what the context knows about the result reach the scheme's
-variables: for example that `List.map swap` here returns `List ( Int, Int )`
+variables: for example, that `List.map swap pairs` returns `List ( Int, Int )`
 fixes the type `swap` is used at.
 
 When the call supplies more arguments than the scheme takes, the surplus is

@@ -1,6 +1,66 @@
-/**
- * Property-based tests for BytesOps.hpp.
- */
+// `BytesOps` is a library of operations on Elm's `Bytes` that only tests call, so running Elm programs would not reveal
+// a fault in one of them. These tests check most of its functions, mainly by round trips and against a C++ vector of
+// the same bytes.
+//
+// Each test is a rapidcheck property. Every run of the property starts with `initAllocator`, which gives an empty
+// heap with the region nursery. The configuration is the default one, except for the minor-collection settings that
+// `ECO_TEST_MINOR_THREADS` changes if it is set to 0 or more. The input is normally a `std::vector<u8>` of random
+// length, 0 included, that `fromVector` or `fromData` turns into a Bytes value. `alloc::resolveBytesOrNull` turns the
+// result into the address that the operations take, which is null for the empty Bytes. Some properties return early,
+// and so pass, for input that is too short, and a few have fixed input, so that every run is the same.
+//
+// The generators depend on rapidcheck's size parameter, which grows no larger than the test runner's `--max-size`, 50
+// by default. At size s:
+//
+// - A vector or string has at most s elements.
+//
+// - A random byte has only about s percent of its 8 bits, the low ones, up to all 8 at size 100. At size 50 it is at
+//   most 15.
+//
+// - `rc::gen::inRange` draws from about the first s percent of its range, up to all of it at size 100. At size 50 it
+//   reaches only halfway.
+//
+// So a default run covers less than the generators' bounds suggest. The comments on the tests give those bounds.
+//
+// Apart from the three tests of a collection, no test roots anything. One that keeps an address or an `HPointer` across
+// an allocation relies on allocations this small, in a new heap, not starting a collection.
+//
+// Where a test expects a decoder to give `Just`, it reads the result as a `Custom` and recognises `Just` by its
+// constructor index, 0. If the decoder returned `Nothing` instead, the test would read through a null pointer rather
+// than fail an assertion. Each test opens a `G1SyntheticHeapScope`, which turns off, in builds with heap validation,
+// the check that no Int, Float or Char is boxed where it should be raw.
+//
+// The tests establish:
+//
+// - The empty Bytes has length 0, and nine ways to make it give an embedded constant.
+// - `fromData` and `fromVector`, read back with `toVector`, keep the bytes, and `length` gives their number.
+// - `getAt` gives the byte at an index in range, and -1 for three indexes outside it.
+// - `slice` gives the bytes of a range within the value, and stops at the end for an end index beyond it.
+// - Unsigned integers of 8, 16 and 32 bits, signed ones of 8 and 16 bits, and 32-bit and 64-bit floats survive
+//   encoding and decoding, in both byte orders.
+// - `append` joins two values, and gives the bytes of the other when one is empty.
+// - `equal` accepts a value and itself, answers the same in both directions, and refuses two values whose first bytes
+//   differ.
+// - `hash` is the same for two values with the same bytes.
+// - Base64 and hexadecimal survive a round trip, encode the empty Bytes as the empty String, and give `Nothing` for
+//   the malformed input tried.
+// - `toList` and `fromList` survive a round trip, and the empty Bytes gives the empty list.
+// - Printable ASCII survives `encodeUtf8` and `decodeUtf8`.
+// - A Bytes value, the result of `append` and a String from `toHex` keep their contents over one minor collection.
+//
+// Among what is not tested:
+//
+// - 32-bit signed integers, and decoding at an offset other than 0 or past the end.
+// - The layout of encoded numbers. A round trip cannot tell one byte order from the other.
+// - Negative slice bounds, and a start beyond the end.
+// - That `equal` accepts two separate objects with the same bytes, or that `hash` differs for different bytes.
+// - The text that `toBase64` and `toHex` produce, beyond the length of the latter.
+// - Base64 with a character outside the alphabet or a misplaced `=`.
+// - Text outside ASCII, and malformed UTF-8.
+// - `concat` of a list that is not empty, and `fromString`.
+// - Large values, whose bytes are in a separate body, unless `--max-size` is in the thousands. Nor, apart from
+//   `toVector`, slices as input.
+// - Major collections, and collections during an operation.
 
 #include "BytesOpsTest.hpp"
 #include "../../runtime/src/allocator/BytesOps.hpp"
@@ -18,6 +78,7 @@ using namespace Elm;
 // Empty Tests
 // ============================================================================
 
+/// Checks that `length` of `empty()` is 0. The input is fixed.
 static void test_empty_has_zero_length() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("empty ByteBuffer has zero length", []() {
         initAllocator();
@@ -29,8 +90,13 @@ static void test_empty_has_zero_length() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
-// HEAP_071 (plans/empty-bytes-embedded-constant.md): no producer makes an
-// 8-byte header-only ByteBuffer; empty Bytes is always the Empty constant.
+/// Checks that nine ways to make the empty Bytes each give an embedded constant. The input is fixed.
+///
+/// A Bytes object of length 0 must not be made. The nine are `empty`, `allocByteBuffer`, `allocByteBufferZero`,
+/// `allocByteBufferBlank`, `fromVector`, `concat` of the empty list, `slice` with equal bounds, `makeByteBufferSlice`
+/// of length 0 and `append` of two empty values. The test does not check that the constant is Empty rather than
+/// another, and it leaves out `fromData`, `fromList` and the decoders. It also checks that `allocByteBufferBlank`
+/// gives a null address and length 0, and that `equal` accepts two null addresses.
 static void test_empty_bytes_is_constant() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("every empty-Bytes producer returns the embedded constant", []() {
         initAllocator();
@@ -48,7 +114,7 @@ static void test_empty_bytes_is_constant() { G1SyntheticHeapScope g1Synthetic;
         RC_ASSERT(alloc::isConstant(BytesOps::slice(alloc::resolveBytesOrNull(buf), 2, 2)));
         RC_ASSERT(alloc::isConstant(alloc::makeByteBufferSlice(buf, 1, 0)));
 
-        // Appending two empties must not wrap a null object.
+        // `append` gets two null addresses here. It must not pass either to `wrap`.
         HPointer e = BytesOps::empty();
         RC_ASSERT(alloc::isConstant(BytesOps::append(alloc::resolveBytesOrNull(e),
                                                      alloc::resolveBytesOrNull(e))));
@@ -60,6 +126,7 @@ static void test_empty_bytes_is_constant() { G1SyntheticHeapScope g1Synthetic;
 // fromData/toVector Tests
 // ============================================================================
 
+/// Checks that `toVector` gives back the random bytes that `fromData` was given.
 static void test_fromData_preserves_bytes() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromData preserves all bytes", []() {
         initAllocator();
@@ -77,6 +144,7 @@ static void test_fromData_preserves_bytes() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `toVector` gives back the random bytes that `fromVector` was given.
 static void test_fromVector_preserves_bytes() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromVector preserves all bytes", []() {
         initAllocator();
@@ -98,6 +166,7 @@ static void test_fromVector_preserves_bytes() { G1SyntheticHeapScope g1Synthetic
 // Length Tests
 // ============================================================================
 
+/// Checks that `length` is the number of random bytes that the value was made from.
 static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length matches input size", []() {
         initAllocator();
@@ -117,6 +186,7 @@ static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
 // getAt Tests
 // ============================================================================
 
+/// Checks that `getAt` gives the byte at one random index within the value. Does nothing for empty data.
 static void test_getAt_returns_correct_byte() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("getAt returns correct byte", []() {
         initAllocator();
@@ -137,6 +207,7 @@ static void test_getAt_returns_correct_byte() { G1SyntheticHeapScope g1Synthetic
     });
 }
 
+/// Checks that `getAt` gives -1 at the length of the value, at 100 beyond it, and at -1. The data may be empty.
 static void test_getAt_out_of_bounds_returns_minus_one() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("getAt out of bounds returns -1", []() {
         initAllocator();
@@ -148,10 +219,8 @@ static void test_getAt_out_of_bounds_returns_minus_one() { G1SyntheticHeapScope 
         HPointer buf = BytesOps::fromVector(data);
         void* obj = Elm::alloc::resolveBytesOrNull(buf);
 
-        // Test past end
         RC_ASSERT(BytesOps::getAt(obj, static_cast<i64>(data.size())) == -1);
         RC_ASSERT(BytesOps::getAt(obj, static_cast<i64>(data.size()) + 100) == -1);
-        // Test negative
         RC_ASSERT(BytesOps::getAt(obj, -1) == -1);
     });
 }
@@ -160,6 +229,11 @@ static void test_getAt_out_of_bounds_returns_minus_one() { G1SyntheticHeapScope 
 // Slice Tests
 // ============================================================================
 
+/// Checks that `slice` gives the bytes from `start` up to `end`, for a random `start` below the length and a random
+/// `end` from `start` to the length.
+///
+/// The range may be empty. At a size of 50 or less it has at most 25 bytes, so the result is never a slice object,
+/// which takes at least 32. The test does not check which kind of result it gets. Does nothing for fewer than 2 bytes.
 static void test_slice_extracts_subbuffer() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice extracts correct subbuffer", []() {
         initAllocator();
@@ -185,6 +259,8 @@ static void test_slice_extracts_subbuffer() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `slice` from 0 to 10000 gives the whole value, which is right only while the data has at most 10000
+/// bytes. Only the end is out of bounds. The start never is.
 static void test_slice_clamps_to_bounds() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice clamps to bounds", []() {
         initAllocator();
@@ -196,7 +272,6 @@ static void test_slice_clamps_to_bounds() { G1SyntheticHeapScope g1Synthetic;
         HPointer buf = BytesOps::fromVector(data);
         void* obj = Elm::alloc::resolveBytesOrNull(buf);
 
-        // Slice with out-of-bounds indices should clamp
         HPointer result = BytesOps::slice(obj, 0, 10000);
         void* resultObj = Elm::alloc::resolveBytesOrNull(result);
 
@@ -208,6 +283,7 @@ static void test_slice_clamps_to_bounds() { G1SyntheticHeapScope g1Synthetic;
 // Integer Encoding/Decoding Tests
 // ============================================================================
 
+/// Checks that an integer from 0 to 255 survives encoding and decoding in 8 bits, for both values of `Endianness`.
 static void test_encode_decode_unsigned_int_8() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 8-bit roundtrips", []() {
         initAllocator();
@@ -221,7 +297,6 @@ static void test_encode_decode_unsigned_int_8() { G1SyntheticHeapScope g1Synthet
             HPointer decoded = BytesOps::decodeUnsignedInt(encObj, 0, BytesOps::Width::W8, endian);
             void* decObj = Elm::alloc::resolveBytesOrNull(decoded);
 
-            // Should be Just(val)
             Custom* custom = static_cast<Custom*>(decObj);
             RC_ASSERT(custom->ctor == 0);  // Just
             RC_ASSERT(custom->values[0].i == static_cast<i64>(val));
@@ -229,6 +304,7 @@ static void test_encode_decode_unsigned_int_8() { G1SyntheticHeapScope g1Synthet
     });
 }
 
+/// Checks that an integer from 0 to 65535 survives encoding and decoding in 16 bits, in each byte order.
 static void test_encode_decode_unsigned_int_16() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 16-bit roundtrips", []() {
         initAllocator();
@@ -249,6 +325,8 @@ static void test_encode_decode_unsigned_int_16() { G1SyntheticHeapScope g1Synthe
     });
 }
 
+/// Checks that an integer survives encoding and decoding in 32 bits, in each byte order. The upper bound of the range
+/// is exclusive, so 0xFFFFFFFF itself is never tried.
 static void test_encode_decode_unsigned_int_32() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode unsigned 32-bit roundtrips", []() {
         initAllocator();
@@ -269,6 +347,9 @@ static void test_encode_decode_unsigned_int_32() { G1SyntheticHeapScope g1Synthe
     });
 }
 
+/// Checks that an integer from -128 to 127 survives encoding and decoding in 8 bits, for both values of `Endianness`.
+///
+/// At a size of 50 or less, no value above 0 is generated, because the range is drawn from its lower end.
 static void test_encode_decode_signed_int_8() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode signed 8-bit roundtrips", []() {
         initAllocator();
@@ -289,6 +370,9 @@ static void test_encode_decode_signed_int_8() { G1SyntheticHeapScope g1Synthetic
     });
 }
 
+/// Checks that an integer from -32768 to 32767 survives encoding and decoding in 16 bits, in each byte order.
+///
+/// At a size of 50 or less, no value above 0 is generated, because the range is drawn from its lower end.
 static void test_encode_decode_signed_int_16() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode signed 16-bit roundtrips", []() {
         initAllocator();
@@ -313,11 +397,13 @@ static void test_encode_decode_signed_int_16() { G1SyntheticHeapScope g1Syntheti
 // Float Encoding/Decoding Tests
 // ============================================================================
 
+/// Checks that an integer from -1000 to 999 plus 0.5 survives encoding and decoding as a 32-bit float, in each byte
+/// order, to within 0.001. No infinity, NaN or value that loses precision is tried.
 static void test_encode_decode_float32() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode float32 roundtrips", []() {
         initAllocator();
 
-        // Generate an integer and convert to float to avoid RapidCheck double issues
+        // Each of these values is exact as a 32-bit float.
         i64 val_int = *rc::gen::inRange<i64>(-1000, 1000);
         f64 val = static_cast<f64>(val_int) + 0.5;
 
@@ -330,17 +416,17 @@ static void test_encode_decode_float32() { G1SyntheticHeapScope g1Synthetic;
 
             Custom* custom = static_cast<Custom*>(decObj);
             RC_ASSERT(custom->ctor == 0);  // Just
-            // Float32 has less precision, so allow tolerance
             RC_ASSERT(std::abs(custom->values[0].f - static_cast<float>(val)) < 1e-3);
         }
     });
 }
 
+/// Checks that an integer from -1000000 to 999999 plus 0.123456 survives encoding and decoding as a 64-bit float, in
+/// each byte order, exactly. No infinity or NaN is tried.
 static void test_encode_decode_float64() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encode/decode float64 roundtrips", []() {
         initAllocator();
 
-        // Generate an integer and convert to double
         i64 val_int = *rc::gen::inRange<i64>(-1000000, 1000000);
         f64 val = static_cast<f64>(val_int) + 0.123456;
 
@@ -362,6 +448,8 @@ static void test_encode_decode_float64() { G1SyntheticHeapScope g1Synthetic;
 // Append Tests
 // ============================================================================
 
+/// Checks that `append` of two random values gives the bytes of the first and then those of the second. Either may be
+/// empty.
 static void test_append_concatenates() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append concatenates two buffers", []() {
         initAllocator();
@@ -386,6 +474,8 @@ static void test_append_concatenates() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `append` of the empty Bytes and a random value gives the bytes of that value. It does not check
+/// whether the result is that value itself or a copy.
 static void test_append_empty_left() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
@@ -404,6 +494,8 @@ static void test_append_empty_left() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `append` of a random value and the empty Bytes gives the bytes of that value. It does not check
+/// whether the result is that value itself or a copy.
 static void test_append_empty_right() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty right returns left", []() {
         initAllocator();
@@ -426,6 +518,7 @@ static void test_append_empty_right() { G1SyntheticHeapScope g1Synthetic;
 // Equal Tests
 // ============================================================================
 
+/// Checks that `equal` accepts a random value and itself, given as the same address twice.
 static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
@@ -441,6 +534,8 @@ static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `equal` gives the same answer in both directions for two values made from the same bytes. It does not
+/// check that the answer is true.
 static void test_equal_symmetric() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is symmetric", []() {
         initAllocator();
@@ -460,6 +555,8 @@ static void test_equal_symmetric() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `equal` refuses two values that differ only in the first byte, which is inverted in one of them. Does
+/// nothing for empty data.
 static void test_equal_detects_different() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal detects different buffers", []() {
         initAllocator();
@@ -469,9 +566,8 @@ static void test_equal_detects_different() { G1SyntheticHeapScope g1Synthetic;
         );
         if (a.empty()) return;
 
-        // Create a different buffer
         std::vector<u8> b = a;
-        b[0] = ~b[0];  // Flip bits in first byte
+        b[0] = ~b[0];
 
         HPointer bufA = BytesOps::fromVector(a);
         HPointer bufB = BytesOps::fromVector(b);
@@ -485,6 +581,7 @@ static void test_equal_detects_different() { G1SyntheticHeapScope g1Synthetic;
 // Hash Tests
 // ============================================================================
 
+/// Checks that `hash` is the same for two values made from the same bytes.
 static void test_hash_consistent() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("hash is consistent for same data", []() {
         initAllocator();
@@ -508,6 +605,7 @@ static void test_hash_consistent() { G1SyntheticHeapScope g1Synthetic;
 // Base64 Tests
 // ============================================================================
 
+/// Checks that `fromBase64` gives back, in a `Just`, the bytes that `toBase64` encoded. Does nothing for empty data.
 static void test_base64_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toBase64/fromBase64 roundtrips", []() {
         initAllocator();
@@ -516,7 +614,6 @@ static void test_base64_roundtrip() { G1SyntheticHeapScope g1Synthetic;
             rc::gen::arbitrary<u8>()
         );
 
-        // Skip empty - empty ByteBuffer returns empty string constant
         if (data.empty()) return;
 
         HPointer buf = BytesOps::fromVector(data);
@@ -525,7 +622,6 @@ static void test_base64_roundtrip() { G1SyntheticHeapScope g1Synthetic;
         HPointer b64 = BytesOps::toBase64(Elm::alloc::resolveBytesOrNull(buf));
         HPointer decoded = BytesOps::fromBase64(Elm::alloc::resolveBytesOrNull(b64));
 
-        // fromBase64 returns Just(bytes)
         void* decodedObj = Elm::alloc::resolveBytesOrNull(decoded);
         Custom* custom = static_cast<Custom*>(decodedObj);
         RC_ASSERT(custom->ctor == 0);  // Just
@@ -535,6 +631,7 @@ static void test_base64_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `toBase64` of the empty Bytes is the empty String constant. The input is fixed.
 static void test_base64_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toBase64 of empty is empty string", []() {
         initAllocator();
@@ -544,24 +641,24 @@ static void test_base64_empty() { G1SyntheticHeapScope g1Synthetic;
 
         HPointer b64 = BytesOps::toBase64(Elm::alloc::resolveBytesOrNull(buf));
 
-        // Should be empty string constant
         RC_ASSERT(alloc::isConstant(b64));
         RC_ASSERT(Elm::alloc::isEmptyString(b64));
     });
 }
 
+/// Checks that `fromBase64` gives `Nothing` for `"abc"`, whose length is not a multiple of 4. The input is fixed.
+///
+/// `Nothing` and the empty String are the same constant, so `isEmptyString` is the test for it.
 static void test_base64_invalid_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromBase64 with invalid input returns Nothing", []() {
         initAllocator();
 
-        // Invalid base64: wrong length
-        std::u16string invalid = u"abc";  // Not multiple of 4
+        std::u16string invalid = u"abc";
         HPointer str = alloc::allocString(invalid);
 
         auto& alloc = Allocator::instance();
         HPointer result = BytesOps::fromBase64(Elm::alloc::resolveBytesOrNull(str));
 
-        // Should be Nothing
         RC_ASSERT(alloc::isConstant(result));
         RC_ASSERT(Elm::alloc::isEmptyString(result));
     });
@@ -571,6 +668,7 @@ static void test_base64_invalid_returns_nothing() { G1SyntheticHeapScope g1Synth
 // Hex Tests
 // ============================================================================
 
+/// Checks that `fromHex` gives back, in a `Just`, the bytes that `toHex` encoded. Does nothing for empty data.
 static void test_hex_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex/fromHex roundtrips", []() {
         initAllocator();
@@ -579,7 +677,6 @@ static void test_hex_roundtrip() { G1SyntheticHeapScope g1Synthetic;
             rc::gen::arbitrary<u8>()
         );
 
-        // Skip empty - returns empty string constant
         if (data.empty()) return;
 
         HPointer buf = BytesOps::fromVector(data);
@@ -588,7 +685,6 @@ static void test_hex_roundtrip() { G1SyntheticHeapScope g1Synthetic;
         HPointer hex = BytesOps::toHex(Elm::alloc::resolveBytesOrNull(buf));
         HPointer decoded = BytesOps::fromHex(Elm::alloc::resolveBytesOrNull(hex));
 
-        // fromHex returns Just(bytes)
         void* decodedObj = Elm::alloc::resolveBytesOrNull(decoded);
         Custom* custom = static_cast<Custom*>(decodedObj);
         RC_ASSERT(custom->ctor == 0);  // Just
@@ -598,6 +694,7 @@ static void test_hex_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `toHex` of the empty Bytes is the empty String constant. The input is fixed.
 static void test_hex_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex of empty is empty string", []() {
         initAllocator();
@@ -607,12 +704,12 @@ static void test_hex_empty() { G1SyntheticHeapScope g1Synthetic;
 
         HPointer hex = BytesOps::toHex(Elm::alloc::resolveBytesOrNull(buf));
 
-        // Should be empty string constant
         RC_ASSERT(alloc::isConstant(hex));
         RC_ASSERT(Elm::alloc::isEmptyString(hex));
     });
 }
 
+/// Checks that the String from `toHex` has two units for each byte. Does nothing for empty data.
 static void test_hex_length_is_double() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toHex length is double input length", []() {
         initAllocator();
@@ -621,7 +718,6 @@ static void test_hex_length_is_double() { G1SyntheticHeapScope g1Synthetic;
             rc::gen::arbitrary<u8>()
         );
 
-        // Skip empty - returns empty string constant
         if (data.empty()) return;
 
         HPointer buf = BytesOps::fromVector(data);
@@ -634,28 +730,32 @@ static void test_hex_length_is_double() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `fromHex` gives `Nothing` for `"abcg"`, whose last unit is not a hexadecimal digit. The input is fixed.
+///
+/// `Nothing` and the empty String are the same constant, so `isEmptyString` is the test for it.
 static void test_hex_invalid_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromHex with invalid input returns Nothing", []() {
         initAllocator();
 
-        // Invalid hex: contains 'g'
         std::u16string invalid = u"abcg";
         HPointer str = alloc::allocString(invalid);
 
         auto& alloc = Allocator::instance();
         HPointer result = BytesOps::fromHex(Elm::alloc::resolveBytesOrNull(str));
 
-        // Should be Nothing
         RC_ASSERT(alloc::isConstant(result));
         RC_ASSERT(Elm::alloc::isEmptyString(result));
     });
 }
 
+/// Checks that `fromHex` gives `Nothing` for `"abc"`, which has an odd number of digits. The input is fixed.
+///
+/// `Nothing` and the empty String are the same constant, so `isEmptyString` is the test for it.
 static void test_hex_odd_length_returns_nothing() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromHex with odd length returns Nothing", []() {
         initAllocator();
 
-        std::u16string invalid = u"abc";  // Odd length
+        std::u16string invalid = u"abc";
         HPointer str = alloc::allocString(invalid);
 
         auto& alloc = Allocator::instance();
@@ -670,6 +770,7 @@ static void test_hex_odd_length_returns_nothing() { G1SyntheticHeapScope g1Synth
 // toList/fromList Tests
 // ============================================================================
 
+/// Checks that `fromList` gives back the bytes that `toList` made into a list. The list itself is not examined.
 static void test_toList_fromList_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toList/fromList roundtrips", []() {
         initAllocator();
@@ -688,6 +789,7 @@ static void test_toList_fromList_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `toList` of the empty Bytes is the empty list. The input is fixed.
 static void test_toList_empty() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toList of empty is empty list", []() {
         initAllocator();
@@ -705,16 +807,18 @@ static void test_toList_empty() { G1SyntheticHeapScope g1Synthetic;
 // UTF-8 Encoding/Decoding Tests
 // ============================================================================
 
+/// Checks that `decodeUtf8` gives back, in a `Just`, the text that `encodeUtf8` encoded, for characters from 32 to 126.
+///
+/// At a size of 50 or less, the characters stop at 79, `O`, so no lowercase letter is generated. Does nothing for an
+/// empty string.
 static void test_utf8_roundtrip_ascii() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encodeUtf8/decodeUtf8 roundtrips ASCII", []() {
         initAllocator();
 
-        // Generate ASCII string
         std::string ascii = *rc::gen::container<std::string>(
             rc::gen::inRange<char>(32, 127)
         );
 
-        // Skip empty strings
         if (ascii.empty()) return;
 
         std::u16string u16(ascii.begin(), ascii.end());
@@ -724,7 +828,6 @@ static void test_utf8_roundtrip_ascii() { G1SyntheticHeapScope g1Synthetic;
         HPointer utf8 = BytesOps::encodeUtf8(Elm::alloc::resolveBytesOrNull(str));
         HPointer decoded = BytesOps::decodeUtf8(Elm::alloc::resolveBytesOrNull(utf8));
 
-        // decodeUtf8 returns Just(string)
         void* decodedObj = Elm::alloc::resolveBytesOrNull(decoded);
         Custom* custom = static_cast<Custom*>(decodedObj);
         RC_ASSERT(custom->ctor == 0);  // Just
@@ -740,6 +843,8 @@ static void test_utf8_roundtrip_ascii() { G1SyntheticHeapScope g1Synthetic;
 // GC Survival Tests
 // ============================================================================
 
+/// Checks that a rooted Bytes value made by `fromVector` keeps its bytes over one minor collection. Empty data gives a
+/// constant, which has nothing to move.
 static void test_bytebuffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
@@ -760,6 +865,8 @@ static void test_bytebuffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that the rooted result of `append` keeps its bytes over one minor collection. The two inputs are not
+/// rooted. If one of them is empty, the result is the other itself.
 static void test_appended_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("appended ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
@@ -789,6 +896,8 @@ static void test_appended_buffer_survives_gc() { G1SyntheticHeapScope g1Syntheti
     });
 }
 
+/// Checks that a rooted String from `toHex` still decodes to the original bytes after one minor collection. The value
+/// that is kept is a String, not Bytes. Does nothing for empty data.
 static void test_encoded_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("encoded ByteBuffer survives GC", []() {
         auto& alloc = initAllocator();
@@ -797,7 +906,6 @@ static void test_encoded_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic
             rc::gen::arbitrary<u8>()
         );
 
-        // Skip empty - toHex returns empty string constant
         if (data.empty()) return;
 
         HPointer buf = BytesOps::fromVector(data);
@@ -808,7 +916,6 @@ static void test_encoded_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic
 
         alloc.minorGC();
 
-        // Verify hex string is still valid
         HPointer decoded = BytesOps::fromHex(Elm::alloc::resolveBytesOrNull(hex));
         void* decodedObj = Elm::alloc::resolveBytesOrNull(decoded);
         Custom* custom = static_cast<Custom*>(decodedObj);
@@ -825,6 +932,7 @@ static void test_encoded_buffer_survives_gc() { G1SyntheticHeapScope g1Synthetic
 // Test Registration
 // ============================================================================
 
+/// Adds the tests in this file to `suite`.
 void registerBytesOpsTests(Testing::TestSuite& suite) {
     // Empty tests
     suite.add(Testing::TestCase("BytesOps::empty has zero length", test_empty_has_zero_length));

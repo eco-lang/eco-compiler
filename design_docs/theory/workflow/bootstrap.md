@@ -126,7 +126,7 @@ Parent: [build-and-workflow.md](workflow.md). Sibling: [build-system.md](build-s
 - `compiler/bin/index.js`: runs stage 1's `guida.js`.
 - `compiler/scripts/build.sh`: a script inherited from Guida, the compiler Eco's front end is forked from, that builds stage 1 or the npm interface bundle (into `compiler/lib/`, which is not committed) outside CMake, with the same post-processing. It is not part of the chain.
 - `runtime/src/codegen/`: the native back end (`eco-boot-native`) used from stage 6.
-- `ECO_FRONTEND_ONLY`: the stages 1 to 5 configuration. `ECO_MONO_ENGINE=subst`: the light engine in stage 5. `--kernel-package`, `--local-package`: the stage 2 compiler options. `--text-mlir`: text MLIR output.
+- `ECO_FRONTEND_ONLY`: the stages 1 to 5 configuration. `ECO_MONO_LSS=0`: lambda-set specialization off in stage 5, to save memory on Node. `--kernel-package`, `--local-package`: the stage 2 compiler options. `--text-mlir`: text MLIR output.
 - `compiler/cmake/JvmBootstrap.cmake`, `test/scripts/jvm-bootstrap.sh`, `test/scripts/jvm-bootstrap-smoke.sh`, `test/jvm/bootstrap-smoke.tsv`: the self-build on the JVM.
 - `docs/bootstrap.md`: stage narrative and test gates. `guides/bootstrap.md`, `guides/bootstrap-fix-loop.md`, `guides/bootstrap-fails.md`: running the chain, the repair loop and recorded failures.
 

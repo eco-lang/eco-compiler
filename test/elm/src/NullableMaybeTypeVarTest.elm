@@ -1,10 +1,14 @@
 module NullableMaybeTypeVarTest exposing (main)
 
-{-| `Maybe` values seen through type variables and function values: `Debug.toString`
-as a value, `apply`, `twice`, `always Nothing`, a generic record, a list of
-`Maybe String -> Maybe String` functions, `List.repeat`, folds and pairs.
+{-| `Maybe` values keep their meaning when code handles them as a type variable or through a
+function value.
 
-Expected output from elm make + node.
+The representation of a `Maybe` is chosen by its type, so code written for any type has to agree
+with code that takes the `Maybe` apart. The program uses `Debug.toString` as a value, `apply`,
+`twice`, a function that returns `Nothing` for any argument, a record with a type parameter, a list
+of functions from `Maybe String` to `Maybe String`, `List.repeat`, `List.foldl` and pairs.
+
+The expected output is that of `elm make` and node.
 
 -}
 
@@ -21,10 +25,15 @@ Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| The shape of the records on the `holders` line, where `value` is a `Maybe String`. The alias
+itself is not used.
+-}
 type alias Holder a =
     { value : a, label : String }
 
 
+{-| Returns `"N"` for `Nothing`, and `"J"` followed by the String for a `Just`.
+-}
 describe : Maybe String -> String
 describe m =
     case m of
@@ -35,16 +44,22 @@ describe m =
             "J" ++ s
 
 
+{-| Returns `f x`.
+-}
 apply : (a -> b) -> a -> b
 apply f x =
     f x
 
 
+{-| Returns the function that applies `f` two times.
+-}
 twice : (a -> a) -> a -> a
 twice f =
     f >> f
 
 
+{-| Returns `Nothing`, at a payload type that the argument does not fix.
+-}
 nothingOf : a -> Maybe b
 nothingOf _ =
     Nothing

@@ -1,18 +1,35 @@
-// elm-explorations/markdown's kernel (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md).
+// Tests of the native kernel behind elm-explorations/markdown's `Markdown.toHtmlWith`.
 //
-// M1-M4: `renderMarkdown` (MarkdownTree.cpp) over one input per row of the plan's M2 table, compared through
-// `debugString` (elements as tags, texts as they are, nothing escaped). The expected texts follow marked 0.3,
-// the parser inside the package's JavaScript kernel, except where elm-divergence.md says eco differs (raw
-// HTML is never markup; entities are decoded; the heading id comes from the plain text; an image's alt is
-// its plain text; a header-only table has an empty body). M3: marked's seven smartypants rules. M5: the
-// heap copy (Elm_Kernel_Markdown_toHtml) of a document under repeated minor collections, printed by
-// HtmlWriter, which escapes text and attribute values. The JVM twin (Markdown.java) is held to the same
-// outputs by the E2E tests.
+// The kernel parses markdown with md4c, a CommonMark parser, but is meant to give the elements and newlines that
+// marked 0.3, the parser inside the package's JavaScript kernel, would give. `MarkdownTree.hpp` names the main
+// deliberate differences. No type or assertion in the kernel states that output, so a change to the tree builder, or a
+// new version of md4c, can alter it without an error in the kernel. The expected texts are written out here. marked
+// itself is not run.
+//
+// The kernel works in two steps, and the tests follow them. `renderMarkdown` turns markdown into a tree of C++
+// objects without the Elm heap. Its trees are compared as `debugString` text, which escapes nothing and writes an end
+// tag even for `br` and `img`. `Elm_Kernel_Markdown_toHtml` also copies the tree to the Elm heap as virtual-dom nodes.
+// Its results are compared as the text of `writeHtml`, which escapes text and attribute values. The heap tests start
+// from a fresh heap with the smallest nursery that `scaledHeapConfig` gives.
+//
+// What the tests establish:
+// - `test_m2_table`: the tree of each input in `kCases`, under the options listed with it.
+// - `test_smartypants`: the result of `smartypants` for nine strings.
+// - `test_slug_and_sanitize`: `headingSlug` for three texts, and whether `sanitizeDropsLink` refuses each of seven
+//   addresses.
+// - `test_heap_copy`: the HTML of a small document with the caller's `class` attribute on the outer `div`, and of a
+//   paragraph with `githubFlavored = Nothing` and no attributes.
+// - `test_heap_copy_under_gc`: the HTML of 4000 paragraphs, copied while minor collections run.
+//
+// Among what is not tested: that raw HTML becomes text, except for inline HTML with `sanitize` on (`debugString`
+// writes a text `<b>` and an element `b` alike, and the heap tests have no other raw HTML), a `Just` in
+// `defaultHighlighting`, `breaks` through the Elm options record, a parse that fails, and very deep nesting.
 
 #include "MarkdownTreeTest.hpp"
 #include "../../runtime/src/allocator/Allocator.hpp"
 #include "../../runtime/src/allocator/Heap.hpp"
 #include "../../runtime/src/allocator/HeapHelpers.hpp"
+#include "../../runtime/src/allocator/KernelMaybe.hpp"
 #include "../../runtime/src/allocator/RootedSlots.hpp"
 #include "../../elm-kernel/src/ExportHelpers.hpp"
 #include "../../elm-kernel/src/KernelExports.h"
@@ -33,20 +50,26 @@ namespace Ex = Elm::Kernel::Export;
 namespace {
 
 #if ENABLE_GC_STATS
+/// Returns the number of minor collections run so far in this process, on every heap it has had. Only the difference
+/// between two calls says something about one test.
 uint64_t minorCount() { return Allocator::instance().getCombinedStats().minor_gc_count; }
 #else
+/// Returns 0, because this build does not count collections.
 uint64_t minorCount() { return 0; }
 #endif
 
+/// One markdown input, the options to render it with, and the `debugString` text its tree must have.
 struct Case {
-    const char* name;
+    const char* name; ///< Names the case in a failure message.
     std::string_view input;
-    MdOptions options; // gfm, tables, breaks, sanitize, smartypants
+    MdOptions options; ///< Written below in the order gfm, tables, breaks, sanitize, smartypants.
     const char* want;
 };
 
-// ---- M1: the M2 table ------------------------------------------------------
+// ---- The tree of each construct ---------------------------------------------
 
+/// The inputs of `test_m2_table`. Most are about one construct or one option. "paragraph" and "soft break"
+/// are the same input with the same options.
 const Case kCases[] = {
     {"paragraph", "a\nb"sv, {true, false, false, true, false},
      "<p>a\nb</p>\n"},
@@ -106,8 +129,9 @@ const Case kCases[] = {
      "<p>a�b</p>\n"},
     {"smartypants", "'a' \"b\" -- --- ... `'c'`"sv, {true, false, false, true, true},
      "<p>‘a’ “b” – — … <code>'c'</code></p>\n"},
-    // The two md4c patches (elm-explorations-kernel/vendor/md4c/README.md): upstream ends a CDATA block at the
-    // first `>` and starts an HTML block on an indented line that continues a paragraph.
+    // The next two cases depend on eco's patches to its copy of md4c. Without them, a CDATA block ends at the first
+    // line that holds a `>`, and a line indented by four or more columns that continues a paragraph can start an HTML
+    // block.
     {"cdata block", "<![CDATA[\nx > y\n]]>\nz"sv, {true, false, false, false, false},
      "<![CDATA[\nx > y\n]]>\n<p>z</p>\n"},
     {"indented html continues a paragraph", "a\n    <!-- x -->"sv, {true, false, false, false, false},
@@ -116,6 +140,7 @@ const Case kCases[] = {
      "<p>*a* <&> \"q\"</p>\n"},
 };
 
+/// Checks that `renderMarkdown` gives the expected tree for each entry of `kCases`. The first mismatch ends the test.
 void test_m2_table() {
     for (const Case& c : kCases) {
         std::string got = Eco::Markdown::debugString(Eco::Markdown::renderMarkdown(c.input, c.options));
@@ -123,9 +148,12 @@ void test_m2_table() {
     }
 }
 
-// ---- M2: smartypants ---------------------------------------------------------
+// ---- Smartypants -------------------------------------------------------------
 
+/// Checks `smartypants` on nine strings, which between them use each of its replacements. Besides the start of the
+/// text, a double quote is tried as an opening one only after a space and after `(`, and a single quote only after `"`.
 void test_smartypants() {
+    // An input and the text it must become.
     struct Rule {
         std::string_view in;
         const char* want;
@@ -134,12 +162,12 @@ void test_smartypants() {
         {"a---b", "a—b"},          // em dash
         {"a--b", "a–b"},           // en dash
         {"'a", "‘a"},              // opening single quote at the start
-        {"(\"'a", "(“‘a"},    // after ( and after a double quote
-        {"it's", "it’s"},          // closing single quote
+        {"(\"'a", "(“‘a"},    // opening quotes after ( and after a double quote
+        {"it's", "it’s"},          // any other single quote
         {"\"a", "“a"},             // opening double quote at the start
-        {"x \"a\"", "x “a”"}, // after white space; closing double quote
+        {"x \"a\"", "x “a”"}, // opening double quote after a space; closing double quote
         {"a...", "a…"},            // ellipsis
-        {"----", "—-"},            // em dash first, then the rest
+        {"----", "—-"},            // `---` is replaced first, and leaves a single dash
     };
     for (const Rule& r : rules) {
         std::string got = Eco::Markdown::smartypants(r.in);
@@ -147,8 +175,11 @@ void test_smartypants() {
     }
 }
 
-// ---- M3: heading ids and the sanitize link test -------------------------------
+// ---- Heading ids and the sanitize link test -----------------------------------
 
+/// Checks `headingSlug` on punctuation, on an underscore with digits, and on letters outside ASCII. Checks that
+/// `sanitizeDropsLink` refuses five addresses, one of them a malformed percent escape, and accepts two. The `data:`
+/// scheme is not tried here, but the "sanitize link" entry of `kCases` has it.
 void test_slug_and_sanitize() {
     if (Eco::Markdown::headingSlug("Hello, World!") != "hello-world-") TEST_FAIL("slug punctuation");
     if (Eco::Markdown::headingSlug("a_b 9") != "a_b-9") TEST_FAIL("slug underscore and digits");
@@ -157,33 +188,40 @@ void test_slug_and_sanitize() {
     if (!Eco::Markdown::sanitizeDropsLink("java%73cript:x")) TEST_FAIL("sanitize percent-encoded");
     if (!Eco::Markdown::sanitizeDropsLink(" vbscript:x")) TEST_FAIL("sanitize vbscript: after a space");
     if (!Eco::Markdown::sanitizeDropsLink("%E0%A4%A")) TEST_FAIL("sanitize malformed escape");
-    // marked removes every character but [A-Za-z0-9_:] before its test, so a path ending in such a name is
-    // dropped too (marked-reference.js: `[a](/javascript:x)` gives `<p></p>`).
+    // Refused although it is a path: characters other than ASCII letters, digits, `_` and `:` are removed before the
+    // scheme is looked for, as in marked.
     if (!Eco::Markdown::sanitizeDropsLink("/javascript:x")) TEST_FAIL("sanitize drops /javascript: as marked");
     if (Eco::Markdown::sanitizeDropsLink("/x/javascript")) TEST_FAIL("sanitize keeps a path");
     if (Eco::Markdown::sanitizeDropsLink("https://x/%C3%A9")) TEST_FAIL("sanitize keeps a valid escape");
 }
 
-// ---- M5: the heap copy under collections ------------------------------------
+// ---- The heap copy -----------------------------------------------------------
 
-// Builds `Options` (fields by index: defaultHighlighting, githubFlavored, sanitize, smartypants) in `slots`.
+/// Adds a `Markdown.Options` record to `slots` as one new slot, and returns the slot's index. May run a collection.
+///
+/// `defaultHighlighting` is `Nothing`. `githubFlavored` is `Nothing` if `gfm` is false, and `tables` is then ignored;
+/// otherwise it is a `Just` with `breaks` false. The fields are written in the order in which the kernel reads them,
+/// which is alphabetical.
 size_t options(alloc::RootedSlots& slots, bool gfm, bool tables, bool sanitize, bool smartypants) {
+    // Returns `p` as the value of a boxed field.
     auto boxed = [](HPointer p) {
         Unboxable u;
         u.p = p;
         return u;
     };
+    // Returns the Elm Bool for `v`.
     auto b = [](bool v) { return v ? alloc::elmTrue() : alloc::elmFalse(); };
-    HPointer gfmField = alloc::nothing();
+    HPointer gfmField = alloc::shortNothing();
     if (gfm) {
-        HPointer flags = alloc::record({boxed(b(false)), boxed(b(tables))}, u64{0});
-        gfmField = alloc::just(boxed(flags), true);
+        gfmField = alloc::shortJust(alloc::record({boxed(b(false)), boxed(b(tables))}, u64{0}));
     }
-    slots.push(alloc::record({boxed(alloc::nothing()), boxed(gfmField), boxed(b(sanitize)), boxed(b(smartypants))},
+    slots.push(alloc::record({boxed(alloc::shortNothing()), boxed(gfmField), boxed(b(sanitize)), boxed(b(smartypants))},
                              u64{0}));
     return slots.size() - 1;
 }
 
+/// Returns the HTML text of the node that the kernel makes from `markdown` (UTF-8). `opts` and `facts` are the
+/// indexes in `slots` of the options record and of the List of attributes for the outer `div`. May run a collection.
 std::string toHtml(alloc::RootedSlots& slots, size_t opts, size_t facts, const std::string& markdown) {
     HPointer s = alloc::allocStringFromUTF8(markdown);
     HPtr node = Elm_Kernel_Markdown_toHtml(HPtr::fromHPointer(slots[opts]), HPtr::fromHPointer(slots[facts]),
@@ -193,11 +231,15 @@ std::string toHtml(alloc::RootedSlots& slots, size_t opts, size_t facts, const s
     return out;
 }
 
+/// Checks the HTML of two documents. The first has a heading, a paragraph with quotes, `&` and inline HTML, a table
+/// and a list, with GitHub's extensions, `sanitize` and `smartypants` on and `class="md"` on the outer `div`. The
+/// second is one paragraph with `githubFlavored = Nothing`, in which `~~` must stay as it is, and no attributes.
+/// Whether a collection runs is not checked.
 void test_heap_copy() {
     initAllocatorScaled(0);
     alloc::RootedSlots slots(16);
     size_t opts = options(slots, true, true, true, true);
-    // The caller's facts: [ class "md" ].
+    // The attributes of the outer `div`: [ class "md" ]. The slot that held the key takes the list.
     {
         size_t k = slots.size();
         slots.push(alloc::allocStringFromUTF8("class"));
@@ -217,15 +259,19 @@ void test_heap_copy() {
                        "<ul>\n<li>one</li>\n<li><del>two</del></li>\n</ul>\n</div>";
     if (got != want) TEST_FAIL("document: got `" + got + "`, want `" + want + "`");
 
-    // githubFlavored = Nothing: no strikethrough; the empty fact list.
     size_t plain = options(slots, false, false, true, false);
     slots.push(alloc::listNil());
     got = toHtml(slots, plain, slots.size() - 1, "~~a~~ \"q\"");
     if (got != "<div><p>~~a~~ &quot;q&quot;</p>\n</div>") TEST_FAIL("githubFlavored = Nothing: got `" + got + "`");
 }
 
-// Thousands of paragraphs, each a link with two attributes and an emphasis, in a 64 KB nursery: the copy
-// collects many times, so every node not yet linked into its parent must be rooted.
+/// Checks the HTML of 4000 paragraphs, each with a link that has two attributes and an emphasis, copied to the heap
+/// in a small nursery.
+///
+/// The nodes that have no parent yet must be roots during the copy, because a collection can move them. The caller's
+/// list of attributes must be too, but it is empty here, and a collection never moves the empty list. In builds with
+/// `ENABLE_GC_STATS` the test also checks that at least two minor collections ran during the call. In other builds
+/// nothing shows that any did.
 void test_heap_copy_under_gc() {
     Allocator& a = initAllocatorScaled(0);
     alloc::RootedSlots slots(16);

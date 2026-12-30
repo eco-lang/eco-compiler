@@ -1,16 +1,32 @@
 //===- ClosureCall.hpp - Kind-aware closure calls from the runtime --------===//
 //
-// The runtime calls Elm closures (a program's `init`, `update` and `subscriptions`, a flags thunk, a port's
-// tagger, a custom stream's step function) with values that may be Int, Float or Char. `Scheduler::callClosureN`
-// takes and returns boxed HPointers only, so a primitive passed through it is boxed on the way in and the result on
-// the way out, to be unboxed by the callee or the caller straight after. `callClosureK` passes each argument in its
-// own kind and returns the result in the closure's own kind, so nothing is boxed that neither side needs boxed
-// (plans/primitive-boxing-elimination.md step 5, REP_BOX_001). A closure slot of kind 0 given a raw value still
-// gets a box: the callee's ABI.
+// C++ code in the runtime calls Elm closures with values, such as messages and models, whose Elm type may be Int, Float
+// or Char, and a program must not make a heap object just to hold one of those (`BoxPolicy.hpp`). This header lets such
+// a value go into a call and come out of it as a plain number. `Scheduler::callClosure1` and its siblings take and
+// return `HPointer`s only.
 //
-// A `KSlot` is a word and its kind (0 boxed, an encoded HPointer; 1 Int; 2 Float, the bits of a double; 3 Char, a
-// code point). A `KSlot` of kind 0 is a heap reference like any other: it is stale after a collection unless the
-// holder roots it. One of another kind is plain data and must never be given to a root guard or a scanner.
+// A value here is a `KSlot`: a 64-bit word and its kind, which says how to read the word. Kind 0 is *boxed*: the word
+// is an `HPointer`. The other kinds are *raw*: 1 is an Int, 2 a Float, as the bits of a double, and 3 a Char, as a code
+// point. These are the slot kinds of heap objects.
+//
+// The kind also decides what a collection means for the slot. A boxed one is a reference like any other, stale after a
+// GC point unless it is rooted. A raw one is only a number, and must never be given to a root guard or a root scanner,
+// which would follow it as a reference. `KSlotRoot` roots a slot of either sort correctly.
+//
+// A closure has a kind for each of its parameters and one for its result. `callClosureK` passes arguments in the kinds
+// they have and, when they exactly fill the closure, returns the result in the closure's own kind.
+// `eco_apply_closure_eval` reads a boxed Int, Float or Char out of its object for a raw parameter, and boxes a raw
+// argument for a boxed parameter. It does not convert between two raw kinds. By default boxing a raw value aborts the
+// program, here and in the functions below that do it, so a raw argument must have its parameter's kind.
+// `nextParamKind` and `appliedResultKind` say what a closure expects and returns, and `toKind` converts a value
+// beforehand, though not from one raw kind to another.
+//
+// The header also serves closures whose code is written in C++. The function a closure runs, its *evaluator*,
+// takes an array of argument words, and is called through a C function type chosen by the closure's result kind.
+// `argSlot` reads an argument, and `kindedEvaluator` makes evaluators of the right type from one body that returns a
+// `KSlot`. `composeTaggers` is built from these.
+//
+// These functions use the calling thread's heap and roots, so they are for the thread that runs Elm code.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,33 +44,44 @@
 
 namespace Elm::Platform {
 
-// A value and its slot kind (0 boxed, 1 Int, 2 Float, 3 Char). For kind 0, `bits` is an encoded HPointer.
+/// An Elm value as C++ code holds it: a word, and the kind that says how to read it.
+///
+/// Nothing checks that the two agree. If a raw value is marked as boxed, the collector may follow the number as a
+/// reference; if a boxed one is marked as raw, the collector does not see the reference.
 struct KSlot {
-    uint64_t bits;
-    uint8_t kind;
+    uint64_t bits;  ///< An `HPointer` word, or a raw value. A Char should have bits 32-63 zero.
+    uint8_t kind;   ///< 0 boxed, 1 Int, 2 Float, 3 Char.
 };
 
-// Returns the encoded HPointer `hp` as a slot of kind 0.
+/// Returns `hp` as a slot of kind 0. It allocates nothing and roots nothing.
 inline KSlot boxedSlot(HPointer hp) {
     KSlot s{0, 0};
     std::memcpy(&s.bits, &hp, sizeof s.bits);
     return s;
 }
 
-// Returns `s` as an `Unboxable`: `.p` for kind 0, the raw value otherwise.
+/// Returns the word of `s` as an `Unboxable`, which has no kind: the caller must read the member that `s.kind` names.
 inline Unboxable unboxableOf(KSlot s) {
     Unboxable u;
     std::memcpy(&u, &s.bits, sizeof u);
     return u;
 }
 
-// Applies `closure` to the `n` arguments in `args`, each in its own kind, and returns the result in the closure's
-// own result kind when the arguments exactly fill it, else boxed (a partial application, or an over-application
-// whose last stage's kind is not known here). May collect: the caller's HPointer locals are stale after it, as
-// with `Scheduler::callClosureN`; the arguments of kind 0 are rooted for the call and need no rooting by the
-// caller beyond their own lifetime. An embedded-constant `closure` gives 0 of kind 0.
+/// Applies `closure` to the `n` arguments in `args` and returns the result. May collect.
+///
+/// The result has the closure's own result kind if the arguments exactly fill the closure. Otherwise it has kind 0.
+/// With too few arguments it is a new closure that holds them, and with `n` of 0, for a closure that has a parameter
+/// left, it is `closure` itself. With too many, the rest are applied to the closure that the first call returns, and an
+/// Int, Float or Char that comes out at the end is boxed, because its kind is not known here beforehand.
+///
+/// `closure` and the boxed arguments must be current when the call is made. The call roots its own copies where it
+/// needs them. The caller's, `args` included, are not updated, so those it has not rooted are stale afterwards. `args`
+/// may be null if `n` is 0. If `closure` is an embedded constant, which is no closure, nothing is called and the result
+/// is the null word with kind 0.
 inline KSlot callClosureK(HPointer closure, const KSlot* args, uint32_t n) {
+    // The most arguments that `inlineLayout` and `inlineArgs` have room for.
     constexpr uint32_t kInline = 8;
+    // An `EvalParamLayout` with room for its kinds, since a variable of that type has none.
     struct Layout {
         unsigned short num_params;
         unsigned char result_kind;
@@ -94,16 +121,19 @@ inline KSlot callClosureK(HPointer closure, const KSlot* args, uint32_t n) {
     return KSlot{slot, want};
 }
 
-// As `callClosureK`, boxing a primitive result, for a caller whose contract is an HPointer (the box is that
-// caller's ABI).
+/// Calls `closure` as `callClosureK` does and returns the result as an `HPointer`. May collect.
+///
+/// It is for a result whose type is not Int, Float or Char: one of those is boxed, which by default aborts.
 inline HPointer callClosureBoxed(HPointer closure, const KSlot* args, uint32_t n) {
     KSlot r = callClosureK(closure, args, n);
     if (r.kind == 0) return unboxableOf(r).p;
     return alloc::boxElement(unboxableOf(r), r.kind);
 }
 
-// Returns the kind of the parameter `closure` takes next (the slot after its captured values): 1, 2 or 3 when an
-// Int, Float or Char is passed there raw, 0 when boxed, and 0 for anything that is not a closure with a slot left.
+/// Returns the kind of the parameter that the next argument of `closure` goes to.
+///
+/// `closure` must be a closure or an embedded constant; another heap object is not detected. The result is 0 for an
+/// embedded constant, and for a closure with no parameter left.
 inline uint8_t nextParamKind(HPointer closure) {
     const Closure* c = static_cast<const Closure*>(alloc::resolveOrNull(closure));
     if (!c || c->n_values >= c->max_values) return 0;
@@ -112,27 +142,37 @@ inline uint8_t nextParamKind(HPointer closure) {
     return static_cast<uint8_t>(closureKindAt(ks, c->n_values));
 }
 
-// Returns the kind `callClosureK` gives the result of applying `closure` to `n` arguments: the closure's own result
-// kind when they exactly fill it, else 0 (a partial or over-application returns boxed).
+/// Returns the kind of the result that `callClosureK` gives for `closure` and `n` arguments: the closure's own result
+/// kind if they exactly fill it, and otherwise 0.
+///
+/// `closure` must be a closure or an embedded constant, for which the result is 0; another heap object is not detected.
 inline uint8_t appliedResultKind(HPointer closure, uint32_t n) {
     const Closure* c = static_cast<const Closure*>(alloc::resolveOrNull(closure));
     if (!c || c->max_values - c->n_values != n) return 0;
     return static_cast<uint8_t>(c->result_kind & 0x3);
 }
 
-// Returns the argument word `arg` of a runtime evaluator as a slot of kind `kind`: an encoded HPointer for kind 0,
-// else the raw value (a Char's code point in the low 32 bits).
+/// Returns `arg`, one entry of the array an evaluator is given, as a slot of kind `kind`.
+///
+/// `kind` must be the kind of that parameter in the closure, which is not checked. Of a Char only the low 32 bits are
+/// kept.
 inline KSlot argSlot(void* arg, uint8_t kind) {
     uint64_t bits = reinterpret_cast<uint64_t>(arg);
     if (kind == 3) bits &= 0xFFFFFFFFull;
     return KSlot{bits, kind};
 }
 
-// Roots the HPointer `slot` holds across a GC point while it is of kind 0, and nothing otherwise: a raw Int, Float
-// or Char is plain data (ClosureCall.hpp's header). `slot` must outlive the guard; a collection keeps its bits
-// current.
+/// A scope in which a `KSlot` is safe across a GC point: if it is boxed, a collection that moves what it refers to
+/// rewrites its word. If it is raw, nothing is rooted.
+///
+/// The guard keeps the address of the slot, which must outlive it. The kind is looked at only on construction, so while
+/// the guard exists a boxed slot must not be given a raw value, and a boxed value put in a raw slot is not rooted.
+///
+/// The destructor puts the thread's shadow stacks back as they were at construction, so guards must end in the reverse
+/// of the order in which they began, on the same thread, as for `StackRootGuard`. A guard cannot be copied or moved.
 class KSlotRoot {
 public:
+    /// Roots `slot` if its kind is 0.
     explicit KSlotRoot(KSlot& slot) : saved_(ecoRootMark()) {
         // root-bounded: at most one push, popped by the destructor
         if (slot.kind == 0) ecoRoot1Push(reinterpret_cast<HPointer*>(&slot.bits));
@@ -142,20 +182,27 @@ public:
     KSlotRoot& operator=(const KSlotRoot&) = delete;
 
 private:
-    EcoRootMark saved_;
+    EcoRootMark saved_;  ///< The state of the shadow stacks to go back to.
 };
 
-// The C return type of a runtime evaluator whose closure has result kind `RK`: the generic apply calls an evaluator
-// of result kind 1 as `int64_t (*)(void**)`, 2 as `double (*)(void**)`, 3 as `uint32_t (*)(void**)` and 0 as
-// `void* (*)(void**)` (RuntimeExports.cpp), so an evaluator must be declared with the type its kind names.
+/// The C type, `type`, that an evaluator must return if its closure has the result kind `RK`, 0 to 3.
+///
+/// A closure's evaluator is called through a function pointer with this return type, and nothing checks that the
+/// function was declared with it. `void*` is an `HPointer` word.
 template <uint8_t RK> struct KindReturn { using type = void*; };
+/// An Int.
 template <> struct KindReturn<1> { using type = int64_t; };
+/// A Float.
 template <> struct KindReturn<2> { using type = double; };
+/// A Char, as its code point.
 template <> struct KindReturn<3> { using type = uint32_t; };
 
-// Returns `r` as an evaluator of result kind `RK` returns it. `r` should already be of kind `RK`; if it is not, it
-// is converted (a raw value boxed for kind 0, a box read for a primitive kind), which is a defect upstream: a box
-// made here is counted by the census and refused by the box assert (REP_BOX_002).
+/// Returns `r` as the C value that an evaluator of result kind `RK` returns.
+///
+/// `r` should already have the kind `RK`. If it does not, there is a mistake where it was made, and what happens
+/// depends on the kinds. For an `RK` of 0 a raw value is boxed, which by default aborts and otherwise may collect. For
+/// a raw `RK` a boxed value is read as the Int, Float or Char object it must then refer to, which is not checked, and a
+/// raw value of another kind has its bits reinterpreted.
 template <uint8_t RK>
 inline typename KindReturn<RK>::type returnInKind(KSlot r) {
     if constexpr (RK == 0) {
@@ -173,13 +220,15 @@ inline typename KindReturn<RK>::type returnInKind(KSlot r) {
     }
 }
 
-// Returns `s` in kind `kind`: `s` itself when it is of that kind; for a primitive `kind`, the value a box of kind 0
-// holds; for kind 0, a raw value boxed (a box the census counts and the box assert refuses, REP_BOX_002). For a
-// boundary whose ABI is boxed and whose callee takes the value in its own kind.
+/// Returns `s` converted to `kind`, or `s` unchanged if it has that kind.
+///
+/// A boxed value wanted raw must refer to an Int, Float or Char object of that kind, which is not checked; the number
+/// is read out of it. A raw value wanted boxed is boxed, which by default aborts and otherwise may collect. A raw value
+/// wanted in another raw kind is returned unchanged, with the kind it had.
 inline KSlot toKind(KSlot s, uint8_t kind) {
     if (s.kind == kind) return s;
     if (kind == 0) return boxedSlot(alloc::boxElement(unboxableOf(s), s.kind));
-    if (s.kind != 0) return s;  // two primitive kinds: passed through, as convertArgToSlotKind does
+    if (s.kind != 0) return s;
     uint64_t bits = 0;
     const void* box = alloc::resolveOrNull(unboxableOf(s).p);
     std::memcpy(&bits, static_cast<const char*>(box) + sizeof(Header), sizeof bits);
@@ -187,13 +236,21 @@ inline KSlot toKind(KSlot s, uint8_t kind) {
     return KSlot{bits, kind};
 }
 
-// The runtime evaluator of result kind `RK` whose body is `Body`, which returns its result as a slot.
+/// Runs `Body` on `args` and returns its result as an evaluator of result kind `RK` does.
+///
+/// Each instance is itself an evaluator, for a closure of that result kind. `Body` should return a slot of kind `RK`;
+/// `returnInKind` says what happens to another.
 template <KSlot (*Body)(void**), uint8_t RK>
 typename KindReturn<RK>::type kindedEval(void** args) {
     return returnInKind<RK>(Body(args));
 }
 
-// Returns the evaluator of result kind `rk` (0 to 3) for `Body`, for `allocClosureK(..., rk)`.
+/// Returns an evaluator that runs `Body`, for a closure whose result kind is the low 2 bits of `rk`.
+///
+/// `Body` takes the closure's captured values followed by the arguments of the call, one word each, and should return a
+/// slot of that kind. The closure must be allocated with the same result kind, as by `allocClosureK(..., rk)`, because
+/// its caller picks from it the function type to call through. For kinds 1 to 3 that is not the type of the returned
+/// pointer.
 template <KSlot (*Body)(void**)>
 inline EvalFunction kindedEvaluator(uint8_t rk) {
     switch (rk & 0x3) {
@@ -204,8 +261,9 @@ inline EvalFunction kindedEvaluator(uint8_t rk) {
     }
 }
 
-// The body of the closure `composeTaggers` builds: `f (g x)`, with `f` and `g` captured in `args[0]` and `args[1]`
-// and `x` in `args[2]`, in `g`'s parameter kind. Each call passes and returns its value in its own kind.
+/// Returns `f (g x)`, as the body of the closures that `composeTaggers` makes. May collect.
+///
+/// `args` holds `f`, `g` and `x`, with `x` in the kind of `g`'s next parameter.
 inline KSlot composedTaggerBody(void** args) {
     HPointer f = unboxableOf(argSlot(args[0], 0)).p;
     HPointer g = unboxableOf(argSlot(args[1], 0)).p;
@@ -215,9 +273,15 @@ inline KSlot composedTaggerBody(void** args) {
     return callClosureK(f, &mid, 1);
 }
 
-// Returns the closure `\x -> f (g x)`, as a manager's `cmdMap` or `subMap` composes a new tagger `f` over the old
-// one `g` (plans/primitive-boxing-zero.md §3.4). Its parameter has `g`'s parameter kind and its result `f`'s result
-// kind, so an Int, Float or Char message or payload crosses it raw, the intermediate one included. A GC point.
+/// Returns a new closure `\x -> f (g x)`. A GC point.
+///
+/// `f` and `g` must be closures, and each is to be applied to one argument. It serves to map a command or
+/// subscription: `g` is its *tagger*, the function that turns a result into a message, and `f` is the function to apply
+/// to that message.
+///
+/// The closure's parameter has the kind of `g`'s, and its result the kind that `f` gives for one argument. An Int,
+/// Float or Char therefore goes in and comes out raw where `g` and `f` have it raw. The value between them is passed on
+/// in the kind `g` returns.
 inline HPointer composeTaggers(HPointer f, HPointer g) {
     const uint8_t rk = appliedResultKind(f, 1);
     const uint8_t pk = nextParamKind(g);

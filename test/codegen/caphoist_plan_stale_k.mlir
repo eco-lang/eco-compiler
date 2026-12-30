@@ -8,7 +8,7 @@
 // CHECK: plan stamp mismatch
 
 module {
-  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=1024;m2=1;cw=0;veq=0">]
+  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=1024;m2=1;cw=0;veq=1">]
   llvm.func @__eco_alloc_inline(i64) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"]}
   llvm.func internal @f() -> !llvm.ptr<1> attributes {passthrough = ["eco-cap-top"]} {
     %c16 = llvm.mlir.constant(16 : i64) : i64

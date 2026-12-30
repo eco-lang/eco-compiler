@@ -18,21 +18,20 @@ an unknown set (`LTop`), a set still to be determined (`LVar`) and a lower
 bound (`LPartial`) are all poisoned, so on a graph without lambda sets every
 closure call is poisoned.
 
-A member is one of three things, recorded in one table (`MemberInfo`). A
-_lambda member_ stands for closures in the graph; its signature is computed
-outside this module and supplied in `Facts`. A _standalone member_ stands for a
-global, constructor, kernel, accessor or partial application used as a function
-value (`Mono.MemberOrigin`); its signature is derived here from the callee type,
-except for a partial application, which is not routed. A _blocked member_ is
-one whose identity was taken from the closure's type rather than recorded on the
-closure, so no signature may be taken from its instances.
+A member in the member table is one of three things (`MemberInfo`). A _lambda
+member_ stands for closures in the graph; its signature is computed outside this
+module and supplied in `Facts`. A _standalone member_ stands for a global,
+constructor, kernel, accessor or partial application used as a function value
+(`Mono.MemberOrigin`). A global uses the signature of one of its
+specializations, also supplied in `Facts`; the signatures of constructors,
+kernels and accessors are built here; a partial application is not routed. A
+_blocked member_ is one that some closure was given only because its type names
+it, not because the closure records it. Such a closure need not be a copy of the
+member's code, so no signature is taken from the member's closures.
 
 `query` resolves each member of a set and either routes the call or names why
 it stays poisoned. When a set has several members, their signatures are
 combined with `meetSig` into one that is safe for any of them.
-
-The rule for finding a closure's member id (`instanceMember`) is a copy of a
-private function of `Compiler.MonoOpt.AbiCloning`.
 
 
 # Facts
@@ -117,8 +116,9 @@ type CalleeFacts
 `PBlocked` is a blocked member.
 
 `PUnresolved` is a member with no signature source: not in the member table, a
-partial application, a kernel without a `KernelSigs` row, a global with no
-single specialization of the callee's layout, or an `LSet` with no members.
+partial application, a kernel that `KernelSigs.lookup` does not know, a global
+without exactly one specialization of the callee's layout, or an `LSet` with no
+members.
 
 `PNoSig` is a member resolved to a lambda member or a specialization that has
 no signature.
@@ -132,17 +132,18 @@ type PoisonCause
 
 
 
--- INSTANCE INDEX (scan 1)
+-- INSTANCE INDEX
 
 
-{-| Returns every closure in the bodies of the given nodes, indexed by member
-id, together with the set of blocked members. The index of a node is its
-`SpecId`.
+{-| Returns the closures in the bodies of the given nodes, indexed by member id,
+together with the set of blocked members. The index of a node in the array is
+its `SpecId`.
 
-A closure whose member id came from its type's singleton set rather than from
-the closure itself (see `instanceMember`) blocks that member, and a blocked
-member has no entry in the index even when other closures name it directly. A
-closure with no member id at all is left out.
+A closure's member id is its `lssMember` if set, else its `srcLambda`, else the
+single member of the lambda set on its type's outermost arrow. In the last case
+the closure blocks that member, and a blocked member has no entry in the index
+even when other closures name it directly. A closure with no member id is left
+out.
 
 -}
 buildInstances : Array (Maybe Mono.MonoNode) -> ( Dict Int (List LambdaRef), Set Int )
@@ -274,7 +275,8 @@ collectClosure specId expr acc =
 `lssMember` if set, else its `srcLambda`, else the single member of its type's
 outermost lambda set, which is the adopted case.
 
-This is a copy of a private function of `Compiler.MonoOpt.AbiCloning`.
+This is a copy of the function of the same name in
+`Compiler.MonoOpt.AbiCloning`, which does not expose it.
 
 -}
 instanceMember : Mono.ClosureInfo -> Mono.MonoType -> Maybe ( Int, Bool )
@@ -380,7 +382,7 @@ resolveMember facts calleeType m =
                 Mono.OriginAccessor _ ->
                     Routed (accessorSig calleeType)
 
-                Mono.OriginPap _ _ _ ->
+                Mono.OriginPap _ _ _ _ ->
                     -- Its signature would be the global's minus the supplied
                     -- arguments; that is not derived, so the call stays poisoned.
                     Poison PUnresolved
@@ -565,7 +567,7 @@ a parameter position is `Owned` if it is owned in either, a result position is
 
 Positions are paired in order. Where one signature has more parameters, or more
 positions in a value, than the other, the extra entries are kept unchanged. The
-result types are taken from `a`.
+types of the result and of the parameters both have are taken from `a`.
 
 -}
 meetSig : BorrowSig -> BorrowSig -> BorrowSig

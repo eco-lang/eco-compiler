@@ -1,0 +1,86 @@
+module OrderFreeStaleIntPassedOnTest exposing (main)
+
+{-| The compiler's solver specializes functions one work item at a time, and the code generated must
+not depend on the order in which it takes them. The program guards one shape where it could. The
+`CHECK` lines check only the values printed; `test/scripts/check-order-shuffle.sh` compiles the
+program under several orders and requires the same MLIR from each.
+
+The shape is a function argument handed on: `f` passes the function it is given to `app`, which
+`main` also calls directly. `z1` fixes the first argument of `pair` at `Int` and leaves the other
+open, and `z2` does the reverse. The order must not decide how many specializations `app` gets.
+
+-}
+
+-- CHECK: w: ((4,8),(3,6))
+-- CHECK: b: ((7,11),(10,11))
+-- CHECK: a: ((7,5),(4,11))
+
+import Html exposing (text)
+
+
+{-| Pairs its arguments, adding 1 to the first and 2 to the second.
+-}
+pair a b =
+    ( a + 1, b + 2 )
+
+
+{-| Applies `k` to `x` and `y`, then adds `x` and `y` to the result `m` times.
+-}
+app k x y m =
+    if m <= 0 then
+        k x y
+
+    else
+        let
+            ( a, b ) =
+                app k x y (m - 1)
+        in
+        ( a + x, b + y )
+
+
+{-| Counts `n` down to 0 and then calls `app` with an `m` of 2.
+-}
+f k x y n =
+    if n <= 0 then
+        app k x y 2
+
+    else
+        f k x y (n - 1)
+
+
+{-| Calls `f` with an `Int` as `x` and leaves the number type of `y` to the caller.
+-}
+z1 q =
+    f pair (String.length "ab") q 3
+
+
+{-| Calls `f` with an `Int` as `y` and leaves the number type of `x` to the caller.
+-}
+z2 q =
+    f pair q (String.length "abc") 3
+
+
+{-| Calls `deep2` with the length of `s`.
+-}
+deep1 s =
+    deep2 (String.length s)
+
+
+{-| Calls `z1` and `z2` with an `Int`.
+-}
+deep2 i =
+    ( z1 i, z2 i )
+
+
+main =
+    let
+        w =
+            Debug.log "w" ( f pair 1 2 3, app pair 1 2 1 )
+
+        a =
+            Debug.log "a" ( z1 1, z2 1 )
+
+        b =
+            Debug.log "b" (deep1 "xyz")
+    in
+    text (Debug.toString ( w, a, b ))

@@ -1,11 +1,14 @@
+// The tests of `toJson` and `attributeToJson`, two of the native `HtmlAsJson` kernels, for the test binary's `main` to
+// register. The source file says what they check.
+
 #ifndef HTML_AS_JSON_KERNEL_TEST_HPP
 #define HTML_AS_JSON_KERNEL_TEST_HPP
 
 #include "../TestSuite.hpp"
 
-// elm-explorations/test's HtmlAsJson kernel (elm-explorations-kernel/src/test/HtmlAsJsonExports.cpp,
-// plans/eco-0.3.0-elm-explorations-05-test-kernels.md Design 2): the JSON shape of each node and
-// attribute kind, written out with Json.encode, and a wide tree converted under repeated collections.
+/// Adds to `suite` the tests of the kernels that turn an `Html` node or attribute into JSON for elm-explorations/test:
+/// the JSON text of several kinds of node, of several kinds of attribute, and of a wide tree converted in a nursery
+/// that starts small and may grow. Event handlers and nodes made with `Html.map` are not among them.
 void registerHtmlAsJsonKernelTests(Testing::TestSuite& suite);
 
 #endif  // HTML_AS_JSON_KERNEL_TEST_HPP

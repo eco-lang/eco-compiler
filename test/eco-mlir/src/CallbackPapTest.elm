@@ -1,19 +1,28 @@
 module CallbackPapTest exposing (main)
 
-{-| Partial applications and Char captures given to templates are called directly
-(plans/eco-span-06-eta-expand.md D1.4-D1.5): the template projects the bound arguments out of the pap
-closure once and passes them before each element, as it does a `$cap` lambda's captures.
+{-| Partial applications, and lambdas that capture a `Char`, give the right results when passed as
+callbacks to `List`, `Array` and `String` functions.
 
-  - `List.map (add3 1)`, `List.foldl (scaled 10)`: paps of user globals, spec-body templates;
-  - `List.filter (String.startsWith "1")`, `Array.map (modBy 3)`: paps of kernel wrappers, named as
-    `CallbackPap`s of the wrapper's forwarding specialization (with `inline.etaKernels`, off by default, D7
-    would make them lambdas instead);
-  - `String.filter ((/=) sep)`: a pap holding a `Char` (D1.5);
-  - `List.map (\c -> c == sep)`: a lambda capturing a `Char`;
-  - `List.map (tag "x")` over 50,000 Ints: a pap holding a String, called while its results allocate, so
-    minor collections move the bound argument between calls.
 
-The results are checked too.
+## eco
+
+A _template_ is an op such as `eco.list.map`, whose `callee` attribute names the function it calls
+for each element. For a partial application the callee is the function applied, and the arguments
+already supplied are read out of the closure and passed first. The CHECK-MLIR lines assert the
+callee for each of these:
+
+  - `List.map (add3 1)` and `List.foldl (scaled 10)`: functions of this module.
+  - `List.filter (String.startsWith "1")` and `Array.map (modBy 3)`: core functions that wrap a
+    kernel function.
+  - `String.filter ((/=) sep)`: a partial application that holds a `Char`.
+  - `List.map (\c -> c == sep)`: a lambda that captures a `Char`. Its callee is the `$cap` form,
+    which takes the captures as parameters.
+  - `List.map (tag "x")` over 50,000 Ints: a partial application that holds a String. Each call
+    allocates its result, so the held String must stay valid if a collection runs during the map.
+    The list is long so that collections are likely during it.
+
+The compiler setting `inline.etaKernels`, off by default, is meant to turn the partial applications
+of `String.startsWith` and `modBy` into lambdas instead.
 
 -}
 
@@ -30,33 +39,43 @@ The results are checked too.
 -- CHECK-MLIR: "eco.list.filter"({{[^)]*}}) <{callee = @String_startsWith_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @Basics_modBy_$_{{[0-9]+}}
 -- CHECK-MLIR: "eco.string.filter"({{[^)]*}}) <{callee = @Basics_neq_$_{{[0-9]+}}
--- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_lambda_{{[0-9]+}}$cap
+-- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}$cap
 -- CHECK-MLIR: "eco.list.map"({{[^)]*}}) <{callee = @CallbackPapTest_tag_$_{{[0-9]+}}
 
 
 import Array
 
 
+{-| Adds its arguments and 3. `add3 1` is the callback.
+-}
 add3 : Int -> Int -> Int
 add3 a b =
     a + b + 3
 
 
+{-| Adds `k * x` to `acc`. `scaled 10` is the step function of a fold.
+-}
 scaled : Int -> Int -> Int -> Int
 scaled k x acc =
     acc + k * x
 
 
+{-| Writes `n` after `s`, allocating a new String.
+-}
 tag : String -> Int -> String
 tag s n =
     s ++ String.fromInt n
 
 
+{-| Removes `sep` from `s`, with a partial application that holds the `Char`.
+-}
 filterOut : Char -> String -> String
 filterOut sep s =
     String.filter ((/=) sep) s
 
 
+{-| Tells for each character whether it is `sep`, with a lambda that captures the `Char`.
+-}
 markSep : Char -> List Char -> List Bool
 markSep sep cs =
     List.map (\c -> c == sep) cs

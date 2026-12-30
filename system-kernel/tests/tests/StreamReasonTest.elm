@@ -1,17 +1,21 @@
 module StreamReasonTest exposing (suite)
 
-{-| Tests how a stream kernel's cancellation reason is read (`Stream.Internal.decodeReason`) and
-written for a resource failure (`Stream.Internal.encodeFailure`), the wire form the C++ and JS
-kernels share (eco-system/Core/Core.hpp, failureReason; plans/eco-system-typed-api.md B7).
+{-| The reason a kernel gives for a failed stream operation is one string, and a marker character
+at the start tells a failed resource, a stream that had ended and a program's own cancellation text
+apart. Read wrongly, a socket error could reach the program as if it had cancelled the stream
+itself. These tests check how `Stream.Internal.decodeReason` reads that string and that
+`Stream.Internal.encodeFailure` writes the same form.
 
 What the tests establish:
 
   - `"\u{0001}origin\u{001F}code\u{001F}message"` is a failure with those three parts, and a
     message may itself contain U+001F.
-  - A reason starting with U+0002 means the stream had ended, whatever follows.
-  - Any other reason, including the empty one and one that only contains the markers later, is a
-    program's own reason, kept as it is.
-  - `encodeFailure` writes what `decodeReason` reads back.
+  - A reason starting with U+0002 means the stream had ended; the text after it is dropped.
+  - A reason without a marker, the empty one, and one with U+0001 after its first character are a
+    program's own reason, kept as they are.
+  - `decodeReason` reads back a failure that `encodeFailure` wrote.
+
+Among what is not tested: a reason that starts with U+0001 but has no separator.
 
 -}
 
@@ -20,6 +24,8 @@ import Stream.Internal as Internal exposing (Reason(..))
 import Test exposing (Test, describe, test)
 
 
+{-| The tests of `decodeReason`, and one of `encodeFailure` through it.
+-}
 suite : Test
 suite =
     describe "Stream.Internal reasons"

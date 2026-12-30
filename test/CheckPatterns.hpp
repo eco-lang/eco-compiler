@@ -1,53 +1,47 @@
-// CheckPatterns.hpp — shared CHECK-directive parsing + matching for
-// every codegen / E2E test harness in this repo.
+// Many of this repository's tests are a source file that says, in its own comments, what running or compiling it must
+// print. The C++ harnesses that run such tests share this reader, so that a directive which several of them use is
+// parsed the same way by each. JavaScript runners under test/scripts (run-js-e2e.js, run-elm-e2e.js, run-jvm-e2e.js,
+// run-jvm-fixtures.js) have ports of parts of it, which must be kept in step.
 //
-// Supported directives (base prefix "// CHECK:" shown; the Elm hosts
-// pass "-- CHECK:"-style prefixes, the codegen harnesses pass the
-// RUN line's --check-prefix(es), and the variants are derived from
-// whatever base is passed, e.g. "-- CHECK-MLIR:" → "-- CHECK-MLIR-DAG:"):
-//   - CHECK:       pattern must appear in the output.
-//   - CHECK-NOT:   pattern must NOT appear anywhere in the output. (Stricter
-//                  than FileCheck, which only searches between the
-//                  surrounding positive matches.)
-//   - CHECK-DAG:   a run of consecutive CHECK-DAGs matches in any order,
-//                  without overlapping, between the surrounding matches.
-//   - CHECK-LABEL: splits the output into blocks: every label is matched
-//                  first, in order, and the directives after a label must
-//                  match between it and the next label.
-//   - CHECK-SAME:  continuation of the nearest preceding positive
-//                  directive: must match on the SAME output line, at or
-//                  after the end of that directive's match, in written
-//                  order across consecutive CHECK-SAMEs.
-//   - CHECK-NEXT:  continuation of the nearest preceding positive
-//                  directive: must match on the line immediately after
-//                  the line the previous constraint matched on; each
-//                  further CHECK-NEXT advances one more line.
-// A SAME/NEXT with no preceding positive directive (file start, or
-// following a CHECK-NOT) degrades to a standalone positive pattern.
+// A *directive* is a comment line that a harness acts on. There are two families:
 //
-// Ordering (CheckOrder): verifyPatterns defaults to CheckOrder::Ordered,
-// FileCheck's semantics: each CHECK matches at or after the end of the
-// previous match, DAG groups and LABEL blocks as above. The codegen and
-// span-codegen harnesses use it. CheckOrder::Unordered is the pre-2026-10-24
-// behaviour, kept for the Elm E2E hosts (ElmE2ETestBase, aot_e2e_main),
-// whose fixtures were never audited for order: every positive pattern only
-// has to appear somewhere, and DAG / LABEL are plain CHECKs.
+//   - CHECK directives say what the output must contain. This file parses them and matches them against an output.
+//   - Process directives, further down, say how to compile or run the test and what else to expect. This file only
+//     reads them; the harnesses apply them.
 //
-// History: before 2026-08-02 only CHECK: / CHECK-NOT: were parsed and
-// every other variant was SILENTLY SKIPPED — ~30 fixtures for the
-// deleted unboxed-agg passes "passed" while asserting nothing (borrow
-// design doc §2.4; tier-1 plan U-T1.3.0). Unrecognised CHECK-* variants
-// are now a hard parse error so that failure mode cannot recur. Until
-// 2026-10-24 matching was order-insensitive everywhere (plans/review-bug-list-fixes.md,
-// CHECK order), which hid arithmetic_int_minmax.mlir's MIN_INT bug.
+// A directive that is silently skipped leaves a test that passes while it checks nothing. An unrecognised CHECK
+// variant is therefore an error, and so are most malformed process directives.
 //
-// FileCheck-style {{regex}} markers inside any pattern are honoured:
-// everything outside {{...}} matches literally, the body inside is
-// inlined verbatim into the compiled regex. Patterns without {{ }}
-// use fast substring search.
+// The CHECK directives follow LLVM's FileCheck, with differences given below. They are written here with the prefix
+// `// CHECK:`. A caller may pass another, such as `-- CHECK:` for Elm, and the variants are derived from it. A
+// directive may stand anywhere on a line, and only one on a line counts.
 //
-// Four sites use this header (CodegenIsolatedTest, SpanCodegenTest,
-// ElmE2ETestBase, aot_e2e_main).
+//   CHECK:       the pattern must match.
+//   CHECK-NOT:   the pattern must match nowhere in the output. FileCheck looks only between the matches around it.
+//   CHECK-DAG:   consecutive CHECK-DAGs match in any order, without overlapping one another.
+//   CHECK-LABEL: divides the output into blocks. The labels are matched first, in order, and the directives between
+//                two labels must match between the matches of those labels.
+//   CHECK-SAME:  must match on the line where the constraint before it matched, at or after the end of that match.
+//   CHECK-NEXT:  must match on the line after the one where the constraint before it matched.
+//
+// CHECK-SAME and CHECK-NEXT are *continuations*: they attach to the nearest *positive* directive (any but CHECK-NOT)
+// before them, whose own pattern is then the *base pattern* of a group. With no positive directive to attach to, at the
+// start of the file or after a CHECK-NOT, a continuation counts as a plain CHECK.
+//
+// What the written order of the directives means depends on `CheckOrder`. `Ordered`, the default, is FileCheck's
+// meaning and the one described above. In `Unordered`, a positive pattern only has to appear somewhere, so CHECK-DAG
+// and CHECK-LABEL are plain CHECKs; the Elm end-to-end hosts pass it, because their fixtures were not written with the
+// order in mind. The two also differ in how a group is matched:
+//
+//   - `Ordered` takes the first match of the base pattern in the text allowed, and fails if a continuation does not
+//     follow it. A CHECK-DAG whose group overlaps that of an earlier one in the same series is then looked for further
+//     on.
+//   - `Unordered` tries each match of the base pattern in turn. For each it takes the first match of a continuation.
+//
+// A pattern is literal text, except that `{{...}}` holds an ECMAScript regular expression, which ends at the first
+// `}}`. Its text is inserted as it is, with no group around it, so an alternation `a{{b|c}}d` means `ab` or `cd`;
+// write `a{{(b|c)}}d`. If the resulting expression is malformed, the whole pattern, braces included, is searched for as
+// literal text. A CHECK then usually fails, but a CHECK-NOT usually passes, and hides the mistake.
 
 #pragma once
 
@@ -64,40 +58,40 @@
 
 namespace eco_test {
 
-/**
- * One CHECK directive parsed out of a test file, plus any SAME/NEXT
- * continuation constraints attached to it. A positive pattern with no
- * continuations means "appears somewhere in the output"; with
- * continuations, some single base match must additionally satisfy each
- * continuation (same-line-after / next-line) in order. Negative
- * (negated=true) patterns must not appear anywhere and never carry
- * continuations.
- */
+/// One positive directive with its continuations, or one CHECK-NOT.
+///
+/// `extractCheckPatterns` never gives a negated pattern continuations, and `verifyPatterns` ignores any it finds there.
 struct CheckPattern {
+    /// A CHECK-SAME or CHECK-NEXT attached to the pattern.
     struct Continuation {
+        /// Where the continuation must match, relative to the match of the constraint before it.
         enum class Kind { SameLine, NextLine };
         Kind kind;
         std::string pattern;
     };
 
-    // Which directive introduced a positive pattern (ordering only; see
-    // verifyPatterns). Negated patterns are always Kind::Check.
+    /// The directive a positive pattern came from. Only `CheckOrder::Ordered` uses it. The parser gives `Check` to a
+    /// CHECK-NOT and to a CHECK-SAME or CHECK-NEXT that had nothing to attach to.
     enum class Kind { Check, Dag, Label };
 
     std::string pattern;
-    bool negated;
+    bool negated;  ///< Whether this is a CHECK-NOT.
     std::vector<Continuation> continuations;
     Kind kind = Kind::Check;
 };
 
-/// How verifyPatterns treats the written order of positive directives
-/// (see the header comment).
+/// How `verifyPatterns` treats the written order of positive directives. CHECK-NOT is unaffected: its pattern must be
+/// absent from the whole output under either value.
+///
+/// Under `Ordered`, each directive must match at or after the end of the match before it, CHECK-DAG and CHECK-LABEL
+/// have their FileCheck meaning, and a regular expression never matches across lines.
+///
+/// Under `Unordered`, each positive pattern only has to appear somewhere. A CHECK-NOT, or a positive pattern without
+/// continuations, is searched for in the output as a whole, so its regular expression can match across lines.
 enum class CheckOrder { Ordered, Unordered };
 
-/**
- * Strip leading and trailing whitespace from a CHECK / CHECK-NOT
- * pattern body.
- */
+/// Returns `pattern` without its leading spaces and tabs and its trailing spaces, tabs, carriage returns and newlines.
+/// Text with nothing else in it is not emptied: some of those characters remain.
 inline std::string trimCheckPattern(std::string pattern) {
     size_t start = pattern.find_first_not_of(" \t");
     if (start != std::string::npos) {
@@ -112,11 +106,8 @@ inline std::string trimCheckPattern(std::string pattern) {
 
 namespace detail {
 
-/**
- * Derive a variant prefix from the base check prefix by inserting
- * `-WORD` before the trailing colon: "// CHECK:" + "DAG" → "// CHECK-DAG:".
- * Falls back to appending if the base has no trailing colon.
- */
+/// Returns the prefix of the directive variant `word`, made by putting `-word` before the colon that ends
+/// `checkPrefix`: `// CHECK:` and `DAG` give `// CHECK-DAG:`. A prefix without a final colon gets `-word:` appended.
 inline std::string variantPrefix(const char* checkPrefix, const char* word) {
     std::string base(checkPrefix);
     if (!base.empty() && base.back() == ':') {
@@ -128,12 +119,9 @@ inline std::string variantPrefix(const char* checkPrefix, const char* word) {
     return base;
 }
 
-/**
- * Compile a CHECK pattern into a regex string: literal segments are
- * escaped, `{{...}}` bodies are inlined verbatim. Returns std::nullopt
- * for patterns without any `{{` (callers should use the substring fast
- * path).
- */
+/// Returns the regular expression that `pattern` stands for: the text outside `{{...}}` escaped, and the text inside
+/// as it is. From a `{{` that is never closed, the rest is literal. Returns `std::nullopt` for a pattern with no `{{`,
+/// which can be searched for as plain text. The result is not checked for being well formed.
 inline std::optional<std::string> buildCheckRegexStr(const std::string& pattern) {
     if (pattern.find("{{") == std::string::npos) {
         return std::nullopt;
@@ -158,7 +146,7 @@ inline std::optional<std::string> buildCheckRegexStr(const std::string& pattern)
         appendLiteral(open);
         size_t close = pattern.find("}}", open + 2);
         if (close == std::string::npos) {
-            // Unmatched `{{` — rewind and treat the rest as literal.
+            // Never closed: the rest, braces included, is literal.
             pos = open;
             appendLiteral(pattern.size());
             break;
@@ -169,11 +157,9 @@ inline std::optional<std::string> buildCheckRegexStr(const std::string& pattern)
     return re;
 }
 
-/**
- * Find the first match of `pattern` in `text` starting at offset
- * `from`. Returns the [begin, end) offsets of the match, or nullopt.
- * Honours {{regex}}; malformed regex falls back to substring search.
- */
+/// Returns the begin and end offsets in `text` of the first match of `pattern` at or after `from`, or `std::nullopt` if
+/// there is none. A regular expression sees only the text from `from` on, so `^` matches at `from`. A malformed one
+/// makes the whole pattern literal text.
 inline std::optional<std::pair<size_t, size_t>> findPatternIn(
         const std::string& text, size_t from, const std::string& pattern) {
     if (from > text.size()) {
@@ -204,10 +190,13 @@ inline std::optional<std::pair<size_t, size_t>> findPatternIn(
 
 namespace detail {
 
-/// One directive prefix family: "// CHECK:" plus the variants derived from it.
+/// The prefixes of one directive family: the CHECK prefix, the CHECK-NOT prefix, and those of the variants derived from
+/// the CHECK prefix.
 struct PrefixFamily {
+    // `bareBase` is the CHECK prefix without its colon, as in `// CHECK`. It finds variants not among the others.
     std::string check, notP, dag, same, next, label, bareBase;
 
+    /// Derives the variants from `checkPrefix`. `checkNotPrefix` is taken as given.
     PrefixFamily(const char* checkPrefix, const char* checkNotPrefix)
         : check(checkPrefix), notP(checkNotPrefix),
           dag(variantPrefix(checkPrefix, "DAG")),
@@ -215,18 +204,22 @@ struct PrefixFamily {
           next(variantPrefix(checkPrefix, "NEXT")),
           label(variantPrefix(checkPrefix, "LABEL")),
           bareBase(checkPrefix) {
-        // For the unknown-variant guard: "// CHECK" (base prefix minus colon).
         if (!bareBase.empty() && bareBase.back() == ':') bareBase.pop_back();
     }
 };
 
+/// Returns the CHECK directives of every family in `families`, in the order of the lines of `content`.
+///
+/// A line belongs to the first family with a directive on it. A directive with nothing after its prefix is skipped.
+/// Throws `std::runtime_error` for a line that holds no known directive of any family but does hold an unknown variant
+/// of one, such as `// CHECK-COUNT-3:`. With a space or tab before the colon the text is taken for prose and ignored.
+/// So are the variant `MODE` and any whose name starts with `MLIR`, which are directives read separately.
 inline std::vector<CheckPattern> extractCheckPatternsImpl(
         const std::string& content, const std::vector<PrefixFamily>& families) {
     enum class D { None, Not, Same, Next, Dag, Label, Check };
 
     std::vector<CheckPattern> patterns;
-    // Index into `patterns` of the most recent positive directive a
-    // SAME/NEXT may attach to; -1 when none (start of file / after NOT).
+    // The index in `patterns` of the positive directive that a continuation attaches to, or -1 if there is none.
     int lastPositive = -1;
 
     auto grab = [](const std::string& line, size_t pos, size_t prefixLen) {
@@ -238,7 +231,7 @@ inline std::vector<CheckPattern> extractCheckPatternsImpl(
     while (std::getline(stream, line)) {
         D d = D::None;
         std::string p;
-        std::string unknown;  // an unrecognised `<prefix>-WORD:` seen on this line
+        std::string unknown;  // the first unknown variant on this line, as `<prefix>-WORD:`
         for (const PrefixFamily& f : families) {
             size_t pos;
             if ((pos = line.find(f.notP)) != std::string::npos) {
@@ -255,14 +248,9 @@ inline std::vector<CheckPattern> extractCheckPatternsImpl(
                 d = D::Check; p = grab(line, pos, f.check.size());
             } else if ((pos = line.find(f.bareBase + "-")) != std::string::npos &&
                        unknown.empty()) {
-                // An unrecognised CHECK-* variant (e.g. CHECK-COUNT-3:).
-                // Guard: only flag it when it looks like a directive (has a
-                // colon after the variant word) — otherwise prose mentioning
-                // "CHECK-..." in comments would trip this. The `MLIR` word
-                // family ("-- CHECK-MLIR:" / "-- CHECK-MLIR-NOT:") is a
-                // separate directive family parsed by a second
-                // extractCheckPatterns pass (ElmE2ETestBase) — exempt, and so
-                // is "-- CHECK-MODE:", a process directive (below).
+                // A colon straight after the variant's name marks a directive; without it this is prose. MLIR names a
+                // family of its own, which the caller reads in a second pass with its own prefix, and CHECK-MODE is a
+                // process directive.
                 size_t colon = line.find(':', pos + f.bareBase.size());
                 size_t wordEnd = line.find_first_of(" \t", pos + f.bareBase.size());
                 if (colon != std::string::npos &&
@@ -317,15 +305,14 @@ inline std::vector<CheckPattern> extractCheckPatternsImpl(
 
 }  // namespace detail
 
-/**
- * Parse CHECK-family lines out of `content`. Variant prefixes
- * (CHECK-NOT / CHECK-DAG / CHECK-SAME / CHECK-NEXT / CHECK-LABEL) are
- * derived from `checkPrefix`; `checkNotPrefix` is kept as an explicit
- * parameter for API stability with the existing call sites. Any other
- * `CHECK-*:` variant derived from the base prefix (e.g. CHECK-COUNT)
- * throws — silent skipping is exactly the vacuous-fixture failure mode
- * this parser previously had.
- */
+/// Returns the CHECK directives in `content`, in file order, with each continuation attached to its base pattern.
+///
+/// `checkPrefix` is the prefix of a plain CHECK, colon included, and the prefixes of the other variants are derived
+/// from it, except that of CHECK-NOT, which is `checkNotPrefix`. Neither may be null. A directive with nothing after
+/// its prefix is skipped, but one followed only by blanks is kept, with blanks as its pattern.
+///
+/// Throws `std::runtime_error` for a line whose only directive is an unsupported variant of `checkPrefix`, such as
+/// `// CHECK-COUNT-3:`. Variants named `MODE`, or with a name that starts with `MLIR`, are ignored instead.
 inline std::vector<CheckPattern> extractCheckPatterns(
         const std::string& content,
         const char* checkPrefix = "// CHECK:",
@@ -333,11 +320,11 @@ inline std::vector<CheckPattern> extractCheckPatterns(
     return detail::extractCheckPatternsImpl(content, {{checkPrefix, checkNotPrefix}});
 }
 
-/**
- * FileCheck's --check-prefixes for `//` fixtures: the directives of every
- * named prefix (e.g. {"CHECK", "JIT"} → `// CHECK:`, `// JIT-NOT:`, ...), in
- * file order. A line is attributed to the first prefix that names it.
- */
+/// Returns the CHECK directives in `content` for the named prefixes, in file order, as FileCheck's `--check-prefixes`
+/// does. The names have no comment marker or colon: `{"CHECK", "JIT"}` selects `// CHECK:`, `// JIT-NOT:` and so on.
+///
+/// A line that holds directives of several prefixes counts for the first of them in `prefixes`. Directives with other
+/// prefixes are ignored, and unsupported variants of the named ones are treated as in `extractCheckPatterns`.
 inline std::vector<CheckPattern> extractCheckPatternsForPrefixes(
         const std::string& content, const std::vector<std::string>& prefixes) {
     std::vector<detail::PrefixFamily> families;
@@ -349,10 +336,8 @@ inline std::vector<CheckPattern> extractCheckPatternsForPrefixes(
     return detail::extractCheckPatternsImpl(content, families);
 }
 
-/**
- * True iff `output` contains a substring matching `pattern` (ignoring
- * continuations — see verifyPatterns for group matching).
- */
+/// Returns whether `pattern` matches anywhere in `output`. The output is searched as one text, not line by line. A
+/// malformed regular expression makes the whole pattern literal text.
 inline bool patternMatches(const std::string& output,
                             const std::string& pattern) {
     auto reStr = detail::buildCheckRegexStr(pattern);
@@ -368,17 +353,13 @@ inline bool patternMatches(const std::string& output,
 
 namespace detail {
 
-/**
- * Match a base pattern + its SAME/NEXT continuation chain against the
- * output, line-oriented: some occurrence of the base pattern on some
- * line must satisfy every continuation (SAME: same line, at/after the
- * previous constraint's end; NEXT: anywhere on the following line,
- * advancing one line per NEXT).
- */
+/// Returns whether some match of the base pattern of `cp`, on one of `lines`, is followed by all its continuations.
+///
+/// Each match of the base pattern is tried. From there each continuation takes its first match, on the same line at or
+/// after the end of the previous one, or anywhere on the next line; a later match of a continuation is not tried.
 inline bool groupMatches(const std::vector<std::string>& lines,
                          const CheckPattern& cp) {
     for (size_t i = 0; i < lines.size(); ++i) {
-        // Try every occurrence of the base pattern on this line.
         size_t searchFrom = 0;
         while (true) {
             auto base = findPatternIn(lines[i], searchFrom, cp.pattern);
@@ -406,6 +387,7 @@ inline bool groupMatches(const std::vector<std::string>& lines,
     return false;
 }
 
+/// Returns the lines of `output` without their line ends, which may be `\n` or `\r\n`.
 inline std::vector<std::string> splitLines(const std::string& output) {
     std::vector<std::string> lines;
     std::istringstream stream(output);
@@ -421,11 +403,12 @@ inline std::vector<std::string> splitLines(const std::string& output) {
 
 namespace detail {
 
-/**
- * First match of `pattern` in text[from, to): [begin, end) offsets, or
- * nullopt. Honours {{regex}} (`^`, `\b` see the text before `from`);
- * malformed regex falls back to substring search.
- */
+/// Returns the begin and end offsets of the first match of `pattern` that lies within `text` from `from` up to `to`, or
+/// `std::nullopt` if there is none.
+///
+/// A regular expression is matched one line at a time, so a match never crosses lines. `^` matches at the start of a
+/// line but not at a `from` inside one, and `$` matches at the end of a line or at `to`. A malformed expression makes
+/// the whole pattern literal text.
 inline std::optional<std::pair<size_t, size_t>> findPatternInRange(
         const std::string& text, size_t from, size_t to, const std::string& pattern) {
     if (to > text.size()) to = text.size();
@@ -442,8 +425,6 @@ inline std::optional<std::pair<size_t, size_t>> findPatternInRange(
     try {
         std::regex re(*reStr);
         std::smatch m;
-        // Line by line, as in FileCheck: a match never spans lines, and `^` /
-        // `$` anchor at line boundaries.
         size_t lineBegin = from;
         while (lineBegin > 0 && text[lineBegin - 1] != '\n') --lineBegin;
         for (size_t start = from; start <= to;) {
@@ -465,7 +446,7 @@ inline std::optional<std::pair<size_t, size_t>> findPatternInRange(
     }
 }
 
-/// 1-based line number of offset `pos` (for diagnostics).
+/// Returns the number, counted from 1, of the line of `text` that holds offset `pos`.
 inline size_t lineNumberAt(const std::string& text, size_t pos) {
     size_t n = 1;
     for (size_t i = 0; i < pos && i < text.size(); ++i)
@@ -473,14 +454,14 @@ inline size_t lineNumberAt(const std::string& text, size_t pos) {
     return n;
 }
 
-/**
- * Ordered match of a base pattern + its SAME/NEXT chain inside
- * text[from, to): as in FileCheck, the FIRST base occurrence, whose
- * continuations must then all hold (no retry at a later occurrence).
- * Returns [base begin, end of the last constraint's match).
- */
+/// Finds the group `cp` within `text` from `from` up to `to`, and returns the offsets where its base pattern's match
+/// begins and its last constraint's match ends.
+///
+/// Only the first match of the base pattern is considered. If a continuation does not follow it, the result is
+/// `std::nullopt`, even where a later match of the base pattern would do.
 inline std::optional<std::pair<size_t, size_t>> findGroupInRange(
         const std::string& text, size_t from, size_t to, const CheckPattern& cp) {
+    // The end of the line that holds `pos`, or `to` if that comes first.
     auto lineEnd = [&](size_t pos) {
         size_t e = text.find('\n', pos);
         return std::min(e == std::string::npos ? text.size() : e, to);
@@ -503,6 +484,7 @@ inline std::optional<std::pair<size_t, size_t>> findGroupInRange(
     return std::make_pair(base->first, curEnd);
 }
 
+/// Returns the text that names `cp` in a diagnostic: its base pattern and how many continuations it has.
 inline std::string describeGroup(const CheckPattern& cp) {
     std::string d = cp.pattern;
     if (!cp.continuations.empty())
@@ -511,10 +493,11 @@ inline std::string describeGroup(const CheckPattern& cp) {
     return d;
 }
 
-/// Pre-2026-10-24 semantics (CheckOrder::Unordered): presence only.
+/// Implements `verifyPatterns` for `CheckOrder::Unordered`. The directives are checked in written order, and the first
+/// that fails is reported.
 inline std::string verifyPatternsUnordered(const std::string& output,
                                            const std::vector<CheckPattern>& patterns) {
-    std::vector<std::string> lines;  // lazily split, only if a group needs it
+    std::vector<std::string> lines;  // filled when the first pattern with continuations is reached
     bool linesSplit = false;
     for (const auto& cp : patterns) {
         if (cp.negated) {
@@ -540,18 +523,22 @@ inline std::string verifyPatternsUnordered(const std::string& output,
     return "";  // Success
 }
 
-/// FileCheck semantics (CheckOrder::Ordered); see the header comment.
+/// Implements `verifyPatterns` for `CheckOrder::Ordered`.
+///
+/// CHECK-NOTs are checked first, then the CHECK-LABELs are placed, then the directives of each block. Each search takes
+/// the first match it can and never goes back, so a CHECK-DAG placed early can take the only text that would have
+/// matched a later one.
 inline std::string verifyPatternsOrdered(const std::string& output,
                                          const std::vector<CheckPattern>& patterns) {
-    // CHECK-NOT: absent from the whole output.
     for (const auto& cp : patterns) {
         if (cp.negated && findPatternInRange(output, 0, output.size(), cp.pattern)) {
             return "Unexpected pattern (CHECK-NOT): " + cp.pattern;
         }
     }
 
-    // Why a positive group found nothing in [from, to): it is missing
-    // altogether, or it only occurs outside the window the order allows.
+    // The message for a group not found from `from` up to `to`. If the base pattern matches there, the message blames a
+    // continuation, which is wrong for a CHECK-DAG refused for overlapping another. If it does not, and
+    // `findGroupInRange` finds the group in the whole output, the message says where.
     auto missing = [&](const CheckPattern& cp, size_t from, size_t to,
                        const char* what) -> std::string {
         std::string msg = "Missing pattern" + std::string(what) + ": " + describeGroup(cp);
@@ -569,7 +556,7 @@ inline std::string verifyPatternsOrdered(const std::string& output,
         return msg;
     };
 
-    // CHECK-LABEL: matched first, in order; they split the output into blocks.
+    // The labels: their indexes in `patterns`, and where each matched.
     std::vector<size_t> labelIdx;
     std::vector<std::pair<size_t, size_t>> labelMatch;
     size_t cur = 0;
@@ -583,7 +570,8 @@ inline std::string verifyPatternsOrdered(const std::string& output,
         cur = m->second;
     }
 
-    // Directives [first, last) must match in output [from, to).
+    // Matches the directives with indexes from `first` up to `last` in the output from `from` up to `to`. Returns the
+    // diagnostic, or an empty string if all match.
     auto matchBlock = [&](size_t first, size_t last, size_t from,
                           size_t to) -> std::string {
         size_t cursor = from;
@@ -597,8 +585,8 @@ inline std::string verifyPatternsOrdered(const std::string& output,
                 ++i;
                 continue;
             }
-            // A run of CHECK-DAGs (CHECK-NOTs inside it are global, above):
-            // each from `cursor`, never overlapping another of the run.
+            // A run of CHECK-DAGs, which a CHECK-NOT does not end. Each is searched for from `cursor`, and the span of
+            // its whole group must not overlap that of another in the run.
             std::vector<std::pair<size_t, size_t>> taken;
             size_t groupEnd = cursor;
             for (; i < last && (patterns[i].negated ||
@@ -640,14 +628,11 @@ inline std::string verifyPatternsOrdered(const std::string& output,
 
 }  // namespace detail
 
-/**
- * Verify that the output satisfies every CHECK directive: positive
- * patterns must appear (with any SAME/NEXT continuations satisfied by
- * a single base match; in written order under CheckOrder::Ordered),
- * negated ones must not appear anywhere. Returns empty string on
- * success, or a single diagnostic identifying the offending pattern on
- * failure.
- */
+/// Checks `output` against `patterns`, reading their order as `order` says. Returns an empty string if every directive
+/// is satisfied, and otherwise a message about one that is not.
+///
+/// A positive pattern must match, together with its continuations. A CHECK-NOT pattern must match nowhere in `output`,
+/// whatever the order. With no patterns the result is success, so a caller that expects some must check for that.
 inline std::string verifyPatterns(const std::string& output,
                                    const std::vector<CheckPattern>& patterns,
                                    CheckOrder order = CheckOrder::Ordered) {
@@ -656,129 +641,116 @@ inline std::string verifyPatterns(const std::string& output,
 }
 
 // ----------------------------------------------------------------------------
-// Process directives (plans/eco-system-library.md Phase 1 step 8c). Each must
-// start a line so prose mentioning a directive is not picked up.
+// Process directives. Each must start its line, so that prose which mentions one is not picked up. What follows is what
+// the harnesses do with them; what each reader below accepts is said there.
 //
-//   -- EXIT: <n>     expected process exit status. The JIT harness enforces it
-//                    (default 0) for checkProcessOutput suites, and a test that
-//                    has it runs in process-output mode in any suite (Phase 7:
-//                    EcoSystem* stress programs that end with System.exit); the
-//                    AOT runner enforces it only when present.
-//   -- STDIN: <text> text fed to the program's stdin through a pipe. One space
-//                    after the colon is a separator; `\n`, `\t` and `\\` are
-//                    unescaped; repeated lines are concatenated in order.
+// The native harnesses are the JIT harness (ElmE2ETestBase.hpp) and the AOT runner (aot_e2e_main.cpp), which runs
+// executables, or eco-run with its eco-run engine. The JS runner is test/scripts/run-js-e2e.js, the stock-Elm runner
+// run-elm-e2e.js, and the JVM runner run-jvm-e2e.js. In the JIT harness each program runs in a child process, in one of
+// two modes. In *process-output mode* the harness judges how the process ended and what it printed. In *test mode* the
+// child itself compares the program's output with the CHECK lines.
+//
+// Which tests run, and what counts as passing:
+//
 //   -- LINUX-ONLY: <reason>
-//                    the test needs Linux (e.g. /dev/full); every harness skips
-//                    it, printing the reason, on any other host. The JS runner
-//                    reads it too (test/scripts/run-js-e2e.js).
+//                    The test needs Linux, for example for /dev/full. The runners skip it on any other host, except
+//                    that the JS and stock-Elm runners fail it in a suite where they allow no skips.
 //   -- JS-ONLY: <reason>
-//                    the test checks behaviour only the JS backend has (e.g. a
-//                    port payload type JS rejects and native accepts): the native
-//                    harnesses (JIT and AOT) skip it, printing the reason; the
-//                    stock-Elm and JS runners run it.
-//   -- XFAIL-NATIVE: <reason>
-//                    the native harnesses (JIT and AOT) expect the test's output
-//                    or exit checks to fail: a failure is reported as a pass
-//                    (XFAIL), a pass as a failure (XPASS) so a stale mark cannot
-//                    linger. A compile failure stays a failure. The JS runner
-//                    ignores it: on JS the test must pass
-//                    (plans/char-case-mapping-elm-exact.md Step 0).
-//   -- COMPILE-ERROR: <what>
-//                    the program must be rejected by the compiler: the test
-//                    passes iff compiling it fails and the CHECK-family lines
-//                    match the compiler's output (the error report); nothing is
-//                    run, and EXIT, STDIN and the environment directives do not
-//                    apply. A file with this line is a test even without a
-//                    `main`. JIT harness (ElmE2ETestBase.hpp) and the stock-Elm
-//                    runner (test/scripts/run-elm-e2e.js).
-//   -- DIVERGENCE: <how Elm behaves instead>
-//                    documentation, on every test of test/eco-divergence, whose CHECK
-//                    lines are eco's behaviour where it differs from Elm 0.19.1. No
-//                    harness reads it; the stock-Elm and JS runners skip that suite.
-//   -- TEXT-MLIR: <why>
-//                    the JIT harness compiles the test with `--text-mlir` (MLIR text
-//                    through Mlir.Pretty, not bytecode), as ECO_TEXT_MLIR=1 does for
-//                    every test, so that the text printer stays covered and checked
-//                    end to end. The other runners ignore it.
-//   -- CHECK-MODE: optimized
-//                    the test's CHECK-MLIR lines describe optimized-mode codegen,
-//                    made by passes that dev mode turns off (fusion, eta-expansion,
-//                    LSS; plans/dev-and-optimized-modes.md). When ECO_E2E_DEV_MODE
-//                    asks for dev mode, the JIT harness skips those lines and still
-//                    runs the program and checks its output. `optimized` is the
-//                    only value; any other is an error. The other runners ignore it.
+//                    The test checks behaviour that only JavaScript output has, such as rejecting a port payload type
+//                    that native code accepts. The native harnesses and the JVM runner skip it. The JS and stock-Elm
+//                    runners run it.
 //   -- SKIP-JVM: <reason>
-//                    the JVM runner (test/scripts/run-jvm-e2e.js, jvm-e2e/directives.js)
-//                    skips the test, and rejects the line without a reason; for behaviour
-//                    the JVM backend cannot have (E8, docs/jvm-backend.md). The native
-//                    harnesses and the JS runners ignore it, as they ignore `-- SKIP-JS:`.
+//                    The JVM runner skips the test, for behaviour the JVM backend cannot have, and rejects the line if
+//                    it has no reason. It is not read here.
 //   -- LEVEL-DEPENDENT: <reason>
-//                    a program whose behaviour depends on the level its functions are
-//                    compiled at (unbounded recursion: folded away at -O2, a stack
-//                    overflow at -O0, an endless loop where only the recursive function
-//                    is at -O2). The eco-run engine of the AOT runner (aot_e2e_main.cpp)
-//                    runs it only when eco-run compiles every unit at the native level
-//                    (-O2, no tiering); in a run whose ECO_RUN_EXTRA_FLAGS start units below
-//                    -O2 or tier (the tier legs) it lists it as skipped (LEVEL-DEPENDENT),
-//                    because no outcome of such a run is wrong. The reason is required; at
-//                    most one line. Every other harness ignores it.
+//                    The program behaves differently at different optimization levels. Unbounded recursion, for
+//                    example, may be folded away at -O2 and overflow the stack at -O0. The eco-run engine of the AOT
+//                    runner skips it if the flags forwarded to `eco-run`, or `ECO_RUN_TIER`, may leave code at another
+//                    level than -O2, because no outcome of such a run would be wrong. The `-O0` that the runner itself
+//                    passes in dev mode is not taken into account. Elsewhere the test runs as usual.
+//   -- XFAIL-NATIVE: <reason>
+//                    The run is expected to fail in the native harnesses. A wrong output, a wrong exit status or a
+//                    crash is reported as a pass (XFAIL), and a successful run as a failure (XPASS), so that a mark no
+//                    longer needed is noticed. A test that does not compile still fails, and under `eco-run` so does a
+//                    timeout or a failure that is not the program's. The other runners ignore the line, so there the
+//                    test must pass.
+//   -- COMPILE-ERROR: <what>
+//                    The compiler must reject the program. The test passes if compiling fails and the CHECK lines, of
+//                    which there must be at least one, match the compiler's output. Nothing is run, so directives about
+//                    the run do not apply. The JIT harness and the stock-Elm and JVM runners perform the check, and
+//                    take such a file as a test even without a `main`. The AOT runner lists it as skipped if it has a
+//                    `main`, and otherwise passes over it. The JS runner does not know the directive.
+//   -- DIVERGENCE: <how Elm behaves instead>
+//                    Documentation, which no harness acts on. It says how Elm 0.19.1 differs from the behaviour that
+//                    the test's CHECK lines expect. Most tests with this line are in test/eco-divergence.
 //
-// Child-environment directives (plans/kernel-lib-bug-fixes.md, "Shared
-// infrastructure"). Applied by the JIT harness (ElmE2ETestBase.hpp
-// runMlirTestsParallel / runElmChild), the AOT runner (aot_e2e_main.cpp
-// run_elf) and the JS runner (test/scripts/run-js-e2e.js), in every suite and
-// both JIT modes; a malformed line fails the test.
-//   -- ENV: NAME=VALUE
-//                    NAME is set to VALUE in the program's environment
-//                    (repeatable). `${VAR}` in VALUE is replaced by a variable
-//                    the harness knows: ECO_TEST_PORT (this test's free port)
-//                    or any variable of the harness's own environment, e.g.
-//                    ECO_TEST_HTTP_URL, ECO_TEST_HTTPS_URL, ECO_TEST_PROXY_URL,
-//                    CURL_CA_BUNDLE (TestServerConfig.hpp / TestHttpServer.hpp;
-//                    only the suites that start the HTTP test server have
-//                    them). An unknown `${VAR}` is an error; `$$` is a literal
-//                    `$`. JIT: set when the child is spawned, so it is seen
-//                    from process start (heap config included).
-//   -- UNSETENV: NAME [NAME...]
-//                    the program runs without these variables (repeatable).
-//                    JIT: removed in the child before the program starts (the
-//                    harness's own start-up code still saw them); AOT: removed
-//                    before exec; JS: left out of node's environment. A name
-//                    both set (ENV) and unset is an error.
-//   -- RLIMIT-FSIZE: <bytes>
-//                    RLIMIT_FSIZE (soft and hard) is <bytes> for the program,
-//                    with SIGXFSZ ignored, so a write past the limit fails with
-//                    EFBIG instead of killing the process. The limit covers
-//                    every regular file the process writes, the captured
-//                    stdout/stderr file of the JIT/AOT runs included (its
-//                    output reaches the CHECKs through shared memory, the raw
-//                    stdout file only in process mode), so keep it above what
-//                    the test prints. POSIX only; JS: through `prlimit` (the
-//                    test is skipped with a note where it is missing).
+// How the JIT harness compiles a test, unless it is a COMPILE-ERROR test, for which these lines have no effect. The
+// other runners do nothing with them:
+//
+//   -- TEXT-MLIR: <why>
+//                    The compiler writes the MLIR as text, not bytecode, which keeps its text printer tested. Setting
+//                    ECO_TEXT_MLIR=1 asks for the same in every such compile.
+//   -- CONFIG: <json>
+//                    The JSON becomes the compiler's `--config` file, for a test of a setting that is not the default,
+//                    such as `{ "aggPromote": false }`. A setting that native code refuses cannot be used. The other
+//                    runners that compile the test do so without it, so the CHECK lines must hold there too.
+//   -- CHECK-MODE: optimized
+//                    The test's CHECK-MLIR lines, which are CHECK directives with the prefix `-- CHECK-MLIR:` that the
+//                    JIT harness matches against the compiled MLIR, describe what the compiler makes in optimized
+//                    mode, through passes that dev mode turns off. When ECO_E2E_DEV_MODE asks for dev mode, those lines
+//                    are not checked, but the program still runs and its output is. The value is looked at only in
+//                    such a run.
+//
+// How the program runs:
+//
+//   -- EXIT: <n>     The exit status to expect. In the JIT harness the line also puts the test into process-output
+//                    mode, where the default is 0; test mode does not check the status. The AOT runner checks the
+//                    status only if the line is present. The JS, stock-Elm and JVM runners expect 0 without it.
+//   -- STDIN: <text> Text for the program's standard input. Without it standard input is empty.
 //   -- STDIN-DELAY-MS: <n>
-//                    stdin is a pipe that stays open, empty, for <n> ms; then
-//                    the `-- STDIN:` text (if any) is written and the pipe is
-//                    closed (EOF). Without it the `-- STDIN:` text is in the
-//                    pipe before the program starts. JIT: the n ms count from
-//                    the call of the compiled `main` (not from the child's
-//                    start, before the JIT compile); AOT / JS: from the
-//                    process start. In the JIT harness either
-//                    directive now applies in both modes (before: process mode
-//                    only).
-//   -- BOXES: <n>    at most n boxed Int, Float and Char allocations in the JIT
-//                    child (plans/primitive-boxing-elimination.md step 0). The JIT
-//                    harness spawns the child with ECO_INLINE_ALLOC=0 (so compiled
-//                    boxes reach the runtime) and ECO_BOX_CENSUS_OUT, and the
-//                    child reports the census's counters; a failure names the
-//                    census file. AOT and JS parse it and ignore it.
+//                    Standard input is a pipe that stays open and empty for n milliseconds; the `-- STDIN:` text, if
+//                    any, is then written and the pipe closed. The JIT harness counts from just before it calls the
+//                    compiled `main`, so that compiling does not use up the delay; the others from about the start of
+//                    the process.
+//   -- ENV: NAME=VALUE
+//                    An environment variable for the program, seen from the start of its process. `${VAR}` in VALUE
+//                    stands for a variable the harness supplies, such as ECO_TEST_PORT, a free port for this test, or
+//                    one in the harness's own environment. The addresses of the HTTP test server are there only in
+//                    suites that start it.
+//   -- UNSETENV: NAME [NAME...]
+//                    The program runs without these variables. The JIT harness removes them in the child, after the
+//                    child's own start-up code has run; the others start the program without them.
+//   -- RLIMIT-FSIZE: <bytes>
+//                    The largest size to which the program may extend a file, set as RLIMIT_FSIZE with SIGXFSZ ignored,
+//                    so that a write past it fails with EFBIG and does not kill the process. If the harness captures
+//                    standard output in a file, the limit covers that file too, so keep it above what the test prints.
+//                    Where the `prlimit` program is missing, the JavaScript runners treat the test as they do a
+//                    LINUX-ONLY test on another host.
+//
+// On Windows the JIT harness runs no tests. Its code there would fail a test with STDIN, STDIN-DELAY-MS or
+// RLIMIT-FSIZE.
+//
+// The box census is the runtime's count of heap objects made to hold one Int, Float or Char:
+//
+//   -- BOXES: <n>    At most n such boxes may be made, counted from the start of the program's process, so that
+//                    building its flags and echoing its ports count too. The JIT harness turns the census on with
+//                    ECO_BOX_CENSUS_OUT. In a build with ECO_FORBID_PRIMITIVE_BOXES, which is the default, the first
+//                    such box aborts the test's process instead, whatever n is, and XFAIL-BOXES does not excuse that.
+//                    In other builds, a failure for exceeding the limit names the census file. The harness also sets
+//                    ECO_INLINE_ALLOC=0, which the count does not depend on. The JVM runner has a census of its own,
+//                    and does not count the boxes on its allow-list against n. The AOT runner only checks that the line
+//                    is well formed, and the other runners ignore it.
 //   -- XFAIL-BOXES: <reason>
-//                    only the BOXES check is expected to fail: such a failure is
-//                    XFAIL, a pass XPASS. Requires `-- BOXES:`; JIT only.
+//                    Only the BOXES check is expected to fail, with XFAIL and XPASS as for XFAIL-NATIVE. The JIT
+//                    harness and the JVM runner reject it without a `-- BOXES:` line.
+//
+// Other directives, such as FLAGS, SKIP-AOT and SKIP-JS, are read by the harnesses that use them, not here.
 // ----------------------------------------------------------------------------
 
 namespace detail {
-// Calls fn(rest) for every line that starts with `marker`, where `rest` is the
-// text after the marker with a trailing '\r' removed.
+/// Calls `fn` with the rest of each line of `content` that starts with `marker`, in file order. The rest is a
+/// `std::string` without the line end, a `\r` included, that lasts only for the call. An exception from `fn` ends the
+/// walk. `marker` must not be null.
 template <class Fn>
 inline void forEachDirectiveLine(const std::string& content, const char* marker, Fn fn) {
     const size_t mlen = std::strlen(marker);
@@ -796,9 +768,9 @@ inline void forEachDirectiveLine(const std::string& content, const char* marker,
 }
 } // namespace detail
 
-/// The `-- EXIT: <n>` directive (first occurrence), or nullopt when absent.
-/// A malformed value throws std::runtime_error so a typo cannot silently
-/// disable the check.
+/// Returns the status in the first `-- EXIT:` line of `content`, or `std::nullopt` if there is none. Throws
+/// `std::runtime_error` if that line does not hold exactly one `int`, so that a caller can report a mistyped line;
+/// later lines are not looked at. `marker`, which must not be null, replaces the text that such a line starts with.
 inline std::optional<int> extractExitDirective(const std::string& content,
                                                const char* marker = "-- EXIT:") {
     std::optional<int> result;
@@ -820,7 +792,12 @@ inline std::optional<int> extractExitDirective(const std::string& content,
     return result;
 }
 
-/// The concatenated `-- STDIN:` text, or nullopt when there is no directive.
+/// Returns the text of all `-- STDIN:` lines of `content`, joined in order with nothing between them, or `std::nullopt`
+/// if there is none.
+///
+/// One space after the colon is dropped. `\n`, `\t` and `\\` stand for a newline, a tab and a backslash, and any other
+/// backslash for itself. A line adds a newline only where it says `\n`. `marker`, which must not be null, replaces the
+/// text that such a line starts with.
 inline std::optional<std::string> extractStdinDirective(const std::string& content,
                                                         const char* marker = "-- STDIN:") {
     std::optional<std::string> result;
@@ -842,9 +819,10 @@ inline std::optional<std::string> extractStdinDirective(const std::string& conte
     return result;
 }
 
-/// Why a native harness does not run the test: its `-- JS-ONLY:` reason, or
-/// the `-- LINUX-ONLY:` reason (or "Linux only" when it gives none) on a host
-/// that is not Linux; nullopt otherwise.
+/// Returns why a native harness must skip the test, or `std::nullopt` if it can run.
+///
+/// A `-- JS-ONLY:` line is a reason on every host, and a `-- LINUX-ONLY:` line on a harness not compiled for Linux. The
+/// text starts with the directive's name, followed by what its first line says, or "no reason given".
 inline std::optional<std::string> hostSkipReason(const std::string& content) {
     std::optional<std::string> jsOnly;
     detail::forEachDirectiveLine(content, "-- JS-ONLY:", [&](const std::string& rest) {
@@ -868,8 +846,8 @@ inline std::optional<std::string> hostSkipReason(const std::string& content) {
 #endif
 }
 
-/// The `-- XFAIL-NATIVE:` reason (first occurrence; "no reason given" when
-/// blank), or nullopt when the test has no such line.
+/// Returns the reason in the first `-- XFAIL-NATIVE:` line of `content`, "no reason given" if it is blank, or
+/// `std::nullopt` if there is no such line.
 inline std::optional<std::string> xfailNativeReason(const std::string& content) {
     std::optional<std::string> result;
     detail::forEachDirectiveLine(content, "-- XFAIL-NATIVE:", [&](const std::string& rest) {
@@ -881,8 +859,8 @@ inline std::optional<std::string> xfailNativeReason(const std::string& content) 
     return result;
 }
 
-/// The `-- COMPILE-ERROR:` description (first occurrence; "no description
-/// given" when blank), or nullopt when the test is an ordinary run test.
+/// Returns the description in the first `-- COMPILE-ERROR:` line of `content`, "no description given" if it is blank,
+/// or `std::nullopt` if there is no such line, which means that the program is expected to compile.
 inline std::optional<std::string> compileErrorDirective(const std::string& content) {
     std::optional<std::string> result;
     detail::forEachDirectiveLine(content, "-- COMPILE-ERROR:", [&](const std::string& rest) {
@@ -894,15 +872,30 @@ inline std::optional<std::string> compileErrorDirective(const std::string& conte
     return result;
 }
 
-/// Whether the test has a `-- TEXT-MLIR:` line.
+/// Returns whether `content` has a `-- TEXT-MLIR:` line.
 inline bool textMlirDirective(const std::string& content) {
     bool found = false;
     detail::forEachDirectiveLine(content, "-- TEXT-MLIR:", [&](const std::string&) { found = true; });
     return found;
 }
 
-/// Whether the test has `-- CHECK-MODE: optimized` (its CHECK-MLIR lines hold in
-/// optimized mode only). Throws std::runtime_error on any other value.
+/// Returns the JSON in the first `-- CONFIG:` line of `content`, or `std::nullopt` if there is none. Throws
+/// `std::runtime_error` if its text does not start with `{`. Beyond that the JSON is not checked.
+inline std::optional<std::string> configDirective(const std::string& content) {
+    std::optional<std::string> result;
+    detail::forEachDirectiveLine(content, "-- CONFIG:", [&](const std::string& rest) {
+        if (result) return;
+        std::string t = trimCheckPattern(rest);
+        const auto b = t.find_first_not_of(" \t");
+        if (b == std::string::npos || t[b] != '{')
+            throw std::runtime_error("-- CONFIG: needs a JSON object on the same line");
+        result = t;
+    });
+    return result;
+}
+
+/// Returns whether `content` has a `-- CHECK-MODE: optimized` line, which says that its CHECK-MLIR lines hold in
+/// optimized mode only. Throws `std::runtime_error` if any `-- CHECK-MODE:` line has another value.
 inline bool checkModeOptimizedDirective(const std::string& content) {
     bool found = false;
     detail::forEachDirectiveLine(content, "-- CHECK-MODE:", [&](const std::string& rest) {
@@ -916,8 +909,8 @@ inline bool checkModeOptimizedDirective(const std::string& content) {
     return found;
 }
 
-/// The `-- LEVEL-DEPENDENT:` reason, or nullopt when the test has none. Throws
-/// std::runtime_error on a line without a reason or on two lines.
+/// Returns the reason in the `-- LEVEL-DEPENDENT:` line of `content`, or `std::nullopt` if there is none. Throws
+/// `std::runtime_error` for a line without a reason, or for a second line.
 inline std::optional<std::string> levelDependentReason(const std::string& content) {
     std::optional<std::string> result;
     detail::forEachDirectiveLine(content, "-- LEVEL-DEPENDENT:", [&](const std::string& rest) {
@@ -930,9 +923,10 @@ inline std::optional<std::string> levelDependentReason(const std::string& conten
     return result;
 }
 
-/// The `-- ENV: NAME=VALUE` pairs in file order, VALUE unexpanded (see
-/// expandDirectiveVars). Throws std::runtime_error on a line without `=` or
-/// with an empty / malformed NAME.
+/// Returns the name and value of each `-- ENV:` line of `content`, in file order. The value has the blanks at its end
+/// removed and its `${VAR}`s left as written. Throws `std::runtime_error` for a line without `=`, or with a name that
+/// is empty or holds a space, a tab or `$`. `marker`, which must not be null, replaces the text that such a line starts
+/// with.
 inline std::vector<std::pair<std::string, std::string>> extractEnvDirectives(
         const std::string& content, const char* marker = "-- ENV:") {
     std::vector<std::pair<std::string, std::string>> out;
@@ -948,7 +942,9 @@ inline std::vector<std::pair<std::string, std::string>> extractEnvDirectives(
     return out;
 }
 
-/// The `-- UNSETENV: NAME...` names (whitespace-separated, repeatable).
+/// Returns the names in all `-- UNSETENV:` lines of `content`, in file order; a line may hold several, separated by
+/// whitespace. Throws `std::runtime_error` for a line with no name, or with a name that holds `=` or `$`. `marker`,
+/// which must not be null, replaces the text that such a line starts with.
 inline std::vector<std::string> extractUnsetenvDirectives(const std::string& content,
                                                           const char* marker = "-- UNSETENV:") {
     std::vector<std::string> out;
@@ -966,7 +962,9 @@ inline std::vector<std::string> extractUnsetenvDirectives(const std::string& con
 }
 
 namespace detail {
-// A non-negative integer directive (first occurrence), or nullopt.
+/// Returns the number in the first line of `content` that starts with `marker`, or `std::nullopt` if there is none.
+/// Throws `std::runtime_error` if that line holds anything but 1 to 18 decimal digits; later lines are not looked at.
+/// `marker` must not be null.
 inline std::optional<long long> extractCountDirective(const std::string& content, const char* marker) {
     std::optional<long long> result;
     detail::forEachDirectiveLine(content, marker, [&](const std::string& rest) {
@@ -981,26 +979,27 @@ inline std::optional<long long> extractCountDirective(const std::string& content
 }
 } // namespace detail
 
-/// The `-- RLIMIT-FSIZE: <bytes>` limit, or nullopt.
+/// Returns the limit in bytes in the first `-- RLIMIT-FSIZE:` line of `content`, or `std::nullopt` if there is none.
+/// Throws `std::runtime_error` if that line does not hold a whole number of at most 18 digits.
 inline std::optional<long long> extractRlimitFsizeDirective(const std::string& content) {
     return detail::extractCountDirective(content, "-- RLIMIT-FSIZE:");
 }
 
-/// The `-- STDIN-DELAY-MS: <n>` delay, or nullopt.
+/// Returns the delay in milliseconds in the first `-- STDIN-DELAY-MS:` line of `content`, or `std::nullopt` if there is
+/// none. Throws `std::runtime_error` if that line does not hold a whole number of at most 18 digits.
 inline std::optional<long long> extractStdinDelayMsDirective(const std::string& content) {
     return detail::extractCountDirective(content, "-- STDIN-DELAY-MS:");
 }
 
-/// `-- BOXES: <n>`: at most n boxed Int, Float and Char allocations in the JIT child, from process start to the
-/// program's end (flags building and port echo included), counted by the box census
-/// (plans/primitive-boxing-elimination.md step 0). The JIT harness lowers such a test with ECO_INLINE_ALLOC=0, so
-/// that compiled boxes reach the census. First occurrence; a malformed line throws. AOT and JS ignore it.
+/// Returns the largest number of boxed Ints, Floats and Chars that the first `-- BOXES:` line of `content` allows, or
+/// `std::nullopt` if there is none. Throws `std::runtime_error` if that line does not hold a whole number of at most 18
+/// digits.
 inline std::optional<long long> extractBoxesDirective(const std::string& content) {
     return detail::extractCountDirective(content, "-- BOXES:");
 }
 
-/// The `-- XFAIL-BOXES: <reason>` reason ("no reason given" when blank), or nullopt: only the BOXES check is
-/// expected to fail (XFAIL), and a pass is XPASS. Requires `-- BOXES:`. AOT and JS ignore it.
+/// Returns the reason in the first `-- XFAIL-BOXES:` line of `content`, "no reason given" if it is blank, or
+/// `std::nullopt` if there is no such line. That the test also has a `-- BOXES:` line is for the caller to check.
 inline std::optional<std::string> xfailBoxesReason(const std::string& content) {
     std::optional<std::string> result;
     detail::forEachDirectiveLine(content, "-- XFAIL-BOXES:", [&](const std::string& rest) {
@@ -1012,8 +1011,11 @@ inline std::optional<std::string> xfailBoxesReason(const std::string& content) {
     return result;
 }
 
-/// `value` with each `${VAR}` replaced by lookup(VAR) and `$$` by `$`.
-/// `lookup` returns nullopt for a variable it does not know, which throws.
+/// Returns `value` with each `${VAR}` replaced by what `lookup` returns for `VAR`, and each `$$` by `$`. Any other `$`
+/// stands for itself, and replacement text is not expanded again.
+///
+/// `lookup` takes the name as a `const std::string&` and returns a `std::optional<std::string>`, empty for a variable
+/// it does not know. Throws `std::runtime_error` for such a variable and for a `${` that is not closed.
 template <class Lookup>
 inline std::string expandDirectiveVars(const std::string& value, Lookup lookup) {
     std::string out;
@@ -1039,9 +1041,11 @@ inline std::string expandDirectiveVars(const std::string& value, Lookup lookup) 
     return out;
 }
 
-/// The expanded `-- ENV:` pairs: `${VAR}` from `known` first, then the
-/// harness's environment. Throws on a malformed directive, an unknown
-/// variable, or a name that `-- UNSETENV:` also names.
+/// Returns the name and value of each `-- ENV:` line of `content`, in file order, with each `${VAR}` in a value
+/// replaced from `known` or, for a variable not there, from this process's environment.
+///
+/// Throws `std::runtime_error` for a malformed `-- ENV:` or `-- UNSETENV:` line, a `${` that is not closed, a variable
+/// found in neither place, or a name that both directives give.
 inline std::vector<std::pair<std::string, std::string>> resolveEnvDirectives(
         const std::string& content,
         const std::vector<std::pair<std::string, std::string>>& known = {}) {

@@ -8,6 +8,7 @@ module TestLogic.Generate.CodeGen.Invariants exposing
     , checkNone
     , allBlocks
     , TypeEnv, typeEnvOfOp, findSymbolOps, isEcoPrimitive, isUnboxable, isValidTerminator, typesMatch
+    , typeTableIndexOf
     )
 
 {-| The MLIR that the code generator produces must obey rules that no type in
@@ -85,6 +86,11 @@ is `!eco.value`. Which values are unboxed where is decided by
 # Type Environment and Helpers
 
 @docs TypeEnv, typeEnvOfOp, findSymbolOps, isEcoPrimitive, isUnboxable, isValidTerminator, typesMatch
+
+
+# Type Ids
+
+@docs typeTableIndexOf
 
 -}
 
@@ -527,3 +533,74 @@ typeEnvOfOp op =
         |> List.concatMap
             (\o -> o.results ++ List.concatMap (\r -> List.concatMap .args (allBlocks r)) o.regions)
         |> Dict.fromList
+
+
+
+-- TYPE IDS
+
+
+{-| Returns a function from a type id, as ops outside the type table write it,
+to the position of its entry in the `types` of the module's first top-level
+`eco.type_table`.
+
+When the table has a `type_keys` array, which holds one stable key per entry of
+`types`, an id is a key. The function gives the position of that key, or
+`Nothing` for a key the table lacks. The backend's `EcoDensifyTypeIds` pass maps
+keys to positions in the same way. When there is no `type_keys` array, or no
+table, an id is taken to be the position itself and is returned unchanged, with
+no check that the table has such an entry.
+
+The result is `Err` when `type_keys` holds something other than an integer, is
+not as long as `types`, is not in strictly ascending order, or holds a key below
+2^32.
+
+-}
+typeTableIndexOf : MlirModule -> Result String (Int -> Maybe Int)
+typeTableIndexOf mlirModule =
+    case List.filter (\op -> op.name == "eco.type_table") mlirModule.body |> List.head of
+        Nothing ->
+            Ok Just
+
+        Just table ->
+            case getArrayAttr "type_keys" table of
+                Nothing ->
+                    Ok Just
+
+                Just keyAttrs ->
+                    let
+                        keys =
+                            List.filterMap
+                                (\a ->
+                                    case a of
+                                        IntAttr _ k ->
+                                            Just k
+
+                                        _ ->
+                                            Nothing
+                                )
+                                keyAttrs
+
+                        typeCount =
+                            getArrayAttr "types" table |> Maybe.map List.length |> Maybe.withDefault 0
+
+                        ascending =
+                            List.map2 (<) keys (List.drop 1 keys) |> List.all identity
+                    in
+                    if List.length keys /= List.length keyAttrs then
+                        Err "type_keys holds a non-integer"
+
+                    else if List.length keys /= typeCount then
+                        Err ("type_keys has " ++ String.fromInt (List.length keys) ++ " entries but types has " ++ String.fromInt typeCount)
+
+                    else if not ascending then
+                        Err "type_keys is not in ascending order"
+
+                    else if List.any (\k -> k < 4294967296) keys then
+                        Err "type_keys holds a value below 2^32"
+
+                    else
+                        let
+                            index =
+                                Dict.fromList (List.indexedMap (\i k -> ( k, i )) keys)
+                        in
+                        Ok (\k -> Dict.get k index)

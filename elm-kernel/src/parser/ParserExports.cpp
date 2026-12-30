@@ -1,20 +1,18 @@
 //===- ParserExports.cpp - C-linkage exports for Parser module ------------===//
 //
-// The kernel primitives of elm/parser: the few operations its Elm code cannot do
-// quickly by itself, each of which inspects the source string at an offset.
+// The C++ kernels of elm/parser. Each one inspects the source String at an offset: it tests a character, compares or
+// searches for a text, or reads a run of digits. `KernelExports.h` says what each returns, and how offsets, rows and
+// columns are counted.
 //
-// Every offset here, taken or returned, counts UTF-16 code units, so a
-// supplementary character occupies two offsets. A string reaching
-// these functions may be in a UTF-16 form or in one of the all-ASCII UTF-8 forms;
-// ASCII bytes and UTF-16 units coincide, so both are read through one view,
-// `ParserStr`, without copying an ASCII string.
+// None of these kernels copies or flattens the source String, which may be long. Each reads the String where it lies,
+// through a `ParserStr`, which gives the UTF-16 unit at an index whatever form the String has. The forms that hold
+// bytes hold only ASCII, so a byte is the unit of the same value.
 //
-// Positions are tracked as a row and a column. A newline moves to column 1 of the
-// next row, and any other character, a surrogate pair included, moves one column.
+// A `ParserStr` holds raw addresses, which the next allocation may make stale. So a kernel does all its reading first,
+// and allocates its result or calls a closure, where it does either, only after that.
 //
-// A slice is read in place through its base, and a rope one leaf at a time, found
-// by walking down from its root, so taking a view never copies or allocates. A view holds raw pointers,
-// which each export uses before anything else can allocate.
+// The kernels that read digits require an offset that is not negative, and do not check it. The others test for a
+// negative one.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,31 +31,28 @@ using namespace Elm::alloc;
 
 namespace {
 
-// The unboxed-field mask of a tuple whose two fields are both unboxed Ints. A mask
-// has 2 bits per field, 01 meaning an unboxed Int, so this is 0b0101.
+/// The slot kinds of a pair of raw Ints. Each field takes 2 bits, the first field the lowest, and kind 1 is Int.
 constexpr u32 TUPLE2_INT_INT       = 0x5;
-// The unboxed-field mask of a tuple whose three fields are all unboxed Ints (0b010101).
+/// The slot kinds of a triple of raw Ints, in the same encoding.
 constexpr u32 TUPLE3_INT_INT_INT   = 0x15;
 
-// A read-only view of a string as a run of `len` UTF-16 code units.
-//
-// A contiguous string (a UTF-16 leaf, a large String, a slice or a UTF-8 form) is
-// one run: UTF-16 units (`wide`) or ASCII bytes (`narrow`), and `at` widens a byte
-// to the unit it equals. A rope (`rope`) is read one leaf at a time: `at` keeps the
-// leaf it last read, and for a unit outside it walks down from the root to the leaf
-// that holds the unit, by the left children's lengths. That is one step per level,
-// about the logarithm of the leaf count for a rope built by `concat` or `join`, and
-// a parser reads mostly forwards, so most reads stay in the current leaf. Reading in
-// place means a parse does not copy the source at every primitive call. A view with
-// no run and no rope is empty. It does not own what it points at, which stays valid
-// only until the next allocation. `at` does no bounds check.
+/// A read-only view of an Elm String as `len` UTF-16 units, read by index.
+///
+/// A String held in one run is read through `wide` (UTF-16 units) or `narrow` (ASCII bytes), and a rope through `rope`.
+/// At most one of the three is set, and `parserView` sets them. With none set, the view is that of the empty String.
+///
+/// Reading a rope costs little while the reads stay in one leaf. A read outside the leaf last used walks down again
+/// from the root, one step for each level, and so does the first read through a new view.
+///
+/// A view does not own the String. It is good until the next allocation on the Elm heap or call of a closure, either
+/// of which may move the String.
 struct ParserStr {
-    const u16* wide = nullptr;
-    const u8* narrow = nullptr;
-    void* rope = nullptr;
+    const u16* wide = nullptr;   ///< The units of a UTF-16 leaf, large String or slice, or null.
+    const u8* narrow = nullptr;  ///< The bytes of a UTF-8 leaf or view, or null.
+    void* rope = nullptr;        ///< The root of a rope, or null.
     int64_t len = 0;
 
-    // Returns the unit at index `i`, which must be in [0, len).
+    /// Returns the unit at index `i`, which must be at least 0 and less than `len`. This is not checked.
     u16 at(int64_t i) const {
         if (wide) return wide[i];
         if (narrow) return static_cast<u16>(narrow[i]);
@@ -65,18 +60,19 @@ struct ParserStr {
         const int64_t j = i - segStart;
         return segWide ? segWide[j] : static_cast<u16>(segNarrow[j]);
     }
-    // Returns whether the view reads a heap string. A default (empty-constant) view
-    // does not; a zero-length view of a heap string may still be valid.
+    /// Returns whether the view was made from a String object, which may have no units, and not from the constant `""`.
     bool valid() const { return wide != nullptr || narrow != nullptr || rope != nullptr; }
 
 private:
-    // The rope leaf `at` last read: its units and the range of the string it covers.
+    // The rope leaf that `at` last read, and the range [segStart, segEnd) of the rope's units that it holds. The range
+    // is empty until the first read. These are a cache that the `const` functions fill, so they are mutable. The two
+    // pointers go stale when `rope` does, and the one that does not fit the leaf's form is null.
     mutable const u16* segWide = nullptr;
     mutable const u8* segNarrow = nullptr;
     mutable int64_t segStart = 0;
     mutable int64_t segEnd = 0;
 
-    // Makes the leaf holding unit `i` of the rope the current one.
+    /// Makes the leaf that holds unit `i` of the rope the current one. `rope` must be set, and `i` less than `len`.
     void seek(int64_t i) const {
         void* obj = rope;
         int64_t base = 0;
@@ -99,12 +95,11 @@ private:
     }
 };
 
-// Returns a view of `hp`: empty for an embedded constant (here the empty string),
-// one run for a UTF-8 form, a UTF-16 leaf, a large String or a slice, and the rope
-// itself for a rope. Does not allocate.
+/// Returns a view of the String `hp`. An embedded constant gives the view of the empty String, `""` being the only
+/// String that is one. Does not allocate.
 inline ParserStr parserView(HPointer hp) {
     ParserStr v;
-    if (alloc::isEmbeddedConstant(hp)) return v;  // empty string
+    if (alloc::isEmbeddedConstant(hp)) return v;
     void* obj = Allocator::resolveFast(hp);
     if (StringOps::isUtf8(obj)) {
         auto pr = StringOps::utf8Bytes(obj);
@@ -124,7 +119,7 @@ inline ParserStr parserView(HPointer hp) {
     return v;
 }
 
-// Returns a view of the string `str`. Does not allocate.
+/// Returns a view of the String `str`, as `parserView` does.
 inline ParserStr resolveString(HPtr str) {
     HPointer hp;
     uint64_t bits = str.toBits();
@@ -132,19 +127,19 @@ inline ParserStr resolveString(HPtr str) {
     return parserView(hp);
 }
 
-// Returns the length of `s` in UTF-16 units.
+/// Returns the length of `s` in UTF-16 units.
 inline int64_t stringLen(const ParserStr& s) { return s.len; }
 
-// Returns whether `c` is in 0xD800-0xDFFF, a high or a low surrogate. Elm's JS kernel
-// makes the same test, `(code & 0xF800) === 0xD800`, to decide that a character is
-// two units long.
+/// Returns whether `c` is a surrogate, high or low.
 inline bool isSurrogate(u16 c) {
     return (c & 0xF800) == 0xD800;
 }
 
-// Moves `offset` up to `target`, updating `row` and `col` for each character passed.
-// After a unit `isSurrogate` accepts, the next unit, if before `target`, is
-// passed without counting a column of its own.
+/// Moves `offset` forwards to `target`, and `row` and `col` past the characters between them. Does nothing if `offset`
+/// is not less than `target`.
+///
+/// The unit after a surrogate is passed without being looked at, so it does not change the row or column, unless it is
+/// at `target`, where the walk stops. `target` must not be more than the length of `s`, nor `offset` negative.
 inline void advancePosition(const ParserStr& s, int64_t& offset, int64_t target,
                             int64_t& row, int64_t& col) {
     while (offset < target) {
@@ -161,13 +156,13 @@ inline void advancePosition(const ParserStr& s, int64_t& offset, int64_t target,
     }
 }
 
-// Returns a new `(a, b)` tuple with both fields unboxed. Allocates.
+/// Returns the Elm pair `(a, b)`, with both Ints raw. A GC point.
 inline HPtr intIntTuple(int64_t a, int64_t b) {
     return HPtr::fromBits(Export::encode(
         tuple2(unboxedInt(a), unboxedInt(b), TUPLE2_INT_INT)));
 }
 
-// Returns a new `(a, b, c)` tuple with all fields unboxed. Allocates.
+/// Returns the Elm triple `(a, b, c)`, with the three Ints raw. A GC point.
 inline HPtr intIntIntTuple(int64_t a, int64_t b, int64_t c) {
     return HPtr::fromBits(Export::encode(
         tuple3(unboxedInt(a), unboxedInt(b), unboxedInt(c), TUPLE3_INT_INT_INT)));
@@ -177,8 +172,6 @@ inline HPtr intIntIntTuple(int64_t a, int64_t b, int64_t c) {
 
 extern "C" {
 
-// Returns True when `offset` is inside `str` and the unit there equals `code`, and
-// False otherwise, as a boxed Bool.
 HPtr Elm_Kernel_Parser_isAsciiCode(int64_t code, int64_t offset, HPtr str) {
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
@@ -186,12 +179,6 @@ HPtr Elm_Kernel_Parser_isAsciiCode(int64_t code, int64_t offset, HPtr str) {
     return HPtr::fromBits(Export::encodeBoxedBool(result));
 }
 
-// Applies the Char predicate `closure` to the character at `offset` in `str`.
-// Returns -1 when `offset` is outside the string or the predicate gives False, -2
-// when it accepts a newline, and otherwise the offset after the character: 2 units
-// on for any surrogate, 1 for any other unit. Like Elm's JS kernel, which takes
-// `substr(offset, 2)` as the Char, a lone surrogate also advances 2, even at the
-// last unit, where the result is then past the end.
 int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
@@ -199,9 +186,9 @@ int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
         return -1;
     }
 
-    // A high surrogate followed by a low surrogate is decoded as one code point. Any
-    // other unit, a lone surrogate included, is passed as a Char of its own value,
-    // which is what JS `Char.toCode` gives for a Char starting with a low surrogate.
+    // The Char is the code point of a valid pair, and otherwise the one unit at `offset`, a lone surrogate included.
+    // The offset moves by 2 for any surrogate. That follows elm/parser's JavaScript kernel, which takes up to two units
+    // from `offset` as the Char when the first is a surrogate, without testing that they form a pair.
     u16 c0 = s.at(offset);
     i64 advance = isSurrogate(c0) ? 2 : 1;
     u32 codePoint = c0;
@@ -212,9 +199,8 @@ int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
         }
     }
 
-    // The Char goes unboxed (PK_Char). eco_apply_closure_typed handles a closure
-    // of any arity, which a user's predicate may have. It may collect, so `s` is
-    // not read after it.
+    // The Char is passed raw, as kind 3. The predicate may be a partial application, whose evaluator takes more than
+    // the Char; `eco_apply_closure_typed` adds the captured values. The call may collect, so `s` is stale after it.
     static constexpr auto kLayoutChar1 = Elm::makeEvalParamLayout<1>(0, {3});
     const auto* layout = Elm::asLayout(&kLayoutChar1);
     int64_t args[1] = { static_cast<int64_t>(codePoint) };
@@ -229,12 +215,6 @@ int64_t Elm_Kernel_Parser_isSubChar(HPtr closure, int64_t offset, HPtr str) {
     return offset + advance;
 }
 
-// Tests whether `str` holds `target` starting at `offset`, where the position is
-// `row` and `col`. Returns `(offset', row', col')`: on a match, `offset'` is the end
-// of the match and `row'`/`col'` the position there. Otherwise `offset'` is -1. If
-// `offset` is negative or `target` does not fit between `offset` and the end, `row`
-// and `col` come back unchanged; otherwise they have been advanced over the units
-// that matched before the first that did not.
 HPtr Elm_Kernel_Parser_isSubString(HPtr target, int64_t offset, int64_t row,
                                    int64_t col, HPtr str) {
     ParserStr small = resolveString(target);
@@ -254,7 +234,7 @@ HPtr Elm_Kernel_Parser_isSubString(HPtr target, int64_t offset, int64_t row,
             col = 1;
         } else {
             col++;
-            // The unit after a surrogate is compared too, without a column of its own.
+            // The unit after a surrogate must match too, but does not move the row or column.
             if (isSurrogate(code) && i < smallLen) {
                 isGood = (small.at(i++) == big.at(offset++));
             }
@@ -265,12 +245,6 @@ HPtr Elm_Kernel_Parser_isSubString(HPtr target, int64_t offset, int64_t row,
     return intIntIntTuple(resultOffset, row, col);
 }
 
-// Searches `str` for `target` from `offset`, where the position is `row` and `col`.
-// Returns `(index, row', col')`: `index` is where the first occurrence at or after a
-// non-negative `offset` starts, or -1 if there is none, and `row'`/`col'` are the
-// position after that occurrence, or at the end of `str` when there is none. An
-// empty `target` is found at `offset` itself when `offset` is at most the length.
-// A negative `offset`, or one past the end, leaves `row` and `col` unchanged.
 HPtr Elm_Kernel_Parser_findSubString(HPtr target, int64_t offset, int64_t row,
                                      int64_t col, HPtr str) {
     ParserStr small = resolveString(target);
@@ -278,7 +252,7 @@ HPtr Elm_Kernel_Parser_findSubString(HPtr target, int64_t offset, int64_t row,
     i64 smallLen = stringLen(small);
     i64 bigLen = stringLen(big);
 
-    // A naive scan, which can take time proportional to the product of the lengths.
+    // Tries each position in turn, which can take time proportional to the product of the two lengths.
     i64 index = -1;
     if (smallLen == 0) {
         index = (offset <= bigLen) ? offset : -1;
@@ -299,6 +273,7 @@ HPtr Elm_Kernel_Parser_findSubString(HPtr target, int64_t offset, int64_t row,
     }
 
     i64 target_end = (index < 0) ? bigLen : (index + smallLen);
+    // A negative `offset` cannot be read at, and leaves the row and column as they were.
     if (big.valid() && offset >= 0) {
         advancePosition(big, offset, target_end, row, col);
     }
@@ -306,9 +281,6 @@ HPtr Elm_Kernel_Parser_findSubString(HPtr target, int64_t offset, int64_t row,
     return intIntIntTuple(index, row, col);
 }
 
-// Returns the offset after the run of ASCII digits '0'-'9' in `str` that starts at
-// `offset`, or `offset` itself when there is none. `offset` must be non-negative;
-// it is not checked.
 int64_t Elm_Kernel_Parser_chompBase10(int64_t offset, HPtr str) {
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
@@ -322,17 +294,13 @@ int64_t Elm_Kernel_Parser_chompBase10(int64_t offset, HPtr str) {
     return offset;
 }
 
-// Reads the run of digits in base `base` starting at `offset` in `str`, and returns
-// `(offset', value)`: the offset after the run and the number it spells, 0 for an
-// empty run. A digit is a unit whose value minus '0' is below `base`, so only a base
-// from 2 to 10 reads the usual digits. `offset` must be non-negative, which is not
-// checked. A value beyond 64 bits wraps: the result is its low 64 bits as a two's
-// complement Int (decision D16 of plans/kernel-lib-bug-fixes.md, a documented
-// divergence from Elm's JS doubles), computed unsigned so the wrap is well defined.
 HPtr Elm_Kernel_Parser_consumeBase(int64_t base, int64_t offset, HPtr str) {
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
     const u64 ubase = static_cast<u64>(base);
+    // Unsigned, so that a value too large for an Int wraps modulo 2^64, where signed overflow would be undefined. The
+    // wrap is a deliberate difference from elm/parser's JavaScript kernel, which adds up the digits as a floating-point
+    // number and so can lose low digits instead.
     u64 total = 0;
     while (offset < len) {
         i64 digit = static_cast<i64>(s.at(offset)) - 0x30;
@@ -345,12 +313,10 @@ HPtr Elm_Kernel_Parser_consumeBase(int64_t base, int64_t offset, HPtr str) {
     return intIntTuple(offset, static_cast<i64>(total));
 }
 
-// Reads the run of hexadecimal digits (0-9, A-F, a-f) starting at `offset` in `str`,
-// and returns `(offset', value)` as consumeBase does, with the same unchecked
-// requirement on `offset` and the same wrap beyond 64 bits.
 HPtr Elm_Kernel_Parser_consumeBase16(int64_t offset, HPtr str) {
     ParserStr s = resolveString(str);
     i64 len = stringLen(s);
+    // Unsigned for the same reason as in `consumeBase`.
     u64 total = 0;
     while (offset < len) {
         u16 code = s.at(offset);

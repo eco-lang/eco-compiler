@@ -1,18 +1,18 @@
 module Compiler.GenerateJs.InfiniteFloatLiteralTest exposing (suite)
 
-{-| An infinite Float literal (`1e400`) in Elm source reaches the JavaScript
-backend as an infinite `Opt.Float`, and
-`Compiler.GenerateJs.Expression` emitted it as `Infinity.0`, which is
-not JavaScript: `eco make --output=main.js` on such a program wrote a file
-that node rejected with "SyntaxError: Unexpected number"
-(`var $author$project$Main$big = Infinity.0;`).
+{-| A Float literal too large for a 64-bit float, such as `1e400`, is infinite, and
+the JavaScript for it is the identifier `Infinity`. Other whole Floats are
+usually written with a trailing `.0`, and `Infinity.0` is not JavaScript: a program
+containing it does not load.
 
-Also covered by the unit test
-compiler/tests/Compiler/Generate/JavaScript/ExpressionTest.elm, which builds
-the `Opt.Float` by hand; here the input is source text, parsed, canonicalized,
-type checked and optimized by the erased path the JS build uses
-(`Compiler.LocalOpt.Erased.Module.optimize`), and every definition is
-generated with `Expression.generate`.
+The fixture is a module defining `1e400` and `-1e400`. It is parsed,
+canonicalized, type checked and optimized by the erased path that JavaScript
+output uses (`Compiler.LocalOpt.Erased.Module.optimize`), and its definitions are
+generated with `Compiler.GenerateJs.Expression.generate`. The test checks that
+none of the generated texts contains `Infinity.0`.
+
+`Compiler.GenerateJs.ExpressionTest` checks the same of an `Opt.Float` built by
+hand.
 
 -}
 
@@ -34,6 +34,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The one test, on both literals.
+-}
 suite : Test
 suite =
     Test.describe "JS backend: infinite Float literal from source"
@@ -49,6 +51,8 @@ suite =
         ]
 
 
+{-| The Elm source of the fixture.
+-}
 source : String
 source =
     """module Test exposing (..)
@@ -65,6 +69,9 @@ small =
 """
 
 
+{-| Returns the module that `src` parses to, with its imports replaced by those
+`makeModule` gives, which the test pipeline's mock interfaces cover.
+-}
 parse : String -> Result String Src.Module
 parse src =
     case M.fromByteString M.Application src of
@@ -79,7 +86,8 @@ parse src =
             Err "fixture failed to parse"
 
 
-{-| The JavaScript of every `Define` node of the optimized module.
+{-| Returns the JavaScript of each `Define` and `TrackedDefine` node of the module
+that `src` optimizes to, or the stage that failed.
 -}
 generatedDefinitions : String -> Result String (List String)
 generatedDefinitions src =
@@ -96,6 +104,9 @@ generatedDefinitions src =
             )
 
 
+{-| Returns the JavaScript of a definition, and `Nothing` for any other kind of
+node.
+-}
 renderNode : Opt.Node -> Maybe String
 renderNode node =
     case node of
@@ -109,6 +120,8 @@ renderNode node =
             Nothing
 
 
+{-| Returns the JavaScript of `expr`, generated in dev mode.
+-}
 render : Opt.Expr -> String
 render expr =
     let
@@ -118,6 +131,8 @@ render expr =
     b.revBuilders
 
 
+{-| The name of the module that `render` generates expressions in.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical Pkg.dummyName "Test"

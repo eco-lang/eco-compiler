@@ -1,10 +1,39 @@
-// Unit tests for `eco::runProgram` (runtime/src/platform/ProgramStart.cpp), the two parts of process setup, and
-// `EcoRunner::Options::programThread` (plans/eco-run-jit-02-program-start.md, "Tests", PS-1 to PS-11), and for the
-// signal storm test hook of the start sequence (plans/eco-run-tiering-04-mutator-signals.md, PS-12 and PS-13).
+// Hosts leave the order of a program's start, and what happens when a step fails, to `eco::runProgram`. A step moved,
+// skipped or run twice could still let most programs work, and show up only as a rare collector fault. These tests
+// check that sequence directly. They also cover the process setup beside it, `eco::initProgramProcess` and
+// `eco::installExitStatistics`, and running a program on a thread of its own through
+// `EcoRunner::Options::programThread`.
 //
-// Unless a case says otherwise the hooks are fakes that append their name to `g_record`, so the sequence is what is
-// tested. Each case runs in a spawned child (the PlatformServices isolated suite), so heap, thread, signal-handler
-// and environment state do not leak between cases.
+// `runProgram` takes the steps that differ between hosts as hooks, which are function pointers. Most cases pass fakes:
+// `fakeHooks` builds a set in which each hook appends its name to `g_record`. A `Behaviour` says what the fakes return
+// and do, and `g_seen` keeps what they observed. No compiled Elm code runs, except that PS-9 and PS-10 compile and run
+// a small hand-written MLIR module. State left in the process matters to many cases, such as the heap, signal handlers
+// and environment variables, so they rely on the isolated suite to run each in a spawned child.
+//
+// What the cases check:
+// - PS-1: the order of the hooks, each called once; the exit code is reset before `beforeMain`; `main` has a heap,
+//   which is gone after the run; and the run stays on the calling thread when no new one is asked for.
+// - PS-2: the result carries the recorded exit code and the main value.
+// - PS-3: with `newThread`, `main` runs on another thread and can recurse through about 40 MiB of stack. On Linux and
+//   macOS the size of that stack is checked too.
+// - PS-4, PS-5: a stack-map or `beforeMain` hook that fails ends the run there, without a heap left.
+// - PS-6: after a `callMain` that fails, `afterMain` still runs and the result's exit code is 0.
+// - PS-7: each of the four required hooks, when missing, is refused before any hook is called.
+// - PS-8: runs with real kernel registrars can be repeated after a heap reset. With GC statistics compiled in, the
+//   major collection at the end of a run happens if the host honours `ECO_GC_EXIT_MAJOR`, and not if it does not.
+// - PS-9, PS-10: with `programThread`, a program can recurse deeply, and prints to the caller's print destination.
+// - PS-11: `initProgramProcess` leaves the handler and flags of SIGTERM alone, and `installExitStatistics` replaces the
+//   handler if GC statistics are compiled in.
+// - PS-12, PS-13: the signal storm, a test hook of `ProgramStart.hpp` that sends the program's thread a stream of
+//   signals. Three runs in one process that ask for it are stormed. A run that finds a foreign handler is not, and
+//   neither are runs that do not ask or that give an invalid rate.
+//
+// PS-9 and PS-10 are not registered on macOS, PS-11 not on Windows, and PS-12 and PS-13 only where
+// `ECO_SIGNAL_STORM_HOOK` is 1.
+//
+// Among what is not tested: a null `beforeMain` or `afterMain`, hooks that throw, a new thread that cannot be created,
+// a program that calls `exit`, the statistics that are printed at exit, and any stdio or SIGPIPE effect of
+// `initProgramProcess`.
 
 #include "ProgramStartTest.hpp"
 
@@ -39,60 +68,74 @@
 #include <unistd.h>
 #endif
 
-// The Eco kernel's aggregate GC-root registrar, linked whole into the test binary (EcoKernel_MVar).
+/// Registers the GC roots of the Eco kernel for the calling thread's heap. The Eco kernel defines it.
 extern "C" void Eco_Kernel_register_all_gc_roots();
 
 namespace {
 
-// The names of the fake hooks, in the order they ran.
+/// The names of the fake hooks called since the vector was last cleared, in call order.
 std::vector<std::string> g_record;
 
-// An identity of the calling thread that can be compared across threads.
 #if defined(_WIN32)
+/// The identity of a thread, to be compared with `sameThread`. It identifies the thread only while that exists.
 using ThreadId = DWORD;
+/// Returns the identity of the calling thread.
 ThreadId currentThread() { return GetCurrentThreadId(); }
+/// Returns whether `a` and `b` identify the same thread.
 bool sameThread(ThreadId a, ThreadId b) { return a == b; }
 #else
+/// The identity of a thread, to be compared with `sameThread`. It identifies the thread only while that exists.
 using ThreadId = pthread_t;
+/// Returns the identity of the calling thread.
 ThreadId currentThread() { return pthread_self(); }
+/// Returns whether `a` and `b` identify the same thread.
 bool sameThread(ThreadId a, ThreadId b) { return pthread_equal(a, b) != 0; }
 #endif
 
-// What the fake hooks observe, for the checks after the run.
+/// What the fake hooks observed, for the checks after a run. A hook that is not called leaves its members as they were.
 struct Seen {
-    int exitCodeBeforeMain = -1;    // eco_get_exit_code() inside beforeMain
-    bool heapInMain = false;        // whether callMain ran with a thread heap
-    ThreadId mainThread{};          // the thread callMain ran on
-    uint64_t majorsAfterMain = 0;   // major_gc_count as afterMain read it
+    int exitCodeBeforeMain = -1;    ///< The process's exit code as `beforeMain` found it.
+    bool heapInMain = false;        ///< Whether the thread that ran `callMain` had a heap.
+    ThreadId mainThread{};          ///< The thread `callMain` ran on.
+    uint64_t majorsAfterMain = 0;   ///< The count of major collections as `afterMain` read it.
 };
+/// The observations of the latest run. No case clears it between runs.
 Seen g_seen;
 
-// Configures the fake hooks' outcomes.
+/// What the fake hooks of a run do and return. By default they all succeed and the program does nothing.
 struct Behaviour {
     bool stackMapOk = true;
     bool beforeMainOk = true;
     bool mainOk = true;
-    int exitCode = 0;        // what callMain records with eco_set_exit_code (0: nothing)
-    int64_t mainValue = 0;   // what callMain stores
-    void (*mainBody)() = nullptr;
+    int exitCode = 0;        ///< What `callMain` records with `eco_set_exit_code`; 0 records nothing.
+    int64_t mainValue = 0;   ///< What `callMain` stores as the main value.
+    void (*mainBody)() = nullptr;   ///< Called by `callMain` before it records the exit code; null for nothing.
 };
 
-// The fake hooks, each recording its name.
+/// Records "roots", as `registerKernelGcRoots`.
 void fakeRoots() { g_record.push_back("roots"); }
+/// Records "globals", as `initGlobals`.
 void fakeGlobals() { g_record.push_back("globals"); }
+/// Records "effects", as `registerEffectManagers`.
 void fakeEffects() { g_record.push_back("effects"); }
 
+/// Records "stackmap", as `installStackMap`. Returns `stackMapOk` of the `Behaviour` that `c` points to.
 bool fakeStackMap(void *c) {
     g_record.push_back("stackmap");
     return static_cast<Behaviour *>(c)->stackMapOk;
 }
 
+/// Records "before", as `beforeMain`, and notes the exit code in `g_seen`. Returns `beforeMainOk` of the `Behaviour`
+/// that `c` points to.
 bool fakeBeforeMain(void *c) {
     g_record.push_back("before");
     g_seen.exitCodeBeforeMain = eco_get_exit_code();
     return static_cast<Behaviour *>(c)->beforeMainOk;
 }
 
+/// Records "main", as `callMain`, and acts out the `Behaviour` that `c` points to: calls its `mainBody`, records its
+/// exit code, stores its main value in `*v` and returns `mainOk`. Notes the thread, and whether it has a heap, in
+/// `g_seen`.
 bool fakeCallMain(void *c, int64_t *v) {
     auto &b = *static_cast<Behaviour *>(c);
     g_record.push_back("main");
@@ -104,12 +147,14 @@ bool fakeCallMain(void *c, int64_t *v) {
     return b.mainOk;
 }
 
+/// Records "after", as `afterMain`, and notes the number of major collections so far in `g_seen`.
 void fakeAfterMain(void *) {
     g_record.push_back("after");
     g_seen.majorsAfterMain = Elm::Allocator::instance().getCombinedStats().major_gc_count;
 }
 
-// Hooks with every field set to a fake, on the calling thread.
+/// Returns hooks that are all fakes acting as `b` says, for a run on the calling thread that ignores
+/// `ECO_GC_EXIT_MAJOR`. They keep a pointer to `b`, which must last until the run returns.
 eco::ProgramHooks fakeHooks(Behaviour &b) {
     eco::ProgramHooks h;
     h.context = &b;
@@ -125,22 +170,25 @@ eco::ProgramHooks fakeHooks(Behaviour &b) {
     return h;
 }
 
+/// Returns whether the calling thread has an Elm heap.
 bool hasThreadHeap() { return Elm::Allocator::instance().getCurrentThreadHeap() != nullptr; }
 
-// Discards the heap and reinstalls the environment's configuration, as `EcoRunner::reset` does.
+/// Discards every heap and gives the allocator the environment's configuration, as `EcoRunner::reset` does.
 void resetHeap() {
     uint32_t jitter = 0;
     const Elm::HeapConfig cfg = Elm::Allocator::environmentConfig(Elm::HeapConfig(), jitter);
     Elm::AllocatorTestAccess::reset(Elm::Allocator::instance(), &cfg);
 }
 
+/// Returns the elements of `v` joined by commas.
 std::string joined(const std::vector<std::string> &v) {
     std::string s;
     for (const auto &x : v) s += (s.empty() ? "" : ",") + x;
     return s;
 }
 
-// PS-1: a calling-thread run calls every hook once, in the order of HEAP_104.
+/// PS-1: checks a run on the calling thread. Every hook is called once, in order. `beforeMain` finds the exit code 0
+/// although 7 was recorded before the run. `callMain` runs on this thread with a heap, which is gone after the run.
 void testOrder() {
     g_record.clear();
     Behaviour b;
@@ -158,7 +206,7 @@ void testOrder() {
     TEST_ASSERT(sameThread(g_seen.mainThread, self));
 }
 
-// PS-2: the exit code is the one main recorded, and the main value is what callMain stored.
+/// PS-2: checks that the result has the exit code that `main` recorded and the main value that `callMain` stored.
 void testExitCodeAndValue() {
     g_record.clear();
     Behaviour b;
@@ -170,8 +218,10 @@ void testExitCodeAndValue() {
     TEST_ASSERT(r.mainValue == 41);
 }
 
-// One frame of about 4 KiB that the compiler cannot drop or turn into a loop: the buffer is volatile, both of its
-// ends are written (so every stack page is touched), and it is read after the recursive call.
+/// Recurses `n` deep, with a frame of a little over 4 KiB at each level, and returns `n`.
+///
+/// The buffer is volatile, written at both ends and read after the recursive call, so that the compiler keeps the
+/// frames and does not turn the recursion into a loop. Writing both ends also touches the stack all the way down.
 __attribute__((noinline)) int64_t deepFrames(int64_t n) {
     volatile char buf[4096];
     buf[0] = static_cast<char>(n);
@@ -181,11 +231,16 @@ __attribute__((noinline)) int64_t deepFrames(int64_t n) {
     return r + 1 + (buf[0] - static_cast<char>(n)) + (buf[sizeof(buf) - 1] - static_cast<char>(n >> 8));
 }
 
+/// The depth that `deepMainBody` reached.
 int64_t g_depthReached = 0;
+/// The stack size, in bytes, of the thread `deepMainBody` ran on; 0 where it is not known.
 size_t g_mainStackSize = 0;
 
-// Recurses 10,000 frames of 4 KiB (about 40 MiB: more than glibc's 8 MiB main stack and musl's 128 KiB thread
-// default), and records the running thread's stack size where the platform tells it.
+/// Recurses 10,000 deep through about 40 MiB of stack, and records the depth reached and, on Linux and macOS, the size
+/// of the thread's stack.
+///
+/// That is more than the usual 8 MiB of a main thread and the 128 KiB musl gives other threads by default, and less
+/// than `eco::kProgramStackSize`.
 void deepMainBody() {
     g_depthReached = deepFrames(10000);
 #if defined(__linux__)
@@ -199,7 +254,10 @@ void deepMainBody() {
 #endif
 }
 
-// PS-3: with newThread, main runs on a thread of its own with kProgramStackSize bytes of stack.
+/// PS-3: checks that with `newThread` `main` runs on another thread and completes a recursion of about 40 MiB. On Linux
+/// and macOS it also checks that the thread's stack has at least `eco::kProgramStackSize` bytes.
+///
+/// A stack too small for the recursion ends the process instead of failing an assertion.
 void testDeepRecursionOnNewThread() {
     g_record.clear();
     Behaviour b;
@@ -217,7 +275,8 @@ void testDeepRecursionOnNewThread() {
 #endif
 }
 
-// PS-4: a failing stack-map hook stops the run before any compiled code, and the thread heap is gone.
+/// PS-4: checks that a failing `installStackMap` ends the run with `StackMapFailed`. No later hook is called, so
+/// neither `initGlobals` nor `callMain`, the hooks meant to run compiled code, and the thread has no heap afterwards.
 void testStackMapFailure() {
     g_record.clear();
     Behaviour b;
@@ -228,7 +287,8 @@ void testStackMapFailure() {
     TEST_ASSERT(!hasThreadHeap());
 }
 
-// PS-5: a failing beforeMain stops the run; neither main nor afterMain runs.
+/// PS-5: checks that a failing `beforeMain` ends the run with `BeforeMainFailed`. Neither `callMain` nor `afterMain` is
+/// called, and the thread has no heap afterwards.
 void testBeforeMainFailure() {
     g_record.clear();
     Behaviour b;
@@ -239,7 +299,8 @@ void testBeforeMainFailure() {
     TEST_ASSERT(!hasThreadHeap());
 }
 
-// PS-6: a failing callMain still runs afterMain; the result carries no exit code.
+/// PS-6: checks that after a failing `callMain` `afterMain` is still called, and that the result is `MainFailed` with
+/// exit code 0, although 5 was recorded. The thread has no heap afterwards.
 void testMainFailure() {
     g_record.clear();
     Behaviour b;
@@ -253,7 +314,8 @@ void testMainFailure() {
     TEST_ASSERT(r.exitCode == 0);
 }
 
-// PS-7: each required hook missing in turn gives BadHooks, with nothing called and no heap touched.
+/// PS-7: checks that a run with any one of the four required hooks missing gives `BadHooks`, calls no hook and leaves
+/// the thread without a heap.
 void testBadHooks() {
     for (int i = 0; i < 4; ++i) {
         g_record.clear();
@@ -272,9 +334,13 @@ void testBadHooks() {
     }
 }
 
-// PS-8: runs with the real kernel registrars can be repeated after a heap reset, and the exit-time major
-// collection happens exactly when the host honours ECO_GC_EXIT_MAJOR.
+/// PS-8: checks that runs with real registrars of kernel roots and effect managers succeed again after a heap reset.
+///
+/// With GC statistics compiled in, it also sets `ECO_GC_EXIT_MAJOR` and compares the number of major collections after
+/// the run with the number `afterMain` saw: one more if the host honours the variable, the same if it does not. A host
+/// that honours it while it is unset is not tried.
 void testReuseAndExitMajor() {
+    // Runs a program that does nothing, with the real registrars and `honour` as `honourExitMajorGc`.
     auto run = [](bool honour) {
         g_record.clear();
         Behaviour b;
@@ -309,7 +375,10 @@ void testReuseAndExitMajor() {
 #endif
 }
 
-// The PS-9/PS-10 module: `deep` recurses %N% frames of 4 KiB each, and main prints the depth reached.
+/// The program of PS-9 and PS-10, as MLIR in which `%N%` stands for a depth.
+///
+/// Its `deep` recurses to that depth with a buffer of 4 KiB in each frame, volatile so that the frames are kept. `main`
+/// prints the depth reached and returns 0.
 const char *kDeepModule = R"mlir(
 module {
   llvm.func @deep(%n: i64) -> i64 {
@@ -342,6 +411,7 @@ module {
 }
 )mlir";
 
+/// Returns `kDeepModule` with `depth` filled in.
 std::string deepModule(int depth) {
     std::string s = kDeepModule;
     const std::string key = "%N%";
@@ -349,7 +419,8 @@ std::string deepModule(int depth) {
     return s;
 }
 
-// PS-9: with programThread, EcoRunner runs a recursion of about 40 MiB, which overflows the 8 MiB main stack.
+/// PS-9: checks that with `programThread` `EcoRunner` completes a program that recurses through about 40 MiB of stack,
+/// more than the usual 8 MiB of a main thread, and that the captured output has the depth.
 void testRunnerProgramThreadDeepRecursion() {
     eco::EcoRunner::Options o;
     o.programThread = true;
@@ -360,8 +431,8 @@ void testRunnerProgramThreadDeepRecursion() {
     if (r.output.find("10000") == std::string::npos) TEST_FAIL("output was: " + r.output);
 }
 
-// PS-10: with programThread and no capture, the program prints to the calling thread's print destination, and
-// that destination is unchanged afterwards.
+/// PS-10: checks that with `programThread` and without capture the program prints to the calling thread's print
+/// destination, and that the calling thread still has that destination afterwards.
 void testRunnerProgramThreadCarriesStream() {
     eco::EcoRunner::Options o;
     o.programThread = true;
@@ -379,8 +450,11 @@ void testRunnerProgramThreadCarriesStream() {
 }
 
 #if !defined(_WIN32)
-// PS-11: initProgramProcess installs no signal handler; installExitStatistics installs the statistics handler
-// with exactly the flags a later handler chains to (SA_NODEFER, no SA_SIGINFO, no SA_ONSTACK).
+/// PS-11: checks the action of SIGTERM, the one signal looked at. `initProgramProcess` leaves its handler and flags as
+/// they were. `installExitStatistics` replaces the handler if GC statistics are compiled in, and otherwise leaves it.
+///
+/// The new action must have `SA_NODEFER` and neither `SA_SIGINFO` nor `SA_ONSTACK`, as `eco::installExitStatistics`
+/// promises to a host that chains to it. Other flags and the signal mask are not checked.
 void testStatisticsHandlersSeparate() {
     struct sigaction before{}, mid{}, after{};
     sigaction(SIGTERM, nullptr, &before);
@@ -405,14 +479,15 @@ void testStatisticsHandlersSeparate() {
 
 #if ECO_SIGNAL_STORM_HOOK
 
-// What the body of PS-12's main found.
+/// What `stormedMainBody` found.
 struct StormSeen {
-    bool pipeOk = false;
-    uint64_t handledInMain = 0;
+    bool pipeOk = false;         ///< Whether the data came through the pipe whole and unchanged.
+    uint64_t handledInMain = 0;  ///< `eco::testSignalStormHandled()` at the end of the body.
 };
+/// The findings of the latest stormed run. PS-12 clears it before each.
 StormSeen g_storm;
 
-// The lines of `path`, or none when it cannot be read.
+/// Returns the lines of the file at `path`, or none if it cannot be read.
 std::vector<std::string> linesOf(const std::string &path) {
     std::vector<std::string> out;
     std::ifstream in(path);
@@ -420,15 +495,19 @@ std::vector<std::string> linesOf(const std::string &path) {
     return out;
 }
 
-// The number after `key` ("sent=") in a report line, or -1.
+/// Returns the number after `key`, such as "sent=", in the report line `line`, or -1 if no space followed by `key` is
+/// in it.
 long long reportField(const std::string &line, const std::string &key) {
     const auto at = line.find(" " + key);
     if (at == std::string::npos) return -1;
     return std::atoll(line.c_str() + at + 1 + key.size());
 }
 
-// The body of the stormed main: it waits until the handler has run 200 times, however long the
-// sender takes, sleeps once more, and pushes 64 KiB through a pipe that a second thread drains.
+/// Acts as the `main` of a stormed run. Waits until 200 signals have been handled, sleeps once more, writes 64 KiB to a
+/// pipe that a second thread drains, and puts what it found in `g_storm`.
+///
+/// The wait has no limit of its own, so that a slow sender does not fail an assertion. In a process that has had no
+/// storm it never ends. If the pipe cannot be made, `g_storm` is left as it was.
 void stormedMainBody() {
     while (eco::testSignalStormHandled() < 200) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -465,15 +544,23 @@ void stormedMainBody() {
     g_storm.handledInMain = eco::testSignalStormHandled();
 }
 
+/// Returns the current action of the storm's signal, `kSampleSignal`.
 struct sigaction sampleSignalAction() {
     struct sigaction sa {};
     ::sigaction(eco::platform::kSampleSignal, nullptr, &sa);
     return sa;
 }
 
-// PS-12: with ECO_TEST_SIGNAL_STORM_HZ set, every run in the process is stormed (an in-process host
-// runs many programs), the program is unharmed, each run reports one line with handled = sent, and
-// the signal stays reserved.
+/// PS-12: checks three stormed runs in one process, as a host that runs many programs makes them, and then a run that
+/// finds another handler on the signal.
+///
+/// In each stormed run the hooks run in order, the main value arrives, and the data written to a pipe during the storm
+/// arrives whole. The run adds one line to the report, which starts with this process's id, has equal counts of at
+/// least 200 signals sent and handled, and contains ` argv=` and `--isolated-child`, one of this process's arguments.
+/// Afterwards the signal is reserved and its action has the flags of `kSampleSignalFlags`. Signals can also interrupt
+/// the sleeps of the body, whose length is not checked.
+///
+/// The run that finds the other handler succeeds, reports that it was skipped, and leaves that handler in place.
 void testSignalStorm() {
     const std::string dir = (std::filesystem::temp_directory_path() /
                              ("eco-program-start-storm-" + std::to_string(::getpid()))).string();
@@ -491,7 +578,7 @@ void testSignalStorm() {
         b.mainBody = &stormedMainBody;
         b.mainValue = 11 + run;
         eco::ProgramHooks h = fakeHooks(b);
-        h.newThread = run != 1;   // on a thread of its own, on the calling thread, and again
+        h.newThread = run != 1;   // A new thread, the calling thread, and a new thread again.
         const eco::ProgramResult r = eco::runProgram(h);
         TEST_ASSERT(r.status == eco::ProgramStatus::Ran);
         TEST_ASSERT(r.mainValue == 11 + run);
@@ -519,7 +606,6 @@ void testSignalStorm() {
         TEST_ASSERT((sa.sa_flags & eco::platform::kSampleSignalFlags) == eco::platform::kSampleSignalFlags);
     }
 
-    // A run that finds somebody else's handler is not stormed, and says so.
     struct sigaction foreign {};
     foreign.sa_handler = [](int) {};
     sigemptyset(&foreign.sa_mask);
@@ -539,8 +625,9 @@ void testSignalStorm() {
     std::filesystem::remove_all(dir);
 }
 
-// PS-13: without the variable, and with a value that is not a rate, a run installs nothing,
-// reserves nothing and writes no report.
+/// PS-13: checks that a run is not stormed if `ECO_TEST_SIGNAL_STORM_HZ` is unset, or has one of six values that are
+/// not a rate from 1 to 100000. The signal then keeps its default action and is not reserved, no signal is handled, and
+/// no report is written.
 void testNoSignalStormByDefault() {
     const std::string dir = (std::filesystem::temp_directory_path() /
                              ("eco-program-start-nostorm-" + std::to_string(::getpid()))).string();

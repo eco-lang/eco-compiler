@@ -1,7 +1,11 @@
 //===- WsTables.cpp - Eco-thread WebSocket tables -------------------------===//
 //
-// Every hold a dispatch function releases is released by a `HoldRelease` declared before the resume, so it is
-// released at scope end, after the task has been resumed.
+// A dispatch function that answers a task first makes a `HoldRelease` for the task's hold, and then resumes the task.
+// The hold is therefore released at the end of the scope, after the resume, and the program is never left with nothing
+// to keep it running while the task has still to go on.
+//
+// Resuming a task only queues its process. The event drain runs the Scheduler afterwards, when the dispatch function
+// returns true (`WsEventDispatchFn`).
 //
 //===----------------------------------------------------------------------===//
 
@@ -22,27 +26,27 @@ namespace Eco::System {
 
 namespace {
 
-/// The most `WsCloseInfo` entries kept for erased WebSockets.
+/// The largest number of retired WebSockets whose end is remembered.
 constexpr size_t kRecentlyClosed = 4096;
 
-/// Returns the reactor that WebSocket connections run on.
+/// Returns the process's reactor.
 IoReactor& reactor() { return IoReactor::instance(); }
 
-/// Asks the reactor to abort `c`, if it is not null.
+/// Asks the reactor to abort `c`. Does nothing if `c` is null.
 void abortConn(const std::shared_ptr<Conn>& c) {
     if (!c) return;
     std::shared_ptr<Conn> cc = c;
     reactor().submit([cc] { cc->abort(false); });
 }
 
-/// Asks the reactor to abandon WebSocket `k` at once, if it is not null.
+/// Asks the reactor to abandon the WebSocket of `k`, without a closing handshake. Does nothing if `k` is null.
 void abortCore(const std::shared_ptr<WsCore>& k) {
     if (!k) return;
     std::shared_ptr<WsCore> kk = k;
     reactor().submit([kk] { kk->abortNow(); });
 }
 
-/// Empties `t` for a new heap generation, as the header's file comment describes.
+/// Empties `t` after a heap reset, as the header's file comment describes. Leaves the next ids as they are.
 void resetTables(WsTables& t) {
     for (auto& kv : t.handshakes) {
         HoldRelease peerHold(kv.second.peerHold);
@@ -59,22 +63,22 @@ void resetTables(WsTables& t) {
     t.recentlyClosed.clear();
 }
 
-/// Takes the resume closure parked under `token`, or nil if its task was killed. The result is not rooted.
+/// Removes the resume parked under `token` and returns it, or returns nil if it is no longer there, as when a kill
+/// handle has taken it. The result is not rooted.
 HPointer takeResume(uint64_t token) { return Scheduler::instance().takePendingResume(token); }
 
-/// Builds the Elm value of endpoint `ep`, as `buildEndpoint` does. The result is not rooted.
+/// Builds the Elm value of `ep` with `buildEndpoint`. A GC point; the result is not rooted.
 HPointer endpointOf(const SockEndpoint& ep) { return buildEndpoint(ep); }
 
-/// Erases the entry of WebSocket `wsId` if it has ended, both faces are gone, no `closed` task is parked on it and
-/// no subscription names it, keeping its `WsCloseInfo` and `closeDelivered` in `recentlyClosed` and dropping the oldest beyond
-/// `kRecentlyClosed`.
+/// Retires the entry of WebSocket `wsId`, if there is one and nothing needs it: erases it and records its end in
+/// `recentlyClosed`, dropping the oldest records beyond `kRecentlyClosed`.
 void maybeRetire(int64_t wsId) {
     auto& t = wsTables();
     auto it = t.sockets.find(wsId);
     if (it == t.sockets.end()) return;
     WsEntry& e = it->second;
     if (!e.closed || e.facesAlive > 0 || !e.closedWaiters.empty()) return;
-    if (wsManagerHasSubscribers(wsId)) return;   // its held close may still be delivered
+    if (wsManagerHasSubscribers(wsId)) return;   // a subscription may still be owed the close
     t.recentlyClosed.push_back(WsRecentClose{wsId, e.info, e.closeDelivered});
     while (t.recentlyClosed.size() > kRecentlyClosed) t.recentlyClosed.pop_front();
     t.sockets.erase(it);
@@ -82,8 +86,9 @@ void maybeRetire(int64_t wsId) {
 
 // --- Event dispatchers --------------------------------------------------------------
 
-/// Resumes a `dial` task with `( hsId, ( status, isH2 ), headers )`, registering the connection as a client
-/// handshake, or with the failure. Returns whether a task was resumed. Unboxed-field masks: 0x1 and 0x1.
+/// Resumes a `dial` task with `( hsId, ( status, isH2 ), headers )`, having registered the connection as a client
+/// handshake, or with the failure. `hsId` and `status` are raw Ints, and the other fields are boxed. If the resume is
+/// gone, aborts the connection instead. Returns whether a task was resumed.
 bool onDialed(WsEvent& ev) {
     HoldRelease release(ev.token);
     wsTables().pendingDials.erase(ev.token);
@@ -110,9 +115,10 @@ bool onDialed(WsEvent& ev) {
     return true;
 }
 
-/// Resumes a `readUpgrade` task with `( upId, ( method, target, version ), ( headers, isH2, remote ) )`,
-/// registering the connection as a server handshake, or with the failure. `isH2` is always False. Returns whether a
-/// task was resumed. Unboxed-field masks: 0x1, 0 and 0.
+/// Resumes a `readUpgrade` task with `( upId, ( method, target, version ), ( headers, isH2, remote ) )`, having
+/// registered the connection as a server handshake, or with the failure. `isH2` is always False, whatever `version`
+/// says. `upId` is a raw Int, and the other fields are boxed. If the resume is gone, aborts the connection instead.
+/// Returns whether a task was resumed.
 bool onUpgradeRead(WsEvent& ev) {
     HoldRelease release(ev.token);
     HPointer resume = takeResume(ev.token);
@@ -143,9 +149,11 @@ bool onUpgradeRead(WsEvent& ev) {
     return true;
 }
 
-/// Discards the two stream pairs of WebSocket `wsId`, which Elm never received, so that they are erased, and with
-/// them, once its core has ended, the entry (each face's destruction counts down `facesAlive`). Does nothing if
-/// there is no entry. Allocates and calls Elm (`discardReadable`).
+/// Discards the two stream pairs of WebSocket `wsId`, which Elm never received, so that they can be erased. Does
+/// nothing if there is no entry.
+///
+/// The erasure of the pairs may come later, when their requests in flight have been answered. It destroys the faces,
+/// which lets the entry be retired once the WebSocket has ended. A GC point that may call Elm.
 void discardFaces(int64_t wsId) {
     WsEntry* e = findWs(wsId);
     if (!e) return;
@@ -156,16 +164,18 @@ void discardFaces(int64_t wsId) {
     if (wid != 0) discardWritable(wid);
 }
 
-/// Resumes an `open` task with `( wsId, ( readableId, writableId ), ( local, remote ) )`, or with the failure. The
-/// stream ids are 0 if the WebSocket has no entry. A failed open, or one whose task was killed, discards the
-/// WebSocket's stream pairs (`discardFaces`). Returns whether a task was resumed. Unboxed-field masks: 0x1, 0x5
-/// and 0.
+/// Resumes an `open` task with `( wsId, ( readableId, writableId ), ( local, remote ) )`, or, once the stream pairs
+/// have been discarded, with the failure. The three ids are raw Ints, and the other fields are boxed. The stream ids
+/// are 0 if the WebSocket has no entry.
+///
+/// If the resume is gone, aborts the WebSocket, unless the open failed, and discards its stream pairs instead. Returns
+/// whether a task was resumed.
 bool onOpened(WsEvent& ev) {
     HoldRelease release(ev.token);
     HPointer resume = takeResume(ev.token);
     WsEntry* e = findWs(ev.wsId);
     if (alloc::isNil(resume)) {
-        if (e && !ev.failed) abortCore(e->core);   // before the faces' shutdowns, in reactor order
+        if (e && !ev.failed) abortCore(e->core);   // submitted first, so it runs before the faces' shutdowns
         discardFaces(ev.wsId);
         return false;
     }
@@ -188,7 +198,8 @@ bool onOpened(WsEvent& ev) {
     return true;
 }
 
-/// Resumes a close or reject task with unit, or with the failure. Returns whether a task was resumed.
+/// Resumes a `close` or `reject` task with unit, or with the failure if the event carries one. Returns whether a task
+/// was resumed.
 bool onOpDone(WsEvent& ev) {
     HoldRelease release(ev.token);
     HPointer resume = takeResume(ev.token);
@@ -200,7 +211,8 @@ bool onOpDone(WsEvent& ev) {
     return true;
 }
 
-/// Resumes a `ping` task with the round-trip time, or with the failure. Returns whether a task was resumed.
+/// Resumes a `ping` task with the round-trip time in milliseconds, or with the failure. Returns whether a task was
+/// resumed.
 bool onPingDone(WsEvent& ev) {
     HoldRelease release(ev.token);
     HPointer resume = takeResume(ev.token);
@@ -212,9 +224,13 @@ bool onPingDone(WsEvent& ev) {
     return true;
 }
 
-/// Records the end of a WebSocket, as the header's file comment describes, and erases the entry if that leaves it
-/// ready to be erased. Does nothing for a WebSocket with no entry or one already ended. Returns false, because it
-/// drains the Scheduler after each task it resumes.
+/// Records the end of a WebSocket, resumes each waiting `closed` task with `( code, reason, clean )`, tells the effect
+/// manager, and retires the entry if nothing needs it. Does nothing if there is no entry or its end was recorded
+/// before.
+///
+/// The close hold is released last. Returns false, because it runs the Scheduler itself after each task, as
+/// `wsManagerOnClosed` does after each message. That runs Elm code, which can retire the entry, so the entry is not
+/// used once the first task has been resumed.
 bool onClosed(WsEvent& ev) {
     WsEntry* e = findWs(ev.wsId);
     if (!e || e->closed) return false;
@@ -243,8 +259,9 @@ bool onClosed(WsEvent& ev) {
     return false;
 }
 
-/// Creates the stream pair of a streamed message's body, a channel source over a `WsBodyChannel`, and hands its id
-/// to the WebSocket's core on the reactor. Does nothing for a WebSocket with no entry or no core. Returns false.
+/// Makes the stream pair for the body of a received message, a channel source over a `WsBodyChannel`, and has the
+/// reactor give its id to the WebSocket's core. Does nothing if there is no entry or it has no core. Returns false,
+/// since no task is resumed.
 bool onBodyNeeded(WsEvent& ev) {
     WsEntry* e = findWs(ev.wsId);
     if (!e || !e->core) return false;
@@ -255,14 +272,16 @@ bool onBodyNeeded(WsEvent& ev) {
     return false;
 }
 
-/// Discards the stream pair `ev.pairId`. Returns true.
+/// Discards the stream pair `ev.pairId`, the body of a message that will not be delivered. Returns true.
 bool onBodyDispose(WsEvent& ev) {
     discardReadable(ev.pairId);
-    return true;   // it may have completed parked tasks
+    return true;   // the discard may have resumed tasks
 }
 
-/// Releases the peer hold of handshake `ev.wsId`, whose connection has gone before the handshake was answered. The
-/// entry stays in the table. Returns false.
+/// Releases the peer hold of handshake `ev.wsId`, whose connection has gone. Returns false, since no task is resumed.
+///
+/// The entry stays, so that a later `open` finds the handshake and fails because its connection has gone. There may be
+/// no entry, because the event can also arrive after the handshake was answered.
 bool onHandshakeGone(WsEvent& ev) {
     auto& t = wsTables();
     auto it = t.handshakes.find(ev.wsId);

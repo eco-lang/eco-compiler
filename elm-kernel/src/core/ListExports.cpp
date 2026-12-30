@@ -1,33 +1,41 @@
-// The `extern "C"` exports of elm/core's `List` kernel, declared in `KernelExports.h`, and the helpers
-// they share.
+// `KernelExports.h` declares the C functions of elm/core's `List` kernel, and this file defines them for native
+// programs. The compiler turns many uses of the kernel into code of its own, and calls these functions for others.
+// JavaScript output and the JVM back end have their own versions.
 //
-// Most of the file serves one concern: calling an Elm closure on list elements without breaking either
-// the GC or the elements' representation. A list element is stored boxed, as an HPointer, or unboxed, as
-// a raw Int, Float or Char, and the slot kind (0 boxed, 1 Int, 2 Float, 3 Char) recorded in its spine node
-// says which. A spine node is a cons cell or a chunk view, as `alloc::ListCursor` in
-// `allocator/HeapHelpers.hpp` describes; such a mixed spine is called hybrid here. Three facts follow.
+// Some of the functions only pass their arguments on. `map2` to `map5`, `sortBy` and `sortWith` do more, because each
+// calls an Elm closure on list elements many times. Most of the file is about doing that without losing an element to
+// the garbage collector, or passing or storing one in the wrong form.
 //
-// - Every closure call and every boxing allocation is a GC point that may move any heap object. So the
-//   walks here copy what they need out of the spine with no allocation first, and keep every HPointer
-//   they hold across a GC point in a stack root range, re-pushed whenever the vector holding them may
-//   have reallocated.
-// - A closure may expect an argument boxed or unboxed, and publishes which, with its result's kind, in
-//   its header. `kernelListMapN` boxes an unboxed element only when the closure expects that argument
-//   boxed, so `List.map2` to `map5` box no element that the closure takes unboxed. The kind an element
-//   is passed in is its delivery kind. The unsuffixed exports keep each result in the kind the closure
-//   returns; the `_Int`, `_Float` and `_Char` exports, which the compiler selects by the element type of
-//   the list a call returns, ask the closure for that kind instead (a boxed result is unboxed), because
-//   code compiled for a `List Int` reads each head as a raw Int (HEAP_046). A polymorphic-result kernel
-//   closure such as `Debug.log "x"` returns its result boxed, so only those variants give a `List Int`
-//   built with it the layout its readers expect.
-// - Sorting only permutes, so a sorted list keeps its input's slot kinds. `sortBy` and `sortWith` copy the
-//   input into a `RootedElems`, each element in its own kind, pass each element to the closure in the kind
-//   the closure's slot takes (boxing it only when that slot is boxed, the callee's ABI), and rebuild the
-//   result from the same elements in `listFromPermutation`. No element is boxed to carry it through the
-//   kernel (REP_BOX_001).
+// A list is a chain of nodes, each a list cell with one element or a chunk view that stands for a run of them
+// (`allocator/HeapHelpers.hpp`). Each element has a *slot kind* that says how it is stored: 0 for a boxed value, which
+// is an `HPointer`, 1 for a raw Int, 2 for a raw Float and 3 for a raw Char. Three facts shape the code.
 //
-// `List.fromArray` and `List.toArray` return a list they are given unchanged, so a list that Elm code
-// wraps in either conversion passes through.
+// - A call of an Elm closure is a GC point, as is the making of a list cell: it may move heap objects, and leave stale
+//   any `HPointer` that is not in a root. So the code here walks a list without a GC point, or walks it from a position
+//   that is a root. The `HPointer`s it needs after a GC point are in root ranges, and a range over a vector is pushed
+//   again after the vector may have reallocated.
+//
+// - A closure records the kind in which it takes each argument, and the kind in which it returns its result. Both are
+//   the kinds of its Elm types, so normally an element already has the kind that the closure takes. If a raw element
+//   meets an argument that is taken boxed, a heap object is made for it, and by default the making of one aborts the
+//   program (`allocator/BoxPolicy.hpp`).
+//
+//   Compiled code reads the elements of a `List Int` as raw Ints without looking at their kinds, and likewise for
+//   Floats and Chars. So when the compiler calls one of `map2` to `map5` for a result list whose elements have such a
+//   type, it calls the function whose name ends in `_Int`, `_Float` or `_Char`. These ask the closure for a raw result,
+//   and abort if it returns a boxed one. The functions without a suffix store results in the kind that the closure's
+//   header gives, or boxed if the closure needs still more arguments, because each result is then a function.
+//
+// - A sort only reorders, so a sorted list keeps the slot kind of each element. `sortBy` and `sortWith` copy the
+//   elements into a `RootedElems`, sort their indices, and build the result from the same elements.
+//
+// Where it can, a closure is called through a `DirectCall`, which reads the closure's header once for all the calls.
+// Otherwise it is called through `eco_apply_closure_eval`, which also serves when the new arguments do not exactly
+// complete the closure.
+//
+// In JavaScript, `List.fromArray` and `List.toArray` convert between lists and arrays, for kernels that work on arrays.
+// Here kernels such as `String.split` and `String.join` give and take lists, and both functions return the list they
+// are given.
 
 #include "../KernelExports.h"
 #include "../DirectCall.hpp"
@@ -48,26 +56,26 @@ using namespace Elm::Kernel;
 
 namespace {
 
-/// A copy of one list element, taken from its spine node.
+/// A copy of one list element, taken from its node.
 ///
-/// An unboxed `head` stays correct after a GC; a boxed one is an unrooted HPointer and may be stale after
-/// the next allocation. `tail` is meaningful only when the element came from a cons cell.
+/// A raw `head` stays good after a GC point. A boxed one is an `HPointer` that is not a root, so it is then stale, and
+/// so is `tail`.
 struct ConsBits {
     Unboxable head;
-    HPointer  tail;
-    uint8_t   kind;  ///< The element's slot kind: 0 boxed, 1 Int, 2 Float, 3 Char.
+    HPointer  tail;  ///< The rest of the list after a list cell; `[]` for an element of a chunk view. Nothing reads it.
+    uint8_t   kind;  ///< The slot kind of `head`.
 };
 
-// A position in a hybrid spine for `kernelListMapN`, kept as a spine-node HPointer and an index into that
-// node's run (always 0 for a cons cell). The two functions below allocate nothing and resolve the node
-// afresh on each call, so a position whose node HPointer is rooted stays valid across a GC.
+// The two functions below work on a position in a list. It is a node of the list and an index into the node's run of
+// elements, which is 0 for a list cell. They hold no address between calls, so a position stays good across a GC point
+// if its node is in a root.
 
-/// Copies the element at the position (`node`, `idx`) into `out`, and returns whether there is one.
+/// Copies the element at the position (`node`, `idx`) into `out` and returns true, or returns false at the end of the
+/// list and leaves `out` alone. Never collects.
 ///
-/// A position past the end of a chunk view's run is first moved to the start of the next node, so `node`
-/// and `idx` may change. Returns false, leaving `out` unchanged, at Nil, at any other constant, and at a
-/// node that is neither a cons cell nor a chunk view. For a chunk view `out.tail` is set to Nil. Does not
-/// allocate.
+/// If `idx` is past the end of a chunk view's run, the position is first moved to the start of the next node that has
+/// an element, or to the end of the list. The list also ends at an embedded constant other than `[]`, and at an object
+/// that is not a list node.
 inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
     while (true) {
         if (alloc::isNil(node) || node.ptr_ind != 0) return false;
@@ -93,7 +101,7 @@ inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
                 continue;
             }
             out.head = lb->elems[cv->offset + idx];
-            out.tail = alloc::listNil();  // unused by the driver
+            out.tail = alloc::listNil();
             out.kind = static_cast<uint8_t>(hdr->unboxed & 0x3);
             return true;
         }
@@ -101,9 +109,11 @@ inline bool listCurrentAt(HPointer& node, uint32_t& idx, ConsBits& out) {
     }
 }
 
-/// Moves the position (`node`, `idx`) past its element: for a cons cell to its tail, for a chunk view to
-/// the next index, which `listCurrentAt` carries on into the next node when the run is exhausted. A node
-/// that is neither ends the list by setting `node` to Nil. Does not allocate.
+/// Moves the position (`node`, `idx`) past its element. Never collects.
+///
+/// After a list cell it is at the start of the next node. In a chunk view only `idx` changes, and `listCurrentAt` goes
+/// on to the next node when the run is used up. So call `listCurrentAt` between two calls of this: at the end of a run,
+/// two in a row pass over only one element. An object that is not a list node ends the list, by setting `node` to `[]`.
 inline void listStepAt(HPointer& node, uint32_t& idx) {
     if (alloc::isNil(node) || node.ptr_ind != 0) return;
     void* obj = Elm::Allocator::resolveFast(node);
@@ -119,26 +129,25 @@ inline void listStepAt(HPointer& node, uint32_t& idx) {
 }
 
 //===----------------------------------------------------------------------===//
-// Calling a mapper closure with unboxed arguments.
+// Calling a mapper closure with raw arguments.
 //
-// A closure's header records the kind of each argument it takes and of the result it returns. The
-// helpers below let `kernelListMapN` describe the kinds it passes in an `EvalParamLayout` and call through
-// `eco_apply_closure_eval`, which applies the arguments across a curried closure's stages and writes the
-// result into a slot of the closure's result kind.
+// When `listMapNDirect` does not do the work, `kernelListMapN` describes the kinds of the arguments it passes in an
+// `EvalParamLayout`, and calls through `eco_apply_closure_eval`. That function applies the arguments stage by stage if
+// the closure is curried, and writes the result into a slot, in the kind it is asked for.
 //===----------------------------------------------------------------------===//
 
-/// A copy of the parts of a closure's header that describe how it is called.
+/// A copy of the parts of a closure's header that say how it is called.
 ///
-/// A copy is used because the closure object may move at any GC point while these values stay the same.
+/// The closure may move at a GC point, but these values stay the same.
 struct ClosureMeta {
-    Elm::ClosureKinds ks;  ///< The kind of every value slot, captured values first.
-    uint8_t  result_kind;  ///< The kind the closure's evaluator returns its result in.
-    uint32_t max_values;   ///< The stage arity: the arguments the evaluator takes, applied ones included.
-    uint32_t n_values;     ///< The arguments already applied.
+    Elm::ClosureKinds ks;  ///< The kind of each argument, the captured ones first.
+    uint8_t  result_kind;  ///< The kind in which the closure's evaluator returns its result.
+    uint32_t max_values;   ///< The number of arguments the evaluator takes, captured ones included.
+    uint32_t n_values;     ///< The number of arguments captured so far.
 };
 
-/// Returns the call metadata of the closure `closureHP` refers to, which must be a heap closure. Does not
-/// allocate.
+/// Returns the call metadata of the closure that `closureHP` refers to. It must refer to a closure, not to an embedded
+/// constant. Never collects.
 inline ClosureMeta readClosureMeta(HPointer closureHP) {
     auto* cl = static_cast<Closure*>(
         Elm::Allocator::resolveFast(closureHP));
@@ -150,14 +159,19 @@ inline ClosureMeta readClosureMeta(HPointer closureHP) {
     return m;
 }
 
-/// Returns the kind the closure described by `meta` expects for its `i`-th argument, counting from the
-/// first one not yet captured.
+/// Returns the kind in which the closure described by `meta` takes new argument `i`, counting from 0 after the captured
+/// ones.
+///
+/// If the closure is curried and `i` is past the arguments that its evaluator takes, the argument is for a later stage.
+/// Its kind is not recorded here, and the result is 0.
 inline uint8_t closureNewArgKind(const ClosureMeta& meta, uint32_t i) {
     return static_cast<uint8_t>(Elm::closureKindAt(meta.ks, meta.n_values + i));
 }
 
-/// Appends to `out` the closure result that `eco_apply_closure_eval` wrote to `result_storage` for
-/// `result_kind`: an HPointer for 0, the raw Int, Float or Char for 1 to 3.
+/// Appends to `out` the result that `eco_apply_closure_eval` wrote to `result_storage` when asked for `result_kind`,
+/// which must be at most 3. Never collects.
+///
+/// `out` may reallocate, so a root range over its buffer must be pushed again before the next GC point.
 inline void appendClosureResult(std::vector<Unboxable>& out,
                                 const void* result_storage,
                                 uint8_t result_kind) {
@@ -172,7 +186,7 @@ inline void appendClosureResult(std::vector<Unboxable>& out,
         case 1: std::memcpy(&v.i, result_storage, sizeof(int64_t)); break;
         case 2: std::memcpy(&v.f, result_storage, sizeof(double));  break;
         default: {
-            // Char: the eval result slot holds a 32-bit code point.
+            // Only 32 bits were written, a code point.
             uint32_t c;
             std::memcpy(&c, result_storage, sizeof(uint32_t));
             v = alloc::unboxedChar(c);
@@ -182,11 +196,11 @@ inline void appendClosureResult(std::vector<Unboxable>& out,
     out.push_back(v);
 }
 
-/// Returns the list of the values in `vec`, first to last, as cons cells that all have slot kind
-/// `result_kind` (low 2 bits). A GC point.
+/// Returns the list of the values in `vec`, first to last, as list cells that all have the slot kind in the low 2 bits
+/// of `result_kind`. A GC point unless `vec` is empty.
 ///
-/// When `result_kind` is 0 the values are HPointers, and the caller must root `vec` across the call: each
-/// cons may move them.
+/// If the kind is 0, the caller must have a root range over the buffer of `vec`, because each cell made may move the
+/// values not yet used.
 inline HPointer unboxableVectorToList(const std::vector<Unboxable>& vec,
                                        uint8_t result_kind) {
     HPointer result = alloc::listNil();
@@ -196,32 +210,25 @@ inline HPointer unboxableVectorToList(const std::vector<Unboxable>& vec,
     return result;
 }
 
-/// The `wantedKind` of `kernelListMapN` that keeps the kind the closure returns its result in.
+/// The `wantedKind` that leaves the slot kind of the results to the closure, as `kernelListMapN` describes.
 constexpr int kKeepResultKind = -1;
 
-/// Returns the list of `closureHP` applied to the elements of the `n_args` lists in `lists` taken in step,
-/// first to last, as long as the shortest of them. A GC point; the closure is called once per result, in
-/// order.
+/// Does the work of `kernelListMapN` through one `DirectCall`, if the closure allows it.
 ///
-/// `n_args` must be 2 to 5, which is asserted. An unboxed element is boxed only when the closure expects
-/// that argument boxed, and is otherwise passed in its own kind. The result's cells all have slot kind
-/// `wantedKind` (0 to 3), each closure result being asked for in it, or, for `kKeepResultKind`, the kind
-/// the closure returns, read once from its header.
+/// If it does, sets `out` to the list of results, whose cells have slot kind `resultKind`, and returns true. `out` is
+/// not rooted, and each `lists[i]` may have been moved along its list. Otherwise returns false, having called nothing
+/// and changed nothing. That is so if `DirectCall` does not take the closure with `n_args` arguments, or if the closure
+/// returns a raw result of a kind other than `resultKind`.
 ///
-/// The DirectCall fast path of `kernelListMapN` (DirectCall.hpp): the closure, saturated by `n_args`
-/// arguments, is called through one `DirectCall` for every position. Returns false, having done
-/// nothing, when the closure does not fit it or its result cannot be stored in `resultKind` without
-/// boxing (a raw result for a boxed list); `kernelListMapN` then takes its general path.
+/// `n_args` must be at most 5, and `closureHP` must refer to a closure. A GC point if it returns true and there is a
+/// result. `lists` and `closureHP` are roots during the call, so the caller need not root them.
 ///
-/// Each element is passed in the kind the closure takes: raw from a cell of that kind, unboxed from a
-/// boxed cell, or boxed from a raw cell when the closure takes it boxed. Those boxings are done first,
-/// into the rooted `prebox`, and only then, after an allocation, are the elements read again, so that
-/// no allocation falls between reading them and the call. `lists`, `closureHP` and `prebox` are rooted
-/// before the `DirectCall` and popped after it. The results go into `results`, grown by doubling and,
-/// for a boxed result kind, Nil-filled past `count` and rooted whole above the `DirectCall`, its range
-/// pushed again (from `afterCall`) whenever it grows.
+/// Aborts if the closure returns its result boxed and `resultKind` is not 0, or if it takes an argument raw and the
+/// element is boxed. An element that is raw where the closure takes it boxed goes through `alloc::boxElement`, which
+/// aborts too by default.
 static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uint8_t resultKind,
                            HPointer& out) {
+    // The most input lists any `List.mapN` export passes.
     constexpr int kMaxArgs = 5;
     auto& rs = Allocator::instance().getRootSet();
 
@@ -253,16 +260,13 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
             bool boxed = false;
             for (int i = 0; i < n_args; ++i) {
                 if (cb[i].kind != 0 && dc.argKind(static_cast<uint32_t>(i)) == 0) {
-                    // The closure's slot is boxed: a box its ABI demands (REP_BOX_001), not one made to carry
-                    // the element through this kernel.
-                    // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
-                    // program reaches this now (the corpus and self-build censuses count 0); with
-                    // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
+                    // All the boxing is done before any argument is taken, because each box made may leave stale the
+                    // boxed elements already read.
                     prebox[i] = alloc::boxElement(cb[i].head, cb[i].kind);
                     boxed = true;
                 }
             }
-            if (boxed) readAll();   // current again after the boxings
+            if (boxed) readAll();   // The boxed elements may be stale after the boxing.
             uint64_t args[kMaxArgs];
             for (int i = 0; i < n_args; ++i) {
                 const uint32_t ak = dc.argKind(static_cast<uint32_t>(i));
@@ -275,8 +279,8 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 }
             }
             uint64_t r = dc.call(args);
-            // A closure has the kinds of its Elm type (REP_CLOSURE_003): a boxed result where the list
-            // holds a primitive is a defect, not converted.
+            // A closure returns an Int, Float or Char raw, so a boxed result for a list of them is a defect. It is not
+            // converted.
             if (rc == 0 && resultKind != 0) canonicalKindDefect("a closure returned an Int, Float or Char boxed", "kernelListMapN");
             Unboxable v;
             switch (resultKind) {
@@ -285,6 +289,7 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 default: v.i = static_cast<int64_t>(r); break;
             }
             if (count == results.size()) {
+                // The new slots are `[]`, which the collector skips, so the range can cover the whole vector.
                 results.resize(count < 16 ? 16 : 2 * count, nilSlot);
                 if (resultKind == 0) {
                     rs.restoreStackRangePoint(afterCall);
@@ -298,7 +303,8 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
                 listStepAt(lists[i], idxs[i]);
             }
         }
-        // Shrinking keeps the buffer where it is, so its range stays valid for the build below.
+        // Shrinking the vector does not move its buffer or change the words past `count`, so the root range pushed over
+        // it stays good while the list is built.
         results.resize(count);
         if (fits) out = unboxableVectorToList(results, resultKind);
         rs.restoreStackRangePoint(afterCall);
@@ -307,8 +313,24 @@ static bool listMapNDirect(int n_args, HPointer* lists, HPointer& closureHP, uin
     return fits;
 }
 
-/// `lists` and `closureHP` are rooted for the call and written to: each `lists[i]` is advanced along its
-/// list, and both are updated by any GC.
+/// Returns the list of the results of calling the closure `closureHP` with one element from each of the `n_args` lists
+/// in `lists`, position by position. The result is as long as the shortest list, and is made of list cells. The closure
+/// is called once per position, in order.
+///
+/// `n_args` must be 2 to 5, which is asserted, and `closureHP` must refer to a closure.
+///
+/// `wantedKind` is the slot kind of every element of the result, 0 to 3. If it is 1 to 3, a closure that returns its
+/// result boxed aborts the process. With `kKeepResultKind` the kind is the one in the closure's header, or 0 if
+/// `n_args` arguments are too few for its evaluator, since each result is then a function. If the closure is curried,
+/// and its evaluator takes fewer than `n_args`, the header describes only the first stage.
+///
+/// An element is passed in its own slot kind, except that a raw one goes through `alloc::boxElement` if the closure
+/// takes that argument boxed, or if the argument is for a later stage of a curried closure. By default that aborts the
+/// process. A boxed element must not meet an argument that the closure takes raw: `listMapNDirect` aborts on it, and
+/// the general path reads the value out of the element's object.
+///
+/// A GC point. `lists` and `closureHP` are roots during the call, and are written to: a collection corrects them, and
+/// each `lists[i]` may be moved along its list. The result is not rooted.
 HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wantedKind) {
     // The most input lists any `List.mapN` export passes.
     constexpr int kMaxArgs = 5;
@@ -317,16 +339,14 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
     auto& allocator = Allocator::instance();
     auto& rs = allocator.getRootSet();
 
-    // Read once: the closure may move at a GC point, but the kinds in its header do not change.
     ClosureMeta meta = readClosureMeta(closureHP);
     uint8_t closureSlotKinds[kMaxArgs] = {0};
     for (int i = 0; i < n_args; ++i) {
         closureSlotKinds[i] = closureNewArgKind(meta, static_cast<uint32_t>(i));
     }
     assert(wantedKind >= kKeepResultKind && wantedKind <= 3 && "kernelListMapN: bad wantedKind");
-    // An under-saturated call (a merged multi-parameter lambda, such as `\a b -> \c -> ...`, applied to
-    // `n_args` of its arguments) returns a partial application, a function value, which is boxed whatever
-    // kind the closure returns once saturated.
+    // The compiler merges a lambda such as `\a b -> \c -> ...` into one closure of three parameters. Called with two
+    // arguments it gives a partial application, which is a function and so boxed, whatever the kind in its header.
     const bool saturates = meta.n_values + static_cast<uint32_t>(n_args) >= meta.max_values;
     const uint8_t resultKind =
         wantedKind == kKeepResultKind ? (saturates ? meta.result_kind : uint8_t{0})
@@ -343,15 +363,16 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
     rs.pushStackRootRange(lists, n_args, /*hpointer_mask=*/~uint64_t(0));
     rs.pushStackRootRange(&closureHP, 1, 1);
 
+    // Room for a result of any kind.
     union ResultSlot {
         int64_t  i;
         double   f;
-        uint32_t c;   // Char code point (32-bit eval result slot)
+        uint32_t c;   // A Char is written as 32 bits.
         HPtr     p;
         uint64_t bits;
     } resultSlot{};
 
-    // The run index of each list's position; the node half is `lists[i]`, which is rooted.
+    // The index half of each list's position. The node half is `lists[i]`, which is a root.
     uint32_t idxs[kMaxArgs] = {0};
     ConsBits cb[kMaxArgs];
 
@@ -364,14 +385,12 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
 
     while (readAll()) {
 
-        // Box the unboxed elements the closure wants boxed: boxes the closure's ABI demands
-        // (REP_BOX_001), the only ones this kernel makes. Before each boxing the root ranges are
-        // pushed again so that they cover the elements boxed so far and, for a boxed result
-        // kind, the results so far.
+        // Boxes the raw elements for which the closure's kind is 0. Before each one the root ranges are pushed again,
+        // so that they cover the boxes made so far and, if the results are boxed, the results so far.
         //
-        // Boxed elements are not taken from `cb` here: a boxing at a lower index could move a higher
-        // index's element and leave its copy in `cb` stale, and rooting a stale value would corrupt the
-        // root scan. Their `prebox` slots stay null until all the boxing is done.
+        // An element that is already boxed is not taken from `cb` here. Boxing an earlier element may have left the
+        // copy in `cb` stale, and a stale word must not be put in a root. Its `prebox` slot stays null, which the
+        // collector skips, until all the boxing is done.
         HPointer prebox[kMaxArgs] = {};
         uint8_t  deliveryKinds[kMaxArgs] = {0};
         for (int i = 0; i < n_args; ++i) {
@@ -393,9 +412,6 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
                         reinterpret_cast<HPointer*>(results.data()),
                         results.size(), /*hpointer_mask=*/~uint64_t(0));
                 }
-                // REP_BOX_002 (plans/primitive-boxing-zero.md §6): a kind-0 callback slot given a raw element. No
-                // program reaches this now (the corpus and self-build censuses count 0); with
-                // ECO_FORBID_PRIMITIVE_BOXES at 1 a box made here aborts.
                 prebox[i] = Elm::alloc::boxElement(cb[i].head, cb[i].kind);
                 deliveryKinds[i] = 0;
             } else {
@@ -403,8 +419,8 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
             }
         }
 
-        // `lists` is rooted and `listCurrentAt` does not allocate, so these elements are current, and
-        // there is no GC point between here and the closure call.
+        // Reads the boxed elements again. `lists` is rooted, so they are current, and there is no GC point from here to
+        // the closure call.
         for (int i = 0; i < n_args; ++i) {
             if (deliveryKinds[i] == 0 && cb[i].kind == 0) {
                 ConsBits fresh;
@@ -413,7 +429,7 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
             }
         }
 
-        // Each argument in its delivery kind: an encoded HPointer, or the raw Int, Float or Char bits.
+        // Each argument as a word of its delivery kind: the bits of an `HPointer`, or of the raw value.
         uint64_t typedArgs[kMaxArgs];
         for (int i = 0; i < n_args; ++i) {
             if (deliveryKinds[i] == 0) {
@@ -428,7 +444,6 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
             }
         }
 
-        // Kinds past `n_args` are not read.
         Elm::EvalParamLayoutN<kMaxArgs> lb{};
         lb.num_params = static_cast<unsigned short>(n_args);
         lb.result_kind = resultKind;
@@ -445,15 +460,14 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
 
         HPtr cl = HPtr::fromBits(Export::encode(closureHP));
         const auto* layout = Elm::asLayout(&lb);
-        // `eco_apply_closure_eval` applies the arguments across the closure's stages when it takes fewer
-        // than `n_args` at this one; an entry requiring an exact fit would assert.
+        // This also takes a closure whose evaluator needs more or fewer than `n_args` arguments, which a function for
+        // saturated calls would reject.
         eco_apply_closure_eval(cl, reinterpret_cast<int64_t*>(typedArgs),
                                static_cast<uint32_t>(n_args),
                                layout, &resultSlot, resultKind);
         appendClosureResult(results, &resultSlot, resultKind);
 
-        // Step from the rooted positions, not from `cb[i].tail`, which the closure call may have left
-        // stale.
+        // This steps from the rooted positions, because the call may have left `cb[i].tail` stale.
         for (int i = 0; i < n_args; ++i) listStepAt(lists[i], idxs[i]);
     }
 
@@ -468,10 +482,8 @@ HPointer kernelListMapN(int n_args, HPointer* lists, HPointer& closureHP, int wa
     return listResult;
 }
 
-/// Appends the elements of `list`, first to last, to `out`, each in its own slot kind: a boxed element
-/// rooted, an unboxed one as its raw bits. Allocates nothing on the heap, so it is not a GC point.
+/// Appends the elements of `list`, first to last, to `out`, each with its own slot kind. Never collects.
 void listToElems(HPointer list, alloc::RootedElems& out) {
-    // The spine walk finishes before `out` sees anything, so the cursor's HPointers stay current.
     std::vector<std::pair<Unboxable, uint8_t>> entries;
     for (alloc::ListCursor c(list); !c.done(); c.next()) {
         entries.emplace_back(c.current(), c.currentKind());
@@ -479,21 +491,27 @@ void listToElems(HPointer list, alloc::RootedElems& out) {
     for (const auto& [head, kind] : entries) out.push(head, kind);
 }
 
-/// Returns the list of the elements of `elems` in the order `indices` gives, each with its own slot kind:
-/// element `indices[0]` first. A GC point.
+/// Returns the list of the elements of `elems` in the order that `indices` gives, `elems.get(indices[0])` first, each
+/// with its own slot kind. Each index must be less than `elems.size()`. A GC point unless `indices` is empty.
 HPointer listFromPermutation(const std::vector<size_t>& indices, const alloc::RootedElems& elems) {
-    // Nothing allocates while the copy is made, so its boxed values stay current until
-    // `listFromUnboxables` roots them.
+    // The boxed values in `perm` are not roots, but there is no GC point before `listFromUnboxables` roots its own
+    // copy.
     std::vector<std::pair<Unboxable, u8>> perm;
     perm.reserve(indices.size());
     for (size_t idx : indices) perm.emplace_back(elems.get(idx), elems.kind(idx));
     return alloc::listFromUnboxables(perm);
 }
 
-/// The raw word of element `i` of `elems` for a closure argument slot of kind `slotKind`: a boxed
-/// element encoded, an unboxed one as its raw bits (a Char masked to its 32 bits), unboxed from its heap
-/// object when the element is boxed and the slot is not. An unboxed element for a boxed slot is the
-/// caller's to box (`DirectCall::box`); an unboxed element for a slot of another unboxed kind is a defect.
+/// Returns element `i` of `elems` as a word for a closure argument of kind `slotKind`. Never collects.
+///
+/// A boxed element gives the bits of its `HPointer` for kind 0. For a raw kind it must be a heap object holding a value
+/// of that kind, and gives the value.
+///
+/// A raw element gives its own bits, with those above the code point cleared for a Char. For kind 0 that is not yet an
+/// argument: the caller must box it, with `DirectCall::box`. If `slotKind` is another raw kind than the element's, this
+/// aborts the process.
+///
+/// `i` must be less than `elems.size()`. The bits of an `HPointer` are not rooted, and are stale after a GC point.
 uint64_t elemWordForSlot(const alloc::RootedElems& elems, size_t i, uint32_t slotKind) {
     const u8 k = elems.kind(i);
     const Unboxable u = elems.get(i);
@@ -504,8 +522,7 @@ uint64_t elemWordForSlot(const alloc::RootedElems& elems, size_t i, uint32_t slo
     return k == 3 ? (bits & 0xFFFFFFFFull) : bits;
 }
 
-// The bodies of the `List.map2` to `map5` exports, for a result kind `wantedKind` as `kernelListMapN` takes it.
-
+/// Returns what `kernelListMapN` returns for `closure`, the lists `xs` and `ys`, and `wantedKind`. A GC point.
 HPtr listMap2(HPtr closure, HPtr xs, HPtr ys, int wantedKind) {
     HPointer lists[2] = {
         Export::decode(xs.toBits()),
@@ -516,6 +533,8 @@ HPtr listMap2(HPtr closure, HPtr xs, HPtr ys, int wantedKind) {
     return HPtr::fromBits(Export::encode(result));
 }
 
+/// Returns what `kernelListMapN` returns for `closure`, the lists `xs`, `ys` and `zs`, and `wantedKind`. A GC
+/// point.
 HPtr listMap3(HPtr closure, HPtr xs, HPtr ys, HPtr zs, int wantedKind) {
     HPointer lists[3] = {
         Export::decode(xs.toBits()),
@@ -527,6 +546,8 @@ HPtr listMap3(HPtr closure, HPtr xs, HPtr ys, HPtr zs, int wantedKind) {
     return HPtr::fromBits(Export::encode(result));
 }
 
+/// Returns what `kernelListMapN` returns for `closure`, the lists `ws`, `xs`, `ys` and `zs`, and `wantedKind`. A GC
+/// point.
 HPtr listMap4(HPtr closure, HPtr ws, HPtr xs, HPtr ys, HPtr zs, int wantedKind) {
     HPointer lists[4] = {
         Export::decode(ws.toBits()),
@@ -539,6 +560,8 @@ HPtr listMap4(HPtr closure, HPtr ws, HPtr xs, HPtr ys, HPtr zs, int wantedKind) 
     return HPtr::fromBits(Export::encode(result));
 }
 
+/// Returns what `kernelListMapN` returns for `closure`, the lists `vs`, `ws`, `xs`, `ys` and `zs`, and `wantedKind`. A
+/// GC point.
 HPtr listMap5(HPtr closure, HPtr vs, HPtr ws, HPtr xs, HPtr ys, HPtr zs, int wantedKind) {
     HPointer lists[5] = {
         Export::decode(vs.toBits()),
@@ -556,7 +579,6 @@ HPtr listMap5(HPtr closure, HPtr vs, HPtr ws, HPtr xs, HPtr ys, HPtr zs, int wan
 
 extern "C" {
 
-// The head is stored boxed; the `_Int`, `_Float` and `_Char` variants below store theirs unboxed.
 HPtr Elm_Kernel_List_cons(HPtr head, HPtr tail) {
     uint64_t head_bits = head.toBits();
     uint64_t tail_bits = tail.toBits();
@@ -566,7 +588,6 @@ HPtr Elm_Kernel_List_cons(HPtr head, HPtr tail) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// Each variant stores its head unboxed, with slot kind 1 (Int), 2 (Float) or 3 (Char) in the cell.
 HPtr Elm_Kernel_List_cons_Int(int64_t head, HPtr tail) {
     HPointer result = alloc::cons(alloc::unboxedInt(head), Export::decode(tail.toBits()),
                                   /*head_kind=*/static_cast<uint8_t>(1));
@@ -579,8 +600,7 @@ HPtr Elm_Kernel_List_cons_Float(double head, HPtr tail) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// The code point is the low 32 bits of `head_raw`; the parameter is 64 bits wide and the upper bits are
-// ignored.
+// The code point is the low 32 bits of `head_raw`. The upper bits are ignored.
 HPtr Elm_Kernel_List_cons_Char(uint64_t head_raw, HPtr tail) {
     HPointer result = alloc::cons(alloc::unboxedChar(static_cast<u32>(head_raw & 0xFFFFFFFFu)), Export::decode(tail.toBits()),
                                   /*head_kind=*/static_cast<uint8_t>(3));
@@ -601,8 +621,7 @@ HPtr Elm_Kernel_List_fromArray(HPtr array) {
 
     Header* hdr = static_cast<Header*>(arr_ptr);
 
-    // A list is returned as it is: kernels such as `String.split` already return lists here, and the
-    // kernel is typed `List a -> List a`, so nothing else can reach it.
+    // `String.split`, whose result elm/core passes to this function, returns an array in JavaScript but a list here.
     assert((hdr->tag == Tag_Cons || hdr->tag == Tag_ConsChunk) && "List.fromArray: argument is not a list");
     (void)hdr;
     return array;
@@ -610,7 +629,6 @@ HPtr Elm_Kernel_List_fromArray(HPtr array) {
 
 HPtr Elm_Kernel_List_toArray(HPtr list) {
     uint64_t list_bits = list.toBits();
-    // A list is returned as it is, for the same reason as in `List.fromArray`.
     HPointer hp = Export::decode(list_bits);
     if (hp.ptr_ind != 0) {
         return list;
@@ -623,18 +641,16 @@ HPtr Elm_Kernel_List_toArray(HPtr list) {
         }
     }
 
-    // A heap object that is not a list node reaches here; `ListCursor` would end its walk at it at once,
-    // so the result is an Array of length 0.
+    // Only a heap object that is not a list node, or the null word, reaches here.
     return HPtr::fromBits(Export::encode(alloc::allocArray(0)));
 }
 
 //===----------------------------------------------------------------------===//
-// Higher-order List functions (implemented with closure calling)
+// Functions that call a closure on the elements
 //===----------------------------------------------------------------------===//
 
 
-// The unsuffixed forms keep the closure's result kind; the `_Int`, `_Float` and `_Char` forms store every
-// result in that kind (see the file comment).
+// The file comment says how the forms with a suffix differ from those without.
 
 HPtr Elm_Kernel_List_map2(HPtr closure, HPtr xs, HPtr ys) {
     return listMap2(closure, xs, ys, kKeepResultKind);
@@ -684,11 +700,10 @@ HPtr Elm_Kernel_List_map5_Char(HPtr closure, HPtr vs, HPtr ws, HPtr xs, HPtr ys,
 }
 
 // ============================================================================
-// Closure-free combinators: `reverse`, `append`, `concat`, `take`, `drop`.
+// Functions that call no closure: `reverse`, `append`, `concat`, `take` and `drop`.
 //
-// Each forwards to the `ListOps` function of the same name, which gives its contract. The results keep
-// their elements' slot kinds, and a list one of them builds may be chunk views when chunk production is
-// enabled.
+// Each passes its arguments to the function of the same name in `ListOps`. The elements keep their slot kinds. A list
+// that one of them builds may be made of chunk views, if `eco_g_list_chunks` is set.
 // ============================================================================
 
 HPtr Elm_Kernel_List_reverse(HPtr list) {
@@ -720,8 +735,7 @@ HPtr Elm_Kernel_List_drop(int64_t n, HPtr list) {
 HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
     auto& allocator = Allocator::instance();
 
-    // Every element in its own kind, the boxed ones rooted. Made before `saved` below, so that restoring
-    // to `saved` never pops its record.
+    // Made before `saved` is taken, so that restoring to `saved` does not pop its root range.
     alloc::RootedElems elems;
     listToElems(Export::decode(list.toBits()), elems);
     if (elems.empty()) {
@@ -735,15 +749,13 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(&closureHP, 1, 1);
 
-    // `keys` has its final size from the start, Nil-filled (a constant, which a collection skips), so
-    // one root range covers it throughout.
+    // The boxed keys. The vector has its final size from the start, so one root range covers it throughout. It is
+    // filled with `[]`, which the collector skips.
     std::vector<HPointer> keys(n, alloc::listNil());
     rs.pushStackRootRange(keys.data(), n, /*hpointer_mask=*/~uint64_t(0));
 
-    // The key of every element, each element passed in the kind the key function's slot takes. An Int,
-    // Float or Char key comes back raw and is kept raw in `rawKeys`, `keyKind` saying which; any other
-    // key is boxed, in `keys`. Through DirectCall (DirectCall.hpp) when the key function fits it, else
-    // through `eco_apply_closure_eval` with each argument's kind in a layout.
+    // The keys that are Ints, Floats or Chars, as raw words of kind `keyKind`. If `keyKind` is 0, the keys are in
+    // `keys` instead.
     std::vector<uint64_t> rawKeys;
     uint32_t keyKind = 0;
     bool direct = false;
@@ -756,7 +768,6 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
             if (keyKind != 0) rawKeys.resize(n);
             for (size_t i = 0; i < n; ++i) {
                 uint64_t args[1] = { elemWordForSlot(elems, i, ak) };
-                // An unboxed element for a boxed slot: the key function's ABI takes it boxed.
                 if (ak == 0 && elems.kind(i) != 0) args[0] = Elm::DirectCall::box(args[0], elems.kind(i));
                 uint64_t k = dc.call(args);
                 if (keyKind == 0) keys[i] = Export::decode(k);
@@ -765,8 +776,8 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
         }
     }
     if (!direct) {
-        // A key function `a -> comparable` is exactly saturated by one argument (a comparable is never a
-        // function), which `eco_apply_closure_eval` requires for a primitive result kind.
+        // A key is comparable, so it is not a function, and the key function lacks exactly one argument. Only then does
+        // the `result_kind` in its header describe the key.
         const Closure* c = static_cast<const Closure*>(Allocator::resolveFast(closureHP));
         if (c && c->max_values - c->n_values == 1) keyKind = c->result_kind;
         assert((!c || c->max_values - c->n_values == 1) && "List.sortBy: the key function takes more than one argument");
@@ -785,9 +796,7 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
         }
     }
 
-    // Indices are sorted rather than the elements, and stably, so elements with equal keys keep their
-    // order. Raw keys are ordered as `Utils::compare` orders their boxed values: Ints signed, Floats by
-    // `Utils::compareFloat` (NaN above everything, -0.0 equal to 0.0), Chars by code point.
+    // Raw keys are put in the order that `Utils::compare` gives their values.
     std::vector<size_t> indices(n);
     std::iota(indices.begin(), indices.end(), 0);
     if (keyKind == 1) {
@@ -806,15 +815,13 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
             return static_cast<uint32_t>(rawKeys[a]) < static_cast<uint32_t>(rawKeys[b]);
         });
     } else std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-        // A key may be an embedded constant, such as the empty String or `[]`, which `Allocator::resolve`
-        // must not be given, so a constant key is passed as null. `Utils::cmp3` orders a null below any
-        // non-null value except a String of length 0, which it equals.
+        // A key may be an embedded constant, such as `""` or `[]`. It has no address, and `Utils::compare` takes null
+        // for it.
         void* keyA = alloc::isConstant(keys[a]) ? nullptr
                                                 : Allocator::resolveFast(keys[a]);
         void* keyB = alloc::isConstant(keys[b]) ? nullptr
                                                 : Allocator::resolveFast(keys[b]);
         HPointer orderHP = Utils::compare(keyA, keyB);
-        // The Order is an embedded constant; its constructor is read from the word, not resolved.
         return eco_get_tag(HPtr::fromHPointer(orderHP)) == 0;  // LT
     });
 
@@ -827,7 +834,7 @@ HPtr Elm_Kernel_List_sortBy(HPtr closure, HPtr list) {
 HPtr Elm_Kernel_List_sortWith(HPtr closure, HPtr list) {
     auto& allocator = Allocator::instance();
 
-    // As in `List.sortBy`: every element in its own kind, made before `saved`.
+    // Made before `saved` is taken, as in `List.sortBy`.
     alloc::RootedElems elems;
     listToElems(Export::decode(list.toBits()), elems);
     if (elems.empty()) {
@@ -839,21 +846,18 @@ HPtr Elm_Kernel_List_sortWith(HPtr closure, HPtr list) {
     auto& rs = allocator.getRootSet();
     size_t saved = rs.stackRangePoint();
     rs.pushStackRootRange(&closureHP, 1, 1);
-    // The boxes of the two arguments when the comparator's slots are boxed and the elements are not
-    // (the comparator's ABI): rooted, because boxing the second may collect and move the first.
+    // The boxes made for raw elements when the comparator takes its arguments boxed. They are roots because making the
+    // second may move the first.
     HPointer boxedArgs[2] = { alloc::listNil(), alloc::listNil() };
     rs.pushStackRootRange(boxedArgs, 2, /*hpointer_mask=*/3);
 
-    // Indices are sorted rather than the elements: `std::stable_sort` moves what it sorts through a
-    // temporary buffer the root set cannot see, which a GC inside the comparator would leave stale.
+    // `std::stable_sort` may hold what it sorts in a buffer of its own, which is not a root. The comparator is a GC
+    // point, so an `HPointer` in that buffer would become stale. Indices do not.
     std::vector<size_t> indices(elems.size());
     std::iota(indices.begin(), indices.end(), 0);
 
-    // Each element is passed in the kind the comparator's slot takes. The Order comes back as its
-    // constant word. Through DirectCall (DirectCall.hpp) when the comparator fits it, else through
-    // `eco_apply_closure_eval` with each argument's kind in a layout, which also applies a comparator
-    // curried over two stages. The DirectCall's root range is pushed after `saved`'s and popped before
-    // them; the comparator's own ranges nest inside it.
+    // The general path below also takes a comparator curried over two stages, which `DirectCall` does not. An Order is
+    // boxed, but it is an embedded constant, so `eco_get_tag` reads its constructor from the word.
     bool direct = false;
     {
         Elm::DirectCall dc(&closureHP, 2);
@@ -867,7 +871,7 @@ HPtr Elm_Kernel_List_sortWith(HPtr closure, HPtr list) {
                     if (ak[j] == 0 && k != 0)
                         boxedArgs[j] = Export::decode(Elm::DirectCall::box(elemWordForSlot(elems, idx[j], k), k));
                 }
-                // Read after the boxing above, which may have collected.
+                // The elements are read only now, because the boxing above may have collected.
                 uint64_t args[2];
                 for (int j = 0; j < 2; ++j) {
                     args[j] = (ak[j] == 0 && elems.kind(idx[j]) != 0) ? Export::encode(boxedArgs[j])
@@ -888,7 +892,6 @@ HPtr Elm_Kernel_List_sortWith(HPtr closure, HPtr list) {
                             static_cast<int64_t>(elemWordForSlot(elems, ib, lb.kinds[1])) };
         uint64_t order = 0;
         eco_apply_closure_eval(HPtr::fromBits(Export::encode(closureHP)), args, 2, asLayout(&lb), &order, 0);
-        // The Order is an embedded constant; its constructor is read from the word, not resolved.
         return eco_get_tag(HPtr::fromBits(order)) == 0;  // LT means a < b
     });
 

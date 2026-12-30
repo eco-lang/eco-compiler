@@ -1,13 +1,17 @@
 //===- HttpServerServiceWin32.cpp - Windows stub of the HTTP server -------===//
 //
-// The HTTP server is not supported on Windows. This file replaces both
-// HttpServerService.cpp and Http1.cpp there (Http1.cpp is not built on
-// Windows). `listenOn` always fails with "ENOTSUP", so this file never opens a
-// listener; the other definitions exist to satisfy the linker and do nothing
-// useful: `statusReason` returns "unknown", `serializeH1` an empty string,
-// `headersAskClose` and `http1Respond` false, and both protocol factories
-// null. `http1ServerClosing` only records the closing flag and deadline, and
-// `nextResponseKey` still hands out increasing keys.
+// The HTTP server does not run on Windows, but the files that connect it to Elm are built there too, and they call
+// functions of HttpServerService.hpp and Http1.hpp. This file gives them something to link against. It takes the place
+// of HttpServerService.cpp, Http1.cpp and Http2.cpp, none of which is built on Windows.
+//
+// HttpServerService.hpp says what its functions do on Windows. Of the functions of Http1.hpp that are defined here,
+// `nextResponseKey` does its full job, and these do less than the header promises:
+//
+//   * `makeHttp1Protocol` and `makeServerProtocol` return a null pointer. They register no connection.
+//   * `http1ServerClosing` sets the closing flag and the deadline, and tells no connection.
+//   * `http1Respond` drops the response and returns false, leaving `done` as it was.
+//
+// `validHostValue`, which Http1.hpp also declares, has no definition here, so a call to it does not link on Windows.
 //
 //===----------------------------------------------------------------------===//
 

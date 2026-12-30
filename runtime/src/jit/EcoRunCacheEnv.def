@@ -59,6 +59,11 @@ ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_JIT_EAGER")
 // writes a report, and changes no object.
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_HZ")
 ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_TEST_SIGNAL_STORM_REPORT")
+// The runtime's dump of the registered type graph (TypeGraph.cpp, HEAP_109): written at startup by the
+// runtime, never read by lowering.
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_DUMP_TYPE_GRAPH")
+// The front end's setting `incremental` (whether a build keeps caches): the program is the same either way.
+ECO_RUN_CACHE_ENV_RUN_ONLY("ECO_INCREMENTAL")
 
 // Run-only although lowering code names them: report outputs (M12).
 ECO_RUN_CACHE_ENV_RUN_ONLY_AUDITED("ECO_LOWERING_STATS_CSV", "LoweringStats::print writes the totals as CSV")
@@ -75,6 +80,7 @@ ECO_RUN_CACHE_ENV_BYPASS("ECO_MLIR_SPLIT_OWNERS")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_GCLEAF_MARK_REPORT")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_CAP_GCLEAF_REPORT")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_SPAN_TEMPLATE_REPORT")
+ECO_RUN_CACHE_ENV_BYPASS("ECO_MEMORY_REPORT")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_ALLOC_HOIST_DUMP")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_CAPHOIST_FULL_DUMP")
 ECO_RUN_CACHE_ENV_BYPASS("ECO_GCFREE_ALL_DUMP")

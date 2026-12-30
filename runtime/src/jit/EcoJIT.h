@@ -1,59 +1,32 @@
 //===- EcoJIT.h - The JIT's object engine ---------------------------------===//
 //
-// The collector finds the roots held by a running function by unwinding the
-// machine stack and looking each return address up in a stack map, a table
-// LLVM emits for each safepoint call site. Code linked in-process has no
-// executable file to read those tables and its unwind information from, so
-// this component links objects in memory and supplies both from the loaded
-// code (plans/eco-run-jit-05-lazy-engine.md, Design 9 and 11).
+// A compiled part of a program reaches the JIT as an object file in memory. Before its code can run, a linker must
+// give the object an address and resolve its references. Two more things are needed that an executable file would
+// otherwise supply. The garbage collector finds the heap pointers in a running function's frame by looking the return
+// address up in a *stack map*, a table that LLVM writes into the object. And an unwinder, which goes from a
+// function's frame to its caller's for an exception or a crash report, needs the object's *unwind data*. This
+// component links objects into the running process and supplies both.
 //
-// `EcoJIT` is an in-memory linker and loader for objects the AOT backend
-// lowers (the lazy engine's units, EcoLazyEngine.h). It wraps an ORC `LLJIT`
-// that links with JITLink (the default on Linux) or RuntimeDyld
-// (ECO_JIT_LINKER=rtdyld|jitlink, `selectJITLinker` in EcoJITLink.h;
-// plans/eco-run-jit-11-jitlink.md, CGEN_105), one object per link, the
-// caller holding the link lock, inside one code slab. It adds:
+// `EcoJIT` is the engine that does it. It is built on LLVM's `LLJIT` and links with one of two LLVM linkers, JITLink
+// or RuntimeDyld (`jit::selectJITLinker` in EcoJITLink.h chooses). A few facts explain the rest:
 //
-// - One code slab (`CodeSlab`, M19) from which every object's memory comes,
-//   packed under both linkers (RuntimeDyld through `EcoSectionMemoryManager`,
-//   JITLink through `makeSlabJITLinkMemoryManager`), so 32-bit pc-relative
-//   references between objects always reach. Its free space is checked
-//   before an object reaches the linker (RuntimeDyld aborts on a full slab
-//   instead of reporting it).
-// - Serialised links with a record of their own: `linkObject` links one
-//   object under its own ORC resource tracker (removed on any failure, so the
-//   object can be linked again), records its sections and whether unwind
-//   registration and finalisation ran, adds its stack map section to the
-//   stack map (`Elm::StackMap::addSection`, borrowed, HEAP_100) and tells
-//   the object listeners. It never relies on ORC's listener timing.
-//   A link normally runs while no thread executes JIT code (before main, or
-//   with the mutator parked, HEAP_102), because it re-opens the page that
-//   holds the packed code end. A link with `LinkPlacement::FreshPages`
-//   starts its code on a page of its own instead and so may run while the
-//   mutator executes and walks its stack (a tier-up's link, HEAP_105); it
-//   refuses an object with initialisers, which nothing could run then.
-// - Unwind registration. Under JITLink (Linux) each object's `.eh_frame` is
-//   registered with LLVM libunwind by an allocation action
-//   (`__unw_add_dynamic_eh_frame_section`, EcoJITLink.h). Under RuntimeDyld
-//   on POSIX hosts it is registered one FDE (frame description entry) at a
-//   time with `__register_frame`, skipping CIEs; on Apple hosts a shift
-//   RuntimeDyld applies to each FDE's start address is undone first. On
-//   Windows nothing is registered (a known defect: a GC walk sees only the
-//   innermost JIT frame).
+// - All memory for linked objects comes from one code slab (CodeSlab.h). The engine checks that an object fits before
+//   the linker sees it, because RuntimeDyld ends the process if it cannot get memory.
+// - One link runs at a time, and the caller must see to that. Each link handles one object, except that
+//   `linkDataObjects` links several objects without code together. A link that fails is undone, so the same object
+//   can be linked again, but the slab memory it took stays used.
+// - A link can take away, for a while, the right to execute code that was linked before. `jit::LinkPlacement` says
+//   when other code may run during a link.
+// - The engine does not search the process for symbols. The caller defines the names that the program needs and no
+//   linked object defines, with `registerSymbols`, `defineAbsolute` or `addAbsoluteGenerator`. Under RuntimeDyld LLVM
+//   itself also defines a few names, such as `atexit`. Names passed to the engine are written without the target's
+//   global prefix, the character that some object formats put before every name.
+// - How unwind data is registered depends on the linker and the system. EcoJITLink.h describes it for JITLink. Under
+//   RuntimeDyld each FDE, the record that describes one function, is registered by itself. On Windows nothing is
+//   registered, so a stack walk cannot leave a frame of JIT code there.
 //
-// - An optional object transform (`EcoJITOptions::objectTransform`), applied
-//   to every object before anything else of its link, for a rewrite a
-//   linker needs before it can read the object
-//   (plans/eco-run-jit-11-jitlink.md, Design 6). With
-//   `EcoJITOptions::hostTls` the TLS rewrite of
-//   plans/eco-run-jit-12-tls-fast-paths.md (CGEN_104) runs after it.
-//
-// The engine never searches the process for symbols: a name the objects do
-// not define resolves only if `registerSymbols` (the JIT symbol table,
-// plans/eco-run-jit-03-symbol-table.md) or `defineAbsolute` (the stub block)
-// defined it. A missing name is reported by name: `expectExternalNames` and
-// `checkUnitSymbols` check names against the table, and every link error
-// carries the errors ORC reported for the session.
+// Where the collector walks the stack with the public libunwind, it needs that registration too. On Linux x86-64 it
+// normally does not (allocator/StackUnwind.hpp).
 
 #ifndef ECO_JIT_H
 #define ECO_JIT_H
@@ -92,20 +65,28 @@ namespace Elm {
 class StackMap;
 }
 
+namespace eco::symscan {
+struct ProgramScan;
+}
+
 namespace eco {
 
 namespace jit {
 class LinkRecord;
 
-// Makes a JITLink plugin once, at engine creation, before any link (JITLink
-// only). A factory may look symbols up; the plugin's passes must not.
+/// A function that makes one JITLink plugin for a new engine. `EcoJIT::create` calls it once, on the calling thread,
+/// before any link and before the caller can have defined a symbol. An error makes `create` fail.
+///
+/// The two arguments live as long as the engine, which also shares ownership of the plugin. The plugin's passes run
+/// in the middle of a link, so they must not look symbols up in the engine.
 using LinkPluginFactory =
     std::function<llvm::Expected<std::shared_ptr<llvm::orc::LinkGraphLinkingLayer::Plugin>>(
         llvm::orc::LLJIT &, llvm::orc::ObjectLinkingLayer &)>;
 
-// Rewrites one object before `EcoJIT::linkObject` links it; an error fails
-// that link. The same type as llvm::orc::ObjectTransformLayer::TransformFunction
-// (plans/eco-run-jit-11-jitlink.md, Design 6).
+/// A function that rewrites an object before the engine links it. It is called on the thread that links, once for
+/// each object. An error or a null result makes the link fail.
+///
+/// The type is that of `llvm::orc::ObjectTransformLayer::TransformFunction`.
 using ObjectTransform = std::function<llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>(
     std::unique_ptr<llvm::MemoryBuffer>)>;
 } // namespace jit
@@ -114,36 +95,34 @@ using ObjectTransform = std::function<llvm::Expected<std::unique_ptr<llvm::Memor
 // EcoJIT Options
 //===----------------------------------------------------------------------===//
 
-/**
- * The settings `EcoJIT::create` builds an engine with.
- */
+/// The settings that `EcoJIT::create` builds an engine with.
 struct EcoJITOptions {
-    // The size of the code slab every object is linked into; 0 means
-    // `jit::codeSlabBytesFromEnvironment()` (ECO_RUN_CODE_SLAB_MB).
+    /// The size of the code slab in bytes. 0 means the size that `jit::codeSlabBytesFromEnvironment()` returns.
     uint64_t codeSlabBytes = 0;
-    // The stack map each linked object's stack map section is added to
-    // (`Elm::globalStackMap()` when null).
+    /// The stack map that receives the stack map section of each linked object. It is not owned and must outlive the
+    /// engine. Null means `Elm::globalStackMap()`.
     Elm::StackMap *stackMap = nullptr;
-    // Told about every object linked or announced (M28).
+    /// The listeners to tell of each object that is linked or announced, in this order. They are not owned. None may
+    /// be null, and each must outlive the last such call.
     std::vector<jit::JitObjectListener *> objectListeners;
-    // Applied by `linkObject` to every object first; null: objects are
-    // linked as given.
+    /// Applied first to each object that is given to be linked. If it is empty, the caller has no rewrite to make.
+    /// The engine's own treatment of thread-local references, which `hostTls` decides, follows in either case.
     jit::ObjectTransform objectTransform;
-    // The linker; empty: `jit::selectJITLinker`'s choice (ECO_JIT_LINKER, then
-    // the platform default).
+    /// The linker to use. If it is empty, `jit::selectJITLinker` chooses.
     std::optional<jit::JITLinkerKind> linker;
-    // Plugins added to the JITLink layer after eco's own; `create` fails if
-    // any is given under RuntimeDyld.
+    /// Makers of plugins for the JITLink layer, which come after the engine's own. `create` fails if there are any
+    /// and the linker is RuntimeDyld.
     std::vector<jit::LinkPluginFactory> linkPlugins;
-    // Thread-pointer offsets of the host's TLS words, for objects lowered
-    // with inline TLS (CGEN_104). Set only by eco::jit::loadProgram from
-    // eco::jit::decideHostTls, and by tests. Needs the JITLink linker; create()
-    // fails otherwise. With it, every object `linkObject` and
-    // `linkDataObjects` take goes through `jit::rewriteInlineTlsRelocations`
-    // after `objectTransform`, and `registerSymbols` defines the two names as
-    // absolute symbols holding the offsets. Without it every such object goes
-    // through `jit::refuseInlineTlsRelocations` instead: a thread-local
-    // reference is an error, never a silent mis-link.
+    /// The offsets from the thread pointer of the runtime's two thread-local variables that compiled code may access
+    /// without a call. `create` fails if they are given and the linker is RuntimeDyld.
+    ///
+    /// With them, each object goes through `jit::rewriteInlineTlsRelocations` after `objectTransform`, and
+    /// `registerSymbols` defines the names of the two variables. The offsets must be right for the thread that runs
+    /// the code, which the engine does not check.
+    ///
+    /// Without them, each object goes through `jit::refuseInlineTlsRelocations` instead. An x86-64 ELF object with a
+    /// thread-local reference then fails to link, where RuntimeDyld could bind the reference wrongly without an
+    /// error.
     std::optional<jit::HostTlsOffsets> hostTls;
 };
 
@@ -151,252 +130,275 @@ struct EcoJITOptions {
 // EcoJIT
 //===----------------------------------------------------------------------===//
 
-/**
- * An in-memory linker for objects, with the stack maps and unwind
- * information the collector needs to walk their frames.
- *
- * The only way to make one is `create`. Every object it links stays callable
- * until the engine is destroyed. An `EcoJIT` can be neither copied nor moved.
- */
+/// A linker for objects in memory, which also gives the stack maps and unwind data of their code to the collector and
+/// the unwinder.
+///
+/// `create` makes one. It owns the code slab and everything linked into it. An engine can be neither copied nor
+/// moved.
+///
+/// Linked code and data stay valid until the engine is destroyed. Destroying it takes the stack map sections it added
+/// out of the stack map, then removes the objects and their unwind data, and then frees the slab. By then no frame of
+/// the code may be on any stack, and the code must not be entered again. The destroying thread must hold no
+/// `Elm::StackMapLookup` that is not empty, as `Elm::StackMap::removeSections` requires.
+///
+/// The engine has no lock around a link: at most one call of `linkObject` or `linkDataObjects` may run at a time.
 class EcoJIT {
 public:
-    // Builds an engine that links objects into one code slab of
-    // `options.codeSlabBytes` with the linker `options.linker` selects, for
-    // the host. Symbols the
-    // objects do not define resolve only against `registerSymbols` and
-    // `defineAbsolute`; the process is never searched. Returns an error if the
-    // slab cannot be reserved or the engine cannot be built.
+    /// Builds an engine for the host with the settings `options`. No symbol is defined in it yet.
+    ///
+    /// Returns an error if the slab size is not valid or the slab cannot be reserved, if the linker cannot be used
+    /// here or does not support what `options` asks for, if LLVM cannot build its part, or if a plugin factory fails.
     static llvm::Expected<std::unique_ptr<EcoJIT>> create(const EcoJITOptions &options);
 
-    // Takes every stack map section it added out of the stack map (one
-    // `removeSections` call), then destroys the linker (and every object with
-    // it, which deregisters their unwind data), then frees the slab.
     ~EcoJIT();
 
-    // Defines `symbols` (name, address) as absolute symbols in the engine's
-    // library, flagged exported, and callable when `callable`. Each name is
-    // mangled with the target's global prefix, as lookups are. Returns an
-    // error if a name is already defined.
+    /// Defines each name of `symbols` as a symbol with the address beside it. Later links and lookups find it.
+    /// `callable` says whether the symbols are marked as code. Returns an error if a name is already defined.
     llvm::Error defineAbsolute(llvm::ArrayRef<std::pair<std::string, uint64_t>> symbols,
                                bool callable = true);
 
-    // Where a lazily defined absolute symbol is (tiering 12, B2): given an
-    // unmangled name, returns true with its address, and whether it is
-    // callable, for a name it knows; false leaves the name alone (a missing
-    // symbol then fails the link as before). Must give the same answer for a
-    // name every time, read only what is fixed before the first link, and
-    // take no engine lock: ORC may call it on any thread that links or looks up.
+    /// A function that knows the addresses of symbols which are defined only when they are first needed.
+    ///
+    /// It gets a name without the target's global prefix. If it knows the name, it sets `address`, and `callable` to
+    /// whether the symbol is code, and returns true. If it returns false, what it set is ignored and this source does
+    /// not define the symbol. If nothing else defines it either, the link or lookup normally fails.
+    ///
+    /// It is called in the middle of a link or lookup, on whichever thread makes that, but never twice at the same
+    /// time. It must not call the engine or take a lock that a caller of the engine may hold. The first address it
+    /// gives for a name is the one that counts, so it must not give different ones. It may refuse a name now and know
+    /// it later.
     using AbsoluteSymbolSource =
         std::function<bool(llvm::StringRef name, uint64_t &address, bool &callable)>;
 
-    // Adds to the engine's library a definition generator that defines, on
-    // first request, the absolute symbols `source` knows, each exactly once
-    // (ORC serialises one generator's calls, but a lookup that filtered its
-    // names before another call defined them can still hand one over again:
-    // such names are skipped). Call once, before anything links.
+    /// Makes `source` answer for names that nothing defines yet. A name it knows is defined when a link or lookup
+    /// first needs it. A name that was already defined when the link or lookup began keeps its definition: `source` is
+    /// not asked, and no error reports the clash. `firstEagerlyDefined` can look beforehand for names that
+    /// `registerSymbols` or `defineAbsolute` was given.
+    ///
+    /// More than one source may be added, and they are asked in that order. A source must be added before the first
+    /// link that needs it. The engine keeps `source`, so what it refers to must stay valid until the last link or
+    /// lookup.
     void addAbsoluteGenerator(AbsoluteSymbolSource source);
 
-    // The target's global prefix ('_' on Darwin, 0 on ELF and COFF x86-64).
+    /// Returns the character that the target puts before each global name in an object, or 0 if there is none.
     char globalPrefix() const;
 
-    // Calls `names` with a visitor; the visitor returns true, and stops the
-    // walk, at the first unmangled name that the library defines eagerly (the
-    // symbol table, the inline-TLS words, every `defineAbsolute` name). Returns
-    // that name with the target's global prefix, or an empty string. The
-    // check a generator's names need, since a generated name never collides
-    // (B2); interns nothing.
+    /// Returns the first name that `names` reports and that `registerSymbols` or `defineAbsolute` was given, with the
+    /// target's global prefix, or an empty string if there is none.
+    ///
+    /// `names` is called once with a visitor, which it calls for one name after another, without the prefix. The
+    /// visitor returns true at a match, and `names` should then stop, because a later match would replace the result.
+    /// The visitor is valid only during the call. `names` must not call this function, `registerSymbols` or
+    /// `defineAbsolute`, because a lock is held.
+    ///
+    /// The two names that `EcoJITOptions::hostTls` adds count as given to `registerSymbols`. Names defined by linked
+    /// objects or by an `AbsoluteSymbolSource` do not count.
     std::string firstEagerlyDefined(
         llvm::function_ref<void(llvm::function_ref<bool(llvm::StringRef)>)> names) const;
 
-    // Links one object into the code slab and makes its symbols resolvable.
-    // Applies `EcoJITOptions::objectTransform` first (its error fails the
-    // link before anything is allocated). Then: (1) refuses an object the
-    // slab may not hold (`exhaustedMessage`, before the linker sees it) or
-    // that has a `.ctors`, `.preinit_array` or `__mod_init_func` section;
-    // (2) adds it under its own resource tracker and looks up `anchors` (or,
-    // when empty, every global symbol it defines), on the calling thread,
-    // which loads, relocates, finalises it and registers its unwind data
-    // (under JITLink the link must materialise exactly one graph);
-    // (3) adds its stack map section to the stack map (borrowed); (4) tells
-    // the object listeners. On any failure the tracker is removed, so the
-    // object's symbols are no longer defined and the same object can be linked
-    // again; the error text includes the session errors raised by this link.
-    // The caller serialises links (one at a time). Returns the object's final
-    // ranges and symbols; an object that defines no global symbol is not
-    // linked at all.
-    //
-    // `placement` is where the object's code starts (CodeSlab.h). A `Packed`
-    // link may change the protection of a page that holds published code, so
-    // the caller guarantees that no thread executes JIT code during it. A
-    // `FreshPages` link changes the protection only of pages that hold
-    // nothing reachable, so it may run while JIT code runs and while the
-    // mutator walks its stack (HEAP_105); it also refuses an object with an
-    // `.init_array` section, whose initialisers nothing could run in order
-    // then, and needs one page more of the slab (`slabNeed`).
+    /// Links one object into the code slab. Later links and lookups then find its global symbols. The work is done on
+    /// the calling thread, and is complete when the function returns.
+    ///
+    /// `anchors` names symbols that the object defines, each once. Looking them up is what makes the linker load the
+    /// object, all of it. If `anchors` is empty, every global symbol of the object is looked up. If there is none
+    /// either, the object is not linked: the result holds only its name, and no listener is told.
+    ///
+    /// Returns the object's final address ranges and symbols, after its stack map section has been added to the stack
+    /// map and the listeners have been told. `JitObject::initArray` gives its `.init_array` section, whose functions
+    /// this does not call.
+    ///
+    /// Before anything is linked, the object is refused with an error if:
+    ///
+    /// - a transform of `EcoJITOptions` fails or refuses it, or the result is not an object file;
+    /// - it has a section of initialisers that the result would not report: `.ctors` or `.preinit_array`, with or
+    ///   without a priority suffix, `.init_array` with one, such as `.init_array.5`, or `__mod_init_func`;
+    /// - it has an `.init_array` section and `placement` is `FreshPages`;
+    /// - it needs more of the slab than is free (`slabNeed`), and then the text is the slab's `exhaustedMessage`;
+    /// - the slab's pages cannot be made writable.
+    ///
+    /// It also fails if LLVM refuses the object because a name it defines is already defined, if a reference cannot be
+    /// resolved, if code pages cannot be made executable, if the linker reports success without having finished the
+    /// object's memory or registered its unwind data, or if the stack map refuses the section. The error text
+    /// includes what LLVM reported during the link. A failed link is undone, so the object's symbols are not defined;
+    /// if undoing fails too, the text says so.
+    ///
+    /// With `Packed`, no thread may execute code of the slab during the call. With `FreshPages`, code linked earlier
+    /// may run meanwhile, and its thread may walk its stack.
     llvm::Expected<jit::JitObject>
     linkObject(std::unique_ptr<llvm::MemoryBuffer> object, llvm::ArrayRef<std::string> anchors,
                jit::LinkPlacement placement = jit::LinkPlacement::Packed);
 
-    // Returns an upper bound of the slab bytes `linkObject(object, ...,
-    // placement)` takes: the bound of the object's sections, plus under
-    // `FreshPages` the page the code end may skip. `linkObject` refuses an
-    // object whose bound exceeds the slab's free bytes. Returns an error if
-    // `object` is not an object file. The object transform is not applied.
+    /// Returns how many bytes of the slab must be free for `linkObject` to accept `object` with `placement`. It is an
+    /// estimate, made to be at least what the link takes. `object` is measured as given, without the transforms of
+    /// `EcoJITOptions`. Returns an error if it is not an object file.
     llvm::Expected<uint64_t> slabNeed(const llvm::MemoryBuffer &object,
                                       jit::LinkPlacement placement) const;
 
-    // Links the data unit's slices (objects that define data and no code, and
-    // refer to each other's globals) with one lookup of every global they
-    // define: one link of several graphs, JITLink only (step 0's
-    // configuration B, plans/eco-run-jit-11-jitlink.md). Otherwise as
-    // `linkObject`: transform, capacity check, one tracker removed on any
-    // failure, then the listeners, once per object, in order.
+    /// Links objects that hold data and no code, and that may refer to each other's symbols, in one link. It needs
+    /// JITLink and returns an error under RuntimeDyld.
+    ///
+    /// Returns one description for each object, in the order given, but leaves out the objects that define no global
+    /// symbol, which are not linked. So the result can be shorter than `objects`, or empty. The listeners are told of
+    /// each linked object in the same order, after all of them are linked.
+    ///
+    /// The objects must have different buffer names, because the results are matched to them by name. Objects are
+    /// refused for the reasons `linkObject` gives, and also if one has code or a stack map section. If one object is
+    /// refused or fails, none of them stays linked. No thread may execute code of the slab during the call.
     llvm::Expected<std::vector<jit::JitObject>>
     linkDataObjects(std::vector<std::unique_ptr<llvm::MemoryBuffer>> objects);
 
-    // Tells the object listeners about a region the engine wrote itself (the
-    // stub block), as `linkObject` does for a linked object.
+    /// Tells the listeners about `object`, which the engine did not link, such as code that the caller wrote into the
+    /// slab itself. Nothing else happens: its symbols are not defined and no stack map or unwind data is registered.
     void announceObject(const jit::JitObject &object);
 
-    // Returns the addresses of `names`, in order (mangled lookups over every
-    // symbol of the engine's library, hidden ones included). Returns an error
-    // naming what cannot be found.
+    /// Returns the addresses of the symbols `names`, in order. The names must all be different. Hidden symbols are
+    /// found too. The value of a symbol that `EcoJITOptions::hostTls` adds is an offset and not an address.
+    ///
+    /// Returns an error if any of them cannot be found. It includes what LLVM reported during the call.
     llvm::Expected<std::vector<uint64_t>> lookupAll(llvm::ArrayRef<std::string> names);
 
-    // Defines, in the engine's library, the absolute symbols that `symbolMap`
-    // returns when called with the engine's name mangler, and remembers them
-    // as the symbol table the checks below use. `symbolMap` is called once,
-    // before this returns. With `EcoJITOptions::hostTls` it also defines
-    // `eco_tl_bump_state` and `eco_tl_root_sp` as absolute symbols whose
-    // values are their thread-pointer offsets (CGEN_104); `symbolMap` must
-    // not hold them. Returns an error if a name is already defined.
+    /// Defines the symbols of the map that `symbolMap` returns, and adds their names to the table that
+    /// `expectExternalNames` checks against. `symbolMap` is called once, before this returns, with a function that adds
+    /// the target's global prefix to a name and interns it. The keys of the map must be made with that function.
+    ///
+    /// With `EcoJITOptions::hostTls` it also defines the names of the two thread-local variables, each with the
+    /// variable's offset from the thread pointer as its value. The map must not hold them then.
+    ///
+    /// Returns an error if it does, or if a name is already defined. This function must not run at the same time as
+    /// `expectExternalNames` or `checkUnitSymbols`, which read the table without a lock.
     llvm::Error registerSymbols(
         llvm::function_ref<llvm::orc::SymbolMap(llvm::orc::MangleAndInterner)> symbolMap);
 
-    // The up-front missing-symbol check (plans/eco-run-jit-03-symbol-table.md):
-    // returns `Symbols not found in the JIT symbol table: [ a b ]` naming
-    // every name of `names` that `registerSymbols` did not define.
+    /// Returns an error that lists each of `names` that is not in the table `registerSymbols` adds to, or success if
+    /// there is none. Names defined in any other way count as missing. It may run on another thread during a link.
     llvm::Error expectExternalNames(llvm::ArrayRef<std::string> names);
-    // The per-unit check: the same test for the names one unit's final LLVM
-    // module uses from outside the program.
+    /// Does the same as `expectExternalNames`. It is meant for the names that one unit uses from outside the program.
     llvm::Error checkUnitSymbols(llvm::ArrayRef<std::string> names);
 
-    // Runs the initializers of the engine's main library. Objects the lazy
-    // engine links have none that ORC runs (it runs `.init_array` itself);
-    // kept for hosts that define symbols through other means. Returns an
-    // error naming what failed to resolve.
+    /// Asks LLVM's `LLJIT` to run the initialisers of the engine's symbol library. Under JITLink the `LLJIT` is set
+    /// up without the support that would find any. It does not call the functions that `JitObject::initArray` gives.
+    /// Returns an error if `LLJIT` reports one.
     llvm::Error initialize();
 
-    // From now on, also writes each error ORC reports for this engine to `os`,
-    // at once, as `<prefix>JIT session error: <message>`. For debugging only:
-    // the lazy engine reports its failures itself. `os` must outlive the
-    // engine.
+    /// From now on writes each error that LLVM reports for this engine to `os` too, as it happens, on a line of the
+    /// form `<prefix>JIT session error: <message>`. `os` must outlive the engine. It is written to on the thread that
+    /// met the error. A second call replaces `prefix` and `os`.
     void echoSessionErrors(std::string prefix, llvm::raw_ostream &os = llvm::errs());
 
-    // Returns the linker this engine links with.
+    /// Returns the linker that this engine links with.
     jit::JITLinkerKind linker() const { return linker_; }
-    // The host's TLS offsets the engine links inline-TLS objects with
-    // (EcoJITOptions::hostTls), or empty.
+    /// Returns the offsets that `EcoJITOptions::hostTls` gave, or an empty value if there were none. The reference is
+    /// valid as long as the engine.
     const std::optional<jit::HostTlsOffsets> &hostTls() const { return hostTls_; }
-    // Returns the JITLink object layer, or null under RuntimeDyld.
+    /// Returns the JITLink layer, or null under RuntimeDyld. The engine owns it.
     llvm::orc::ObjectLinkingLayer *objectLinkingLayer() { return objectLayer_; }
-    // Returns the ORC JIT the engine wraps.
+    /// Returns the `LLJIT` that the engine is built on. The reference is valid as long as the engine.
     llvm::orc::LLJIT &lljit() { return *jit_; }
 
-    // Returns the code slab.
+    /// Returns the code slab. The reference is valid as long as the engine.
     jit::CodeSlab &codeSlab() { return *slab_; }
-    // Returns [start, end) of the code slab.
+    /// Returns the first address of the code slab and the address just past its end.
     std::pair<uint64_t, uint64_t> codeSlabRange() const;
-    // Returns how many stack map sections this engine has added.
+    /// Returns how many stack map sections this engine has added to the stack map.
     unsigned stackMapSectionCount() const;
-    // Returns the stack map the objects' sections are added to.
+    /// Returns the stack map that receives the objects' sections. The engine does not own it.
     Elm::StackMap &stackMap() { return *stackMap_; }
 
-    // Sets the data layout and target triple of `llvmModule` to those of
-    // `tm`. Neither may be null.
+    /// Gives `llvmModule` the data layout and target triple of `tm`. Neither pointer may be null.
     static void setupTargetTripleAndDataLayout(llvm::Module *llvmModule, llvm::TargetMachine *tm);
 
-    // Appends "; <message>" for each recorded session error, from the
-    // `from`-th on, to `text`.
+    /// Appends to `text` each error that LLVM has reported for this engine, except the first `from`, with "; " before
+    /// each.
     void appendSessionErrors(std::string &text, size_t from = 0) const;
-    // Returns how many session errors are recorded; a mark for
-    // `appendSessionErrors`.
+    /// Returns how many errors LLVM has reported for this engine so far. Passing the number to `appendSessionErrors`
+    /// later gives the errors reported in between, on any thread.
     size_t sessionErrorCount() const;
 
 private:
+    /// Creates an engine without a slab or an `LLJIT`, for `create` to fill in.
     EcoJIT() = default;
 
-    // Builds the LLJIT over the slab, with the linker `linker_`.
+    /// Creates `jit_`, which links with `linker_` into `slab_`. Both must be set. Returns an error if LLVM cannot
+    /// make it.
     llvm::Error buildObjectEngine();
-    // Linking steps 3-4 of an object that linked: its stack map section added
-    // (borrowed), then the listeners told. `failed` undoes the link and
-    // returns the error.
+    /// Finishes the link of an object: adds its stack map section to the stack map and then tells the listeners.
+    ///
+    /// `record` and `symbols` say what the linker made of it. If the stack map refuses the section, no listener is
+    /// told, and the result is what `failed` returns for a text that says so. `failed` must undo the link.
     llvm::Expected<jit::JitObject>
     publishLinked(const std::string &objectName, const jit::ObjectRecord &record,
                   std::vector<jit::JitSymbol> symbols,
                   llvm::function_ref<llvm::Error(std::string)> failed);
-    // Makes ORC's session errors go to `sessionErrors_` (and the echo).
+    /// Makes `session` add the errors it reports to `sessionErrors_`, and write them where `echoSessionErrors` asked.
     void installSessionErrorReporter(llvm::orc::ExecutionSession &session);
-    // `objectTransform_` on `object`, if set.
+    /// Returns `object` as `objectTransform_` rewrites it. An error names the object.
     llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>>
     transformObject(std::unique_ptr<llvm::MemoryBuffer> object);
-    // Returns " a b" for each of `names` that `tableNames_` does not define,
-    // in the order given; empty when all are defined.
+    /// Returns those of `names` that are not in `tableNames_`, in the order given and each with a space before it.
     std::string missingTableNames(llvm::ArrayRef<std::string> names) const;
 
     std::unique_ptr<jit::CodeSlab> slab_;
     jit::ObjectTransform objectTransform_;
-    // The host's TLS offsets (EcoJITOptions::hostTls), if inline TLS is on.
     std::optional<jit::HostTlsOffsets> hostTls_;
     jit::JITLinkerKind linker_ = jit::JITLinkerKind::RuntimeDyld;
-    // JITLink: the record of the link in progress (outlives jit_) and the layer.
+    /// Under JITLink, the record of the link in progress, or of the last one; else null. The parts of `jit_` that
+    /// JITLink calls write to it, so it is declared before `jit_` and destroyed after it.
     std::unique_ptr<jit::LinkRecord> linkRecord_;
+    /// The JITLink layer, which `jit_` owns. Null under RuntimeDyld.
     llvm::orc::ObjectLinkingLayer *objectLayer_ = nullptr;
     std::unique_ptr<llvm::orc::LLJIT> jit_;
+    /// The stack map that the sections go to. Not owned; it must outlive the engine. Null only until `create` sets
+    /// it.
     Elm::StackMap *stackMap_ = nullptr;
+    /// Told of each object, in this order. Not owned; none is null.
     std::vector<jit::JitObjectListener *> listeners_;
 
-    // The stack map sections added, in order (Elm::StackMap::SectionId).
+    // The ids of the stack map sections added, in order. The mutex guards the list and is mutable so that
+    // `stackMapSectionCount` can lock it.
     mutable std::mutex sectionsMutex_;
     std::vector<uint64_t> stackMapSections_;
-    // The record of the object being linked (one link at a time): set by
-    // linkObject, filled by the memory manager and the load notification.
+    // Under RuntimeDyld, where the link in progress writes what became of its object. They point to local variables
+    // of `linkObject`, and are null outside a link and under JITLink.
     jit::ObjectRecord *currentRecord_ = nullptr;
     std::vector<jit::JitSymbol> *currentSymbols_ = nullptr;
 
-    // Every error ORC reported for this engine's session, as
-    // "JIT session error: <message>", in order; kept for the engine's
-    // lifetime. Appended by the session's error reporter, which may run on any
-    // thread that links, so guarded by `sessionErrorsMutex_`.
+    // Every error that `jit_` has reported, as "JIT session error: <message>", in order. The mutex guards this and
+    // the two members after it, because errors are reported on whichever thread meets them. It is mutable so that
+    // `const` functions can lock it.
     mutable std::mutex sessionErrorsMutex_;
     std::vector<std::string> sessionErrors_;
-    // Where `echoSessionErrors` writes, and its prefix; null until it is
-    // called. Guarded by `sessionErrorsMutex_`.
+    /// The stream that `echoSessionErrors` was given, not owned, or null before that call.
     llvm::raw_ostream *sessionErrorEcho_ = nullptr;
     std::string sessionErrorEchoPrefix_;
-    // The mangled names `registerSymbols` defined (the whole table), for the
-    // checks. They point into the session's string pool, so `~EcoJIT` clears
-    // them before it destroys `jit_`.
+    /// The names that `registerSymbols` was given, with the target's prefix. They refer to the string pool of `jit_`,
+    /// so they must be cleared before it is destroyed.
     llvm::DenseSet<llvm::orc::SymbolStringPtr> tableNames_;
-    // Every unmangled name defined eagerly in the library (`registerSymbols`
-    // and `defineAbsolute`), as plain strings for `firstEagerlyDefined`.
-    // Guarded by `eagerNamesMutex_`.
+    // The names that `registerSymbols` and `defineAbsolute` were given, without the target's prefix. Plain strings,
+    // so that looking a name up does not intern it. The mutex guards them and is mutable so that
+    // `firstEagerlyDefined` can lock it.
     mutable std::mutex eagerNamesMutex_;
     llvm::StringSet<> eagerNames_;
 };
 
-// The names the LLVM-dialect module `module` uses but does not define: each
-// llvm.func without a body and each llvm.mlir.global without an initializer
-// that an operation of the module references, except LLVM intrinsics
-// ("llvm." names), the backend's markers ("__eco_" names, expanded before code
-// generation), extern_weak declarations and thread-local globals (sub-plan
-// 12). Sorted, each name once. The JIT symbol table must define every one:
-// the lazy engine checks them before `main` with `expectExternalNames`,
-// although it lowers most code later (plans/eco-run-jit-03-symbol-table.md).
-// With `parallel` (tiering 12, coordinator ruling R-B39) the symbol uses of the
-// top-level operations are collected on the module context's thread pool, idle
-// before main, in parts that are merged; the result is the same list.
-std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel = false);
+/// Returns the names of the functions and global variables that `module`, a module in MLIR's LLVM dialect, needs from
+/// outside, sorted and each once.
+///
+/// These are its `llvm.func` operations without a body and its `llvm.mlir.global` operations without an initialiser
+/// that some operation of the module refers to. If MLIR cannot tell which symbols are used, every such declaration
+/// counts as used. Four kinds are left out:
+///
+/// - LLVM intrinsics, whose names start with `llvm.`;
+/// - markers, whose names start with `__eco_`, because the back end replaces calls to them with code;
+/// - `extern_weak` declarations, which are allowed to have no definition;
+/// - thread-local variables, because one address cannot stand for each thread's copy.
+///
+/// `module` must not be null, and must not change during the call. With `parallel`, the search for uses is shared
+/// among the threads of the module's MLIR context. The result is the same.
+///
+/// `scan`, which may be null, is the scan of the module. With it no function is looked into, so other threads may read
+/// functions' bodies in meanwhile.
+std::vector<std::string> externalDeclarationNames(mlir::Operation *module, bool parallel = false,
+                                                  const symscan::ProgramScan *scan = nullptr);
 
 } // namespace eco
 

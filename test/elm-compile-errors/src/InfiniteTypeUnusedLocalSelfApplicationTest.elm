@@ -1,10 +1,11 @@
 module InfiniteTypeUnusedLocalSelfApplicationTest exposing (..)
 
-{-| A self-applying local function is rejected with an INFINITE TYPE error even when nothing uses it.
+{-| A self-applying local function must be rejected with an INFINITE TYPE error even when nothing
+uses it.
 
 `g y = y y` is never called, so no other constraint fails: only the occurs check, run on the `let`'s
-names after its body, finds the cycle. The native compiler once accepted this program
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F1).
+names after its body, finds the cycle. The failure guarded against is a compiler that accepts this
+program.
 
 -}
 
@@ -12,6 +13,8 @@ names after its body, finds the cycle. The native compiler once accepted this pr
 -- CHECK: -- INFINITE TYPE -
 
 
+{-| A function that is well typed but for its unused local `g`.
+-}
 f x =
     let
         g y =

@@ -1,9 +1,38 @@
-/**
- * threaded-gc-06 (plans/threaded-gc-06-parallel-minor.md): parallel minor GC
- * (HEAP_067) and object-byte nursery accounting (HEAP_068). Configs are
- * programmatic: a unit test's heap ignores ECO_GC_* after the first
- * Allocator::initialize, so every test pins gc_minor_threads in its config.
- */
+// A minor collection copies the live objects out of the nursery, and in the semi-space nursery several workers may
+// share that copying. If two of them copied one object, or one of them lost an object or left a hole that does not
+// parse, a program would see wrong values later, far from the cause. These tests compare the parallel copier with the
+// serial one, and check the structures it copies in pieces.
+//
+// Every test that collects uses the semi-space nursery, not the region nursery that is the default.
+// `initLegacyAllocator` replaces the process's heap by one with the settings these tests give it, except that it always
+// selects the semi-space nursery. `ECO_GC_MINOR_THREADS` does not change those settings, so each configuration sets the
+// worker count itself. Most tests take their settings from `minorConfig`, and several use `minortest::Workload`, a
+// repeatable random mutator whose checksum is computed by reading its values back.
+//
+// A worker copies into a private piece of to-space, called a LAB. When it leaves a LAB, the unused tail is covered by
+// a filler, a dead object that lets a walk step over it. The exception is a LAB that is the last thing in to-space when
+// the copying ends: its tail is given back instead.
+//
+// Each test opens a `G1SyntheticHeapScope`, because most of these heaps hold boxed Ints in slots where compiled Elm
+// code stores raw ones, and validate builds would otherwise abort at them.
+//
+// What the tests check:
+// - Three settings are read from JSON, and the worker count also from the environment variable's value, and it resolves
+//   to the number of workers.
+// - The thread gang has at least as many members as the minor collection wants.
+// - With 1, 2, 4 and 8 workers a workload ends with the serial copier's checksum and object counts.
+// - A long list, two lists with a shared tail, a large array, large Strings and a builder survive parallel minors.
+// - Workers steal from each other.
+// - A minor runs serially when to-space could overflow, and when little was allocated.
+// - The survivors parse, and the fillers among them add up to the nursery's own figure.
+// - A forked child can collect.
+// - A workload with mark cycles gives the same checksums with 0, 1 and 4 workers.
+// - Three deliberate faults each abort a validate build.
+//
+// The object counts, and the checks that a parallel path or a fallback was really taken, need `ENABLE_GC_STATS`.
+//
+// Among what is not tested: the region nursery's parallel minor, a collection with `minor_fifo_order` on or
+// `minor_prefetch_children` off, and the text of the workload's Strings, which its checksum does not read.
 
 #include "ParallelMinorTest.hpp"
 
@@ -40,9 +69,12 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// Writes `body` to a new file in the temporary directory (`/tmp`, except on Windows) and returns its path. The caller
+/// must delete the file. A failure to create it fails the test, as does a failure to write it, except on Windows, where
+/// an error in flushing the text is not noticed.
 std::string writeTempJson(const std::string& body) {
 #if defined(_WIN32)
-    // No mkstemp: a random name in the temp directory.
+    // Windows has no `mkstemp`.
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("eco-minor-cfg-" + std::to_string(std::random_device{}()) + ".json"))
                                  .string();
@@ -62,10 +94,18 @@ std::string writeTempJson(const std::string& body) {
 
 }  // namespace
 
+/// Checks that the worker count, its cap and `minor_parallel_min_bytes` are read from a JSON file, that a value for
+/// `ECO_GC_MINOR_THREADS` replaces the file's worker count, that a null value leaves it, and that "65" and "x" are
+/// refused. The file also gives the LAB size and prefetching, but with their default values, so the test would pass if
+/// those two were not read.
+///
+/// Also checks the count these resolve to: the one asked for; for 0, the smaller of the cap and the CPUs available; and
+/// 1 without bitmap allocation. Last, `HeapConfig::validate` must refuse a LAB size of 1,000 bytes, which is below the
+/// minimum. The variable itself is never set or read.
 Testing::TestCase testMinorThreadsConfigParse(
     "threaded-gc-06: gc_minor_threads parses from JSON and env; 0 = auto honours the cap",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig c;
         TEST_ASSERT(c.gc_minor_threads == GC_MINOR_THREADS);
         const std::string p = writeTempJson(
@@ -79,9 +119,9 @@ Testing::TestCase testMinorThreadsConfigParse(
         TEST_ASSERT(c.minor_lab_bytes == 8 * 1024);
         TEST_ASSERT(c.minor_parallel_min_bytes == 1024 * 1024);
         TEST_ASSERT(c.minor_prefetch_children);
-        applyMinorThreadsEnv(c, "4");                 // env wins over JSON
+        applyMinorThreadsEnv(c, "4");
         TEST_ASSERT(c.gc_minor_threads == 4);
-        applyMinorThreadsEnv(c, nullptr);             // unset: unchanged
+        applyMinorThreadsEnv(c, nullptr);             // the variable is unset
         TEST_ASSERT(c.gc_minor_threads == 4);
         bool threw = false;
         try { applyMinorThreadsEnv(c, "65"); } catch (const std::invalid_argument&) { threw = true; }
@@ -89,14 +129,12 @@ Testing::TestCase testMinorThreadsConfigParse(
         threw = false;
         try { applyMinorThreadsEnv(c, "x"); } catch (const std::invalid_argument&) { threw = true; }
         TEST_ASSERT(threw);
-        // Resolution: explicit, auto with the cap, bitmap allocation off.
         c.old_gen_bitmap_alloc = true;
         TEST_ASSERT(OldGenSpace::resolveMinorThreads(c) == 4);
         c.gc_minor_threads = 0;
         TEST_ASSERT(OldGenSpace::resolveMinorThreads(c) == std::min(3u, gc::availableCpus()));
         c.old_gen_bitmap_alloc = false;
         TEST_ASSERT(OldGenSpace::resolveMinorThreads(c) == 1);
-        // Validation.
         HeapConfig bad;
         bad.minor_lab_bytes = 1000;
         threw = false;
@@ -104,13 +142,14 @@ Testing::TestCase testMinorThreadsConfigParse(
         TEST_ASSERT(threw);
     });
 
+/// Checks that a heap with 2 marking threads and 6 minor workers reports 6 minor workers, and that `ensureGang` then
+/// gives a gang of at least 6 members. The gang belongs to the process and is not made smaller, so one that an earlier
+/// test left larger passes too.
 Testing::TestCase testGangSizedForMinorAndMark(
     "threaded-gc-06: the gang is sized for max(gc_mark_threads, gc_minor_threads)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg = pressureHeapConfig();
-        // The allocator reserves its heap at the FIRST initialize of the
-        // process; keep every phase-6 test on the same roomy reservation.
         cfg.max_heap_size = 512ULL * 1024 * 1024;
         cfg.gc_mark_threads = 2;
         cfg.gc_minor_threads = 6;
@@ -123,17 +162,21 @@ Testing::TestCase testGangSizedForMinorAndMark(
     });
 
 // ============================================================================
-// The parallel engine (Steps 5-6)
+// The parallel copier
 // ============================================================================
 
 namespace {
 
+/// The accessor for the nursery's private state.
 using NTA = NurserySpaceTestAccess;
+/// The accessor for the old generation's private state.
 using OA = OldGenSpaceTestAccess;
 
-// 1 MiB per nursery side (room for N LABs), a roomy old gen, 4 KiB LABs, no
-// serial threshold. `threads` pins gc_minor_threads (the env is ignored after
-// the first initialize of the test binary).
+/// Builds the configuration most tests here use, with `threads` minor workers. 0 asks for the automatic count.
+///
+/// Each half of the nursery is 1 MiB, which leaves room for the LABs of 8 workers, at 4 KiB each. A minor is never too
+/// small to run in parallel, and page work is not given to a helper thread. The environment variable
+/// `ECO_TEST_CONC_MARK`, if set, replaces the concurrent-marking mode.
 HeapConfig minorConfig(uint32_t threads) {
     HeapConfig cfg;
     cfg.alloc_buffer_size          = 32 * 1024;
@@ -153,21 +196,36 @@ HeapConfig minorConfig(uint32_t threads) {
     return cfg;
 }
 
+/// Returns the calling thread's heap, which is null if it has none. The pointer is valid until the allocator is next
+/// reset, as each `initLegacyAllocator` does.
 ThreadLocalHeap* heapOf(Allocator& a) { return AllocatorTestAccess::getThreadHeap(a); }
+/// Returns the nursery of the calling thread's heap, which must exist. The reference is valid as long as the pointer
+/// from `heapOf`.
 NurserySpace& nurseryOf(Allocator& a) { return heapOf(a)->getNursery(); }
 
-// Threads 0 = the serial path; 1 = the forced one-worker engine; > 1 parallel.
+/// Replaces the heap by one with the settings of `minorConfig`, and returns the process's allocator.
+///
+/// With `threads` 0 its minors use the serial copier. With 1 they use the parallel copier with one worker, which
+/// happens only because a test switch forces it. With more they use the parallel copier with that many. In either
+/// parallel case, a minor whose copies might overflow to-space still runs serially.
 Allocator& initMinor(uint32_t threads) {
     auto& a = initLegacyAllocator(minorConfig(threads == 0 ? 1 : threads));
     nurseryOf(a).test_force_parallel_engine_ = threads == 1;
     return a;
 }
 
+/// What one run of the workload produced. Apart from `checksum`, the members come from the collector's statistics and
+/// stay 0 without `ENABLE_GC_STATS`.
 struct Counts {
+    // `survived` and `promoted` count objects, `parallel` counts the minors the parallel copier ran, and `fillers` is
+    // in bytes and is not compared by any test.
     uint64_t checksum = 0, survived = 0, promoted = 0, minors = 0, parallel = 0, fillers = 0;
+    // Hashes of the bytes that survived and that were promoted, over the object tags in order.
     uint64_t surv_by_tag = 0, prom_by_tag = 0;
 };
 
+/// Runs `steps` steps of a 128-slot workload seeded with `seed`, then one more minor, on a new heap made by
+/// `initMinor(threads)`, and returns its counts.
 Counts workloadCounts(uint32_t threads, uint64_t seed, size_t steps) {
     auto& a = initMinor(threads);
     Counts c;
@@ -193,6 +251,7 @@ Counts workloadCounts(uint32_t threads, uint64_t seed, size_t steps) {
     return c;
 }
 
+/// Returns the sum of the list `l`. Each cell must be a `Cons` whose head is a boxed Int, which is not checked.
 int64_t sumIntList(HPointer l) {
     int64_t s = 0;
     while (l.ptr_ind == 0 && l.ptr != 0) {
@@ -206,10 +265,15 @@ int64_t sumIntList(HPointer l) {
 
 }  // namespace
 
+/// Checks, for two seeds, that 80,000 workload steps with 1, 2, 4 and 8 workers end with the checksum of the serial
+/// copier, and with the same number of minors, objects survived and promoted, and bytes of each by object tag.
+///
+/// With `ENABLE_GC_STATS` it also checks that the parallel copier ran in those runs and not in the serial one, and that
+/// there were more than 10 minors. Without it only the checksums are compared.
 Testing::TestCase testEngineMatchesSerialObjectCounters(
     "threaded-gc-06: the parallel engine reproduces the serial object counters (1..8 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint64_t seed : {11ull, 12ull}) {
             const Counts ref = workloadCounts(0, seed, 80000);
             TEST_ASSERT(ref.parallel == 0);
@@ -227,17 +291,22 @@ Testing::TestCase testEngineMatchesSerialObjectCounters(
                     TEST_FAIL("object counters differ from the serial reference");
                 }
 #if ENABLE_GC_STATS
-                TEST_ASSERT(c.parallel > 0);          // non-vacuous: the engine ran
+                TEST_ASSERT(c.parallel > 0);
                 TEST_ASSERT(ref.minors > 10);
 #endif
             }
         }
     });
 
+/// Checks the sum of a 100,000-cell list of boxed Ints after each of two minors, with 1 and with 4 workers, and that
+/// its first cell has then left the nursery. More minors run while the list is built.
+///
+/// A worker copies a list in runs of limited length. With `ENABLE_GC_STATS` the test checks that at least one run
+/// reached the limit and was split.
 Testing::TestCase testEngineLongListRuns(
     "threaded-gc-06: a 100,000-cell list survives in spine runs (1, 4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         for (uint32_t n : {1u, 4u}) {
             auto& a = initMinor(n);
             HPointer l = alloc::listNil();
@@ -253,7 +322,7 @@ Testing::TestCase testEngineLongListRuns(
 #if ENABLE_GC_STATS
             TEST_ASSERT(nurseryOf(a).getStats().pmin.spine_splits > 0);
 #endif
-            a.minorGC();   // promoted now
+            a.minorGC();   // the second minor to find the first cell promotes it
             TEST_ASSERT(sumIntList(l) == expect);
             TEST_ASSERT(!NTA::contains(nurseryOf(a), AllocatorTestAccess::fromPointer(l)));
             a.getRootSet().removeRoot(&l);
@@ -261,10 +330,13 @@ Testing::TestCase testEngineLongListRuns(
         }
     });
 
+/// Checks, after each of three minors with 4 workers, that two lists built on one 1,000-cell tail still reach the same
+/// cell where the tail begins, and that each list has its original sum. If the tail were copied twice, there could be
+/// two such cells.
 Testing::TestCase testEngineSharedTailList(
     "threaded-gc-06: two lists sharing a 1,000-cell tail keep one tail (4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(4);
         HPointer tail = alloc::listNil(), l1 = alloc::listNil(), l2 = alloc::listNil();
         a.getRootSet().addRoot(&tail);
@@ -277,7 +349,6 @@ Testing::TestCase testEngineSharedTailList(
         tail = alloc::listNil();
         for (int g = 0; g < 3; ++g) {
             a.minorGC();
-            // Walk to the shared part of each list: the same cell.
             HPointer p1 = l1, p2 = l2;
             for (int i = 0; i < 500; ++i) p1 = static_cast<Cons*>(AllocatorTestAccess::fromPointer(p1))->tail;
             for (int i = 0; i < 700; ++i) p2 = static_cast<Cons*>(AllocatorTestAccess::fromPointer(p2))->tail;
@@ -290,10 +361,14 @@ Testing::TestCase testEngineSharedTailList(
         a.getRootSet().removeRoot(&l2);
     });
 
+/// Checks the length and every element of an array of 16,000 boxed Ints after two minors with 4 workers.
+///
+/// A worker that scans a long array divides it into chunks that others can take. With `ENABLE_GC_STATS` the test checks
+/// that at least one chunk was made, but not that another worker took it.
 Testing::TestCase testEngineChunkedArray(
     "threaded-gc-06: a 16,000-element boxed array is scanned in chunks (4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(4);
         std::vector<HPointer> elems(16000, alloc::listNil());
         HPointer arr = alloc::listNil();
@@ -318,19 +393,24 @@ Testing::TestCase testEngineChunkedArray(
         a.getRootSet().removeRoot(&arr);
     });
 
-// Reads back a Tag_String or a split-header (LargeStringHeader) string.
+/// Returns a copy of the units of the String `hp`, which must be a `Tag_String` leaf or a `Tag_LargeStringHeader`; any
+/// other tag fails the test.
 static std::u16string readU16(HPointer hp) {
     void* o = AllocatorTestAccess::fromPointer(hp);
     Header* h = getHeader(o);
     TEST_ASSERT(h->tag == Tag_String || h->tag == Tag_LargeStringHeader);
-    // flatStringChars reads a split body raw (plans/large-object-space.md D4).
     return std::u16string(reinterpret_cast<const char16_t*>(flatStringChars(o)), h->size);
 }
 
+/// Checks the contents of two Strings of about 40,000 units after each of four minors with 4 workers, and that the
+/// first keeps its object tag.
+///
+/// Strings of this size are over the large-object threshold, so each is a small header object that names a separate
+/// body, which never moves. The test does not check that a header was promoted, nor that the tag is the header's.
 Testing::TestCase testEngineLargeBodies(
     "threaded-gc-06: split-header strings survive and promote in a parallel minor",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(4);
         std::u16string big(40000, u'x');
         for (size_t i = 0; i < big.size(); i += 97) big[i] = static_cast<char16_t>(u'a' + (i % 26));
@@ -340,7 +420,7 @@ Testing::TestCase testEngineLargeBodies(
         a.getRootSet().addRoot(&s2);
         const uint32_t tag0 = getHeader(AllocatorTestAccess::fromPointer(s1))->tag;
         for (int g = 0; g < 4; ++g) {
-            for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);   // churn: survive -> promote
+            for (int i = 0; i < 20000; ++i) (void)alloc::allocInt(i);   // garbage
             a.minorGC();
             TEST_ASSERT(getHeader(AllocatorTestAccess::fromPointer(s1))->tag == tag0);
             TEST_ASSERT(readU16(s1) == big);
@@ -350,10 +430,12 @@ Testing::TestCase testEngineLargeBodies(
         a.getRootSet().removeRoot(&s2);
     });
 
+/// Checks, after each of three minors with 4 workers, that a rooted array marked as a builder is still in the nursery,
+/// still marked, and still of age 0. A builder is an object that is still being filled, which must not be promoted.
 Testing::TestCase testEngineBuilderStaysYoung(
     "threaded-gc-06: a builder object survives parallel minors young (age 0)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(4);
         HPointer b = alloc::allocArrayBuilder(16);
         a.getRootSet().addRoot(&b);
@@ -368,18 +450,22 @@ Testing::TestCase testEngineBuilderStaysYoung(
         a.getRootSet().removeRoot(&b);
     });
 
+/// Checks that, with 4 workers and a root that is an array of 50,000 tuples, some worker steals work in one of up to 20
+/// attempts. Each attempt builds a new array and then requests a minor, and only steals in that minor count. This needs
+/// `ENABLE_GC_STATS`; without it the test makes one attempt and does not look for a steal.
+///
+/// After that minor, each attempt also checks that both fields of every tuple refer to one Int, which has the right
+/// value.
 Testing::TestCase testParMinorStealing(
     "threaded-gc-06: a single wide root is shared by stealing (4 workers)",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(4);
-        // Whether a helper steals before the initiating worker copies the whole
-        // root itself is a scheduling race, not a GC property: the parallel
-        // phase lasts a few ms, and on a busy 3-vCPU CI runner (4 workers) a
-        // helper may not be scheduled before it ends. So each attempt builds a
-        // fresh root, and stealing must show up within kAttempts minors; the
-        // first steal ends the loop, so a normal run is one attempt (~10 ms).
-        // Every attempt checks the copied graph.
+        // Whether another worker steals before the one that has the root finishes alone is a scheduling race, not a
+        // property of the collector: the parallel phase is short, and on a machine with fewer free CPUs than workers a
+        // helper may not be scheduled before it ends. So each attempt builds a new root, and the first steal ends the
+        // loop.
+        // The number of attempts without a steal after which the test fails.
         constexpr int kAttempts = 20;
 #if ENABLE_GC_STATS
         bool stole = false;
@@ -407,13 +493,13 @@ Testing::TestCase testParMinorStealing(
             for (u32 i = 0; i < ar->length; ++i) {
                 Tuple2* t = static_cast<Tuple2*>(AllocatorTestAccess::fromPointer(ar->elements[i].p));
                 TEST_ASSERT(static_cast<ElmInt*>(AllocatorTestAccess::fromPointer(t->a.p))->value == static_cast<i64>(i));
-                TEST_ASSERT(t->a.p.ptr == t->b.p.ptr);   // one copy, shared
+                TEST_ASSERT(t->a.p.ptr == t->b.p.ptr);
             }
             a.getRootSet().removeRoot(&arr);
 #if ENABLE_GC_STATS
             if (stole) break;
 #else
-            break;   // without stats there is no steal count to wait for
+            break;   // there is no steal count to wait for
 #endif
         }
 #if ENABLE_GC_STATS
@@ -421,12 +507,14 @@ Testing::TestCase testParMinorStealing(
 #endif
     });
 
+/// Checks that a minor runs serially, is counted as doing so for lack of space, and leaves no filler, when the workers'
+/// LABs could overflow to-space. Without `ENABLE_GC_STATS` it checks nothing.
 Testing::TestCase testParMinorFallbackSpace(
     "threaded-gc-06: a minor whose survivors could overflow LAB slack runs serially",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg = minorConfig(4);
-        cfg.minor_lab_bytes = 256 * 1024;      // 4 x 256 KiB of LABs > a 1 MiB side's slack
+        cfg.minor_lab_bytes = 256 * 1024;      // four LABs fill a 1 MiB half, whatever survives
         cfg.validate();
         auto& a = initLegacyAllocator(cfg);
 #if ENABLE_GC_STATS
@@ -438,10 +526,12 @@ Testing::TestCase testParMinorFallbackSpace(
 #endif
     });
 
+/// Checks that a minor after only 1,000 Ints, far below a 64 MiB `minor_parallel_min_bytes`, is counted as serial for
+/// being small and not as parallel. Without `ENABLE_GC_STATS` it checks nothing.
 Testing::TestCase testParMinorFallbackSmall(
     "threaded-gc-06: below minor_parallel_min_bytes a minor runs serially",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         HeapConfig cfg = minorConfig(4);
         cfg.minor_parallel_min_bytes = 64ULL * 1024 * 1024;
         cfg.validate();
@@ -456,10 +546,17 @@ Testing::TestCase testParMinorFallbackSmall(
 #endif
     });
 
+/// Checks, after each of 20 minors requested in a workload with 8 workers, that the survivors can be walked from object
+/// to object and that the fillers met add up to the nursery's own figure.
+///
+/// `forEachSurvivor` makes the walk, skips the fillers itself, and asserts that it ends exactly at the bump pointer.
+/// The test's comparison of bytes amounts to a comparison of filler bytes, which `forEachSurvivor` also asserts. With
+/// `ENABLE_GC_STATS` the test also checks that a parallel minor ran. The final checksum is not compared with anything:
+/// it only reads the values back.
 Testing::TestCase testParMinorFillersParse(
     "threaded-gc-06: after a parallel minor the survivor prefix parses and counts object bytes",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         auto& a = initMinor(8);
         minortest::Workload w(a, 256, 99);
         for (int g = 0; g < 20; ++g) {
@@ -478,10 +575,14 @@ Testing::TestCase testParMinorFillersParse(
         (void)w.checksum();
     });
 
+/// Checks that a child forked after a minor with 4 workers can run a workload, collect and read its values back, and
+/// exits with status 0. The parent's gang threads do not exist in the child.
+///
+/// It does not check that the child's minors were parallel, or the values. On Windows it checks nothing.
 Testing::TestCase testParMinorForkChild(
     "threaded-gc-06: a forked child runs parallel minors",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if !defined(_WIN32)
         auto& a = initMinor(4);
         for (int i = 0; i < 50000; ++i) (void)alloc::allocInt(i);
@@ -504,9 +605,13 @@ Testing::TestCase testParMinorForkChild(
     });
 
 namespace {
-// A workload with a forced mark cycle every 15 minors and 2 background
-// markers (conc_mark 2): parallel minors promote (allocate-black) while
-// background markers run.
+/// Runs a workload while mark cycles run, on a new heap, and returns a hash of the checksums taken along the way and at
+/// the end. `threads` means what it means to `initMinor`.
+///
+/// There are 90 rounds, each of 2,500 steps and a minor. Every 15th round, starting with the first, asks for a mark
+/// cycle unless one is running. Two background threads mark, so minors may promote objects while they do. A cycle still
+/// running after the last round is finished before the last checksum. If `cycles_out` is not null, it receives the
+/// number of cycles asked for.
 uint64_t cycleWorkload(uint32_t threads, uint64_t* cycles_out) {
     HeapConfig cfg = minorConfig(threads == 0 ? 1 : threads);
     cfg.incremental_mark = true;
@@ -541,10 +646,14 @@ uint64_t cycleWorkload(uint32_t threads, uint64_t* cycles_out) {
 }
 }  // namespace
 
+/// Checks that `cycleWorkload` returns the same hash with the serial copier and with 1 and 4 parallel workers.
+///
+/// The serial run must have asked for at least 5 mark cycles. That counts requests, not cycles that ran, and nothing
+/// checks that a minor overlapped the background marking.
 Testing::TestCase testParMinorDuringCycle(
     "threaded-gc-06: parallel minors under a running concurrent mark cycle keep every value",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
         uint64_t cycles = 0;
         const uint64_t ref = cycleWorkload(0, &cycles);
         TEST_ASSERT(cycles >= 5);
@@ -552,13 +661,16 @@ Testing::TestCase testParMinorDuringCycle(
     });
 
 // ============================================================================
-// Negative controls (Step 7, P§3.13): each broken invariant must be caught by
-// its validator. Validate builds only; each runs in a forked child and must
-// die by SIGABRT.
+// Deliberate faults, which the checks of a validate build must catch
 // ============================================================================
 
 namespace {
 #if ECO_HEAP_VALIDATE && !defined(_WIN32)
+/// Returns whether a forked child is ended by `SIGABRT` when it makes a new heap with 4 minor workers, calls `arm` with
+/// the allocator, and runs a workload.
+///
+/// `arm` is called once, in the child, and switches on the fault to test. False means that the child exited or was
+/// ended by another signal, or that it could not be waited for.
 bool childAborts(const std::function<void(Allocator&)>& arm) {
     const pid_t pid = fork();
     if (pid == 0) {
@@ -569,7 +681,7 @@ bool childAborts(const std::function<void(Allocator&)>& arm) {
             w.run(4000);
             a.minorGC();
         }
-        _exit(0);   // survived: the validator did not fire
+        _exit(0);   // no check fired
     }
     int status = 0;
     if (waitpid(pid, &status, 0) != pid) return false;
@@ -578,17 +690,24 @@ bool childAborts(const std::function<void(Allocator&)>& arm) {
 #endif
 }  // namespace
 
+/// Checks that a validate build aborts on each of three faults, and does not abort without one.
+///
+/// The faults are: some survivors are copied twice, which the count of objects in to-space should show (PM1 in the
+/// abort messages); one LAB tail gets no filler, so a walk of to-space should fail (PM3); and an old-generation block
+/// used for promotion stays marked as being allocated from, though no cursor owns it (PM4). Only the signal is checked,
+/// not which check raised it. The run without a fault passes if the child ends in any way other than `SIGABRT`.
+///
+/// It checks nothing without `ECO_HEAP_VALIDATE`, or on Windows.
 Testing::TestCase testParMinorNegativeControls(
     "threaded-gc-06: PM1 / PM3 / PM4 fire on a double copy, a missing filler, a kept cursor",
     []() {
-        G1SyntheticHeapScope g1Synthetic;   // GC fixture heap (G1, HEAP_046)
+        G1SyntheticHeapScope g1Synthetic;
 #if ECO_HEAP_VALIDATE && !defined(_WIN32)
         TEST_ASSERT(childAborts([](Allocator& a) { nurseryOf(a).test_minor_double_copy_every_ = 997; }));
         TEST_ASSERT(childAborts([](Allocator& a) { nurseryOf(a).test_minor_skip_filler_ = true; }));
         TEST_ASSERT(childAborts([](Allocator& a) {
             OA::setKeepWorkerCursor(heapOf(a)->getOldGen(), true);
         }));
-        // And the unbroken control survives.
         TEST_ASSERT(!childAborts([](Allocator&) {}));
 #endif
     });

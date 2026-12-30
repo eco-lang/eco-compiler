@@ -1,12 +1,17 @@
 module StringCallbackTemplatesTest exposing (main)
 
-{-| `String.foldl`, `foldr`, `any`, `all`, `map` and `filter` (eco: span templates,
-plans/eco-span-04 P4) over ASCII, non-ASCII and astral text (a surrogate pair is one Char) and the
-empty String. The folds' results pin the order of their calls (`foldl` first to last, `foldr` last
-to first). The order of the other kernels' calls is not part of what eco keeps (SPAN_014: a template
-walks forward even where elm/core's kernel walks back, as for `any` and `all`), so their callbacks do
-not log. The callbacks are a lambda with captures, a top-level function and, for `map` and `filter`,
-a function taken from a list (unknown at the call). Only ASCII is printed. Recorded from Elm on node.
+{-| eco compiles `String.foldl`, `foldr`, `any`, `all`, `map` and `filter` to loops in the calling
+code. Such a loop has to read a surrogate pair as one `Char`, in either direction. This program runs
+the six over a text of ASCII, `é` and U+1F600, and `any`, `all` and `map` over the empty String.
+
+The results of the folds depend on the order of their calls, `foldl` first to last and `foldr` last
+to first. The order in which the other functions call theirs is not something eco keeps: its loop
+walks forward even where elm/core's kernel walks back, as for `any` and `all`. Their callbacks
+therefore do not log.
+
+The callbacks are lambdas, one of them with a capture, top-level functions and, for `map` and
+`filter`, functions taken from a list, so that the call does not name them. Only ASCII is printed.
+The expected output is what Elm gives on node.
 
 -}
 
@@ -25,16 +30,22 @@ a function taken from a list (unknown at the call). Only ASCII is printed. Recor
 -- CHECK: map empty: 0
 
 
+{-| An ASCII letter, `é`, U+1F600 and another ASCII letter: four `Char`s in five units.
+-}
 text : String
 text =
     "h\u{00E9}\u{1F600}x"
 
 
+{-| Returns the code points of `s`.
+-}
 codes : String -> List Int
 codes s =
     List.map Char.toCode (String.toList s)
 
 
+{-| Returns the next `Char`, or `c` itself for one above the basic plane.
+-}
 bump : Char -> Char
 bump c =
     if Char.toCode c < 0xFFFF then
@@ -44,6 +55,8 @@ bump c =
         c
 
 
+{-| Returns whether `c` is outside ASCII.
+-}
 nonAscii : Char -> Bool
 nonAscii c =
     Char.toCode c > 127

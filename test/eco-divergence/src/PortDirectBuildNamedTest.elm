@@ -1,15 +1,17 @@
 port module PortDirectBuildNamedTest exposing (main)
 
-{-| Appendix C of plans/native-port-values.md: a host transforms the bytes nested
-in a record with a direct build (`put_bytes_fill_from` from a pinned value), and a
-second host makes the mistake the appendix warns of, reading the payload's bytes
-inside the build after a builder call: with a collection forced at the start of
-every direct-builder call (`ECO_TEST_DIRECT_COLLECT`), that read is refused as
-stale (ECO_VALUE_STALE, eco::StaleValue in C++), and the host answers with the
-name "stale" and the bytes from its pin.
+{-| When a host builds its answer straight in the Elm heap (a direct build), a collection may run
+during a builder call and move the values the host read earlier. A host that goes on using an old
+cursor could then read memory the value has left, so the runtime must refuse the cursor as stale,
+while a value the host has pinned stays readable.
 
-The hosts are test/support/DirectHarness.hpp (`sealNamed` -> `sealedNamed`,
-`sealNamedStale` -> `sealedNamedStale`).
+Two hosts in test/support/DirectHarness.hpp answer a record with the same record, its bytes XORed
+with 0x5A. `sealNamed` reads the bytes through a pin. `sealNamedStale` makes the mistake: inside
+the build it checks the cursor it took before, and if that is refused with `ECO_VALUE_STALE` it
+answers with the name "stale" and the bytes from its pin. `ECO_TEST_DIRECT_COLLECT` forces
+collections during the builder calls, so the refusal must happen.
+
+The CHECK lines fix the name and the bytes of both answers.
 
 -}
 
@@ -25,22 +27,34 @@ import Bytes.Encode as Encode
 import Platform
 
 
+{-| The type all four ports carry.
+-}
 type alias Named =
     { name : String, data : Bytes }
 
 
+{-| Sends a record to the host that reads its bytes correctly, through a pin.
+-}
 port sealNamed : Named -> Cmd msg
 
 
+{-| Receives the answers to `sealNamed`.
+-}
 port sealedNamed : (Named -> msg) -> Sub msg
 
 
+{-| Sends a record to the host that uses an old cursor inside its build.
+-}
 port sealNamedStale : Named -> Cmd msg
 
 
+{-| Receives the answers to `sealNamedStale`.
+-}
 port sealedNamedStale : (Named -> msg) -> Sub msg
 
 
+{-| Returns the bytes as a list of unsigned 8-bit values.
+-}
 toList : Bytes -> List Int
 toList bytes =
     let
@@ -55,11 +69,15 @@ toList bytes =
         |> Maybe.withDefault []
 
 
+{-| The record sent to both hosts.
+-}
 notes : Named
 notes =
     { name = "notes", data = Encode.encode (Encode.string "aetp") }
 
 
+{-| An answer, by the host it came from.
+-}
 type Msg
     = Sealed Named
     | SealedStale Named

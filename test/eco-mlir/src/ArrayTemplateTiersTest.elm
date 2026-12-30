@@ -1,14 +1,19 @@
 module ArrayTemplateTiersTest exposing (main)
 
-{-| The call forms of the JsArray span templates (plans/eco-span-03-jsarray.md, P2/P3): a
-saturated `JsArray.map`, reached through `Array.map`, becomes an `eco.array.map` whose
-callback is
+{-| A saturated `JsArray.map`, reached through `Array.map`, compiles to the op `eco.array.map` in
+place of a call of the `Elm_Kernel_JsArray_map` kernel. How the op calls the mapped function depends
+on what is known about it, and falling back to a slower form would leave the results right.
 
-  - a known lambda with captures, called directly as its `$cap` clone (`Array.map (\x -> x * k + j)`);
-  - a known global function, called directly as its specialization (`Array.map double`);
-  - unknown, applied through the closure: each of two functions from a list (`List.map (\f -> Array.map f arr) fs`).
+The CHECK-MLIR lines look for three forms:
 
-No call of the `Elm_Kernel_JsArray_map` kernel is left. The sums are checked too.
+  - `captured`, a lambda that captures variables: the op names the lambda's `$cap` function, which
+    takes the captures as arguments.
+  - `double`, a top-level function: the op names its specialization.
+  - `unknown`, a function taken from a list of two: the op names no function and applies the
+    closure.
+
+The CHECK-MLIR-NOT line asserts that the kernel does not appear. The other CHECK lines give the sum
+of each mapped array.
 
 -}
 
@@ -16,7 +21,7 @@ No call of the `Elm_Kernel_JsArray_map` kernel is left. The sums are checked too
 -- CHECK: double: 4680
 -- CHECK: unknown: [2380,7140]
 -- CHECK-MODE: optimized
--- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_lambda_{{[0-9]+}}$cap, elem_kind = 1 : i64
+-- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}$cap, elem_kind = 1 : i64
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{callee = @ArrayTemplateTiersTest_double_{{[^,]*}}, elem_kind = 1 : i64
 -- CHECK-MLIR: "eco.array.map"({{[^)]*}}) <{elem_kind = 1 : i64
 -- CHECK-MLIR-NOT: @Elm_Kernel_JsArray_map
@@ -24,11 +29,15 @@ No call of the `Elm_Kernel_JsArray_map` kernel is left. The sums are checked too
 import Array exposing (Array)
 
 
+{-| The multiples of 3 from 0 to 117.
+-}
 arr : Array Int
 arr =
     Array.initialize 40 (\i -> i * 3)
 
 
+{-| Returns twice `x`; the top-level function that is mapped.
+-}
 double : Int -> Int
 double x =
     x * 2

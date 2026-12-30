@@ -8,12 +8,11 @@ whose `w` is 2: 105 and 10. A failed decode would log -1.
 
 ## eco
 
-Fused bytes decoding reifies a decoder past its `let`s without compiling them,
-and resolves a variable left unbound first from the lets it collected, then
-from any inlined body (`findLetInInlineBodies` in
+Fused bytes decoding recognises a decoder past its `let`s without compiling
+them, so the mapped function can name a variable that has no value yet. It is
+then replaced by what the decoder's own `let`s bind it to (`resolveFusedLets` in
 compiler/src/Compiler/GenerateMlir/Expr.elm). Taking the first `let` named `w`
-anywhere in the program would give both decoders the same `w`
-(plans/kv-stores-and-interning.md §2.6).
+anywhere in the program would give both decoders the same `w`.
 
 -}
 
@@ -26,6 +25,8 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| A decoder of one byte that adds 100 to it. Its `w` is computed, not a literal.
+-}
 plusHundred : D.Decoder Int
 plusHundred =
     let
@@ -35,6 +36,8 @@ plusHundred =
     D.map (\x -> x + w) D.unsignedInt8
 
 
+{-| A decoder of one byte that doubles it. Its `w` is computed, not a literal.
+-}
 timesTwo : D.Decoder Int
 timesTwo =
     let

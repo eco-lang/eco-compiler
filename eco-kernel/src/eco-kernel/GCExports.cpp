@@ -1,4 +1,9 @@
 //===- GCExports.cpp - C-linkage exports for the GC module ----------------===//
+//
+// Neither definition says `extern "C"`. Each takes its C linkage from its declaration in `KernelExports.h`, which must
+// therefore be included before them.
+//
+//===----------------------------------------------------------------------===//
 
 #include "KernelExports.h"
 #include "GC.hpp"

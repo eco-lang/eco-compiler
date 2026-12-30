@@ -51,9 +51,7 @@ import Maybe.Extra as Maybe
 
 {-| Canonicalizes `modul` as package `eco/example` against
 `Compiler.Elm.Interface.Basic.testIfaces`, and passes when that succeeds and
-every `VarTopLevel`, `VarForeign`, `VarCtor`, `VarDebug`, `VarOperator`, `Binop`
-and `PCtor` node in the result has a home whose author, project and module name
-are all non-empty.
+the result passes `expectGlobalNamesQualifiedCanonical`.
 
 A canonicalization failure fails the expectation with the number of errors and
 a short description of the first.
@@ -92,9 +90,11 @@ expectGlobalNamesQualified modul =
 
 {-| Passes when every `VarTopLevel`, `VarForeign`, `VarCtor`, `VarDebug`,
 `VarOperator`, `Binop` and `PCtor` node in the declarations of `canModule` has a
-home whose author, project and module name are all non-empty. Otherwise it fails
-with one line for each empty part, naming the kind of node and, except for a
-`Binop`, which is named only as `operator`, the name it refers to.
+home whose author, project and module name are all non-empty, and every
+`VarKernel` node has a kernel prefix of `Elm` or `Eco` and a non-empty kernel
+module and name. Otherwise it fails with one line for each fault, naming the kind
+of node and what it refers to: the operator for a `Binop`, and the kernel module
+for a `VarKernel` whose name is empty.
 -}
 expectGlobalNamesQualifiedCanonical : Can.Module -> Expect.Expectation
 expectGlobalNamesQualifiedCanonical canModule =
@@ -112,8 +112,8 @@ expectGlobalNamesQualifiedCanonical canModule =
             )
 
 
-{-| Returns one message for each empty home part found in the module's
-declarations. Only the declarations are walked.
+{-| Returns one message for each empty home part and each faulty `VarKernel` part
+found in the module's declarations. Only the declarations are walked.
 -}
 collectGlobalNameIssues : Can.Module -> List String
 collectGlobalNameIssues (Can.Module { decls }) =

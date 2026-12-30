@@ -9,8 +9,9 @@
 #include <string>
 
 // This file throws `std::invalid_argument`, so it must be built with exceptions on. Under MSVC with
-// `_HAS_EXCEPTIONS=0` the STL gives `std::exception` a different layout from the one expected by the code built
-// with exceptions that catches it, and that catcher's destructor then frees the string-literal message.
+// `_HAS_EXCEPTIONS=0` the STL gives `std::exception` a different layout from the one expected by the code built with
+// exceptions that catches it, and the exception's destructor, as that code has it, then frees the string-literal
+// message.
 #if defined(_MSC_VER) && defined(_HAS_EXCEPTIONS) && !_HAS_EXCEPTIONS
 #  error "HeapConfigJson.cpp throws std exceptions: build it without _HAS_EXCEPTIONS=0"
 #endif
@@ -21,39 +22,71 @@ namespace Elm {
 
 namespace {
 
-// One value of a parsed file: a node of the tape (elm-kernel's json/JsonTape.hpp, the lexer
-// `Json.Decode.decodeString` uses), with the few queries the parsers below make.
+/// One value of a parsed JSON document, with the few queries the parsers below make.
+///
+/// A `json` refers to a node of a `JsonTape::Document` and does not own it. It must not be used after the document is
+/// destroyed or parsed again. `JsonTape` reads JSON with `JsonLex`, the parser behind the native
+/// `Json.Decode.decodeString`, which decides which numbers are integers: one written with a fraction or an exponent,
+/// such as `1.0`, is not, nor is `-0` or a number that does not fit an `int64_t`.
 class json {
 public:
+    /// Creates a reference to node `i` of `d`, which must exist and must not be a member node. `d` must not be null
+    /// and must outlive the `json`.
     json(const JsonTape::Document* d, uint32_t i) : d_(d), i_(i) {}
 
+    /// Returns whether the value is a number that the parser reports as an integer.
     bool is_number_integer() const { return node().type == JsonTape::Type::Int; }
+    /// Returns false: a tape has no separate type for unsigned integers.
     bool is_number_unsigned() const { return false; }
+    /// Returns whether the value is a number of either kind.
     bool is_number() const {
         return node().type == JsonTape::Type::Int || node().type == JsonTape::Type::Float;
     }
+    /// Returns whether the value is a string.
     bool is_string() const { return node().type == JsonTape::Type::String; }
+    /// Returns whether the value is `true` or `false`.
     bool is_boolean() const { return node().type == JsonTape::Type::Bool; }
+    /// Returns whether the value is an object.
     bool is_object() const { return node().type == JsonTape::Type::Object; }
 
+    /// Returns the value as a `T`, which must be `int64_t`, `bool`, `std::string` or `double`.
+    ///
+    /// The value must be an integer, a boolean, a string or a number respectively. This is not checked, and a
+    /// value of another type gives 0, false or an empty string. As a `double`, an integer is converted, which can round
+    /// it.
     template <class T> T get() const;
 
-    // The members of an object, in text order, repeats included.
+    /// A position among the members of an object, or the end of them. Members come in text order, repeated keys
+    /// included.
+    ///
+    /// It refers to the document as a `json` does and is valid for as long. An iterator at the end must not be
+    /// dereferenced, advanced or asked for its key. Comparing iterators has a meaning only within one object.
     class iterator {
     public:
+        /// Creates an iterator at member node `m` of `d`, or at the end if `m` is `JsonTape::kNone`. `d` must not be
+        /// null and must outlive the iterator.
         iterator(const JsonTape::Document* d, uint32_t m) : d_(d), m_(m) {}
+        /// Returns the member's key. The reference is into the document and is valid until that is changed or
+        /// destroyed.
         const std::string& key() const { return d_->at(m_).text; }
+        /// Returns the member's value.
         json operator*() const { return json(d_, d_->at(m_).first); }
+        /// Moves to the next member, or to the end after the last.
         iterator& operator++() { m_ = d_->at(m_).next; return *this; }
+        /// Returns whether the two are at different members, or only one is at the end. The documents are not compared.
         bool operator!=(const iterator& o) const { return m_ != o.m_; }
+        /// Returns whether the two are at the same member, or both at the end. The documents are not compared.
         bool operator==(const iterator& o) const { return m_ == o.m_; }
     private:
-        const JsonTape::Document* d_;
-        uint32_t m_;
+        const JsonTape::Document* d_;  ///< Not owned, not null.
+        uint32_t m_;                   ///< A member node, or `JsonTape::kNone` at the end.
     };
+    /// Returns an iterator at the first member, or `end()` if there is none. The value must be an object.
     iterator begin() const { return iterator(d_, node().first); }
+    /// Returns the end of the members.
     iterator end() const { return iterator(d_, JsonTape::kNone); }
-    // The last member named `key`, as JSON.parse keeps the last of repeated keys.
+    /// Returns an iterator at the last member named `key`, or `end()` if there is none. The value must be an object and
+    /// `key` must not be null. Taking the last of repeated keys agrees with `JSON.parse`.
     iterator find(const char* key) const {
         iterator found = end();
         for (uint32_t m = node().first; m != JsonTape::kNone; m = d_->at(m).next)
@@ -62,9 +95,10 @@ public:
     }
 
 private:
+    /// Returns the node referred to. The reference is valid until the document is changed or destroyed.
     const JsonTape::Node& node() const { return d_->at(i_); }
-    const JsonTape::Document* d_;
-    uint32_t i_;
+    const JsonTape::Document* d_;  ///< Not owned, not null.
+    uint32_t i_;                   ///< The value's node, never a member node.
 };
 
 template <> int64_t json::get<int64_t>() const { return node().integer; }
@@ -74,10 +108,12 @@ template <> double json::get<double>() const {
     return node().type == JsonTape::Type::Int ? static_cast<double>(node().integer) : node().number;
 }
 
-// Returns the byte size `value` gives for `key`, in the forms the header describes: a non-negative JSON integer,
-// or a string of digits with an optional binary unit. Throws `std::invalid_argument` naming `key` for anything
-// else. `std::stoull` throws `std::out_of_range` for a digit run too long for 64 bits, and the product with the
-// unit is not checked for overflow.
+/// Returns the byte size that `value` gives for `key`, in the forms the header describes: a non-negative JSON integer,
+/// or a string of digits with an optional binary unit.
+///
+/// Throws `std::invalid_argument` naming `key` for anything else, apart from a digit run too large for 64 bits, for
+/// which `std::stoull` throws `std::out_of_range`. The product with the unit is not checked for overflow.
+/// `key` must not be null.
 size_t parseByteSize(const json &value, const char *key) {
     if (value.is_number_integer() || value.is_number_unsigned()) {
         const auto raw = value.get<int64_t>();
@@ -120,7 +156,7 @@ size_t parseByteSize(const json &value, const char *key) {
                 throw std::invalid_argument(std::string("HeapConfig key '") + key +
                                             "': unknown size unit '" + unit + "'");
         }
-        // Allow trailing "iB" or "B" after K/M/G ("16KiB", "32MB").
+        // "iB" or "B" may follow K, M or G, but not B itself: "16BB" has trailing characters.
         if (multiplier != 1 && i < s.size()) {
             const char c1 = static_cast<char>(
                 std::toupper(static_cast<unsigned char>(s[i])));
@@ -140,8 +176,8 @@ size_t parseByteSize(const json &value, const char *key) {
     return static_cast<size_t>(magnitude * multiplier);
 }
 
-// Returns `value` as a `float` if it is a JSON number in [0, 1], and throws `std::invalid_argument` naming `key`
-// otherwise.
+/// Returns `value` as a `float` if it is a JSON number in [0, 1], and throws `std::invalid_argument` naming `key`
+/// otherwise. `key` must not be null.
 float parseFraction(const json &value, const char *key) {
     if (!value.is_number()) {
         throw std::invalid_argument(std::string("HeapConfig key '") + key +
@@ -155,8 +191,9 @@ float parseFraction(const json &value, const char *key) {
     return static_cast<float>(d);
 }
 
-// Returns `value` as a `double` if it is any JSON number, and throws `std::invalid_argument` naming `key`
-// otherwise. The range is left to `HeapConfig::validate`.
+/// Returns `value` as a `double` if it is any JSON number, and throws `std::invalid_argument` naming `key` otherwise.
+/// A number too large for a `double`, such as `1e999`, gives an infinity. The range is left to
+/// `HeapConfig::validate`. `key` must not be null.
 double parseDouble(const json &value, const char *key) {
     if (!value.is_number()) {
         throw std::invalid_argument(std::string("HeapConfig key '") + key +
@@ -165,7 +202,8 @@ double parseDouble(const json &value, const char *key) {
     return value.get<double>();
 }
 
-// Returns `value` if it is a JSON boolean, and throws `std::invalid_argument` naming `key` otherwise.
+/// Returns `value` if it is a JSON boolean, and throws `std::invalid_argument` naming `key` otherwise.
+/// `key` must not be null.
 bool parseBool(const json &value, const char *key) {
     if (!value.is_boolean()) {
         throw std::invalid_argument(std::string("HeapConfig key '") + key +
@@ -174,8 +212,8 @@ bool parseBool(const json &value, const char *key) {
     return value.get<bool>();
 }
 
-// Returns `value` if it is a JSON integer in `uint32_t` range, and throws `std::invalid_argument` naming `key`
-// otherwise.
+/// Returns `value` if it is a JSON integer in `uint32_t` range, and throws `std::invalid_argument` naming `key`
+/// otherwise. `key` must not be null.
 uint32_t parseU32(const json &value, const char *key) {
     if (!value.is_number_integer() && !value.is_number_unsigned()) {
         throw std::invalid_argument(std::string("HeapConfig key '") + key +
@@ -189,8 +227,8 @@ uint32_t parseU32(const json &value, const char *key) {
     return static_cast<uint32_t>(raw);
 }
 
-// Returns `value` if it is a JSON integer in `int32_t` range, and throws `std::invalid_argument` naming `key`
-// otherwise.
+/// Returns `value` if it is a JSON integer in `int32_t` range, and throws `std::invalid_argument` naming `key`
+/// otherwise. `key` must not be null.
 int32_t parseI32(const json &value, const char *key) {
     if (!value.is_number_integer() && !value.is_number_unsigned()) {
         throw std::invalid_argument(std::string("HeapConfig key '") + key +
@@ -227,7 +265,9 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
                                     "' must contain a JSON object at top level");
     }
 
-    // The keys a file may contain: one per field the code below sets, each spelt as the field is.
+    // The keys a file may contain: one per field the code below sets, each spelt as the field is. A new field needs
+    // both an entry here and an `if` below. Without the entry its key is refused; without the `if` the key is accepted
+    // and has no effect.
     static constexpr const char *kKnownKeys[] = {
         "max_heap_size",
         "nursery_region_bytes",
@@ -367,7 +407,7 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
     if (auto it = doc.find("major_gc_garbage_fraction"); it != doc.end())
         cfg.major_gc_garbage_fraction =
             parseFraction(*it, "major_gc_garbage_fraction");
-    // A multiplier, not a fraction (parseFraction rejects > 1); validate() checks the range.
+    // `parseDouble`, not `parseFraction`: this is a multiplier and may be above 1.
     if (auto it = doc.find("direct_alloc_minor_budget"); it != doc.end())
         cfg.direct_alloc_minor_budget = parseDouble(*it, "direct_alloc_minor_budget");
     if (auto it = doc.find("los_empty_keep"); it != doc.end())
@@ -477,8 +517,8 @@ void applyHeapConfigJsonFile(HeapConfig &cfg, const char *path) {
         cfg.incremental_mark_deferred_floor =
             parseDouble(*it, "incremental_mark_deferred_floor");
     if (auto it = doc.find("demote_live_fraction"); it != doc.end())
-        // parseDouble, not parseFraction: the field is a double, and a float
-        // round-trip turns 0.3 into 0.30000001 (validate() checks [0, 1]).
+        // `parseDouble`, not `parseFraction`: the field is a `double`, and going through a `float` would turn 0.3 into
+        // 0.30000001. `HeapConfig::validate` checks that it is in [0, 1].
         cfg.demote_live_fraction =
             parseDouble(*it, "demote_live_fraction");
     if (auto it = doc.find("garbage_denom_cap"); it != doc.end())

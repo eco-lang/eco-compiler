@@ -1,10 +1,12 @@
 module EraseWrapperFunctionTest exposing (main)
 
-{-| A parser-style wrapper around a function, `type Parser a = Parser (String
--> Maybe ( a, String ))`, combined with `map`, `andThen` and a first-class use
-of the constructor, as monadic library code does. `EraseWrappers`
-(plans/constructor-representation-levels.md E1a) represents each `Parser` as
-the closure itself.
+{-| Parser libraries and other monadic code wrap a function in a type, as in `type
+Parser a = Parser (String -> Maybe ( a, String ))`.
+`Compiler.MonoOpt.EraseWrappers` can represent such a value as the closure
+itself, and running it must still call that closure.
+
+The program combines parsers with `map`, `andThen` and the recursive `many`, uses
+the constructor as a first-class function, and logs what the parsers return.
 
 -}
 
@@ -17,15 +19,21 @@ the closure itself.
 import Html exposing (text)
 
 
+{-| A wrapper of a function from the input to a result and the rest of the input.
+-}
 type Parser a
     = Parser (String -> Maybe ( a, String ))
 
 
+{-| Applies the function in a parser to `s`.
+-}
 run : Parser a -> String -> Maybe ( a, String )
 run (Parser p) s =
     p s
 
 
+{-| A parser for one decimal digit, giving its value.
+-}
 digit : Parser Int
 digit =
     Parser
@@ -43,11 +51,15 @@ digit =
         )
 
 
+{-| Creates a parser that applies `f` to the result of another.
+-}
 map : (a -> b) -> Parser a -> Parser b
 map f (Parser p) =
     Parser (\s -> Maybe.map (\( a, r ) -> ( f a, r )) (p s))
 
 
+{-| Creates a parser that runs one parser and then the one `f` makes from its result.
+-}
 andThen : (a -> Parser b) -> Parser a -> Parser b
 andThen f (Parser p) =
     Parser
@@ -61,11 +73,15 @@ andThen f (Parser p) =
         )
 
 
+{-| Creates a parser that gives `a` and consumes nothing. The program does not use it.
+-}
 succeed : a -> Parser a
 succeed a =
     Parser (\s -> Just ( a, s ))
 
 
+{-| Creates a parser that runs `p` until it fails and gives the results as a list.
+-}
 many : Parser a -> Parser (List a)
 many p =
     Parser

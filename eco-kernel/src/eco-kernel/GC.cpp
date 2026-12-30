@@ -1,11 +1,3 @@
-//===- GC.cpp - Eco.GC kernel module implementation -----------------------===//
-//
-// Each binding body collects first and allocates the result String only after the collection, so no heap value
-// is held across it. The Task's captured value is Unit, which the bodies ignore. The report is passed as a JSON
-// String so that no kernel record layout is involved.
-//
-//===----------------------------------------------------------------------===//
-
 #include "GC.hpp"
 #include "ExportHelpers.hpp"
 #include "KernelHelpers.hpp"
@@ -20,8 +12,10 @@ namespace Eco::Kernel::GC {
 
 namespace {
 
-// Returns `r` as the JSON object described in `GC.hpp`, or `{"kind":"error"}` if it does not fit the buffer.
+/// Returns `r` as the JSON object that the file comment of `GC.hpp` describes, or `{"kind":"error"}` if `snprintf`
+/// fails or the text does not fit in the buffer.
 std::string toJson(const Elm::GCReport& r) {
+    // Large enough for every field at its longest, 20 characters.
     char buf[1024];
     const int n = std::snprintf(buf, sizeof buf,
         "{\"kind\":\"%s\",\"collected\":1"
@@ -51,13 +45,17 @@ std::string toJson(const Elm::GCReport& r) {
     return std::string(buf, static_cast<size_t>(n));
 }
 
-// Runs `collectMajorAndRelease` and returns a Task that succeeds with its report. Binding body.
+/// Collects and releases memory for one run of a `majorGC` Task, and returns a Task that succeeds with the report.
+///
+/// The argument is Unit. The result String is allocated after the report is complete, so the report does not count it,
+/// and the body holds no heap word across the collection.
 HPointer majorBody(HPointer /*captured*/) {
     const Elm::GCReport r = Elm::Allocator::instance().collectMajorAndRelease();
     return succeedString(toJson(r));
 }
 
-// Runs a minor collection and returns a Task that succeeds with its report. Binding body.
+/// Runs a minor collection for one run of a `minorGC` Task, and returns a Task that succeeds with the report. The rest
+/// is as for `majorBody`.
 HPointer minorBody(HPointer /*captured*/) {
     const Elm::GCReport r = Elm::Allocator::instance().collectMinor();
     return succeedString(toJson(r));

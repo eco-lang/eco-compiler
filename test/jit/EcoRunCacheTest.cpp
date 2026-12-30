@@ -1,15 +1,46 @@
 //===- EcoRunCacheTest.cpp - The eco-run object cache's store -------------===//
 //
-// Unit tests of eco::run::cache (plans/eco-run-jit-13-warm-start-cache.md, "Tests", JITC_001
-// and JITC_003): the key, the entry format and its verification, permissions, the writer
-// thread and its exit rule, eviction, the last-run record and prefetch, races between caches.
-// Objects and facts are synthetic bytes.
+// eco-run keeps compiled objects on disk and runs them again in later runs. If a key left out something that changes
+// an object, or a damaged file were accepted, a later run would execute the wrong machine code. These tests exercise
+// the cache, `eco::run::cache`, by itself, without a compiler.
 //
 //   usage: eco-run-cache-test <scratch dir>
 //          eco-run-cache-test --child <case> <dir>   (started by the test itself)
 //
-// Prints PASS <case> or FAIL <case>: <why>, then "<n> passed, <m> failed"; exits 1 if m > 0.
-// Children are started with Elm::platform::spawnChild on /proc/self/exe (SYS_007, SYS_008).
+// This is a program of its own and not part of the `test` binary. It is not built on Windows. The cache's source is
+// compiled into it with `ECO_RUN_CACHE_TESTING`, which adds the functions that hold back or wait for the cache's
+// threads. The cases that start a child process run `/proc/self/exe`, so they pass only where that exists.
+//
+// It prints `PASS <case>` or `FAIL <case>: <why>` for each case, and then `<n> passed, <m> failed`. It exits with 1 if
+// a case failed and with 2 if the arguments are wrong. Most cases do not check that the cache could be opened, so the
+// program crashes if it could not.
+//
+// A case that needs files has a directory of its own under the scratch directory. Objects and facts are made-up bytes,
+// not machine code. The engine key comes from the fixed values of `baseInputs`, often with the environment of this
+// process in place of the fixed one. EcoRunCache.h explains the cache's terms, among them entry, engine key, keyed
+// variable, last-run record and report.
+//
+// The groups of cases, in the order in which they run:
+//
+// - `keyCases`: which inputs change the engine key and the entry key, and which variables turn the cache off.
+// - `headerCases`: a header that is encoded can be decoded, and eight kinds of bad header are refused.
+// - `entryCases`: an entry with one bit flipped, cut short, one byte too long or of another kind is a miss and is
+//   deleted.
+// - `storeCases`: storing and finding entries, file permissions, symbolic links, and the writer's limits and exit.
+// - `evictCases`: which files the cleaning deletes and which it keeps.
+// - `recordCases`: the last-run record, the settings that changed since it, and reading ahead.
+// - `raceCase`: eight caches in one directory that store, look up and clean at the same time.
+// - `reviewCases`: FIFOs in place of files, an entry above the size limit, a changed environment, cleaning in a run
+//   that stores nothing, the size limit over several builds, and a directory exchanged while the cache is open.
+// - `configCase`: the switches and the size limit that `resolveConfig` reads.
+// - `hotCases`: tier-1 objects, which are entries of a kind of their own.
+// - `programCases`: the items of prepared programs.
+// - `runProfileCacheCases`: how the cache reads, writes, names and deletes run profiles.
+// - `runProfileLibraryCases`: the format and the merging of run profiles. These are in EcoRunProfileTest.cpp.
+//
+// Among what this program does not test: entries whose header names another key, except by chance (see
+// `EntryWrongKeyOrKind`); `Cache::loadFailed` for an entry; `Cache::streamModule`; which files are read ahead; a cache
+// on a network file system; and two processes that store in one directory at the same time.
 //
 //===----------------------------------------------------------------------===//
 
@@ -43,7 +74,8 @@
 
 namespace cache = eco::run::cache;
 
-// EcoRunProfileTest.cpp: the file library's cases.
+/// Runs the cases for the run profile's format and merging, and calls `result` with the name, the outcome and the
+/// reason of each. Defined in EcoRunProfileTest.cpp.
 void runProfileLibraryCases(const std::function<void(const std::string &, bool, const std::string &)> &result);
 using eco::jit::CachedKind;
 using eco::jit::CachedUnit;
@@ -55,9 +87,12 @@ using eco::jit::UnitCacheKey;
 
 namespace {
 
+/// The number of cases that have passed and failed so far.
 int passed = 0, failed = 0;
+/// The scratch directory that the command line names. Empty in a child process.
 std::string root;
 
+/// Prints and counts the outcome of the case `name`. `why` is printed only if `ok` is false.
 void result(const std::string &name, bool ok, const std::string &why = "") {
     if (ok) {
         std::printf("PASS %s\n", name.c_str());
@@ -69,7 +104,8 @@ void result(const std::string &name, bool ok, const std::string &why = "") {
     std::fflush(stdout);
 }
 
-// A fresh directory for one case, mode 0700.
+/// Returns the path of an empty directory for the case `name`, under `root` and with mode 0700. What an earlier run
+/// left there is deleted. A failure to delete it is printed and otherwise ignored.
 std::string caseDir(const std::string &name) {
     const std::string d = root + "/" + name;
     std::string cmd = "rm -rf '" + d + "'";
@@ -80,6 +116,8 @@ std::string caseDir(const std::string &name) {
     return d;
 }
 
+/// Returns fixed inputs for an engine key. They name no real build. `HotKindKeys` compares digests that depend on every
+/// value here except `PATH`.
 cache::EngineInputs baseInputs() {
     cache::EngineInputs in;
     in.buildId = "00112233445566778899aabbccddeeff00112233";
@@ -100,6 +138,7 @@ cache::EngineInputs baseInputs() {
     return in;
 }
 
+/// Returns the engine key for `in`. Ends the program if a variable in it turns the cache off.
 cache::EngineKey keyOf(const cache::EngineInputs &in) {
     auto k = cache::computeEngineKey(in);
     if (auto *e = std::get_if<cache::EngineKey>(&k))
@@ -108,15 +147,18 @@ cache::EngineKey keyOf(const cache::EngineInputs &in) {
     std::abort();
 }
 
-// The engine key of a cache this process opens to store in: its environment is the process's,
-// as eco-run's is, because the cache stores only while the keyed environment is unchanged (13
-// review K2).
+/// Returns the engine key for `baseInputs` with the environment that this process has now. A cache that is to store an
+/// object or a program item needs such a key, because it stores them only while the keyed variables of the process are
+/// those in its engine key.
 cache::EngineKey processEngine() {
     cache::EngineInputs in = baseInputs();
     in.environment = cache::processEnvironment();
     return keyOf(in);
 }
 
+/// Opens a cache in `dir` with the size limit `maxBytes` in bytes, for the program named `program`. If `engine` is
+/// null, the key is that of `processEngine`. The run profile is off. If the cache cannot be opened, prints the reason
+/// and returns null.
 std::unique_ptr<cache::Cache> openCache(const std::string &dir, uint64_t maxBytes = 1ull << 30,
                                         const cache::EngineKey *engine = nullptr,
                                         const std::string &program = "prog") {
@@ -132,9 +174,12 @@ std::unique_ptr<cache::Cache> openCache(const std::string &dir, uint64_t maxByte
     return c;
 }
 
-// The heads of `kind` in the last-run record file under <d>/v1/last (decoded from the file, as a
-// later run reads it): the writer's lines of this run, which `lastRunHeads` never returns (it
-// serves the record read at the cache's opening, jit-runtime-opt 02 Design 6).
+/// Returns the heads of the objects of kind `kind` in the last-run record that is on disk now in the cache directory
+/// `d`, in the record's order. Returns an empty list if there is no record or it cannot be decoded. If there are
+/// several records, one of them is used.
+///
+/// `Cache::lastRunHeads` cannot be used for this: it gives the record that was found when the cache was opened, not
+/// the one that the present run has written.
 std::vector<std::string> recordHeads(const std::string &d, CachedKind kind) {
     std::vector<std::string> heads;
     DIR *dir = opendir((d + "/v1/last").c_str());
@@ -161,6 +206,8 @@ std::vector<std::string> recordHeads(const std::string &d, CachedKind kind) {
     return heads;
 }
 
+/// Opens a cache in `dir` as `openCache` does, but with the run-profile mode `mode`, the input file `input`, which may
+/// be empty, and the default size limit.
 std::unique_ptr<cache::Cache> openProfCache(const std::string &dir,
                                             cache::RunProfileMode mode = cache::RunProfileMode::Record,
                                             const std::string &input = "",
@@ -178,6 +225,8 @@ std::unique_ptr<cache::Cache> openProfCache(const std::string &dir,
     return c;
 }
 
+/// Returns a snapshot taken `runMs` milliseconds after `main` started, with one observation for each of `units`. Each
+/// unit is a name, from which its key is made, and whether the unit was hot. Only a hot one carries its name as head.
 eco::run::cache::ProfileSnapshot profSnap(std::vector<std::pair<std::string, bool>> units, uint64_t runMs = 3000) {
     eco::run::cache::ProfileSnapshot s;
     s.runMs = runMs;
@@ -195,8 +244,11 @@ eco::run::cache::ProfileSnapshot profSnap(std::vector<std::pair<std::string, boo
     return s;
 }
 
+/// Returns the BLAKE3 digest of `s`. It serves as the content digest of a made-up unit and as a source of distinct
+/// names.
 Digest contentOf(const std::string &s) { return llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(s)); }
 
+/// Returns the key under which `c` stores the made-up unit named `unit`. `why` is the reason given for looking it up.
 UnitCacheKey keyFor(cache::Cache &c, const std::string &unit, LowerReason why = LowerReason::Demand,
                     CachedKind kind = CachedKind::CodeUnit) {
     UnitCacheKey k = c.key(kind, unit, why, contentOf(unit), "moduleName=eco-unit-" + unit + "\n");
@@ -204,6 +256,7 @@ UnitCacheKey keyFor(cache::Cache &c, const std::string &unit, LowerReason why = 
     return k;
 }
 
+/// Returns `n` bytes in a fixed pattern that starts with `seed`.
 std::string bytesOf(size_t n, char seed) {
     std::string s(n, '\0');
     for (size_t i = 0; i < n; ++i)
@@ -211,6 +264,7 @@ std::string bytesOf(size_t n, char seed) {
     return s;
 }
 
+/// Returns a unit that holds copies of `object` and `facts`.
 CachedUnit unitOf(const std::string &object, const std::string &facts) {
     CachedUnit u;
     u.object = llvm::MemoryBuffer::getMemBufferCopy(object, "x");
@@ -218,11 +272,13 @@ CachedUnit unitOf(const std::string &object, const std::string &facts) {
     return u;
 }
 
+/// Returns whether there is anything at the path `p`. A symbolic link counts even if its target is missing.
 bool exists(const std::string &p) {
     struct stat st;
     return lstat(p.c_str(), &st) == 0;
 }
 
+/// Tests `cond` about every 10 ms until it holds or about `ms` milliseconds have passed. Returns whether it held.
 bool waitFor(const std::function<bool()> &cond, int ms) {
     for (int i = 0; i < ms / 10; ++i) {
         if (cond())
@@ -232,6 +288,7 @@ bool waitFor(const std::function<bool()> &cond, int ms) {
     return cond();
 }
 
+/// Returns the bytes of the file `p`, or an empty string if it cannot be read.
 std::string readAll(const std::string &p) {
     std::ifstream in(p, std::ios::binary);
     std::stringstream ss;
@@ -239,6 +296,9 @@ std::string readAll(const std::string &p) {
     return ss.str();
 }
 
+/// Replaces whatever is at the path `p` by a new file with the content `bytes` and the mode `mode`, whatever the
+/// umask. The directory must exist. Errors are ignored, so a case that depends on the file has to notice if it is
+/// missing.
 void writeAllTo(const std::string &p, const std::string &bytes, mode_t mode = 0600) {
     unlink(p.c_str());
     int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
@@ -250,7 +310,7 @@ void writeAllTo(const std::string &p, const std::string &bytes, mode_t mode = 06
     }
 }
 
-// The bytes of an entry file for `key`.
+/// Returns the bytes of a valid entry file with the kind `kind`, the entry key `key`, and the given object and facts.
 std::string entryBytes(CachedKind kind, const Digest &key, const std::string &object,
                        const std::string &facts) {
     auto h = cache::encodeHeader(kind, key, llvm::arrayRefFromStringRef(object),
@@ -258,7 +318,8 @@ std::string entryBytes(CachedKind kind, const Digest &key, const std::string &ob
     return std::string(h.begin(), h.end()) + object + facts;
 }
 
-// Writes a valid entry for `key` directly at `c`'s path.
+/// Writes a valid entry for `key` to where `c` looks for it, without going through the cache, and creates the
+/// directory it belongs in.
 void putEntry(cache::Cache &c, const UnitCacheKey &key, const std::string &object,
               const std::string &facts, mode_t mode = 0600) {
     const std::string p = c.entryPath(key.digest);
@@ -266,6 +327,7 @@ void putEntry(cache::Cache &c, const UnitCacheKey &key, const std::string &objec
     writeAllTo(p, entryBytes(key.kind, key.digest, object, facts), mode);
 }
 
+/// Returns the names in the directory `d`, in no particular order, or an empty list if it cannot be read.
 std::vector<std::string> listDir(const std::string &d) {
     std::vector<std::string> out;
     if (DIR *dir = opendir(d.c_str())) {
@@ -277,7 +339,11 @@ std::vector<std::string> listDir(const std::string &d) {
     return out;
 }
 
-// Every entry file under <dir>/v1/*/??/ ; with `bad` the ones that do not verify.
+/// Returns the paths of the files in the entry directories of every build in the cache directory `dir`, whatever their
+/// names.
+///
+/// If `bad` is not null, the paths of those that are not valid entries are added to it: the header does not decode,
+/// the digest of the object and the facts is wrong, or the file is not named after the key in the header.
 std::vector<std::string> entryFiles(const std::string &dir, std::vector<std::string> *bad = nullptr) {
     std::vector<std::string> out;
     for (const std::string &id : listDir(dir + "/v1")) {
@@ -309,6 +375,8 @@ std::vector<std::string> entryFiles(const std::string &dir, std::vector<std::str
     return out;
 }
 
+/// Sets the access and modification times of `p` to `secondsAgo` seconds before now, without following a symbolic
+/// link.
 void setMtime(const std::string &p, int64_t secondsAgo) {
     timespec ts[2];
     clock_gettime(CLOCK_REALTIME, &ts[0]);
@@ -317,13 +385,17 @@ void setMtime(const std::string &p, int64_t secondsAgo) {
     utimensat(AT_FDCWD, p.c_str(), ts, AT_SYMLINK_NOFOLLOW);
 }
 
+/// Returns the modification time of `p` in seconds since 1970, or -1 if there is nothing at `p`.
 int64_t mtimeOf(const std::string &p) {
     struct stat st;
     return lstat(p.c_str(), &st) == 0 ? (int64_t)st.st_mtim.tv_sec : -1;
 }
 
-// Starts this binary as `--child <name> <dir>` with `env` added; returns how it ended and the
-// wall time in ms.
+/// Runs this program as `--child <name> <dir>` and waits for it. The child has this process's environment with `env`
+/// added.
+///
+/// Returns how it ended, and sets `ms` to the time it took in milliseconds, including its start. If it could not be
+/// started, the result has neither `exited` nor `signaled` set.
 Elm::platform::ChildExit runChild(const std::string &name, const std::string &dir,
                                   const std::vector<std::pair<std::string, std::string>> &env,
                                   long &ms) {
@@ -345,6 +417,14 @@ Elm::platform::ChildExit runChild(const std::string &name, const std::string &di
 
 // ========== Children ==========
 
+/// Does the part of a case that needs a process of its own, and returns the exit status if it gets that far. `name`
+/// says which part, and `dir` is the case's directory. Returns 2 for an unknown name.
+///
+/// - `drops` exits while the writer still has entries to store.
+/// - `fsize` stores an entry above the process's limit on file sizes, and then passes that limit itself.
+/// - `runprof-exit` exits with a run-profile snapshot that has not been written. The status is 0 if exactly one
+///   snapshot was counted as dropped, and 4 otherwise.
+/// - `prefetch-exit` opens a cache and exits.
 int childMain(const std::string &name, const std::string &dir) {
     if (name == "drops") {
         auto c = openCache(dir);
@@ -352,7 +432,7 @@ int childMain(const std::string &name, const std::string &dir) {
         for (int i = 0; i < 100; ++i)
             c->linked(keyFor(*c, "u" + std::to_string(i)), LowerReason::Demand,
                       unitOf(bytesOf(4096, (char)i), "facts"));
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // the writer is in a write
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // so that the writer has probably begun a store
         cache::Cache::processExiting();
         std::exit(0);
     }
@@ -362,18 +442,18 @@ int childMain(const std::string &name, const std::string &dir) {
         auto c = openCache(dir);
         c->linked(keyFor(*c, "big"), LowerReason::Demand, unitOf(bytesOf(65536, 3), "facts"));
         c->waitIdleForTest(5000);
-        // The guest's own write past the limit: SIGXFSZ's default action ends the process.
+        // The cache's failed write must leave the default action of SIGXFSZ in place for the rest of the process. The
+        // first write here is cut short at the limit, and the second raises the signal.
         const std::string p = dir + "/guest-write";
         int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         std::string big(16384, 'x');
         ssize_t w = write(fd, big.data(), big.size());
         w = write(fd, big.data(), big.size());
         (void)w;
-        return 3;   // not reached when SIGXFSZ ends the process
+        return 3;   // reached only if SIGXFSZ did not end the process
     }
     if (name == "runprof-exit") {
-        // A snapshot noted while the reader is held (so the writer cannot write it), then the
-        // exit: nothing waits, the snapshot is dropped, no profile file appears.
+        // The writer does not write a snapshot before the reader is done, so holding the reader keeps it waiting.
         cache::Cache::setTestReaderHold([] { std::this_thread::sleep_for(std::chrono::seconds(10)); });
         auto c = openProfCache(dir);
         c->noteProfile(profSnap({{"x", true}}));
@@ -393,8 +473,12 @@ int childMain(const std::string &name, const std::string &dir) {
 
 // ========== Cases ==========
 
+/// Checks which inputs of the engine key and the entry key count, and how the key's text is written.
 void keyCases() {
     {
+        // KeyTextOrderAndEscape: the lines of the text have the expected order, `PATH` is not among them, and
+        // `escapeKeyValue` escapes special characters. The environments of `a` and `b` below have different keys even
+        // without escaping, so they do not show that a newline in a value is escaped in the key.
         cache::EngineKey k = keyOf(baseInputs());
         const char *order[] = {"eco-run-cache-key=3\n", "eco-run-build=", "shared-libs=", "llvm=",
                                "triple=", "cpu=", "features=", "optLevel=", "codegen.dwarfUnwindAlways=",
@@ -417,8 +501,7 @@ void keyCases() {
         a.environment = {"ECO_A=x\ny"};
         b.environment = {"ECO_A=x", "ECO_Y=1"};
         ok = ok && keyOf(a).digest != keyOf(b).digest;
-        // A name holding a newline is escaped like a value (13 review K9): the text has one line
-        // per variable, and the env lines are the key's envLines.
+        // A newline in a variable's name is escaped too. `envLines` holds the same lines as the text.
         cache::EngineInputs n = baseInputs();
         n.environment = {"ECO_A\nenv:ECO_B=1", "ECO_C=2"};
         const cache::EngineKey kn = keyOf(n);
@@ -431,6 +514,8 @@ void keyCases() {
     }
     {
         const cache::EngineKey base = keyOf(baseInputs());
+        // KeyComponent: each of these changes, made alone, changes the digest of the engine key. Each row holds a name
+        // for the message and the change.
         std::vector<std::pair<std::string, std::function<void(cache::EngineInputs &)>>> rows = {
             {"eco-run-build", [](auto &i) { i.buildId += "0"; }},
             {"shared library", [](auto &i) { i.sharedLibraryIds[1] = "/lib/libm.so.6:none:10:21"; }},
@@ -464,7 +549,7 @@ void keyCases() {
                 why += name + "; ";
             }
         }
-        // Entry keys: kind, content and request lines.
+        // The entry key depends on the kind, the content and the settings of the one lowering.
         const Digest c = contentOf("x");
         const Digest e0 = cache::entryKey(base, CachedKind::CodeUnit, c, "moduleName=a\n");
         if (e0 == cache::entryKey(base, CachedKind::DataUnit, c, "moduleName=a\n") ||
@@ -477,6 +562,7 @@ void keyCases() {
     }
     {
         const cache::EngineKey base = keyOf(baseInputs());
+        // KeyNotComponent: none of these variables, added alone, changes the digest of the engine key.
         const char *same[] = {"ECO_GC_MINOR_THREADS=3", "ECO_NURSERY_POISON=1", "ECO_RUN_CODE_SLAB_MB=1024",
                               "ECO_RUN_CACHE_MAX_SIZE=2G", "ECO_RUN_CACHE_REPORT=/x", "ECO_RUN_CACHE_SEED=1",
                               "ECO_RUN_CACHE_PRELOAD=1", "ECO_RUN_SPECULATE=plan", "ECO_RUN_UNIT_LOG=/x",
@@ -498,6 +584,8 @@ void keyCases() {
     {
         bool ok = true;
         std::string why;
+        // KeyBypassPresence: with one of these variables set there is no engine key, and the reason names the
+        // variable. An empty value and `0` count as set.
         for (const char *v : {"ECO_DUMP_LOWERED_MLIR=/x", "ECO_PAP_HISTO=", "ECO_CALL_CENSUS=0",
                               "ECO_CAP_INLINE_LIST=list.txt"}) {
             cache::EngineInputs in = baseInputs();
@@ -514,10 +602,13 @@ void keyCases() {
     }
 }
 
+/// Checks the encoding and decoding of the header of an entry.
 void headerCases() {
     {
         bool ok = true;
         std::string why;
+        // HeaderRoundTrip: the kind, the key and both sizes come back from an encoded header, for objects of one byte
+        // and of about 4096 bytes.
         for (size_t on : {1, 4095, 4096, 4097})
             for (size_t fn : {1, 300})
                 for (CachedKind k : {CachedKind::CodeUnit, CachedKind::DataUnit}) {
@@ -537,17 +628,20 @@ void headerCases() {
         result("HeaderRoundTrip", ok, why);
     }
     {
-        // The header copied to the end of a page followed by a PROT_NONE page.
+        // HeaderHostile: a header with one bad field is refused although its digest is right. The header lies at the
+        // very end of a readable page, so reading past it crashes. Only the refusal is checked, not its reason.
         const long page = sysconf(_SC_PAGESIZE);
         auto *mem = (uint8_t *)mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         mprotect(mem + page, page, PROT_NONE);
         uint8_t *h = mem + page - 128;
         const std::string o = bytesOf(100, 1), f = bytesOf(10, 2);
         using namespace llvm::support::endian;
+        // Makes the digest of the header right again after a change.
         auto reseal = [&] {
             Digest d = llvm::BLAKE3::hash(llvm::ArrayRef<uint8_t>(h, 96));
             std::memcpy(h + 96, d.data(), 32);
         };
+        // One bad header: a name for the message, and the change that makes a good header bad.
         struct Row {
             const char *name;
             std::function<void()> patch;
@@ -560,7 +654,7 @@ void headerCases() {
             {"factsSize 2^64-1", [&] { write64le(h + 56, UINT64_MAX); }},
             {"version 2", [&] { write32le(h + 8, 2); }},
             {"kind 0", [&] { write32le(h + 12, 0); }},
-            {"kind 4", [&] { write32le(h + 12, 4); }},   // 3 is the hot kind (HotKindHeader)
+            {"kind 4", [&] { write32le(h + 12, 4); }},   // 3 is valid: `HotUnit`
         };
         bool ok = true;
         std::string why;
@@ -583,9 +677,12 @@ void headerCases() {
     }
 }
 
+/// Checks that a damaged entry, or one that is not what was asked for, is a miss and is deleted.
 void entryCases() {
     const std::string object = bytesOf(64, 5), facts = "eco-unit-facts=1\n";
     {
+        // Flips the lowest bit of each byte of an entry in turn, in the header, the object and the facts. Each such
+        // file must be a miss and be deleted. The undamaged file must then be a hit.
         const std::string d = caseDir("EntryEveryByteFlip");
         auto c = openCache(d);
         UnitCacheKey k = keyFor(*c, "flip");
@@ -609,6 +706,8 @@ void entryCases() {
         result("EntryEveryByteFlip", ok, why);
     }
     {
+        // Cuts an entry to every shorter length, and makes it one byte too long. Each such file must be a miss and be
+        // deleted.
         const std::string d = caseDir("EntryEveryTruncation");
         auto c = openCache(d);
         UnitCacheKey k = keyFor(*c, "trunc");
@@ -628,6 +727,11 @@ void entryCases() {
         result("EntryEveryTruncation", ok, why);
     }
     {
+        // An entry that is asked for as another kind must be a miss and be deleted.
+        //
+        // The first half is meant to check the same for an entry stored under the name of another key. But nothing
+        // creates the directory for that name, so unless both keys begin with the same two digits the renaming fails,
+        // and the lookup finds no file at all.
         const std::string d = caseDir("EntryWrongKeyOrKind");
         auto c = openCache(d);
         UnitCacheKey a = keyFor(*c, "a"), b = keyFor(*c, "b");
@@ -642,9 +746,14 @@ void entryCases() {
     }
 }
 
+/// Checks storing and finding entries, which files and directories are trusted, and the limits and the exit of the
+/// writer.
 void storeCases() {
     const std::string facts = "eco-unit-facts=1\nbodies=0\n";
     {
+        // An entry is a miss before it is stored and a hit afterwards, with the same bytes and the object's name as
+        // the buffer's identifier. A hit on an entry whose modification time is two days old brings that time up to
+        // date.
         const std::string d = caseDir("StoreHitMiss");
         auto c = openCache(d);
         UnitCacheKey k = keyFor(*c, "unit");
@@ -662,6 +771,9 @@ void storeCases() {
         result("StoreHitMiss", ok, "store, hit or mtime refresh failed");
     }
     {
+        // A unit that was looked up is not stored until `linked` is called with its object, and the miss is reported
+        // with its reason. Another unit's `linked` starts the writer, so that it has a chance to store something
+        // wrongly.
         const std::string d = caseDir("NoStoreWithoutLinked");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -669,7 +781,7 @@ void storeCases() {
         unsetenv("ECO_RUN_CACHE_REPORT");
         UnitCacheKey k = keyFor(*c, "spec", LowerReason::Speculative);
         bool ok = !c->lookup(k);
-        c->linked(keyFor(*c, "other"), LowerReason::Demand, std::nullopt);   // wakes the writer
+        c->linked(keyFor(*c, "other"), LowerReason::Demand, std::nullopt);   // starts the writer
         c->waitIdleForTest(5000);
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         const std::string r = readAll(report);
@@ -680,6 +792,8 @@ void storeCases() {
         result("NoStoreWithoutLinked", ok, r);
     }
     {
+        // The object of a unit that `lookup` returned stays intact after its file has been deleted and the cache
+        // destroyed.
         const std::string d = caseDir("StoreOwnedBuffers");
         std::optional<CachedUnit> hit;
         {
@@ -693,6 +807,8 @@ void storeCases() {
         result("StoreOwnedBuffers", ok, "the buffer changed after unlink and drop");
     }
     {
+        // A corrupt entry is deleted. But if another file has taken its name between the check and the deletion, that
+        // file stays, and is a hit afterwards.
         const std::string d = caseDir("RejectDeletesOwnInode");
         auto c = openCache(d);
         UnitCacheKey k = keyFor(*c, "inode");
@@ -714,6 +830,8 @@ void storeCases() {
         result("RejectDeletesOwnInode", ok, "the replaced entry was deleted or the corrupt one kept");
     }
     {
+        // A directory that its group or others can write to is refused, and no `v1` is created in it. A directory that
+        // the cache creates itself, and `v1` in it, have mode 0700, even under a umask that would allow more.
         const std::string d = caseDir("PermDir");
         bool ok = true;
         std::string why;
@@ -744,6 +862,7 @@ void storeCases() {
         result("PermDir", ok, why);
     }
     {
+        // An entry that others can read is a hit. One that its group or others can write to is a miss and is deleted.
         const std::string d = caseDir("PermEntry");
         auto c = openCache(d);
         bool ok = true;
@@ -758,6 +877,7 @@ void storeCases() {
         result("PermEntry", ok, "0644 must hit; 0664 and 0666 must be rejected and deleted");
     }
     {
+        // A symbolic link to a valid entry is a miss. The link is deleted and its target is not.
         const std::string d = caseDir("SymlinkEntry");
         auto c = openCache(d);
         UnitCacheKey k = keyFor(*c, "link");
@@ -769,10 +889,15 @@ void storeCases() {
         bool ok = !c->lookup(k) && !exists(p) && exists(target);
         result("SymlinkEntry", ok, "the symlink was followed, kept, or its target removed");
     }
+    // `privateOk` refuses another owner, and mode bits that let the group write. The owner is tested only here,
+    // because the other cases create files as the user who runs them.
     result("OwnerPredicate", !cache::privateOk(1234, 040700, 1000) && cache::privateOk(1000, 040700, 1000) &&
                                  !cache::privateOk(1000, 040770, 1000) && cache::privateOk(1000, 0100644, 1000));
     {
         bool ok = true;
+        // NetworkFsPredicate: `isNetworkFileSystem` accepts the first list of file system types and refuses the
+        // second. A type that has its highest bit set may arrive as a negative number, so the first list is tried in
+        // both forms.
         for (unsigned long t : {0x6969UL, 0x517bUL, 0xff534d42UL, 0xfe534d42UL, 0x5346414fUL, 0x73757245UL,
                                 0x01021997UL, 0x65735546UL, 0x00c36400UL, 0x0bd00bd0UL, 0x47504653UL})
             ok = ok && cache::isNetworkFileSystem((long)(int32_t)(uint32_t)t) && cache::isNetworkFileSystem((long)t);
@@ -781,18 +906,21 @@ void storeCases() {
         result("NetworkFsPredicate", ok);
     }
     {
+        // A process with 100 entries to store, whose writer is made to take 10 s for each, exits normally in less than
+        // 5 s and leaves no invalid entry behind.
         const std::string d = caseDir("WriterDropsAtExit");
         long ms = 0;
         auto ex = runChild("drops", d, {}, ms);
         std::vector<std::string> bad;
         entryFiles(d, &bad);
-        // 5 s, not tight: the writer's hook stalls for 10 s, so a waited-for write shows as >= 10 s
-        // while a loaded host can still take a second or more to spawn and reap the child.
+        // Waiting for a single store would take 10 s, so 5 s tells the two apart and leaves a loaded machine time to
+        // start the child.
         bool ok = ex.exited && ex.code == 0 && ms < 5000 && bad.empty();
         result("WriterDropsAtExit", ok, "exited " + std::to_string(ex.exited) + " code " + std::to_string(ex.code) +
                                             " after " + std::to_string(ms) + " ms, bad entries " + std::to_string(bad.size()));
     }
     {
+        // 1000 units that four threads hand over at once are all stored within about 5 s, and every entry is valid.
         const std::string d = caseDir("WriterStoresSoon");
         auto c = openCache(d);
         std::vector<std::thread> ts;
@@ -811,6 +939,8 @@ void storeCases() {
                                                           std::to_string(bad.size()) + " bad");
     }
     {
+        // While the writer is held, the cache declines an object that would take what is waiting above 256 MiB. Of
+        // these seven objects of 64 MiB, at least two must be skipped.
         const std::string d = caseDir("WriterQueueBound");
         auto c = openCache(d);
         std::atomic<bool> release{false};
@@ -827,6 +957,8 @@ void storeCases() {
         result("WriterQueueBound", skipped >= 2, "store-skipped " + std::to_string(skipped));
     }
     {
+        // In a process with a limit on file sizes, a store that passes the limit is reported as failed and leaves no
+        // entry, and does not end the process. SIGXFSZ still ends it when the process passes the limit itself.
         const std::string d = caseDir("FileSizeLimit");
         const std::string report = d + "/report.tsv";
         long ms = 0;
@@ -839,6 +971,7 @@ void storeCases() {
                                         " code " + std::to_string(ex.code) + "; report: " + r);
     }
     {
+        // An object larger than a quarter of the size limit is skipped.
         const std::string d = caseDir("EntryLargerThanQuarterCap");
         auto c = openCache(d, 1u << 20);
         UnitCacheKey k = keyFor(*c, "large");
@@ -848,18 +981,22 @@ void storeCases() {
     }
 }
 
+/// Checks what the cleaning deletes. `evictNowForTest` does all of it at once on the calling thread, so these cases do
+/// not show when the writer cleans.
 void evictCases() {
     const std::string facts = "eco-unit-facts=1\n";
     {
+        // Four entries together pass the size limit. The oldest is kept because this run has used it, the second
+        // oldest is deleted, and the other two stay.
         const std::string d = caseDir("EvictLru");
         auto c = openCache(d, 1u << 20);
         std::vector<UnitCacheKey> keys;
         for (int i = 0; i < 4; ++i) {
             keys.push_back(keyFor(*c, "lru" + std::to_string(i)));
             putEntry(*c, keys.back(), bytesOf(300 << 10, (char)i), facts);
-            setMtime(c->entryPath(keys.back().digest), 1000 - i * 100);   // 0 oldest
+            setMtime(c->entryPath(keys.back().digest), 1000 - i * 100);
         }
-        bool ok = c->lookup(keys[0]).has_value();   // used in this run: never evicted
+        bool ok = c->lookup(keys[0]).has_value();
         setMtime(c->entryPath(keys[0].digest), 1000);
         c->evictNowForTest();
         ok = ok && exists(c->entryPath(keys[0].digest)) && !exists(c->entryPath(keys[1].digest)) &&
@@ -867,6 +1004,8 @@ void evictCases() {
         result("EvictLru", ok, "expected exactly the oldest unused entry removed");
     }
     {
+        // The files of another build are deleted if its stamp is 20 minutes old and kept if it is one minute old. One
+        // cleaning deletes 5000 of them, so the last of 5001 goes with the second.
         const std::string d = caseDir("EvictOtherBuilds");
         auto c = openCache(d, 1u << 30);
         const std::string old = d + "/v1/aaaaaaaaaaaaaaaa", young = d + "/v1/bbbbbbbbbbbbbbbb";
@@ -890,6 +1029,8 @@ void evictCases() {
         result("EvictOtherBuilds", ok, "after one run " + std::to_string(listDir(old + "/ab").size()) + " left");
     }
     {
+        // Files whose names the cache does not use stay, although they are more than a day old and the entries are over
+        // the size limit, even in `v1` and in a directory for entries. So do directories with such names.
         const std::string d = caseDir("EvictOnlyOwnNames");
         auto c = openCache(d, 1u << 20);
         const std::string shard = d + "/v1/00112233445566778899aabbccddeeff00112233/ab";
@@ -913,6 +1054,8 @@ void evictCases() {
         result("EvictOnlyOwnNames", ok, "a foreign name was removed");
     }
     {
+        // A temporary file two hours old and a last-run record 31 days old are deleted. A temporary file one minute
+        // old and a record one day old stay.
         const std::string d = caseDir("EvictTmpAndLast");
         auto c = openCache(d);
         const std::string oldTmp = d + "/v1/tmp/12-0123456789abcdef.tmp", newTmp = d + "/v1/tmp/13-0123456789abcdef.tmp";
@@ -929,8 +1072,12 @@ void evictCases() {
     }
 }
 
+/// Checks the last-run record and what the cache does with it when it is opened.
 void recordCases() {
     {
+        // A run's record lists the heads of the linked units of each kind in the order of linking. The run itself does
+        // not see them through `lastRunHeads`. The next run with the same engine key does, and one with another engine
+        // key does not.
         const std::string d = caseDir("LastRecordRoundTrip");
         bool ok = true;
         {
@@ -946,10 +1093,9 @@ void recordCases() {
             const auto heads2 = recordHeads(d, CachedKind::CodeUnit);
             ok = ok && heads2 == std::vector<std::string>{"main", "f", "g"} &&
                  recordHeads(d, CachedKind::DataUnit) == std::vector<std::string>{"data0"} &&
-                 c->lastRunHeads(CachedKind::CodeUnit).empty();   // the record read at open: none
+                 c->lastRunHeads(CachedKind::CodeUnit).empty();
         }
         {
-            // A second run with the same engine key reads the first run's record at open.
             auto c = openCache(d);
             ok = ok && c->lastRunHeads(CachedKind::CodeUnit) == std::vector<std::string>{"main", "f", "g"};
         }
@@ -961,6 +1107,7 @@ void recordCases() {
         result("LastRecordRoundTrip", ok, "heads not in link order, or kept under another engine key");
     }
     {
+        // `changedSettings` names the two lines that differ between the engine key and the one in the last-run record.
         const std::string d = caseDir("ChangedSettings");
         cache::EngineInputs a = baseInputs();
         a.loweringLines = "optLevel=0\n";
@@ -981,9 +1128,11 @@ void recordCases() {
         result("ChangedSettings", ok && c->changedSettings() == "optLevel, env:ECO_X", c->changedSettings());
     }
     {
+        // With a record that names 100,000 entries whose files do not exist, the reader reports the end of its reading
+        // ahead within about 10 s, and a child that opens the same cache and exits at once ends normally in less than
+        // 5 s. That the exit interrupts the reading ahead is not checked.
         const std::string d = caseDir("PrefetchStops");
         const cache::EngineKey k = processEngine();
-        // A record of 100,000 entries with no files.
         {
             auto c = openCache(d);
             c->linked(keyFor(*c, "main"), LowerReason::Demand, std::nullopt);
@@ -1006,11 +1155,18 @@ void recordCases() {
         const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         long childMs = 0;
         auto ex = runChild("prefetch-exit", d, {}, childMs);
-        ok = ok && ex.exited && ex.code == 0 && childMs < 5000;   // generous: a bound, not a timing
+        ok = ok && ex.exited && ex.code == 0 && childMs < 5000;
         result("PrefetchStops", ok, "prefetch line after " + std::to_string(ms) + " ms; child " + std::to_string(childMs) + " ms");
     }
 }
 
+/// RaceSameKey: eight caches in one process store the same entry 50 times each, while four threads look it up and two
+/// clean the directory. No lookup may return other bytes, and at the end there is at most one entry and no temporary
+/// file.
+///
+/// A hit is not required, and neither is an entry: the cleaning deletes empty entry directories, and can do so between
+/// the creation of one and the renaming of a file into it. The entry is far below the size limit and is never deleted
+/// for that.
 void raceCase() {
     const std::string d = caseDir("RaceSameKey");
     const std::string facts = "eco-unit-facts=1\n";
@@ -1050,8 +1206,10 @@ void raceCase() {
            "wrong " + std::to_string(wrong.load()) + " entries " + std::to_string(entries) + " tmp " + std::to_string(tmp));
 }
 
-// Runs `fn` on a thread and waits at most `ms` for it; false if it is still running then. The
-// thread is detached when it times out (`unblock` is then called to let it end).
+/// Runs `fn` on a thread of its own and returns whether it ended within about `ms` milliseconds.
+///
+/// If it did not, `unblock` is called to let it end. A thread that is still running about 2 s later is left behind,
+/// and then uses whatever `fn` refers to after this function has returned.
 bool finishesWithin(const std::function<void()> &fn, int ms, const std::function<void()> &unblock) {
     auto done = std::make_shared<std::atomic<bool>>(false);
     std::thread t([fn, done] {
@@ -1070,19 +1228,18 @@ bool finishesWithin(const std::function<void()> &fn, int ms, const std::function
     return ok;
 }
 
-// Opens the FIFO `p` for writing without blocking (a reader blocked in open(2) then returns).
+/// Lets a thread that is blocked in opening the FIFO `p` for reading go on, by opening it for writing for a moment.
 void unblockFifo(const std::string &p) {
     int fd = open(p.c_str(), O_WRONLY | O_NONBLOCK);
     if (fd >= 0)
         close(fd);
 }
 
-// The 13 review's findings K1, K2, K4, K7 and K11 (plans/eco-run-jit-13-warm-start-cache.md,
-// "13 review fixes").
+/// Checks the cache in situations that a plain run does not meet: odd files, changed settings and a changed directory.
 void reviewCases() {
     const std::string facts = "eco-unit-facts=2\n";
     {
-        // K1: a FIFO at an entry's path is a rejected miss at once, and is removed.
+        // A FIFO at an entry's path is a miss and is deleted, and the lookup does not block on it.
         const std::string d = caseDir("EntryFifo");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -1101,8 +1258,9 @@ void reviewCases() {
                std::string(quick ? "" : "lookup blocked on the FIFO; ") + r);
     }
     {
-        // K1: a FIFO at the last-run record's path: opening the cache (prefetch) and reading the
-        // record never block.
+        // With a FIFO at the path of the last-run record, opening the cache and asking for the record take less than
+        // about 2 s and give no heads. `lastRunHeads` waits at most 2 s for the reader, so a reader that blocks on the
+        // FIFO comes so close to the limit that this case may not notice it.
         const std::string d = caseDir("RecordFifo");
         {
             auto c = openCache(d);
@@ -1126,7 +1284,8 @@ void reviewCases() {
         result("RecordFifo", quick && empty, quick ? "heads from a FIFO" : "blocked on the FIFO");
     }
     {
-        // K4: an entry larger than this run's cap is a miss that leaves the file alone.
+        // An entry larger than this run's size limit is a miss, but its file stays and is a hit for a run with a larger
+        // limit.
         const std::string d = caseDir("EntryAboveThisRunsCap");
         UnitCacheKey k;
         std::string p;
@@ -1153,8 +1312,9 @@ void reviewCases() {
                    "; " + r);
     }
     {
-        // K2: once the keyed environment differs from the engine key's, nothing more is stored
-        // in the run (the object may have been lowered under the new values).
+        // Lowering reads the environment, so an object made after a keyed variable has changed may not be what its key
+        // says. Once a store has found such a change, the rest of the run stores no object, even after the variable has
+        // its old value again.
         const std::string d = caseDir("StoreSkippedAfterEnvironmentChange");
         unsetenv("ECO_INLINE_ALLOC");
         cache::EngineInputs in = baseInputs();
@@ -1181,8 +1341,8 @@ void reviewCases() {
                r);
     }
     {
-        // K7: a run with only hits still removes stale temporary files and the trees of other
-        // eco-run binaries.
+        // A run that only has hits and stores nothing still deletes an old temporary file and the files of a build that
+        // has not been used for a while. The writer does this here, not `evictNowForTest`.
         const std::string d = caseDir("CleanupWithoutStore");
         UnitCacheKey k;
         {
@@ -1208,8 +1368,8 @@ void reviewCases() {
                    std::to_string(exists(other)));
     }
     {
-        // K7: the cap bounds the whole directory: the entries of another binary's tree (in use,
-        // so not removed as old) count and go first when they are older.
+        // The size limit covers the entries of all builds together. The other build's stamp is recent, so its files are
+        // not deleted for their age, but its two oldest entries go because they are the oldest of all.
         const std::string d = caseDir("CapCountsEveryTree");
         auto c = openCache(d, 1u << 20);
         const std::string other = d + "/v1/bbbbbbbbbbbbbbbb";
@@ -1236,8 +1396,8 @@ void reviewCases() {
         result("CapCountsEveryTree", ok, total + " entries left");
     }
     {
-        // K11: a path swapped above <D> after the cache opened changes nothing: the store lands
-        // in the directory that was checked.
+        // After the cache's directory has been renamed and another one put in its place, the cache goes on using the
+        // directory that it opened and checked, for storing and for looking up.
         const std::string d = caseDir("DirSwappedAfterOpen");
         const std::string cdir = d + "/c", moved = d + "/c-moved";
         auto c = openCache(cdir);
@@ -1254,14 +1414,16 @@ void reviewCases() {
 }
 
 
-// ========== The program level (plans/eco-run-tiering-12-lazy-cached-startup.md, A1/A3) ==========
+// ========== Program items ==========
 
+/// Returns the program key of an input file with the content `input` under the engine key `e`.
 ProgramKey programKeyOf(const cache::EngineKey &e, const std::string &input) {
     return cache::computeProgramKey(e, contentOf(input), input.size());
 }
 
-// Stores `items` (module first) of `key` in `c` and waits until the writer is idle; returns the
-// set id.
+/// Stores the program set of `key` in `c`: the module item with the content `module`, and then `items`, which must not
+/// include the module. Waits up to about 10 s for the writer and returns the set id. Whether the items were stored is
+/// not checked.
 Digest storeSet(cache::Cache &c, const ProgramKey &key, const std::string &module,
                 const std::vector<std::pair<ProgramItem, std::string>> &items) {
     c.store(key, ProgramItem::Module, Digest{}, module);
@@ -1272,10 +1434,12 @@ Digest storeSet(cache::Cache &c, const ProgramKey &key, const std::string &modul
     return set;
 }
 
+/// Checks the program key and the storing, checking and deleting of program items.
 void programCases() {
     {
-        // The program key changes with every engine key input, the input's digest and length and
-        // every item version, and not with a run-only variable (A1).
+        // ProgramKeyComponents: the text of the program key has the expected form. The digest changes with each of the
+        // inputs of the engine key below, with the digest and the length of the input file and with the version of
+        // each item, and does not change with three run-only variables.
         const cache::EngineKey e = keyOf(baseInputs());
         const ProgramKey base = programKeyOf(e, "module {}");
         bool ok = base.text.find("eco-run-program-key=1\nengine=" + e.hex() + "\ninput=") == 0 &&
@@ -1331,7 +1495,8 @@ void programCases() {
         result("ProgramKeyComponents", ok, why);
     }
     {
-        // Every item round-trips: the module gives the set id, the others are found under it.
+        // An item of every kind is stored and read back, the module first, since its bytes give the set id that the
+        // others need. `load` refuses to read the module, and program items are counted and stored apart from entries.
         const std::string d = caseDir("ProgramItemRoundTrip");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -1360,8 +1525,8 @@ void programCases() {
         result("ProgramItemRoundTrip", ok, r);
     }
     {
-        // A flipped payload or header byte, a truncated file, another kind and another set id:
-        // each a miss that removes the file.
+        // A module or plan that is damaged, of another kind or of another set is a miss and is deleted. The good files
+        // are hits again once they are put back, and `loadFailed` then deletes the plan alone.
         const std::string d = caseDir("ProgramItemCorrupt");
         auto c = openCache(d);
         const ProgramKey key = programKeyOf(processEngine(), "corrupt");
@@ -1372,6 +1537,8 @@ void programCases() {
         const std::string goodModule = readAll(mp), goodPlan = readAll(pp);
         bool ok = !goodModule.empty() && !goodPlan.empty();
         std::string why;
+        // Puts `bytes` at `path`, reads the item and records an error under `name` if it was a hit or the file is
+        // still there. `isModule` chooses the module or the plan, and `asSet` is the set id to ask for the plan with.
         auto check = [&](const std::string &name, const std::string &path, const std::string &bytes, bool isModule,
                          const Digest &asSet) {
             writeAllTo(path, bytes);
@@ -1391,28 +1558,26 @@ void programCases() {
         flip = goodPlan;
         flip[goodPlan.size() - 2] ^= 1;   // in the trailer
         check("plan trailer", pp, flip, false, set);
-        // The plan's file under the module's name: another kind.
         check("module of another kind", mp, goodPlan, true, set);
         check("plan of another set", pp, goodPlan, false, cache::programSetId("other"));
-        // Rewritten good files hit again.
         writeAllTo(mp, goodModule);
         writeAllTo(pp, goodPlan);
         auto m = c->loadModule(key);
         ok = ok && m && c->load(key, ProgramItem::Plan, m->setId);
-        // loadFailed removes the file the load checked.
         c->loadFailed(key, ProgramItem::Plan, "decode");
         ok = ok && !exists(pp) && exists(mp);
         result("ProgramItemCorrupt", ok, why);
     }
     {
-        // A module of set X and a plan of set Y (two writers of one key): the plan is missed.
+        // Two runs that store the same program at once can leave the module of one and the plan of the other. The
+        // module is then a hit, and the plan is a miss and is deleted.
         const std::string d = caseDir("ProgramSetMixed");
         auto c = openCache(d);
         const ProgramKey key = programKeyOf(processEngine(), "mixed");
         storeSet(*c, key, bytesOf(1000, 1), {{ProgramItem::Plan, bytesOf(50, 1)}});
         const std::string planX = readAll(c->programItemPath(key, ProgramItem::Plan));
         storeSet(*c, key, bytesOf(1000, 2), {{ProgramItem::Plan, bytesOf(50, 2)}});
-        writeAllTo(c->programItemPath(key, ProgramItem::Plan), planX);   // plan of set X, module of Y
+        writeAllTo(c->programItemPath(key, ProgramItem::Plan), planX);   // the first plan beside the second module
         auto m = c->loadModule(key);
         const bool planHit = m && c->load(key, ProgramItem::Plan, m->setId);
         result("ProgramSetMixed",
@@ -1421,9 +1586,8 @@ void programCases() {
                "the plan of another set was used or kept");
     }
     {
-        // As K1 and K11: a symlink, a FIFO and a file writable by others at an item's path are
-        // rejected misses at once (never followed, never blocking) and removed; the link's
-        // target stays.
+        // A symbolic link in place of the module, and a FIFO or a file that others can write to in place of the plan,
+        // are misses and are deleted. The link's target stays, and the FIFO does not block the reader.
         const std::string d = caseDir("ProgramSymlinkFifoForeign");
         auto c = openCache(d);
         const ProgramKey key = programKeyOf(processEngine(), "links");
@@ -1458,8 +1622,8 @@ void programCases() {
         result("ProgramSymlinkFifoForeign", ok, why);
     }
     {
-        // Five sets: the least recently used directory goes, a set this run used never does, and
-        // unit entries are untouched.
+        // Of five sets, the cleaning keeps the oldest, because this run has loaded it, and deletes the next oldest.
+        // An entry in the same directory stays.
         const std::string d = caseDir("ProgramEviction");
         std::vector<ProgramKey> keys;
         std::string unitPath;
@@ -1473,18 +1637,19 @@ void programCases() {
             putEntry(*c, k, bytesOf(100, 1), "eco-unit-facts=2\n");
             unitPath = c->entryPath(k.digest);
         }
+        // Makes the set `i` look as if it was last used `secondsAgo` seconds ago.
         auto age = [&](cache::Cache &c, int i, int64_t secondsAgo) {
             for (ProgramItem item : {ProgramItem::Module, ProgramItem::Plan})
                 setMtime(c.programItemPath(keys[i], item), secondsAgo);
             const std::string m = c.programItemPath(keys[i], ProgramItem::Module);
             setMtime(m.substr(0, m.find_last_of('/')), secondsAgo);
         };
+        // Returns the path of the directory of the set `i`.
         auto setDir = [&](cache::Cache &c, int i) {
             const std::string m = c.programItemPath(keys[i], ProgramItem::Module);
             return m.substr(0, m.find_last_of('/'));
         };
         auto c = openCache(d);
-        // set0 is the oldest but used in this run; set1 the next oldest.
         const bool loaded = c->loadModule(keys[0]).has_value();
         for (int i = 0; i < 5; ++i)
             age(*c, i, 5000 - i * 100);
@@ -1492,7 +1657,8 @@ void programCases() {
         bool ok = loaded && exists(setDir(*c, 0)) && !exists(setDir(*c, 1)) && exists(setDir(*c, 2)) &&
                   exists(setDir(*c, 3)) && exists(setDir(*c, 4)) && exists(unitPath) &&
                   c->counters().programEvicted == 1;
-        // A stored set counts as used too, and a further run keeps four.
+        // A run that stores a set keeps it together with the three newest others. The oldest set, which the first
+        // cleaning kept because its run had loaded it, goes now.
         auto c2 = openCache(d);
         const ProgramKey fresh = programKeyOf(processEngine(), "fresh");
         storeSet(*c2, fresh, bytesOf(100, 9), {});
@@ -1505,7 +1671,8 @@ void programCases() {
         result("ProgramEviction", ok, "sets left " + std::to_string(left));
     }
     {
-        // K2: once the keyed environment differs from the engine key's, no item is stored.
+        // Once a store has found that a keyed variable changed, no more items are stored, even after the variable has
+        // its old value again.
         const std::string d = caseDir("ProgramStoreAfterEnvChange");
         unsetenv("ECO_INLINE_ALLOC");
         auto c = openCache(d);
@@ -1523,7 +1690,8 @@ void programCases() {
                "an item was stored after the environment changed");
     }
     {
-        // ECO_RUN_CACHE_PROGRAM=0 turns the program level off, the unit level staying on.
+        // ProgramOffSwitch: with `ECO_RUN_CACHE_PROGRAM=0`, `resolveConfig` turns the program items off and leaves the
+        // cache on. With `1`, or without the variable, they are on.
         unsetenv("ECO_RUN_CACHE");
         setenv("ECO_RUN_CACHE_PROGRAM", "0", 1);
         cache::Config off = cache::resolveConfig("/tmp/x", false);
@@ -1536,6 +1704,8 @@ void programCases() {
     }
 }
 
+/// ConfigSwitches: `resolveConfig` turns the cache off, with a reason, for each of three causes, makes a relative
+/// directory absolute, and reads the size limit. A size limit that it cannot use gives the default and a warning.
 void configCase() {
     bool ok = true;
     std::string why;
@@ -1551,6 +1721,7 @@ void configCase() {
     ok = ok && !c.enabled && c.offReason == "no --cache-dir";
     c = cache::resolveConfig("rel/dir", false);
     ok = ok && c.enabled && !c.dir.empty() && c.dir[0] == '/';
+    // A value of `ECO_RUN_CACHE_MAX_SIZE`, the limit in bytes that it must give, and whether there must be a warning.
     struct Row {
         const char *v;
         uint64_t bytes;
@@ -1568,14 +1739,120 @@ void configCase() {
     result("ConfigSwitches", ok, why);
 }
 
+/// Checks the storing, checking and deleting of parts, the results for single fragments of a program.
+void partCases() {
+    using eco::jit::CachedKind;
+    const CachedKind kinds[] = {CachedKind::PartSymbols, CachedKind::PartFacts, CachedKind::PartLowered};
+    {
+        // Each kind gives back what was stored under it, in the same run and in the next, and nothing for another kind,
+        // another content or another engine key. An empty part is declined.
+        const std::string d = caseDir("PartRoundTrip");
+        bool ok = true;
+        {
+            auto c = openCache(d);
+            for (unsigned i = 0; i < 3; ++i)
+                c->storePart(kinds[i], contentOf("a"), bytesOf(100 + i, (char)i));
+            c->storePart(kinds[0], contentOf("empty"), "");
+            c->waitIdleForTest(10000);
+            ok = c->counters().partStored == 3 && c->counters().storeSkipped == 1;
+        }
+        auto c = openCache(d);
+        for (unsigned i = 0; i < 3; ++i) {
+            auto b = c->loadPart(kinds[i], contentOf("a"));
+            ok = ok && b && b->getBuffer() == bytesOf(100 + i, (char)i);
+        }
+        ok = ok && !c->loadPart(kinds[0], contentOf("b")) && !c->loadPart(kinds[0], contentOf("empty")) &&
+             c->counters().partHits == 3 && c->counters().partMisses == 2 && c->counters().hits == 0 &&
+             c->counters().programHits == 0;
+        cache::EngineInputs in = baseInputs();
+        in.cpu = "another";
+        const cache::EngineKey other = keyOf(in);
+        ok = ok && !openCache(d, 1ull << 30, &other)->loadPart(kinds[0], contentOf("a"));
+        result("PartRoundTrip", ok);
+    }
+    {
+        // A part that is damaged, cut off, of another kind or of another content is a miss and is deleted.
+        const std::string d = caseDir("PartCorrupt");
+        auto c = openCache(d);
+        c->storePart(kinds[2], contentOf("a"), bytesOf(5000, 1));
+        c->storePart(kinds[2], contentOf("b"), bytesOf(5000, 1));
+        c->storePart(kinds[1], contentOf("a"), bytesOf(5000, 1));
+        c->waitIdleForTest(10000);
+        const std::string path = c->partPath(kinds[2], contentOf("a"));
+        const std::string good = readAll(path);
+        bool ok = !good.empty();
+        std::string why;
+        auto check = [&](const std::string &name, const std::string &bytes) {
+            writeAllTo(path, bytes);
+            const bool hit = (bool)c->loadPart(kinds[2], contentOf("a"));
+            if (hit || exists(path)) {
+                ok = false;
+                why += name + (hit ? " hit; " : " kept; ");
+            }
+        };
+        for (size_t at : {size_t(3), size_t(20), size_t(200), good.size() - 1}) {
+            std::string flip = good;
+            flip[at] ^= 1;
+            check("byte " + std::to_string(at), flip);
+        }
+        check("cut off", good.substr(0, good.size() - 1));
+        check("another content", readAll(c->partPath(kinds[2], contentOf("b"))));
+        check("another kind", readAll(c->partPath(kinds[1], contentOf("a"))));
+        writeAllTo(path, good);
+        ok = ok && c->loadPart(kinds[2], contentOf("a"));
+        result("PartCorrupt", ok, why);
+    }
+    {
+        // Over the limit, the oldest parts go first, those that this run has used stay, and entries are not touched.
+        const std::string d = caseDir("PartEviction");
+        std::string unitPath;
+        {
+            auto c = openCache(d);
+            for (int i = 0; i < 6; ++i)
+                c->storePart(kinds[2], contentOf("p" + std::to_string(i)), bytesOf(200000, (char)i));
+            UnitCacheKey k = keyFor(*c, "unit");
+            putEntry(*c, k, bytesOf(100, 1), "eco-unit-facts=2\n");
+            unitPath = c->entryPath(k.digest);
+            c->waitIdleForTest(10000);
+        }
+        cache::Config cfg;
+        cfg.enabled = true;
+        cfg.dir = d;
+        cfg.partsMaxBytes = 900000;
+        std::string why;
+        auto c = cache::Cache::open(cfg, processEngine(), "00112233445566778899aabbccddeeff00112233", "prog", why);
+        bool ok = c != nullptr;
+        if (ok) {
+            for (int i = 0; i < 6; ++i)
+                setMtime(c->partPath(kinds[2], contentOf("p" + std::to_string(i))), 5000 - i * 100);
+            ok = (bool)c->loadPart(kinds[2], contentOf("p0"));
+            c->evictNowForTest();
+            for (int i = 0; i < 6; ++i) {
+                const bool kept = exists(c->partPath(kinds[2], contentOf("p" + std::to_string(i))));
+                why += kept ? "1" : "0";
+            }
+            // About 0.8 of 1.2 million bytes may stay: the one in use and the newest three.
+            ok = ok && why == "100111" && exists(unitPath) && c->counters().partEvicted == 2;
+            // This run may hand over no more than the limit.
+            const uint64_t before = c->counters().storeSkipped;
+            c->storePart(kinds[2], contentOf("big"), bytesOf(900001, 1));
+            ok = ok && c->counters().storeSkipped == before + 1;
+        }
+        result("PartEviction", ok, "kept " + why);
+    }
+}
+
+
 } // namespace
 
-// The hot kind (plans/eco-run-tiering-07-cache.md): tier-1 objects are entries of their own kind,
-// with a key of their own, stored and found like any other, and named `hot` and `tier` in the
-// report and the last-run record. Code and data keys are the ones written before the kind existed.
+/// Checks entries for tier-1 objects. They have a kind and a key of their own, so that a unit's tier-0 and tier-1
+/// objects are never taken for each other. Their kind is called `hot` in the report and the last-run record, and the
+/// reason for looking one up is called `tier`.
 void hotCases() {
     const std::string facts = "eco-unit-facts=1\nbodies=0\n";
     {
+        // HotKindHeader: a header with the kind `HotUnit` can be decoded, and the numbers on either side of the kinds
+        // of unit objects, 0 and 4, are refused because of the kind.
         bool ok = true;
         std::string why;
         const std::string o = bytesOf(300, 1), f = bytesOf(20, 2);
@@ -1605,20 +1882,23 @@ void hotCases() {
         result("HotKindHeader", ok, why);
     }
     {
+        // HotKindKeys: the three kinds give three entry keys for the same unit.
         const cache::EngineKey e = keyOf(baseInputs());
         const Digest c = contentOf("unit module text");
         const std::string lines = "moduleName=eco-unit-f\nowned=f\n";
         const std::string code = cache::toHex(cache::entryKey(e, CachedKind::CodeUnit, c, lines));
         const std::string data = cache::toHex(cache::entryKey(e, CachedKind::DataUnit, c, lines));
         const std::string hot = cache::toHex(cache::entryKey(e, CachedKind::HotUnit, c, lines));
-        // Golden: the tier-0 keys of this engine, content and request, as computed before the
-        // hot kind existed. A change here invalidates every stored tier-0 entry.
+        // The two digests written out here are the keys for `baseInputs`. If the texts of the keys change, these change
+        // too, and every tier-0 entry that users have stored is no longer found.
         const bool ok = hot != code && hot != data && code != data &&
                         code == "c86f8ac12386ea33c19185b4492adcb44ae46962fee83eed7b8633d2caf479d6" &&
                         data == "87bb5f323092f44494f1c69413da070a6d5ef702cf1a20735f1174453572360a";
         result("HotKindKeys", ok, "code " + code + " data " + data + " hot " + hot);
     }
     {
+        // A tier-0 entry under the key of a tier-1 object is a miss because of its kind, is reported so, and is
+        // deleted.
         const std::string d = caseDir("HotKindMismatch");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -1635,6 +1915,8 @@ void hotCases() {
         result("HotKindMismatch", ok, r);
     }
     {
+        // A tier-1 object is stored and found again, and the tier-0 key of the same unit still finds nothing. The hit
+        // is counted as a tier hit, and the report has the lines for linking, storing and finding it.
         const std::string d = caseDir("HotStoreAndHit");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -1649,7 +1931,7 @@ void hotCases() {
         c->waitIdleForTest(5000);
         auto hit = c->lookup(k);
         ok = ok && hit && hit->object->getBuffer() == object && hit->facts == facts;
-        ok = ok && !c->lookup(code);   // the tier-0 key of the same unit finds nothing
+        ok = ok && !c->lookup(code);
         c->linked(k, LowerReason::TierUp, std::nullopt);
         c->waitIdleForTest(5000);
         const cache::Counters n = c->counters();
@@ -1662,7 +1944,9 @@ void hotCases() {
         result("HotStoreAndHit", ok, r);
     }
     {
-        // The tiering variables are run-only: they change which units tier, never an object.
+        // EngineKeyTierUnchanged: these tiering variables do not change the engine key. Some of them change what a
+        // tier-0 object holds, such as whether it counts its calls, but that shows in the entry key, which is not
+        // checked here.
         cache::EngineInputs a = baseInputs();
         cache::EngineInputs b = a;
         b.environment.push_back("ECO_RUN_TIER=on");
@@ -1672,7 +1956,7 @@ void hotCases() {
         c.environment.push_back("ECO_RUN_TIER_TEST_SYNC=1");
         c.environment.push_back("ECO_RUN_TIER_TEST_DETECT=sample");
         bool ok = keyOf(a).digest == keyOf(b).digest && keyOf(a).digest == keyOf(c).digest;
-        // The base level is keyed: a run that tiers from -O0 and one at -O2 share no entry.
+        // The optimisation level of tier 0 is part of it.
         cache::EngineInputs o0 = a, o2 = a;
         o0.loweringLines = "optLevel=0\nflavour=Jit\n";
         o2.loweringLines = "optLevel=2\nflavour=Jit\n";
@@ -1680,9 +1964,8 @@ void hotCases() {
         result("EngineKeyTierUnchanged", ok, "a tiering variable is keyed, or the base level is not");
     }
     {
-        // The product loop-swap switch is keyed (user ruling U13, CGEN_110): it decides whether
-        // tier-0 objects carry lazy swap sites, so its values never share an entry, although its
-        // name starts with the run-only prefix ECO_RUN_.
+        // EngineKeyTierSwapKeyed: `ECO_RUN_TIER_SWAP` decides whether tier-0 objects hold the places at which a running
+        // loop can move to a tier-1 body, so it is keyed, although other names that start with `ECO_RUN_` are not.
         cache::EngineInputs a = baseInputs();
         cache::EngineInputs off = a, lazy = a;
         off.environment.push_back("ECO_RUN_TIER_SWAP=off");
@@ -1693,6 +1976,8 @@ void hotCases() {
         result("EngineKeyTierSwapKeyed", ok, "ECO_RUN_TIER_SWAP is not keyed");
     }
     {
+        // The tier-0 and the tier-1 object of one unit both appear in the last-run record, each under its kind, and
+        // the next run finds both heads.
         const std::string d = caseDir("HotRecordLines");
         bool ok = true;
         const cache::EngineKey e = processEngine();
@@ -1712,7 +1997,7 @@ void hotCases() {
                 record = readAll(d + "/v1/last/" + f);
             ok = ok && record.find("\nhot " + cache::toHex(hot.digest) + " f\n") != std::string::npos;
         }
-        // A second open reads the record with its hot line, and prefetches both entries.
+        // That the reader has read ahead is checked, but not which files.
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
         auto c2 = openCache(d, 1ull << 30, &e);
@@ -1724,9 +2009,11 @@ void hotCases() {
     }
 }
 
-// The run profile in the cache (jit-runtime-opt 02, Design 3-6; JITC_007).
+/// Checks how the cache reads, writes, names and deletes run profiles, and that the reader reads the old record and
+/// profile before the writer replaces them.
 void runProfileCacheCases() {
     namespace rp = eco::run::cache;
+    // Returns the paths of the run profiles in the cache directory `d`.
     auto profFiles = [](const std::string &d) {
         std::vector<std::string> out;
         for (const std::string &f : listDir(d + "/v1/last"))
@@ -1735,9 +2022,9 @@ void runProfileCacheCases() {
         return out;
     };
     {
-        // The reader is asynchronous: while it is held, runProfile() is null, noteProfile and
-        // lastRunHeads (bounded) do not block for long, and neither file is written; once it is
-        // released everything proceeds.
+        // While the reader is held, `runProfile` returns null, `linked` and `noteProfile` together take less than
+        // 100 ms, and 1.5 s later neither the last-run record nor the run profile has been written. After the reader is
+        // released, both are.
         const std::string d = caseDir("ProfileReaderAsync");
         std::atomic<bool> release{false};
         rp::Cache::setTestReaderHold([&] {
@@ -1764,7 +2051,8 @@ void runProfileCacheCases() {
         result("ProfileReaderAsync", ok, why + "note " + std::to_string(noteMs) + " ms");
     }
     {
-        // Record read at open: the second run's own links never show in its lastRunHeads.
+        // `lastRunHeads` gives the record that the run found at its start, also after the run has linked a unit of its
+        // own. The case waits up to about 3 s for the new record, but does not check that it was written.
         const std::string d = caseDir("RecordReadAtOpen");
         {
             auto c = openCache(d);
@@ -1782,8 +2070,9 @@ void runProfileCacheCases() {
                h.empty() ? "none" : h.back());
     }
     {
-        // Two runs merge: the second read the first's file, wrote runs=2; `off` neither reads nor
-        // writes; `record` reads (the base of the merge).
+        // The profile of a second run is merged with that of the first. A run between them with the mode `Off` gets no
+        // profile and adds nothing to the file. `seen` and `hot` have one bit for each of the last `kProfileWindowRuns`
+        // runs that wrote the section, the latest being the lowest.
         const std::string d = caseDir("ProfileTwoRuns");
         const std::string report = d + "/report.tsv";
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
@@ -1819,10 +2108,10 @@ void runProfileCacheCases() {
                 why += r.head + ":" + std::to_string(r.seen) + "/" + std::to_string(r.hot) + " ";
                 if (r.head == "a")
                     ok = ok && r.seen == 3 && r.hot == 3;
-                else if (r.head == "b")   // seen this run, hot in the first
+                else if (r.head == "b")   // hot only in the first run
                     ok = ok && r.seen == 3 && r.hot == 2;
                 else
-                    ok = false;   // "z" came from the `off` run
+                    ok = false;   // "z" is from the run with the mode `Off`
             }
         } else {
             ok = false;
@@ -1833,8 +2122,9 @@ void runProfileCacheCases() {
         result("ProfileTwoRuns", ok, why);
     }
     {
-        // Refused files: corrupt, not private, a FIFO; each is "no profile" (a reason in the
-        // report), the run goes on and the next write replaces it.
+        // A run profile that is corrupt, that others can write to, or that is a FIFO is not used, and `ignored` holds a
+        // reason. The report must have a `runprof-ignored` line for at least one of them. Whether a later write
+        // replaces a refused file is not tested.
         const std::string d = caseDir("ProfileRefusedFile");
         std::string path;
         {
@@ -1848,6 +2138,8 @@ void runProfileCacheCases() {
         setenv("ECO_RUN_CACHE_REPORT", report.c_str(), 1);
         bool ok = !good.empty();
         std::string why;
+        // Opens a cache and returns whether its reader finished within about 3 s with no profile and a reason. `name`
+        // is for the message.
         auto readsNothing = [&](const char *name) {
             auto c = openProfCache(d);
             std::shared_ptr<const rp::RunProfileRead> r;
@@ -1875,7 +2167,8 @@ void runProfileCacheCases() {
         result("ProfileRefusedFile", ok, why + readAll(report).substr(0, 300));
     }
     {
-        // At exit a snapshot not yet written is dropped; nothing waits.
+        // A process that exits with a snapshot still to be written ends in less than 5 s, although its reader is held
+        // for 10 s, counts the snapshot as dropped and leaves no profile.
         const std::string d = caseDir("ProfileExitDrops");
         long ms = 0;
         auto ex = runChild("runprof-exit", d, {}, ms);
@@ -1883,8 +2176,8 @@ void runProfileCacheCases() {
                "code " + std::to_string(ex.code) + ", " + std::to_string(ms) + " ms");
     }
     {
-        // The profile id includes the input's canonical path: two inputs, two files; no input:
-        // the record's id.
+        // Two input files have different profiles, and two spellings of one path have the same. Without an input file
+        // the name is a digest of the current directory and the program's name, as for the last-run record.
         const std::string d = caseDir("ProfileIdInput");
         mkdir((d + "/a").c_str(), 0700);
         mkdir((d + "/b").c_str(), 0700);
@@ -1913,7 +2206,8 @@ void runProfileCacheCases() {
                pa + " " + pa2 + " " + pb + " " + pn);
     }
     {
-        // Clean-up: .prof files older than 30 days go, then all but the 32 newest.
+        // Of 40 run profiles, the one that is 31 days old is deleted, and then all but `kProfileFilesMax` of the rest.
+        // The newest is among those kept.
         const std::string d = caseDir("ProfileCleanup");
         auto c = openProfCache(d);
         const std::string last = d + "/v1/last/";
@@ -1933,6 +2227,8 @@ void runProfileCacheCases() {
     }
 }
 
+/// Runs all the cases, or in a child process the part of a case that the arguments name. The report is turned off at
+/// first, so that only the cases that ask for one write to it.
 int main(int argc, char **argv) {
     if (argc == 4 && std::strcmp(argv[1], "--child") == 0)
         return childMain(argv[2], argv[3]);
@@ -1953,6 +2249,7 @@ int main(int argc, char **argv) {
     configCase();
     hotCases();
     programCases();
+    partCases();
     runProfileCacheCases();
     runProfileLibraryCases(result);
     std::printf("%d passed, %d failed\n", passed, failed);

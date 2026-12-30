@@ -4,44 +4,48 @@ module Compiler.LocalOpt.Typed.Module exposing
     )
 
 {-| Builds the typed local graph of one module, the form in which a module's
-code goes on to monomorphization and native code generation.
+code goes on to monomorphization, for native and JVM output.
 
-A local graph (`TOpt.LocalGraph`) is a table of nodes keyed by global name,
-together with the module's `main`, a count of how often each record field name
-is used, and the type annotations of its top-level names. Definition and port
-nodes, and every expression, carry a meta: a canonical type (`tipe`) and, where
-one is known, the type checker's solver variable for it (`tvar`).
+A local graph (`TOpt.LocalGraph`) is a table of nodes keyed by global,
+together with the module's `main`, if it has one, the type annotations of its
+top-level names, and the scheme roots of its definitions. Its record field
+counts and `typeIds` are left empty here. An expression, a port node and the
+node of a definition outside a recursive group carry a meta: a canonical type
+(`tipe`) and, where one is known, the type checker's solver variable for it
+(`tvar`).
 
 `optimizeTyped` fills the graph from a type-checked module, one kind of
 declaration at a time:
 
-  - A record type alias whose record is closed becomes a function definition
-    that builds the record. Other aliases add nothing.
-  - Each constructor of a custom type becomes a `Ctor`, `Box` or `Enum` node,
-    as the type's constructor options say, holding the constructor's function
-    type.
+  - A type alias declared as a record without an extension becomes a `Define`
+    whose function builds the record. Any other alias adds nothing.
+  - A constructor of a custom type becomes a `Ctor`, `Box` or `Enum` node, as
+    the type's constructor options say, holding the constructor's type.
   - An effect manager adds a `Manager` node named `$fx$`, and `Link` nodes to
     it named `command`, `subscription` or both.
-  - A port becomes a `PortIncoming` or `PortOutgoing` node holding only its
-    type: native ports carry Elm values, with no encoder or decoder.
-  - An ordinary top-level definition becomes a `TrackedDefine`. A recursive
-    group becomes one `Cycle` node under a combined name, plus a `Link` to it
-    under each member's own name.
+  - A port becomes a `PortIncoming` or `PortOutgoing` node holding its type and
+    no encoder or decoder.
+  - A definition outside a recursive group becomes a `TrackedDefine`. A
+    recursive group becomes one `Cycle` node, plus a `Link` to it under each
+    member's own name.
 
-Constructors and record alias constructors have no annotation from the type
-checker, so one is built for each and added to the graph's `annotations`.
+An annotation for each constructor, and for each record alias that got a node,
+is built here and added to the graph's `annotations`.
 
-The node's `tipe` is the definition's annotation, its generic type rather than
-any instance. A value's `tvar` is its body's solver variable; a function's is
-the solver variable of its whole type, taken from the `annotationVars`
-argument, and the body's when the function has none there.
+The `tipe` of a `TrackedDefine` is the definition's annotation, its generic type
+rather than any instance. A value's `tvar` is its body's solver variable; a
+function's is its entry in the `annotationVars` argument, or the body's when it
+has none there.
 
-`main` is checked here: it must be a `VirtualDom.Node` or a `Platform.Program`
-whose flags native code can carry (`Effects.checkPayload Effects.NativePorts`).
-A `Node` main is recorded as static, and a `Program` as dynamic with its message
-and flags types.
+`main` is checked here. With its aliases expanded, its type must be a
+`VirtualDom.Node`, recorded as static, or a `Platform.Program`, recorded as
+dynamic with its message and flags types. The flags must pass
+`Effects.checkPayload Effects.NativePorts`, except that eco/system's
+`System.Environment` is accepted without that check. `main` may not be in a
+recursive group.
 
-Once every node is built, lambda boundaries are normalized as
+Expression bodies are lowered by `Compiler.LocalOpt.Typed.Expression`. Once the
+nodes are built, lambda boundaries are normalized as
 `Compiler.LocalOpt.Typed.NormalizeLambdaBoundaries` describes.
 
 A missing annotation for a definition or port is treated as impossible and
@@ -118,7 +122,7 @@ type alias MResult i w a =
     ReportingResult.RResult i w E.Error a
 
 
-{-| The type annotation of each top-level name of a module, keyed by name.
+{-| The type annotations of a module's top-level values, keyed by name.
 
 Inferred types are included alongside written ones: an annotation here does not
 mean the source had one.
@@ -132,15 +136,17 @@ type alias Annotations =
 docstring describes, or fails with the module's errors.
 
 `annotations` must hold an annotation for every top-level definition and port;
-it becomes the graph's `annotations`, with constructor and record alias
-constructor annotations added. `exprTypes` and `exprVars` give the type and
-solver variable of each expression. `kernelEnv` gives the types of kernel
-functions. `annotationVars` gives the solver variable of each top-level
-function's type. `allSchemeRoots` is stored in the graph unchanged.
+it becomes the graph's `annotations`, with those of constructors and record
+alias constructors added. `exprTypes` and `exprVars` give the type and solver
+variable of expressions and patterns by node id. `annotationVars` gives the
+solver variable of a definition's type, and is read for functions.
+`allSchemeRoots` is stored in the graph unchanged. `kernelEnv` is passed along
+but not read.
 
 Fails with `BadCycle` when `main` is in a recursive group, `BadType` when
-`main` has a type it cannot be, and `BadFlags` when a program's flags are of a
-type native code cannot carry.
+`main` is neither a `VirtualDom.Node` nor a `Platform.Program`, and `BadFlags`
+when a program's flags, other than `System.Environment`, do not pass
+`Effects.checkPayload Effects.NativePorts`.
 
 -}
 optimizeTyped : Annotations -> ExprTypes -> ExprVars -> KernelTypes.KernelTypeEnv -> Dict Name.Name Vars.Variable -> SolverRoots.AllSchemeRoots -> TCan.Module -> MResult i w (TOpt.LocalGraph Name)
@@ -193,9 +199,9 @@ addUnion home typeName (Can.Union unionData) nodesAndAnn =
 {-| Returns the node table and annotations with one constructor added.
 
 Its type is a function from the constructor's arguments to the custom type
-applied to its type variables, and its annotation quantifies over those
-variables. The node is a `Ctor`, a `Box` or an `Enum` as the type's
-constructor options say.
+applied to its type variables, or that type itself when there are no arguments,
+and its annotation quantifies over those variables. The node is a `Ctor`, a
+`Box` or an `Enum` as the type's constructor options say.
 
 -}
 addCtorNode : ModuleName.Canonical -> Name.Name -> Can.UnionData -> Can.Ctor -> ( TypedNodes, TOpt.Annotations Name ) -> ( TypedNodes, TOpt.Annotations Name )
@@ -243,15 +249,16 @@ addCtorNode home typeName unionData (Can.Ctor c) ( nodes, ann ) =
 
 
 {-| Returns the graph with a constructor added for every alias in `aliases`
-that names a closed record.
+that is declared as a record without an extension.
 -}
 addAliases : ModuleName.Canonical -> Dict Name.Name Can.Alias -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name
 addAliases home aliases graph =
     Dict.foldr (addAlias home) graph aliases
 
 
-{-| Returns the graph with a constructor added for one alias, if the alias names
-a closed record, and unchanged otherwise.
+{-| Returns the graph with a constructor added for one alias, if the alias is
+declared as a record without an extension, and unchanged otherwise. An alias of
+another record alias adds nothing.
 
 The constructor is a `Define` of a function taking one argument per field, in
 the order `Can.fieldsToList` gives, and returning the record. It is given an
@@ -507,10 +514,9 @@ when the definition is `main`.
 `VirtualDom.Node` of one argument or a `Platform.Program`. A program whose
 flags are eco/system's `Environment`, as `EcoEnvironment.isEnvironmentFlags`
 decides, has its flags built by `System.environmentInit`, which is added to
-the dependencies of `main`'s node, with no check of the flags type. Any other
-program's flags are given by the host as a value of their type, which must
-pass `Effects.checkPayload Effects.NativePorts`; whether the runtime can really
-build that type is checked after monomorphization
+the dependencies of `main`'s node, with no check of the flags type. The flags of
+any other program must pass `Effects.checkPayload Effects.NativePorts`; whether
+the runtime can really build that type is checked after monomorphization
 (`Compiler.Monomorphize.PortTypes`). The graph's `main` is set.
 
 -}
@@ -539,8 +545,6 @@ addDefHelp region annotations exprTypes exprVars kernelEnv annotationVars home n
 
             Can.TType hm nm [ flags, _, message ] ->
                 if hm == ModuleName.platform && nm == Name.program && EcoEnvironment.isEnvironmentFlags tipe then
-                    -- The runtime builds the Environment with System.environmentInit,
-                    -- so the host gives no flags and no payload check applies.
                     Names.registerGlobal A.zero
                         EcoEnvironment.systemHome
                         EcoEnvironment.environmentInitName
@@ -567,13 +571,13 @@ addDefHelp region annotations exprTypes exprVars kernelEnv annotationVars home n
 
 
 {-| Returns the graph with a `TrackedDefine` node added for one top-level
-definition, depending on the globals its body uses and on `mainDeps`.
+definition. Its dependencies are those registered while its body was lowered,
+together with `mainDeps`.
 
-A definition with arguments becomes a `TrackedFunction`. An argument pattern
-other than a variable or alias is bound to a generated name, an alias pattern to
-its alias name, and the body is wrapped in a `Destruct`
-for each variable the pattern binds; every such variable is in scope, with its
-type, while the body is optimized.
+A definition with arguments becomes a `TrackedFunction`, whose argument names
+and destructors come from `Expr.destructArgs`. The body is wrapped in a
+`Destruct` for each destructor, and is lowered with the arguments and the names
+the destructors bind in scope.
 
 The node's type is the definition's annotation, and its solver variable is as
 the module docstring describes. A definition with no annotation crashes the
@@ -670,12 +674,12 @@ type State
 
 
 {-| Returns the graph with a recursive group added: one `Cycle` node holding
-every member, under a name combined from the members' names, and a `Link` to it
-under each member's own name.
+every member, under the name `Name.fromManyNames` makes for the group, and a
+`Link` to it under each member's own name.
 
-Only the members with no arguments are in the cycle set given to the
-optimizer, so only references to them are treated as references into the
-cycle.
+Only the members with no arguments are in the cycle set given to
+`Compiler.LocalOpt.Typed.Expression`, so inside the group a reference to one of
+them is a `VarCycle`.
 
 -}
 addRecDefs : ModuleName.Canonical -> Annotations -> ExprTypes -> ExprVars -> KernelTypes.KernelTypeEnv -> Dict Name.Name Vars.Variable -> List TCan.Def -> TOpt.LocalGraph Name -> TOpt.LocalGraph Name

@@ -1,17 +1,17 @@
 module BytesDecodeInlinedFusionTest exposing (main)
 
-{-| Decoders that reach bytes fusion already inlined fuse. The inliner's whitelist holds the
-`Bytes.Decode` functions, so `unsignedInt16 BE` arrives as `Decoder (read_u16 (BE == LE))`,
-`bytes n` as `Decoder (read_bytes n)`, and `andThen` / `map` as the `Decoder` constructor around
-their closures. `Reify.reifyKernelRead` and `Reify.reifyInlinedCombinator` read those forms; before
-them only the argument-free primitives (`unsignedInt8`) fused.
+{-| Decoders built from `Bytes.Decode` functions are fused into direct reads of the buffer, although
+the inliner has already replaced those functions by their bodies. A decoder whose inlined form was
+not recognised would still give the right result, but through the slower kernel path.
 
-`lengthOf` maps a kernel function (`String.length`, whose `Int` result is unboxed) over a fused
-read: the reifier gives the kernel reference the application's specialized type, so the result is
-not stored as a pointer.
+The CHECK-MLIR lines assert that a big-endian `u16`, a little-endian `f32`, an extraction of bytes
+and a UTF-8 decode appear as fused operations. The other CHECK lines give the results.
 
-`computed` takes its length from an expression of the `andThen` parameter, which the fused decoder
-cannot compile, so it stays on the kernel path; its result must be the same either way.
+Two of the decoders are special. `lengthOf` maps a kernel function whose Int result is raw,
+`String.length`, over a fused read; that result must not be stored as a pointer. `computed` takes
+its length from an expression of the `andThen` parameter, which fusion does not support, so it is
+not fused, and only its result is checked.
+
 -}
 
 -- CHECK: u16be: Just 513
@@ -33,51 +33,71 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| Returns the bytes `xs`, one for each Int.
+-}
 u8s : List Int -> Bytes
 u8s xs =
     E.encode (E.sequence (List.map E.unsignedInt8 xs))
 
 
+{-| Reads a big-endian unsigned 16-bit Int.
+-}
 u16be : Bytes -> Maybe Int
 u16be bytes =
     D.decode (D.unsignedInt16 BE) bytes
 
 
+{-| Reads a little-endian 32-bit Float.
+-}
 f32le : Bytes -> Maybe Float
 f32le bytes =
     D.decode (D.float32 LE) bytes
 
 
+{-| Reads a big-endian unsigned 16-bit Int and doubles it with `map`.
+-}
 mapped : Bytes -> Maybe Int
 mapped bytes =
     D.decode (D.map (\x -> x * 2) (D.unsignedInt16 BE)) bytes
 
 
+{-| Reads a one-byte length and then that many bytes.
+-}
 lpBytes : Bytes -> Maybe Bytes
 lpBytes bytes =
     D.decode (D.unsignedInt8 |> D.andThen (\n -> D.bytes n)) bytes
 
 
+{-| Reads a one-byte length and then a String of that many bytes.
+-}
 lpString : Bytes -> Maybe String
 lpString bytes =
     D.decode (D.unsignedInt8 |> D.andThen (\n -> D.string n)) bytes
 
 
+{-| Reads a one-byte length and then one byte fewer than it says.
+-}
 computed : Bytes -> Maybe Bytes
 computed bytes =
     D.decode (D.unsignedInt8 |> D.andThen (\n -> D.bytes (n - 1))) bytes
 
 
+{-| Returns the length of the String in the first two bytes.
+-}
 lengthOf : Bytes -> Maybe Int
 lengthOf bytes =
     D.decode (D.map String.length (D.string 2)) bytes
 
 
+{-| Returns the bytes of `b` as Ints, for logging.
+-}
 bytesToList : Bytes -> List Int
 bytesToList b =
     D.decode (D.loop ( Bytes.width b, [] ) step) b |> Maybe.withDefault []
 
 
+{-| Reads one byte onto the accumulator, or ends with it reversed when `k` bytes have been read.
+-}
 step : ( Int, List Int ) -> D.Decoder (D.Step ( Int, List Int ) (List Int))
 step ( k, acc ) =
     if k <= 0 then

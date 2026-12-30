@@ -1784,6 +1784,57 @@ add_custom_target(kernel-license-check ALL
         DEPENDS "${CMAKE_BINARY_DIR}/kernel-license-manifest.stamp")
 
 # ============================================================================
+# The tables of what kernels and effect managers read and build
+#
+# Compiler/IR/Kernel/Visibility.elm says, by hand, which types the C++ depends
+# on; the compiler stores every other type in a shorter form where it can. A
+# kernel function or a manager that nobody entered there can give a program
+# wrong data, so `guida` is not built while one is missing. Two checks: the
+# tables against the packages' Elm source and the C++ (with a test of that
+# check), and the types with one constructor of modules that import a kernel.
+# A few tenths of a second, only when an input changed.
+#
+# The elm and elm-explorations packages are not in the repository:
+# compiler/kernel-inventory.csv lists what they contain. `full` compares it
+# with the packages its tests have downloaded.
+# ============================================================================
+if(TARGET guida)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(KERNEL_VISIBILITY_DEPS
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py"
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility-test.py"
+            "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py"
+            "${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py"
+            "${CMAKE_SOURCE_DIR}/compiler/kernel-inventory.csv"
+            "${CMAKE_SOURCE_DIR}/compiler/src/Compiler/IR/Kernel/Visibility.elm")
+    # CONFIGURE_DEPENDS: a new kernel module or manager must run the check too.
+    foreach(_dir eco-kernel system-kernel experimental-kernel eco-test/package)
+        file(GLOB_RECURSE _files CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${_dir}/src/*.elm")
+        list(APPEND KERNEL_VISIBILITY_DEPS ${_files})
+    endforeach()
+    foreach(_dir elm-kernel/src elm-explorations-kernel/src system-kernel/src eco-kernel/src experimental-kernel/src
+                 eco-test/package/cpp runtime/src/platform)
+        file(GLOB_RECURSE _files CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${_dir}/*.cpp" "${CMAKE_SOURCE_DIR}/${_dir}/*.hpp")
+        list(APPEND KERNEL_VISIBILITY_DEPS ${_files})
+    endforeach()
+    add_custom_command(
+            OUTPUT "${CMAKE_BINARY_DIR}/kernel-visibility.stamp"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility-test.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py" --self-test
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-maybe.py" "${CMAKE_SOURCE_DIR}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py"
+            COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/kernel-visibility.stamp"
+            DEPENDS ${KERNEL_VISIBILITY_DEPS}
+            COMMENT "Checking the entries of kernels and effect managers in Visibility.elm, and the Maybes that kernels build"
+            VERBATIM
+    )
+    add_custom_target(kernel-visibility-check ALL
+            DEPENDS "${CMAKE_BINARY_DIR}/kernel-visibility.stamp")
+    add_dependencies(guida kernel-visibility-check)
+endif()
+
+# ============================================================================
 # The TLA+ model canary, see test/tla/README.md "The canary"
 # (plans/threaded-gc-tla-verification.md section 7).
 #
@@ -1962,6 +2013,11 @@ add_custom_target(check
     # (plans/compiler-source-tree-reorganization.md, rule 4).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src --merge
+    # Every config field code generation reads has a Config.hash token, or the fragment cache's
+    # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
+    # Every E2E program has a row in the JVM manifest, or the JVM suites would never run it.
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
     ${_eco_run_cache_checks}
     # The static_assert translation units (test/static-asserts), compiled with the build tree's flags, and
@@ -2047,6 +2103,33 @@ endif()
 # run-eco-run-tests: the eco-run host's own checks (test/eco-run/run-eco-run-tests.sh,
 # plans/eco-run-jit-07-host-binary.md). `full` runs it after the driver CLI checks.
 set(_full_eco_run)
+# The gate of the relations between modules (test/scripts/check-relations.py; plans/spooky-relation-cures.md): each program of
+# test/relations edited with a warm unit cache; no unit may be generated again that the edit has nothing to do with. The cases
+# about the back end compare the keys of the objects that eco-run makes. About half a minute; local only. Needs RELATIONS_ECO (a
+# native eco).
+if(NOT WIN32 AND TARGET eco-run)
+    add_custom_target(relations
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-relations.py --eco $$RELATIONS_ECO
+            --eco-run $<TARGET_FILE:eco-run> --out ${CMAKE_BINARY_DIR}/test/relations
+        DEPENDS eco-run
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Running the relations gate (an edit must not reach unrelated modules)"
+    )
+endif()
+# One symbol, one code (test/scripts/check-same-symbol.py): a fixed set of test programs is compiled, and a function that several of
+# them have must name the same symbols in all. Less than a minute; local only. Needs RELATIONS_ECO, as above, and an ECO_HOME with
+# the packages of the test programs.
+if(NOT WIN32)
+    add_custom_target(same-symbol
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-same-symbol.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/same-symbol
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking that a symbol stands for one code in every program"
+    )
+endif()
+
 if(NOT WIN32 AND TARGET eco-run AND TARGET eco-boot-native)
     if(ECO_GC_STATS)
         set(_eco_run_stats 1)
@@ -2316,6 +2399,11 @@ add_custom_target(full
     # (plans/compiler-source-tree-reorganization.md, rule 4).
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src
     COMMAND python3 ${CMAKE_SOURCE_DIR}/compiler/scripts/check-folder-cycles.py ${CMAKE_SOURCE_DIR}/compiler/src --merge
+    # Every config field code generation reads has a Config.hash token, or the fragment cache's
+    # stamp would not tell its values apart (plans/incremental-front-end-04-mlir-fragment-cache.md C3).
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-config-hash-coverage.py ${CMAKE_SOURCE_DIR}
+    # Every E2E program has a row in the JVM manifest, or the JVM suites would never run it.
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
     ${_full_casemap_check}
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target clean
     COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
@@ -2337,6 +2425,10 @@ add_custom_target(full
     COMMAND ${CMAKE_BINARY_DIR}/system-kernel/eco-system-core-test
     ${_full_time_test}
     COMMAND sh -c "${CMAKE_BINARY_DIR}/test/test $\${TEST_FILTER:+--filter \"$$TEST_FILTER\"}"
+    # The checks of kernel-visibility-check again, against the packages that the tests above have downloaded,
+    # so that a new version of one is noticed.
+    COMMAND sh -c "python3 ${CMAKE_SOURCE_DIR}/test/scripts/check-kernel-visibility.py ${CMAKE_SOURCE_DIR} --packages \"$\${ECO_HOME:-$$HOME/.eco}/${ECO_VERSION_BASE}/packages\""
+    COMMAND sh -c "python3 ${CMAKE_SOURCE_DIR}/scripts/check-kernel-opaque.py \"$\${ECO_HOME:-$$HOME/.eco}/${ECO_VERSION_BASE}/packages\""
     # The eco-run quick leg reads the MLIR the `test` run above wrote (plans/eco-run-jit-10-parity-gate.md).
     ${_full_eco_run_quick}
     # The eco-system and elm-conformance suites on the JS target (plans/eco-system-library.md
@@ -2357,7 +2449,7 @@ endif() # ECO_NATIVE_BACKEND (gates)
 # The JVM backend's umbrella and gates (plans/jvm-source-layout-and-build.md, "Targets"), none in ALL,
 # configured whenever ECO_JVM_BACKEND is ON, with or without the native backend:
 #   eco-jvm        what a jar build needs from the JS-hosted front end: guida, eco-jvmc, jvm-runtime
-#   check-jvm      the fast JVM tests: the kernel binding table against the libraries and the jar
+#   check-jvm      the fast JVM tests: every test program in the JVM manifest, the kernel binding table against the libraries and the jar
 #                  (jvm-check-kernel-table.py), the kernel ABI census (jvm-check-kernel-abi.sh),
 #                  jvm-classfile-test, jvm-dialect-test, jvm-lowering-test, jvm-selftest, jvm-fixtures
 #   full-jvm       rebuild the front end (Stage 1), check-jvm, jvm-e2e-full, jvm-e2e-stress,
@@ -2371,6 +2463,7 @@ if(ECO_JVM_BACKEND AND NOT ECO_FRONTEND_ONLY AND NOT ECO_GLIBC_OUTPUT_RUNTIME)
 
     get_filename_component(_jdk_bin "${ECO_JAVAC}" DIRECTORY)
     set(_check_jvm
+        COMMAND python3 ${CMAKE_SOURCE_DIR}/test/jvm/jvm_corpus.py check-manifest
         COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target jvm-runtime
         COMMAND python3 ${CMAKE_SOURCE_DIR}/test/scripts/jvm-check-kernel-table.py ${ECO_JVM_RUNTIME_JAR}
         COMMAND ${CMAKE_COMMAND} -E env JAVAP=${_jdk_bin}/javap

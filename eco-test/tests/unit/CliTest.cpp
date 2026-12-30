@@ -1,7 +1,56 @@
 //===- CliTest.cpp - eco-test's command line ---------------------------------===//
 //
-// Every option of Design 2 (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md): its default, its
-// accepted values and its error paths, the subcommands, help, version, and elm-test-rs's colour rules.
+// eco-test's command line follows that of elm-test-rs, another test runner for Elm, with options of its own added.
+// These tests check how that command line is read. Without them, an option could be ignored, given the wrong default or
+// accepted with a bad value, and a run would go ahead with settings nobody asked for.
+//
+// Each case passes arguments and a `CliEnvironment` made here to `parseCommandLine`, or calls `consoleColor` or
+// `parseOnlyIds` directly. Parsing returns text and an exit code, so nothing is printed, no process starts, and the
+// environment of the test process has no influence. Unless a case says otherwise, no environment variable is set,
+// stdout is not a terminal, the default seed is 1234 and there are 8 hardware threads.
+//
+// What the tests establish:
+//
+//   - An empty command line means `run` with the expected defaults, among them the environment's seed, 100 fuzz runs,
+//     one worker for each hardware thread and a console report without colour. With the number of threads unknown there
+//     is one worker.
+//   - For `run`, `--project`, `--compiler`, `--elm-home`, `--offline`, `-v` and `--local-package` reach `CliOptions`,
+//     with a value given in the next argument or after `=`. `-v` and `-vv` add up to 3. Of two local packages, the
+//     number and the second one are checked.
+//   - The options for building reach `CliOptions` too, and `--output /dev/null` is accepted. Each of the three targets
+//     is given once. Of a path and a glob, the number and the second one are checked.
+//   - So do the options that only `run` takes, except `--deno`, which is refused. `--only-id` accumulates: `5,1-3` and
+//     `10` give the sorted half-open ranges {1, 4}, {5, 6} and {10, 11}. The largest seed and 0 are given.
+//   - Each `--report` value gives its format, with `console` in colour for the terminal and without for the other
+//     stdout. An unknown value is refused with a list of the known ones.
+//   - `consoleColor` gives the expected answer for eight environments. `CLICOLOR_FORCE=1` wins over `NO_COLOR` and
+//     over the lack of a terminal, `CLICOLOR_FORCE=0` forces nothing, an empty `NO_COLOR` counts as set, and
+//     `CLICOLOR=0` turns colour off on a terminal.
+//   - `run`, `make` and `init` are recognised as the first argument. A subcommand's name after a path is another path,
+//     and an option's name after `--` is a path too.
+//   - `install` and `completions` are refused with exit code 1, `install` with a pointer to `eco install --test`.
+//   - `--help`, `-h` and `help` give the text for `run` with exit code 0, `-h` even next to a bad `--seed` value. The
+//     texts for `make` and `init` are told apart by their usage line and by an option that they must not list. `help`
+//     with an unknown name is an error. `--version` and `-V` give one line, `eco-test` and the version, with exit
+//     code 0.
+//   - These are usage errors, each with the expected words in its message: an unknown long or short option, a missing
+//     value, a value for an option that takes none, a repeated `--seed`, a value of `--output`, `--dependencies` or
+//     `--target` that is not accepted, `--offline` with `--dependencies newest`, `--deno`, a local package that is
+//     malformed or has an empty path, and an empty `--compiler` or `--results-dir`.
+//   - Bad numbers are usage errors that name the option: a seed that is negative, above 4294967295 or not all digits,
+//     a fuzz count of 0, a worker count of 0 or nothing, and a timeout that is negative, not a number or has a unit.
+//   - `parseOnlyIds` merges ranges that overlap or touch. It returns false for a range that ends before it starts, for
+//     an empty text or item, for a letter and for a range without an end; the first of these has its message checked.
+//     A bad `--only-id` value is a usage error.
+//   - `make` refuses `--seed`, before or after the word `make`, and `--keep-results`. `init` refuses `--report` and a
+//     path. `make` accepts `--watch` and `--target`.
+//
+// Among what is not tested: `CliEnvironment::current`; an empty `--project` or `--elm-home`, which is accepted; an
+// empty `CLICOLOR_FORCE`; the usage line in an error; `--help` next to an unknown option; `install --help`; a
+// subcommand's name after `--`; and an id too large for `--only-id`. The checks of `--target native`, of `--timeout 0`
+// and of `--report console` without a terminal would also pass if the option were refused or ignored. Those of
+// `--seed 0` and of the single worker would also pass if the command line were refused, because a refusal leaves the
+// members of `CliOptions` with their initial values.
 //
 //===----------------------------------------------------------------------===//
 
@@ -14,7 +63,8 @@ using namespace Elm::EcoTest;
 
 namespace {
 
-// A fixed environment: the given variables, a terminal or not, seed 1234 and 8 threads.
+/// Returns an environment with a default seed of 1234 and 8 hardware threads, in which only `vars` are set. `tty` says
+/// whether stdout is a terminal.
 CliEnvironment fixedEnv(std::map<std::string, std::string> vars = {}, bool tty = false) {
     CliEnvironment env;
     env.getenv = [vars](const std::string& name) -> std::optional<std::string> {
@@ -30,11 +80,13 @@ CliEnvironment fixedEnv(std::map<std::string, std::string> vars = {}, bool tty =
     return env;
 }
 
+/// Returns the outcome of parsing `args`, the command line without the program name, in `env`.
 CliOutcome parse(std::vector<std::string> args, const CliEnvironment& env = fixedEnv()) {
     return parseCommandLine(args, env);
 }
 
-// Tells whether `args` is a usage error (exit 1, nothing on stdout, "error:" on stderr) mentioning `needle`.
+/// Returns whether `args` is refused with exit code 1, no text for stdout, and a text for stderr that contains both
+/// "error:" and `needle`. The environment is the one `fixedEnv()` gives.
 bool usageErrorWith(std::vector<std::string> args, const std::string& needle) {
     const CliOutcome o = parse(std::move(args));
     return !o.proceed && o.exitCode == 1 && o.out.empty() && o.err.find("error:") != std::string::npos &&

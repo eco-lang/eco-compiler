@@ -1,13 +1,12 @@
-/**
- * Tests for the `Tag_Tensor` heap object (`ElmTensor`, HEAP_099) and value-hash definition v7
- * (plans/eco-0.3.0-elm-explorations-02-tensor-heap-object.md).
- */
+// The tests of tensors, the heap objects of type `ElmTensor`: their layout, how they fare under collection and copying,
+// and how they compare, hash and print.
 
 #ifndef TENSOR_OBJECT_TEST_HPP
 #define TENSOR_OBJECT_TEST_HPP
 
 #include "../TestSuite.hpp"
 
+/// Adds the tensor tests to `suite`.
 void registerTensorObjectTests(Testing::TestSuite& suite);
 
 #endif // TENSOR_OBJECT_TEST_HPP

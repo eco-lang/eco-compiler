@@ -67,10 +67,18 @@ bool capHoistFoldOwnMarkers() {
     return on;
 }
 
-bool valueEqGcLeafEnv() {
+bool kernelGcLeafEnabled() {
+    static const bool on = [] {
+        const char *e = ::getenv("ECO_KERNEL_GCLEAF");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
+bool valueEqGcLeaf() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_VALUE_EQ_GCLEAF");
-        return e && e[0] == '1' && e[1] == '\0';
+        return kernelGcLeafEnabled() || (e && e[0] == '1' && e[1] == '\0');
     }();
     return on;
 }

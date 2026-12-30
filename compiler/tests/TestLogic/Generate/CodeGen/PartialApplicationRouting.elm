@@ -2,8 +2,8 @@ module TestLogic.Generate.CodeGen.PartialApplicationRouting exposing (expectPart
 
 {-| A call that supplies fewer arguments than its function takes must build a
 closure (`eco.papCreate`) or add arguments to one (`eco.papExtend`), not be
-emitted as an `eco.call` (CGEN\_002). This module checks that every direct
-`eco.call` is saturated.
+emitted as an `eco.call`. This module checks that each `eco.call` whose callee
+it can find in the module is saturated.
 
 The code generator gives every function value the MLIR type `!eco.value`, so
 the result type of an `eco.call` alone cannot reveal an under-saturated call.
@@ -47,8 +47,8 @@ import TestLogic.TestPipeline exposing (runToMlir)
 `runToMlir` and every `eco.call` to a function defined or declared in the
 module supplies exactly the callee's inputs and returns exactly its results.
 
-A failed compilation fails with its error. Otherwise only the first violation
-found is reported, as `violationsToExpectation` describes.
+A failed compilation fails with its error. Otherwise the failure has one line
+for each violation, as `violationsToExpectation` describes.
 
 -}
 expectPartialApplicationRouting : Src.Module -> Expectation

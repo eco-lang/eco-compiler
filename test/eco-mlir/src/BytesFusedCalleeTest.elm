@@ -1,11 +1,14 @@
 module BytesFusedCalleeTest exposing (main)
 
-{-| A fused decoder applies a `Bytes.Decode.map` function that is a lambda or a partial application
-without a generic apply (plans/eco-span-06-eta-expand.md D6): a lambda literal is applied in place, its
-parameter bound to the value read and its captures to their values, and a partial application through the
-call AbiCloning stamped. The decoders stay fused (they read with `eco.span.read`), and no function in the
-program is applied generically (before plans/eco-span-06, both were `generic_apply`s of the closure). The
-results are checked too.
+{-| A fused decoder calls the function given to `Bytes.Decode.map` directly when that function is
+known, rather than by a generic application of a closure, which would be slower and give the same
+result.
+
+In `scaledBy` the function is a lambda with a capture, and a CHECK-MLIR line asserts that its
+multiplication stands in place, on the value read and the captured argument. In `plusThree` it is a
+partial application of `add3`, and a CHECK-MLIR line asserts that `add3` is named as the function to
+call. The others assert that there is a fused read and no `generic_apply`. The CHECK lines give the
+two results.
 
 -}
 
@@ -22,16 +25,22 @@ import Bytes.Decode as D
 import Bytes.Encode as E
 
 
+{-| Returns `a + b + 3`; the function that `plusThree` applies partially.
+-}
 add3 : Int -> Int -> Int
 add3 a b =
     a + b + 3
 
 
+{-| Reads one byte and multiplies it by `k`, with a lambda that captures `k`.
+-}
 scaledBy : Int -> Bytes -> Maybe Int
 scaledBy k bytes =
     D.decode (D.map (\x -> x * k) D.unsignedInt8) bytes
 
 
+{-| Reads one byte and applies the partial application `add3 a` to it.
+-}
 plusThree : Int -> Bytes -> Maybe Int
 plusThree a bytes =
     D.decode (D.map (add3 a) D.unsignedInt8) bytes

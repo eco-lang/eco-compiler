@@ -11,7 +11,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Adds `path` to `out` when it is a regular file.
+/// Records the modification time and size of the file at `path` in `out`, or leaves `out` as it was if either
+/// cannot be read. The caller must have checked that `path` is a regular file.
 void addFile(const fs::path& path, Snapshot& out) {
     std::error_code ec;
     const auto time = fs::last_write_time(path, ec);
@@ -40,6 +41,8 @@ Snapshot takeSnapshot(const std::vector<fs::path>& roots) {
         }
         constexpr auto walk =
             fs::directory_options::skip_permission_denied | fs::directory_options::follow_directory_symlink;
+        // The loop condition sees only the iterator's own errors: `increment` overwrites whatever the tests in the
+        // body left in `ec`.
         for (fs::recursive_directory_iterator it(root, walk, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->is_directory(ec) && it->path().filename() == "elm-stuff") {
                 it.disable_recursion_pending();

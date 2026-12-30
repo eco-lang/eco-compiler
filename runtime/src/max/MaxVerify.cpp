@@ -1,5 +1,3 @@
-/// \file MaxVerify.cpp
-/// See MaxVerify.hpp.
 #include "MaxVerify.hpp"
 
 #include "mlir/Bytecode/BytecodeReader.h"
@@ -10,14 +8,18 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
+#include "../codegen/EcoProgramModule.h"
+
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 
 namespace eco::max {
 namespace {
 
-/// An attribute of `op` by name: a plain (discardable) attribute, or for an op eco's MLIR does not
-/// know, an entry of its properties dictionary.
+/// Returns the attribute `name` of `op`, or a null attribute if there is none. `op` must not be null.
+///
+/// A plain (discardable) attribute is preferred. Otherwise the name is looked up in the op's properties, if they are a
+/// dictionary.
 mlir::Attribute lookup(mlir::Operation *op, llvm::StringRef name) {
     if (mlir::Attribute a = op->getDiscardableAttr(name))
         return a;
@@ -26,7 +28,7 @@ mlir::Attribute lookup(mlir::Operation *op, llvm::StringRef name) {
     return {};
 }
 
-/// The number of strings in a names attribute, or -1 if it is not an array of strings.
+/// Returns the number of strings in `a`, or -1 if `a` is null or is not an array that holds only strings.
 int64_t nameCount(mlir::Attribute a) {
     auto array = llvm::dyn_cast_or_null<mlir::ArrayAttr>(a);
     if (!array)
@@ -37,6 +39,10 @@ int64_t nameCount(mlir::Attribute a) {
     return int64_t(array.size());
 }
 
+/// Returns the first fault found in the contents of a module that has been parsed and verified, or an empty string if
+/// there is none. The checks are those that `verifyModule` lists from the `mo.graph` on.
+///
+/// `bytecode` says whether the module was read from bytecode. The check that refuses properties runs only then.
 std::string checkGraph(mlir::ModuleOp module, bool bytecode) {
     mlir::Operation *graph = nullptr;
     for (mlir::Operation &op : module.getBody()->getOperations()) {
@@ -89,7 +95,9 @@ std::string verifyModule(const std::filesystem::path &file) {
     auto buffer = llvm::MemoryBuffer::getFile(file.string(), /*IsText=*/false);
     if (!buffer)
         return "cannot read " + file.string() + ": " + buffer.getError().message();
-    const bool bytecode = mlir::isBytecode((*buffer)->getMemBufferRef());
+    // `isBytecode` does not recognise a bundle, whose fragments are bytecode.
+    const bool bytecode = mlir::isBytecode((*buffer)->getMemBufferRef()) ||
+                          eco::isProgramBundle((*buffer)->getBuffer());
 
     mlir::MLIRContext context(mlir::MLIRContext::Threading::DISABLED);
     context.allowUnregisteredDialects();
@@ -103,10 +111,11 @@ std::string verifyModule(const std::filesystem::path &file) {
     llvm::SourceMgr sources;
     sources.AddNewSourceBuffer(std::move(*buffer), llvm::SMLoc());
     mlir::OwningOpRef<mlir::ModuleOp> module =
-        mlir::parseSourceFile<mlir::ModuleOp>(sources, mlir::ParserConfig(&context));
+        eco::loadProgramModule(sources, mlir::ParserConfig(&context));
     if (!module)
         return file.string() + " is not MLIR eco can read" +
                (diagnostics.empty() ? std::string() : ": " + diagnostics);
+    // The loader verifies as well, so a module that fails verification is normally refused above.
     if (mlir::failed(mlir::verify(*module)))
         return file.string() + " fails MLIR verification" +
                (diagnostics.empty() ? std::string() : ": " + diagnostics);

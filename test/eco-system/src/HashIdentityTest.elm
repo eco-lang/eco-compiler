@@ -1,11 +1,12 @@
 module HashIdentityTest exposing (main)
 
-{-| `TestHash.hash` of a corpus of values, called directly (a `TestHash.hash` passed as a function value calls
-the kernel instead), with the hashes the compiler computes inline (`eco.hash` of an
-Int, Float, Char or Bool, plans/seq-data-structures-performance.md D1). HashIdentityGenericTest.elm is
-the same program run with ECO_HASH_INLINE=0, so that every hash comes from the runtime walker; the two
-must print the same numbers. The numbers are native ones (JavaScript has its own hash), so both files
-skip JavaScript.
+{-| Pins the native hashes of a corpus of values. The compiler computes the hash of an Int, Float,
+Char or Bool inline, and the runtime has a second implementation, which it uses, for example, for
+the elements of a list. If the two gave different numbers, a value could be missing from a
+`SeqDict` that holds it.
+
+HashIdentityGenericTest is the same program with the inline code turned off, and must print the
+same numbers. JavaScript has a hash of its own, so both files skip it.
 
 -}
 
@@ -23,6 +24,8 @@ import Task
 import TestHash
 
 
+{-| A type with a constant, a constructor with a Float field and one with a record field.
+-}
 type Shape
     = Dot
     | Circle Float
@@ -34,6 +37,8 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Logs the hashes of the corpus, grouped by type.
+-}
 report : () -> ()
 report () =
     let
@@ -52,8 +57,8 @@ report () =
         _ =
             Debug.log "strings" ([ TestHash.hash (""), TestHash.hash ("a"), TestHash.hash ("hello world"), TestHash.hash (String.repeat 5000 "xy") ])
 
-        -- Three Strings with one raw CRC32C, so one String hash (built by solving the CRC's linear system:
-        -- experiments/string-hash-lab/v4ref.py collide 8): SeqDictCollisionTest and SeqDictMapTest use them.
+        -- Three different Strings with one CRC32C and one length, so one hash. They were found by
+        -- solving the CRC's linear system. Tests of SeqDict and Kv use them as colliding keys.
         _ =
             Debug.log "collide" [ TestHash.hash "collisio", TestHash.hash "klsygdlo", TestHash.hash "fskwtmhm" ]
 

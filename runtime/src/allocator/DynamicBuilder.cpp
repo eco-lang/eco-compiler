@@ -1,9 +1,11 @@
-//===- DynamicBuilder.cpp - Building a value of a type from its parts ------===//
+// The builder keeps two sequences: the finished parts, in one stack that the store supplies, and the open containers,
+// as frames on the C++ heap. A frame records where its parts start in the stack. `end` makes the container's value from
+// the parts above that point, drops them and the frame, and adds the value as a part of the container below. A record
+// differs: its slots are placed in the stack when it is begun, and its fields fill them in any order.
 //
-// See DynamicBuilder.hpp. The front end is one template; it is instantiated for the heap store here and for the
-// snapshot store (SnapshotStore.hpp) at the end of this file.
-//
-//===----------------------------------------------------------------------===//
+// A word that a store function returns is not rooted, so it goes onto the stack, or straight into the next store
+// function, before anything else that may collect. The functions of the builder are templates over the store, and the
+// end of this file instantiates them.
 
 #include "DynamicBuilder.hpp"
 #include "DirectStore.hpp"
@@ -25,17 +27,24 @@ namespace dyn {
 
 namespace {
 
+/// Returns the slot value that holds the word `p`, for a slot of kind 0.
 Unboxable boxedU(HPointer p) {
     Unboxable u;
     u.p = p;
     return u;
 }
 
-// Peels erased Wrappers (MONO_031) off `t`: an erased Wrapper's value is its field's.
+/// Returns whether the values of type `t` are stored as the one field of its one constructor. A Set is not counted,
+/// though its type may be erased.
+bool isErased(uint32_t t) {
+    return tg::valid(t) && tg::info(t).kind == EcoTypeKind::Wrapper && tg::builtinOf(t) != EcoBuiltin::Set;
+}
+
+/// Returns the type that the values of type `t` are stored as: `t` itself, or, if it is erased
+/// (`EcoTypeKind::Wrapper`), the type of its one field, looked at in the same way. A Set is returned as it is, though
+/// its type may be erased. At most 64 erased types are removed.
 uint32_t peel(uint32_t t) {
-    for (int depth = 0; depth < 64 && tg::valid(t) && tg::info(t).kind == EcoTypeKind::Wrapper &&
-                        tg::builtinOf(t) != EcoBuiltin::Set;
-         ++depth) {
+    for (int depth = 0; depth < 64 && isErased(t); ++depth) {
         const EcoCtorInfo* c = tg::ctorAt(tg::info(t), 0);
         if (!c || tg::ctorFieldCount(c) != 1) return t;
         t = tg::ctorFieldType(c, 0);
@@ -43,8 +52,10 @@ uint32_t peel(uint32_t t) {
     return t;
 }
 
+/// Returns whether `t` is `kJsonAny` or the type of a `Json.Value`.
 bool isJsonType(uint32_t t) { return t == kJsonAny || (tg::valid(t) && tg::builtinOf(t) == EcoBuiltin::JsonValue); }
 
+/// Returns type `t` as an error message names it.
 std::string typeText(uint32_t t) {
     if (t == kJsonAny) return "a JSON value";
     std::string out;
@@ -52,8 +63,8 @@ std::string typeText(uint32_t t) {
     return out.empty() ? "a value" : out;
 }
 
-// Whether the String word `w` is a canonical array index ("0", "12", not "012", below 2^32 - 1), as JavaScript orders
-// object keys; sets `*index`.
+/// Returns whether the String `w`, which must be current, is an array index as JavaScript orders the keys of an object:
+/// a decimal number below 2^32 - 1 without leading zeros. If so, sets `*index` to it.
 bool arrayIndexKey(uint64_t w, uint32_t* index) {
     if (isConstantBits(w)) return false;
     std::string s;
@@ -71,6 +82,7 @@ bool arrayIndexKey(uint64_t w, uint32_t* index) {
     return true;
 }
 
+/// Returns whether the Strings `a` and `b`, which must be current, hold the same text.
 bool sameString(uint64_t a, uint64_t b) {
     const bool ea = isConstantBits(a), eb = isConstantBits(b);
     if (ea || eb) return ea && eb;
@@ -79,9 +91,7 @@ bool sameString(uint64_t a, uint64_t b) {
 
 }  // namespace
 
-// ===================================================================================================
-// The heap store
-// ===================================================================================================
+// ---- The heap store ----
 
 HPointer HeapStore::list(const Stack& s, size_t base, size_t n) {
     alloc::RootedElems sub(n);
@@ -145,7 +155,6 @@ HPointer HeapStore::bytes(size_t n, u8** out) {
 
 HPointer HeapStore::shrinkBytes(HPointer b, size_t n) {
     if (n == 0) return alloc::emptyBytes();
-    // A fresh exact copy: the blank buffer becomes garbage.
     alloc::RootedSlots keep(1);
     keep.push(b);
     u8* to = nullptr;
@@ -175,9 +184,7 @@ HPointer HeapStore::box(Unboxable v, u8 kind) { return alloc::boxElement(v, kind
 
 HPointer HeapStore::dynamic(uint32_t typeId, Unboxable v, u8 kind) { return dyn::makeDynamicSlot(typeId, v, kind); }
 
-// ===================================================================================================
-// The front end
-// ===================================================================================================
+// ---- The builder ----
 
 template <class Store>
 bool BasicBuilder<Store>::fail(std::string message, BuildError code) {
@@ -195,8 +202,6 @@ bool BasicBuilder<Store>::storeOk() {
     return true;
 }
 
-// The path to the part being built, as Elm's JSON decoder errors give it: `_` the root, `.f` a field, `[i]` an
-// element, `.Ctor[i]` a constructor argument.
 template <class Store>
 std::string BasicBuilder<Store>::path() const {
     std::string out = "_";
@@ -272,7 +277,8 @@ bool BasicBuilder<Store>::expectPrim(EcoPrimKind prim, const char* what, bool* j
         return fail("a JSON object member needs its key first");
     const uint32_t e = expectedType();
     if (e == tg::kNoType) {
-        // Unchecked: the legacy root, a record before `selectField` (reported by `push`), or a full container.
+        // A full `Tuple` or `Ctor` frame refuses here. In a record with no field selected, `push` refuses. At the
+        // outermost level the part is accepted, and `finish` refuses if it is one too many.
         if (!frames_.empty() && frames_.back().kind != FrameKind::Record && frames_.back().kind != FrameKind::List &&
             frames_.back().kind != FrameKind::Array && frames_.back().kind != FrameKind::Set &&
             frames_.back().kind != FrameKind::Dict)
@@ -343,7 +349,6 @@ bool BasicBuilder<Store>::pushBoxed(HPointer v) { return push(boxedU(v), 0); }
 
 template <class Store>
 void BasicBuilder<Store>::jsonNumber(Unboxable v, uint8_t kind) {
-    // An Int or Float in a Json.Value position: its number node (JsonValue.hpp), NaN null.
     if (kind == 1) {
         pushBoxed(store_.custom1(json::kInt, v, 1));
     } else if (std::isnan(v.f)) {
@@ -432,7 +437,8 @@ bool BasicBuilder<Store>::putValueSlot(tg::Slot s) {
     }
     Unboxable u;
     std::memcpy(&u, &out, sizeof u);
-    // An unboxed slot keeps its kind, unless the place expects a boxed value (a Dynamic's payload, say).
+    // The value keeps its slot kind, except that a raw one is boxed where the expected type is stored boxed. That is
+    // so only if `s.kind` does not suit `s.type`: a raw value of a matching type is expected raw, in a Dynamic too.
     const uint8_t want = e == tg::kNoType ? s.kind : staticKind(e);
     if (s.kind != 0 && want == 0) return pushBoxed(store_.box(u, static_cast<u8>(s.kind)));
     return push(u, static_cast<uint8_t>(s.kind));
@@ -462,7 +468,7 @@ bool BasicBuilder<Store>::putBytesFill(size_t capacity, size_t (*fill)(uint8_t*,
     if (!storeOk()) return false;
     size_t w;
     {
-        // A host's fill: no builder call from inside it may collect (AllowCollectScope), so `to` stays put.
+        // Neither `b` nor `to` is rooted, so nothing may collect until `fill` returns.
         HostFillScope filling;
         w = fill(to, capacity, user);
     }
@@ -481,8 +487,8 @@ bool BasicBuilder<Store>::putBytesFillFrom(tg::Slot src, size_t capacity,
     if (e != tg::kNoType && tg::builtinOf(peel(e)) != EcoBuiltin::Bytes)
         return fail("Expecting " + typeText(e) + ", not BYTES");
     if (tg::builtinOf(peel(src.type)) != EcoBuiltin::Bytes) return fail("the source of a fill must be BYTES");
-    // The source rides on the stack across the allocation, which may collect in a heap or direct store, and is
-    // read back after it.
+    // The source is on the stack during the allocation, so that a store that may collect keeps it current, and is read
+    // back after it.
     const size_t mark = stack_.size();
     {
         Unboxable u;
@@ -498,7 +504,7 @@ bool BasicBuilder<Store>::putBytesFillFrom(tg::Slot src, size_t capacity,
     if (!isConstantBits(src.bits)) in = alloc::byteBufferView(Allocator::resolveFast(hpFromBits(src.bits)));
     size_t w;
     {
-        // A host's fill: no builder call from inside it may collect, so both spans stay put.
+        // Neither value is rooted, so nothing may collect until `fill` returns.
         HostFillScope filling;
         w = fill(in.data, in.length, to, capacity, user);
     }
@@ -576,7 +582,9 @@ bool BasicBuilder<Store>::beginRecord(uint32_t typeId) {
     const EcoTypeInfo& t = tg::info(typeId);
     Frame f{FrameKind::Record, typeId, static_cast<uint32_t>(stack_.size()), t.data.record.field_count};
     f.seen.assign(t.data.record.field_count, false);
-    // One placeholder per slot, in layout order, of the field's static kind (a boxed one holds unit until set).
+    // One placeholder for each slot, in layout order, of the slot kind that the field's type is stored in, because the
+    // kind of a stack element is fixed when it is pushed. A boxed one holds unit until it is set, because the collector
+    // reads it.
     for (uint32_t i = 0; i < t.data.record.field_count; ++i) {
         uint8_t k = staticKind(tg::fieldType(t.data.record.first_field + i));
         Unboxable u;
@@ -620,12 +628,19 @@ bool BasicBuilder<Store>::selectSlot(uint32_t slot) {
 
 template <class Store>
 bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) {
+    // Whether the compiler erased a type must not show here, so the constructor of an erased type is looked for before
+    // those of the type inside it.
+    if (typeId == tg::kNoType && isErased(expectedType())) {
+        const char* n = tg::ctorName(tg::ctorAt(tg::info(expectedType()), 0));
+        if (n && ctorName == n) typeId = expectedType();
+    }
     if (!expectType(&typeId, "a constructor")) return false;
     if (!customKindOk(typeId, "beginCtor")) return false;
     const EcoTypeInfo& t = tg::info(typeId);
     const uint32_t start = static_cast<uint32_t>(stack_.size());
     if (t.kind == EcoTypeKind::Nullable) {
-        // REP_CONSTANT_003, HEAP_085: the nullary constructor is the type's null word, the other its field.
+        // The value of one constructor is the type's null word, and that of the other is its field. The low 20 bits of
+        // `null_name` are the name's index.
         const auto& nl = t.data.nullable;
         const char* nullName = tg::string(nl.null_name & 0xFFFFFu);
         const char* valueName = tg::string(nl.value_name);
@@ -644,21 +659,20 @@ bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) 
         if (!n || ctorName != n) continue;
         uint32_t fields = tg::ctorFieldCount(c);
         if (fields == 0) {
-            // Maybe's Nothing is the Empty constant (HEAP_010); any other nullary constructor its null-cons
-            // word (HEAP_044), which a Tagged type keeps untagged (HEAP_086).
+            // `Nothing` is the Empty constant here. Any other constructor without fields is its null-cons word, to
+            // which a Tagged type adds nothing: the index is already in those bits.
             if (t.kind == EcoTypeKind::Custom && tg::builtinOf(typeId) == EcoBuiltin::Maybe)
                 return pushBoxed(alloc::nothing());
             return pushBoxed(hpFromBits(nullConsWordFor(c->ctor_id)));
         }
         if (t.kind == EcoTypeKind::Wrapper && tg::builtinOf(typeId) != EcoBuiltin::Set) {
-            // An erased wrapper (MONO_031) is its one field.
             Frame f{FrameKind::Wrap, typeId, start, 1};
             f.elemType = tg::ctorFieldType(c, 0);
             frames_.push_back(std::move(f));
             return true;
         }
         if (t.kind == EcoTypeKind::Tagged && tg::ctorIsBare(c)) {
-            // A bare constructor is its one boxed field's word, tagged with its id.
+            // The value is the field's word with the constructor's id added, so the field must be boxed.
             Frame f{FrameKind::Wrap, typeId, start, 1};
             f.ctorId = static_cast<uint16_t>(c->ctor_id);
             f.tagged = true;
@@ -670,7 +684,8 @@ bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) 
         Frame f{FrameKind::Ctor, typeId, start, fields};
         f.ctorId = static_cast<uint16_t>(c->ctor_id);
         f.ctor = c;
-        // A Tagged type's boxed constructor other than index 0 carries its id in its word too.
+        // In a Tagged type the word that refers to a constructor's own object carries the id too. For id 0 there is
+        // nothing to add.
         f.tagged = t.kind == EcoTypeKind::Tagged && c->ctor_id != 0;
         frames_.push_back(std::move(f));
         return true;
@@ -680,14 +695,15 @@ bool BasicBuilder<Store>::beginCtor(uint32_t typeId, std::string_view ctorName) 
 
 template <class Store>
 bool BasicBuilder<Store>::beginCtorIndex(uint32_t typeId, uint32_t index) {
+    // The index counts the constructors of the expected type itself, also if that is erased.
+    if (typeId == tg::kNoType && isErased(expectedType())) typeId = expectedType();
     if (!expectType(&typeId, "a constructor")) return false;
     if (!customKindOk(typeId, "beginCtor")) return false;
     const EcoTypeInfo& t = tg::info(typeId);
     const char* name = nullptr;
     if (t.kind == EcoTypeKind::Nullable) {
-        // As EcoValue.cpp orders them: by the null word's index when it is a null-cons word, else Maybe's order.
         const uint32_t nn = t.data.nullable.null_name;
-        const bool nullFirst = (nn & (1u << 20)) && ((nn >> 21) & 0x3FF) == 0;
+        const bool nullFirst = nullableNullFirst(nn);
         if (index > 1) return fail(typeText(typeId) + " has no constructor " + std::to_string(index));
         name = ((index == 0) == nullFirst) ? tg::string(nn & 0xFFFFFu) : tg::string(t.data.nullable.value_name);
     } else {
@@ -702,11 +718,10 @@ bool BasicBuilder<Store>::beginMaybe(uint32_t typeId, bool just) {
     if (!expectType(&typeId, "a MAYBE")) return false;
     if (!tg::valid(typeId) || tg::builtinOf(typeId) != EcoBuiltin::Maybe) return fail("Expecting " + typeText(typeId) + ", not a MAYBE");
     if (!customKindOk(typeId, "beginMaybe")) return false;
-    // A Maybe the compiler made nullable or tagged is built as its constructors are.
     if (tg::info(typeId).kind != EcoTypeKind::Custom) return beginCtor(typeId, just ? "Just" : "Nothing");
     if (!just) return pushBoxed(alloc::nothing());
     Frame f{FrameKind::Just, typeId, static_cast<uint32_t>(stack_.size()), 1};
-    f.ctorId = 0;  // Just
+    f.ctorId = 0;  // `Just` is constructor 0 of `Maybe`.
     const EcoTypeInfo& t = tg::info(typeId);
     for (uint32_t i = 0; i < t.data.custom.ctor_count; ++i) {
         const EcoCtorInfo* c = tg::ctorAt(t, i);
@@ -804,8 +819,6 @@ bool BasicBuilder<Store>::jsonKeyUtf16(const u16* units, size_t n) {
     return true;
 }
 
-// The array form of `n` boxed Values `s[base, base + n)` (json::buildArrayForm): one ElmArray, or above
-// `chunkSize()` elements an index of chunks.
 template <class Store>
 HPointer BasicBuilder<Store>::arrayForm(const Stack& s, size_t base, size_t n) {
     const size_t F = json::chunkSize();
@@ -879,7 +892,6 @@ bool BasicBuilder<Store>::end() {
     }
     case FrameKind::Dynamic: {
         if (n != 1) return fail("a Dynamic needs its value", BuildError::Incomplete);
-        // The value in its own kind: a raw Int, Float or Char is kept raw (no box).
         built = store_.dynamic(f.elemType, stack_.get(base), stack_.kind(base));
         break;
     }
@@ -889,8 +901,7 @@ bool BasicBuilder<Store>::end() {
     }
     case FrameKind::JsonObject: {
         if (!f.keyNext) return fail("a JSON key without its value", BuildError::Incomplete);
-        // Members in JavaScript's order: array-index keys ascending, then the rest in insertion order; a key
-        // given twice keeps its first place and its last value.
+        // First the members without duplicates, in `order`, then a split of those by whether the key is an array index.
         const size_t m = n / 2;
         std::vector<size_t> order;
         order.reserve(m);
@@ -899,7 +910,7 @@ bool BasicBuilder<Store>::end() {
             bool dup = false;
             for (size_t& j : order) {
                 if (sameString(hpBits(stack_.get(base + 2 * j).p), k)) {
-                    j = i;   // the value of the later one, in the earlier place
+                    j = i;   // The later member takes the earlier one's place.
                     dup = true;
                     break;
                 }
@@ -928,7 +939,7 @@ bool BasicBuilder<Store>::end() {
         }
         HPointer valuesForm = arrayForm(vals, 0, vals.size());
         Stack pair;
-        pair.push(boxedU(valuesForm), 0);   // rooted while the keys are made
+        pair.push(boxedU(valuesForm), 0);   // Kept current while the array of keys is made.
         HPointer keysForm = arrayForm(keys, 0, keys.size());
         pair.push(boxedU(keysForm), 0);
         Stack obj;
@@ -944,7 +955,7 @@ bool BasicBuilder<Store>::end() {
         const size_t stride = isDict ? 2 : 1;
         if (n % stride != 0) return fail("a Dict needs a value for every key", BuildError::Incomplete);
         const size_t entries = n / stride;
-        // Sort the entries by key (Elm's compare), stably, so that of equal keys the last given stays last.
+        // The sort is stable, so of equal keys the last given stays last.
         std::vector<size_t> order(entries);
         for (size_t i = 0; i < entries; ++i) order[i] = i;
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -953,7 +964,7 @@ bool BasicBuilder<Store>::end() {
         });
         Stack kv(entries * 2);
         for (size_t j = 0; j < entries; ++j) {
-            // Keep only the last of a run of equal keys (Dict.fromList's last-wins).
+            // Only the last of a run of equal keys is kept.
             if (j + 1 < entries) {
                 size_t ka = base + order[j] * stride, kb = base + order[j + 1] * stride;
                 if (alloc::compareComparable(stack_.get(ka), stack_.kind(ka), stack_.get(kb), stack_.kind(kb), keyType) == 0)
@@ -968,6 +979,7 @@ bool BasicBuilder<Store>::end() {
             }
         }
         built = store_.dict(kv, kv.size() / 2);
+        // A Set whose type the compiler erased is its Dict. Any other is a `Custom` around the Dict.
         if (!isDict && tg::info(f.typeId).kind != EcoTypeKind::Wrapper) {
             const EcoCtorInfo* setCtor = tg::ctorAt(tg::info(f.typeId), 0);
             built = store_.custom1(static_cast<u16>(setCtor ? setCtor->ctor_id : 0), boxedU(built), 0);

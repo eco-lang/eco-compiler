@@ -1,9 +1,10 @@
 module BoxesDirectiveZeroTest exposing (main)
 
-{-| The `-- BOXES:` directive's zero case (plans/primitive-boxing-elimination.md
-step 0): Int, Float and Char arithmetic, a record of them and a list of Ints,
-none of which needs a boxed primitive. The program logs only Strings, because a
-`Debug.log` of a bare primitive boxes it until step 7b.
+{-| A program that needs no boxed primitive allocates none.
+
+It adds `Int`s in a loop, reads an `Int`, a `Float` and a `Char` from a record, and doubles the
+`Int`s of a list, and the `BOXES` line bounds the boxes at zero. The program logs only
+Strings, so the count does not depend on how `Debug.log` treats a bare primitive.
 
 -}
 
@@ -15,10 +16,14 @@ none of which needs a boxed primitive. The program logs only Strings, because a
 import Html exposing (text)
 
 
+{-| A record with one field of each primitive type that is stored raw.
+-}
 type alias Point =
     { x : Int, y : Float, c : Char }
 
 
+{-| Returns `acc` plus the sum of 1 to `n`.
+-}
 sumTo : Int -> Int -> Int
 sumTo acc n =
     if n <= 0 then

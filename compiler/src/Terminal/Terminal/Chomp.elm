@@ -10,7 +10,7 @@ module Terminal.Terminal.Chomp exposing
 flags. This is the parsing half of the command-line framework. The parse
 functions are passed to the chompers separately from the `Parser` and `Flags`
 descriptions in `Terminal.Terminal.Internal`, which the chompers use only for
-error messages and completions. Nothing here checks that the chompers a command
+errors and completions. Nothing here checks that the chompers a command
 runs agree with the arguments and flags it describes.
 
 Each string is a _chunk_: the string together with its position among the
@@ -29,9 +29,9 @@ with `chompExactly` or `chompMultiple`, and the first to succeed wins.
 
 A flag chomper takes out only the first occurrence of its flag, except
 `chompRepeatableFlag`, which takes out every occurrence. `checkForUnknownFlags`,
-run after the flag chompers, treats every string still left that starts with `-`
-as an unknown flag, so a repeated ordinary flag is rejected while a repeatable
-flag may appear any number of times.
+run after the flag chompers, fails if a string still left starts with `-`, so an
+ordinary flag given twice is rejected while a repeatable flag may appear any
+number of times.
 
 Parsing also gathers tab completions. The _suggestion state_ (`Suggest`) that
 is passed from chomper to chomper holds the position of the string to be
@@ -84,10 +84,10 @@ a task giving the tab completions together with the outcome.
 list.
 
 The flag chomper runs over all of `strings`. If it fails, the outcome is
-`BadFlag` and no alternative in `args` is tried. Otherwise each alternative is
-tried in order on the chunks the flag chomper left, and the first to succeed
-gives the arguments. If none does, the outcome is `BadArgs` with each
-alternative's error, in the order tried.
+`BadFlag`, with any completions it had found, and no alternative in `args` is
+tried. Otherwise each alternative is tried in order on the chunks the flag
+chomper left, and the first to succeed gives the arguments. If none does, the
+outcome is `BadArgs` with each alternative's error, in the order tried.
 
 Every alternative starts from the suggestion state the flag chomper left. The
 completions returned are those of that state after the successful alternative,
@@ -112,12 +112,18 @@ chomp maybeIndex strings args (Chomper flagChomper) =
 
 {-| Rewrites the one-letter aliases of value flags in `strings` into their long
 form, before `chomp` sees them. `aliases` pairs each letter with the long name
-it stands for, both without dashes. For the pair `( "O", "opt-level" )`, `-O2`
-and `-O=2` become `--opt-level=2`, and `-O 2` becomes `--opt-level=2` too,
-taking the next string as the value unless it starts with `-`; a lone `-O` with
-no value becomes `--opt-level`, which the flag's chomper reports as missing its
-value. Any other string is left as it is, so an unknown short flag is still
-refused by `checkForUnknownFlags`. Positions are those of the rewritten list.
+it stands for, both without dashes.
+
+For the pair `( "O", "opt-level" )`, `-O2` and `-O=2` become `--opt-level=2`.
+When nothing follows the letter, or only `=`, the next string is taken as the
+value, so `-O 2` becomes `--opt-level=2` too. If there is no next string, or it
+starts with `-`, the result is `--opt-level` with no value.
+
+Unless it is taken as such a value, a string that does not start with `-` and an
+alias is left as it is, so an unknown short flag is still refused by
+`checkForUnknownFlags`. Taking a value from the next string shortens the list,
+and `chomp` counts positions in the list it is given.
+
 -}
 expandShortFlags : List ( String, String ) -> List String -> List String
 expandShortFlags aliases strings =
@@ -206,8 +212,8 @@ with the suggestion state, to whatever runs after it. A failure still carries
 the suggestion state, with any completions found before it.
 
 Chompers are made with `chompArg`, `chompOnOffFlag`, `chompNormalFlag`,
-`checkForUnknownFlags` and `pure`, combined with `map`, `apply` and `andThen`,
-and run by `chomp`, `chompExactly` and `chompMultiple`.
+`chompRepeatableFlag`, `checkForUnknownFlags` and `pure`, combined with `map`,
+`apply` and `andThen`, and run by `chomp`, `chompExactly` and `chompMultiple`.
 
 -}
 type Chomper x a
@@ -500,8 +506,8 @@ tryToParse suggest (Parser parser) parserFn index string =
 string `--flagName` is present, and takes it out, and `False` otherwise.
 
 Only the first occurrence of the flag is taken out. A string after the flag
-that does not start with `-` stays where it was, for the positional arguments.
-`--flagName=value` fails with `FlagWithValue`.
+that does not start with `-` stays where it was. `--flagName=value` fails with
+`FlagWithValue`.
 
 -}
 chompOnOffFlag : String -> Chomper FlagError Bool
@@ -529,11 +535,11 @@ parsed with the parse function, when the flag is present, and `Nothing`
 otherwise.
 
 The value is written `--flagName=value` or `--flagName value`. In the second
-form it is the next string, and only if that does not start with `-`. The flag
-and its value are taken out, and only the first occurrence of the flag is. A
-flag with no value fails with `FlagWithNoValue`, and a value that does not parse
-fails with `FlagWithBadValue`; both carry an expectation built from the
-`Parser`.
+form it is the next string that earlier chompers have left, and only if that
+does not start with `-`. The flag and its value are taken out, and only the first
+occurrence of the flag is. A flag with no value fails with `FlagWithNoValue`,
+and a value that does not parse fails with `FlagWithBadValue`; both carry an
+expectation built from the `Parser`.
 
 -}
 chompNormalFlag : String -> Parser -> (String -> Maybe a) -> Chomper FlagError (Maybe a)
@@ -571,7 +577,7 @@ of times. It gives every value, parsed with the parse function, in the order the
 flags appear, and the empty list when the flag is absent.
 
 Each occurrence is written and parsed as for `chompNormalFlag`, and every
-occurrence is taken out, so `checkForUnknownFlags` never sees a repeat of it.
+occurrence is taken out, which leaves no repeat for `checkForUnknownFlags`.
 The first occurrence with no value or a value that does not parse fails, with
 `FlagWithNoValue` or `FlagWithBadValue` as for `chompNormalFlag`.
 
@@ -626,8 +632,8 @@ type FoundFlag
 `Definitely index value` is a value written after `=` in the flag's own chunk,
 which is at position `index`.
 
-`Possibly chunk` is the chunk after the flag, which does not start with `-`. It
-is the value of a flag that takes one, and an ordinary argument otherwise.
+`Possibly chunk` is the chunk after the flag, which does not start with `-`. A
+flag that takes a value takes it, and an on/off flag leaves it.
 
 `DefNope` means the flag was the last chunk, or the chunk after it starts with
 `-`.
@@ -694,20 +700,20 @@ findFlagHelp revPrev loneFlag flagPrefix chunks =
 -- ====== CHECK FOR UNKNOWN FLAGS ======
 
 
-{-| Creates a chomper that fails with `FlagUnknown` if any chunk left starts
-with `-`, and otherwise succeeds without taking anything.
+{-| Creates a chomper that fails if any chunk left starts with `-`, and
+otherwise succeeds without taking anything. It is meant to run after every flag
+chomper.
 
-It does not look at flag names: any string left that starts with `-` counts. So
-it is meant to run after every flag chomper. A second occurrence of a known
-flag fails with `FlagRepeated`; a lone `-` or a negative number is reported as
-unknown. Repeats of a flag
-chomped with `chompRepeatableFlag` are accepted, because that chomper takes out
-every occurrence before this check runs. The error carries
-the first such string and the `Flags` description, from which nearby names can
-be suggested.
+The first such string decides the error. If it is a flag named in the `Flags`
+description, with or without `=value`, the error is `FlagRepeated`, on the
+grounds that the flag's own chomper has already taken out an earlier occurrence.
+Any other string, such as a lone `-` or a negative number, gives `FlagUnknown`
+with that string and the `Flags` description, from which nearby names can be
+suggested.
 
-For completion, an unknown string at the position being completed offers each
-flag name in the `Flags` description, and `--help`, that begins with it.
+With `FlagUnknown`, a string left that starts with `-` and is at the position
+being completed is offered each flag name in the `Flags` description, and
+`--help`, that begins with it.
 
 -}
 checkForUnknownFlags : Flags -> Chomper FlagError ()

@@ -1,34 +1,41 @@
 //===- EcoToLLVMHeap.cpp - Heap operation lowering patterns ---------------===//
 //
-// Compiled Elm code builds and reads heap objects itself, without calling the runtime for each field. This file
-// turns the eco operations that box, allocate, construct and project heap values into LLVM-dialect code that
-// does so, and lowers the array operations and a few string and list operations, most of them to runtime
-// calls. `populateEcoHeapPatterns` adds the patterns; `lowerAllocGroups` runs on its own, before the pattern
-// conversion.
+// Native code builds and reads heap objects itself where it can, because a runtime call for each object and field would
+// cost too much. This file holds the conversion patterns for the eco operations that box and unbox values, that
+// allocate, build and read lists, tuples, records and customs, and for a few on Strings and lists. `eco.unbox` and the
+// constructions and projections of lists, tuples, records and customs become such code where possible. The others are
+// plain runtime calls: `eco.box` (except of a Bool, which becomes a constant), `eco.allocate`, `eco.allocate_string`,
+// the append of Strings and of lists, and the conversion of an Int or Float to a String. `populateEcoHeapPatterns` adds
+// the patterns. `lowerAllocGroups`, also here, is a separate step that runs before the pattern conversion.
 //
-// Every heap slot is one 64-bit word. Only Int (i64), Float (f64) and Char (i32) are stored unboxed; a Bool is
-// always a boxed `!eco.value`, the True or False embedded constant. In tuples, records and customs each slot's
-// kind is taken from the type its operand had before conversion; a cons cell's head kind comes from the op's
-// verified `head_kind` attribute. The object records the kinds so that the collector knows which slots hold
-// pointers.
+// A field of an object is one 64-bit word, 8-byte aligned: a slot. An Int (i64), Float (f64) or Char (i32) is stored in
+// its slot unboxed, as its own bits. Every other value is stored boxed: the slot holds a heap pointer or an embedded
+// constant, a word that has the form of a pointer but names no object. A Bool is always the constant True or False. A
+// tuple, record or custom records the slot kind of each field (0 boxed, 1 Int, 2 Float, 3 Char), and a cons cell that
+// of its head, so that the collector knows which slots hold pointers. The tail of a cons cell is always boxed. For a
+// record or custom the kinds are worked out here from the types the operands had before conversion. For a tuple or cons
+// cell they are copied from an attribute that the op's verifier has checked against those types.
 //
-// An object is allocated in one of three ways.
+// An object is allocated in one of three ways:
 //
-// 1. Inline. When `inlineAllocEnabled()`, an object of fixed size up to 4096 bytes is allocated with the
-//    `__eco_alloc_inline` marker (`emitInlineAllocWithHeader`), given a constant header word, and then has
-//    every slot stored directly. The backend expands the marker before RS4GC.
-// 2. A runtime call. Otherwise an `eco_alloc_*` function allocates the object. It is not gc-leaf, so RS4GC
-//    makes the call a statepoint. The fields are then stored directly or through gc-leaf store functions.
-// 3. A group. EcoGCPrepare marks a run of adjacent fixed-size allocations with `eco.gc_group_size`, and
-//    `lowerAllocGroups` gives the run one allocation of its total size: the gc-leaf
-//    `eco_gc_alloc_region_fast`, which returns null when it cannot, and otherwise the statepointed
-//    `eco_gc_alloc_region_slow`. Each member is initialised in place by a gc-leaf `eco_init_*_at` call.
+// 1. Inline. When `inlineAllocEnabled()`, a cons cell, a tuple, and a record or custom of at most 4096 bytes that
+//    `lowerAllocGroups` has not already lowered get their memory from `__eco_alloc_inline`. That is a marker, a call
+//    that the backend replaces with inline code that may collect if the nursery has no room. The header word is a
+//    constant and the fields are stored directly.
+// 2. By an allocation function of the runtime (`eco_alloc_*`, `eco_allocate`). The call may collect. LLVM's statepoint
+//    pass, RS4GC, makes it a safepoint because the function is not marked gc-leaf, the mark of a function that never
+//    collects. The fields of a cons cell, tuple, record or custom are stored afterwards.
+// 3. In an allocation group, a run of allocations that EcoGCPrepare has marked to be made together.
+//    `lowerAllocGroups` requests one region for the members it lowers and initialises each object in its part of it.
+//    Members that it leaves in place, such as those of a group in a nested block, are allocated in way 1 or 2.
 //
-// A collection may copy an object and leave a forwarding word in its place, so a field is read through the
-// forwarding check: the pointer goes through the `__eco_resolve_fwd` marker, which stays in
-// `ptr addrspace(1)` so that RS4GC still tracks it, and the backend expands the marker to an inline test of
-// the header. Every slot is 8-byte aligned (HEAP_028), so slot loads are `align 8`. A projection whose operand
-// is a value-level aggregate, an LLVM struct rather than a heap object, is an `extractvalue`.
+// A fresh object, one allocated since the last call that can collect, may be written directly, as no collection has
+// seen it. A field of any other object is read by a runtime call, through one of the markers `__eco_list_head_inline`
+// and `__eco_list_tail_inline`, or, in most cases, inline through the `__eco_resolve_fwd` marker. The backend replaces
+// `__eco_resolve_fwd` with its operand, so the read is a plain load; `inlineResolvedBase` says what the marker is for.
+//
+// A list, tuple, record or custom need not be a heap object. As a value-level aggregate it is an LLVM struct, and
+// projecting from it is an `extractvalue`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,9 +51,11 @@ using namespace mlir;
 using namespace eco;
 using namespace eco::detail;
 
-// The layout constants this file compiles into code must equal the runtime's in Heap.hpp. Each is checked
-// here at compile time, except the bit positions of the header fields: bit-field packing is
-// implementation-defined, so the test `testHeaderWordComposition` checks those at run time.
+// The layout constants that generated code relies on are written out in EcoToLLVMInternal.h and must equal the
+// runtime's in Heap.hpp. The assertions below compare many of them, but not all. Among those not compared are
+// the field offsets in `layout`; `ConstantTag`, which check-ctor-tags.sh compares; and the bit positions of the header
+// fields, because the packing of bit-fields is left to the compiler. HPointerLayoutTest checks the positions of the
+// tag, `unboxed` and `size` at run time, against its own copy of the formula, but not of `refcount` and `builder`.
 static_assert(eco::detail::value_enc::TagStringSlice == Elm::Tag_StringSlice &&
                   eco::detail::value_enc::TagStringUtf8View == Elm::Tag_StringUtf8View &&
                   eco::detail::value_enc::TagStringUtf8Leaf == Elm::Tag_StringUtf8Leaf &&
@@ -70,24 +79,23 @@ static_assert(eco::detail::value_enc::TagForward == Elm::Tag_Forward,
               "value_enc::TagForward out of sync with Elm::Tag_Forward");
 static_assert(eco::detail::value_enc::TagBits == TAG_BITS,
               "value_enc::TagBits out of sync with TAG_BITS");
-// The inline get_tag lowering tells these two tags apart.
+// The header words of inline cons cells and customs are composed from these tags.
 static_assert(eco::detail::value_enc::TagCons == Elm::Tag_Cons,
               "value_enc::TagCons out of sync with Elm::Tag_Cons");
 static_assert(eco::detail::value_enc::TagCustom == Elm::Tag_Custom,
               "value_enc::TagCustom out of sync with Elm::Tag_Custom");
-// The null-cons constant lowering and the inline get_tag lowering build and decode null-cons words
-// (HEAP_044) from these.
+// The word of a null-cons constant, which stands for a constructor without fields, is built and decoded from these.
 static_assert(eco::detail::value_enc::NullConsShift == NULL_CONS_SHIFT,
               "value_enc::NullConsShift out of sync with NULL_CONS_SHIFT");
 static_assert(eco::detail::value_enc::NullConsMax == NULL_CONS_MAX,
               "value_enc::NullConsMax out of sync with NULL_CONS_MAX");
 static_assert(eco::detail::value_enc::NullCons == Elm::Const_NullCons,
               "value_enc::NullCons out of sync with Elm::Const_NullCons");
-// The record and custom kind-word layout, and the largest record and custom, which must be smaller than
-// 32 KiB, EcoGCPrepare's `GroupLargeObjectThreshold`.
+// The number of slot kinds in the word after the header of a custom and of a record.
 static_assert(eco::detail::layout::CustomHdrSlots == Elm::CUSTOM_HDR_SLOTS);
 static_assert(eco::detail::layout::RecordHdrSlots == Elm::RECORD_HDR_SLOTS);
-// The flat String size, hash slot included (HEAP_088).
+// The size of a flat UTF-16 String without the hash-slot flag, at sample lengths. Most are around the length from which
+// every such String has a 4-byte hash slot.
 static_assert(eco::detail::layout::StringHashSlotMinUnits == Elm::kStringHashSlotMinUnits);
 static_assert(eco::detail::layout::utf16StringByteSize(1) == Elm::flatStringByteSize(1, 2) &&
               eco::detail::layout::utf16StringByteSize(31) == Elm::flatStringByteSize(31, 2) &&
@@ -96,12 +104,14 @@ static_assert(eco::detail::layout::utf16StringByteSize(1) == Elm::flatStringByte
               eco::detail::layout::utf16StringByteSize(34) == Elm::flatStringByteSize(34, 2) &&
               eco::detail::layout::utf16StringByteSize(35) == Elm::flatStringByteSize(35, 2) &&
               eco::detail::layout::utf16StringByteSize(1000) == Elm::flatStringByteSize(1000, 2));
+// The number of slot kinds in an extension kind word. The widest record and custom must also stay below 32 KiB, the
+// size that an allocation group must stay below (`GroupLargeObjectThreshold` in EcoGCPrepare.cpp).
 static_assert(eco::detail::layout::SlotsPerExtWord == Elm::SLOTS_PER_EXT_WORD);
 static_assert(eco::detail::layout::recordByteSize(Elm::RECORD_MAX_FIELDS) < 32 * 1024,
               "wide records must stay below GroupLargeObjectThreshold (young, no barrier needed)");
 static_assert(eco::detail::layout::customByteSize(Elm::CUSTOM_MAX_FIELDS) < 32 * 1024,
               "wide customs must stay below GroupLargeObjectThreshold (young, no barrier needed)");
-// The inline allocations compose header words from these tags.
+// More object tags. The header words of inline allocations are composed from those of tuples, records and closures.
 static_assert(eco::detail::value_enc::TagInt == Elm::Tag_Int,
               "value_enc::TagInt out of sync with Elm::Tag_Int");
 static_assert(eco::detail::value_enc::TagFloat == Elm::Tag_Float,
@@ -116,7 +126,7 @@ static_assert(eco::detail::value_enc::TagRecord == Elm::Tag_Record,
               "value_enc::TagRecord out of sync with Elm::Tag_Record");
 static_assert(eco::detail::value_enc::TagClosure == Elm::Tag_Closure,
               "value_enc::TagClosure out of sync with Elm::Tag_Closure");
-// The object sizes the inline allocations use.
+// Object sizes from `layout`, among them those that inline allocations use.
 static_assert(eco::detail::layout::Tuple2Size == sizeof(Elm::Tuple2) &&
               eco::detail::layout::Tuple3Size == sizeof(Elm::Tuple3) &&
               eco::detail::layout::ConsSize == sizeof(Elm::Cons) &&
@@ -130,17 +140,17 @@ static_assert(eco::detail::layout::Tuple2Size == sizeof(Elm::Tuple2) &&
 
 namespace {
 
-// Defined further down; ListConstructOpLowering uses it.
+// Declared here for `ListConstructOpLowering`.
 static Value widenFieldToI64(Value val, Location loc,
                              ConversionPatternRewriter &rewriter);
 
 //===----------------------------------------------------------------------===//
-// Inline heap reads, through the forwarding check
+// Inline heap reads
 //===----------------------------------------------------------------------===//
 
-// Returns the address of the object `hptr` names, after following a forwarding word, as the result of the
-// `__eco_resolve_fwd` marker. `hptr` must name a heap object, not an embedded constant. This is the same as
-// `inlineResolvedBase`.
+/// Returns `hptr` passed through the `__eco_resolve_fwd` marker, for use as the base of a heap read.
+///
+/// `hptr` must point to a heap object, not be an embedded constant. This emits what `inlineResolvedBase` emits.
 static Value emitResolvedBase(Value hptr, Location loc,
                               ConversionPatternRewriter &rewriter,
                               const EcoRuntime &runtime) {
@@ -149,7 +159,7 @@ static Value emitResolvedBase(Value hptr, Location loc,
         .getResult();
 }
 
-// Returns a `ptr addrspace(1)` to byte `byteOffset` of the object `hptr` names, after the forwarding check.
+/// Returns a `ptr addrspace(1)` to byte `byteOffset`, an i64, of the heap object `hptr`.
 static Value emitInlineFieldPtr(Value hptr, Value byteOffset, Location loc,
                                 ConversionPatternRewriter &rewriter,
                                 const EcoRuntime &runtime) {
@@ -161,8 +171,7 @@ static Value emitInlineFieldPtr(Value hptr, Value byteOffset, Location loc,
                                         ValueRange{byteOffset});
 }
 
-// Returns the boxed slot at byte `offsetBytes` of the object `hptr` names, read through the forwarding check,
-// as a `ptr addrspace(1)`. The loaded word becomes a pointer through `heapLoadI64ToValue`.
+/// Returns the boxed value in the slot at byte `offsetBytes` of the heap object `hptr`, as a `ptr addrspace(1)`.
 static Value emitInlineBoxedLoad(Value hptr, int64_t offsetBytes, Location loc,
                                  ConversionPatternRewriter &rewriter,
                                  const EcoRuntime &runtime) {
@@ -175,8 +184,8 @@ static Value emitInlineBoxedLoad(Value hptr, int64_t offsetBytes, Location loc,
     return heapLoadI64ToValue(rewriter, loc, loaded);
 }
 
-// Returns the unboxed slot at byte `offsetBytes` of the object `hptr` names, read through the forwarding check
-// as a `primTy`, which is i64, f64 or i32.
+/// Returns the unboxed value in the slot at byte `offsetBytes` of the heap object `hptr`, loaded as a `primTy`: i64,
+/// f64 or i32.
 static Value emitInlinePrimLoad(Value hptr, int64_t offsetBytes, Type primTy,
                                 Location loc,
                                 ConversionPatternRewriter &rewriter,
@@ -193,16 +202,18 @@ static Value emitInlinePrimLoad(Value hptr, int64_t offsetBytes, Type primTy,
 // Allocation sizes for groups
 //===----------------------------------------------------------------------===//
 
-// Returns the size in bytes, a multiple of 8, of the object `op` allocates, or 0 for an op whose size is not
-// known here, including every box (a box is never in a group, REP_BOX_002). It must agree byte for byte with `getFixedAllocSizeForGrouping` in
-// EcoGCPrepare.cpp, which sizes the same groups; the two are separate copies.
+/// Returns the size in bytes, a multiple of 8, of the object that `op` allocates as a member of an allocation group, or
+/// 0 for an op that cannot be a member, such as an `eco.box` or a custom with a hash slot.
+///
+/// The members are placed in their region by these sizes. For each op that EcoGCPrepare puts in a group of two
+/// or more, the result must equal that of `getFixedAllocSizeForGrouping` in EcoGCPrepare.cpp, a separate copy.
 static int64_t computeAllocSize(Operation *op) {
     if (auto allocStr = dyn_cast<eco::AllocateStringOp>(op))
         return static_cast<int64_t>(layout::utf16StringByteSize(allocStr.getLength()));
     if (isa<eco::ListConstructOp>(op)) return 24;
     if (isa<eco::Tuple2ConstructOp>(op)) return 24;
     if (isa<eco::Tuple3ConstructOp>(op)) return 32;
-    // Includes the extension kind words (HEAP_019).
+    // Includes the extension kind words that follow the fields of a wide record or custom.
     if (auto recOp = dyn_cast<eco::RecordConstructOp>(op))
         return static_cast<int64_t>(layout::recordByteSize(recOp.getFieldCount()));
     if (auto customOp = dyn_cast<eco::CustomConstructOp>(op))
@@ -214,21 +225,15 @@ static int64_t computeAllocSize(Operation *op) {
 // eco.box
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.box`, which turns an Int (i64), Float (f64), Char (i32) or Bool (i1) into an
- * `!eco.value`.
- *
- * An Int, Float or Char becomes a 16-byte object of tag Int, Float or Char that holds the value in the word
- * after its header, made by `eco_alloc_int`, `eco_alloc_float` or `eco_alloc_char`. It is never allocated
- * inline, whatever `inlineAllocEnabled()` says, so that every box passes through the runtime's box check and
- * census (REP_BOX_002).
- * A Bool allocates nothing: it becomes the True or False embedded constant (CGEN_019). Any other operand type
- * fails with an error.
- */
+/// The pattern that lowers `eco.box`, which turns an Int, Float, Char or Bool into an `!eco.value`.
+///
+/// An Int, Float or Char becomes an object made by `eco_alloc_int`, `eco_alloc_float` or `eco_alloc_char`. It is not
+/// allocated inline even when `inlineAllocEnabled()`, so that the runtime can check and count every box. A Bool
+/// allocates nothing: it becomes the True or False constant. An operand of any other type is an error.
 struct BoxOpLowering : public OpConversionPattern<BoxOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     BoxOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                   const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -243,6 +248,15 @@ struct BoxOpLowering : public OpConversionPattern<BoxOp> {
         Value input = adaptor.getValue();
         Type inputType = input.getType();
         Value result;
+
+        if (op->hasAttr("eco.on_stack")) {    // Never a Bool.
+            const uint64_t tag = inputType.isInteger(64) ? value_enc::TagInt : inputType.isF64() ? value_enc::TagFloat : value_enc::TagChar;
+            result = emitObjectAlloc(op, rewriter, loc, runtime, layout::BoxedPrimSize,
+                                     value_enc::composeHeader(tag, 0, layout::BoxedPrimSize));
+            emitFreshFieldStore(rewriter, loc, result, layout::HeaderSize, input, op.getValue().getType());
+            rewriter.replaceOp(op, result);
+            return success();
+        }
 
         if (inputType.isInteger(64)) {
             result = emitAllocWithSafepoint(
@@ -281,17 +295,15 @@ struct BoxOpLowering : public OpConversionPattern<BoxOp> {
 // eco.unbox
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.unbox`, which reads the Int, Float, Char or Bool out of an `!eco.value`.
- *
- * For a Bool result the operand is compared with the True constant, so any other word gives false. For any
- * other result the operand must name a boxed object of that kind, and the value is loaded from the word after
- * its header, through the forwarding check.
- */
+/// The pattern that lowers `eco.unbox`, which reads an Int, Float, Char or Bool out of an `!eco.value`.
+///
+/// For a Bool the operand is compared with the True constant, so any other word gives false. For any other result type
+/// the operand must point to a boxed object of that type, whose value is loaded from the word after the header. Nothing
+/// checks this.
 struct UnboxOpLowering : public OpConversionPattern<UnboxOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     UnboxOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                     const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -329,13 +341,13 @@ struct UnboxOpLowering : public OpConversionPattern<UnboxOp> {
 // eco.allocate
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.allocate` to a call of `eco_allocate` with the op's size and the Custom tag.
- */
+/// The pattern that lowers `eco.allocate` to a call of `eco_allocate` with the op's size and the tag Custom.
+///
+/// The op's `type` and `needs_root` attributes are ignored.
 struct AllocateOpLowering : public OpConversionPattern<AllocateOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     AllocateOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                        const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -363,14 +375,14 @@ struct AllocateOpLowering : public OpConversionPattern<AllocateOp> {
 // eco.allocate_string
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.allocate_string` to a call of `eco_alloc_string` with the op's length,
- * passed as an i32.
- */
+/// The pattern that lowers an `eco.allocate_string` that `lowerAllocGroups` has left in place to a call of
+/// `eco_alloc_string`.
+///
+/// For length 0 that call returns the Empty constant, whereas `lowerAllocGroups` makes an object even then.
 struct AllocateStringOpLowering : public OpConversionPattern<AllocateStringOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     AllocateStringOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                              const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -398,18 +410,15 @@ struct AllocateStringOpLowering : public OpConversionPattern<AllocateStringOp> {
 // eco.construct.list
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.construct.list`, which makes a cons cell from a head and a tail.
- *
- * The op's `head_kind` (0 boxed, 1 Int, 2 Float, 3 Char) goes into the cell's header, so that the collector
- * knows whether the head slot holds a pointer. When `inlineAllocEnabled()` the cell is allocated inline and
- * both slots are stored directly. Otherwise `eco_alloc_cons_uninit` allocates it with the head kind already
- * set, and the head and tail are stored by the `eco_store_cons_head*` and `eco_store_cons_tail` calls.
- */
+/// The pattern that lowers `eco.construct.list`, which makes a cons cell from a head and a tail.
+///
+/// The op's `head_kind`, the slot kind of the head, goes into the cell's header. When `inlineAllocEnabled()` the cell
+/// is allocated inline and both slots are stored directly. Otherwise `eco_alloc_cons_uninit` allocates it, and gc-leaf
+/// runtime calls store the head and the tail.
 struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     ListConstructOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -425,12 +434,12 @@ struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
         Value tailVal  = adaptor.getTail();
         uint32_t headKind = static_cast<uint32_t>(op.getHeadKind()) & 0x3;
 
-        // ListConstructOp::verify ties head_kind to the head's type, so storing by type stores what the kind
-        // says. Nothing can collect before both stores, so the cell is not zeroed.
+        // The verifier ties `head_kind` to the head's type, so a store chosen by type agrees with the kind in the
+        // header. Nothing can collect before both slots are stored, so the cell need not be zeroed first.
         if (inlineAllocEnabled()) {
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagCons, headKind, layout::ConsSize);
-            Value consHPtr = emitInlineAllocWithHeader(
+            Value consHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::ConsSize, header);
             emitFreshFieldStore(rewriter, loc, consHPtr,
                 layout::ConsHeadOffset, headLLVM, op.getHead().getType());
@@ -442,8 +451,7 @@ struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
 
         auto headKindVal = LLVM::ConstantOp::create(rewriter, loc, i32Ty, headKind);
 
-        // eco_alloc_cons_uninit sets head_kind and zeroes both slots, so the cell is valid for a collection
-        // before the stores below.
+        // The call sets the head kind and zeroes both slots.
         Value consHPtr = emitAllocWithSafepoint(
             op, rewriter, runtime,
             runtime.getOrCreateAllocConsUninit(rewriter),
@@ -458,7 +466,7 @@ struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
                 runtime.getOrCreateStoreConsHeadF64(rewriter),
                 ValueRange{consHPtr, headLLVM});
         } else {
-            // kind == 1 (Int/i64) or 3 (Char/i32).
+            // An Int or a Char.
             Value widened = widenFieldToI64(headLLVM, loc, rewriter);
             LLVM::CallOp::create(rewriter, loc,
                 runtime.getOrCreateStoreConsHeadI64(rewriter),
@@ -477,18 +485,16 @@ struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
 // eco.project.list_head
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.list_head`, which reads the head of a non-empty list.
- *
- * A value-level cons (an LLVM struct) gives its first element. An Int, Float or Char result is read by
- * `eco_cons_head_i64`, `eco_cons_head_f64` or `eco_cons_head_char`, which accept a head stored boxed or
- * unboxed. A boxed result is the `__eco_list_head_inline` marker in a module with `eco.list_chunks`, where the
- * node may be a chunk view, and otherwise an inline load of the head slot.
- */
+/// The pattern that lowers `eco.project.list_head`, which reads the first element of a non-empty list.
+///
+/// A value-level cons gives its first struct element. An Int, Float or Char is read by `eco_cons_head_i64`,
+/// `eco_cons_head_f64` or `eco_cons_head_char`, which need it to be stored unboxed. A boxed element is loaded from the
+/// head slot of the cell, unless `EcoRuntime::listChunks` is set. Then the list may start with a chunk view, a node
+/// that stands for a run of elements in an array, and the `__eco_list_head_inline` marker reads either form.
 struct ListHeadOpLowering : public OpConversionPattern<ListHeadOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     ListHeadOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                        const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -528,7 +534,7 @@ struct ListHeadOpLowering : public OpConversionPattern<ListHeadOp> {
             return success();
         }
 
-        // The backend expands the marker into an inline load for a cons cell and a helper call for a chunk view.
+        // The backend replaces the marker with an inline load for a cons cell and a gc-leaf call for a chunk view.
         if (runtime.listChunks) {
             auto markerFunc = runtime.getOrCreateListHeadInlineMarker(rewriter);
             auto call = LLVM::CallOp::create(rewriter, loc, markerFunc,
@@ -547,17 +553,15 @@ struct ListHeadOpLowering : public OpConversionPattern<ListHeadOp> {
 // eco.project.list_tail
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.list_tail`, which reads the tail of a non-empty list.
- *
- * A value-level cons gives its second element. In a module with `eco.list_chunks` the result is the
- * `__eco_list_tail_inline` marker, since the tail of a chunk view may be a new view that has to be allocated.
- * Otherwise it is an inline load of the tail slot.
- */
+/// The pattern that lowers `eco.project.list_tail`, which returns a non-empty list without its first element.
+///
+/// A value-level cons gives its second struct element. Otherwise the tail slot of the cell is loaded, unless
+/// `EcoRuntime::listChunks` is set. Then the `__eco_list_tail_inline` marker is used, since the list may start with a
+/// chunk view, whose tail may be a view that has to be allocated.
 struct ListTailOpLowering : public OpConversionPattern<ListTailOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     ListTailOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                        const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -576,8 +580,8 @@ struct ListTailOpLowering : public OpConversionPattern<ListTailOp> {
             return success();
         }
 
-        // The backend expands the marker into an inline load for a cons cell and, for a chunk view, a call that
-        // may allocate.
+        // The backend replaces the marker with an inline load for a cons cell and, for a chunk view, a call that may
+        // collect.
         if (runtime.listChunks) {
             auto markerFunc = runtime.getOrCreateListTailInlineMarker(rewriter);
             auto call = LLVM::CallOp::create(rewriter, loc, markerFunc,
@@ -596,12 +600,11 @@ struct ListTailOpLowering : public OpConversionPattern<ListTailOp> {
 // Field widening
 //===----------------------------------------------------------------------===//
 
-// Returns `val` as the 64-bit word a heap slot holds: a `ptr addrspace(1)` through `heapStoreValueToI64`, a
-// narrower integer zero-extended, an f64 bitcast, and anything else, an i64 included, unchanged.
-//
-// The word of a boxed value is not tracked by the collector, so the caller must use it at once, in a store or
-// as an argument to a gc-leaf call. EcoToLLVMValueAgg.cpp has its own copy of this function; the two must
-// change together.
+/// Returns `val` as the 64-bit word that a slot holds: a boxed value through `heapStoreValueToI64`, a narrower integer
+/// zero-extended, an f64 bitcast, and anything else unchanged.
+///
+/// The collector does not track the word of a boxed value, so it must go straight into a store or a gc-leaf call.
+/// `widenFieldToI64Local` in EcoToLLVMValueAgg.cpp is a separate copy of this function; the two must change together.
 static Value widenFieldToI64(Value val, Location loc,
                              ConversionPatternRewriter &rewriter) {
     auto i64Ty = IntegerType::get(rewriter.getContext(), 64);
@@ -621,19 +624,15 @@ static Value widenFieldToI64(Value val, Location loc,
 // eco.construct.tuple2
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.construct.tuple2`.
- *
- * The op's `unboxed_bitmap`, two bits of slot kind per field, is copied into the header. When
- * `inlineAllocEnabled()` the tuple is allocated inline and both fields are stored directly. Otherwise
- * `eco_alloc_tuple2_uninit` allocates it, and the fields are stored directly when `inlineDerefExtEnabled()`,
- * or else by the `eco_store_tuple_field*` calls. Each field's word is chosen by the type its operand had
- * before conversion.
- */
+/// The pattern that lowers `eco.construct.tuple2`, which makes a tuple of two fields.
+///
+/// The op's `unboxed_bitmap`, the slot kinds at 2 bits a field, goes into the header. When `inlineAllocEnabled()` the
+/// tuple is allocated inline and its fields are stored directly. Otherwise `eco_alloc_tuple2_uninit` allocates it. The
+/// fields are then stored directly when `inlineDerefExtEnabled()`, and by gc-leaf runtime calls when not.
 struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     Tuple2ConstructOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                               const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -645,7 +644,7 @@ struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp>
         auto *ctx = rewriter.getContext();
         auto i32Ty = IntegerType::get(ctx, 32);
 
-        // Boxed operands stay `ptr addrspace(1)` across the allocation call, so RS4GC relocates them.
+        // A boxed operand stays a `ptr addrspace(1)` across the allocation, so that RS4GC relocates it.
         Value aLLVM = adaptor.getA();
         Value bLLVM = adaptor.getB();
         Type aOrig = op.getA().getType();
@@ -653,13 +652,13 @@ struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp>
 
         int64_t unboxedMask = op.getUnboxedBitmap();
 
-        // A tuple's header size field holds its byte size.
+        // The size field of a tuple's header is its size in bytes.
         if (inlineAllocEnabled()) {
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagTuple2,
                 static_cast<uint64_t>(unboxedMask) & 0xF,
                 layout::Tuple2Size);
-            Value tuple = emitInlineAllocWithHeader(
+            Value tuple = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::Tuple2Size, header);
             emitFreshFieldStore(rewriter, loc, tuple,
                 layout::Tuple2FirstOffset, aLLVM, aOrig);
@@ -682,7 +681,7 @@ struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp>
         auto storeFieldF64   = runtime.getOrCreateStoreTupleFieldF64(rewriter);
 
         auto storeOne = [&](unsigned idx, Value v, Type origTy) {
-            // A fresh tuple may be written directly (HEAP_031).
+            // The tuple is fresh, so it may be written directly.
             if (inlineDerefExtEnabled()) {
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::HeaderSize + int64_t(idx) * layout::PtrSize, v, origTy);
@@ -716,13 +715,12 @@ struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp>
 // eco.construct.tuple3
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.construct.tuple3`, as `Tuple2ConstructOpLowering` does for two fields.
- */
+/// The pattern that lowers `eco.construct.tuple3`, which makes a tuple of three fields, in the way that
+/// `Tuple2ConstructOpLowering` makes one of two.
 struct Tuple3ConstructOpLowering : public OpConversionPattern<Tuple3ConstructOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     Tuple3ConstructOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                               const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -748,7 +746,7 @@ struct Tuple3ConstructOpLowering : public OpConversionPattern<Tuple3ConstructOp>
                 value_enc::TagTuple3,
                 static_cast<uint64_t>(unboxedMask) & 0x3F,
                 layout::Tuple3Size);
-            Value tuple = emitInlineAllocWithHeader(
+            Value tuple = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::Tuple3Size, header);
             emitFreshFieldStore(rewriter, loc, tuple,
                 layout::Tuple3FirstOffset, aLLVM, aOrig);
@@ -773,7 +771,7 @@ struct Tuple3ConstructOpLowering : public OpConversionPattern<Tuple3ConstructOp>
         auto storeFieldF64   = runtime.getOrCreateStoreTupleFieldF64(rewriter);
 
         auto storeOne = [&](unsigned idx, Value v, Type origTy) {
-            // A fresh tuple may be written directly (HEAP_031).
+            // The tuple is fresh, so it may be written directly.
             if (inlineDerefExtEnabled()) {
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::HeaderSize + int64_t(idx) * layout::PtrSize, v, origTy);
@@ -808,17 +806,14 @@ struct Tuple3ConstructOpLowering : public OpConversionPattern<Tuple3ConstructOp>
 // eco.project.tuple2
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.tuple2`, which reads field 0 or 1 of a tuple.
- *
- * A value-level aggregate (an LLVM struct) gives its element. Otherwise the slot is loaded through the
- * forwarding check, as an `!eco.value` or as an i64, f64 or i32; any other result type, Bool included,
- * fails with an error.
- */
+/// The pattern that lowers `eco.project.tuple2`, which reads field 0 or 1 of a tuple of two.
+///
+/// A value-level aggregate gives its struct element. Otherwise the field's slot is loaded, as an `!eco.value`, i64, f64
+/// or i32. Any other result type is then an error. That includes i1, because a Bool is stored boxed.
 struct Tuple2ProjectOpLowering : public OpConversionPattern<Tuple2ProjectOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     Tuple2ProjectOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -859,17 +854,14 @@ struct Tuple2ProjectOpLowering : public OpConversionPattern<Tuple2ProjectOp> {
 // eco.project.tuple3
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.tuple3`, which reads field 0, 1 or 2 of a tuple.
- *
- * A value-level aggregate (an LLVM struct) gives its element. Otherwise the slot is loaded through the
- * forwarding check, as an `!eco.value` or as an i64, f64 or i32; any other result type, Bool included,
- * fails with an error.
- */
+/// The pattern that lowers `eco.project.tuple3`, which reads field 0, 1 or 2 of a tuple of three.
+///
+/// A value-level aggregate gives its struct element. Otherwise the field's slot is loaded, as an `!eco.value`, i64, f64
+/// or i32. Any other result type is then an error. That includes i1, because a Bool is stored boxed.
 struct Tuple3ProjectOpLowering : public OpConversionPattern<Tuple3ProjectOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     Tuple3ProjectOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -910,20 +902,19 @@ struct Tuple3ProjectOpLowering : public OpConversionPattern<Tuple3ProjectOp> {
 // eco.construct.record
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.construct.record`.
- *
- * Each slot's kind comes from the type its operand had before conversion; the op's kind attributes are only
- * checked by the verifier. The first `layout::RecordHdrSlots` kinds are packed into the word after the header,
- * and the rest into extension kind words after the last field (HEAP_019). When `inlineAllocEnabled()`, a
- * record of at most 4096 bytes is allocated inline, and its kind word, fields and extension words are stored
- * directly. Otherwise `eco_alloc_record` allocates it with the packed kinds, and the fields and extension
- * words are stored directly when `inlineDerefExtEnabled()`, or else by the `eco_store_record_field*` calls.
- */
+/// The pattern that lowers `eco.construct.record`.
+///
+/// The slot kinds come from the types the operands had before conversion; the op's `slot_kinds` is not read. The first
+/// `layout::RecordHdrSlots` kinds go in the word after the header, and the rest in extension kind words after the last
+/// field.
+///
+/// When `inlineAllocEnabled()`, a record of at most 4096 bytes is allocated inline and all its words are stored
+/// directly. Otherwise `eco_alloc_record` allocates it with the first kinds in place. The fields and extension words
+/// are then stored directly when `inlineDerefExtEnabled()`, and by gc-leaf runtime calls when not.
 struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     RecordConstructOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                               const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -949,13 +940,13 @@ struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp>
 
         auto fields = adaptor.getFields();
 
-        // The header's size field holds the field count, and its unboxed field the number of extension words.
-        // 4096 bytes is the largest object the inline expansion accepts.
+        // The size field of a record's header is its number of fields, and the `unboxed` field its number of extension
+        // words. 4096 bytes is the most that `__eco_alloc_inline` accepts.
         uint64_t recByteSize = layout::recordByteSize(static_cast<uint64_t>(fieldCount));
         if (inlineAllocEnabled() && recByteSize <= 4096) {
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagRecord, K, static_cast<uint64_t>(fieldCount));
-            Value objHPtr = emitInlineAllocWithHeader(
+            Value objHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, recByteSize, header);
             emitInlineAllocMetaWord(rewriter, loc, objHPtr,
                                     static_cast<uint64_t>(unboxedBitmap));
@@ -984,7 +975,7 @@ struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp>
         for (int64_t i = 0; i < fieldCount; i++) {
             Type origType = origFields[i].getType();
             Value fieldVal = fields[i];
-            // A fresh record may be written directly (HEAP_031).
+            // The record is fresh, so it may be written directly.
             if (inlineDerefExtEnabled()) {
                 emitFreshFieldStore(rewriter, loc, objHPtr,
                     layout::RecordFieldsOffset + i * layout::PtrSize, fieldVal, origType);
@@ -1003,7 +994,7 @@ struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp>
                 LLVM::CallOp::create(rewriter, loc, storeI64Func,
                     ValueRange{objHPtr, idx, widened});
             } else {
-                // A boxed field is passed as `ptr addrspace(1)`.
+                // Passed as a `ptr addrspace(1)`, not as a word.
                 LLVM::CallOp::create(rewriter, loc, storeFunc,
                     ValueRange{objHPtr, idx, fieldVal});
             }
@@ -1020,17 +1011,14 @@ struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp>
 // eco.project.record
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.record`, which reads a field of a record by index.
- *
- * A value-level aggregate (an LLVM struct) gives its element. Otherwise the slot is loaded through the
- * forwarding check, as an `!eco.value` or as an i64, f64 or i32; any other result type, Bool included,
- * fails with an error.
- */
+/// The pattern that lowers `eco.project.record`, which reads a field of a record by its index.
+///
+/// A value-level aggregate gives its struct element. Otherwise the field's slot is loaded, as an `!eco.value`, i64, f64
+/// or i32. Any other result type is then an error. That includes i1, because a Bool is stored boxed.
 struct RecordProjectOpLowering : public OpConversionPattern<RecordProjectOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     RecordProjectOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1071,20 +1059,25 @@ struct RecordProjectOpLowering : public OpConversionPattern<RecordProjectOp> {
 // eco.construct.custom
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.construct.custom`, which makes a value of a custom type from a constructor tag
- * and its fields.
- *
- * Kinds are found and packed as for a record, with `layout::CustomHdrSlots` kinds in the header word. When
- * `inlineAllocEnabled()`, a value of at most 4096 bytes is allocated inline, and the word after its header
- * holds the constructor tag in its low 16 bits and the packed kinds above them. Otherwise `eco_alloc_custom`
- * allocates it from the tag and field count, the fields and extension words are stored as for a record, and
- * `eco_set_unboxed` then writes the packed kinds if any of them is not boxed.
- */
+/// The pattern that lowers `eco.construct.custom`, which makes a value of a custom type from a constructor tag and at
+/// least one field.
+///
+/// The slot kinds are found and stored as for a record, except that the word after the header holds the constructor tag
+/// in its low 16 bits and the first `layout::CustomHdrSlots` kinds above them.
+///
+/// When `inlineAllocEnabled()`, an object of at most 4096 bytes is allocated inline, and its tag, kinds and fields are
+/// stored directly. Otherwise `eco_alloc_custom` allocates it, the fields and extension words are stored as for a
+/// record, and `eco_set_unboxed` writes the first kinds if any of them is not 0.
+///
+/// An op with `hash_slot` gets an object with one more word at the end, a cache for the value's hash, and a flag in the
+/// header that says so (`eco_alloc_custom_hash_slot` is then the allocation function). The inline form does not write
+/// the word; the `eco.hashed.view` that must use the result does.
+///
+/// An op with `_census_id` is counted by the constructor census, a debugging count by constructor class.
 struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     CustomConstructOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                               const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1108,16 +1101,14 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
             layout::CustomHdrSlots);
         const uint64_t K = pk.ext.size();
 
-        // The constructor census (plans/constructor-representation-levels.md, M0): count the
-        // allocation, and keep the class id in the header's low 14 `refcount` bits so that the minor
-        // GC can attribute the object's promotion.
+        // The census class id is also kept in the low 14 bits of the header's `refcount` field, so that the
+        // collector can count the object under it when it promotes the object to the old generation.
         uint64_t censusId = 0;
         auto censusAttr = op->getAttrOfType<IntegerAttr>("_census_id");
         if (censusAttr)
             censusId = static_cast<uint64_t>(censusAttr.getInt()) & 0x3FFF;
 
-        // As for a record; the meta word also carries the constructor tag. A hash-slotted object (HEAP_090)
-        // has one more word, which the `eco.hashed.view` that follows writes.
+        // The 8 bytes are the hash slot.
         const bool hashSlot = op.getHashSlot();
         uint64_t cusByteSize = layout::customByteSize(static_cast<uint64_t>(opSize)) + (hashSlot ? 8 : 0);
         if (inlineAllocEnabled() && cusByteSize <= 4096) {
@@ -1135,7 +1126,7 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
                 LLVM::CallOp::create(rewriter, loc, runtime.getOrCreateCtorCensusCount(rewriter),
                                      ValueRange{idVal, whichVal});
             }
-            Value objHPtr = emitInlineAllocWithHeader(
+            Value objHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, cusByteSize, header);
             emitInlineAllocMetaWord(rewriter, loc, objHPtr, meta);
             auto fieldsInl = adaptor.getFields();
@@ -1170,7 +1161,7 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
         for (int64_t i = 0; i < opSize; i++) {
             Type origType = origFields[i].getType();
             Value fieldVal = fields[i];
-            // A fresh custom may be written directly (HEAP_031).
+            // The object is fresh, so it may be written directly.
             if (inlineDerefExtEnabled()) {
                 emitFreshFieldStore(rewriter, loc, objHPtr,
                     layout::CustomFieldsOffset + i * layout::PtrSize, fieldVal, origType);
@@ -1189,7 +1180,7 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
                 LLVM::CallOp::create(rewriter, loc, storeI64Func,
                     ValueRange{objHPtr, idx, widened});
             } else {
-                // A boxed field is passed as `ptr addrspace(1)`.
+                // Passed as a `ptr addrspace(1)`, not as a word.
                 LLVM::CallOp::create(rewriter, loc, storeFunc,
                     ValueRange{objHPtr, idx, fieldVal});
             }
@@ -1214,17 +1205,14 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
 // eco.project.custom
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.project.custom`, which reads a field of a custom value by index.
- *
- * A value-level aggregate (an LLVM struct) gives its element. Otherwise the slot is loaded through the
- * forwarding check, as an `!eco.value` or as an i64, f64 or i32; any other result type, Bool included,
- * fails with an error.
- */
+/// The pattern that lowers `eco.project.custom`, which reads a field of a custom by its index.
+///
+/// A value-level aggregate gives its struct element. Otherwise the field's slot is loaded, as an `!eco.value`, i64, f64
+/// or i32. Any other result type is then an error. That includes i1, because a Bool is stored boxed.
 struct CustomProjectOpLowering : public OpConversionPattern<CustomProjectOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     CustomProjectOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1265,13 +1253,11 @@ struct CustomProjectOpLowering : public OpConversionPattern<CustomProjectOp> {
 // eco.string.append / eco.list.append
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.string.append` to a call of `eco_string_append`.
- */
+/// The pattern that lowers `eco.string.append` to a call of `eco_string_append`, which may collect.
 struct StringAppendOpLowering : public OpConversionPattern<StringAppendOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     StringAppendOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                            const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1286,13 +1272,11 @@ struct StringAppendOpLowering : public OpConversionPattern<StringAppendOp> {
     }
 };
 
-/**
- * The pattern that lowers `eco.list.append` to a call of `eco_list_append`.
- */
+/// The pattern that lowers `eco.list.append` to a call of `eco_list_append`, which may collect.
 struct ListAppendOpLowering : public OpConversionPattern<ListAppendOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     ListAppendOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                          const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1311,12 +1295,10 @@ struct ListAppendOpLowering : public OpConversionPattern<ListAppendOp> {
 // eco.string.from_int / from_float
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that lowers `eco.string.from_int` to a call of `elm_string_from_int`.
- */
+/// The pattern that lowers `eco.string.from_int` to a call of `elm_string_from_int`, which may collect.
 struct StringFromIntOpLowering : public OpConversionPattern<StringFromIntOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
-    // Creates the pattern, which keeps a reference to `runtime`.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     StringFromIntOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                             const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1332,12 +1314,10 @@ struct StringFromIntOpLowering : public OpConversionPattern<StringFromIntOp> {
     }
 };
 
-/**
- * The pattern that lowers `eco.string.from_float` to a call of `elm_string_from_double`.
- */
+/// The pattern that lowers `eco.string.from_float` to a call of `elm_string_from_double`, which may collect.
 struct StringFromFloatOpLowering : public OpConversionPattern<StringFromFloatOp> {
-    const EcoRuntime &runtime; // Declares the runtime functions and markers; must outlive the pattern.
-    // Creates the pattern, which keeps a reference to `runtime`.
+    const EcoRuntime &runtime; ///< Declares the runtime functions and markers. Not owned.
+    /// Creates the pattern. It keeps references to `typeConverter` and `runtime`, which must outlive it.
     StringFromFloatOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                               const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -1359,8 +1339,8 @@ struct StringFromFloatOpLowering : public OpConversionPattern<StringFromFloatOp>
 // Allocation group lowering
 //===----------------------------------------------------------------------===//
 
-// Returns `v` as an i64 slot word: unchanged if it is an i64, through `slotValueToI64` if it is a
-// `ptr addrspace(1)` or an unrealized cast of one, and otherwise as a new unrealized cast to i64.
+/// Returns `v` as an i64: an i64 unchanged, a `ptr addrspace(1)` or an unrealized cast of one through `slotValueToI64`,
+/// and anything else through a new `unrealized_conversion_cast`.
 static Value castToI64(OpBuilder &builder, Location loc, Value v) {
     if (v.getType().isInteger(64))
         return v;
@@ -1378,8 +1358,8 @@ static Value castToI64(OpBuilder &builder, Location loc, Value v) {
         .getResult(0);
 }
 
-// Returns `v` as a `ptr addrspace(1)`: unchanged if it is one, decoded by `slotI64ToValue` if it is an i64 slot
-// word, the operand of an unrealized cast from a `ptr addrspace(1)`, and otherwise a new unrealized cast.
+/// Returns `v` as a `ptr addrspace(1)`: one unchanged, an i64 slot word through `slotI64ToValue`, an unrealized cast of
+/// a `ptr addrspace(1)` as that pointer, and anything else through a new `unrealized_conversion_cast`.
 static Value castToHPtr(OpBuilder &builder, Location loc, Value v) {
     if (isHPtrLLVMType(v.getType()))
         return v;
@@ -1395,9 +1375,10 @@ static Value castToHPtr(OpBuilder &builder, Location loc, Value v) {
         .getResult(0);
 }
 
-// Returns `v` as the 64-bit word an `eco_init_*_at` call takes for a field: an i64 unchanged, a
-// `ptr addrspace(1)` or `!eco.value` through `slotValueToI64`, a narrower integer zero-extended, an f64
-// bitcast, and anything else through `castToI64`.
+/// Returns `v` as the word that an `eco_init_*_at` function takes for a field: a boxed value through `slotValueToI64`,
+/// a narrower integer zero-extended, an f64 bitcast, an i64 unchanged, and anything else through `castToI64`.
+///
+/// The collector does not track the word of a boxed value, so it must go straight into the call.
 static Value widenToI64ForInit(OpBuilder &builder, Location loc, Value v) {
     auto i64Ty = IntegerType::get(builder.getContext(), 64);
     Type ty = v.getType();
@@ -1405,9 +1386,8 @@ static Value widenToI64ForInit(OpBuilder &builder, Location loc, Value v) {
     if (isHPtrLLVMType(ty))
         return slotValueToI64(builder, loc, v);
     if (isa<eco::ValueType>(ty)) {
-        // Go through ptr<1> first, then to i64. This avoids creating
-        // eco.value→i64 unrealized casts that become unresolvable when
-        // the eco.value is later replaced by a ptr<1> materialization.
+        // Cast to a pointer first. A direct cast from `!eco.value` to i64 could not be resolved once the conversion
+        // has replaced the `!eco.value` with a `ptr addrspace(1)`.
         Value hptr = castToHPtr(builder, loc, v);
         return slotValueToI64(builder, loc, hptr);
     }
@@ -1420,13 +1400,15 @@ static Value widenToI64ForInit(OpBuilder &builder, Location loc, Value v) {
     return castToI64(builder, loc, v);
 }
 
-// Initialises the group member `op` at `objPtr`, a raw pointer into the group's region, with the matching
-// gc-leaf `eco_init_*_at` call, and returns the object's `ptr addrspace(1)`.
-//
-// A record's or custom's fields are not stored here but by `emitFieldStoresForOp`, in the merge block, so that
-// they are emitted once rather than on both paths. `op` must be an `eco.allocate_string`, or a cons, tuple,
-// record or custom construction (a box is never in a group, REP_BOX_002); anything else reaches
-// `llvm_unreachable`.
+/// Emits the gc-leaf `eco_init_*_at` call that initialises the object of the group member `op` at `objPtr`, a plain
+/// pointer into the group's region, and returns the object as a `ptr addrspace(1)`.
+///
+/// Two kinds of object are left unfinished. The fields of a record or custom are not set, and its slot kinds may be
+/// incomplete, until `emitFieldStoresForOp` has stored both, which must happen before any call that can collect. The
+/// text of a String is for the code that uses it to write.
+///
+/// `op` must be an `eco.allocate_string` or the construction of a cons cell, tuple, record or custom; any other op
+/// reaches `llvm_unreachable`.
 static Value emitInitAtPtr(
     OpBuilder &builder, Location loc,
     Operation *op, Value objPtr,
@@ -1478,7 +1460,7 @@ static Value emitInitAtPtr(
     if (auto recOp = dyn_cast<RecordConstructOp>(op)) {
         auto fieldCount = LLVM::ConstantOp::create(builder,
             loc, i32Ty, static_cast<int32_t>(recOp.getFieldCount()));
-        // Kinds from the operand types. eco_init_record_at zeroes the object, extension words included.
+        // The call zeroes the extension words but not the fields.
         const uint64_t hdrBits = packKinds(
             slotKindsOfTypes(recOp.getFields().take_front(recOp.getFieldCount()).getTypes()),
             layout::RecordHdrSlots).hdrBits;
@@ -1502,9 +1484,10 @@ static Value emitInitAtPtr(
     llvm_unreachable("unsupported op kind in emitInitAtPtr");
 }
 
-// Stores each non-zero extension kind word `ext[j]` of the record or custom `hptr`, which has `n` fields, in
-// slot `n + j` by calling the gc-leaf `storeI64Func`. The zero words are left as the `eco_init_*_at` call,
-// which zeroes the object, wrote them.
+/// Emits a call of the gc-leaf `storeI64Func` for each non-zero extension kind word in `ext`, to store word `j` in slot
+/// `n + j` of the record or custom `hptr`, which has `n` fields.
+///
+/// The object's extension words must already be zero, as an `eco_init_*_at` call leaves them.
 static void storeNonZeroExtWords(OpBuilder &builder, Location loc, Value hptr,
                                  int64_t n, llvm::ArrayRef<uint64_t> ext,
                                  LLVM::LLVMFuncOp storeI64Func) {
@@ -1518,12 +1501,12 @@ static void storeNonZeroExtWords(OpBuilder &builder, Location loc, Value hptr,
     }
 }
 
-// Stores the fields of the record or custom group member `op` into its object `hptr`, then its non-zero
-// extension kind words and, for a custom, its packed kinds through `eco_set_unboxed` when any is not boxed.
-// Does nothing for any other op.
-//
-// `memberResultMap` maps each member's original result to its merge-block `ptr addrspace(1)`; it is consulted
-// defensively, since no field can be another member's result.
+/// Emits gc-leaf calls that complete the object `hptr` of the group member `op` if it is a record or custom: they store
+/// the fields, the non-zero extension kind words and, for a custom, the other slot kinds if any is not 0. A custom with
+/// `_census_id` is counted by the constructor census here as well. For any other op nothing is emitted.
+///
+/// A field that is a key of `memberResultMap`, which maps the members' results to their objects, is stored as that
+/// object. EcoGCPrepare forms no group in which a member uses another's result, so this should not arise.
 static void emitFieldStoresForOp(
     OpBuilder &builder, Location loc,
     Operation *op, Value hptr,
@@ -1584,7 +1567,7 @@ static void emitFieldStoresForOp(
         int64_t opSize = customOp.getSize();
         auto fields = customOp.getFields();
 
-        // The constructor census (M0): count the allocation and stamp its class id in the header.
+        // The call counts the allocation and puts the class id in the object's header.
         if (auto idAttr = customOp->getAttrOfType<IntegerAttr>("_census_id")) {
             auto idVal = LLVM::ConstantOp::create(builder, loc, i32Ty,
                                                   static_cast<int32_t>(idAttr.getInt() & 0x3FFF));
@@ -1634,17 +1617,19 @@ static void emitFieldStoresForOp(
     }
 }
 
-// Replaces the allocation group `group`, a leader followed by its members in order, with one allocation of
-// their total size and the initialisation of each member in it.
-//
-// The block is split before the leader. Its first half calls the gc-leaf `eco_gc_alloc_region_fast`; a null
-// result branches to a block that calls the statepointed `eco_gc_alloc_region_slow`, and any other to a block
-// that uses the fast region. Both initialise every member at its offset and pass the members' pointers to a
-// merge block, which holds the operations that followed the leader. There the record and custom fields are
-// stored, each member's uses are replaced by its pointer cast to `!eco.value`, and the members are erased.
-//
-// No member may use another member's result, since the members are initialised before the merge block that
-// defines those results; EcoGCPrepare closes a group at such a use.
+/// Replaces the allocation group `group`, the leader and the members after it in order, with one allocation of their
+/// total size and the initialisation of each object in it. The ops in `group` are erased, so its pointers dangle.
+///
+/// The leader's block is split before the leader:
+///
+/// - The first part calls the gc-leaf `eco_gc_alloc_region_fast` and branches on whether the result is null.
+/// - The fast block, for a non-null result, initialises the objects in that region.
+/// - The slow block does the same in a region from `eco_gc_alloc_region_slow`, which may collect.
+/// - The merge block takes the objects as arguments, stores the fields of records and customs, and goes on with the ops
+///   from the leader onwards. The fields are stored there so that the code for it is emitted once, not on both paths.
+///
+/// No member may use another member's result, because the objects are initialised before the merge block that defines
+/// the results. EcoGCPrepare ends a group at such a use.
 static void lowerOneAllocGroup(
     SmallVectorImpl<Operation*> &group,
     const EcoRuntime &runtime) {
@@ -1664,14 +1649,12 @@ static void lowerOneAllocGroup(
         totalBytes += computeAllocSize(op);
     }
 
-    // --- CFG surgery ---
     Block *origBlock = leader->getBlock();
     Region *parentRegion = origBlock->getParent();
 
-    // Split just before the leader. Everything from leader onward goes to afterBlock.
+    // `afterBlock` only holds the ops from the leader onwards until they move to the merge block.
     Block *afterBlock = origBlock->splitBlock(leader);
 
-    // Create fast, slow, merge blocks in the same region.
     Block *fastBlock = new Block();
     Block *slowBlock = new Block();
     Block *mergeBlock = new Block();
@@ -1718,8 +1701,6 @@ static void lowerOneAllocGroup(
 
     builder.setInsertionPointToEnd(slowBlock);
 
-    // RS4GC makes the slow alloc call a statepoint because the callee is not gc-leaf.
-
     auto totalBytesValSlow = LLVM::ConstantOp::create(builder, loc, i64Ty, totalBytes);
     auto baseSlowCall = LLVM::CallOp::create(builder,
         loc, runtime.getOrCreateAllocRegionSlow(builder),
@@ -1760,14 +1741,12 @@ static void lowerOneAllocGroup(
     for (size_t i = 0; i < groupSize; i++)
         group[i]->getResult(0).replaceAllUsesWith(ecoResults[i]);
 
-    // Erase all group ops (now in mergeBlock after the splice).
     for (auto it = group.rbegin(); it != group.rend(); ++it)
         (*it)->erase();
 }
 
-// Only operations directly in a function's top-level blocks are searched.
 void eco::detail::lowerAllocGroups(ModuleOp module, const EcoRuntime &runtime) {
-    // Collect every group first: lowering one splits blocks.
+    // Every group is found before any is lowered, because lowering one splits blocks.
     SmallVector<SmallVector<Operation*, 4>> allGroups;
 
     for (auto funcOp : module.getOps<func::FuncOp>()) {
@@ -1782,13 +1761,12 @@ void eco::detail::lowerAllocGroups(ModuleOp module, const EcoRuntime &runtime) {
                     int64_t groupSize = groupSizeAttr.getInt();
                     if (groupSize <= 1) continue;
 
-                    // The members follow the leader, but SpanToLLVM, which runs between EcoGCPrepare and
-                    // this lowering, may put an `unrealized_conversion_cast` of a member's result right after
-                    // it. Such a cast stays in place: the lowering stores the members' fields before the ops
-                    // it moves, and replaces the members' results, so the cast still sees its operand
-                    // defined. Any other op, or a member reading a skipped op's result, cuts the group: the
-                    // members before the cut are lowered together, and the rest are left to the Stage 2
-                    // patterns one by one.
+                    // The members follow the leader, but SpanToLLVM, which runs between EcoGCPrepare and this lowering,
+                    // may have put an `unrealized_conversion_cast` of a member's result after that member. The cast is
+                    // skipped. It ends up after the merge block's field stores and reads the member's replaced result,
+                    // so its operand is still defined before it. Any other op, or a member that reads a skipped cast,
+                    // cuts the group: the members before the cut are lowered together if there are at least two, and
+                    // all others are left to the patterns.
                     SmallVector<Operation*, 4> group;
                     group.push_back(&op);
                     llvm::SmallPtrSet<Operation*, 4> skipped;
@@ -1841,10 +1819,8 @@ void eco::detail::lowerAllocGroups(ModuleOp module, const EcoRuntime &runtime) {
 //===----------------------------------------------------------------------===//
 
 bool eco::detail::containsGCPointer(Type t) {
-    // Leaf GC-pointer type — converts to ptr addrspace(1) post-conversion.
     if (isa<eco::ValueType>(t))
         return true;
-    // Recurse into aggregate element types.
     if (auto tup2 = dyn_cast<eco::Tuple2Type>(t))
         return containsGCPointer(tup2.getFirst()) ||
                containsGCPointer(tup2.getSecond());

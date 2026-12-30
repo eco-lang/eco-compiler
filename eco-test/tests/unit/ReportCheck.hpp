@@ -1,16 +1,28 @@
 //===- ReportCheck.hpp - Readers of eco-test's reports for the unit tests -----===//
 //
-// The unit tests check reports for facts, not bytes: elm-test-rs is the reference for each test's outcome and for
-// what the machine-readable formats contain, and eco-test may change its console layout and wording. This header
-// reads the reports back:
+// The unit tests check the facts in a report, not its bytes. The reference for each test's outcome, and for what the
+// machine-readable formats contain, is elm-test-rs, another test runner for Elm. eco-test is free to change the layout
+// and wording of its console report. To check facts, a test needs the report as data, and this header turns each format
+// into data:
 //
-//   - `readNdjson`: the json report, one JsonTape document per line (every line must parse);
-//   - `readXml`: the junit report, parsed as XML by a small well-formedness checker for the subset JUnit uses (a
-//     prolog, elements, attributes, character data, the five predefined entities and character references); it
-//     rejects what an XML parser rejects there: `<` or a bare `&` in an attribute value or text, an unterminated
-//     quote, mismatched tags, a duplicate attribute, characters XML 1.0 forbids, invalid UTF-8;
-//   - `readJson`: the exercism report, one JSON document;
-//   - `consoleCount`: a total of the console summary ("Passed", "Failed", "Todo"), whatever surrounds it.
+//   - `readNdjson` reads the json report, which is NDJSON: one JSON document per line.
+//   - `readJson` reads the exercism report, which is a single JSON document.
+//   - `readXml` reads the junit report, which is XML.
+//   - `consoleCount` finds one of the totals in a console report's summary, such as the number after `Passed:`.
+//     `stripAnsi` takes the colours out of a report first.
+//
+// The JSON readers use `JsonTape`. `member`, `stringMember`, `elements` and `stringsMember` look things up in its
+// documents. Most of the header is a small XML parser, `detail::XmlReader`. It reads a subset: one optional
+// `<?xml ...?>` declaration, elements, attributes, character data, comments inside the root element, the five
+// predefined entities and character references. A CDATA section, a doctype and a comment outside the root element are
+// errors.
+//
+// Within the subset it rejects a `<` or a bare `&` in an attribute value, a bare `&` in text, a value without its
+// closing quote, mismatched tags, a repeated attribute, and the control characters that XML 1.0 forbids. It is not a
+// full check that a document is well-formed. Among what it accepts and XML does not: any text between a leading `<?xml`
+// and the next `?>` whose characters pass the same checks as the rest, whitespace before the `<?xml`, U+FFFE and
+// U+FFFF, `]]>` in text, `--` inside a comment, and some invalid UTF-8, namely overlong forms of three or four bytes,
+// encoded surrogates, and values above U+10FFFF whose first byte is F4.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,16 +48,16 @@ using Elm::JsonTape::kNone;
 
 // ========== JSON ==========
 
-/**
- * A parsed JSON document, or the reason it did not parse.
- */
+/// A parsed JSON document, or the reason it did not parse.
 struct Json {
     Document doc;
-    std::string error;  // Empty when the text parsed.
+    std::string error;  ///< Empty when the text parsed.
+    /// Returns whether there is a document to read. A `Json` that nothing was parsed into has none.
     bool ok() const { return error.empty() && !doc.nodes.empty(); }
 };
 
-// Parses `text` as one JSON document.
+/// Parses `text` as one JSON document. On failure the result has an empty document and a non-empty `error`.
+/// `Document::parse` says what it needs of the C locale.
 inline Json readJson(const std::string& text) {
     Json j;
     if (!j.doc.parse(text.data(), text.size(), j.error) && j.error.empty()) {
@@ -54,15 +66,18 @@ inline Json readJson(const std::string& text) {
     return j;
 }
 
-/**
- * The lines of an NDJSON report, each parsed.
- */
+/// The lines of an NDJSON report, each parsed as a document of its own, and what was wrong with the report.
+///
+/// An empty line, or one that does not parse, is missing from `lines`, so the lines after it have a lower index there.
 struct Ndjson {
-    std::vector<std::shared_ptr<Json>> lines;
-    std::vector<std::string> errors;  // "line N: reason" for each line that does not parse.
+    std::vector<std::shared_ptr<Json>> lines;  ///< The lines that parsed, in order. `readNdjson` adds no null pointer.
+    std::vector<std::string> errors;           ///< One message for each fault, empty for a good report.
 };
 
-// Parses every non-empty line of `text`; the report must end with a newline (each event is a line).
+/// Parses each line of `text` as a JSON document.
+///
+/// An empty line, a line that does not parse and a last line with no newline are each an error, and reading goes on
+/// after one. A last line with no newline is still parsed. An empty `text` has no lines and no errors.
 inline Ndjson readNdjson(const std::string& text) {
     Ndjson out;
     std::size_t at = 0;
@@ -90,7 +105,10 @@ inline Ndjson readNdjson(const std::string& text) {
     return out;
 }
 
-// The member `name` of object node `obj`, or nullptr.
+/// Returns the value of member `name` of `obj`, or a null pointer if there is none or `obj` is not an Object. If the
+/// name is repeated, the last member counts.
+///
+/// `obj` must be a node of `d`. The pointer is into `d`, and is valid for as long as a reference from `Document::at`.
 inline const Node* member(const Document& d, const Node& obj, const std::string& name) {
     if (obj.type != Type::Object) {
         return nullptr;
@@ -99,7 +117,8 @@ inline const Node* member(const Document& d, const Node& obj, const std::string&
     return i == kNone ? nullptr : &d.at(i);
 }
 
-// The string member `name`, or nullopt when it is missing or not a string.
+/// Returns the text of member `name` of `obj`, a node of `d`. The result is `std::nullopt` if `member` finds nothing or
+/// the value is not a String.
 inline std::optional<std::string> stringMember(const Document& d, const Node& obj, const std::string& name) {
     const Node* n = member(d, obj, name);
     if (!n || n->type != Type::String) {
@@ -108,7 +127,9 @@ inline std::optional<std::string> stringMember(const Document& d, const Node& ob
     return n->text;
 }
 
-// The elements of array node `arr`.
+/// Returns the elements of `arr`, a node of `d`, in order. There are none if `arr` is not an Array.
+///
+/// The pointers are not null. They are into `d`, and are valid for as long as a reference from `Document::at`.
 inline std::vector<const Node*> elements(const Document& d, const Node& arr) {
     std::vector<const Node*> out;
     if (arr.type != Type::Array) {
@@ -120,7 +141,8 @@ inline std::vector<const Node*> elements(const Document& d, const Node& arr) {
     return out;
 }
 
-// The strings of array member `name` (non-strings left out), or nullopt when it is not an array.
+/// Returns the text of each String in the Array that is member `name` of `obj`, a node of `d`. Elements of other types
+/// are left out without an error. The result is `std::nullopt` if `member` finds nothing or the value is not an Array.
 inline std::optional<std::vector<std::string>> stringsMember(const Document& d, const Node& obj,
                                                              const std::string& name) {
     const Node* n = member(d, obj, name);
@@ -136,7 +158,7 @@ inline std::optional<std::vector<std::string>> stringsMember(const Document& d, 
     return out;
 }
 
-// Joins `labels` with " / ", for messages and map keys.
+/// Returns `labels` joined with " / ". A label that contains " / " is not escaped, so two lists can give the same text.
 inline std::string joinLabels(const std::vector<std::string>& labels) {
     std::string s;
     for (std::size_t i = 0; i < labels.size(); ++i) {
@@ -147,16 +169,16 @@ inline std::string joinLabels(const std::vector<std::string>& labels) {
 
 // ========== XML ==========
 
-/**
- * One XML element: its name, its attributes (values decoded), its children and its character data.
- */
+/// One XML element and what is inside it, apart from comments.
 struct XmlElement {
     std::string name;
-    std::vector<std::pair<std::string, std::string>> attributes;
+    std::vector<std::pair<std::string, std::string>> attributes;  ///< Names and values, with references decoded.
     std::vector<XmlElement> children;
+    /// The character data directly inside this element, with references decoded. Text before, between and after the
+    /// children is run together, whitespace included. The children's own text is not part of it.
     std::string text;
 
-    // The value of attribute `key`, or nullopt.
+    /// Returns the value of attribute `key`, or `std::nullopt` if the element does not have it.
     std::optional<std::string> attribute(const std::string& key) const {
         for (const auto& [k, v] : attributes) {
             if (k == key) {
@@ -166,7 +188,9 @@ struct XmlElement {
         return std::nullopt;
     }
 
-    // The children named `childName`.
+    /// Returns the children named `childName`, in order. Deeper descendants are not searched.
+    ///
+    /// The pointers are not null. They are into `children`, and are valid until it is changed or destroyed.
     std::vector<const XmlElement*> childrenNamed(const std::string& childName) const {
         std::vector<const XmlElement*> out;
         for (const XmlElement& c : children) {
@@ -178,26 +202,26 @@ struct XmlElement {
     }
 };
 
-/**
- * A parsed XML document: its root element, or the first well-formedness error.
- */
+/// A parsed XML document, or the first error found in it.
 struct Xml {
-    XmlElement root;
-    std::string error;  // Empty when the document is well-formed.
+    XmlElement root;    ///< Holds only what was read before the error, if there is one.
+    std::string error;  ///< Empty when the text parsed.
+    /// Returns whether `error` is empty.
     bool ok() const { return error.empty(); }
 };
 
 namespace detail {
 
-/**
- * A recursive-descent reader of one XML document; records the first error and stops there.
- */
+/// A recursive-descent parser for one document in the subset of XML that the file comment describes.
+///
+/// It refers to the text it was given and must not outlive it. It stops at the first error. `read` may be called only
+/// once. Each level of nesting in the document uses some of the call stack.
 class XmlReader {
 public:
-    // Reads `text`, which must outlive the reader.
+    /// Creates a parser for `text`. It keeps a reference to `text`, which must outlive it.
     explicit XmlReader(const std::string& text) : s_(text) {}
 
-    // Parses the document.
+    /// Parses the document. The result does not refer to the text.
     Xml read() {
         Xml out;
         if (!checkCharacters()) {
@@ -226,6 +250,11 @@ public:
     }
 
 private:
+    // `checkCharacters`, `name`, `reference`, `attributeValue` and `element` return false after recording an error, and
+    // the parse then ends.
+
+    /// Records `what`, with the read position, as the error unless there is one already. Returns false, so that a
+    /// caller can return the result. The position can be past the fault.
     bool fail(const std::string& what) {
         if (error_.empty()) {
             error_ = what + " at byte " + std::to_string(at_);
@@ -233,7 +262,8 @@ private:
         return false;
     }
 
-    // Valid UTF-8, and no character XML 1.0 forbids (controls other than tab, LF and CR).
+    /// Checks the whole text for control characters below U+0020 other than tab, line feed and carriage return, and for
+    /// bytes that do not have the shape of UTF-8. The file comment lists the invalid UTF-8 that passes.
     bool checkCharacters() {
         for (std::size_t i = 0; i < s_.size();) {
             const auto c = static_cast<unsigned char>(s_[i]);
@@ -265,6 +295,7 @@ private:
         return true;
     }
 
+    /// Returns `v` in upper-case hexadecimal, without leading zeros.
     static std::string hex(unsigned v) {
         const char* digits = "0123456789ABCDEF";
         std::string out;
@@ -275,17 +306,22 @@ private:
         return out;
     }
 
+    /// Moves the read position past any XML whitespace.
     void skipSpace() {
         while (at_ < s_.size() && (s_[at_] == ' ' || s_[at_] == '\t' || s_[at_] == '\n' || s_[at_] == '\r')) {
             ++at_;
         }
     }
 
+    /// Returns whether `c` is accepted in a name: an ASCII letter or digit, `-`, `_`, `.`, `:`, or any byte of a
+    /// non-ASCII character. XML allows only some non-ASCII characters.
     static bool nameChar(char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
                c == '.' || c == ':' || (static_cast<unsigned char>(c) >= 0x80);
     }
 
+    /// Reads the name of an element or attribute into `out`. A name must not be empty or start with a digit, `-` or
+    /// `.`. On failure `out` is unchanged.
     bool name(std::string& out) {
         const std::size_t from = at_;
         while (at_ < s_.size() && nameChar(s_[at_])) {
@@ -298,7 +334,7 @@ private:
         return true;
     }
 
-    // Appends the UTF-8 of code point `cp`.
+    /// Appends code point `cp`, which must be at most U+10FFFF, to `out` as UTF-8.
     static void appendUtf8(std::string& out, uint32_t cp) {
         if (cp < 0x80) {
             out += static_cast<char>(cp);
@@ -317,7 +353,10 @@ private:
         }
     }
 
-    // A reference after '&', decoded into `out`.
+    /// Reads the entity or character reference whose `&` is at the read position, and appends the character it stands
+    /// for to `out`.
+    ///
+    /// An `&` with no `;` after it, or with more than 10 bytes before the `;`, is reported as a bare `&`.
     bool reference(std::string& out) {
         ++at_;
         const std::size_t semi = s_.find(';', at_);
@@ -354,6 +393,9 @@ private:
         return true;
     }
 
+    /// Reads a value in single or double quotes and appends it to `out`, with references decoded. A line break
+    /// or tab that is in the text itself, not written as a reference, is kept, although XML has a parser turn it into a
+    /// space.
     bool attributeValue(std::string& out) {
         if (at_ >= s_.size() || (s_[at_] != '"' && s_[at_] != '\'')) {
             return fail("an attribute value without quotes");
@@ -382,6 +424,8 @@ private:
         }
     }
 
+    /// Reads the element that starts at the read position, with everything inside it, into `e`, which must be empty.
+    /// Comments inside it are skipped. On failure `e` holds what was read before the error.
     bool element(XmlElement& e) {
         if (at_ >= s_.size() || s_[at_] != '<') {
             return fail("expected '<'");
@@ -426,7 +470,7 @@ private:
             }
             e.attributes.emplace_back(key, value);
         }
-        // Content.
+        // The start tag has ended. The rest is the content, up to the end tag.
         while (true) {
             if (at_ >= s_.size()) {
                 return fail("an unclosed <" + e.name + ">");
@@ -474,19 +518,26 @@ private:
         }
     }
 
-    const std::string& s_;  // The document.
-    std::size_t at_ = 0;    // The read position.
-    std::string error_;     // The first error, "" while there is none.
+    const std::string& s_;  ///< The document. It belongs to the caller and must outlive this object.
+    std::size_t at_ = 0;    ///< The read position, a byte offset into `s_`.
+    std::string error_;     ///< The first error `fail` was given, or empty. `read` reports some errors without it.
 };
 
 } // namespace detail
 
-// Parses `text` as an XML document (the subset described above).
+/// Parses `text` as a document in the subset of XML that the file comment describes. An error gives the byte offset at
+/// which reading stopped, except for an XML declaration that does not end. The result does not refer to `text`.
 inline Xml readXml(const std::string& text) { return detail::XmlReader(text).read(); }
 
 // ========== Console ==========
 
-// The number after "<word>:" in the console summary (the last such line, case ignored), or -1.
+/// Returns the first number that follows `word` and a colon on the same line of `text`, or -1 if there is none. If
+/// there are several matches, the last one counts.
+///
+/// The match ignores case and may begin anywhere in a line, even inside a longer word. `word` is used as part of a
+/// regular expression, so it must not contain characters that are special there. Colours must be removed with
+/// `stripAnsi` first, because the digits of an escape sequence between the colon and the number would be taken for the
+/// number. A number too large for `long long` throws `std::out_of_range`.
 inline long long consoleCount(const std::string& text, const std::string& word) {
     const std::regex re(word + ":[^0-9\\n]*([0-9]+)", std::regex::icase);
     long long n = -1;
@@ -496,7 +547,8 @@ inline long long consoleCount(const std::string& text, const std::string& word) 
     return n;
 }
 
-// Removes ANSI escape sequences.
+/// Returns `text` without the ANSI escape sequences made of `ESC [`, any digits and semicolons, and `m`, which set
+/// colours and text styles. Any other escape sequence is kept.
 inline std::string stripAnsi(const std::string& text) {
     return std::regex_replace(text, std::regex("\x1b\\[[0-9;]*m"), "");
 }

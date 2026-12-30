@@ -1,24 +1,18 @@
 //===- RuntimeSymbols.h - JIT Symbol Registration for Eco Runtime ---------===//
 //
-// Code compiled by a JIT in this process calls the runtime and the Elm kernels by name, and this component
-// tells the JIT where those functions are. The JIT hosts are `eco-run` (plans/eco-run-jit-07-host-binary.md),
-// `ecoc -emit=jit` and `EcoRunner` (the `test` and `stress-test` harnesses).
+// Code compiled by a JIT calls functions and reads variables of the running process by name, such as the runtime's
+// entry points and the kernel functions. `eco::EcoJIT` does not search the process for a name, so this component gives
+// the engine their addresses.
 //
-// Lowered Eco code calls C functions it does not define: the runtime's entry points (`eco_*`), the fused Bytes
-// encoder and decoder helpers (`elm_*`), the kernel and effect-manager functions (`Elm_Kernel_*`,
-// `Eco_Kernel_*`, `Eco_System_*`, `Eco_Runtime_*`), and the libc and libm functions LLVM's code generator calls
-// on its own. An executable built ahead of time gets their addresses from the static link. Under a JIT this
-// component binds them: each name is defined in the engine as an absolute symbol at the address of the
-// function linked into this process.
+// The names and addresses come from the three arrays of `JitSymbolTable.h`, together called the JIT symbol table here:
+// the archive symbols, the libcalls and the engine symbols, which are functions of the lazy engine and not of
+// `EcoJIT`. Each entry becomes an absolute symbol, which is a name with a fixed address and no code or data for the
+// engine to link. The address is that of the function or variable in this process.
 //
-// The names are not written out by hand. They come from the JIT symbol table (`JitSymbolTable.h`): every
-// symbol with one of those prefixes that the runtime and kernel archives define, generated at build time
-// (`cmake/EcoGenJitSymbols.cmake`), plus the libcall list (`JitLibcSymbols.cpp`), plus the lazy engine's own
-// group (`kEngineSymbols`). Nothing else is searched: `EcoJIT` never looks in the process. A module that calls
-// a name outside the table fails in `registerRuntimeSymbols`, which names it
-// (plans/eco-run-jit-03-symbol-table.md). The `__eco_alloc_inline` marker is left out on purpose: a call to it
-// that survives the backend is a fatal backend error, and leaving it unmapped means one could never run even
-// if it got past that.
+// This component adds no name that is in none of the arrays, even if the process has a function of that name. A marker
+// such as `__eco_alloc_inline`, a call that the backend replaces with inline code, is left out of the table on
+// purpose. The backend stops with a fatal error if a use of `__eco_alloc_inline` survives its expansion, and without
+// an entry here such a call would have no address to go to.
 //
 //===----------------------------------------------------------------------===//
 
@@ -37,19 +31,20 @@ class EcoJIT;
 // Symbol Registration
 //===----------------------------------------------------------------------===//
 
-// Defines in `engine` every name of the JIT symbol table, each at the address of its function in this
-// process.
-//
-// Call it once per engine, before the code that calls these functions is compiled: `EcoJIT` compiles code
-// when a symbol in it is first looked up, so the call must come before that lookup. Returns an error if a
-// name is already defined (a second call, or a module that defines a runtime symbol's name). Returns an
-// error that names them, and defines nothing, if the engine's module uses names that the table does not
-// have (`EcoJIT`'s pre-check).
+/// Defines every name of the JIT symbol table in `engine`, at its address in this process. If `EcoJITOptions::hostTls`
+/// was set, the engine also defines, during the call, the names of the two thread-local variables of the runtime that
+/// compiled code may access directly.
+///
+/// Call it once for each engine. It must return before the engine links an object that uses a name it defines, and
+/// before `EcoJIT::expectExternalNames` or `EcoJIT::checkUnitSymbols` is called, on any thread, because those two check
+/// names against the table that this call gives the engine. This function does not itself look for names that the table
+/// lacks. Returns an error if the engine already defines one of the names, as it does on a second call.
 llvm::Error registerRuntimeSymbols(eco::EcoJIT &engine);
 
-// Returns every name `registerRuntimeSymbols` defines, unmangled: the generated archive table, then the
-// libcall list, then the lazy engine's own group (`kEngineSymbols`). Used by the
-// tests that check the table (test/codegen/RuntimeSymbolMapTest.cpp).
+/// Returns every name in the JIT symbol table, as written in C: the archive symbols, then the libcalls, then the
+/// engine symbols.
+///
+/// Names are not checked for repeats: one that the table held twice would appear twice.
 std::vector<std::string> runtimeSymbolNames();
 
 } // namespace eco

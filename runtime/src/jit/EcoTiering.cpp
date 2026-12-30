@@ -1,12 +1,3 @@
-//===- EcoTiering.cpp - eco-run's tiering policy --------------------------===//
-//
-// The switch of eco-run's tiering (plans/eco-run-tiering-05-hot-sampler.md,
-// Design 7): its names, and how a run's request, ECO_RUN_TIER and what the
-// process can do resolve to on or off with a reason. ECO_RUN_TIER_HOT_MS is
-// read here and nowhere else.
-//
-//===----------------------------------------------------------------------===//
-
 #include "EcoTiering.h"
 
 #include "EcoCoreSync.h"
@@ -20,7 +11,8 @@
 #include <mutex>
 
 namespace eco {
-bool callCensusEnabled();   // EcoBackend.h, which this LLVM-free file does not include
+// Declared again here because `EcoBackend.h`, which owns it, needs LLVM and this file uses none.
+bool callCensusEnabled();
 }
 
 namespace eco::jit {
@@ -72,10 +64,13 @@ const char *tierOffName(TierOff why) {
 
 namespace {
 
+/// Reserves `kTierSampleSignal` for the runtime, and returns whether it is reserved.
 bool reserveSampleSignal() { return eco_signal_reserve(kTierSampleSignal) == 0; }
 
-// The TracerPid line of /proc/self/status: the pid of a debugger or strace
-// attached to this process, 0 for none and where the file cannot be read.
+/// Returns the process id of the process that traces this one, such as a debugger or strace.
+///
+/// It is the `TracerPid` line of `/proc/self/status`. The result is 0 if there is no tracer, if the file
+/// cannot be read, and on systems other than Linux.
 long processTracerPid() {
 #if defined(__linux__)
     long pid = 0;
@@ -135,8 +130,6 @@ TierPolicy resolveTierPolicyWith(TierPolicy requested, bool lazy, unsigned baseL
         why = off;
         return TierPolicy::Off;
     }
-    // Platform first: off Linux x86-64 every run is eager, and the reason to
-    // show is the platform.
     if (!probes.platform)
         why = TierOff::Platform;
     else if (!lazy)
@@ -259,7 +252,9 @@ bool parseTierDetect(const std::string &text, TierDetect &out) {
 }
 
 namespace {
+/// Guards `gSnapshot`.
 std::mutex gSnapshotMutex;
+/// The process's record of what tiering came to. `tierTestSnapshot` and `setTierTestSnapshot` use it.
 TierTestSnapshot gSnapshot;
 } // namespace
 

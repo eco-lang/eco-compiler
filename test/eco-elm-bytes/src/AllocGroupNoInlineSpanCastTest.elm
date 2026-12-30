@@ -1,15 +1,15 @@
 module AllocGroupNoInlineSpanCastTest exposing (main)
 
-{-| Bytes encoders whose endianness is a constant or a parameter, lowered without
-inline allocation (plans/primitive-boxing-elimination.md, found by the corpus box
-census).
+{-| The native backend can lower a run of neighbouring allocations as one group. Another pass,
+`SpanToLLVM`, can put a cast of one member's result between the members, and `lowerAllocGroups` in
+runtime/src/codegen/Passes/EcoToLLVMHeap.cpp must accept that. If it took the members to be
+adjacent, compiling this program would fail.
 
-`-- BOXES:` runs the JIT child with `ECO_INLINE_ALLOC=0`, so the encoders'
-constructor allocations keep their allocation groups. SpanToLLVM put an
-`unrealized_conversion_cast` of a group leader's result between it and the next
-member, and `lowerAllocGroups` asserted ("expected group member after leader").
-The group is now cut there, or the cast is left in place when it only reads a
-member's result. The program encodes, so the lowered code also runs.
+Groups like these are split up again when allocation is inlined, so the test needs inlining off,
+which is how the JIT harness compiles a test that has a `BOXES` line.
+`encodeWith` allocates its encoders as values; the endianness is a top-level constant for the
+first and a parameter for the others. The checks are the widths of the two encodings, 14 bytes
+each, and that no number is boxed; the bytes themselves are not checked.
 
 -}
 
@@ -22,11 +22,16 @@ import Bytes.Encode as E
 import Html
 
 
+{-| Encodes `x`, `x` again, 1.0 and `x + 1` in 14 bytes. The first is big-endian and the others
+have the endianness `e`.
+-}
 encodeWith : Endianness -> Int -> Bytes
 encodeWith e x =
     E.encode (E.sequence [ E.unsignedInt16 big x, E.unsignedInt16 e x, E.float64 e 1.0, E.unsignedInt16 e (x + 1) ])
 
 
+{-| Big-endian, as a top-level constant rather than the constructor itself.
+-}
 big : Endianness
 big =
     BE

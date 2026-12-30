@@ -1,6 +1,51 @@
-/**
- * Property-based tests for StringOps.hpp.
- */
+// A String on the Elm heap can take several forms: a flat run of UTF-16 units, a UTF-8 leaf of ASCII bytes, a slice
+// that shares the units of another String, a view that shares the ASCII bytes of a String or a Bytes value, or a rope
+// that joins two others. `StringOps.hpp` implements Elm's `String` functions over all of them. A mistake in one form
+// gives a program wrong text without any error, so these tests compare the functions with the same work done on a
+// `std::string`, or with fixed answers.
+//
+// Each iteration of a property, and each test that is not one, starts with `initAllocator` or `initAllocatorScaled`,
+// which replaces the heap. The tests of float text are the exception, because they format numbers without a heap, apart
+// from one call of `fromFloat`. `makeString` builds the operands from ASCII text as UTF-16 Strings, even though ASCII
+// would fit a UTF-8 leaf. `getString` reads results back. Many tests keep unrooted words across allocations, which is
+// sound only because a new heap has room for what they allocate, so that nothing collects. Every test opens a
+// `G1SyntheticHeapScope`, so `validateListSlotKind` and `validateCanonicalKinds` check nothing in them.
+//
+// The limits that decide the form of a result are settings of `HeapConfig`, left at their defaults here:
+// `string_flatten_limit` is 128 Ki units, `string_append_rope_min` 16 Ki, and `string_tiny_slice_limit` 128.
+// `makeString` makes a large String, a header with a separate body, from about 4,090 units.
+//
+// Several properties ask for random text of the characters 32 to 126. Rapidcheck scales a range from its lower end, and
+// the length of a container, by the generator size. At 50, the runner's default maximum size, that text has at most 50
+// characters, and none above 79 (`O`), so no lower-case letter. An iteration that draws an empty text, as one of size 0
+// always does, returns without checking anything.
+//
+// What the tests establish:
+//
+// - `length` is the number of units of a flat String, and `isEmpty` accepts the Empty constant.
+// - `formatFloatShortest` writes 21 chosen values as JavaScript does, and `strtod` reads its text of a random finite
+//   double back as the same number. `fromFloat` is checked for one value.
+// - `append` of two short Strings gives their joined text. Two operands just below `string_append_rope_min` give a
+//   String that is not a rope, and one that reaches it gives a rope.
+// - `slice` gives the right text over a flat String, a slice and a rope. A range of 9,000 units is a slice, one of 10
+//   ASCII units is a UTF-8 leaf, and the base of a slice of a slice is a flat String.
+// - `left`, `toUpper` on lower-case ASCII, and `reverse` applied twice give the right text.
+// - `toInt` gives `Just n` for the text that `std::to_string` writes for `n`, and reads `n` back from what `fromInt`
+//   writes.
+// - `split` gives the right number of parts for a short flat String, and the right parts for a rope of three leaves.
+// - `equal` holds between a String and itself, and `equal` and `compare` find a slice, and a rope, the same as a flat
+//   String of the same text.
+// - `charAt` gives the right unit at every 137th index of a slice and of a rope.
+// - `concat` and `join`, when the result is too long to be flat, build ropes of bounded height, with the right text.
+// - 3,000 short appends, or prepends, to one String merge the pieces into few leaves.
+// - One ASCII character gives a shared String that outlives a heap reset.
+// - `uncons` reads a flat String, a slice, a UTF-8 leaf and a rope to their ends.
+// - A rooted flat String, slice and rope keep their text over a minor collection.
+//
+// Among what is not tested: `concat` and `join` of a result short enough to be flat; `append` of two UTF-8 forms;
+// `right`; negative indexes of `slice`; text that `toInt` must refuse; Strings that `equal` must tell apart, and the
+// order that `compare` gives to different ones; characters outside ASCII, except in the `uncons` test and for one call
+// of `fromChar`; and major collections.
 
 #include "StringOpsTest.hpp"
 #include "../../runtime/src/allocator/StringOps.hpp"
@@ -21,18 +66,18 @@
 
 using namespace Elm;
 
-// Helper to create ElmString from std::string (ASCII)
+/// Returns a new UTF-16 String with the text `s`, which must be ASCII, or the Empty constant if `s` is empty. It is a
+/// large String if its size reaches the large-object threshold. A GC point unless `s` is empty.
 static HPointer makeString(const std::string& s) {
     std::u16string u16(s.begin(), s.end());
     return alloc::allocString(u16);
 }
 
-// Helper to get string content for comparison
+/// Returns the text of the String `ptr` as UTF-8. Any embedded constant gives "", even one that is not the empty
+/// String, so a comparison with "" does not show which constant a function returned.
 static std::string getString(HPointer ptr) {
-    // Handle embedded constants (e.g., empty string constant)
     if (alloc::isConstant(ptr)) {
         if (StringOps::isEmpty(ptr)) return "";
-        // Other constants don't have string representation
         return "";
     }
 
@@ -46,12 +91,13 @@ static std::string getString(HPointer ptr) {
 // Length Tests
 // ============================================================================
 
+/// Checks that `length` of a flat String of random ASCII text is the number of characters.
 static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("length matches input string length", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 
-        // Skip empty strings - they return constants which resolve to nullptr
+        // The empty String is an embedded constant, which has no object to resolve.
         if (s.empty()) return;
 
         HPointer str = makeString(s);
@@ -62,6 +108,7 @@ static void test_length_matches_input() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `isEmpty` is true for the Empty constant. `length` is not called.
 static void test_empty_string_has_length_zero() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("empty string has length zero", []() {
         initAllocator();
@@ -72,18 +119,23 @@ static void test_empty_string_has_length_zero() { G1SyntheticHeapScope g1Synthet
 }
 
 // ============================================================================
-// Float formatting (String.fromFloat, JSON, HTML) — JavaScript's Number::toString
+// Float formatting
 // ============================================================================
 
+/// Returns the text that `formatFloatShortest` writes for `x`.
 static std::string formatFloat(double x) {
     char buf[32];
     size_t n = StringOps::formatFloatShortest(x, buf);
     return std::string(buf, n);
 }
 
-// Expected text from node's String(x): plain digits from 1e-7 up to 1e21, exponent form outside.
-// std::to_chars alone picks the shorter notation ("1e+09"), which made the self-hosted compiler
-// emit the JS literal `1e+09.0`.
+/// Checks the text of 21 doubles against fixed answers in the notation of JavaScript's `String(x)`: for a finite number
+/// other than zero, plain digits if the magnitude is from 1e-6 up to but not including 1e21, and otherwise an exponent.
+/// The values include both zeros, both sides of each limit, the smallest subnormal, the largest double, the infinities
+/// and NaN. Also checks that `fromFloat` puts the text of 1e9 in a String.
+///
+/// `std::to_chars`, left to choose the notation, writes 1e9 as `1e+09`. A caller that adds `.0` to such text makes
+/// `1e+09.0`, which is not a JavaScript number.
 static void test_formatFloat_matches_javascript() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("formatFloatShortest matches JavaScript's Number::toString", []() {
         const std::pair<double, const char*> cases[] = {
@@ -112,12 +164,16 @@ static void test_formatFloat_matches_javascript() { G1SyntheticHeapScope g1Synth
         for (const auto& [x, want] : cases) {
             RC_ASSERT(formatFloat(x) == std::string(want));
         }
-        // The heap String goes through the same formatter.
         initAllocator();
         RC_ASSERT(getString(StringOps::fromFloat(1e9)) == "1000000000");
     });
 }
 
+/// Checks that `strtod` reads the text of a random finite double back as an equal number.
+///
+/// The double is made from the bits of a random `u64`, whose width scales with the generator size. At size 50 only the
+/// low 32 bits can be set, so a default run tries only 0 and positive subnormals below 1e-313. Ordinary numbers and
+/// negative ones need a larger `--max-size`.
 static void test_formatFloat_round_trips() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("formatFloatShortest text parses back to the same double", []() {
         const u64 bits = *rc::gen::arbitrary<u64>();
@@ -133,14 +189,14 @@ static void test_formatFloat_round_trips() { G1SyntheticHeapScope g1Synthetic;
 // Append Tests
 // ============================================================================
 
+/// Checks the text of `append` for two random ASCII texts. At the default sizes the result is always flat.
 static void test_append_concatenates_strings() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append concatenates two strings", []() {
         initAllocator();
         std::string a = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
         std::string b = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 
-        // Skip if either empty - empty strings are constants without heap representation
-        // StringOps::append requires heap-allocated string objects
+        // The empty String has no object to resolve. `append` takes a null pointer for it, which is not tried here.
         if (a.empty() || b.empty()) return;
 
         HPointer strA = makeString(a);
@@ -156,29 +212,29 @@ static void test_append_concatenates_strings() { G1SyntheticHeapScope g1Syntheti
     });
 }
 
+/// Checks that `append` of a String to itself gives its text twice. Despite the test's name, no operand is empty.
 static void test_append_empty_left_returns_right() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with empty left returns right", []() {
         initAllocator();
         std::string s = *rc::gen::container<std::string>(rc::gen::inRange<char>(32, 127));
 
-        // Skip empty strings - resolve returns nullptr for constants
         if (s.empty()) return;
 
         HPointer str = makeString(s);
         void* strObj = Allocator::instance().resolve(str);
 
-        // Test empty + non-empty = non-empty
-        // Since empty string is a constant, we need to test differently
-        // Just verify that append works with non-empty strings
         HPointer result = StringOps::append(strObj, strObj);
         RC_ASSERT(getString(result) == s + s);
     });
 }
 
 // ============================================================================
-// Slice Tests
+// Slice Tests: Text
 // ============================================================================
 
+/// Checks the text of `slice` for a random range of a random text of at least two characters. The range may be empty.
+/// It can be the whole String only with a larger `--max-size` than the default. Neither index is negative or past the
+/// end. A default run has only texts short enough that a range is copied and not shared.
 static void test_slice_extracts_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice extracts correct substring", []() {
         initAllocator();
@@ -200,9 +256,11 @@ static void test_slice_extracts_substring() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ============================================================================
-// Left/Right Tests
+// Left Tests
 // ============================================================================
 
+/// Checks the text of `left` for a random count. The range asked for is from 0 to the length, but at the default
+/// maximum size the count is at most about half the length, rounded up.
 static void test_left_takes_first_n() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("left takes first n characters", []() {
         initAllocator();
@@ -226,6 +284,8 @@ static void test_left_takes_first_n() { G1SyntheticHeapScope g1Synthetic;
 // Transformation Tests
 // ============================================================================
 
+/// Checks `toUpper` against the C library's `toupper` for a random text of lower-case ASCII letters. At the default
+/// maximum size the scaled range reaches only about the middle of the alphabet.
 static void test_toUpper_converts_lowercase() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toUpper converts lowercase to uppercase", []() {
         initAllocator();
@@ -245,6 +305,7 @@ static void test_toUpper_converts_lowercase() { G1SyntheticHeapScope g1Synthetic
     });
 }
 
+/// Checks that `reverse` applied twice gives the first text. What one call gives is not checked.
 static void test_reverse_twice_is_identity() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("reverse(reverse(s)) == s", []() {
         initAllocator();
@@ -265,6 +326,8 @@ static void test_reverse_twice_is_identity() { G1SyntheticHeapScope g1Synthetic;
 // Conversion Tests
 // ============================================================================
 
+/// Checks that `toInt` gives `Just n` for the text that `std::to_string` writes for a random `n`. The range asked for
+/// is [-1000000, 1000000), but at the default maximum size no `n` is above 0.
 static void test_toInt_parses_integers() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toInt parses valid integers", []() {
         initAllocator();
@@ -276,7 +339,6 @@ static void test_toInt_parses_integers() { G1SyntheticHeapScope g1Synthetic;
 
         HPointer result = StringOps::toInt(alloc.resolve(str));
 
-        // Should be Just(n)
         void* resultObj = alloc.resolve(result);
         RC_ASSERT(static_cast<bool>(resultObj));
 
@@ -287,6 +349,8 @@ static void test_toInt_parses_integers() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `toInt` reads back the number that `fromInt` wrote, for `n` as in `test_toInt_parses_integers`. Neither
+/// the text nor the constructor of the result is checked.
 static void test_fromInt_toInt_roundtrip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("fromInt then toInt roundtrips", []() {
         initAllocator();
@@ -304,14 +368,14 @@ static void test_fromInt_toInt_roundtrip() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ============================================================================
-// Split/Join Tests
+// Split Tests
 // ============================================================================
 
+/// Checks that `split` of `hello,world,test` at `,` gives three parts. Their text is not checked.
 static void test_split_splits_on_separator() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("split splits string on separator", []() {
         initAllocator();
 
-        // Create a string with known separators
         std::string sep = ",";
         std::vector<std::string> parts = {"hello", "world", "test"};
         std::string full = parts[0] + sep + parts[1] + sep + parts[2];
@@ -322,7 +386,6 @@ static void test_split_splits_on_separator() { G1SyntheticHeapScope g1Synthetic;
 
         HPointer result = StringOps::split(alloc.resolve(sepH), alloc.resolve(strH));
 
-        // Count elements in result list
         size_t count = 0;
         HPointer current = result;
         while (!alloc::isNil(current)) {
@@ -340,6 +403,7 @@ static void test_split_splits_on_separator() { G1SyntheticHeapScope g1Synthetic;
 // Comparison Tests
 // ============================================================================
 
+/// Checks that `equal` is true when both arguments are the same object. Two separate Strings are not compared.
 static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("equal is reflexive", []() {
         initAllocator();
@@ -355,19 +419,18 @@ static void test_equal_reflexive() { G1SyntheticHeapScope g1Synthetic;
 }
 
 // ============================================================================
-// Slice Tests (Phase 1)
+// Slice Tests: Form
 // ============================================================================
 
+/// Checks that a range of 9,000 units of a flat String of 20,000 or more has the tag of a slice and the right length.
 static void test_slice_returns_slice_tag_for_large_range() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice over large range produces Tag_StringSlice", []() {
         auto& alloc = initAllocator();
-        // Pick a string size large enough to skip the tiny-slice flatten path.
         size_t baseLen = *rc::gen::inRange<size_t>(20000, 30000);
         std::string s(baseLen, 'a');
         HPointer base = makeString(s);
 
-        // A range of >= TINY_SLICE_LIMIT (=8192) UTF-16 code units triggers
-        // the slice path; ask for the inner half.
+        // A range is shared, not copied, if it is longer than `string_tiny_slice_limit`, 128 units by default.
         i64 start = static_cast<i64>(baseLen / 8);
         i64 end = start + 9000;
 
@@ -380,6 +443,8 @@ static void test_slice_returns_slice_tag_for_large_range() { G1SyntheticHeapScop
     });
 }
 
+/// Checks that a range of 10 units of a UTF-16 String of ASCII text is copied into a UTF-8 leaf of that length, and so
+/// is neither a slice nor a UTF-16 String.
 static void test_slice_tiny_returns_leaf() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice over tiny range produces a flat leaf", []() {
         auto& alloc = initAllocator();
@@ -389,18 +454,17 @@ static void test_slice_tiny_returns_leaf() { G1SyntheticHeapScope g1Synthetic;
         HPointer sliceHp = StringOps::slice(baseObj, 10, 20);
         void* sliceObj = alloc.resolve(sliceHp);
         RC_ASSERT(static_cast<bool>(sliceObj));
-        // The point of this property is "tiny ranges materialize flat, never
-        // Tag_StringSlice". Since H1 (plans/utf16-seed-elimination.md), tiny
-        // ALL-ASCII ranges narrow to a UTF-8 leaf rather than a UTF-16 one.
         RC_ASSERT(alloc::getTag(sliceObj) == Tag_StringUtf8Leaf);
         RC_ASSERT(StringOps::length(sliceObj) == 10);
     });
 }
 
+/// Checks the text of `slice` for a random range of a flat String whose length is asked for from 50 to 1,499. The text
+/// repeats the alphabet, so a wrong offset shows unless it is wrong by a multiple of 26. Ranges up to 128 units are
+/// copied and longer ones shared, and which of the two a run tries depends on the numbers drawn.
 static void test_slice_round_trip_via_toStdU16String() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice content matches reference substring", []() {
         auto& alloc = initAllocator();
-        // ASCII characters; exercise both leaf and slice with same content.
         std::string s(*rc::gen::inRange<size_t>(50, 1500), '.');
         for (size_t i = 0; i < s.size(); ++i) {
             s[i] = static_cast<char>('A' + (i % 26));
@@ -419,6 +483,8 @@ static void test_slice_round_trip_via_toStdU16String() { G1SyntheticHeapScope g1
     });
 }
 
+/// Checks that a slice of a slice has the right text, and is itself a slice whose base is a flat String and not another
+/// slice. That the base is the original String is not checked.
 static void test_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice of slice still produces the right substring", []() {
         auto& alloc = initAllocator();
@@ -427,32 +493,26 @@ static void test_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
             s[i] = static_cast<char>('A' + (i % 26));
         }
         HPointer base = makeString(s);
-        // First slice — large, so it produces a Tag_StringSlice.
         void* baseObj = alloc.resolve(base);
         HPointer slice1Hp = StringOps::slice(baseObj, 1000, 11000);
-        // Second slice into the slice; slice1 has content s[1000..11000), so
-        // slice2 = s[1000+500 .. 1000+9000) = s[1500..10000), length 8500.
+        // `slice1` is s[1000, 11000), so this is s[1000 + 500, 1000 + 9000) = s[1500, 10000), of 8,500 units.
         void* slice1Obj = alloc.resolve(slice1Hp);
         HPointer slice2Hp = StringOps::slice(slice1Obj, 500, 9000);
 
         std::string expected = s.substr(1500, 8500);
         RC_ASSERT(getString(slice2Hp) == expected);
 
-        // The result should still be a Tag_StringSlice over the original
-        // leaf (collapsed), not a slice over a slice.
         void* slice2Obj = alloc.resolve(slice2Hp);
         RC_ASSERT(alloc::getTag(slice2Obj) == Tag_StringSlice);
         ElmStringSlice* slc = static_cast<ElmStringSlice*>(slice2Obj);
         void* deepBase = alloc.resolve(slc->base);
-        // For large strings, slice.base points at the Tag_LargeStringHeader
-        // (not at its body) so that sweepNurseryLargeBodies keeps the body
-        // alive — see StringOps.cpp:230-240. The body itself is the Tag_String
-        // leaf. Either form is acceptable; what matters is that we land on a
-        // leaf in at most one indirection.
+        // A String of 20,000 units is a large String at the default threshold. The base must then be its header object
+        // and not the body, because a body lives only as long as its header. The other branch is for a configuration
+        // whose threshold leaves the String a leaf.
         u32 deepTag = alloc::getTag(deepBase);
         if (deepTag == Tag_LargeStringHeader) {
             LargeStringHeader* lh = static_cast<LargeStringHeader*>(deepBase);
-            // plans/large-object-space.md D4: a header-less body in a raw block.
+            // The body has no object header of its own, so it can only be checked by the block it lies in.
             void* body = largeBodyAddr(lh);
             RC_ASSERT(AllocatorTestAccess::getOldGen(Allocator::instance())->isRawBody(body));
         } else {
@@ -461,6 +521,7 @@ static void test_slice_of_slice_collapses() { G1SyntheticHeapScope g1Synthetic;
     });
 }
 
+/// Checks that `equal` is true and `compare` is 0 for a slice of 10,000 units and a flat String of the same text.
 static void test_slice_equal_to_flat_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice and flat substring compare equal via StringOps::equal", []() {
         auto& alloc = initAllocator();
@@ -472,7 +533,6 @@ static void test_slice_equal_to_flat_substring() { G1SyntheticHeapScope g1Synthe
         void* baseObj = alloc.resolve(base);
 
         HPointer sliceHp = StringOps::slice(baseObj, 1000, 11000);
-        // Flat copy of the same substring.
         std::string expected = s.substr(1000, 10000);
         HPointer flatHp = makeString(expected);
 
@@ -483,6 +543,7 @@ static void test_slice_equal_to_flat_substring() { G1SyntheticHeapScope g1Synthe
     });
 }
 
+/// Checks `charAt` at every 137th index of a slice of 9,000 units that starts at unit 5,000 of its base.
 static void test_slice_charAt_matches_source() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("charAt on a slice matches direct char read on the source", []() {
         auto& alloc = initAllocator();
@@ -503,6 +564,8 @@ static void test_slice_charAt_matches_source() { G1SyntheticHeapScope g1Syntheti
     });
 }
 
+/// Checks that a rooted slice has the same text after one minor collection. Its base is not rooted, so the slice alone
+/// must keep it alive.
 static void test_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slice contents preserved across minor GC", []() {
         auto& alloc = initAllocator();
@@ -516,21 +579,18 @@ static void test_slice_survives_gc() { G1SyntheticHeapScope g1Synthetic;
 
         std::string expected = s.substr(100, 9000);
 
-        // Root the slice across GC so it (and its base) survive.
         alloc.getRootSet().addRoot(&sliceHp);
         alloc.minorGC();
-        // After GC the slice and its base should still produce the same content.
         RC_ASSERT(getString(sliceHp) == expected);
         alloc.getRootSet().removeRoot(&sliceHp);
     });
 }
 
 // ============================================================================
-// Rope Tests (Phase 2)
+// Rope, Shared String and Uncons Tests
 // ============================================================================
 
-// Build a string of `len` ASCII bytes that vary by position (so equality and
-// indexing tests can distinguish positions, not just count).
+/// Returns `len` characters that repeat the alphabet from `A` to `Z`, so that a character shows its position modulo 26.
 static std::string makeAsciiPattern(size_t len) {
     std::string s(len, ' ');
     for (size_t i = 0; i < len; ++i) {
@@ -539,12 +599,13 @@ static std::string makeAsciiPattern(size_t len) {
     return s;
 }
 
+/// Checks that `append` gives a rope of the right length when the total is above `string_flatten_limit`. Each operand
+/// is also above `string_append_rope_min`, which makes a rope by itself, so the test does not show that the flatten
+/// limit has any effect.
 static void test_append_above_flatten_limit_builds_rope() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append over FLATTEN_LIMIT produces a rope", []() {
         auto& alloc = initAllocator();
-        // Each side just over half FLATTEN_LIMIT so total > FLATTEN_LIMIT.
-        // Derived from the config: a literal broke when the default moved
-        // 32K -> 128K (2026-09-29).
+        // Taken from the configuration, so that the total stays above the limit if the default changes.
         const size_t halfLimit = alloc.getConfig().string_flatten_limit / 2 + 1000;
         std::string left = makeAsciiPattern(halfLimit);
         std::string right = makeAsciiPattern(halfLimit);
@@ -563,6 +624,8 @@ static void test_append_above_flatten_limit_builds_rope() { G1SyntheticHeapScope
     });
 }
 
+/// Checks `charAt` at every 137th index of the result of appending 15,000 units to 20,000, which is a rope of two
+/// leaves.
 static void test_rope_charAt_matches_concatenation() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("charAt on a rope follows the logical concatenation", []() {
         auto& alloc = initAllocator();
@@ -575,7 +638,6 @@ static void test_rope_charAt_matches_concatenation() { G1SyntheticHeapScope g1Sy
         HPointer ropeHp = StringOps::append(alloc.resolve(a), alloc.resolve(b));
         void* ropeObj = alloc.resolve(ropeHp);
 
-        // Sample positions throughout the rope.
         for (size_t i = 0; i < concatenated.size(); i += 137) {
             u16 expected = static_cast<u16>(concatenated[i]);
             u16 actual = StringOps::charAt(ropeObj, static_cast<i64>(i));
@@ -584,6 +646,8 @@ static void test_rope_charAt_matches_concatenation() { G1SyntheticHeapScope g1Sy
     });
 }
 
+/// Checks that `equal` is true and `compare` is 0 for a rope of 20,000 and 15,000 units and a flat String of the same
+/// text.
 static void test_rope_equal_flat_with_same_content() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("rope and flat string with same content compare equal", []() {
         auto& alloc = initAllocator();
@@ -595,7 +659,6 @@ static void test_rope_equal_flat_with_same_content() { G1SyntheticHeapScope g1Sy
         HPointer b = makeString(right);
         HPointer rope = StringOps::append(alloc.resolve(a), alloc.resolve(b));
 
-        // Flat has the same content but is a single Tag_String leaf.
         HPointer flat = makeString(concatenated);
 
         RC_ASSERT(StringOps::equal(alloc.resolve(rope), alloc.resolve(flat)));
@@ -603,6 +666,9 @@ static void test_rope_equal_flat_with_same_content() { G1SyntheticHeapScope g1Sy
     });
 }
 
+/// Checks the text of `append` for two operands whose lengths are asked for from 15,000 to 24,999. If one of them has
+/// at least 16,384, the result is a rope, which `getString` reads through `toStdU16String`. Otherwise it is flat, and
+/// nothing here tells the two apart.
 static void test_rope_toStdU16String_round_trip() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("toStdU16String on a rope reproduces the logical content", []() {
         auto& alloc = initAllocator();
@@ -619,12 +685,13 @@ static void test_rope_toStdU16String_round_trip() { G1SyntheticHeapScope g1Synth
     });
 }
 
+/// Checks that a rooted String built by 12 appends of 4,000 units to a first 4,000 has the right text after one minor
+/// collection.
 static void test_rope_chain_of_appends_survives_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("a tall rope from many appends survives minor GC", []() {
         auto& alloc = initAllocator();
-        // Build a rope by chaining many small appends. Each append is
-        // small (< FLATTEN_LIMIT), so we artificially force ropes by
-        // appending one big-enough rope across each step.
+        // The appends copy until the String has 20,000 units, which is past `string_append_rope_min`. Each of the last
+        // 8 puts another rope on top. A piece of 4,000 units is too long to be merged into the leaf before it.
         const size_t segLen = 4000;
         std::string base = makeAsciiPattern(segLen);
 
@@ -637,29 +704,30 @@ static void test_rope_chain_of_appends_survives_gc() { G1SyntheticHeapScope g1Sy
             running = StringOps::append(alloc.resolve(running), alloc.resolve(chunk));
             expected += base;
         }
-        // Trigger GC; the rope and all its leaves must still resolve.
         alloc.minorGC();
         RC_ASSERT(getString(running) == expected);
         alloc.getRootSet().removeRoot(&running);
     });
 }
 
-// The stored height of `obj`: 0 for a String that is not a rope.
+/// Returns the height stored in `obj` if it is a rope, and 0 for any other String. `obj` must not be null.
 static u32 ropeHeightOf(void* obj) {
     if (alloc::getTag(obj) != Tag_StringRope) return 0;
     return static_cast<u32>(static_cast<ElmStringRope*>(obj)->header.unboxed);
 }
 
-// concat and join above string_flatten_limit build a rope over their parts. Its height must stay
-// logarithmic in the number of parts whatever their sizes: equal parts used to build a left-deep
-// chain (plans/native-perf-gaps-from-jvm-study.md P1).
+/// Checks the ropes that `concat` and `join` build when the total is above `string_flatten_limit`: the text, one leaf
+/// for each part, and a height of at most ceil(log2 parts) + 1. For `join` the separators count as parts.
+///
+/// It tries 64 and 1,000 Strings, of equal, growing and shrinking lengths for `concat`, and of equal lengths for
+/// `join`. It guards against a tree that turns into a chain, as high as there are parts, for some pattern of lengths.
 static void test_concat_join_build_balanced_ropes() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     const size_t limit = alloc.getConfig().string_flatten_limit;
     const char* shapeNames[] = {"equal", "increasing", "decreasing", "join (separator and items)"};
     for (size_t n : {size_t{64}, size_t{1000}}) {
         for (int shape = 0; shape < 4; ++shape) {
-            // About twice the flatten limit in all, so the result is a rope.
+            // The lengths add up to about twice the flatten limit, so the result is a rope.
             const size_t base = 2 * limit / n + 1;
             std::vector<size_t> lens(n);
             for (size_t i = 0; i < n; ++i) {
@@ -708,12 +776,14 @@ static void test_concat_join_build_balanced_ropes() { G1SyntheticHeapScope g1Syn
     }
 }
 
-// The leaf count of `obj`: 1 for a non-rope String.
+/// Returns the leaf count stored in `obj` if it is a rope, and 1 for any other String. `obj` must not be null.
 static u32 leafCountOf(void* obj) {
     if (alloc::getTag(obj) != Tag_StringRope) return 1;
     return static_cast<ElmStringRope*>(obj)->leafCount;
 }
 
+/// Checks that `append` of two operands one unit shorter than `string_append_rope_min` gives the right text, and not as
+/// a rope.
 static void test_append_short_operands_stay_flat() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append of two operands below string_append_rope_min copies", []() {
         auto& alloc = initAllocator();
@@ -726,13 +796,16 @@ static void test_append_short_operands_stay_flat() { G1SyntheticHeapScope g1Synt
     });
 }
 
+/// Checks that `append` gives a rope with the right text when its first operand has exactly `string_append_rope_min`
+/// units and the second has 1,025. The total is well below `string_flatten_limit`, so it is the length of the operand
+/// that decides. A long second operand is not tried.
 static void test_append_long_operand_builds_rope() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("append with one operand at string_append_rope_min builds a rope", []() {
         auto& alloc = initAllocator();
         const size_t n = alloc.getConfig().string_append_rope_min;
         if (2 * n > alloc.getConfig().string_flatten_limit) RC_FAIL("precondition: limits overlap");
         HPointer a = makeString(makeAsciiPattern(n));
-        // Longer than a merged leaf, so it is not folded into one.
+        // One unit too long to be merged into a leaf. Merging also needs an operand that is a rope, and neither is one.
         HPointer b = makeString(makeAsciiPattern(StringOps::kRopeLeafMergeMax + 1));
         HPointer r = StringOps::append(alloc.resolve(a), alloc.resolve(b));
         RC_ASSERT(alloc::getTag(alloc.resolve(r)) == Tag_StringRope);
@@ -741,8 +814,11 @@ static void test_append_long_operand_builds_rope() { G1SyntheticHeapScope g1Synt
     });
 }
 
-// Grows a String by `steps` appends of short pieces, prepending when `prepend` is set, with a
-// minor GC every 500 steps, and checks the units and that the leaves were merged.
+/// Replaces the heap, grows an empty String by 3,000 pieces of 24 to 43 units, and checks that the result is a rope
+/// with the right text and few leaves. Each piece goes at the front if `prepend` is true, and otherwise at the end. A
+/// minor collection runs after every 500 pieces, the last included.
+///
+/// It fails by `RC_ASSERT`, so it must be called inside a property.
 static void growByShortPieces(bool prepend) {
     auto& alloc = initAllocator();
     const int steps = 3000;
@@ -761,27 +837,33 @@ static void growByShortPieces(bool prepend) {
     void* obj = alloc.resolve(running);
     RC_ASSERT(alloc::getTag(obj) == Tag_StringRope);
     RC_ASSERT(getString(running) == expected);
-    // Everything past the first string_append_rope_min units went into merged leaves of about
-    // kRopeLeafMergeMax / 2 units or more, not one leaf per piece.
+    // About the first `string_append_rope_min` units are one leaf. The bound lets the leaves of the rest be only half
+    // full on average. With a leaf for each piece there would be over 2,000, far above it.
     const size_t tail = expected.size() - alloc.getConfig().string_append_rope_min;
     RC_ASSERT(leafCountOf(obj) <= 2 * tail / StringOps::kRopeLeafMergeMax + 2);
     alloc.getRootSet().removeRoot(&running);
 }
 
+/// Checks a String grown at its end, as `growByShortPieces` describes.
 static void test_append_merges_short_pieces() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("appending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(false);
     });
 }
 
+/// Checks a String grown at its front, as `growByShortPieces` describes.
 static void test_prepend_merges_short_pieces() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("prepending short pieces to a rope merges them into leaves", []() {
         growByShortPieces(true);
     });
 }
 
-// One ASCII byte gives the shared one-unit String (P8.2): a PermanentSpace UTF-8 leaf with its slot filled, the same
-// word for fromChar and for a one-unit slice, and after a heap reset.
+/// Checks that a String of one ASCII character is shared: `fromChar('a')` is a UTF-8 leaf in `PermanentSpace`, whose
+/// hash slot is filled with the right state, and the same word comes from a one-unit slice of a UTF-8 leaf and from
+/// `fromChar` after a heap reset. Also checks that `fromChar(0xE9)` is not in `PermanentSpace`.
+///
+/// It checks nothing if UTF-8 Strings are disabled, which the default configuration does not do. It fails if the
+/// environment variable `ECO_CAF_PERMANENT` starts with `0`, because then there are no shared Strings.
 static void test_one_unit_ascii_shared() { G1SyntheticHeapScope g1Synthetic;
     auto& alloc = initAllocator();
     if (!alloc.getConfig().utf8_strings_enabled) return;
@@ -792,27 +874,27 @@ static void test_one_unit_ascii_shared() { G1SyntheticHeapScope g1Synthetic;
     TEST_ASSERT(getString(a1) == "a");
     const u32* slot = Elm::stringHashSlot(o);
     TEST_ASSERT(slot != nullptr && *slot != 0 && *slot == Elm::stringRawUncached(o));
-    // A one-unit slice of a long UTF-8 leaf.
     std::string text(200, 'q');
     text[57] = 'a';
     HPointer leaf = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(text.data()), 200);
     HPointer one = StringOps::slice(Allocator::resolveFast(leaf), 57, 58);
     TEST_ASSERT(hpBits(one) == hpBits(a1));
-    // A non-ASCII Char is not shared.
     HPointer e = StringOps::fromChar(0xE9);
     TEST_ASSERT(!Elm::PermanentSpace::instance().contains(Allocator::resolveFast(e)));
-    // After a heap reset, the same word.
     initAllocator();
     TEST_ASSERT(hpBits(StringOps::fromChar('a')) == hpBits(a1));
     TEST_ASSERT(getString(StringOps::fromChar('z')) == "z");
 }
 
+/// Checks the parts that `split` makes of a rope of three leaves of 2,000 units with three separators: their number and
+/// text, and the form of the two that span leaves. The one of 19 units, short enough to copy, must not be a rope, and
+/// the one of 3,889 units must be one.
+///
+/// No part spans all three leaves. The rope has not been searched before, so `split` works on its leaves and not on a
+/// flat copy.
 static void test_split_spanning_parts() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("split of a rope: parts spanning leaves have the right units, long ones as ropes", []() {
         auto& alloc = initAllocator();
-        // Three leaves of 2,000 units. Separators make a short part spanning leaves 0-1 and a long
-        // part spanning leaves 1-2 (about 2,000 units), then a part spanning all three is checked
-        // with separators only at the ends.
         std::string l0 = makeAsciiPattern(2000), l1 = makeAsciiPattern(2000), l2 = makeAsciiPattern(2000);
         for (char* c : {&l0[1990], &l1[10], &l2[1900]}) *c = '|';
         HPointer r01 = StringOps::makeRope(makeString(l0), makeString(l1));
@@ -829,15 +911,18 @@ static void test_split_spanning_parts() { G1SyntheticHeapScope g1Synthetic;
         for (alloc::ListCursor c(parts); !c.done(); c.next()) got.push_back(c.current().p);
         RC_ASSERT(got.size() == want.size());
         for (size_t i = 0; i < got.size(); ++i) RC_ASSERT(getString(got[i]) == want[i]);
-        // Part 1 ([1991, 2010)) spans leaves 0-1 and is short; part 2 ([2011, 5900)) spans 1-2.
+        // Part 1 is [1991, 2010), in leaves 0 and 1, and part 2 is [2011, 5900), in leaves 1 and 2.
         RC_ASSERT(alloc::getTag(alloc.resolve(got[1])) != Tag_StringRope);
         RC_ASSERT(alloc::getTag(alloc.resolve(got[2])) == Tag_StringRope);
     });
 }
 
-// Walks `str` to its end by StringOps::uncons, returning the code points read and checking that each
-// rest has the length left. `str` is rooted across the walk; a long walk fills the nursery, so the
-// region uncons allocates is taken after a collection too.
+/// Returns the code points of `str`, read by calling `uncons` on it and then on each rest until the rest is empty.
+///
+/// At each step it checks, with `RC_ASSERT`, that the result is a `Just` with one boxed slot, that its tuple holds a
+/// raw Char and a boxed rest, and that the rest is shorter by the 1 or 2 units of the Char. So it must be called inside
+/// a property. A GC point unless `str` is empty. It roots what it needs itself, but a word that the caller keeps must
+/// be rooted by the caller.
 static std::vector<u32> unconsAll(HPointer str) {
     auto& alloc = Allocator::instance();
     std::vector<u32> out;
@@ -864,12 +949,18 @@ static std::vector<u32> unconsAll(HPointer str) {
     return out;
 }
 
+/// Checks that `unconsAll` gives the right code points for a flat UTF-16 String, a slice of it, a UTF-8 leaf, a rope
+/// and a String of one unit, and that `uncons` of null gives an embedded constant. The first two hold surrogate pairs.
+/// The walk of the slice starts just after one.
+///
+/// The later steps of a walk are on the rests, so they also cover slices of large Strings, UTF-8 views and shrinking
+/// ropes.
 static void test_uncons_walks_every_form() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("uncons walks a String of each form to its end, one code point at a time", []() {
-        // The minimum nursery (64 KB), so the walks collect and uncons's region is also taken after
-        // a collection.
+        // The smallest nursery that `scaledHeapConfig` gives, 2 blocks of 512 KiB. The walk over `wide` allocates more
+        // than 1 MiB, so it collects, and `uncons` also takes the path that allocates after a collection.
         auto& alloc = initAllocatorScaled(0);
-        // UTF-16 with é and a surrogate pair, long enough to need collections.
+        // 20,000 code points, of which every 97th, from the first, is a surrogate pair, and then an é.
         std::u16string wide;
         for (int i = 0; i < 20000; ++i) wide += (i % 97 == 0) ? std::u16string(u"\U0001F600") : std::u16string(1, u'a' + i % 26);
         wide += u"é";
@@ -884,17 +975,16 @@ static void test_uncons_walks_every_form() { G1SyntheticHeapScope g1Synthetic;
             }
         }
         HPointer flat = alloc::allocString(wide);
-        // Each walk collects, so every String kept across one is rooted.
+        // A walk may collect, so every String used after one is rooted.
         Elm::StackRootGuard flatRoot(&flat);
         RC_ASSERT(unconsAll(flat) == want);
 
-        // A slice of it from unit 2, after the surrogate pair that is its first Char.
+        // From unit 2, which is after the surrogate pair that `wide` starts with.
         HPointer sl = StringOps::slice(alloc.resolve(flat), 2, static_cast<i64>(wide.size()));
         Elm::StackRootGuard slRoot(&sl);
         RC_ASSERT(alloc::getTag(alloc.resolve(sl)) == Tag_StringSlice);
         RC_ASSERT(unconsAll(sl) == std::vector<u32>(want.begin() + 1, want.end()));
 
-        // A UTF-8 leaf, and a rope.
         std::string ascii = makeAsciiPattern(3000);
         HPointer leaf = StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(ascii.data()),
                                                          static_cast<u32>(ascii.size()));
@@ -910,12 +1000,12 @@ static void test_uncons_walks_every_form() { G1SyntheticHeapScope g1Synthetic;
         for (char c : std::string("xyz")) wantRope.push_back(static_cast<u32>(c));
         RC_ASSERT(unconsAll(rope) == wantRope);
 
-        // One unit, and empty.
         RC_ASSERT(unconsAll(makeString("q")) == std::vector<u32>{'q'});
         RC_ASSERT(alloc::isConstant(StringOps::uncons(nullptr)));
     });
 }
 
+/// Checks the text of a slice of 4,000 units, half from each of the two leaves of a rope.
 static void test_rope_slice_yields_correct_substring() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("slicing across a rope boundary returns the right substring", []() {
         auto& alloc = initAllocator();
@@ -927,7 +1017,6 @@ static void test_rope_slice_yields_correct_substring() { G1SyntheticHeapScope g1
         HPointer b = makeString(right);
         HPointer rope = StringOps::append(alloc.resolve(a), alloc.resolve(b));
 
-        // Cut from inside left, through the boundary, into right.
         i64 start = 18000;
         i64 end = 22000;
         HPointer slice = StringOps::slice(alloc.resolve(rope), start, end);
@@ -940,6 +1029,7 @@ static void test_rope_slice_yields_correct_substring() { G1SyntheticHeapScope g1
 // GC Survival Tests
 // ============================================================================
 
+/// Checks that a rooted flat String of random ASCII text has the same text after one minor collection.
 static void test_strings_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     Testing::rcCheck("strings survive GC", []() {
         auto& alloc = initAllocator();
@@ -948,13 +1038,10 @@ static void test_strings_survive_gc() { G1SyntheticHeapScope g1Synthetic;
 
         HPointer str = makeString(s);
 
-        // Register as root
         alloc.getRootSet().addRoot(&str);
 
-        // Trigger GC
         alloc.minorGC();
 
-        // Verify content preserved
         RC_ASSERT(getString(str) == s);
 
         alloc.getRootSet().removeRoot(&str);
@@ -965,6 +1052,8 @@ static void test_strings_survive_gc() { G1SyntheticHeapScope g1Synthetic;
 // Test Registration
 // ============================================================================
 
+/// Adds the tests of this file to `suite`. Each is a `TestCase`, also the two that are not rapidcheck properties and so
+/// run once.
 void registerStringOpsTests(Testing::TestSuite& suite) {
     // Length tests
     suite.add(Testing::TestCase("StringOps::length matches input length", test_length_matches_input));
@@ -977,10 +1066,10 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
     // Slice tests
     suite.add(Testing::TestCase("StringOps::slice extracts substring", test_slice_extracts_substring));
 
-    // Left/Right tests
+    // Left tests
     suite.add(Testing::TestCase("StringOps::left takes first n", test_left_takes_first_n));
 
-    // Transformation tests
+    // Transformation and float formatting tests
     suite.add(Testing::TestCase("StringOps::toUpper converts lowercase", test_toUpper_converts_lowercase));
     suite.add(Testing::TestCase("StringOps::reverse twice is identity", test_reverse_twice_is_identity));
     suite.add(Testing::TestCase("StringOps::formatFloatShortest matches JavaScript",
@@ -992,13 +1081,13 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("StringOps::toInt parses integers", test_toInt_parses_integers));
     suite.add(Testing::TestCase("StringOps::fromInt/toInt roundtrip", test_fromInt_toInt_roundtrip));
 
-    // Split/Join tests
+    // Split tests
     suite.add(Testing::TestCase("StringOps::split splits on separator", test_split_splits_on_separator));
 
     // Comparison tests
     suite.add(Testing::TestCase("StringOps::equal is reflexive", test_equal_reflexive));
 
-    // Slice (Phase 1) tests
+    // Slice form tests
     suite.add(Testing::TestCase("StringOps::slice produces Tag_StringSlice for large ranges",
                                 test_slice_returns_slice_tag_for_large_range));
     suite.add(Testing::TestCase("StringOps::slice produces flat leaf for tiny ranges",
@@ -1014,7 +1103,7 @@ void registerStringOpsTests(Testing::TestSuite& suite) {
     suite.add(Testing::TestCase("StringOps::slice survives minor GC",
                                 test_slice_survives_gc));
 
-    // Rope (Phase 2) tests
+    // Rope, shared String and uncons tests
     suite.add(Testing::TestCase("StringOps::append over FLATTEN_LIMIT builds a rope",
                                 test_append_above_flatten_limit_builds_rope));
     suite.add(Testing::TestCase("StringOps::charAt on a rope follows the concatenation",

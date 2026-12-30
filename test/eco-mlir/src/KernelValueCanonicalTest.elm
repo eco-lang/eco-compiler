@@ -1,14 +1,17 @@
 module KernelValueCanonicalTest exposing (main)
 
-{-| Polymorphic kernels used as function values make closures with the kinds of their Elm types
-(plans/eco-span-02-canonical-kinds.md, G2, REP_CLOSURE_003), and Task and decoder constructors hold
-an Int, Float or Char raw (G3).
+{-| A polymorphic kernel used as a function value must take and return Int, Float and Char raw, as
+its Elm type at the use says, and not boxed; and a Task or a decoder made from an Int must hold it
+raw. A mistake here can leave the results right and only cost allocations, so the test also allows
+no boxed Int, Float or Char in the run (`BOXES`).
 
-`Compiler.PreMono.TypedKernelValues` rewrites `List.map Debug.todo …` into a lambda around a
-saturated call, so no closure names the untyped `Elm_Kernel_Debug_todo`. `Json.Decode.null` selects a
-typed variant, so its alias wrapper used as a value (`List.map D.null floats`) takes an `f64`, not a
-boxed `a` as before. `Task.succeed`, `Task.fail`, `Json.Decode.succeed` and `Json.Decode.null` at Int
-select their `_Int` variants, which take the value as an `i64`.
+  - `todo`: `Debug.todo` is a value in one branch of an `if`. `Compiler.PreMono.TypedKernelValues`
+    makes it a lambda around a full call, so no closure names the kernel itself.
+  - `decoders`: `Json.Decode.null` is passed to `List.map` over Floats, so its specialization takes
+    an `f64`.
+  - `tasks`, `succeed`: `Task.succeed`, `Task.fail`, `Json.Decode.succeed` and `Json.Decode.null` at
+    Int call the `_Int` variants of their kernels.
+
 -}
 
 -- BOXES: 0
@@ -27,15 +30,21 @@ import Json.Decode as D
 import Task
 
 
+{-| `Got` carries the result of the Task that `init` performs.
+-}
 type Msg
     = Got Int
 
 
+{-| A non-empty list, tested by `main` so that `Debug.todo` is not the branch taken.
+-}
 ints : List Int
 ints =
     List.range 1 3
 
 
+{-| The values the null decoders return.
+-}
 floats : List Float
 floats =
     [ 1.5, 2.5 ]

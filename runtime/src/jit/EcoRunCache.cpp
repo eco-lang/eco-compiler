@@ -1,20 +1,16 @@
-//===- EcoRunCache.cpp - eco-run's per-unit object cache ------------------===//
+//===- EcoRunCache.cpp - What eco-run keeps on disk between runs -----------===//
 //
-// See EcoRunCache.h and plans/eco-run-jit-13-warm-start-cache.md.
+// The reader and the writer may still be running while the process exits and destructors of static objects run. They
+// therefore keep to a restricted set of things: the `WriterState`, which is never freed, memory of their own, system
+// calls, and library functions without static state that a destructor could take away. They do not use
+// `llvm::errs()`, the lowering statistics or LLVM's file system functions. Apart from `gReaderHold`, which only a
+// build for tests has, the one static object with a destructor that they use is the empty profile in
+// `writeProfileIfDue`.
 //
-// THE WRITER'S RULE. The writer thread, the prefetch thread and the eviction
-// they run touch only their own heap state (a WriterState, never freed), the
-// buffers they own, POSIX calls, llvm::BLAKE3 (no static state) and snprintf
-// into local buffers. No llvm::errs(), no LoweringStats, no LLVM file-system
-// helpers (some keep static state), no object with static storage: static
-// destructors run while these threads still run during the process's exit.
-//
-// THE DIRECTORY RULE. <D> is opened once, by `Cache::open`, and checked
-// through that descriptor; every later file operation (lookup, store, touch,
-// record, eviction, prefetch) is relative to it (`openat`, `renameat`,
-// `unlinkat`, ...), never to a path. Paths inside WriterState are relative to
-// <D>. Every name opened for reading is opened with O_NONBLOCK, so a FIFO or
-// a device at an entry's name never blocks a thread.
+// `Cache::open` opens the cache's directory once and checks it through the descriptor. From then on every file in it
+// is named relative to that descriptor, never by a full path. Files are opened for reading in a way that neither
+// follows a symbolic link in the last part of the name nor waits, so that a FIFO or a device under an entry's name
+// cannot block a thread.
 //
 //===----------------------------------------------------------------------===//
 
@@ -61,6 +57,7 @@
 #endif
 #endif
 
+/// The environment of the process, as POSIX defines it. No header is sure to declare it.
 extern char **environ;
 
 namespace eco::run::cache {
@@ -78,33 +75,51 @@ using eco::jit::UnitCacheKey;
 
 namespace {
 
+/// The mark at the start of each entry and program item.
 constexpr char kMagic[8] = {'E', 'C', 'O', 'R', 'U', 'N', 'O', '1'};
-constexpr uint64_t kQueueBoundBytes = 256ull << 20;         // Design 7, Bounds
-constexpr uint64_t kRecordMaxBytes = 64ull << 20;           // a last-run record
-constexpr int64_t kTouchAfterSeconds = 24 * 3600;           // refresh an entry's mtime at most daily
-constexpr int64_t kTmpMaxAgeSeconds = 3600;                 // stale temporary files
-constexpr int64_t kRecordMaxAgeSeconds = 30 * 24 * 3600;    // stale last-run records
-constexpr int64_t kOtherBuildAgeSeconds = 600;              // trees of other eco-run binaries
+/// The limit, in bytes, on the objects, facts and items in the writer's queue. It is checked before a job is added, so
+/// jobs that several threads add at once can pass it.
+constexpr uint64_t kQueueBoundBytes = 256ull << 20;
+/// The size in bytes above which a last-run record is not read.
+constexpr uint64_t kRecordMaxBytes = 64ull << 20;
+/// How old an entry's modification time must be before a hit brings it up to date. This saves most hits a write.
+constexpr int64_t kTouchAfterSeconds = 24 * 3600;
+/// The age from which a temporary file is taken to be left over from another run and deleted.
+constexpr int64_t kTmpMaxAgeSeconds = 3600;
+/// The age from which a last-run record is deleted.
+constexpr int64_t kRecordMaxAgeSeconds = 30 * 24 * 3600;
+/// The age in seconds that the stamp file of another build of eco-run must have passed before `cleanup` deletes that
+/// build's files.
+constexpr int64_t kOtherBuildAgeSeconds = 600;
+/// About how many files of other builds one run deletes. Any that remain are left to later runs.
 constexpr unsigned kOtherBuildUnlinksPerRun = 5000;
+/// How many entries `evictToCap` looks at, at most.
 constexpr unsigned kScanMaxEntries = 200000;
+/// How long `evictToCap` looks for entries, at most, in milliseconds.
 constexpr int64_t kScanMaxMillis = 2000;
+/// How long the reader goes on asking for files to be read ahead, in milliseconds.
 constexpr int64_t kPrefetchMaxMillis = 2000;
 
+/// Returns the BLAKE3 digest of `bytes`.
 Digest blake3(llvm::ArrayRef<uint8_t> bytes) { return llvm::BLAKE3::hash(bytes); }
 
+/// Returns the BLAKE3 digest of the bytes of `s`.
 Digest blake3(llvm::StringRef s) {
     return blake3(llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(s.data()), s.size()));
 }
 
+/// Returns the time in milliseconds on a clock that never goes back. Only differences between two results mean
+/// anything.
 int64_t steadyMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
 
-// The spelling of a kind in the entry key's `kind=` line, the report and the
-// last-run record. No default: a new kind must be named here.
+/// Returns the name of `k` in entry keys, the report and last-run records, as a string constant. Changing a name
+/// changes the entry keys of its kind.
 const char *kindName(CachedKind k) {
+    // Without a default case, so that the compiler can warn about a kind that is missing.
     switch (k) {
     case CachedKind::CodeUnit: return "code";
     case CachedKind::DataUnit: return "data";
@@ -115,12 +130,21 @@ const char *kindName(CachedKind k) {
     case CachedKind::ProgramTierFacts: return "program-tierfacts";
     case CachedKind::ProgramExterns: return "program-externs";
     case CachedKind::ProgramManifest: return "program-manifest";
+    case CachedKind::PartSymbols: return "part-symbols";
+    case CachedKind::PartFacts: return "part-facts";
+    case CachedKind::PartLowered: return "part-lowered";
     }
     return "code";
 }
 
-// The unit kind `kindName` spells as `name`; false for any other text (a program item's kind
-// included: the last-run record never holds one).
+/// Returns whether `k` is a result for a fragment.
+bool isPartKind(CachedKind k) { return k >= CachedKind::PartSymbols && k <= CachedKind::PartLowered; }
+
+/// The text at the end of the file of a part. The file format wants one that is not empty.
+constexpr char kPartTrailer[] = "eco-run-part=1\n";
+
+/// Sets `out` to the kind of unit object that `kindName` calls `name`, and returns whether there is one. If not, `out`
+/// is unchanged. The names of program items are refused, since a last-run record never lists them that way.
 bool kindFromName(llvm::StringRef name, CachedKind &out) {
     for (CachedKind k : {CachedKind::CodeUnit, CachedKind::DataUnit, CachedKind::HotUnit})
         if (name == kindName(k)) {
@@ -130,6 +154,7 @@ bool kindFromName(llvm::StringRef name, CachedKind &out) {
     return false;
 }
 
+/// Returns the name of `why` in the report, as a string constant.
 const char *whyName(LowerReason why) {
     switch (why) {
     case LowerReason::Start: return "start";
@@ -141,16 +166,18 @@ const char *whyName(LowerReason why) {
     return "-";
 }
 
+/// Returns whether `s` is not empty and has only the characters 0-9 and a-f.
 bool isLowerHex(llvm::StringRef s) {
     return !s.empty() && s.find_first_not_of("0123456789abcdef") == llvm::StringRef::npos;
 }
 
-// ^[0-9a-f]{64}<suffix>$
+/// Returns whether `name` is 64 lowercase hex digits followed by `suffix`.
 bool isKeyName(llvm::StringRef name, llvm::StringRef suffix) {
     return name.consume_back(suffix) && name.size() == 64 && isLowerHex(name);
 }
 
-// ^[0-9]+-[0-9a-f]{16}\.tmp$
+/// Returns whether `name` has the form of the cache's temporary files: decimal digits, `-`, 16 lowercase hex digits
+/// and `.tmp`.
 bool isTmpName(llvm::StringRef name) {
     if (!name.consume_back(".tmp"))
         return false;
@@ -159,14 +186,16 @@ bool isTmpName(llvm::StringRef name) {
            rnd.size() == 16 && isLowerHex(rnd);
 }
 
-// ^[0-9a-f]{16,64}$
+/// Returns whether `name` could be the directory of a build: 16 to 64 lowercase hex digits.
 bool isBuildIdName(llvm::StringRef name) {
     return name.size() >= 16 && name.size() <= 64 && isLowerHex(name);
 }
 
-// ^[0-9a-f]{2}$
+/// Returns whether `name` is two lowercase hex digits, as the directories that hold entries are named.
 bool isShardName(llvm::StringRef name) { return name.size() == 2 && isLowerHex(name); }
 
+/// Sets `out` to the digest that `hex` spells and returns true. Returns false, with `out` unchanged, unless `hex` is
+/// 64 lowercase hex digits.
 bool digestFromHex(llvm::StringRef hex, Digest &out) {
     if (hex.size() != 64 || !isLowerHex(hex))
         return false;
@@ -265,8 +294,8 @@ bool isNetworkFileSystem(long fType) {
 }
 
 KeyedEnvironment keyedEnvironment(const std::vector<std::string> &environment) {
-    // The ECO_* variables, sorted by name; the first occurrence of a name wins
-    // (as getenv).
+    // Sorted by name. `emplace` keeps the first value of a name that occurs twice, which is the one `getenv` would
+    // find.
     std::map<std::string, std::string> vars;
     for (const std::string &kv : environment) {
         llvm::StringRef s(kv);
@@ -287,8 +316,7 @@ KeyedEnvironment keyedEnvironment(const std::vector<std::string> &environment) {
             out.lines.clear();
             return out;
         case EnvClass::Keyed:
-            // The name is escaped too: an environment name may hold any byte
-            // but '=' and NUL, a newline among them (13 review K9).
+            // The name is escaped too, because it may hold any byte but '=' and NUL, even a newline.
             out.lines += "env:" + escapeKeyValue(name) + "=" + escapeKeyValue(value) + "\n";
             break;
         }
@@ -315,10 +343,8 @@ std::variant<EngineKey, std::string> computeEngineKey(const EngineInputs &in) {
     }
     EngineKey key;
     std::string &t = key.text;
-    // Version 3: environment names escaped (13 review K9), owned names escaped
-    // one by one in the request lines (K10), ECO_CAP_INLINE_LIST a bypass
-    // variable and no `file:` lines (K3), the unit's diagnostics in its facts
-    // (K5). Entries written under an older version are never hit.
+    // Raising this number makes all entries and program items that exist unreachable. It must be raised when the same
+    // text would come to stand for different objects.
     t += "eco-run-cache-key=3\n";
     t += "eco-run-build=" + escapeKeyValue(in.buildId) + "\n";
     t += "shared-libs=" + toHex(blake3(shared)) + "\n";
@@ -351,8 +377,7 @@ Digest entryKey(const EngineKey &engine, CachedKind kind, const Digest &content,
 
 ProgramKey computeProgramKey(const EngineKey &engine, const Digest &input, uint64_t inputBytes,
                              const ProgramItemVersions &versions) {
-    // check-run-cache-env.py rule 6: these lines only, from the engine key, the input and the
-    // item versions (A1). Never the input's path or mtime.
+    // check-run-cache-env.py allows only these lines.
     ProgramKey key;
     std::string &t = key.text;
     t += "eco-run-program-key=1\n";
@@ -415,7 +440,8 @@ std::array<uint8_t, kHeaderBytes> encodeHeader(CachedKind kind, const Digest &ke
 
 namespace {
 
-// `encodeHeader` for a payload already digested (a streamed item, R-B36).
+/// As `encodeHeader`, for a file whose content has been digested already. `payloadDigest` is the digest of the object
+/// and the facts, in that order, and the sizes are theirs in bytes.
 std::array<uint8_t, kHeaderBytes> encodeHeaderDigested(CachedKind kind, const Digest &key,
                                                        uint64_t objectSize, uint64_t factsSize,
                                                        const Digest &payloadDigest) {
@@ -453,7 +479,8 @@ llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64
     const uint32_t kind = read32le(p + 12);
     if (kind != (uint32_t)CachedKind::CodeUnit && kind != (uint32_t)CachedKind::DataUnit &&
         kind != (uint32_t)CachedKind::HotUnit &&
-        (kind < (uint32_t)CachedKind::ProgramModule || kind > (uint32_t)CachedKind::ProgramManifest))
+        (kind < (uint32_t)CachedKind::ProgramModule || kind > (uint32_t)CachedKind::ProgramManifest) &&
+        !isPartKind((CachedKind)kind))
         return bad("kind");
     HeaderFields f;
     f.kind = (CachedKind)kind;
@@ -474,8 +501,9 @@ llvm::Expected<HeaderFields> decodeHeader(llvm::ArrayRef<uint8_t> header, uint64
 
 namespace {
 
-// Parses ECO_RUN_CACHE_MAX_SIZE: <n>, <n>K, <n>M, <n>G (binary units), at
-// least 1M.
+/// Returns the number of bytes that `v`, a value of `ECO_RUN_CACHE_MAX_SIZE`, stands for, or `std::nullopt` if it is
+/// malformed, less than 1 MiB, or too large for 64 bits. The form is a decimal number of at most 19 digits with an
+/// optional `K`, `M` or `G`, in either case, for 2^10, 2^20 or 2^30.
 std::optional<uint64_t> parseMaxSize(llvm::StringRef v) {
     uint64_t mult = 1;
     if (!v.empty()) {
@@ -543,10 +571,12 @@ Config resolveConfig(llvm::StringRef cliCacheDir, bool cliNoCache) {
 
 namespace {
 
-// Writes `line` to the report file `fd` (errors other than EINTR ignored). The
-// write never raises SIGXFSZ in the calling thread (a compile thread, or the
-// mutator at exit): under RLIMIT_FSIZE the report just stops growing, and the
-// guest's own writes keep the default action (Design 6).
+/// Writes `line` to the report file `fd`, and does nothing if `fd` is negative. Errors are ignored, so the line may
+/// be missing or cut short.
+///
+/// If the process has reached its limit on file sizes, the report just stops growing. The signal SIGXFSZ that the
+/// system sends in that case is not delivered, although the process keeps its own setting for it, because the program
+/// that eco-run runs may depend on it.
 void writeLine(int fd, const std::string &line) {
 #if !defined(_WIN32)
     if (fd < 0)
@@ -555,9 +585,8 @@ void writeLine(int fd, const std::string &line) {
     sigemptyset(&xfsz);
     sigaddset(&xfsz, SIGXFSZ);
     pthread_sigmask(SIG_BLOCK, &xfsz, &old);
-    // The whole line: a write a signal interrupted is made again and a short one continued
-    // (the mutator writes here at exit and takes the sample signal, SYS_013). The descriptor is
-    // opened for appending, so the line stays in one piece unless a write was cut short.
+    // A signal can interrupt the write, which is then made again, and a short write is continued. The file is open
+    // for appending, so the line stays in one piece among those of other processes unless a write was short.
     const char *p = line.data();
     size_t left = line.size();
     ssize_t w = 0;
@@ -571,7 +600,7 @@ void writeLine(int fd, const std::string &line) {
         left -= (size_t)w;
     }
     if (w < 0 && errno == EFBIG && !sigismember(&old, SIGXFSZ)) {
-        // Take the SIGXFSZ this write raised before it can be delivered.
+        // Take back the SIGXFSZ that this write raised, before it is unblocked and delivered.
         const timespec zero{0, 0};
 #if defined(__APPLE__)
         int sig;
@@ -590,7 +619,11 @@ void writeLine(int fd, const std::string &line) {
 #endif
 }
 
-// One report line: event, kind, key, head, why, reason, ms (Design 11).
+/// Returns one line of the report, ending with a newline. Its columns are separated by tabs: `event`, `kind`, `key`
+/// in hex, `head`, `why`, `reason`, and `ms` with three decimals.
+///
+/// A null `key`, an empty `head` or `reason` and a negative `ms` are written as `-`. `head` and `reason` are escaped
+/// by `escapeKeyValue`. The other texts are written as they are and must not hold tabs or newlines.
 std::string reportLine(const char *event, const char *kind, const Digest *key,
                        llvm::StringRef head, const char *why, llvm::StringRef reason, double ms) {
     std::string s = event;
@@ -616,6 +649,8 @@ std::string reportLine(const char *event, const char *kind, const Digest *key,
     return s;
 }
 
+/// Opens the report for appending, creating it if needed, and returns its descriptor, which the caller must close.
+/// Returns -1 if `ECO_RUN_CACHE_REPORT` is unset or empty, if the file cannot be opened, or on Windows.
 int openReportFile() {
 #if !defined(_WIN32)
     const char *p = std::getenv("ECO_RUN_CACHE_REPORT");
@@ -688,138 +723,185 @@ std::string profileIdFor(llvm::StringRef cwd, llvm::StringRef programName, llvm:
 
 // ========== The writer's state ==========
 
-/**
- * A job of the writer thread (Design 7).
- */
+/// One piece of work for the writer. Which members are used depends on `kind`.
 struct Job {
-    // Publish: a program item another thread wrote to `tmp` (streamed, R-B36), renamed to `rel`.
+    /// `Store` writes an entry or a program item. `Touch` sets the modification time of an entry to now. `Linked`
+    /// adds a line to the last-run record. `Publish` gives the module item that a `ModuleSink` has written its own
+    /// name.
     enum Kind { Store, Touch, Linked, Publish } kind = Store;
     CachedKind ck = CachedKind::CodeUnit;
+    /// The entry key or, for a program item, the item key.
     Digest key{};
+    /// The unit's name, for messages and the last-run record, or, for a program item, the program key in hex.
     std::string head;
+    /// The object to store, or null for a program item.
     std::unique_ptr<llvm::MemoryBuffer> object;
+    /// The facts or, for a program item, its trailer.
     std::string facts;
-    uint64_t bytes = 0;   // counted in queuedBytes
-    // A program item (A3): its bytes (instead of `object`), its path relative to <D> and its set
-    // directory's (created first); `head` is the program key's hex.
+    uint64_t bytes = 0;   ///< What this job adds to `queuedBytes`.
+    /// For program items and parts only, and otherwise empty. `itemBytes` is the content to store, `rel` the path the
+    /// file is to have, `setDir` the directory it goes in, and `tmp` the file that `Publish` renames. The paths are relative
+    /// to the cache's directory.
     std::string itemBytes, rel, setDir, tmp;
 };
 
-/**
- * Everything the writer, the prefetch thread and eviction use. Allocated with
- * new and never deleted, so no destructor runs under them at exit.
- */
+/// Everything that a `Cache` shares with the reader and the writer.
+///
+/// `Cache::open` allocates it and it is never freed, so the threads can use it for as long as they run, even while
+/// the process exits. Members for which no comment says otherwise are set by `Cache::open` and do not change after
+/// it.
 struct WriterState {
-    // Fixed after `Cache::open`. `dirFd` is <D>, opened and checked once and
-    // never closed; the other paths are relative to it, `dir` is <D>'s
-    // absolute path for messages and Cache::entryPath.
+    /// The cache's directory, open for as long as the process runs.
     int dirFd = -1;
+    /// `dir` is the absolute path of the cache's directory, for messages and for callers. The other paths here are
+    /// relative to that directory.
     std::string dir, v1, buildDir, tmpDir, lastDir, recordPath, buildId;
-    uint64_t maxBytes = kDefaultMaxBytes;
+    uint64_t maxBytes = kDefaultMaxBytes, partsMaxBytes = kPartsMaxBytes;
     bool verbose = false;
+    /// The engine key: its digest in hex, its text, and the `env:` lines of the text.
     std::string engineHex, engineText, envLines;
-    int reportFd = -1;
+    int reportFd = -1;   ///< The report, or -1.
     long pid = 0;
     unsigned euid = 0;
-    WriterState *next = nullptr;   // the process's list (processExiting)
+    WriterState *next = nullptr;   ///< The next state in the list that starts at `gStates`, or null in the last one.
 
-    // The queue.
+    // The queue
+    /// Guards `queue`, `queuedBytes`, `busy`, `profilePending` and `profileFlushNow`. The writer does not hold it
+    /// while it works on files.
     std::mutex mu;
+    /// Wakes the writer when there may be something to do, and `waitIdleForTest` and `flushProfileForTest` when the
+    /// writer has become idle.
     std::condition_variable cv;
+    /// Guarded by `mu`.
     std::deque<Job> queue;
-    uint64_t queuedBytes = 0;   // guarded by mu
-    bool busy = false;          // guarded by mu: the writer is working on a job
+    uint64_t queuedBytes = 0;   ///< The sum of `Job::bytes` over `queue`. Guarded by `mu`.
+    bool busy = false;   ///< Whether the writer is working, on a job or otherwise. Guarded by `mu`.
+    /// The size of `queue`, which can be read without `mu`. `mu` is held when it changes, but the change is not made
+    /// at the same instant as that of `queue`.
     std::atomic<uint64_t> queuedJobs{0};
+    /// Used by `ensureWriter`, which starts the writer when it is first needed.
     std::once_flag started;
-    bool startFailed = false;
+    bool startFailed = false;   ///< Whether the writer could not be started. Set through `started`.
 
-    std::atomic<bool> exiting{false};   // the process is exiting
-    std::atomic<bool> closed{false};    // the Cache was destroyed
-    // The keyed environment differs from the engine key's: nothing more is
-    // stored in this run (13 review K2).
+    std::atomic<bool> exiting{false};   ///< `Cache::processExiting` was called.
+    std::atomic<bool> closed{false};   ///< The `Cache` was destroyed.
+    /// Whether the keyed environment variables have been found to differ from those in the engine key. Never set back
+    /// to false. Once it is true, no more objects, program items or run profiles are accepted for storing.
     std::atomic<bool> environmentChanged{false};
 
-    // Counters (Counters).
+    // Counts, with the meaning of the members of `Counters` that have the same names
     std::atomic<uint64_t> hits{0}, speculativeHits{0}, tierHits{0}, misses{0}, stored{0}, storeFailed{0},
         storeSkipped{0}, dropped{0}, loadFailed{0}, evicted{0}, storeMicros{0}, evictMicros{0};
-    std::atomic<bool> storedThisRun{false};
-    // The program level (A3).
-    std::string progDir;   // buildDir + "/prog"
+    std::atomic<bool> storedThisRun{false};   ///< Whether an entry has been stored.
+    // Program items
+    std::string progDir;   ///< The directory of this build's program sets.
+    /// Counts, with the meaning of the members of `Counters` that have the same names.
     std::atomic<uint64_t> programHits{0}, programMisses{0}, programStored{0}, programEvicted{0};
-    std::atomic<bool> programStoredThisRun{false};
-    bool programsEvictedThisRun = false;   // writer only
-    // Set directories used in this run (loaded or stored; "<build id>/<program key hex>"), never
-    // evicted, and the inode of each program item a load checked (path -> (dev, ino)).
-    std::set<std::string> usedPrograms;                        // guarded by usedMu
-    std::map<std::string, std::pair<uint64_t, uint64_t>> usedItems;   // guarded by usedMu
+    // Parts
+    std::string partDir;   ///< The directory of this build's parts.
+    std::atomic<uint64_t> partHits{0}, partMisses{0}, partStored{0}, partEvicted{0};
+    std::atomic<uint64_t> partBytesQueued{0};   ///< The bytes of the parts that this run has accepted for storing.
+    std::atomic<bool> partStoredThisRun{false};   ///< Whether a part has been stored.
+    bool partsEvictedThisRun = false;   ///< Whether the parts have been trimmed. Used by the writer only.
+    std::atomic<bool> programStoredThisRun{false};   ///< Whether a program item has been stored.
+    bool programsEvictedThisRun = false;   ///< Whether `evictPrograms` has run. Used by the writer only.
+    /// The program sets of which this run has read the module item or accepted an item for storing, as
+    /// `<build ID>/<program key>`. They are not deleted to keep to the limit. Guarded by `usedMu`.
+    std::set<std::string> usedPrograms;
+    /// The device and inode numbers of the file that was last read for each program item, by its path. `loadFailed`
+    /// deletes only that file. Guarded by `usedMu`.
+    std::map<std::string, std::pair<uint64_t, uint64_t>> usedItems;
 
-    // Keys used in this run (hit or stored), with the inode of a hit's file
-    // (loadFailed deletes only that inode). Eviction never removes them.
+    /// Guards `used`, `usedPrograms`, `usedItems` and `recordProgram`.
     std::mutex usedMu;
-    std::map<Digest, std::pair<uint64_t, uint64_t>> used;   // key -> (dev, ino), (0, 0) when stored
+    /// The entries that `markUsed` has noted, less those that `loadFailed` has taken out. They are not deleted to keep
+    /// to the size limit. The value is the device and inode number of the file that `lookup` read, the only one that
+    /// `loadFailed` deletes, or two zeros if there is none to delete. Guarded by `usedMu`.
+    std::map<Digest, std::pair<uint64_t, uint64_t>> used;
 
-    // Writer-only state.
-    bool stampTouched = false;
-    bool cleanedThisRun = false;
-    bool evictedThisRun = false;
-    std::vector<std::string> recordLines;   // "<kind> <key hex> <head>"
-    std::string recordProgram;   // tiering 12, A4: the run's program key (hex), under usedMu
-    bool recordDirty = false;
-    int64_t recordWrittenMs = -1;
+    // Used by the writer only, except `recordProgram`
+    bool stampTouched = false;   ///< Whether `touchStamp` has run.
+    bool cleanedThisRun = false;   ///< Whether `cleanup` has run.
+    bool evictedThisRun = false;   ///< Whether `evictToCap` has run.
+    std::vector<std::string> recordLines;   ///< The object lines of this run's last-run record.
+    /// The program key of this run in hex, for the last-run record, or empty. Guarded by `usedMu`.
+    std::string recordProgram;
+    bool recordDirty = false;   ///< Whether `recordLines` has changed since the record was written.
+    int64_t recordWrittenMs = -1;   ///< When the record was written, by `steadyMillis`, or -1.
 
-    // Prefetch's comparison with the last run.
+    // What `Cache::changedSettings` returns
+    /// Guards `changed`.
     std::mutex changedMu;
-    std::string changed;
+    std::string changed;   ///< Empty until the reader has compared the engine keys.
 
-    // The reader (jit-runtime-opt 02, Design 6): the record and the run profile as read at the
-    // cache's opening, published once (`readerDone`, under readerMu) and immutable after.
+    // What the reader has read. It is set once, together with `readerDone`, and not changed after that.
+    /// Guards `lastRecord` and `runProf`. `readerDone` is set while it is held.
     std::mutex readerMu;
+    /// Wakes threads that wait for `readerDone`.
     std::condition_variable readerCv;
+    /// Whether the reader has finished with both files, or could not be started.
     std::atomic<bool> readerDone{false};
-    std::shared_ptr<const LastRunRecord> lastRecord;      // guarded by readerMu; null: none
-    std::shared_ptr<const RunProfileRead> runProf;        // guarded by readerMu; null: mode off
-    // The run profile (Design 5). Fixed after open: the mode and the file's path under <D>.
+    std::shared_ptr<const LastRunRecord> lastRecord;   ///< Null if there is no valid record. Guarded by `readerMu`.
+    /// Null if the run profile is off or the reader could not be started. Guarded by `readerMu`.
+    std::shared_ptr<const RunProfileRead> runProf;
+    // The run profile
     RunProfileMode profileMode = RunProfileMode::Off;
-    std::string profilePath;
-    // The latest snapshot not yet written (guarded by mu; `noteProfile` replaces it).
+    std::string profilePath;   ///< Relative to the cache's directory, and set even if the profile is off.
+    /// The latest snapshot, if it has not been written yet. Guarded by `mu`.
     std::optional<ProfileSnapshot> profilePending;
-    bool profileFlushNow = false;          // guarded by mu: the next write ignores the period
-    // Writer only: when the last profile write happened and its bytes (a write of equal bytes is
-    // skipped).
+    /// Whether to write the next snapshot without waiting for the period to pass. Guarded by `mu`.
+    bool profileFlushNow = false;
+    /// When the writer last tried to write a snapshot, by `steadyMillis`, or -1. Used by the writer only.
     int64_t profileWrittenMs = -1;
+    /// The content of the run profile as last written, so that writing the same again can be skipped. Used by the
+    /// writer only.
     std::string profileLastBytes;
+    /// Counts, with the meaning of the members of `Counters` that have the same names.
     std::atomic<uint64_t> profileWrites{0}, profileWriteFailed{0}, profileDropped{0};
 
 #ifdef ECO_RUN_CACHE_TESTING
+    /// What the functions `setTestHookBeforeUnlink` and `setTestHookBeforeWrite` were given.
     std::function<void()> hookBeforeUnlink, hookBeforeWrite;
 #endif
 
+    /// Returns whether the threads should stop.
     bool stopping() const {
         return exiting.load(std::memory_order_acquire) || closed.load(std::memory_order_acquire);
     }
+    /// Writes a line made by `reportLine` from the same arguments to the report, if there is one. May be called on
+    /// any thread.
     void report(const char *event, const char *kind, const Digest *key, llvm::StringRef head,
                 const char *why, llvm::StringRef reason, double ms) {
         if (reportFd >= 0)
             writeLine(reportFd, reportLine(event, kind, key, head, why, reason, ms));
     }
-    // A program set's directory and item's path relative to <D>.
+    /// Returns the directory of the program set of `key`, relative to the cache's directory.
     std::string setRel(const ProgramKey &key) const { return progDir + "/" + key.hex(); }
+    /// Returns the path of `item` of `key`, relative to the cache's directory.
     std::string itemRel(const ProgramKey &key, ProgramItem item) const {
         return setRel(key) + "/" + eco::jit::programItemName(item) + ".p";
     }
+    /// Notes that this run uses the program set of `key`. Locks `usedMu`.
     void markProgramUsed(const ProgramKey &key) {
         std::lock_guard<std::mutex> lock(usedMu);
         usedPrograms.insert(buildId + "/" + key.hex());
     }
-    // The entry's path relative to <D>.
+    /// Returns the path of the entry with the key `key`, relative to the cache's directory.
     std::string entryRel(const Digest &key) const {
         const std::string hex = toHex(key);
         return buildDir + "/" + hex.substr(0, 2) + "/" + hex + ".o";
     }
+    /// Returns the directory of the part with the key `key`, relative to the cache's directory.
+    std::string partShard(const Digest &key) const { return partDir + "/" + toHex(key).substr(0, 2); }
+    /// Returns the path of the part with the key `key`, relative to the cache's directory.
+    std::string partRel(const Digest &key) const { return partShard(key) + "/" + toHex(key) + ".l"; }
+    /// Notes that this run uses the entry with the key `key`, replacing what was noted for it. `dev` and `ino` are
+    /// the numbers of the file that was read, or zeros. Locks `usedMu`.
     void markUsed(const Digest &key, uint64_t dev, uint64_t ino) {
         std::lock_guard<std::mutex> lock(usedMu);
         used[key] = {dev, ino};
     }
+    /// Returns whether `markUsed` has been called for `key`, and `Cache::loadFailed` not after it. Locks `usedMu`.
     bool isUsed(const Digest &key) {
         std::lock_guard<std::mutex> lock(usedMu);
         return used.count(key) != 0;
@@ -828,8 +910,11 @@ struct WriterState {
 
 namespace {
 
+/// The list of the states that `registerState` was given, newest first. States are never taken out. The pointer needs
+/// no destructor, so it can still be read while the process exits.
 std::atomic<WriterState *> gStates{nullptr};
 
+/// Adds `s` to `gStates`. May be called on any thread, once for each state.
 void registerState(WriterState *s) {
     WriterState *head = gStates.load();
     do {
@@ -837,12 +922,14 @@ void registerState(WriterState *s) {
     } while (!gStates.compare_exchange_weak(head, s));
 }
 
+/// Returns the time in seconds since 1970, for comparing with the modification times of files.
 int64_t nowSeconds() {
     timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return ts.tv_sec;
 }
 
+/// Returns the modification time in `st`, in seconds since 1970.
 int64_t mtimeSeconds(const struct stat &st) {
 #if defined(__APPLE__)
     return st.st_mtimespec.tv_sec;
@@ -851,7 +938,8 @@ int64_t mtimeSeconds(const struct stat &st) {
 #endif
 }
 
-// Reads exactly `n` bytes at `off`; false on an error or a short file.
+/// Reads exactly `n` bytes at the offset `off` of `fd` into `buf`. Returns false on an error or if the file is too
+/// short; `buf` may then be partly filled.
 bool preadAll(int fd, void *buf, size_t n, off_t off) {
     char *p = static_cast<char *>(buf);
     while (n > 0) {
@@ -867,7 +955,8 @@ bool preadAll(int fd, void *buf, size_t n, off_t off) {
     return true;
 }
 
-// Writes all of `n` bytes; false (errno set) on an error.
+/// Writes `n` bytes from `buf` to `fd`. Returns false, with the reason in `errno`, if not all of them could be
+/// written.
 bool writeAll(int fd, const void *buf, size_t n) {
     const char *p = static_cast<const char *>(buf);
     while (n > 0) {
@@ -886,10 +975,12 @@ bool writeAll(int fd, const void *buf, size_t n) {
     return true;
 }
 
-// Creates `path` with mode 0700 unless it exists. A directory it creates is
-// chmod'ed to 0700 so the umask cannot widen it. Returns "" or the reason.
+/// Creates the directory `path`, accessible only to the user, unless a directory is there already, whose mode is then
+/// left as it is. Its parent must exist. Returns the reason for a failure, or an empty string. A symbolic link does
+/// not count as a directory.
 std::string makePrivateDir(const std::string &path) {
     if (::mkdir(path.c_str(), 0700) == 0) {
+        // The umask can have taken bits away from the mode.
         ::chmod(path.c_str(), 0700);
         return "";
     }
@@ -903,7 +994,8 @@ std::string makePrivateDir(const std::string &path) {
     return "cannot create " + path + ": " + std::strerror(err);
 }
 
-// mkdir -p of `path` with mode 0700 for each directory it creates.
+/// Creates the directory `path` and those above it that are missing, each accessible only to the user. Returns the
+/// reason for a failure, or an empty string. Symbolic links to directories are followed.
 std::string makeDirs(const std::string &path) {
     struct stat st;
     if (::stat(path.c_str(), &st) == 0)
@@ -917,8 +1009,7 @@ std::string makeDirs(const std::string &path) {
     return makePrivateDir(path);
 }
 
-// As makePrivateDir, for `rel` under the directory `dfd`; a symlink at `rel`
-// is not a directory.
+/// As `makePrivateDir`, for the path `rel` relative to the open directory `dfd`.
 std::string makePrivateDirAt(int dfd, const std::string &rel) {
     if (::mkdirat(dfd, rel.c_str(), 0700) == 0) {
         ::fchmodat(dfd, rel.c_str(), 0700, 0);
@@ -934,7 +1025,8 @@ std::string makePrivateDirAt(int dfd, const std::string &rel) {
     return "cannot create " + rel + ": " + std::strerror(err);
 }
 
-// 64 random bits as 16 hex digits.
+/// Returns 16 lowercase hex digits made from 64 random bits. If the system gives none, they come from the clock and
+/// an address and are not random. The result only helps to find an unused file name, so it need not be hard to guess.
 std::string randomHex16() {
     uint8_t b[8] = {};
 #if defined(__linux__)
@@ -947,7 +1039,7 @@ std::string randomHex16() {
             break;
         got += (size_t)r;
     }
-    if (got < sizeof b) {   // no getrandom: time and address bits, still unique with O_EXCL
+    if (got < sizeof b) {   // getrandom failed
         timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 30) ^ (uint64_t)(uintptr_t)&ts;
@@ -965,16 +1057,17 @@ std::string randomHex16() {
     return s;
 }
 
-// Lowers the calling thread's scheduling priority (nice 10).
+/// Lowers the priority of the calling thread, on Linux only, so that it gives way to those that run the program.
 void lowerPriority() {
 #if defined(__linux__)
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
 #endif
 }
 
-// Starts `fn(arg)` on a detached thread that has every signal blocked (so it
-// never runs a handler, and SIGXFSZ stays pending on it instead of killing
-// the process). False if the thread cannot be created.
+/// Runs `fn(arg)` on a new thread that nobody has to join, and returns whether it could be created.
+///
+/// All signals are blocked on that thread, so it never runs one of the program's signal handlers. A write beyond the
+/// limit on file sizes then fails there with an error instead of ending the process.
 bool startDetached(void *(*fn)(void *), void *arg) {
     sigset_t all, old;
     sigfillset(&all);
@@ -990,13 +1083,15 @@ bool startDetached(void *(*fn)(void *), void *arg) {
     return rc == 0;
 }
 
-// lstat of `rel` under `dfd`.
+/// Sets `st` to the attributes of `rel`, relative to the open directory `dfd`, and returns whether that worked. If
+/// `rel` is a symbolic link, they are those of the link. After a failure the content of `st` is unspecified.
 bool lstatAt(int dfd, const std::string &rel, struct stat &st) {
     return ::fstatat(dfd, rel.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-// Removes `rel` under `dfd` if it still names the inode (dev, ino) that was
-// checked.
+/// Deletes `rel`, relative to the open directory `dfd`, if it is the file with the device and inode numbers `dev` and
+/// `ino`. Returns whether it was deleted. Another process could still replace the file between the check and the
+/// deletion.
 bool unlinkIfSame(int dfd, const std::string &rel, uint64_t dev, uint64_t ino) {
     struct stat st;
     if (!lstatAt(dfd, rel, st))
@@ -1006,15 +1101,20 @@ bool unlinkIfSame(int dfd, const std::string &rel, uint64_t dev, uint64_t ino) {
     return ::unlinkat(dfd, rel.c_str(), 0) == 0;
 }
 
-// Opens `rel` under `dfd` for reading: no symlink, no blocking (a FIFO or a
-// device opens at once and is then refused as not a regular file).
+/// Opens `rel`, relative to the open directory `dfd`, for reading. Returns the descriptor, or -1 with the reason in
+/// `errno`.
+///
+/// Fails if `rel` is a symbolic link. Does not wait on a FIFO or a device, so the caller must check that it has a
+/// regular file.
 int openReadAt(int dfd, const std::string &rel) {
     return ::openat(dfd, rel.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
 }
 
-// ========== The writer (Design 7) ==========
+// ========== The writer ==========
 
-// Touches v1/<build-id>/stamp (creating it), so a binary in use keeps its tree.
+/// Sets the modification time of this build's stamp file to now, creating the file if needed. `cleanup` in another
+/// build of eco-run spares this build's files while the stamp is recent. A run calls this only once, so a long run can
+/// lose that protection.
 void touchStamp(WriterState &s) {
     const std::string stamp = s.buildDir + "/stamp";
     int fd = ::openat(s.dirFd, stamp.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
@@ -1024,6 +1124,27 @@ void touchStamp(WriterState &s) {
     ::utimensat(s.dirFd, stamp.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
 }
 
+/// Gives the temporary file `tmp` the name `rel`, after creating the missing ones of the directories `dirs`, which are
+/// `rel`'s own and the ones above it, outermost first. All are relative to the open directory `dfd`. Returns whether that
+/// worked; if not, the reason is in `errno`.
+///
+/// Another process that evicts entries deletes a directory that it finds empty, also between the creation here and the
+/// renaming. Then both are done again, a few times at most.
+bool renameInto(int dfd, const std::string &tmp, const std::string &rel, llvm::ArrayRef<const std::string *> dirs) {
+    constexpr int kAttempts = 5;
+    for (int attempt = 1;; ++attempt) {
+        for (const std::string *d : dirs)
+            if (::mkdirat(dfd, d->c_str(), 0700) == 0)
+                ::fchmodat(dfd, d->c_str(), 0700, 0);
+        if (::renameat(dfd, tmp.c_str(), dfd, rel.c_str()) == 0)
+            return true;
+        if (errno != ENOENT || attempt == kAttempts)
+            return false;
+    }
+}
+
+/// Writes the entry, program item or part of `job`, a `Store` job, and counts and reports it or the failure. The file is
+/// written under a temporary name and then renamed, replacing a file that has the name already.
 void storeEntry(WriterState &s, Job &job) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string hex = toHex(job.key);
@@ -1065,18 +1186,14 @@ void storeEntry(WriterState &s, Job &job) {
     if (::close(fd) != 0)
         return fail(tmp, "close", errno);
     if (item) {
-        for (const std::string *d : {&s.progDir, &job.setDir})
-            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
-                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
-        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, job.rel.c_str()) != 0)
+        const bool part = isPartKind(job.ck);
+        if (!renameInto(s.dirFd, tmp, job.rel, {part ? &s.partDir : &s.progDir, &job.setDir}))
             return fail(tmp, "rename", errno);
-        s.programStored.fetch_add(1);
-        s.programStoredThisRun.store(true);
+        (part ? s.partStored : s.programStored).fetch_add(1);
+        (part ? s.partStoredThisRun : s.programStoredThisRun).store(true);
     } else {
         const std::string shard = s.buildDir + "/" + hex.substr(0, 2);
-        if (::mkdirat(s.dirFd, shard.c_str(), 0700) == 0)
-            ::fchmodat(s.dirFd, shard.c_str(), 0700, 0);
-        if (::renameat(s.dirFd, tmp.c_str(), s.dirFd, s.entryRel(job.key).c_str()) != 0)
+        if (!renameInto(s.dirFd, tmp, s.entryRel(job.key), {&shard}))
             return fail(tmp, "rename", errno);
         s.markUsed(job.key, 0, 0);
         s.stored.fetch_add(1);
@@ -1091,7 +1208,8 @@ void storeEntry(WriterState &s, Job &job) {
              (double)us / 1000.0);
 }
 
-// Writes the last-run record (Design 10.1): temporary file, then rename.
+/// Writes this run's last-run record in place of the old one. If that fails, `recordDirty` stays set, so that the
+/// writer tries again.
 void writeRecord(WriterState &s) {
     std::string text = "eco-run-cache-last=1\n";
     text += "engine=" + s.engineHex + "\n";
@@ -1102,7 +1220,7 @@ void writeRecord(WriterState &s) {
     text += s.engineText;
     {
         std::lock_guard<std::mutex> lock(s.usedMu);
-        if (!s.recordProgram.empty())   // tiering 12, A4: prefetch's set
+        if (!s.recordProgram.empty())
             text += "program " + s.recordProgram + "\n";
     }
     for (const std::string &l : s.recordLines) {
@@ -1124,9 +1242,13 @@ void writeRecord(WriterState &s) {
     s.recordWrittenMs = steadyMillis();
 }
 
-// Writes the run profile (jit-runtime-opt 02, Design 4-5) when a snapshot is pending and the
-// period since the last write passed (or a test flush asked): merge(P_old, latest snapshot),
-// skipped when the bytes equal the last written, never after the keyed environment changed.
+/// Writes the run profile if a snapshot is waiting and `kProfileSnapshotPeriod` has passed since the last attempt, or
+/// `profileFlushNow` is set.
+///
+/// What is written is the profile as the reader found it, merged with the snapshot, so a later snapshot of the run
+/// replaces the effect of an earlier one. Nothing is written if the result is what was written last. If the keyed
+/// environment variables have been found to have changed, the snapshot is dropped. A snapshot whose writing fails is
+/// not tried again.
 void writeProfileIfDue(WriterState &s) {
     std::optional<ProfileSnapshot> snap;
     {
@@ -1134,7 +1256,7 @@ void writeProfileIfDue(WriterState &s) {
         if (!s.profilePending)
             return;
         if (s.environmentChanged.load()) {
-            s.profilePending.reset();   // no profile for the rest of the run
+            s.profilePending.reset();
             return;
         }
         const bool due = s.profileFlushNow || s.profileWrittenMs < 0 ||
@@ -1150,6 +1272,8 @@ void writeProfileIfDue(WriterState &s) {
         std::lock_guard<std::mutex> lock(s.readerMu);
         read = s.runProf;
     }
+    // An exception to the rule in the file comment, not to be copied: this object can be destroyed while the process
+    // exits and the writer still uses it.
     static const RunProfile kEmpty;
     const RunProfile &base = read && read->profile ? *read->profile : kEmpty;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1193,10 +1317,24 @@ void writeProfileIfDue(WriterState &s) {
     s.profileLastBytes = std::move(text);
 }
 
+/// Deletes temporary files, last-run records and run profiles that are too old, and run profiles beyond the newest
+/// `kProfileFilesMax`. This run's own profile is kept. Also deletes files of other builds of eco-run whose stamp file
+/// is older than `kOtherBuildAgeSeconds`, until about `kOtherBuildUnlinksPerRun` files are deleted; a later run goes
+/// on with the rest. Returns early if the threads are to stop.
 void cleanup(WriterState &s);
-void evictToCap(WriterState &s);
+/// If the entries of all builds together take more space on disk than `maxBytes`, deletes the least recently used
+/// ones until they take at most nine tenths of it. Entries that this run has used are kept. Then removes the
+/// directories for entries that are empty. Returns early if the threads are to stop.
+///
+/// The files looked at have names that end in `ext` and are in the directories under `sub` of each build's directory.
+/// `maxBytes` is their limit, and `count` counts those deleted.
+void evictToCap(WriterState &s, const std::string &sub, const char *ext, uint64_t maxBytes,
+                std::atomic<uint64_t> &count);
+/// Deletes the least recently used program sets of all builds until at most `kProgramSetsMax` are left. Sets that
+/// this run has used are kept, even if they alone are more. Returns early if the threads are to stop.
 void evictPrograms(WriterState &s);
 
+/// Does `job`. Before the first job of the run it also brings the build's stamp file up to date.
 void runJob(WriterState &s, Job &job) {
     if (!s.stampTouched) {
         touchStamp(s);
@@ -1207,13 +1345,10 @@ void runJob(WriterState &s, Job &job) {
         storeEntry(s, job);
         break;
     case Job::Touch:
-        ::utimensat(s.dirFd, s.entryRel(job.key).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+        ::utimensat(s.dirFd, (job.rel.empty() ? s.entryRel(job.key) : job.rel).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
         break;
     case Job::Publish: {
-        for (const std::string *d : {&s.progDir, &job.setDir})
-            if (::mkdirat(s.dirFd, d->c_str(), 0700) == 0)
-                ::fchmodat(s.dirFd, d->c_str(), 0700, 0);
-        if (::renameat(s.dirFd, job.tmp.c_str(), s.dirFd, job.rel.c_str()) != 0) {
+        if (!renameInto(s.dirFd, job.tmp, job.rel, {&s.progDir, &job.setDir})) {
             const int err = errno;
             ::unlinkat(s.dirFd, job.tmp.c_str(), 0);
             s.storeFailed.fetch_add(1);
@@ -1234,22 +1369,23 @@ void runJob(WriterState &s, Job &job) {
     }
 }
 
+/// The writer's main function. `arg` is the `WriterState`. Does the jobs in the queue in order, and the rest of the
+/// writer's work when the queue is empty, until the threads are to stop. Always returns null.
 void *writerMain(void *arg) {
     WriterState &s = *static_cast<WriterState *>(arg);
     lowerPriority();
     std::unique_lock<std::mutex> lock(s.mu);
     for (;;) {
         if (s.stopping())
-            return nullptr;   // the queue is left as it is (dropped)
+            return nullptr;   // what is left in the queue is dropped
         if (s.queue.empty()) {
-            // Idle work, without the lock: the record; once per run the clean-up of stale
-            // temporary files, records and other binaries' trees, whether or not anything was
-            // stored (13 review K7); once per run that stored, the cap. The writer counts as busy
-            // until it is done, so "idle" means nothing of it is in flight.
+            // The queue is empty, so there is time for the other work. `busy` stays set until it is done, so that a
+            // test that waits for the writer also waits for this. `cleanup` runs whether or not anything has been
+            // stored.
             s.busy = true;
             lock.unlock();
-            // Neither the record nor the profile is written before the reader parsed both
-            // (jit-runtime-opt 02, Design 5): they stay pending, the next idle point tries again.
+            // The reader must have read the old record and the old profile before they are replaced. Until then they
+            // are kept for the next time the queue is empty.
             if (s.readerDone.load(std::memory_order_acquire)) {
                 if (s.recordDirty &&
                     (s.recordWrittenMs < 0 || steadyMillis() - s.recordWrittenMs >= 1000))
@@ -1262,7 +1398,11 @@ void *writerMain(void *arg) {
             }
             if (!s.evictedThisRun && s.storedThisRun.load() && !s.stopping()) {
                 s.evictedThisRun = true;
-                evictToCap(s);
+                evictToCap(s, "", ".o", s.maxBytes, s.evicted);
+            }
+            if (!s.partsEvictedThisRun && s.partStoredThisRun.load() && !s.stopping()) {
+                s.partsEvictedThisRun = true;
+                evictToCap(s, "/parts", ".l", s.partsMaxBytes, s.partEvicted);
             }
             if (!s.programsEvictedThisRun && s.programStoredThisRun.load() && !s.stopping()) {
                 s.programsEvictedThisRun = true;
@@ -1274,6 +1414,7 @@ void *writerMain(void *arg) {
             s.busy = false;
             s.cv.notify_all();
             if (!s.stopping())
+                // Wakes up without a signal too, because the record and the profile may have to wait for their time.
                 s.cv.wait_for(lock, std::chrono::seconds(1));
             continue;
         }
@@ -1291,12 +1432,13 @@ void *writerMain(void *arg) {
             return nullptr;
         }
         runJob(s, job);
-        job = Job();   // frees the object here, without the lock
+        job = Job();   // frees the object without holding the lock
         lock.lock();
     }
 }
 
-// Starts the writer on the first call; false when it could not start.
+/// Starts the writer if this is the first call for `s`. Returns whether it could be started, then or earlier. May be
+/// called on any thread.
 bool ensureWriter(WriterState &s) {
     std::call_once(s.started, [&s] {
         s.startFailed = !startDetached(&writerMain, &s);
@@ -1304,7 +1446,8 @@ bool ensureWriter(WriterState &s) {
     return !s.startFailed;
 }
 
-// Queues `job`; starts the writer on the first call.
+/// Adds `job` to the writer's queue, starting the writer if needed. If there is no writer the job is lost, and only a
+/// `Store` job is then counted and reported as failed. The temporary file of a lost `Publish` job is left behind.
 void enqueue(WriterState &s, Job job) {
     ensureWriter(s);
     if (s.startFailed) {
@@ -1324,8 +1467,10 @@ void enqueue(WriterState &s, Job job) {
     s.cv.notify_one();
 }
 
-// ========== Eviction (Design 9) ==========
+// ========== Cleaning ==========
 
+/// Closes the directory stream `d`, if it is not null, when it is destroyed. Must not be copied, since the copy would
+/// close the stream again.
 struct DirCloser {
     DIR *d;
     ~DirCloser() {
@@ -1334,8 +1479,8 @@ struct DirCloser {
     }
 };
 
-// The names in directory `rel` under `dfd` (without . and ..), or empty. A
-// symlink at `rel` is not followed.
+/// Returns the names in the directory `rel`, relative to the open directory `dfd`, without `.` and `..` and in no
+/// particular order. The result is empty if `rel` cannot be read or is a symbolic link.
 std::vector<std::string> listDir(int dfd, const std::string &rel) {
     std::vector<std::string> names;
     int fd = ::openat(dfd, rel.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -1354,8 +1499,8 @@ std::vector<std::string> listDir(int dfd, const std::string &rel) {
     return names;
 }
 
-// Removes the item files of the program set directory `rel` (only names of the item pattern)
-// and the directory if it is then empty; returns the number of files removed.
+/// Deletes the program items in the directory `rel`, and then the directory if nothing else is in it. Returns the
+/// number of files deleted.
 unsigned removeProgramSet(WriterState &s, const std::string &rel) {
     unsigned removed = 0;
     struct stat st;
@@ -1364,14 +1509,11 @@ unsigned removeProgramSet(WriterState &s, const std::string &rel) {
         if (lstatAt(s.dirFd, p, st) && !S_ISDIR(st.st_mode) && ::unlinkat(s.dirFd, p.c_str(), 0) == 0)
             ++removed;
     }
-    ::unlinkat(s.dirFd, rel.c_str(), AT_REMOVEDIR);   // only if empty: other names stay
+    ::unlinkat(s.dirFd, rel.c_str(), AT_REMOVEDIR);   // fails if other files are there
     return removed;
 }
 
-// Steps 1 and 3 of Design 9, once per run when the writer is first idle:
-// temporary files older than an hour, records older than 30 days, and the
-// trees of other eco-run binaries unused for 10 minutes (at most 5,000
-// unlinks per run).
+// Only names of the forms the cache uses are touched, so other files in the directory survive.
 void cleanup(WriterState &s) {
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t now = nowSeconds();
@@ -1392,10 +1534,9 @@ void cleanup(WriterState &s) {
             now - mtimeSeconds(st) > kRecordMaxAgeSeconds && ::unlinkat(s.dirFd, p.c_str(), 0) == 0)
             s.report("evict", "-", nullptr, n, "-", "record", -1);
     }
-    // Run profiles (jit-runtime-opt 02, Design 3): older than 30 days, then all but the
-    // kProfileFilesMax newest (this run's own file is never removed).
+    // Run profiles: first those that are too old, then all but the newest
     {
-        std::vector<std::pair<int64_t, std::string>> profs;   // (mtime, name)
+        std::vector<std::pair<int64_t, std::string>> profs;   // modification time and name
         const std::string own = llvm::StringRef(s.profilePath).rsplit('/').second.str();
         for (const std::string &n : listDir(s.dirFd, s.lastDir)) {
             if (s.stopping())
@@ -1431,6 +1572,7 @@ void cleanup(WriterState &s) {
         const std::string tree = s.v1 + "/" + id;
         if (!lstatAt(s.dirFd, tree, st) || !S_ISDIR(st.st_mode))
             continue;
+        // Without a stamp file, the time of the build's directory has to do.
         struct stat stamp;
         const int64_t age = now - mtimeSeconds(lstatAt(s.dirFd, tree + "/stamp", stamp) &&
                                                        S_ISREG(stamp.st_mode)
@@ -1440,7 +1582,7 @@ void cleanup(WriterState &s) {
             continue;
         unsigned removed = 0;
         bool complete = true;
-        // The tree's program sets (A3) go with it.
+        // The program sets first, then the entries
         for (const std::string &set : listDir(s.dirFd, tree + "/prog")) {
             if (s.stopping())
                 return;
@@ -1452,34 +1594,45 @@ void cleanup(WriterState &s) {
                 unlinks += removeProgramSet(s, tree + "/prog/" + set);
         }
         if (complete)
-            ::unlinkat(s.dirFd, (tree + "/prog").c_str(), AT_REMOVEDIR);   // only if empty
-        for (const std::string &shard : listDir(s.dirFd, complete ? tree : std::string())) {
-            if (!isShardName(shard))
-                continue;
-            const std::string sp = tree + "/" + shard;
-            for (const std::string &e : listDir(s.dirFd, sp)) {
-                if (s.stopping())
-                    return;
-                if (!isKeyName(e, ".o"))
+            ::unlinkat(s.dirFd, (tree + "/prog").c_str(), AT_REMOVEDIR);   // fails if other files are there
+        // Deletes the files whose names end in `ext` in the directories under `dir`. Returns false if the threads are to
+        // stop.
+        auto removeShards = [&](const std::string &dir, const char *ext) {
+            for (const std::string &shard : listDir(s.dirFd, dir)) {
+                if (!isShardName(shard))
                     continue;
-                if (unlinks >= kOtherBuildUnlinksPerRun) {
-                    complete = false;
+                const std::string sp = dir + "/" + shard;
+                for (const std::string &e : listDir(s.dirFd, sp)) {
+                    if (s.stopping())
+                        return false;
+                    if (!isKeyName(e, ext))
+                        continue;
+                    if (unlinks >= kOtherBuildUnlinksPerRun) {
+                        complete = false;
+                        break;
+                    }
+                    const std::string ep = sp + "/" + e;
+                    if (lstatAt(s.dirFd, ep, st) && !S_ISDIR(st.st_mode) &&
+                        ::unlinkat(s.dirFd, ep.c_str(), 0) == 0) {
+                        ++unlinks;
+                        ++removed;
+                    }
+                }
+                ::unlinkat(s.dirFd, sp.c_str(), AT_REMOVEDIR);   // fails if files are left
+                if (!complete)
                     break;
-                }
-                const std::string ep = sp + "/" + e;
-                if (lstatAt(s.dirFd, ep, st) && !S_ISDIR(st.st_mode) &&
-                    ::unlinkat(s.dirFd, ep.c_str(), 0) == 0) {
-                    ++unlinks;
-                    ++removed;
-                }
             }
-            ::unlinkat(s.dirFd, sp.c_str(), AT_REMOVEDIR);   // only if empty
-            if (!complete)
-                break;
-        }
+            return true;
+        };
+        if (complete && !removeShards(tree + "/parts", ".l"))
+            return;
+        if (complete)
+            ::unlinkat(s.dirFd, (tree + "/parts").c_str(), AT_REMOVEDIR);   // fails if other files are there
+        if (complete && !removeShards(tree, ".o"))
+            return;
         if (complete) {
             ::unlinkat(s.dirFd, (tree + "/stamp").c_str(), 0);
-            ::unlinkat(s.dirFd, tree.c_str(), AT_REMOVEDIR);   // only if empty: other names stay
+            ::unlinkat(s.dirFd, tree.c_str(), AT_REMOVEDIR);   // fails if other files are there
         }
         s.evicted.fetch_add(removed);
         s.report("evict", "-", nullptr, id, "-",
@@ -1494,17 +1647,17 @@ void cleanup(WriterState &s) {
                                 .count());
 }
 
-// Step 4 of Design 9: the entries of every build tree in <D> above the cap,
-// least recently used first, never one this run used; the cap bounds the
-// whole directory (open decision 11 (a)). Then empty shards go.
-void evictToCap(WriterState &s) {
+// Sizes are counted in disk blocks. If there are too many entries to look at, or it takes too long, only those found
+// so far count towards the total and can be deleted.
+void evictToCap(WriterState &s, const std::string &sub, const char *ext, uint64_t maxBytes,
+                std::atomic<uint64_t> &count) {
     const auto t0 = std::chrono::steady_clock::now();
     struct stat st;
     struct Entry {
         int64_t mtime;
         std::string name, path;
         uint64_t bytes;
-        bool own;   // in this binary's tree
+        bool own;   ///< Whether it belongs to this build.
     };
     std::vector<Entry> entries;
     uint64_t total = 0;
@@ -1515,7 +1668,7 @@ void evictToCap(WriterState &s) {
         if (isBuildIdName(id))
             trees.push_back(id);
     for (const std::string &id : trees) {
-        const std::string tree = s.v1 + "/" + id;
+        const std::string tree = s.v1 + "/" + id + sub;
         for (const std::string &shard : listDir(s.dirFd, tree)) {
             if (s.stopping())
                 return;
@@ -1523,7 +1676,7 @@ void evictToCap(WriterState &s) {
                 continue;
             const std::string sp = tree + "/" + shard;
             for (const std::string &e : listDir(s.dirFd, sp)) {
-                if (!isKeyName(e, ".o"))
+                if (!isKeyName(e, ext))
                     continue;
                 if (entries.size() >= kScanMaxEntries || steadyMillis() - scanStart > kScanMaxMillis) {
                     truncated = true;
@@ -1544,11 +1697,11 @@ void evictToCap(WriterState &s) {
     }
     if (truncated)
         s.report("evict", "-", nullptr, "", "-", "truncated", -1);
-    if (total > s.maxBytes) {
+    if (total > maxBytes) {
         std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
             return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
         });
-        const uint64_t target = s.maxBytes / 10 * 9;
+        const uint64_t target = maxBytes / 10 * 9;
         for (const Entry &e : entries) {
             if (total <= target || s.stopping())
                 break;
@@ -1557,25 +1710,24 @@ void evictToCap(WriterState &s) {
                 continue;
             if (::unlinkat(s.dirFd, e.path.c_str(), 0) == 0) {
                 total -= e.bytes;
-                s.evicted.fetch_add(1);
+                count.fetch_add(1);
                 s.report("evict", "-", &key, "", "-", "cap", -1);
             }
         }
     }
     for (const std::string &id : trees) {
-        const std::string tree = s.v1 + "/" + id;
+        const std::string tree = s.v1 + "/" + id + sub;
         for (const std::string &shard : listDir(s.dirFd, tree))
             if (isShardName(shard))
-                ::unlinkat(s.dirFd, (tree + "/" + shard).c_str(), AT_REMOVEDIR);   // only if empty
+                ::unlinkat(s.dirFd, (tree + "/" + shard).c_str(), AT_REMOVEDIR);   // fails unless empty
     }
     s.evictMicros.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count());
 }
 
-// The program sets (A3): at most kProgramSetsMax set directories in <D>, every build tree
-// counted, least recently used first (the newest mtime of the directory and its files), never
-// one this run used. Once per run that stored an item, when the writer is idle.
+// A set was last used at the newest modification time of its directory and files: `Cache::loadModule` sets that of
+// the directory.
 void evictPrograms(WriterState &s) {
     const auto t0 = std::chrono::steady_clock::now();
     struct Set {
@@ -1611,6 +1763,7 @@ void evictPrograms(WriterState &s) {
         std::lock_guard<std::mutex> lock(s.usedMu);
         used = s.usedPrograms;
     }
+    // The sets in use count towards the limit first, and the newest of the others fill what is left.
     unsigned kept = 0;
     for (const Set &set : sets)
         if (used.count(set.id))
@@ -1633,13 +1786,17 @@ void evictPrograms(WriterState &s) {
                                 .count());
 }
 
-// ========== The last-run record and prefetch (Design 10) ==========
+// ========== The reader ==========
 
+/// A shorter name for the last-run record.
 using Record = LastRunRecord;
 
-// Reads the bytes of `rel` under `dfd` (a regular file, at most `maxBytes`) into `out`; false if
-// absent, not a regular file, too large or unreadable. With `privateOnly` the file must also be
-// owned by the effective user without group or other write (`privateOk`).
+/// Sets `out` to the content of the file `rel`, relative to the open directory `dfd`, and returns whether that
+/// worked.
+///
+/// It fails if the file is missing, is not a regular file, is larger than `maxBytes` or cannot be read, and, with
+/// `privateOnly`, if it does not satisfy `privateOk` for the user. `why`, if not null, is then set to the reason, or
+/// to an empty string if the file is missing. After a failed read `out` holds unspecified bytes.
 bool readSmallFile(int dfd, const std::string &rel, uint64_t maxBytes, bool privateOnly,
                    std::string &out, std::string *why = nullptr) {
     int fd = openReadAt(dfd, rel);
@@ -1669,8 +1826,8 @@ bool readSmallFile(int dfd, const std::string &rel, uint64_t maxBytes, bool priv
     return ok;
 }
 
-// Reads and parses the record `rel` under `dfd` (at most 64 MiB); false if
-// absent or malformed.
+/// Sets `out` to the last-run record in the file `rel`, relative to the open directory `dfd`. Returns false, with
+/// `out` unchanged, if the file is missing, cannot be read, is larger than `kRecordMaxBytes` or is malformed.
 bool readRecord(int dfd, const std::string &rel, Record &out) {
     std::string text;
     if (!readSmallFile(dfd, rel, kRecordMaxBytes, /*privateOnly=*/false, text))
@@ -1682,8 +1839,9 @@ bool readRecord(int dfd, const std::string &rel, Record &out) {
     return true;
 }
 
-// The names of the key lines that differ between `old` and `now` (text before
-// the first '='), in `now`'s order, then those only in `old`.
+/// Returns the names of the lines that differ between two texts of engine keys, separated by ", ". The name is the
+/// part of a line before the first `=`. `old` holds the lines of the old text. Names in the new text come first, in
+/// its order, and then those that only the old one has.
 std::string changedNames(const std::vector<std::string> &old, llvm::StringRef nowText) {
     std::map<std::string, std::string> before;
     std::vector<std::string> beforeOrder;
@@ -1715,11 +1873,14 @@ std::string changedNames(const std::vector<std::string> &old, llvm::StringRef no
 }
 
 #ifdef ECO_RUN_CACHE_TESTING
+/// Guards `gReaderHold`.
 std::mutex gReaderHoldMu;
-std::function<void()> gReaderHold;   // under gReaderHoldMu
+/// What `Cache::setTestReaderHold` was given. Guarded by `gReaderHoldMu`.
+std::function<void()> gReaderHold;
 #endif
 
-// Reads the run profile (Design 6): absent, refused (`ignored` says why) or parsed.
+/// Reads the run profile and reports what was found. Never returns null: if there is no usable profile, `profile` is
+/// null in the result, and `ignored` gives the reason unless the file is simply missing.
 std::shared_ptr<const RunProfileRead> readRunProfile(WriterState &s) {
     auto out = std::make_shared<RunProfileRead>();
     out->engine = s.engineHex;
@@ -1746,8 +1907,11 @@ std::shared_ptr<const RunProfileRead> readRunProfile(WriterState &s) {
     return out;
 }
 
-// The cache's reader (Design 10; jit-runtime-opt 02, Design 6): the record, then the run
-// profile, published once; then prefetch in the record's order.
+/// The reader's main function. `arg` is the `WriterState`. Reads the last-run record and, unless it is turned off,
+/// the run profile, and makes them available. Then, if there is a record with this run's engine key, it asks the
+/// system to read ahead the entries that the record names and the items of its program except `TierFacts`, for at
+/// most about `kPrefetchMaxMillis`. If the record has another engine key, it works out which settings changed
+/// instead. Always returns null.
 void *readerMain(void *arg) {
     WriterState &s = *static_cast<WriterState *>(arg);
     lowerPriority();
@@ -1775,7 +1939,7 @@ void *readerMain(void *arg) {
         s.readerDone.store(true, std::memory_order_release);
     }
     s.readerCv.notify_all();
-    s.cv.notify_all();   // the writer may hold a record or profile write for the reader
+    s.cv.notify_all();   // the writer may have put off a record or profile until now
     if (!haveRecord)
         return nullptr;
     const Record &r = *rec;
@@ -1787,8 +1951,7 @@ void *readerMain(void *arg) {
     }
     const int64_t t0 = steadyMillis();
     uint64_t n = 0;
-    // Tiering 12, A4: the last run's program set first (its module is read at once), then its
-    // entries.
+    // The program items come first, because they are needed first.
     std::vector<std::string> paths;
     if (!r.program.empty())
         for (ProgramItem item : {ProgramItem::Module, ProgramItem::Plan, ProgramItem::Facts,
@@ -1814,6 +1977,7 @@ void *readerMain(void *arg) {
             }
             ::close(fd);
         }
+        // Counts the files tried, whether or not they exist.
         ++n;
     }
     s.report("prefetch", "-", nullptr, "", "-", std::to_string(n), (double)(steadyMillis() - t0));
@@ -1839,8 +2003,8 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
         whyNot = err;
         return nullptr;
     }
-    // <D> is opened once (symlinks followed, Design 6) and checked through the
-    // descriptor; everything after is relative to it (13 review K11).
+    // Opened once and checked through the descriptor, so that what was checked is also what is used later. A symbolic
+    // link to the directory is allowed.
     const int dirFd = ::open(cfg.dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct stat st;
     if (dirFd < 0 || ::fstat(dirFd, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -1865,7 +2029,7 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     if (::fstatfs(dirFd, &fs) == 0 && !(fs.f_flags & MNT_LOCAL))
         return refuse("cache dir " + cfg.dir + " is on a network file system");
 #endif
-    auto *s = new WriterState();   // never deleted (the writer may outlive the Cache)
+    auto *s = new WriterState();   // never freed once a thread has seen it
     s->dirFd = dirFd;
     s->dir = cfg.dir;
     s->v1 = "v1";
@@ -1874,7 +2038,9 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     s->tmpDir = s->v1 + "/tmp";
     s->lastDir = s->v1 + "/last";
     s->progDir = s->buildDir + "/prog";
+    s->partDir = s->buildDir + "/parts";
     s->maxBytes = cfg.maxBytes;
+    s->partsMaxBytes = cfg.partsMaxBytes;
     s->verbose = cfg.verbose;
     s->engineHex = engine.hex();
     s->engineText = engine.text;
@@ -1883,17 +2049,17 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     s->euid = (unsigned)::geteuid();
     for (const std::string *d : {&s->v1, &s->buildDir, &s->tmpDir, &s->lastDir}) {
         if (std::string err = makePrivateDirAt(dirFd, *d); !err.empty()) {
-            delete s;   // no thread has seen it
+            delete s;   // no thread has seen it yet
             return refuse("cache dir " + cfg.dir + ": " + err);
         }
     }
-    // The program id: the current directory and the program's name.
+    // The record's name is a digest of the current directory and the program's name.
     llvm::SmallString<256> cwd;
     if (llvm::sys::fs::current_path(cwd))
         cwd = "?";
     s->recordPath = s->lastDir + "/" + toHex(blake3((cwd + "\n" + programName).str())) + ".run";
-    // The run profile's id (jit-runtime-opt 02, Design 3): with the input's canonical path, else
-    // (no input named, or it cannot be resolved) the record's id.
+    // The profile's name also covers the path of the input file. If there is none, or it cannot be resolved, the
+    // profile has the record's name.
     s->profileMode = cfg.profileMode;
     {
         llvm::SmallString<256> canon;
@@ -1910,9 +2076,7 @@ std::unique_ptr<Cache> Cache::open(const Config &cfg, const EngineKey &engine,
     c->state_ = s;
     c->engine_ = engine;
     c->programEnabled_ = cfg.programEnabled;
-    // The reader starts whenever the cache opens (jit-runtime-opt 02, Design 6): it parses the
-    // record (if any) and the profile (mode not off), then prefetches. Without a thread the run
-    // goes on with neither.
+    // Without the thread, mark both files as read, so that nobody waits for them.
     if (!startDetached(&readerMain, s)) {
         std::lock_guard<std::mutex> lock(s->readerMu);
         s->readerDone.store(true, std::memory_order_release);
@@ -1936,7 +2100,7 @@ std::string Cache::entryPath(const Digest &key) const {
 UnitCacheKey Cache::key(CachedKind kind, llvm::StringRef head, LowerReason why,
                         const Digest &content, llvm::StringRef requestLines) {
     EngineKey engine;
-    // The engine digest is all entryKey needs of the engine key.
+    // `entryKey` uses only the digest of the engine key.
     for (size_t k = 0; k < 32; ++k) {
         unsigned v = 0;
         (void)llvm::StringRef(state_->engineHex).substr(2 * k, 2).getAsInteger(16, v);
@@ -1980,7 +2144,7 @@ std::optional<CachedUnit> Cache::lookup(const UnitCacheKey &key) {
         ::close(fd);
         return miss("io-error");
     }
-    // A rejected entry is unlinked only while its name still names this inode.
+    // Deletes the file only if the name still stands for the one that was checked.
     auto reject = [&](const char *why) {
 #ifdef ECO_RUN_CACHE_TESTING
         if (s.hookBeforeUnlink)
@@ -1997,11 +2161,11 @@ std::optional<CachedUnit> Cache::lookup(const UnitCacheKey &key) {
     if ((st.st_mode & 022) != 0)
         return reject("mode");
     const uint64_t size = (uint64_t)st.st_size;
+    // The object and the facts have at least one byte each.
     if (size < kHeaderBytes + 2)
         return reject("size");
     if (size > s.maxBytes) {
-        // Valid, perhaps, for a run with a larger cap (13 review K4): a miss
-        // that leaves the file alone.
+        // It may be valid for a run with a larger limit, so it is left alone.
         ::close(fd);
         return miss("too-large");
     }
@@ -2059,6 +2223,7 @@ void Cache::linked(const UnitCacheKey &key, LowerReason linkedBy,
     WriterState &s = *state_;
     s.report("linked", kindName(key.kind), &key.digest, key.head, whyName(linkedBy),
              toStore ? "miss" : "hit", -1);
+    // An object that is to be stored is noted when that is done.
     if (!toStore)
         s.markUsed(key.digest, 0, 0);
     Job linkedJob;
@@ -2074,10 +2239,8 @@ void Cache::linked(const UnitCacheKey &key, LowerReason linkedBy,
         s.storeSkipped.fetch_add(1);
         s.report("store-skipped", kindName(key.kind), &key.digest, key.head, "-", why, -1);
     };
-    // The object was lowered under the environment the engine key names only
-    // if the keyed environment is still that one (lowering reads ECO_*
-    // variables when it runs; 13 review K2). Once it differs nothing more is
-    // stored in this run.
+    // Lowering reads variables of the environment while it runs. If a keyed one has changed since the engine key was
+    // computed, the object may not be what its key promises.
     if (!s.environmentChanged.load(std::memory_order_relaxed)) {
         KeyedEnvironment now = keyedEnvironment(processEnvironment());
         if (!now.bypass.empty() || now.lines != s.envLines)
@@ -2103,12 +2266,12 @@ void Cache::linked(const UnitCacheKey &key, LowerReason linkedBy,
     enqueue(s, std::move(store));
 }
 
-// ========== The program level (A3) ==========
+// ========== Program items ==========
 
 namespace {
 
-// Whether the keyed environment is still the engine key's; once it is not, it never is again in
-// this run (13 review K2).
+/// Returns whether the keyed environment variables are still those in the engine key. Once they have been found to
+/// differ, it returns false for the rest of the run, even if they change back.
 bool environmentUnchanged(WriterState &s) {
     if (!s.environmentChanged.load(std::memory_order_relaxed)) {
         KeyedEnvironment now = keyedEnvironment(processEnvironment());
@@ -2118,26 +2281,24 @@ bool environmentUnchanged(WriterState &s) {
     return !s.environmentChanged.load(std::memory_order_relaxed);
 }
 
-// Reads and verifies item `item` of `program` with item key `key` (the checks of a unit lookup:
-// no symlink followed, no blocking, a regular file of the user not writable by group or others,
-// the header, kind, key, payload digest, and the trailer `trailer`). Items are outside the cap.
-// A rejected file is removed while its name still refers to the inode checked. Returns the
-// item's bytes or null; counts and reports a miss.
-std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const ProgramKey &program,
-                                                    ProgramItem item, const Digest &key,
-                                                    const std::string &trailer) {
-    const auto t0 = std::chrono::steady_clock::now();
-    auto ms = [&] {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-            .count();
-    };
-    const CachedKind kind = eco::jit::programItemKind(item);
-    const std::string rel = s.itemRel(program, item);
-    const std::string head = program.hex();
-    auto miss = [&](llvm::StringRef reason) -> std::unique_ptr<llvm::MemoryBuffer> {
-        s.programMisses.fetch_add(1);
-        s.report("miss", kindName(kind), &key, head, "start", reason, ms());
-        return nullptr;
+/// What `readChecked` read from a file, or the reason why it did not.
+struct CheckedFile {
+    std::unique_ptr<llvm::MemoryBuffer> bytes;   ///< Null if the file is missing or was rejected.
+    std::string reason;                          ///< Why `bytes` is null, for the report.
+    uint64_t dev = 0, ino = 0;                   ///< The device and inode numbers of the file.
+    int64_t mtime = 0;                           ///< Its modification time in seconds.
+};
+
+/// Reads the content of the file `rel`, a program item or a part, into a buffer with the name `name`.
+///
+/// `kind`, `key` and `trailer` are what the file must have. The other checks are those of `Cache::lookup`, except that
+/// there is no limit on the size, and a file that fails them is deleted in the same way.
+CheckedFile readChecked(WriterState &s, const std::string &rel, CachedKind kind, const Digest &key,
+                        llvm::StringRef trailer, const std::string &name) {
+    CheckedFile out;
+    auto miss = [&](llvm::StringRef reason) {
+        out.reason = reason.str();
+        return std::move(out);
     };
     int fd = openReadAt(s.dirFd, rel);
     if (fd < 0) {
@@ -2156,7 +2317,7 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
         ::close(fd);
         return miss("io-error");
     }
-    auto reject = [&](const char *why) -> std::unique_ptr<llvm::MemoryBuffer> {
+    auto reject = [&](const char *why) {
 #ifdef ECO_RUN_CACHE_TESTING
         if (s.hookBeforeUnlink)
             s.hookBeforeUnlink();
@@ -2189,7 +2350,7 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
     if (h->factsSize != trailer.size())
         return reject("trailer");
     std::unique_ptr<llvm::WritableMemoryBuffer> bytes = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(
-        h->objectSize, std::string("eco-program-") + eco::jit::programItemName(item));
+        h->objectSize, name);
     if (!bytes) {
         ::close(fd);
         return miss("io-error");
@@ -2207,16 +2368,92 @@ std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const Progra
     if (tail != trailer)
         return reject("trailer");
     ::close(fd);
-    {
+    out.bytes = std::move(bytes);
+    out.dev = (uint64_t)st.st_dev;
+    out.ino = (uint64_t)st.st_ino;
+    out.mtime = mtimeSeconds(st);
+    return out;
+}
+
+/// Returns the bytes of `item` of `program`, or null, which is counted and reported as a miss. `key` and `trailer` are
+/// the item key and the trailer that the file must have.
+std::unique_ptr<llvm::MemoryBuffer> readProgramItem(WriterState &s, const ProgramKey &program,
+                                                    ProgramItem item, const Digest &key,
+                                                    const std::string &trailer) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const CachedKind kind = eco::jit::programItemKind(item);
+    const std::string rel = s.itemRel(program, item);
+    CheckedFile file =
+        readChecked(s, rel, kind, key, trailer, std::string("eco-program-") + eco::jit::programItemName(item));
+    const bool hit = file.bytes != nullptr;
+    if (hit) {
         std::lock_guard<std::mutex> lock(s.usedMu);
-        s.usedItems[rel] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino};
+        s.usedItems[rel] = {file.dev, file.ino};
     }
-    s.programHits.fetch_add(1);
-    s.report("hit", kindName(kind), &key, head, "start", "", ms());
-    return bytes;
+    (hit ? s.programHits : s.programMisses).fetch_add(1);
+    s.report(hit ? "hit" : "miss", kindName(kind), &key, program.hex(), "start", file.reason,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return std::move(file.bytes);
 }
 
 } // namespace
+
+// ========== Parts ==========
+
+std::string Cache::partPath(CachedKind kind, const Digest &content) const {
+    return state_->dir + "/" + state_->partRel(entryKey(engine_, kind, content, ""));
+}
+
+std::unique_ptr<llvm::MemoryBuffer> Cache::loadPart(CachedKind kind, const Digest &content) {
+    WriterState &s = *state_;
+    const auto t0 = std::chrono::steady_clock::now();
+    const Digest key = entryKey(engine_, kind, content, "");
+    const std::string rel = s.partRel(key);
+    CheckedFile file = readChecked(s, rel, kind, key, kPartTrailer, "eco-program-part");
+    const bool hit = file.bytes != nullptr;
+    if (hit) {
+        s.markUsed(key, file.dev, file.ino);
+        if (nowSeconds() - file.mtime > kTouchAfterSeconds) {
+            Job touch;
+            touch.kind = Job::Touch;
+            touch.key = key;
+            touch.rel = rel;
+            enqueue(s, std::move(touch));
+        }
+    }
+    (hit ? s.partHits : s.partMisses).fetch_add(1);
+    s.report(hit ? "hit" : "miss", kindName(kind), &key, "", "start", file.reason,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return std::move(file.bytes);
+}
+
+void Cache::storePart(CachedKind kind, const Digest &content, std::string bytes) {
+    WriterState &s = *state_;
+    const Digest key = entryKey(engine_, kind, content, "");
+    auto skip = [&](const char *why) {
+        s.storeSkipped.fetch_add(1);
+        s.report("store-skipped", kindName(kind), &key, "", "-", why, -1);
+    };
+    if (bytes.empty())
+        return skip("empty");
+    if (!environmentUnchanged(s))
+        return skip("environment changed");
+    // The parts have this limit in place of the one on the queue, so that they do not crowd out the objects.
+    if (s.partBytesQueued.fetch_add(bytes.size()) + bytes.size() > s.partsMaxBytes)
+        return skip("larger than the limit");
+    s.markUsed(key, 0, 0);
+    Job job;
+    job.kind = Job::Store;
+    job.ck = kind;
+    job.key = key;
+    job.itemBytes = std::move(bytes);
+    job.facts = kPartTrailer;
+    job.setDir = s.partShard(key);
+    job.rel = s.partRel(key);
+    enqueue(s, std::move(job));
+}
+
+// ========== Program items, continued ==========
 
 std::string Cache::programItemPath(const ProgramKey &key, ProgramItem item) const {
     return state_->dir + "/" + state_->itemRel(key, item);
@@ -2225,8 +2462,7 @@ std::string Cache::programItemPath(const ProgramKey &key, ProgramItem item) cons
 std::optional<LoadedProgramModule> Cache::loadModule(const ProgramKey &key) {
     WriterState &s = *state_;
     {
-        // The record's `program` line (A4): asked for first in every run with a program key, hit
-        // or miss, so before any record is written.
+        // Noted whether or not the set exists, since the run may go on to store it.
         std::lock_guard<std::mutex> lock(s.usedMu);
         s.recordProgram = key.hex();
     }
@@ -2236,7 +2472,7 @@ std::optional<LoadedProgramModule> Cache::loadModule(const ProgramKey &key) {
                         programItemTrailer(key, ProgramItem::Module, none));
     if (!bytes)
         return std::nullopt;
-    // The set's last use, for the LRU order of sets (every load, unlike unit entries).
+    // This is what makes the set recently used. Entries are only touched now and then, but there are few sets.
     ::utimensat(s.dirFd, s.setRel(key).c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
     s.markProgramUsed(key);
     LoadedProgramModule out;
@@ -2269,7 +2505,7 @@ void Cache::store(const ProgramKey &key, ProgramItem item, const Digest &setId, 
     std::string trailer = programItemTrailer(key, item, set);
     const uint64_t total = bytes.size() + trailer.size();
     {
-        // Items are outside the cap (no cap/4 rule); the queue bound holds.
+        // The size limit does not apply to program items, only the limit on the queue.
         std::lock_guard<std::mutex> lock(s.mu);
         if (s.queuedBytes + total > kQueueBoundBytes)
             return skip("queue full");
@@ -2290,11 +2526,14 @@ void Cache::store(const ProgramKey &key, ProgramItem item, const Digest &setId, 
 
 namespace {
 
-/**
- * Cache::streamModule's sink: the temporary file, its header written last (R-B36).
- */
+/// The sink that `Cache::streamModule` returns. It writes a temporary file, leaving room for the header, which needs
+/// the digest of everything after it and so is written last.
+///
+/// The file is deleted when the sink is destroyed, unless `commit` returned a digest. The state it was made with is
+/// never freed, so a sink may outlive the `Cache`.
 class ModuleSink final : public ProgramItemSink {
 public:
+    /// Creates a sink for the module item of `key`. `open` must succeed before `write` or `commit` is called.
     ModuleSink(WriterState &s, const ProgramKey &key) : s_(s), key_(key) {}
     ~ModuleSink() override {
         if (fd_ >= 0)
@@ -2303,6 +2542,7 @@ public:
             ::unlinkat(s_.dirFd, tmp_.c_str(), 0);
     }
 
+    /// Creates the temporary file. Returns false, with the reason in `errno`, if that fails.
     bool open() {
         tmp_ = s_.tmpDir + "/" + std::to_string(s_.pid) + "-" + randomHex16() + ".tmp";
         fd_ = ::openat(s_.dirFd, tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
@@ -2313,11 +2553,12 @@ public:
         }
         ::fchmod(fd_, 0600);
         const std::array<uint8_t, kHeaderBytes> zero{};
-        ok_ = writeAll(fd_, zero.data(), zero.size());   // the header, rewritten at commit
+        ok_ = writeAll(fd_, zero.data(), zero.size());   // room for the header
         buf_.reserve(kBuffer);
         return ok_;
     }
 
+    /// Data collects in a buffer, so a failure to write it may show only in a later call.
     bool write(const char *data, size_t size) override {
         if (!ok_)
             return false;
@@ -2334,6 +2575,9 @@ public:
         return ok_;
     }
 
+    /// The last checks are made here: an empty item is not stored, nor is any item once a keyed environment variable
+    /// has been found to have changed. A digest does not promise that the writer will rename the file, or delete it. If
+    /// it does neither, the file is left for the `cleanup` of a later run.
     std::optional<Digest> commit() override {
         const CachedKind kind = eco::jit::programItemKind(ProgramItem::Module);
         const Digest itemKey = programItemKey(key_, ProgramItem::Module, Digest{});
@@ -2370,14 +2614,16 @@ public:
         job.setDir = s_.setRel(key_);
         job.rel = s_.itemRel(key_, ProgramItem::Module);
         job.tmp = tmp_;
-        committed_ = true;   // the writer owns the file now (it unlinks it if it drops the job)
+        committed_ = true;   // from here on the sink does not delete the file
         enqueue(s_, std::move(job));
         return setHash_.final();
     }
 
 private:
+    /// The size in bytes at which buffered data is written.
     static constexpr size_t kBuffer = 1 << 20;
 
+    /// Writes the buffered data and empties the buffer. Returns false if this or an earlier write failed.
     bool flush() {
         if (ok_ && !buf_.empty())
             ok_ = writeAll(fd_, buf_.data(), buf_.size());
@@ -2387,10 +2633,14 @@ private:
 
     WriterState &s_;
     ProgramKey key_;
+    /// The path of the temporary file, relative to the cache's directory, and the data not yet written to it.
     std::string tmp_, buf_;
-    int fd_ = -1;
+    int fd_ = -1;   ///< The temporary file, or -1 if it is not open.
+    /// Whether no write has failed since `open`, and whether `commit` has given up the file, which the sink
+    /// then does not delete.
     bool ok_ = false, committed_ = false;
-    uint64_t size_ = 0;
+    uint64_t size_ = 0;   ///< Bytes of the item so far.
+    /// Digests of the item's bytes, for the set id, and of those bytes and the trailer, for the header.
     llvm::BLAKE3 setHash_, payloadHash_;
 };
 
@@ -2459,7 +2709,7 @@ void Cache::loadFailed(const UnitCacheKey &key, llvm::StringRef reason) {
 }
 
 std::vector<std::string> Cache::lastRunHeads(CachedKind kind) {
-    // The record as the reader parsed it at the cache's opening (never this run's own lines).
+    // The record that the reader found, not the one this run writes.
     WriterState &s = *state_;
     std::shared_ptr<const Record> r;
     {
@@ -2473,7 +2723,7 @@ std::vector<std::string> Cache::lastRunHeads(CachedKind kind) {
         return heads;
     for (const Record::Line &l : r->entries)
         if (l.kind == kind)
-            heads.push_back(unescapeProfileHead(l.head));   // escapeKeyValue's rules
+            heads.push_back(unescapeProfileHead(l.head));   // undoes escapeKeyValue
     return heads;
 }
 
@@ -2495,7 +2745,7 @@ void Cache::noteProfile(ProfileSnapshot snapshot) {
         std::lock_guard<std::mutex> lock(s.mu);
         s.profilePending = std::move(snapshot);
     }
-    s.cv.notify_all();   // the writer, not only a waitIdleForTest waiter
+    s.cv.notify_all();   // notify_one might wake a waiting test instead of the writer
 }
 
 std::string Cache::profilePath() const {
@@ -2517,6 +2767,10 @@ Counters Cache::counters() const {
     c.dropped = s.dropped.load();
     c.loadFailed = s.loadFailed.load();
     c.evicted = s.evicted.load();
+    c.partHits = s.partHits.load();
+    c.partMisses = s.partMisses.load();
+    c.partStored = s.partStored.load();
+    c.partEvicted = s.partEvicted.load();
     c.pending = s.queuedJobs.load();
     c.storeMicros = s.storeMicros.load();
     c.evictMicros = s.evictMicros.load();
@@ -2539,12 +2793,11 @@ uint64_t Cache::processExiting() {
     uint64_t pending = 0;
     for (WriterState *s = gStates.load(); s; s = s->next) {
         s->exiting.store(true, std::memory_order_release);
-        s->cv.notify_all();   // without the mutex: nothing here waits
+        s->cv.notify_all();   // without the mutex, so as not to wait for it
         const uint64_t n = s->queuedJobs.load(std::memory_order_relaxed);
         pending += n;
         {
-            // A snapshot not yet written is dropped (Design 5; JITC_003: nothing waits). The
-            // writer may hold the mutex for a job's bookkeeping only, never for I/O.
+            // If the lock is taken, the snapshot is left as it is, since the exit must not wait.
             std::unique_lock<std::mutex> lock(s->mu, std::try_to_lock);
             if (lock.owns_lock() && s->profilePending) {
                 s->profilePending.reset();
@@ -2566,7 +2819,8 @@ void Cache::setTestHookBeforeWrite(std::function<void()> hook) {
 }
 void Cache::evictNowForTest() {
     cleanup(*state_);
-    evictToCap(*state_);
+    evictToCap(*state_, "", ".o", state_->maxBytes, state_->evicted);
+    evictToCap(*state_, "/parts", ".l", state_->partsMaxBytes, state_->partEvicted);
     evictPrograms(*state_);
 }
 void Cache::setTestReaderHold(std::function<void()> hold) {
@@ -2593,10 +2847,12 @@ bool Cache::flushProfileForTest(unsigned ms) {
 }
 #endif
 
-#else // _WIN32: the cache is off on Windows (resolveConfig says so).
+#else   // Windows, where there is no cache
 
+/// Holds nothing on Windows.
 struct WriterState {};
 
+// `Cache::open` makes no `Cache` on Windows, so the member functions that need an object exist only for the linker.
 std::unique_ptr<Cache> Cache::open(const Config &, const EngineKey &, llvm::StringRef,
                                    llvm::StringRef, std::string &whyNot) {
     whyNot = "not supported on Windows";
@@ -2631,6 +2887,9 @@ void Cache::store(const ProgramKey &, ProgramItem, const Digest &, std::string) 
 std::unique_ptr<ProgramItemSink> Cache::streamModule(const ProgramKey &) { return nullptr; }
 void Cache::loadFailed(const ProgramKey &, ProgramItem, llvm::StringRef) {}
 std::string Cache::programItemPath(const ProgramKey &, ProgramItem) const { return ""; }
+std::unique_ptr<llvm::MemoryBuffer> Cache::loadPart(CachedKind, const Digest &) { return nullptr; }
+void Cache::storePart(CachedKind, const Digest &, std::string) {}
+std::string Cache::partPath(CachedKind, const Digest &) const { return ""; }
 Counters Cache::counters() const { return {}; }
 std::string Cache::changedSettings() const { return ""; }
 uint64_t Cache::processExiting() { return 0; }

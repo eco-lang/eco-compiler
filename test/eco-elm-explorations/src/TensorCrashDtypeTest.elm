@@ -1,7 +1,8 @@
 module TensorCrashDtypeTest exposing (main)
 
-{-| Element-wise arithmetic on tensors of different element types (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md, Design 5): the program ends with
-status 1 and a message naming the operation and both operands (or the element type).
+{-| A misuse of tensor arithmetic must end the program with a message that says what was wrong,
+not go on with a meaningless result. Here `Tensor.mul` is given an `F64` and an `I32` tensor. The
+assertions check the message, the exit status 1, and that the line with the result is not printed.
 -}
 
 -- CHECK: before
@@ -15,6 +16,9 @@ import Task
 import Tensor exposing (DType(..), Tensor)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)

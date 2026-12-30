@@ -6,17 +6,18 @@ module Compiler.IR.Mono exposing
     , MonoExpr(..), MonoGraph(..), MonoNode(..), MonoPath(..), MonoType(..), PortRegistration
     , TupleShape(..), tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
     , SpecId, SpecKey(..), SpecKeyMap, SpecMap, SpecializationRegistry
-    , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm(..), emptyReprInfo
+    , LambdaFacts, HomeType(..), TypePart, noLambdaFacts
+    , ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm(..), emptyReprInfo
     , annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
-    , containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-    , enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
-    , getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
+    , containsAnyMVar, afterOneArgument, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
+    , enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
+    , getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
     , portPayloadType, portLeafValueType, programFlagsType
-    , joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
+    , joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
     , hashChild, mCustom, mFunction
-    , mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
+    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
     , specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
     , specMapEmpty, specMapFoldl
@@ -30,12 +31,12 @@ module Compiler.IR.Mono exposing
     , widenSets
     )
 
-{-| The native back end compiles a program in which every definition the
-program uses appears once for each type it is used at, and every value has a
-type that fixes its runtime representation. This module defines that program,
-the monomorphized IR, and the types it is written in.
+{-| The typed back ends compile a program whose definitions have been specialized:
+one used at several types can appear as several copies, and each expression has
+a type from which code generation chooses a representation. This module defines
+that program, the monomorphized IR, and the types it is written in.
 
-A _specialization_ is one definition at one type. A monomorphizer, either
+A _specialization_ (spec) is one definition at one type. A monomorphizer, either
 `Compiler.Monomorphize.Subst.Monomorphize` (the substitution engine) or
 `Compiler.Monomorphize.Solver.Monomorphize` (the solver engine), numbers each one with a
 `SpecId`, records it in the `SpecializationRegistry` under its `SpecKey`, and
@@ -45,10 +46,11 @@ SpecId.
 
 A `MonoType` is the type of a value at run time. It is specialized to the
 types the program uses, but it is not always free of type variables. An
-`MVar _ CEcoValue` is a variable whose value is always boxed, and it may reach
-code generation. An `MVar _ CNumber` is a `number` variable that is not yet
-decided. It must not reach code generation: `Compiler.Monomorphize.Prune`
-closes each one to `MInt` with `resolveNumberType`.
+`MVar _ CEcoValue` is a variable not known to be a number. It may reach code
+generation, which treats its value as boxed. An `MVar _ CNumber` is a `number`
+variable that is not yet decided. It must not reach code generation:
+`Compiler.Monomorphize.Prune` closes each one to `MInt` with
+`resolveNumberType`.
 
 Most of the file serves three ideas.
 
@@ -57,30 +59,29 @@ comparable string from a large type at every lookup is costly. Every composite
 `MonoType` (a list, tuple, record, custom type or function) is therefore built
 by `mList`, `mTuple`, `mRecord`, `mCustom` or `mFunction` with a lazy hash slot
 (`Hash.hashed`), and holds its children as `Hashed MonoType`, so a `Kv` keyed
-by a type reads stored hashes instead of walking it. There are two keys on `MonoType`. The
-_spec key_ (`eqKeySpec`, `toComparableMonoType`, and the
+by a type can read stored hashes instead of walking it. There are two keys on
+`MonoType`. The _spec key_ (`eqKeySpec`, `toComparableMonoType`, and the
 `SpecMap` and `SpecKeyMap` maps) tells arrows apart by their lambda sets. The
-_layout key_ (`eqKeyLayout` and the `LayoutMap` maps)
+_layout key_ (`eqKeyLayout`, `toComparableLayoutType` and the `LayoutMap` maps)
 ignores lambda sets. Both keys treat `MVar _ CNumber` as `MInt`, treat every
-`MVar _ CEcoValue` alike whatever its id, and ignore a ⊤'s provenance code.
-`==` is finer than either key. The
-maps key a `Kv` by a projection of the type (`specKeyOf`, `layoutKeyOf`), a
-type normalized so that `==` on projections is exactly the key equality.
+`MVar _ CEcoValue` alike whatever its id, and ignore a ⊤'s provenance code, so
+two types can share a key without being `==`. The two forms of the spec key
+differ on an `LPartial`, as `eqKeySpec` describes.
 
 The second is lambda sets. Every arrow of a function type carries a
 `LambdaSetAnno` saying which function values can flow through it, so that a
 call through an arrow known to carry one function can be made directly. The
 annotations form a lattice, described on `LambdaSetAnno`; this module has its
-join (`unionAnno`, `joinAnnotations`, `joinAnnotationsChanged`), its widening
+join (`unionAnno` on annotations, `joinAnnotationsChanged` on types), its widening
 to ⊤ (`widenSets`), merges that copy annotations from one type onto another of
 the same shape (`overlayAnnotations`, `enrichAnnotations`,
 `recoverStoredSets`), and helpers that count annotations for reports.
 
 The third is function staging. A curried function type is a chain of
 `MFunction`s, each taking one or more arguments. A _segmentation_ lists how
-many arguments each stage takes, so `\a b -> \c -> e` has segmentation
-`[2, 1]`. The helpers near the end of the file read and rebuild
-segmentations, and `CallInfo` records on each `MonoCall` how the call is to be
+many arguments each stage takes, so `MFunction _ [ a, b ] (MFunction _ [ c ] d)`
+has segmentation `[2, 1]`. The helpers near the end of the file take such a
+type apart, and the `CallInfo` of a `MonoCall` records how the call is to be
 made.
 
 
@@ -93,21 +94,22 @@ made.
 @docs MonoExpr, MonoGraph, MonoNode, MonoPath, MonoType, PortRegistration
 @docs TupleShape, tupleArity, tupleContainerKind, tupleIndexedMap, tupleMap, tupleMap2, tupleMapAccum, tupleMapAccumR, tupleOf, tupleToList
 @docs SpecId, SpecKey, SpecKeyMap, SpecMap, SpecializationRegistry
-@docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, TagForm, emptyReprInfo
+@docs LambdaFacts, HomeType, TypePart, noLambdaFacts
+@docs ReprInfo, NullableInfo, NullWord, emptyNullWord, nullWordMaxIndex, nullMaxDepth, TagForm, emptyReprInfo
 
 
 # Functions
 
 @docs annoCoverage, annoCovers, arrowAnnosInOrder, clearLssTables, collectAnnoMembers
-@docs containsAnyMVar, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
-@docs enrichAnnotations, enrichAnnotationsTopOnly, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel
-@docs getMonoPathType, hasTopAnno, hasVarAnno, headAnno, isFunctionType, isTopAnno
+@docs containsAnyMVar, afterOneArgument, decomposeFunctionType, peelArgs, defaultCallInfo, dtPathType, emptyAnnoCoverage
+@docs enrichAnnotations, eqKeyLayout, eqKeySpec, eqLayout, eqModuloTopLabel, layoutKeyOf
+@docs getMonoPathType, hasTopAnno, headAnno, isFunctionType, isTopAnno
 @docs portPayloadType, portLeafValueType, programFlagsType
-@docs joinAnnotationsChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
+@docs joinAnnotationsChanged, joinNumbersChanged, joinCollisionCells, layoutMapEmpty, layoutMapFoldl, layoutMapGet
 @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
 @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
 @docs hashChild, mCustom, mFunction
-@docs mList, mRecord, mTuple, monoTypeToDebugString, nodeType, overlayAnnotations
+@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
 @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
 @docs specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyType
 @docs specMapEmpty, specMapFoldl
@@ -134,6 +136,7 @@ import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
+import Set exposing (Set)
 
 
 
@@ -152,20 +155,20 @@ types. Build them with the matching smart constructor (`mList`, `mTuple`,
 `mRecord`, `mCustom`, `mFunction`), which gives the node its hash slot.
 
 Every child type of a composite is held as a `Hashed MonoType` (built with
-`hashChild`), so that hashing a node, as a `Kv` key does, reads each child's
-stored hash instead of walking it, and costs only the node's own fields. The
-smart constructors take plain children and wrap them; code that reads a child
-unwraps it with `Hash.value`.
+`hashChild`), so that hashing a node, as a `Kv` key does, can read a child's
+stored hash instead of walking it. The smart constructors take plain children
+and wrap them; code that reads a child unwraps it with `Hash.value`.
 
-`MTuple` carries its two or three element types in order. `MRecord` carries its field types
-by name; it says nothing about the order or layout of the fields at run time,
-which code generation decides. `MCustom` carries the type's home module, its
-name and its type arguments.
+`MTuple` carries its two or three element types in order. `MRecord` carries its
+field types by name; it says nothing about the order or layout of the fields at
+run time, which code generation decides. `MCustom` carries the type's home
+module, its name and its type arguments. Its constructors are not part of the
+type: the graph's `ctorShapes` has them.
 
 `MFunction` is one stage of a function: it takes all of its argument types at
 once and returns its result type, which may be another `MFunction`. Its
 `LambdaSetAnno` says which function values can flow through this arrow.
-Monomorphization gives each source arrow one argument, so `a -> b -> c` is
+Monomorphization reads each source arrow as one stage, so `a -> b -> c` is
 `MFunction _ [ a ] (MFunction _ [ b ] c)`; later passes may regroup the
 arguments into fewer, wider stages.
 
@@ -192,18 +195,15 @@ type MonoType
 {-| What an open type variable in a `MonoType` may stand for, which decides
 whether it may reach code generation.
 
-`CEcoValue` marks a variable not known to be a number. Its value is always
-boxed, so its type does not change the layout of anything that holds it, and
-it may reach code generation, which treats it as a boxed value. A variable
-constrained to `comparable`, `appendable` or `compappend` is also
-`CEcoValue`.
+`CEcoValue` marks a variable not known to be a number. It may reach code
+generation, which treats it as a boxed value. A variable constrained to
+`comparable`, `appendable` or `compappend` is also `CEcoValue`.
 
 `CNumber` marks a `number` variable that has not yet been decided between
 `Int` and `Float`. It must not reach code generation.
 `Compiler.Monomorphize.Prune` closes every one it finds to `MInt` with
 `resolveNumberType`, along with any `CEcoValue` variable that was found to be
-a number after it was stamped, and crashes if one survives. Nothing during
-specialization defaults it.
+a number after it was stamped.
 
 -}
 type Constraint
@@ -297,7 +297,8 @@ tupleMap2 f sa sb =
             Nothing
 
 
-{-| Applies `f` to each element from first to last, threading `acc` through.
+{-| Applies `f` to each element from first to last, threading `acc` through, and
+returns the new elements in their places with the final `acc`.
 -}
 tupleMapAccum : (a -> s -> ( b, s )) -> s -> TupleShape a -> ( TupleShape b, s )
 tupleMapAccum f acc shape =
@@ -326,7 +327,8 @@ tupleMapAccum f acc shape =
             ( T3 a1 b1 c1, acc3 )
 
 
-{-| Applies `f` to each element from last to first, threading `acc` through.
+{-| Applies `f` to each element from last to first, threading `acc` through, and
+returns the new elements in their places with the final `acc`.
 -}
 tupleMapAccumR : (a -> s -> ( b, s )) -> s -> TupleShape a -> ( TupleShape b, s )
 tupleMapAccumR f acc shape =
@@ -401,9 +403,9 @@ leafKeyTag mt =
             0
 
 
-{-| Wraps a child type for a composite node, as `Hash.hashed`. Each of the
-six nullary leaves is wrapped once, in a top-level constant, so wrapping one
-allocates nothing.
+{-| Returns a child type wrapped for a composite node, as `Hash.hashed` wraps it.
+Each leaf type but `MVar` is wrapped once, in a top-level constant, and that
+shared value is returned.
 -}
 hashChild : MonoType -> Hashed MonoType
 hashChild t =
@@ -430,31 +432,43 @@ hashChild t =
             Hash.hashed t
 
 
+{-| The shared wrapped `MInt`, for `hashChild`.
+-}
 hashedMInt : Hashed MonoType
 hashedMInt =
     Hash.hashed MInt
 
 
+{-| The shared wrapped `MFloat`, for `hashChild`.
+-}
 hashedMFloat : Hashed MonoType
 hashedMFloat =
     Hash.hashed MFloat
 
 
+{-| The shared wrapped `MBool`, for `hashChild`.
+-}
 hashedMBool : Hashed MonoType
 hashedMBool =
     Hash.hashed MBool
 
 
+{-| The shared wrapped `MChar`, for `hashChild`.
+-}
 hashedMChar : Hashed MonoType
 hashedMChar =
     Hash.hashed MChar
 
 
+{-| The shared wrapped `MString`, for `hashChild`.
+-}
 hashedMString : Hashed MonoType
 hashedMString =
     Hash.hashed MString
 
 
+{-| The shared wrapped `MUnit`, for `hashChild`.
+-}
 hashedMUnit : Hashed MonoType
 hashedMUnit =
     Hash.hashed MUnit
@@ -498,18 +512,17 @@ mFunction anno args ret =
 
 
 {-| Returns whether two types have the same spec key, the key that tells arrows
-apart by their lambda sets. It builds nothing and stops at the first
-difference. The spec-keyed maps do not call it: they compare `specKeyOf`
-projections with `==`, which agrees with it exactly.
+apart by their lambda sets. The `SpecMap` and `SpecKeyMap` maps compare types
+exactly as this does.
 
-It is meant to agree with comparing `toComparableMonoType` strings, and it
-does except in two cases. An `LPartial` arrow in a pair of types that are not
-`==` matches neither an equal `LPartial` nor the `LSet` with the same members,
-because `annoKeyEq` has no `LPartial` case, although the string and the hash
-treat all three alike. And two different record types can share a string,
+A type with an `LPartial` on any arrow has the same spec key only as a type
+`==` to it.
+
+Comparing `toComparableMonoType` strings gives the same answer except in two
+cases. The string writes `LPartial xs` as it writes `LSet xs`, so it can equate
+types that this tells apart. And two different record types can share a string,
 because the string runs field names and field types together (`{ bIaUb : Int }`
-and `{ b : Int, bIa : () }` both give `R(bIaUbI)`); `eqKeySpec` tells them
-apart.
+and `{ b : Int, bIa : () }` both give `R(bIaUbI)`).
 
 -}
 eqKeySpec : MonoType -> MonoType -> Bool
@@ -518,8 +531,7 @@ eqKeySpec a b =
 
 
 {-| Returns whether two types have the same layout key, the key that ignores
-lambda sets. The layout-keyed maps do not call it: they compare `layoutKeyOf`
-projections with `==`, which agrees with it exactly.
+lambda sets. The `LayoutMap` maps compare types exactly as this does.
 
 `eqLayout` also ignores lambda sets but is finer than this: it compares leaves
 with `==`, so it tells apart `MVar` ids, and `MVar _ CNumber` from `MInt`,
@@ -582,10 +594,9 @@ eqKeyWith annoSensitive a b =
 matches any ⊤, whatever the provenance codes; `LVar i` matches only `LVar i`;
 `LSet xs` matches only `LSet xs`.
 
-It is meant to decide exactly what `toComparableFragments` decides, but it
-has no `LPartial` case: it returns `False` for any pair that includes an
-`LPartial`, even `LPartial xs` against itself or against `LSet xs`, which the
-string key treats as equal.
+It returns `False` for any pair that includes an `LPartial`, even `LPartial xs`
+against itself or against `LSet xs`, which the string key
+(`toComparableFragments`) writes alike.
 
 -}
 annoKeyEq : LambdaSetAnno -> LambdaSetAnno -> Bool
@@ -657,12 +668,13 @@ eqFieldsBy eq fieldsA fieldsB =
 {-| A table keyed by `MonoType` under the layout key, which ignores lambda sets:
 two types that differ only in the annotations on their arrows are one key.
 
-It is opaque, and so are `SpecMap` and `SpecKeyMap`: each is built and read only
-with its own family of functions (`layoutMap*` here), so a layout-keyed map
-cannot be read with the spec key by mistake. Under the hood each is a
-`KeyedTable`: a `Kv` keyed by the `Hashed` projection of the key type,
-`layoutKeyOf` here, which is `==` for two types exactly when `eqKeyLayout`
-holds between them.
+Two types are the same key exactly when `eqKeyLayout` holds between them. An
+entry keeps the type it was first stored under, and iteration follows the order
+in which keys were first inserted.
+
+`LayoutMap`, `SpecMap` and `SpecKeyMap` are separate opaque types, each built
+and read only with its own family of functions (`layoutMap*` here), so a
+layout-keyed map cannot be read with the spec key by mistake.
 
 -}
 type LayoutMap v
@@ -670,15 +682,18 @@ type LayoutMap v
 
 
 {-| A table keyed by `MonoType` under the spec key, which tells arrows apart by
-their lambda sets, as `toComparableMonoType` does. Build and read it with the
-`specMap*` functions; it is a `KeyedTable` keyed by `specKeyOf`, which is `==`
-for two types exactly when `eqKeySpec` holds between them.
+their lambda sets: two types are the same key exactly when `eqKeySpec` holds
+between them. It is built and read with the `specMap*` functions.
+
+An entry keeps the type it was first stored under, and iteration follows
+insertion order, a key removed and inserted again counting as new.
+
 -}
 type SpecMap v
     = SpecMap (KeyedTable (Hashed MonoType) MonoType v)
 
 
-{-| The store under the three `MonoType`-keyed maps: a `Kv` keyed by a
+{-| The store under `LayoutMap`, `SpecMap` and `SpecKeyMap`: a `Kv` keyed by a
 projection `pk` of each key, whose `==` is the map's key equality, holding for
 each entry the key it was first inserted with (`k`), its value, and a sequence
 number.
@@ -687,7 +702,7 @@ The `Int` is the next sequence number. Every insert takes one, and an insert
 that replaces the value of a key already present keeps the entry's own number
 and stored key, so sorting the entries on their numbers gives insertion order,
 a key removed and inserted again counting as new. A `Kv` iterates in hash
-order, so every iteration sorts.
+order, so `tableEntries` sorts.
 
 -}
 type KeyedTable pk k v
@@ -754,7 +769,7 @@ tableRemove pk (KeyedTable nextSeq kv) =
     KeyedTable nextSeq (Kv.remove pk kv)
 
 
-{-| The number of entries.
+{-| Returns the number of entries.
 -}
 tableSize : KeyedTable pk k v -> Int
 tableSize (KeyedTable _ kv) =
@@ -826,10 +841,9 @@ keyTop =
 
 {-| Returns the layout key of a type, as a `Hashed` value: the type with
 every arrow annotation replaced by `keyTop`, every `MVar _ CNumber` by `MInt`
-and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with the smart
+and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with the smart
 constructors. Two types have `==` layout keys exactly when `eqKeyLayout` holds
-between them. A type that is already its own key is returned as it is, which
-allocates nothing.
+between them. A type that is already its own key is not rebuilt.
 -}
 layoutKeyOf : MonoType -> Hashed MonoType
 layoutKeyOf t =
@@ -843,7 +857,7 @@ layoutKeyOf t =
 
 {-| Returns the spec key of a type, as a `Hashed` value: the type with every
 ⊤ given the provenance code of `keyTop`, every `MVar _ CNumber` replaced by
-`MInt` and every `MVar _ CEcoValue` given the id `firstMVarId`, rebuilt with
+`MInt` and every `MVar _ CEcoValue` given the id `boxedMVarId`, rebuilt with
 the smart constructors; `LVar` and `LSet` annotations are kept.
 
 A type with an `LPartial` arrow anywhere is its own key, unnormalized, because
@@ -875,11 +889,11 @@ normKey annoSensitive t =
                     KeyChanged MInt
 
                 CEcoValue ->
-                    if id == TypeIds.firstMVarId then
+                    if id == TypeIds.boxedMVarId then
                         KeySame
 
                     else
-                        KeyChanged (MVar TypeIds.firstMVarId CEcoValue)
+                        KeyChanged (MVar TypeIds.boxedMVarId CEcoValue)
 
         MList x ->
             case normKey annoSensitive (Hash.value x) of
@@ -1007,14 +1021,15 @@ normRank r =
             2
 
 
-{-| The highest of `acc` and the ranks of `results`.
+{-| Returns the highest of `acc` and the ranks of `results`.
 -}
 normRankList : List KeyNorm -> Int -> Int
 normRankList results acc =
     List.foldl (\r m -> max (normRank r) m) acc results
 
 
-{-| The `KeyNorm` of a node of rank `rank`, calling `rebuild` only for rank 1.
+{-| Returns the `KeyNorm` of a node of rank `rank`, calling `rebuild` only for
+rank 1.
 -}
 fromNormRank : Int -> (() -> MonoType) -> KeyNorm
 fromNormRank rank rebuild =
@@ -1028,8 +1043,8 @@ fromNormRank rank rebuild =
         KeyPartial
 
 
-{-| The key of child `x` given its `KeyNorm`: the changed type, or the child
-itself.
+{-| Returns the key of child `x` given its `KeyNorm`: the changed type, or the
+child itself.
 -}
 keyOr : Hashed MonoType -> KeyNorm -> MonoType
 keyOr x r =
@@ -1070,8 +1085,7 @@ layoutMapInsert key value (LayoutMap m) =
     LayoutMap (tableInsert (layoutKeyOf key) key value m)
 
 
-{-| Folds `step` over the entries of a layout-keyed map, in insertion order, a
-key removed and inserted again counting as new.
+{-| Folds `step` over the entries of a layout-keyed map, in insertion order.
 -}
 layoutMapFoldl : (MonoType -> v -> b -> b) -> b -> LayoutMap v -> b
 layoutMapFoldl step init (LayoutMap m) =
@@ -1085,15 +1099,14 @@ layoutMapMap f (LayoutMap m) =
     LayoutMap (tableMap f m)
 
 
-{-| Returns the values of a layout-keyed map, in insertion order, a key
-removed and inserted again counting as new.
+{-| Returns the values of a layout-keyed map, in insertion order.
 -}
 layoutMapValues : LayoutMap v -> List v
 layoutMapValues (LayoutMap m) =
     tableValues m
 
 
-{-| The number of entries of a layout-keyed map.
+{-| Returns the number of entries of a layout-keyed map.
 -}
 layoutMapSize : LayoutMap v -> Int
 layoutMapSize (LayoutMap m) =
@@ -1107,11 +1120,9 @@ layoutMapIsEmpty (LayoutMap m) =
     tableIsEmpty m
 
 
-{-| A set of types under the layout key: a `LayoutMap` with nothing stored.
-Membership costs a projection of the type to its layout key (`layoutKeyOf`,
-which allocates only for a type that is not its own key) and a `Kv` lookup,
-where a `Set String` of `toComparableLayoutType` keys builds the whole key
-string each time.
+{-| A set of types under the layout key: two types for which `eqKeyLayout` holds
+are one element. It is a name for a `LayoutMap` that stores nothing, not a new
+type.
 -}
 type alias LayoutSet =
     LayoutMap ()
@@ -1142,44 +1153,71 @@ layoutSetMember =
     layoutMapMember
 
 
-{-| The set of the types of a list.
+{-| Returns the set of the types of a list.
 -}
 layoutSetFromList : List MonoType -> LayoutSet
 layoutSetFromList ts =
     List.foldl layoutSetInsert layoutSetEmpty ts
 
 
-{-| The types of either set; the second set's types are added to the first.
+{-| Returns the set of the types in either set. The types of the second set that
+the first lacks are added to it.
 -}
 layoutSetUnion : LayoutSet -> LayoutSet -> LayoutSet
 layoutSetUnion a b =
     layoutMapFoldl (\t () acc -> layoutSetInsert t acc) a b
 
 
-{-| The number of types in the set.
+{-| Returns the number of types in the set.
 -}
 layoutSetSize : LayoutSet -> Int
 layoutSetSize =
     layoutMapSize
 
 
-{-| A table keyed by `SpecKey`. Two keys are the same entry when their globals are
-`==` and their types have the same spec key, so two arrows that differ only in
-their lambda sets give different entries. It is opaque, built and read with the
-`specKeyMap*` functions only. It is a `KeyedTable` keyed by the global paired
-with `specKeyOf` of the type, which is `==` exactly when the globals are `==`
-and `eqKeySpec` holds between the types.
+{-| A table keyed by `SpecKey`. Two keys are the same entry exactly when their
+globals are `==` and `eqKeySpec` holds between their types, so demands that
+differ only in their lambda sets can have different entries. It is built and read
+with the `specKeyMap*` functions.
+
+An entry keeps the `SpecKey` it was first stored under, and iteration follows
+the order in which keys were first inserted.
+
 -}
 type SpecKeyMap v
-    = SpecKeyMap (KeyedTable ( Global, Hashed MonoType ) SpecKey v)
+    = SpecKeyMap (KeyedTable ( Global, List (Hashed MonoType), Hashed MonoType ) SpecKey v)
 
 
 {-| Returns the projected key of a `SpecKey`: its global and the spec key of
-its type.
+its type, with the parts of an arrow between them.
 -}
-specKeyKey : SpecKey -> ( Global, Hashed MonoType )
+specKeyKey : SpecKey -> ( Global, List (Hashed MonoType), Hashed MonoType )
 specKeyKey (SpecKey global monoType) =
-    ( global, specKeyOf monoType )
+    let
+        key : Hashed MonoType
+        key =
+            specKeyOf monoType
+    in
+    ( global, arrowParts key, key )
+
+
+{-| Returns the result and arguments of an arrow, and nothing for any other type.
+
+A value's hash reads a bounded number of items, as the `Hash` module describes,
+and an arrow's lambda set comes before its arguments. So two function types
+whose outermost arrows have the same long set can have one hash, whatever their
+arguments. In a key that also holds the result and arguments themselves, those
+are hashed too.
+
+-}
+arrowParts : Hashed MonoType -> List (Hashed MonoType)
+arrowParts t =
+    case Hash.value t of
+        MFunction _ args ret ->
+            ret :: args
+
+        _ ->
+            []
 
 
 {-| An empty map keyed by `SpecKey`.
@@ -1212,10 +1250,6 @@ specKeyMapIsEmpty (SpecKeyMap m) =
 
 
 {-| Returns the entries of a map keyed by `SpecKey`, in insertion order.
-
-Test hook: no production code builds output from it.
-`MonoGraphIntegrity` checks the registry through it.
-
 -}
 specKeyMapToList : SpecKeyMap v -> List ( SpecKey, v )
 specKeyMapToList (SpecKeyMap m) =
@@ -1311,8 +1345,8 @@ The four forms say how much is known about the members of an arrow.
 
 `LTop` is ⊤: the set is not known, and any function may flow through the arrow.
 Its `Int` is a _provenance code_ (`tkPoison` and the constants after it) saying
-why. The code is for counting only: the spec key, `annoKeyEq`,
-`annoCovers` and `eqModuloTopLabel` all ignore it, though `==` does not.
+why, for reports. `annoCovers` and `eqModuloTopLabel` ignore the code, though
+`==` does not.
 
 `LVar` is a set variable: a set that has not been decided yet. Its number
 identifies the variable within the enclosing `MonoType`, so two arrows of one
@@ -1326,11 +1360,11 @@ kept in ascending order without duplicates.
 
 `LPartial` is a lower bound: these members can flow through the arrow, and so
 may others. `unionAnno` makes one where a complete set meets a set variable.
-No join (`unionAnno`, `joinAnnotations`) and no `enrichAnnotations` merge turns
-an `LPartial` back into an `LSet`; `overlayAnnotations` replaces it with
-whatever the source holds. `singletonHeadMember` never treats one as a single
-known function. The spec key treats `LPartial xs` as `LSet xs`;
-`annoKeyEq` does not (see `eqKeySpec`).
+Neither `unionAnno` nor `enrichAnnotations` turns an `LPartial` back into an
+`LSet`; `overlayAnnotations` replaces it with whatever the source holds.
+`singletonHeadMember` does not treat one as a single known function. The string
+form of the spec key and `specKeyType` treat `LPartial xs` as `LSet xs`;
+`eqKeySpec` and the spec-keyed maps do not.
 
 -}
 type LambdaSetAnno
@@ -1343,7 +1377,8 @@ type LambdaSetAnno
 {-| The ⊤ provenance code 0, labelled `poison`.
 
 Each `tk*` constant is one provenance code, and `topKindLabel` gives the label
-reports print for it. Where two ⊤s are joined, `unionAnno` keeps the lower
+reports print for it. The codes 1 and 4 to 9 have labels and `top*` constants
+but no `tk*` constant. Where two ⊤s are joined, `unionAnno` keeps the lower
 code, and `topOfKind` reads any code at or below 0 as this one.
 
 -}
@@ -1367,8 +1402,8 @@ tkEdge =
 
 
 {-| The ⊤ provenance code 10, labelled `legacy`. `normalizeTopLabels` gives every
-⊤ and every set variable this code, `headAnno` returns it for a type that is
-not a function, and `topOfKind` reads any code it does not know as this one.
+⊤ and every set variable this code, `headAnno` returns a ⊤ with it for a type
+that is not a function, and `topOfKind` reads any code above 20 as this one.
 -}
 tkLegacy : Int
 tkLegacy =
@@ -1450,15 +1485,16 @@ tkClassMisc =
     20
 
 
-{-| The ⊤ with provenance code `tkPoison`. Each `top*` constant is the ⊤ with the
-matching `tk*` code, built once so that writing a ⊤ need not build a new one.
+{-| The ⊤ with provenance code `tkPoison`. Each `top*` constant is the ⊤ with one
+provenance code, built once so that writing a ⊤ need not build a new one.
 -}
 topPoison : LambdaSetAnno
 topPoison =
     LTop 0
 
 
-{-| The ⊤ with provenance code `tkConflict`.
+{-| The ⊤ with provenance code 1, labelled `conflict`. `unionAnno` returns it for
+two different set variables.
 -}
 topConflict : LambdaSetAnno
 topConflict =
@@ -1479,42 +1515,42 @@ topEdge =
     LTop 3
 
 
-{-| The ⊤ with provenance code `tkAbi`.
+{-| The ⊤ with provenance code 4, labelled `abi`.
 -}
 topAbi : LambdaSetAnno
 topAbi =
     LTop 4
 
 
-{-| The ⊤ with provenance code `tkDeclZonk`.
+{-| The ⊤ with provenance code 5, labelled `declZonk`.
 -}
 topDeclZonk : LambdaSetAnno
 topDeclZonk =
     LTop 5
 
 
-{-| The ⊤ with provenance code `tkDeclStoreC`.
+{-| The ⊤ with provenance code 6, labelled `declStoreC`.
 -}
 topDeclStoreC : LambdaSetAnno
 topDeclStoreC =
     LTop 6
 
 
-{-| The ⊤ with provenance code `tkDeclStoreS`.
+{-| The ⊤ with provenance code 7, labelled `declStoreS`.
 -}
 topDeclStoreS : LambdaSetAnno
 topDeclStoreS =
     LTop 7
 
 
-{-| The ⊤ with provenance code `tkDeclOther`.
+{-| The ⊤ with provenance code 8, labelled `declOther`.
 -}
 topDeclOther : LambdaSetAnno
 topDeclOther =
     LTop 8
 
 
-{-| The ⊤ with provenance code `tkSynth`.
+{-| The ⊤ with provenance code 9, labelled `synth`.
 -}
 topSynth : LambdaSetAnno
 topSynth =
@@ -1750,8 +1786,7 @@ topKindLabel k =
 
 {-| Returns whether `monoType` has at most `limit` nodes, counting each type
 constructor once for every place it occurs, so a subtree that appears twice is
-counted twice. The count stops as soon as it passes `limit`, so a large type
-costs no more than `limit` steps.
+counted twice. Once the count passes `limit`, no further child is walked.
 
 A `limit` of 0 or less gives `False` for every type, even `MInt`. It is not a
 way of switching the check off.
@@ -1816,11 +1851,6 @@ function type its own annotation, then those in its argument types from left to
 right, then those in its result type; through list elements, tuple elements in
 order, record fields in ascending name order and custom-type arguments in order.
 Other types have no arrows. A type with no arrow gives the empty list.
-
-Two types give equal lists exactly when their arrows, met in this order, carry
-equal annotations, which is what a capture signature compares
-(`Compiler.Monomorphize.Solver.Engine.renderCaptureSig`).
-
 -}
 arrowAnnosInOrder : MonoType -> List LambdaSetAnno
 arrowAnnosInOrder monoType =
@@ -1901,7 +1931,7 @@ collectAnnoGo monoType acc =
 
 
 {-| Counts of a program's arrow annotations, by what they say about the lambda
-set: `k1` one-member `LSet`s, `kN` larger `LSet`s, `var` set variables, `top`
+set: `k1` one-member `LSet`s, `kN` the other `LSet`s, `var` set variables, `top`
 ⊤s and `part` `LPartial`s. It counts positions in types, one per arrow, not
 how often an annotation is read.
 
@@ -1920,10 +1950,10 @@ emptyAnnoCoverage =
 
 
 {-| Returns `structural` with each arrow's annotation merged with the annotation
-at the same position in `annoSource`, so that a set known on either side is
-kept. The structure comes from `structural`, and where the two types differ in
-shape (a different constructor, number of arguments, field names or custom
-type), that part of `structural` is kept as it is.
+at the same position in `annoSource`, so that a complete set known on either
+side keeps its members. The structure comes from `structural`, and where the two
+types differ in shape (a different constructor, number of arguments, field names
+or custom type), that part of `structural` is kept as it is.
 
 With `s` the annotation in `structural` and `a` the one in `annoSource`:
 
@@ -1937,54 +1967,27 @@ With `s` the annotation in `structural` and `a` the one in `annoSource`:
     LVar or ⊤,   LSet ys     -> LSet ys
     otherwise                -> s
 
-Unlike `unionAnno`, a ⊤ does not absorb a set here, and a set does not become
-an `LPartial` by meeting a set variable.
+Unlike `unionAnno`, a ⊤ does not absorb an `LSet` here, and an `LSet` does not
+become an `LPartial` by meeting a set variable.
 
 -}
 enrichAnnotations : MonoType -> MonoType -> MonoType
-enrichAnnotations =
-    enrichAnnotationsWith enrichAnno
-
-
-{-| Returns what `enrichAnnotations` returns, except that an `LVar` in `structural`
-is kept whatever `annoSource` holds there. Members are therefore written only
-onto an arrow that already had a set, an `LPartial` or ⊤, never onto an `LVar`.
--}
-enrichAnnotationsTopOnly : MonoType -> MonoType -> MonoType
-enrichAnnotationsTopOnly =
-    enrichAnnotationsWith
-        (\a b ->
-            case a of
-                LVar _ ->
-                    a
-
-                _ ->
-                    enrichAnno a b
-        )
-
-
-{-| Returns `structural` with each arrow's annotation replaced by `merge` of it and
-the annotation at the same position in `annoSource`, walking the two types
-together. Where their shapes differ, that part of `structural` is kept as it
-is.
--}
-enrichAnnotationsWith : (LambdaSetAnno -> LambdaSetAnno -> LambdaSetAnno) -> MonoType -> MonoType -> MonoType
-enrichAnnotationsWith merge structural annoSource =
+enrichAnnotations structural annoSource =
     case ( structural, annoSource ) of
         ( MFunction annoA argsA retA, MFunction annoB argsB retB ) ->
             if List.length argsA == List.length argsB then
-                mFunction (merge annoA annoB)
-                    (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
-                    (enrichAnnotationsWith merge (Hash.value retA) (Hash.value retB))
+                mFunction (enrichAnno annoA annoB)
+                    (List.map2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) argsA argsB)
+                    (enrichAnnotations (Hash.value retA) (Hash.value retB))
 
             else
                 structural
 
         ( MList xa, MList xb ) ->
-            mList (enrichAnnotationsWith merge (Hash.value xa) (Hash.value xb))
+            mList (enrichAnnotations (Hash.value xa) (Hash.value xb))
 
         ( MTuple xsa, MTuple xsb ) ->
-            case tupleMap2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) xsa xsb of
+            case tupleMap2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) xsa xsb of
                 Just xs ->
                     mTuple xs
 
@@ -1993,14 +1996,14 @@ enrichAnnotationsWith merge structural annoSource =
 
         ( MRecord fieldsA, MRecord fieldsB ) ->
             if sameFieldKeys fieldsA fieldsB then
-                mRecord (Dict.map (\k ta -> enrichAnnotationsWith merge (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get k fieldsB)))) fieldsA)
+                mRecord (Dict.map (\k ta -> enrichAnnotations (Hash.value ta) (Hash.value (Maybe.withDefault ta (Dict.get k fieldsB)))) fieldsA)
 
             else
                 structural
 
         ( MCustom homeA nameA argsA, MCustom homeB nameB argsB ) ->
             if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
-                mCustom homeA nameA (List.map2 (\a b -> enrichAnnotationsWith merge (Hash.value a) (Hash.value b)) argsA argsB)
+                mCustom homeA nameA (List.map2 (\a b -> enrichAnnotations (Hash.value a) (Hash.value b)) argsA argsB)
 
             else
                 structural
@@ -2049,42 +2052,6 @@ enrichAnno a b =
             a
 
 
-{-| Returns whether any arrow in the type carries an `LVar` or an `LPartial`: an
-annotation that leaves room for functions not yet recorded.
--}
-hasVarAnno : MonoType -> Bool
-hasVarAnno monoType =
-    case monoType of
-        MFunction anno args result ->
-            (case anno of
-                LVar _ ->
-                    True
-
-                LPartial _ ->
-                    True
-
-                _ ->
-                    False
-            )
-                || hasVarAnno (Hash.value result)
-                || List.any (\t -> hasVarAnno (Hash.value t)) args
-
-        MList inner ->
-            hasVarAnno (Hash.value inner)
-
-        MTuple elems ->
-            List.any (\t -> hasVarAnno (Hash.value t)) (tupleToList elems)
-
-        MRecord fields ->
-            Dict.foldl (\_ t a -> a || hasVarAnno (Hash.value t)) False fields
-
-        MCustom _ _ args ->
-            List.any (\t -> hasVarAnno (Hash.value t)) args
-
-        _ ->
-            False
-
-
 {-| Returns whether any arrow in the type carries ⊤.
 -}
 hasTopAnno : MonoType -> Bool
@@ -2116,11 +2083,11 @@ other annotation and all structure come from `joined`.
 The two types are walked together. Where they differ in constructor, the part
 of `joined` is kept, but custom types are not compared by name, so two
 different custom types have their arguments paired. Record fields missing from
-`stored` are kept. Lists of
-arguments, tuple elements and custom-type arguments are paired by position
-without comparing lengths, so where `stored` has fewer, the extra ones of
-`joined` are dropped from the result. Nothing here checks that a set in
-`stored` is right for `joined`; that is for the caller to know.
+`stored` are kept, and so is a tuple when `stored` has one of another size.
+Function arguments and custom-type arguments are paired by position without
+comparing lengths, so where `stored` has fewer, the extra ones of `joined` are
+dropped from the result. Nothing here checks that a set in `stored` is right for
+`joined`; that is for the caller to know.
 
 -}
 recoverStoredSets : MonoType -> MonoType -> ( MonoType, Int )
@@ -2351,14 +2318,9 @@ annoCoverage monoType acc =
 {-| Returns whether two types are `==` once every `LVar` and every ⊤ is taken to
 be the same annotation, whatever its number or provenance code.
 
-This is looser than the spec key, which tells `LVar` apart from ⊤ and one
-`LVar` from another, and it is meant for asking whether anything changed.
-`LSet` and `LPartial` annotations, and every leaf, still compare with `==`, so
-`MVar` ids count.
-
-`a == b` is tried first. The types are only rebuilt with `normalizeTopLabels`
-when one of them has an annotation it would change, as `hasUnknownAnno`
-reports.
+On annotations this is looser than the spec key, which tells `LVar` apart from ⊤
+and one `LVar` from another. `LSet` and `LPartial` annotations, and every leaf,
+still compare with `==`, so `MVar` ids count.
 
 -}
 eqModuloTopLabel : MonoType -> MonoType -> Bool
@@ -2450,13 +2412,13 @@ normalizeTopLabels monoType =
             monoType
 
 
-{-| Returns the type with every arrow's annotation replaced by `topWiden`, so that
-it keeps only its layout. Since the spec key treats every ⊤ alike, two types
-with the same layout key have the same spec key once widened.
+{-| Returns the type with every arrow's annotation replaced by `topWiden`. Since
+the spec key treats every ⊤ alike, two types with the same layout key have the
+same spec key once widened.
 
-`Compiler.IR.Mono.Intern.widenSets` computes the same type, and the two must change
-together: a type widened by one and looked up by the other would get a
-different key, with no error from the compiler.
+`Compiler.IR.Mono.Intern.widenSets` computes the same type while interning it,
+and the two must change together: otherwise a type widened by one could miss the
+entry of the same type widened by the other, with no error from the compiler.
 
 -}
 widenSets : MonoType -> MonoType
@@ -2482,7 +2444,7 @@ widenSets monoType =
 
 
 {-| Returns whether two types are the same apart from the annotations on their
-arrows. It walks both and stops at the first difference, building nothing.
+arrows.
 
 It is finer than `eqKeyLayout`: leaves are compared with `==`, so `MVar` ids
 count, and `MVar _ CNumber` differs from `MInt`.
@@ -2595,20 +2557,24 @@ headAnno monoType =
             topLegacy
 
 
-{-| Returns `joinAnnotations a b`, paired with whether it differs from `a`. When
-the flag is `False` the type returned is `==` to `a`, and when it is `True` only
-the parts that changed are rebuilt.
+{-| Returns the join of `a` and `b`, which is `a` with each arrow's annotation
+joined by `unionAnno` with the one at the same position in `b`, paired with
+whether the result differs from `a`. When the flag is `False` the type returned
+is `==` to `a`.
+
+Only annotations are joined; the structure and the leaves are `a`'s. Where the
+two types differ in shape (a different constructor, number of arguments, field
+names or custom type), there is no arrow of `b` to join with, so every arrow in
+that part of `a` becomes ⊤, as `widenSets` makes it.
 
 The flag has to be exact. One that is falsely `False` keeps an annotation
 narrower than the join, so code can rely on a set that is missing members; one
 that is falsely `True` reports a change that did not happen, so a loop that
-repeats until nothing changes may never stop. It depends on
-`annoCovers annoA annoB` deciding `unionAnno annoA annoB == annoA`, and on the
-widening fallback comparing its result with `a`.
+repeats until nothing changes may never stop.
 
-There is one difference from `joinAnnotations`. Where a ⊤ in `a` meets a ⊤
-with a lower provenance code in `b`, `a`'s ⊤ is kept and no change reported,
-where `joinAnnotations` takes the lower code.
+One case differs from `unionAnno`. Where a ⊤ in `a` meets a ⊤ with a lower
+provenance code in `b`, `a`'s ⊤ is kept and no change is reported, where
+`unionAnno` takes the lower code.
 
 -}
 joinAnnotationsChanged : MonoType -> MonoType -> ( Bool, MonoType )
@@ -2691,6 +2657,111 @@ joinAnnotationsChanged a b =
 
                 else
                     joinWidened a
+
+
+{-| Returns `a` with each `MVar _ CNumber` replaced by `MInt` where `b` has
+`MInt` at the same position, paired with whether anything changed.
+
+The spec key treats `MVar _ CNumber` as `MInt`, so one spec can serve a demand
+with an open number and a demand with `Int` at the same position. This join
+prefers `Int`, whichever of the two has it. Everything else, annotations
+included, is `a`'s. The two types are meant to have the same key; where their
+shapes differ, that part of `a` is kept.
+
+-}
+joinNumbersChanged : MonoType -> MonoType -> ( Bool, MonoType )
+joinNumbersChanged a b =
+    case ( a, b ) of
+        ( MVar _ CNumber, MInt ) ->
+            ( True, MInt )
+
+        ( MFunction annoA argsA retA, MFunction _ argsB retB ) ->
+            if List.length argsA == List.length argsB then
+                case ( joinNumbersList argsA argsB, joinNumbersChanged (Hash.value retA) (Hash.value retB) ) of
+                    ( ( False, _ ), ( False, _ ) ) ->
+                        ( False, a )
+
+                    ( ( _, args ), ( _, ret ) ) ->
+                        ( True, mFunction annoA (List.map Hash.value args) ret )
+
+            else
+                ( False, a )
+
+        ( MList xa, MList xb ) ->
+            case joinNumbersChanged (Hash.value xa) (Hash.value xb) of
+                ( True, x ) ->
+                    ( True, mList x )
+
+                ( False, _ ) ->
+                    ( False, a )
+
+        ( MTuple xsa, MTuple xsb ) ->
+            case tupleMap2 (\x y -> joinNumbersChanged (Hash.value x) (Hash.value y)) xsa xsb of
+                Just results ->
+                    if List.any Tuple.first (tupleToList results) then
+                        ( True, mTuple (tupleMap Tuple.second results) )
+
+                    else
+                        ( False, a )
+
+                Nothing ->
+                    ( False, a )
+
+        ( MRecord fieldsA, MRecord fieldsB ) ->
+            let
+                step key ta ( changed, acc ) =
+                    case Dict.get key fieldsB of
+                        Just tb ->
+                            case joinNumbersChanged (Hash.value ta) (Hash.value tb) of
+                                ( True, t ) ->
+                                    ( True, Dict.insert key (hashChild t) acc )
+
+                                ( False, _ ) ->
+                                    ( changed, acc )
+
+                        Nothing ->
+                            ( changed, acc )
+            in
+            case Dict.foldl step ( False, fieldsA ) fieldsA of
+                ( True, fields ) ->
+                    ( True, mRecord (Dict.map (\_ t -> Hash.value t) fields) )
+
+                ( False, _ ) ->
+                    ( False, a )
+
+        ( MCustom homeA nameA argsA, MCustom homeB nameB argsB ) ->
+            if homeA == homeB && nameA == nameB && List.length argsA == List.length argsB then
+                case joinNumbersList argsA argsB of
+                    ( True, args ) ->
+                        ( True, mCustom homeA nameA (List.map Hash.value args) )
+
+                    ( False, _ ) ->
+                        ( False, a )
+
+            else
+                ( False, a )
+
+        _ ->
+            ( False, a )
+
+
+{-| Returns the pointwise `joinNumbersChanged` of two lists, paired with whether
+any element changed. The lists must have the same length; the extra elements of a
+longer one are dropped.
+-}
+joinNumbersList : List (Hashed MonoType) -> List (Hashed MonoType) -> ( Bool, List (Hashed MonoType) )
+joinNumbersList xs ys =
+    List.foldr
+        (\( x, y ) ( changed, acc ) ->
+            case joinNumbersChanged (Hash.value x) (Hash.value y) of
+                ( True, t ) ->
+                    ( True, hashChild t :: acc )
+
+                ( False, _ ) ->
+                    ( changed, x :: acc )
+        )
+        ( False, [] )
+        (List.map2 Tuple.pair xs ys)
 
 
 {-| Returns `widenSets a`, paired with whether it differs from `a` under `==`.
@@ -2776,10 +2847,11 @@ joinFieldsChanged fieldsA fieldsB =
 `unionAnno a b == a`, without building the join. `LSet xs` and `LPartial xs`
 cover a set of members only when they hold all of them.
 
-It must agree with `unionAnno`, because `joinAnnotationsChanged` reports a
-change exactly when this returns `False`. It does in every case but one: any ⊤
-covers any other ⊤ here, but `unionAnno` keeps the lower provenance code, so
-`unionAnno (LTop 5) (LTop 1)` is `LTop 1`, not `a`.
+It must agree with `unionAnno`, because `joinAnnotationsChanged` keeps an
+arrow's annotation when this returns `True` and reports a change when it returns
+`False`. It does agree except on provenance codes: any ⊤ covers any other ⊤ here,
+but `unionAnno` keeps the lower code, so `unionAnno (LTop 5) (LTop 1)` is
+`LTop 1`, not `a`.
 
 -}
 annoCovers : LambdaSetAnno -> LambdaSetAnno -> Bool
@@ -2855,8 +2927,7 @@ sameFieldKeys a b =
 
 {-| Returns `overlayAnnotations structural annoSource`, paired with whether it
 differs from `structural`. When the flag is `False` the type returned is
-`structural` itself, and when it is `True` only the parts that changed are
-rebuilt.
+`structural` itself.
 -}
 overlayAnnotationsChanged : MonoType -> MonoType -> ( Bool, MonoType )
 overlayAnnotationsChanged structural annoSource =
@@ -3020,13 +3091,12 @@ singletonHeadMember monoType =
 
 
 {-| Returns the join of two annotations: one that admits every function `a` or `b`
-admits. It is what one specialization commits to when it has to serve uses
-whose annotations differ.
+admits.
 
     ⊤ p,      ⊤ q       -> ⊤ with the lower of p and q
     ⊤,        anything  -> that ⊤
     LVar i,   LVar i    -> LVar i
-    LVar i,   LVar j    -> topConflict
+    LVar i,   LVar j    -> ⊤ with code 1, `conflict`
     LVar,     LSet ys   -> LPartial ys
     LPartial, anything but ⊤
                         -> LPartial of the members either names
@@ -3172,7 +3242,7 @@ anyResidualNumber isNumber xs =
 `resolveNumberType`, so a child with nothing to replace is kept as it is.
 
 It is called only on a type that `typeHasResidualNumber` accepts, so a variable
-here is a residual number variable, and a leaf type never reaches it.
+here is a residual number variable.
 
 -}
 resolveNumberTypeRebuild : (MVarId -> Bool) -> MonoType -> MonoType
@@ -3275,7 +3345,8 @@ type Global
     | Accessor Name
 
 
-{-| What a specialization is filed under: a global and the type it is used at.
+{-| What a specialization is filed under: a global and a type. The type recorded
+for it in the registry's `reverseMapping` can differ from this one.
 
 In a `SpecKeyMap`, two keys are the same specialization when their globals are
 `==` and their types have the same spec key, which is coarser than `==` on the
@@ -3302,11 +3373,27 @@ type alias SpecId =
 `nextId` is the SpecId the next new specialization will get. `mapping` finds a
 specialization's SpecId from its `SpecKey`. `reverseMapping` holds, at each
 SpecId's index, the global and type recorded for that specialization, or
-`Nothing`. `countByGlobal` counts the specializations created for each global;
-it is only read and updated per global, never listed.
+`Nothing` for one that has been pruned. `countByGlobal` counts the
+specializations created for each global.
 
-`mapping` and `countByGlobal` may be empty in a finished graph, where only
-`reverseMapping` is kept (`clearLssTables` empties them too).
+`mapping` and `countByGlobal` serve the monomorphizer. The graph it returns has
+them empty, so a later pass finds a specialization through `reverseMapping`.
+
+`symbols` holds, at each SpecId's index, the symbol the specialization is
+emitted under, or `""` when it has none; `Compiler.IR.Mono.StableNames.symbolOf`
+then gives a name made from the SpecId. It may be shorter than
+`reverseMapping`: a missing index is the same as `""`.
+
+`lambdaPlaces` gives each source lambda, by its number, the name that says where it
+is in the source (`Compiler.IR.Typed.FreeLocals.lambdaHolders`). The symbols of
+closures are made from it.
+
+`unitModules` has the specializations whose code belongs to another module than that
+of their global, each with that module: one made for a function of the module, such as
+`List.map` for a lambda (`Compiler.Monomorphize.Solver.MemberNames`).
+
+`lambdaPlaces` and `unitModules` are filled when the specializations get their
+symbols, and are empty before.
 
 -}
 type alias SpecializationRegistry =
@@ -3314,6 +3401,9 @@ type alias SpecializationRegistry =
     , mapping : SpecKeyMap SpecId
     , reverseMapping : Array (Maybe ( Global, MonoType ))
     , countByGlobal : Kv Global Int
+    , symbols : Array String
+    , lambdaPlaces : Dict Int String
+    , unitModules : Dict SpecId ModuleName.Canonical
     }
 
 
@@ -3326,6 +3416,10 @@ type alias SpecializationRegistry =
 {-| One constructor of a custom type as code generation needs it: its name, its
 tag, and the types of its fields in order. It says nothing about layout, which
 code generation works out from it.
+
+`tag` is the tag `Compiler.IR.Runtime.CtorTag.effective` gives the constructor,
+which is not its declaration index for every constructor.
+
 -}
 type alias CtorShape =
     { name : Name
@@ -3343,23 +3437,35 @@ type alias CtorShape =
 {-| The whole monomorphized program.
 
 `nodes` holds each specialization's code at its SpecId's index, or `Nothing`
-where there is none. `main` is the program's `main`, and
+where there is none, as for a pruned one. `main` is the program's `main`, and
 `flagsDecoder` the specialization of its flags init, if it has one: the
-`() -> Environment` function the runtime calls to make the flags of an
-eco/system program (PORT_007). `flagsType` is the type of the flags a host
-gives the program, before any representation pass ran, and `Nothing` when it
-takes none: when `main` is not a `Program`, and for an eco/system program.
-`ctorShapes` gives, for each custom type, the shapes of its constructors.
-`nextLambdaIndex` is the number the next closure made will get.
+`() -> Environment` function that makes the flags of an eco/system program.
+`flagsType` is the type of the flags a host gives the program, before any
+representation pass ran, and `Nothing` when it takes none: when `main` is not a
+`Program`, and for an eco/system program. `ctorShapes` gives the shapes of a
+custom type's constructors, by type. `nextLambdaIndex` is the number the next
+closure made will get.
 
 `callEdges`, `specHasEffects` and `specValueUsed` are derived from the nodes
 when the graph is built, and not every later pass keeps them up to date; a
-pass may empty them. `callEdges` holds, at each SpecId's index, the SpecIds its
-node refers to.
+pass may empty them. `callEdges` holds, at each SpecId's index, SpecIds its node
+refers to: all of them at first, and after `Compiler.Monomorphize.Prune.pruneAfterInline`
+only those in the same strongly connected component.
 
-`lssMemberOrigins`, `lssMemberKinds` and `lssBlockedMembers` are tables about
-lambda-set members. They are empty when the program was monomorphized by the
-substitution engine.
+`lssMemberOrigins`, `lssMemberKinds`, `lssBlockedMembers` and
+`lssMemberHashes` are tables about lambda-set members, by member. The
+substitution engine leaves the first three empty. `lssMemberHashes` holds a
+hash of each member's stable key, filled only with `names.stable` on.
+`listCallbacks` is keyed by the SpecId of a `List` function that code generation
+compiles to a template op, and names the code its function parameter can only
+be; ABI cloning fills it in. `memberHomes` gives, for a member that is a
+closure, the one specialization whose copy of it a call may name; the inlining step fills
+it in, before it copies anything, and a member that is not in it has none (see
+`Compiler.MonoOpt.LambdaHome`).
+
+`lambdaFacts` is what the monomorphizer says about the lambdas for that step.
+
+`nameCensus` holds counters for the `--stats` report.
 
 -}
 type MonoGraph
@@ -3372,32 +3478,97 @@ type MonoGraph
         , callEdges : Array (Maybe (List Int))
         , specHasEffects : BitSet -- SpecIds whose node refers to a Debug kernel function
         , specValueUsed : BitSet -- SpecIds some node refers to, and main's
-        , ports : List PortRegistration
+        , ports : List PortRegistration -- by key with the solver engine
         , flagsDecoder : Maybe SpecId
-        , flagsType : Maybe MonoType -- the host flags' type (PORT_007), Nothing without host flags
+        , flagsType : Maybe MonoType
         , lssMemberOrigins : Dict Int MemberOrigin -- for members that are not lambdas
-        , lssMemberKinds : Dict Int String -- member id to its interned key, for reports
+        , lssMemberKinds : Dict Int String -- each member's key as text; empty without `lss.report`
         , lssBlockedMembers : Dict Int () -- members ABI cloning must not stamp
-        , listCallbacks : Dict Int CallbackStamp -- the callback a List template spec's function parameter can only be (AbiCloning)
-        , repr : ReprInfo -- what the representation passes changed (plans/constructor-representation-levels.md)
+        , lssMemberHashes : Dict Int Int
+        , nameCensus : Dict String Int
+        , listCallbacks : Dict Int CallbackStamp
+        , memberHomes : Dict Int SpecId
+        , lambdaFacts : LambdaFacts
+        , repr : ReprInfo -- what the representation passes changed
         }
 
 
-{-| What the representation passes of plans/constructor-representation-levels.md
-changed in a graph, for the code generator and the type table.
+{-| What only the monomorphizer knows of the lambdas and that tells whether a lambda can be in
+several specializations: what its member's key says, and what the declared types say.
 
-`printShapes` is the graph's `ctorShapes` from before `EraseWrappers`, and
-`erasedKeys` every custom type it erased, by its type from before erasure: the
-type table describes those as wrappers (MONO_031), so that `Debug.toString`
-still prints the constructor. `nullable` holds every `Maybe`-shaped type
-`NullableMaybe` represents as its payload, with its constructor names
-(MONO_033, REP_CONSTANT_003). `kernelVisible` lists the kernel-visible type
-constructors (MONO_032), by home and name, for the constructor census, and
-`tagCensus` the F1 tagged-word form of each constructor of every
-multi-constructor type (`Compiler.MonoOpt.TaggedUnions.censusLabels`); both are
-filled only when the census is on. `tagged` holds every tagged union
-(`Compiler.MonoOpt.TaggedUnions`) with the form of each constructor, by name.
-All are empty while the passes are off.
+`signatures` holds every lambda member that is not the root lambda of a definition, with the names
+of the captured values whose lambda sets its key has (invariant LSS_042). A captured value whose type
+has a function in it can be missing there. `homeTypes` holds the specializations whose type a user
+can choose lambda sets in. The type of any other specialization is all there is to know about it.
+`complete` holds the lambda members whose key says all that the code of the lambda depends on. It is
+filled in after monomorphization, before the representation passes
+(`Compiler.Monomorphize.LambdaFacts.markComplete`). `unitModules` holds the module that a
+specialization made for the lambda alone belongs to, where that is not the module the lambda is in
+(as `SpecializationRegistry.unitModules` does for the others). The substitution engine leaves all
+four empty.
+
+-}
+type alias LambdaFacts =
+    { signatures : Dict Int (List Name)
+    , homeTypes : Dict SpecId HomeType
+    , complete : Set Int
+    , unitModules : Dict Int ModuleName.Canonical
+    }
+
+
+{-| The type of a specialization in which there are lambda sets that a user of it can choose.
+
+It is `Parts` with the type's parameters, those of every stage, and then the final result; or
+`Unfixed` when lambda members cannot tell what its sets are: a set is on an arrow that is in no
+part, is a set variable, or has a lambda in it of which a key gives only the family.
+
+-}
+type HomeType
+    = Parts (List TypePart)
+    | Unfixed
+
+
+{-| A parameter or the final result of a specialization: whether a function is in its type, whether
+one is in its declared type, and the type variables of the declared type. Where the declared type is
+not known, `declaredArrow` is `True`.
+-}
+type alias TypePart =
+    { arrow : Bool
+    , declaredArrow : Bool
+    , vars : Set Int
+    }
+
+
+{-| The facts of a graph without lambda members.
+-}
+noLambdaFacts : LambdaFacts
+noLambdaFacts =
+    { signatures = Dict.empty
+    , homeTypes = Dict.empty
+    , complete = Set.empty
+    , unitModules = Dict.empty
+    }
+
+
+{-| What the representation passes chose for the custom types of a graph, for the
+code generator and the type table. A type in none of its tables has the ordinary
+representation. A pass that is off leaves its own tables empty.
+
+`Compiler.MonoOpt.EraseWrappers` replaces a type that only wraps another by the
+type it wraps. `erasedKeys` holds each type it erased, as it was before erasure,
+and `printShapes` the entries of the graph's `ctorShapes` that erasure changed, as they
+were before it, so that the type table can still describe the wrappers and
+`Debug.toString` print them. A type it does not have is described from `ctorShapes`.
+
+`nullable` holds each type `Compiler.MonoOpt.NullableMaybe` represents as its
+payload or a null word, and `tagged` each type
+`Compiler.MonoOpt.TaggedUnions` represents by tagged words, with the form of
+each constructor, by name.
+
+`kernelVisible` and `tagCensus` are for the constructor census only, and are
+empty when it is off. `kernelVisible` lists the home and name of each type whose
+representation kernel code may depend on, and `tagCensus` a label for each
+constructor, as `Compiler.MonoOpt.TaggedUnions.censusLabels` gives it.
 
 -}
 type alias ReprInfo =
@@ -3410,12 +3581,20 @@ type alias ReprInfo =
     }
 
 
-{-| How a constructor of a tagged union is represented
-(plans/constructor-representation-followups.md F1, MONO_035, HEAP_086): every
-word of the type carries the constructor's declaration index in bits 43-52.
-`TagNullary` is the constructor's null-cons word, which holds its index already;
-`TagBare` is its one boxed field's word, tagged (`eco.tag_word`), with no heap
-object; `TagBoxed` is a heap `Custom` as usual, its pointer tagged.
+{-| How one constructor of a tagged union is represented. A _tagged union_ is a
+custom type each of whose words carries the constructor's declaration index, in
+bits 43 to 52, so that a test need not read the heap.
+
+`TagNullary` is a constructor without fields, held as its null-cons word: a
+constant that contains the index already.
+
+`TagBare` is a constructor whose one field is a boxed value. The value is that
+field's own word with the index added, and no object is allocated for the
+constructor.
+
+`TagBoxed` is a constructor held as an ordinary heap object, with the index
+added to the pointer.
+
 -}
 type TagForm
     = TagNullary
@@ -3423,23 +3602,30 @@ type TagForm
     | TagBoxed
 
 
-{-| How a nullable type is represented: its value with no fields (`nullCtor`)
-is the constant word `nullWord`, and its value with one field (`valueCtor`) is
-the field itself. A value is the null constructor exactly when it is that word
-(`eco.is_word`).
+{-| How a nullable type, one with a constructor without fields and a constructor
+with one, is represented: `nullCtor` is the constant word `nullWord`, and
+`valueCtor` is its field itself. A value is the null constructor exactly when it
+is that word, so `nullWord` is one that no value of the field's type can be.
+`nullFirst` says that `nullCtor` is declared before `valueCtor`, which the word
+does not tell.
 -}
 type alias NullableInfo =
     { nullCtor : Name
     , valueCtor : Name
     , nullWord : NullWord
+    , nullFirst : Bool
     }
 
 
-{-| The null word of a nullable type (plans/constructor-representation-followups.md
-F2, HEAP_085): `(index << 43) | 0b1_00 | constant`, where `constant` is 3 for a
-null-cons word (`nullCons`, `index` the nullary constructor's declaration
-index) and 2 otherwise: the Empty constant at `index` 0, and the spare word of
-level `index` above it.
+{-| The constant word that stands for the null constructor of a nullable type.
+Its bits are `(index << 43) | 4 | constant`.
+
+With `nullCons` set, `constant` is 3 and the word is the null-cons word of the
+nullary constructor, whose tag is `index`. Otherwise `constant` is 2. The word is
+then the Empty constant when `index` is 0, and a _spare word_ of level `index`
+when it is higher. A spare word means nothing outside nullable types.
+`Compiler.MonoOpt.NullableMaybe` chooses only spare words of the highest levels.
+
 -}
 type alias NullWord =
     { nullCons : Bool
@@ -3447,19 +3633,28 @@ type alias NullWord =
     }
 
 
-{-| The Empty constant as a null word: `Maybe`'s `Nothing` when its payload can
-never be Empty.
+{-| The Empty constant as a null word.
 -}
 emptyNullWord : NullWord
 emptyNullWord =
     { nullCons = False, index = 0 }
 
 
-{-| The largest `NullWord.index`: the 10 bits of `HPointer.null_cons_idx`.
+{-| The largest `NullWord.index` a word can hold, in the 10 bits it has for one.
 -}
 nullWordMaxIndex : Int
 nullWordMaxIndex =
     1023
+
+
+{-| How many nullable types, less one, can be nested in one another, each the
+field of the next. The null words take the levels from
+`nullWordMaxIndex - nullMaxDepth` up, and a tagged union can number its
+constructors with the indices below that.
+-}
+nullMaxDepth : Int
+nullMaxDepth =
+    255
 
 
 {-| A `ReprInfo` with nothing in it.
@@ -3476,8 +3671,8 @@ emptyReprInfo =
 
 
 {-| Returns the graph with these tables emptied, to free memory:
-`lssMemberKinds`, `lssBlockedMembers`, the registry's `mapping` and
-`countByGlobal`, and the `specHasEffects` and `specValueUsed` sets.
+`lssMemberKinds`, `lssBlockedMembers`, `lssMemberHashes`, `lambdaFacts`, the registry's `mapping`
+and `countByGlobal`, and the `specHasEffects` and `specValueUsed` sets.
 `lssMemberOrigins` is emptied too, unless `keepOrigins` is set.
 
 Whether a table is still needed is for the caller to know; this only empties
@@ -3494,6 +3689,8 @@ clearLssTables { keepOrigins } (MonoGraph record) =
         { record
             | lssMemberKinds = Dict.empty
             , lssBlockedMembers = Dict.empty
+            , lssMemberHashes = Dict.empty
+            , lambdaFacts = noLambdaFacts
             , lssMemberOrigins =
                 if keepOrigins then
                     record.lssMemberOrigins
@@ -3509,15 +3706,19 @@ clearLssTables { keepOrigins } (MonoGraph record) =
 {-| What a lambda-set member stands for when it is not a lambda.
 
 `OriginGlobal` is a top-level definition used as a function value, and
-`OriginCtor` a constructor used as one, each by its home module and name.
+`OriginCtor` a constructor used as one, each by its home module and name. A
+constructor of an erased wrapper type is an `OriginGlobal`, since it has become
+an ordinary function.
+
 `OriginKernel` is a kernel function, by its prefix (`Elm` or `Eco`), home and
 name. `OriginAccessor` is the accessor function for the named record field.
 
 `OriginPap` is a partial application of a global, by its home module and name,
-with the number of arguments already supplied. It names the partial application so that it can be counted
-and so that a call through it can read the supplied arguments back out of the
-closure. It must not be turned into a direct call of the global's
-specialization, which would lose those arguments.
+with the number of arguments already supplied. A call through one must not be
+turned into a direct call of the global's specialization with the call's own
+arguments, which would lose those already supplied: they have to be read back out
+of the closure. The flag tells whether the global's declared type fixes the types
+of the supplied arguments (`Compiler.Monomorphize.FixedPrefix.isFixed`).
 
 -}
 type MemberOrigin
@@ -3525,17 +3726,16 @@ type MemberOrigin
     | OriginKernel Name Name Name
     | OriginCtor ModuleName.Canonical Name
     | OriginAccessor Name
-    | OriginPap ModuleName.Canonical Name Int
+    | OriginPap ModuleName.Canonical Name Int Bool
 
 
 {-| A port the program uses, found during monomorphization.
 
-`name` is the port's name, which is unique within a program. `key` is the
-`toComparableGlobal` of the port's global, so that a port used at several types
-is registered once. `payloadType` is the type of the values the port carries
-(`portPayloadType`), as monomorphization found it, before any representation
-pass ran: the runtime knows the port by this type's `eco.type_table` entry, and
-builds and reads its values by it (PORT_002, PORT_008).
+`key` is the `toComparableGlobal` of the port's global, so that a port used in
+several specializations is registered once. `payloadType` is the type of the
+values the port carries (`portPayloadType`), as monomorphization found it, before
+any representation pass ran. The port is registered with the runtime by this
+type's entry in the type table, which says how its values are built and read.
 
 -}
 type alias PortRegistration =
@@ -3549,7 +3749,7 @@ type alias PortRegistration =
 {-| Returns the payload type of a port whose parameter type is `paramType`: for
 an outgoing port (`incoming` False) the parameter itself, and for an incoming
 port the first argument of the tagger it takes. An incoming port whose
-parameter is not a function, which the type checker rules out, has the
+parameter is not a function, which canonicalization rules out, has the
 parameter as its payload.
 -}
 portPayloadType : Bool -> MonoType -> MonoType
@@ -3566,15 +3766,14 @@ portPayloadType incoming paramType =
         paramType
 
 
-{-| The type of the value parameter of `Elm_Kernel_Platform_leaf` in a port's
-leaf wrapper: a boxed type variable, whatever the port carries. The leaf holds
-the payload of an outgoing port, or the tagger of an incoming one, as a boxed
-value, so an `Int` payload is boxed at the call rather than passed as an `i64`
-to a kernel that takes two boxed values (PORT\_002).
+{-| The type a port's code gives the value it passes to the kernel function
+`Platform.leaf`: a boxed type variable, whatever the port carries. The value is
+the payload of an outgoing port, or the tagger of an incoming one, and an `Int`
+payload is therefore boxed at the call.
 -}
 portLeafValueType : MonoType
 portLeafValueType =
-    MVar TypeIds.firstMVarId CEcoValue
+    MVar TypeIds.boxedMVarId CEcoValue
 
 
 {-| Returns the flags type of a `main` of type `mainType` when that is a
@@ -3594,9 +3793,9 @@ programFlagsType mainType =
             Nothing
 
 
-{-| The program's `main`. `StaticMain` holds the SpecId of its specialization. A
-flags init, when there is one, is not part of this: it is `MonoGraph`'s
-`flagsDecoder`.
+{-| The program's `main`. `StaticMain` holds the SpecId of its specialization,
+whether or not `main` is a `Program`. A flags init, when there is one, is not
+part of this: it is `MonoGraph`'s `flagsDecoder`.
 -}
 type MainInfo
     = StaticMain SpecId
@@ -3613,24 +3812,26 @@ SpecId. Each kind carries a type last, which `nodeType` reads. For
 `MonoCtor` it is the constructed custom type, not the constructor's function
 type.
 
-`MonoDefine` is a value or function given by an expression.
+`MonoDefine` is a value or function given by an expression. A function's
+expression is usually a `MonoClosure`.
 
 `MonoTailFunc` is a function with named, typed parameters and a body. Its type
 is the type of the whole function, not of its result. A tail-recursive
-definition becomes one, and so does a record accessor used as a function.
+definition becomes one, and so does a record accessor that is a specialization
+of its own.
 
-`MonoCtor` is a constructor, with its home module and its shape (which holds
-its name). `MonoEnum` is a constructor with no fields, with its home module, its
-name and its tag.
+`MonoCtor` is a constructor, with its home module and its shape (which holds its
+name). It can have no fields, as `Nothing` has none. `MonoEnum` is a constructor
+of a type in which no constructor has fields, with its home module, its name and
+its tag, as `CtorShape` has it.
 
-`MonoExtern` is a definition whose code is not in the graph, such as a kernel
-function.
+`MonoExtern` is a global whose code is not in the graph.
 
-`MonoManagerLeaf` is a leaf of an effect manager, with the manager's home
-module.
+`MonoManagerLeaf` is the function of an effect module that makes a command or
+subscription, with that module's name.
 
-`MonoPortIncoming` and `MonoPortOutgoing` are ports, each with the expression
-that implements it.
+`MonoPortIncoming` and `MonoPortOutgoing` are ports, each with the function that
+implements it.
 
 -}
 type MonoNode
@@ -3698,8 +3899,10 @@ function, named, which pairs each argument with the parameter it is passed to;
 it has no `CallInfo`.
 
 `MonoIf` holds its conditions with their branches, then the final `else`
-branch. `MonoLet` binds a local definition around its body, and `MonoDestruct`
-binds one part of a value, as `MonoDestructor` describes, around its body.
+branch. `MonoLet` binds a local definition around its body. Mutually recursive
+definitions are a chain of directly nested `MonoLet`s, in which an earlier one
+may refer to a later one. `MonoDestruct` binds one part of a value, as
+`MonoDestructor` describes, around its body.
 
 `MonoCase` is a `case`. Its first `Name` is a label for the case and its second
 is the variable being matched, which the decision-tree paths start from. The
@@ -3749,15 +3952,17 @@ type Literal
 
 {-| What a closure carries besides its body.
 
-`lambdaId` identifies this closure. `srcLambda` is the lambda in the source it
-was made from, and several closures may share one when code has been copied.
+`lambdaId` identifies this closure. `srcLambda` is the lambda of the typed
+optimized graph it was made from, when known; several closures may share one.
 `lssMember` is the member that stands for this closure in lambda sets, or
-`Nothing` when it has none. `captures` are the values the closure captures, each
-with the name it is known by inside the body and a flag that code generation
-reads as whether the capture is stored unboxed.
+`Nothing` when it has none, as for a wrapper the compiler made. `captures` are
+the values the closure captures, each with the name it is known by inside the
+body. The flag beside each does not say whether the capture is stored unboxed:
+code generation decides that from the capture's type.
 
-`closureKind` and `captureAbi` describe how the closure is called, for ABI
-cloning; each is `Nothing` when that is not known.
+`closureKind` and `captureAbi` have the meaning they have in `CallInfo`, where
+ABI cloning records what it finds. Here they are `Nothing` when nothing is
+known.
 
 -}
 type alias ClosureInfo =
@@ -3817,9 +4022,9 @@ step in.
 `MonoRoot` is the variable, with its type. Every other step reads into the
 value its inner path yields and carries the type of what it reads out, so
 `getMonoPathType` reads the type of a whole path off its outermost step.
-`MonoIndex` reads the field at a position of a container of the given kind,
-`MonoField` reads a record field by name, and `MonoUnbox` reads the one value
-a wrapper holds.
+`MonoIndex` reads the field at a position of a container of the given kind; of a
+list, position 0 is the head and any other the tail. `MonoField` reads a record
+field by name, and `MonoUnbox` reads the one value a wrapper holds.
 
 -}
 type MonoPath
@@ -3889,6 +4094,78 @@ monoTypeToDebugString monoType =
 
         MVar mvarId _ ->
             "MVar#" ++ String.fromInt (Id.toComparable mvarId)
+
+
+{-| Returns a type as Elm source would write it, for a message to the user. A custom type has its
+module's name before it, and an unknown type is a variable with its number, as `a12`. Lambda sets are
+left out, so two types that differ only in those give the same text.
+-}
+monoTypeToElm : MonoType -> String
+monoTypeToElm monoType =
+    let
+        part : Hashed MonoType -> String
+        part =
+            Hash.value >> monoTypeToElm
+
+        -- A part that needs parentheses after a type's name.
+        argument : Hashed MonoType -> String
+        argument t =
+            case Hash.value t of
+                MList _ ->
+                    "(" ++ part t ++ ")"
+
+                MCustom _ _ (_ :: _) ->
+                    "(" ++ part t ++ ")"
+
+                _ ->
+                    parameter t
+
+        -- A part that needs parentheses before an arrow.
+        parameter : Hashed MonoType -> String
+        parameter t =
+            case Hash.value t of
+                MFunction _ _ _ ->
+                    "(" ++ part t ++ ")"
+
+                _ ->
+                    part t
+    in
+    case monoType of
+        MInt ->
+            "Int"
+
+        MFloat ->
+            "Float"
+
+        MBool ->
+            "Bool"
+
+        MChar ->
+            "Char"
+
+        MString ->
+            "String"
+
+        MUnit ->
+            "()"
+
+        MList element ->
+            "List " ++ argument element
+
+        MTuple elements ->
+            "( " ++ String.join ", " (List.map part (tupleToList elements)) ++ " )"
+
+        MRecord fields ->
+            "{ " ++ String.join ", " (List.map (\( name, t ) -> name ++ " : " ++ part t) (Dict.toList fields)) ++ " }"
+
+        MCustom (ModuleName.Canonical _ home) name args ->
+            String.join " " ((home ++ "." ++ name) :: List.map argument args)
+
+        MFunction _ params result ->
+            String.join " -> " (List.map parameter params ++ [ part result ])
+
+        MVar mvarId _ ->
+            "a" ++ String.fromInt (Id.toComparable mvarId)
 
 
 {-| A path into the value a decision tree tests, like `MonoPath` but without a
@@ -4046,13 +4323,12 @@ toComparableMonoType monoType =
 {-| Returns the representative of a type's spec key string: two types get `==`
 representatives exactly when `toComparableMonoType` writes them alike, except
 for the record ambiguity that function's docstring describes, which the
-representatives keep apart. A table keyed by `hashChild (specKeyType t)` in a
-`Kv` therefore holds one entry per spec key string without building the string.
+representatives keep apart.
 
 It makes the merges the string makes and no others: `MVar _ CNumber` becomes
-`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.firstMVarId`; every ⊤
+`MInt`; every `MVar _ CEcoValue` gets the id `TypeIds.boxedMVarId`; every ⊤
 becomes `topWiden`; and `LPartial xs` becomes `LSet xs`. A type needing none of
-them is returned as it is, so it keeps its hash slot and nothing is built; a
+them is returned as it is, so it keeps its hash slot; a
 composite that is rebuilt is built with the smart constructors, and its
 unchanged children are passed through as they are.
 
@@ -4078,11 +4354,11 @@ specKeyTypeChanged monoType =
                     Just MInt
 
                 CEcoValue ->
-                    if id == TypeIds.firstMVarId then
+                    if id == TypeIds.boxedMVarId then
                         Nothing
 
                     else
-                        Just (MVar TypeIds.firstMVarId CEcoValue)
+                        Just (MVar TypeIds.boxedMVarId CEcoValue)
 
         MList inner ->
             Maybe.map mList (specKeyTypeChanged (Hash.value inner))
@@ -4185,8 +4461,7 @@ specKeyAnno anno =
 
 {-| Returns the layout key of a type as a string: `toComparableMonoType` with
 every function arrow written alike, so that two types that differ only in
-lambda sets (`eqKeyLayout`) give the same string. The representation passes of
-plans/constructor-representation-levels.md key their tables with it.
+lambda sets give the same string.
 -}
 toComparableLayoutType : MonoType -> String
 toComparableLayoutType monoType =
@@ -4351,6 +4626,26 @@ stageReturnType monoType =
             other
 
 
+{-| Returns the first parameter of a function type and the type of what is left when it is given, or
+`Nothing` for a type that is not a function.
+-}
+afterOneArgument : MonoType -> Maybe ( MonoType, MonoType )
+afterOneArgument t =
+    case t of
+        MFunction anno (first :: others) result ->
+            Just
+                ( Hash.value first
+                , if List.isEmpty others then
+                    Hash.value result
+
+                  else
+                    mFunction anno (List.map Hash.value others) (Hash.value result)
+                )
+
+        _ ->
+            Nothing
+
+
 {-| Returns every argument type of a function type, over all its stages in order,
 and the result type left after the last stage.
 -}
@@ -4396,9 +4691,14 @@ peelArgs k monoType =
                 other
 
 
-{-| How a callee takes its arguments. `FlattenedExternal` takes all of them in one
-flat call, and `StageCurried` takes them stage by stage, as its type's
-segmentation groups them.
+{-| How a callee takes its arguments.
+
+`FlattenedExternal` is a callee that takes all of them in one flat call: a
+kernel function, a constructor, an effect manager's leaf or a global without
+code in the graph.
+
+`StageCurried` is any other callee. It takes its arguments stage by stage.
+
 -}
 type CallModel
     = FlattenedExternal
@@ -4407,18 +4707,23 @@ type CallModel
 
 {-| How code generation is to make a call, which the optimizer decides.
 
-`CallDirectKnownSegmentation` is a call whose callee's stages are known, so the
-arguments can be applied knowing how many each stage takes.
-`CallDirectFlat` is a flat call of an external or kernel function, with no
-stages.
+`CallDirectKnownSegmentation` is a call whose callee's current stage has an arity
+read from the code that makes the callee, not only from its type. If the call
+supplies more arguments than that, the arities of the later stages are known too.
 
-`CallGenericApply` is a call through a value whose closure is not known well
-enough to call directly, or whose return type is polymorphic, so the caller's
-result type cannot be trusted. The call is made in the generic way, and the
-runtime decides from the closure itself when it has all its arguments.
+`CallDirectFlat` is a call of a `FlattenedExternal` callee, with no stages. It
+may supply fewer arguments than the callee takes, and is then a partial
+application.
 
-`CallSegmentationUnknown` is a call whose callee is known but whose stages are
-not, for example when they are known only from its type. It too leaves the
+`CallGenericApply` is a call through a function parameter of a `MonoTailFunc`, or
+through a local whose return type is polymorphic, so that the caller's result
+type cannot be trusted. `defaultCallInfo` has this kind too.
+
+`CallSegmentationUnknown` is a call for which the arity is known only from the
+callee's type, or which supplies more arguments than the known arity while the
+later stages are unknown.
+
+A call of either of these two kinds that ABI cloning has not stamped leaves the
 runtime to decide when the closure has all its arguments.
 
 -}
@@ -4432,31 +4737,48 @@ type CallKind
 {-| How one `MonoCall` is to be made.
 
 `callModel` and `callKind` are described on `CallModel` and `CallKind`.
-`stageArities` is the callee's segmentation, and `remainingStageArities` the
-stages that follow the one this call starts in. `initialRemaining` is the
-number of arguments code generation is told the callee value still takes at
-this call, or 0 when it is not known. `isSingleStageSaturated` is `True` only
-when the call supplies exactly the arguments the callee value still takes in
-its current stage, as the optimizer knows that arity; it is `False` when that
-arity is not known.
-`evaluatorReturnType` is the return type of the function a saturating call
-actually invokes, which differs from the `MonoCall`'s own type when the call
-supplies more arguments than one stage takes.
+`stageArities` is the segmentation of the callee's type, and
+`remainingStageArities` the arities of the stages that follow the one this call
+starts in; each is empty for a flat call, and the second also when those stages
+are not known. `initialRemaining` is the number of arguments the callee value
+still takes in its current stage, or 0 for a flat call or when it is not known.
+`isSingleStageSaturated` is `True` only when the call supplies exactly that many;
+it is `False` for a flat call. `evaluatorReturnType` is the `MonoCall`'s own type
+for a flat call. For any other it is worked out from the callee's type and its
+known stages, and can differ from the call's own type.
 
-The other fields are what ABI cloning has found out about the callee value, and
-are `Nothing` until it has. `closureKind` and `captureAbi` describe its closure.
-`fastEvaluator` is the one closure the callee value must be, when that is
-known, which lets code generation call that closure's code directly.
-`fastEvaluatorSpec` is set when that closure is the top-level body of a
-specialization: it is then emitted as that specialization's function, not
-under its own `LambdaId`, and this is that SpecId. It is `Nothing` for a closure
-nested inside an expression, which is emitted under its `LambdaId`.
+`setArity` is the first-stage arity that every closure the callee value can be
+agrees on, for a call whose `callKind` leaves the arity to the runtime. It is
+advice: code generation uses it only behind a check at run time.
 
-`fastPapPrefix` is `Just k` when the callee value is a partial application of
-the `fastEvaluator` closure holding `k` arguments. Then `captureAbi`'s
-`captureTypes` lists the closure's own captures followed by its first `k`
-parameter types, and its `paramTypes` lists the parameters that remain, so the
-closure's own capture count is the length of `captureTypes` minus `k`.
+The other fields but `printType` are what ABI cloning has proved, and are
+`Nothing` where it has proved nothing. Code generation trusts them without a
+check at run time, so a wrong one calls the wrong code.
+
+`closureKind` and `captureAbi` describe the callee value's closure.
+`fastEvaluator` is the one closure the callee value must be, which lets code
+generation call that closure's code directly. `fastEvaluatorSpec` is set when
+that code is emitted as a specialization's function, not under the closure's own
+`LambdaId`, and is that SpecId. It is so for a closure that is the top-level body
+of a specialization, and for a callee that is a partial application of a global;
+in the second case `fastEvaluator` is a made-up id that no closure has.
+
+`fastPapPrefix` is `Just k` when the callee value is a partial application
+holding `k` arguments. Then `captureAbi`'s `captureTypes` lists the captures of
+the applied closure followed by its first `k` parameter types, and its
+`paramTypes` lists the parameters that remain, so the closure's own capture count
+is the length of `captureTypes` minus `k`.
+
+`callbackStamp` is the code that the callback argument, not the callee, can only
+be. It is for a call of a kernel function in whose place code generation can emit
+code that calls the callback directly.
+
+`printType` is a type whose type-table entry the call passes to a kernel function,
+where the argument's own type will not do. For `Debug.log` and `Debug.toString`
+it is the printed argument's type from before constructor erasure, set when
+erasure changed it. For the `Dynamic` kernel functions `from` and `witnessFor` it
+is the argument's type or the witnessed type, and is always set.
+`Compiler.IR.Mono.Traverse.mapNodeTypes` does not rewrite it.
 
 -}
 type alias CallInfo =
@@ -4468,47 +4790,31 @@ type alias CallInfo =
     , closureKind : MaybeClosureKind
     , captureAbi : Maybe CaptureABI
     , fastEvaluator : Maybe LambdaId
-
-    -- Set only when `fastEvaluator` is a specialization's top-level closure.
     , fastEvaluatorSpec : Maybe SpecId
     , fastPapPrefix : Maybe Int
     , callKind : CallKind
     , evaluatorReturnType : MonoType
-
-    -- For a call of `Debug.log` or `Debug.toString`: the printed argument's type
-    -- from before `EraseWrappers`, when erasure changed it, so that the type
-    -- table can still describe the wrappers (MONO_031). For a call of the
-    -- eco/system Dynamic kernels `from` and `witnessFor`: always the use type
-    -- (the argument's, or the witnessed type), set by
-    -- `Compiler.Monomorphize.DynamicTypes` before erasure, whose type id the
-    -- kernel gets (plans/dynamic.md). Not rewritten by
-    -- `Traverse.mapNodeTypes`.
     , printType : Maybe MonoType
-
-    -- For a generic call (`CallSegmentationUnknown`, `CallGenericApply`): the
-    -- first-stage arity every member of the callee's lambda set agrees on
-    -- (`MemberArity.setArity`). Advisory: code generation uses it only behind
-    -- run-time guards (CGEN_094).
     , setArity : Maybe Int
-
-    -- For a saturated call of a JsArray kernel that calls back into Elm (`map`,
-    -- `indexedMap`, `initialize`, `foldl`, `foldr`): the code its callback
-    -- argument can only be, which AbiCloning proved, so that code generation's
-    -- span template calls it directly (plans/eco-span-03 D3). Trusted like
-    -- `fastEvaluator`.
     , callbackStamp : Maybe CallbackStamp
     }
 
 
-{-| The code the callback argument of a JsArray template kernel call can only be
-(`CallInfo.callbackStamp`): either a lambda instance, with the specialization
-whose top-level closure it is, if any (it is then emitted under that
-specialization's name, as `fastEvaluatorSpec` says), and the types of its
-captures, which the template projects out of the closure once and passes
-before the arguments; a specialization of a global, called with the
-arguments alone; or a partial application of a global's specialization
-(plans/eco-span-06 D1.4), whose bound arguments, of the listed types, are the
-closure's values and are projected and passed first in the same way.
+{-| The code that a function passed as a callback can only be, so that code
+generation can call it directly. `CallInfo.callbackStamp` holds one for a kernel
+call, and `MonoGraph`'s `listCallbacks` one for a `List` function.
+
+`CallbackLambda` is a closure, by its id, with the types of its captures. The
+captures are read out of the closure and passed before the arguments. The SpecId
+is set when the closure is the top-level body of that specialization, and its code
+is then emitted as that specialization's function.
+
+`CallbackSpec` is a specialization of a global, called with the arguments alone.
+
+`CallbackPap` is a partial application of a global's specialization, with the
+types of the arguments already supplied. Those are read out of the closure and
+passed first.
+
 -}
 type CallbackStamp
     = CallbackLambda LambdaId (Maybe SpecId) (List MonoType)
@@ -4545,7 +4851,8 @@ defaultCallInfo =
 -- ============================================================================
 
 
-{-| The number of a closure kind, which ABI cloning gives each kind it finds.
+{-| The number of a closure kind. ABI cloning gives each lambda-set member it
+stamps on a call a kind of its own.
 -}
 type ClosureKindId
     = ClosureKindId Int
@@ -4565,7 +4872,8 @@ type alias MaybeClosureKind =
 
 
 {-| How a closure is called: the types of its captured values, the types of its
-parameters, and its return type.
+parameters, and its return type. For a partial application, the arguments
+already supplied count as captured values, after the closure's own.
 -}
 type alias CaptureABI =
     { captureTypes : List MonoType

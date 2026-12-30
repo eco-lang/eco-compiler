@@ -1,8 +1,9 @@
 module TestLogic.Type.PostSolve.PostSolveNoSyntheticHolesTest exposing (suite)
 
-{-| Tests invariant POST\_003: once `Compiler.Type.PostSolve` has run, no type
-variable that stood in for a synthetic placeholder is left anywhere in a node's
-type. It is meant to catch a placeholder that PostSolve leaves unreplaced.
+{-| Tests that once `Compiler.Type.PostSolve` has run, no type variable that
+only stood in for an expression's type is left in a node's type. Without the
+tests, constraint generation could leave such a variable unconstrained, and
+PostSolve leave it unreplaced, with no report.
 
 Constraint generation gives some expressions, such as string, character, float
 and unit literals, a _synthetic placeholder_ as their type: a fresh variable
@@ -15,8 +16,16 @@ other than a definition's body, and occurs in no other node's pre-PostSolve
 type (`PostSolveInvariantHelpers.orphanPlaceholderVars`, whose docstring says
 why such a variable can only be a leftover).
 
-The fixture is the standard catalogue of programs in
-`SourceIR.Suite.StandardTestSuites`. For each program, the check:
+The programs are those of the standard catalogue
+(`SourceIR.Suite.StandardTestSuites`), those of `SourceIR.MainFailsCases`,
+which typed optimization rejects, and those of `SourceIR.MonoFailsCases` that
+`expectBeforeMonoSuite` gives, which monomorphization rejects. The stages this
+check runs accept the last two groups, and they hold what the standard
+catalogue cannot, such as polymorphic recursion over a non-regular type. The
+standard catalogue includes `SourceIR.SyntheticPlaceholderCases`, whose programs
+have placeholders in nested `let`s and in `if` conditions.
+
+For each program, the check:
 
   - fails with the compiler's message if the program does not compile through
     PostSolve;
@@ -26,28 +35,17 @@ The fixture is the standard catalogue of programs in
     types mentions a hole var anywhere inside it.
 
 A hole var at a string, character or float literal or unit is replaced by
-PostSolve and so passes; one at any other synthetic expression, such as a
-variable reference, is left in place and fails.
+PostSolve and so passes; one at a reference to a local, top-level or imported
+variable is left in place and fails.
 
-The catalogue includes `SourceIR.SyntheticPlaceholderCases`, whose programs
-type placeholders in nested `let`s and `if` conditions. They came from the
-unit test `Compiler.Type.PostSolveNoSyntheticVarsTest`, whose own check, an
-orphan placeholder variable left in its own node's type, this check covers.
+One more test compiles `testValue = "a"` and expects its synthetic expression
+ids not to be empty. If `compileToPostSolveDetailed` stopped asking constraint
+generation to track them (`trackSynthetic`), there would be no hole vars to
+find, and the check would pass on any program that compiles.
 
 Among what is not tested: a placeholder that was left unconstrained inside a
 larger pre-PostSolve type, one that is a definition's whole body, one whose
 name collides with another variable's, and the types of kernel references.
-
-A denominator check compiles `testValue = "a"` and expects its synthetic
-expression ids not to be empty, so the check cannot pass only because none were
-recorded: `compileToPostSolveDetailed` must keep asking constraint generation to
-track them (`trackSynthetic`).
-
-It also runs over the programs of `SourceIR.MainFailsCases`, which typed
-optimization rejects, and those of `SourceIR.MonoFailsCases`
-(`expectBeforeMonoSuite`), which monomorphization rejects: every stage this
-check looks at accepts them, and they hold what the standard catalogue cannot,
-such as polymorphic recursion over a non-regular type.
 
 -}
 
@@ -84,8 +82,8 @@ type alias Violation =
     }
 
 
-{-| The POST\_003 suite: `expectNoSyntheticHoles` applied to every program in
-the standard catalogue, and the denominator check.
+{-| `expectNoSyntheticHoles` over the programs of the three catalogues, and the
+test that synthetic expressions are recorded at all.
 -}
 suite : Test
 suite =

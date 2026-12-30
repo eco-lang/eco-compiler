@@ -1,9 +1,10 @@
 module StringEqOpTest exposing (main)
 
-{-| `==` and `/=` on two Strings become `eco.string.eq` (plans/native-vs-js-gaps-2.md M4), the gc-leaf
-`eco_string_eq`, not `eco.value.eq` and the polymorphic `Elm_Kernel_Utils_equal`; `==` on two lists of
-Strings stays polymorphic. elm-conformance's StringEqFormsTest checks the results across String forms.
-
+{-| `==` and `/=` on two Strings should compile to `eco.string.eq`, and not to the general equality
+of two values, which gives the same answers. The CHECK-MLIR line checks that the op is there.
+`strings` checks both operators on equal and unequal Strings, and `lists` checks `==` on lists of
+Strings, which keeps the general equality. Other forms of String are compared in
+test/elm-conformance/src/StringEqFormsTest.elm.
 -}
 
 -- CHECK-MLIR: eco.string.eq

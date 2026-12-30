@@ -1,8 +1,13 @@
 module MarkdownMixedLooseListTest exposing (main)
 
-{-| A list where only one item has a blank line inside it (plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md, step 11): marked decides looseness per item (the last item stays tight); CommonMark decides it for the whole list, so every item gets paragraphs.
-The DIVERGENCE line is the text `marked` gives inside the package's widget (test/scripts/marked-reference.js),
-in the same form as the CHECK line.
+{-| An ordered list of two items in which only the first has a blank line inside it. In CommonMark
+a list is loose or tight as a whole, so eco must wrap the text of both items in paragraphs.
+
+`marked` decides item by item and leaves the second without a paragraph.
+
+The DIVERGENCE line records what `marked`, the parser inside the package's JavaScript kernel,
+gives for the same text, as test/scripts/marked-reference.js prints it. It is not an assertion.
+
 -}
 
 -- DIVERGENCE: marked gives <div><ol>\n<li><p>a</p>\n<p>b</p>\n</li>\n<li>c</li>\n</ol>\n</div>
@@ -16,6 +21,8 @@ import Stream
 import System
 
 
+{-| Options with GitHub-flavoured Markdown on, tables off and `sanitize` on.
+-}
 options : Markdown.Options
 options =
     { githubFlavored = Just { tables = False, breaks = False }

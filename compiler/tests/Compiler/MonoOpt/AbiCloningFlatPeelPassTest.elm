@@ -141,9 +141,7 @@ member =
     99991
 
 
-{-| The module the fixture's lambda ids belong to. It is not the staging
-wrapper home, so the pass does not treat a fixture closure as a wrapper that
-blocks its member.
+{-| The module the fixture's lambda ids belong to.
 -}
 home : ModuleName.Canonical
 home =
@@ -197,8 +195,8 @@ flatClosure uid mid paramTys body =
 {-| Returns a curried type of `n` stages, each taking one `Int`, that ends in
 `ret`. The outermost arrow carries `headAnno` and the inner ones
 `Mono.topLegacy`, a widened (top) annotation. This is the
-one-parameter-per-stage shape that `Compiler.Monomorphize.Solver.Store` builds when it
-classifies a function type.
+one-parameter-per-stage shape that `Compiler.Monomorphize.Solver.Store` builds
+when it classifies a function type.
 -}
 curried : Mono.LambdaSetAnno -> Int -> Mono.MonoType -> Mono.MonoType
 curried headAnno n ret =
@@ -244,7 +242,7 @@ exactSite =
         Mono.defaultCallInfo
 
 
-{-| Runs `AbiCloning.abiCloningPass`, with its census switch on, over a graph
+{-| Runs `AbiCloning.abiCloningPass`, with its census and report switches on, over a graph
 whose one node is a `MonoDefine` of a list holding `exprs`, and returns the
 pass's counters. The graph's registry and lambda-set tables are empty, so no
 member is blocked through `lssBlockedMembers`.
@@ -252,7 +250,7 @@ member is blocked through `lssBlockedMembers`.
 statsOf : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsOf exprs =
     Tuple.second
-        (AbiCloning.abiCloningPass True True
+        (AbiCloning.abiCloningPass False True True
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList
@@ -268,6 +266,9 @@ statsOf exprs =
                     , mapping = Mono.specKeyMapEmpty
                     , reverseMapping = Array.empty
                     , countByGlobal = Kv.empty
+                    , lambdaPlaces = Dict.empty
+                    , unitModules = Dict.empty
+                    , symbols = Array.empty
                     }
                 , ctorShapes = Mono.layoutMapEmpty
                 , nextLambdaIndex = 100
@@ -280,7 +281,11 @@ statsOf exprs =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
+                , memberHomes = Dict.singleton member 0
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
             )

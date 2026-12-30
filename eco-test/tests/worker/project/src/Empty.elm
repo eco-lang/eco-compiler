@@ -1,6 +1,7 @@
 module Empty exposing (main)
 
-{-| No tests at all.
+{-| A program with no tests at all. The worker must announce 0 tests and exit normally, where an
+empty `Test.concat` would give a failing test.
 -}
 
 import Eco.Test.Worker

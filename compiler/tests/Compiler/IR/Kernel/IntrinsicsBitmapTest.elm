@@ -1,10 +1,14 @@
 module Compiler.IR.Kernel.IntrinsicsBitmapTest exposing (suite)
 
-{-| Tests for the part of `KernelIntrinsics.kernelIntrinsicOn` that turns calls of eco/system's
-`Bitmap` kernel (`system-kernel/src/Bitmap.elm`) into integer operations: `index` with two
-Int arguments becomes `eco.int.bitmap_index`, and `popCount32` with one becomes
-`eco.int.popcount32` (plans/seq-data-structures-performance.md A1). Any other name, argument count
-or argument type is declined, so the call goes to the C++ export instead.
+{-| A call of eco/system's `Bitmap` kernel (`system-kernel/src/Bitmap.elm`) gives the same result
+whether it is compiled to an integer operation or to a kernel call, so a change that lost the
+operations would not show in what a program computes. These tests check the part of
+`KernelIntrinsics.kernelIntrinsicOn` that chooses them.
+
+`index` of two Ints becomes `eco.int.bitmap_index`, and `popCount32` of an Int becomes
+`eco.int.popcount32`. Declined, which leaves a kernel call, are `index` with one argument, `index`
+of a Float, `popCount32` of a `number` type variable, and a name the kernel does not have.
+
 -}
 
 import Compiler.Core.TypeIds as TypeIds
@@ -14,11 +18,16 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| Asks for the intrinsic of a call of the `Bitmap` kernel function `name` that returns an Int,
+with `()` for each operand.
+-}
 callOf : String -> List Mono.MonoType -> Maybe (KernelIntrinsics.Intrinsic ())
 callOf name argTypes =
     KernelIntrinsics.kernelIntrinsicOn "Bitmap" name (List.map (Tuple.pair ()) argTypes) Mono.MInt
 
 
+{-| The tests listed in the module docstring.
+-}
 suite : Test
 suite =
     describe "Generate.MLIR.Intrinsics — Bitmap"

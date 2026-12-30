@@ -10,19 +10,23 @@ where they can be compared without running type inference again.
 
 `expectTypePreservation` takes the program as a source module, runs it through
 typed optimization with `TestLogic.TestPipeline.runToTypedOpt`, and walks the
-expressions of every definition, port and recursive group in the resulting
-local graph. As it goes it keeps an environment of the local names in scope,
+expressions of every definition and recursive group in the resulting local
+graph. As it goes it keeps an environment of the local names in scope,
 each with the type recorded where it is bound: function parameters,
 tail-recursive definitions and their parameters, `let` definitions (in their
 own bodies too, for a recursive one), destructured names, and the names a
 recursive group defines, which its members refer to as `VarCycle`. Types are
 compared with `TestLogic.LocalOpt.Typed.TypeEq.alphaEqStrict`, under which a
-type variable matches only another type variable.
+type variable matches only another type variable. A `let` definition can be used
+at several types, and each use carries its own (TOPT\_006), so there the use has to be
+an instance of the recorded type (`TypeEq.isInstanceOf`).
 
 The check reports:
 
-  - a local variable use whose type differs from the type recorded for the
-    name in the environment;
+  - a use of a function parameter, or of a name destructured from one, whose
+    type differs from the type recorded for the name in the environment;
+  - a use of a `let` definition, or of a name destructured from one, whose type
+    is not an instance of the type recorded for the name;
   - a reference to a value or function of a recursive group (`VarCycle`)
     whose type differs from the type recorded for that name;
   - a kernel reference whose type differs from that kernel's entry in the
@@ -36,7 +40,7 @@ The check reports:
   - a tail-recursive definition (`TailDef`), top-level or in a `let`, whose
     stored type is not the function type built from its parameters' types
     followed by its body's type, compared as one type so that a type variable
-    is renamed alike in every position (TOPT\_005). This catches a parameter
+    is renamed alike in every position. This catches a parameter
     with a type other than the definition's, a body whose type is not what is
     left of the definition's type after its parameters, and a stored type
     that holds only the result type;
@@ -46,9 +50,10 @@ The check reports:
 Among what is not checked: global references against their annotations, the
 type of a `Def` or of a function expression against its parameters and body,
 the result type of a call, and the types of `let`, `if`, destructuring and the
-remaining expressions, which are only walked into. A local variable with no entry in the environment,
-or a kernel with no entry in the kernel type environment, passes. Constructor,
-enum, box, link, kernel and effect manager nodes are not visited.
+remaining expressions, which are only walked into. A local variable with no
+entry in the environment, or a kernel with no entry in the kernel type
+environment, passes. Nodes that hold no expression, such as those of ports,
+constructors and effect managers, are not visited.
 
 -}
 
@@ -80,15 +85,18 @@ should agree with.
 
 `exprKind` names what disagreed: `"VarLocal"`, `"TrackedVarLocal"`,
 `"VarKernel"`, `"Inline"` for a case branch held in the decision tree,
-`"Jump target n"` for the jump target numbered `n`, `"VarCycle"`, or the
-kind of literal. `storedType` is the type on the expression and
-`expectedType` the type it was compared with; for `"TailDef"`, the
-definition's stored type is `expectedType` and the type built from its
-parameters and body is `storedType`, and for `"TailDef annotation"` the stored
-type is `storedType` and the annotation's type `expectedType`. `context` is the module and name of the
-global the expression is in, without the package, followed by `Def <name>` or
-`TailDef <name>` for each definition the walk entered on the way, whether in a
-`let` or in a recursive group, all separated by spaces.
+`"Jump target n"` for the jump target numbered `n`, `"VarCycle"`,
+`"TailDef"`, `"TailDef annotation"`, or the kind of literal.
+
+`storedType` is the type on the expression and `expectedType` the type it was
+compared with. `"TailDef"` is the other way round: the definition's stored type
+is `expectedType`, and the type built from its parameters and body is
+`storedType`.
+
+`context` is the module and name of the global the expression is in, without
+the package, followed by `Def <name>` or `TailDef <name>` for each definition
+the walk entered on the way, whether in a `let` or in a recursive group, all
+separated by spaces.
 
 -}
 type alias Violation =
@@ -103,14 +111,23 @@ type alias Violation =
 {-| What the walk knows at an expression.
 
 `locals` maps each local name in scope, and each name of the recursive group
-being checked, to the type recorded where it is bound. `annotations` are the
+being checked, to what is known where it is bound. `annotations` are the
 annotations of the module's top-level names.
 
 -}
 type alias TypeEnv =
-    { locals : Dict Name.Name (Can.Type Name)
+    { locals : Dict Name.Name Binding
     , kernelEnv : KernelTypes.KernelTypeEnv
     , annotations : Dict Name.Name (Can.Annotation Name)
+    }
+
+
+{-| The type recorded where a name is bound. `general` says that the name can be
+used at any instance of it, as a `let` definition can and a parameter cannot.
+-}
+type alias Binding =
+    { tipe : Can.Type Name
+    , general : Bool
     }
 
 
@@ -183,7 +200,7 @@ globalToString (TOpt.Global home name) =
 
 {-| Returns the violations in one node.
 
-A definition or port has its expression checked. A recursive group has each of
+A definition has its expression checked. A recursive group has each of
 its values and definitions checked with every name the group defines added to
 the environment, a value with the type of its expression and a definition with
 its declared type, for the `VarCycle` references among them; and each of its
@@ -205,7 +222,7 @@ checkNode env context node =
                 cycleEnv =
                     List.foldl
                         (\( name, valExpr ) e ->
-                            { e | locals = Dict.insert name (TOpt.typeOf valExpr) e.locals }
+                            { e | locals = Dict.insert name { tipe = TOpt.typeOf valExpr, general = False } e.locals }
                         )
                         env
                         values
@@ -217,7 +234,7 @@ checkNode env context node =
                                 ( name, defType ) =
                                     getDefNameAndType def
                             in
-                            { e | locals = Dict.insert name defType e.locals }
+                            { e | locals = Dict.insert name { tipe = defType, general = False } e.locals }
                         )
                         cycleEnv
                         defs
@@ -243,7 +260,8 @@ Five kinds of expression are compared with something: a local variable or a
 recursive-group reference with its type in `env`, a kernel reference with the
 kernel type environment, a case's branches with the case's type (through
 `checkDecider` and `checkJumps`), and a literal other than `Int` with its
-fixed type. A local variable, group reference or kernel with no entry passes.
+fixed type. A tail-recursive definition in a `let` is compared too, by
+`checkDef`. A local variable, group reference or kernel with no entry passes.
 Functions and destructuring add the names they bind to `env` for their
 bodies, and a `let` adds its name for its own body and the body that follows
 it. Every other expression is only walked into. References to globals, enums,
@@ -273,36 +291,10 @@ checkExpr env context expr =
             checkLiteralType context "Unit" meta.tipe Can.TUnit
 
         TOpt.VarLocal name meta ->
-            let
-                tipe =
-                    meta.tipe
-            in
-            case Dict.get name env.locals of
-                Just envType ->
-                    if TypeEq.alphaEqStrict tipe envType then
-                        []
-
-                    else
-                        [ violation context "VarLocal" tipe envType ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
-
-                Nothing ->
-                    []
+            checkUse env context "VarLocal" name meta.tipe
 
         TOpt.TrackedVarLocal _ name meta ->
-            let
-                tipe =
-                    meta.tipe
-            in
-            case Dict.get name env.locals of
-                Just envType ->
-                    if TypeEq.alphaEqStrict tipe envType then
-                        []
-
-                    else
-                        [ violation context "TrackedVarLocal" tipe envType ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
-
-                Nothing ->
-                    []
+            checkUse env context "TrackedVarLocal" name meta.tipe
 
         TOpt.VarKernel _ prefix home name meta ->
             let
@@ -329,7 +321,7 @@ checkExpr env context expr =
                     { env
                         | locals =
                             List.foldl
-                                (\( name, paramType ) acc -> Dict.insert name paramType acc)
+                                (\( name, paramType ) acc -> Dict.insert name { tipe = paramType, general = False } acc)
                                 env.locals
                                 params
                     }
@@ -342,7 +334,7 @@ checkExpr env context expr =
                     { env
                         | locals =
                             List.foldl
-                                (\( A.At _ name, paramType ) acc -> Dict.insert name paramType acc)
+                                (\( A.At _ name, paramType ) acc -> Dict.insert name { tipe = paramType, general = False } acc)
                                 env.locals
                                 params
                     }
@@ -356,24 +348,27 @@ checkExpr env context expr =
         TOpt.TailCall _ args _ ->
             List.concatMap (\( _, argExpr ) -> checkExpr env context argExpr) args
 
-        TOpt.Let def body _ ->
+        TOpt.Let _ def body _ ->
             let
                 ( defName, defType ) =
                     getDefNameAndType def
 
                 extendedEnv =
-                    { env | locals = Dict.insert defName defType env.locals }
+                    { env | locals = Dict.insert defName { tipe = defType, general = True } env.locals }
             in
             checkDef extendedEnv context def
                 ++ checkExpr extendedEnv context body
 
         TOpt.Destruct destructor body _ ->
             let
-                (TOpt.Destructor destructName _ destructMeta) =
+                (TOpt.Destructor destructName path destructMeta) =
                     destructor
 
+                general =
+                    Dict.get (rootOf path) env.locals |> Maybe.map .general |> Maybe.withDefault True
+
                 extendedEnv =
-                    { env | locals = Dict.insert destructName destructMeta.tipe env.locals }
+                    { env | locals = Dict.insert destructName { tipe = destructMeta.tipe, general = general } env.locals }
             in
             checkExpr extendedEnv context body
 
@@ -424,11 +419,11 @@ checkExpr env context expr =
         TOpt.VarCycle _ _ name meta ->
             case Dict.get name env.locals of
                 Just envType ->
-                    if TypeEq.alphaEqStrict meta.tipe envType then
+                    if TypeEq.alphaEqStrict meta.tipe envType.tipe then
                         []
 
                     else
-                        [ violation context "VarCycle" meta.tipe envType ("Recursive-group reference '" ++ name ++ "' type doesn't match its definition (strict)") ]
+                        [ violation context "VarCycle" meta.tipe envType.tipe ("Recursive-group reference '" ++ name ++ "' type doesn't match its definition (strict)") ]
 
                 Nothing ->
                     []
@@ -444,6 +439,49 @@ checkExpr env context expr =
 
 
 
+{-| Returns a violation if a local variable is used at a type that its binding does
+not allow. `kind` is the constructor of the use.
+-}
+checkUse : TypeEnv -> String -> String -> Name -> Can.Type Name -> List Violation
+checkUse env context kind name tipe =
+    case Dict.get name env.locals of
+        Just bound ->
+            if bound.general then
+                if TypeEq.isInstanceOf bound.tipe tipe then
+                    []
+
+                else
+                    [ violation context kind tipe bound.tipe ("Variable '" ++ name ++ "' type is no instance of its binding's") ]
+
+            else if TypeEq.alphaEqStrict tipe bound.tipe then
+                []
+
+            else
+                [ violation context kind tipe bound.tipe ("Variable '" ++ name ++ "' type doesn't match binding (strict)") ]
+
+        Nothing ->
+            []
+
+
+{-| Returns the local name that a path starts at.
+-}
+rootOf : TOpt.Path -> Name
+rootOf path =
+    case path of
+        TOpt.Index _ _ inner ->
+            rootOf inner
+
+        TOpt.Field _ inner ->
+            rootOf inner
+
+        TOpt.Unbox inner ->
+            rootOf inner
+
+        TOpt.Root name ->
+            name
+
+
+
 -- ============================================================================
 -- DEF CHECKING
 -- ============================================================================
@@ -454,9 +492,9 @@ added to `context`.
 
 A tail-recursive definition's stored type is compared with the function type
 built from its parameters' types and its body's type, and its body is checked
-with its own name and its parameters added to `env`. A plain definition's body is checked with `env` as
-given; its callers have already added its own name, so that a recursive
-definition's references to itself are checked.
+with its own name and its parameters added to `env`. A plain definition's body
+is checked with `env` as given; the callers have already added its own name, so
+that a recursive definition's references to itself are checked.
 
 -}
 checkDef : TypeEnv -> String -> TOpt.Def Name -> List Violation
@@ -468,12 +506,12 @@ checkDef env context def =
         TOpt.TailDef _ name params expr defType _ ->
             let
                 envWithSelf =
-                    { env | locals = Dict.insert name defType env.locals }
+                    { env | locals = Dict.insert name { tipe = defType, general = True } env.locals }
 
                 extendedEnv =
                     List.foldl
                         (\( A.At _ paramName, paramType ) e ->
-                            { e | locals = Dict.insert paramName paramType e.locals }
+                            { e | locals = Dict.insert paramName { tipe = paramType, general = False } e.locals }
                         )
                         envWithSelf
                         params

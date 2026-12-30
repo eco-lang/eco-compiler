@@ -1,9 +1,12 @@
 module CrashPrimitiveExitTest exposing (main)
 
-{-| The Int variant of `Eco.Crash.crash` (`Eco_Kernel_Crash_crash_Int`,
-plans/primitive-boxing-elimination.md step 2) taken: it writes `Eco crash:`
-and the message and ends the program with status 1, as the root does
-(CrashExitPendingTimerTest pins the root).
+{-| `Eco.Crash.crash` called where an Int is expected, and reached. Native code calls a separate
+kernel variant there, `Eco_Kernel_Crash_crash_Int`, which must end the program as the ordinary one
+does.
+
+The program crashes at the 7th of ten items. The assertions are that it logs a line before the
+crash, writes `Eco crash:` and the message, does not reach the log after the crash, and exits with
+status 1.
 
 -}
 
@@ -16,6 +19,8 @@ import Eco.Crash
 import Html
 
 
+{-| Returns `n`, or crashes when it is 7.
+-}
 check : Int -> Int
 check n =
     if n == 7 then

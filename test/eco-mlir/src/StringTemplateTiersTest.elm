@@ -1,13 +1,16 @@
 module StringTemplateTiersTest exposing (main)
 
-{-| The call forms of the String span templates (plans/eco-span-04 P4): a saturated `String.foldl`,
-`String.map` or `String.any` becomes its callback op (`eco.string.foldl`, ...) whose callback is
+{-| The op that `String.foldl`, `String.map` or `String.any` compiles to calls its callback directly
+when the compiler knows which function it is, and through a closure when it does not. The results
+are the same, so the MLIR lines check which form is used:
 
-  - a known lambda with captures, called directly as its `$cap` clone;
-  - a known global function, called directly as its specialization;
-  - unknown, applied through the closure: each of two functions from a list.
+  - `captured`: a lambda with a captured variable. The fold names the lambda's `$cap` function,
+    which takes the captures as arguments, as its `callee`.
+  - `global`: a known top-level function. The map names its specialization as its `callee`.
+  - `unknown`: each of two functions from a list. The map has no `callee`.
 
-No call of the String kernels is left. The results are checked too.
+They also check that the kernels of the three functions are not named. The other lines check the
+results, `any` included.
 
 -}
 
@@ -16,7 +19,7 @@ No call of the String kernels is left. The results are checked too.
 -- CHECK: unknown: ["ABC","bcd"]
 -- CHECK: any: True
 -- CHECK-MODE: optimized
--- CHECK-MLIR: "eco.string.foldl"({{[^)]*}}) <{callee = @StringTemplateTiersTest_lambda_{{[0-9]+}}$cap
+-- CHECK-MLIR: "eco.string.foldl"({{[^)]*}}) <{callee = @StringTemplateTiersTest_{{[A-Za-z0-9_]+}}_$_{{[0-9]+}}_lambda_{{[0-9]+}}$cap
 -- CHECK-MLIR: "eco.string.map"({{[^)]*}}) <{callee = @StringTemplateTiersTest_shift_{{[^,]*}}, result_kind = 3 : i64
 -- CHECK-MLIR: "eco.string.map"({{[^)]*}}) <{result_kind = 3 : i64
 -- CHECK-MLIR-NOT: @Elm_Kernel_String_foldl
@@ -24,13 +27,15 @@ No call of the String kernels is left. The results are checked too.
 -- CHECK-MLIR-NOT: @Elm_Kernel_String_any
 
 
+{-| Returns the next Char. It is passed to `String.map` only through the list `fs`.
+-}
 bump : Char -> Char
 bump c =
     Char.fromCode (Char.toCode c + 1)
 
 
-{-| Only ever passed to `String.map` directly, so its lambda set at that call is a singleton (a
-function also put in `fs` would share a set with the list's other members).
+{-| Returns the next Char. Unlike `bump` it is passed to `String.map` directly and is not in `fs`,
+so that the compiler knows it is the only function at that call.
 -}
 shift : Char -> Char
 shift c =

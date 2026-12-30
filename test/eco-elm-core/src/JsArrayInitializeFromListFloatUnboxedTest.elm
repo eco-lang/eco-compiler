@@ -1,12 +1,11 @@
 module JsArrayInitializeFromListFloatUnboxedTest exposing (main)
 
-{-| `Array.foldr (::) []` rebuilds the `List Float` an `Array` was made from with `Array.fromList`.
+{-| An `Array` of Floats holds them natively as raw values, not as pointers to boxed ones. The
+runtime must know which kind an array holds, or it would read an element's bits as something else.
 
-The list `[1.5, 2.5]` is logged after the round trip and compared with the original.
-
-## eco
-
-`Array.fromList` reaches the `initializeFromList` JsArray kernel and `Array.foldr` the `foldr` kernel (elm-kernel/src/core/JsArray.cpp). The test exercises unboxed Float elements across both kernel paths: the values must keep their bits whichever way the kernels store and hand them back. The Char form is test/eco-elm-core/src/JsArrayInitializeFromListCharUnboxedTest.elm.
+The program makes an `Array` from the list `[1.5, 2.5]` with `Array.fromList` and turns it back
+into a list with `Array.foldr (::) []`. It logs the result and whether it equals the original.
+Natively the array is filled by `initializeFromList` in elm-kernel/src/core/JsArray.cpp.
 
 -}
 

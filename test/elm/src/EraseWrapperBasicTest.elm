@@ -1,12 +1,15 @@
 module EraseWrapperBasicTest exposing (main)
 
-{-| Values of single-constructor, single-field ("wrapper") types built,
-unwrapped and passed around in the ways `EraseWrappers`
-(plans/constructor-representation-levels.md E1a) rewrites: a saturated
+{-| A _wrapper_ is a type with one constructor of one field.
+`Compiler.MonoOpt.EraseWrappers` can represent its values as the field itself,
+which changes how they are built, read and passed around. A place it missed
+would read a value in the wrong representation.
+
+The program logs results that pass through these places: a saturated
 constructor call, the constructor as a first-class function (`List.map Name`),
 unwrapping in a function parameter, in a `let` and in a `case`, a wrapper
-returned from a function that is not inlined, a wrapper inside a record, a
-tuple, a `Maybe` and a list, and `==` on wrapped values.
+returned from a function that is meant not to be inlined, a wrapper inside a
+record, a tuple, a `Maybe` and a list, and `==` on wrapped values.
 
 -}
 
@@ -24,19 +27,27 @@ tuple, a `Maybe` and a list, and `==` on wrapped values.
 import Html exposing (text)
 
 
+{-| A wrapper of a String.
+-}
 type Name
     = Name String
 
 
+{-| A wrapper of a list.
+-}
 type Score
     = Score (List Int)
 
 
+{-| Returns the String of a name, unwrapped in the parameter.
+-}
 unName : Name -> String
 unName (Name s) =
     s
 
 
+{-| Returns a greeting for `name`, which it unwraps in a `let`.
+-}
 greet : Name -> String
 greet name =
     let
@@ -46,6 +57,8 @@ greet name =
     "hello " ++ s
 
 
+{-| Returns the name `s` in lower case. It is recursive so that it is not inlined.
+-}
 makeName : Int -> String -> Name
 makeName n s =
     if n > 100 then
@@ -55,6 +68,8 @@ makeName n s =
         Name (String.toLower s)
 
 
+{-| Returns the sum of a score, unwrapped in a `case`.
+-}
 scoreTotal : Score -> Int
 scoreTotal score =
     case score of
@@ -62,10 +77,14 @@ scoreTotal score =
             List.sum xs
 
 
+{-| A record with a wrapper in a field.
+-}
 type alias Rec =
     { who : Name, n : Int }
 
 
+{-| Joins two names, unwrapping both and wrapping the result.
+-}
 append : Name -> Name -> Name
 append (Name a) (Name b) =
     Name (a ++ b)

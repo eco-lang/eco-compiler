@@ -1,9 +1,13 @@
 //===- Http2.cpp - HTTP/2 server connections on the IoReactor -------------===//
 //
-// nghttp2 must not be re-entered from its own callbacks, yet a callback (a tunnel handler answering a ping, a stream
-// closing) often wants to send. `processing_` and `flushing_` mark that nghttp2 is running; `afterIo` called meanwhile
-// returns at once or only sets `flushAgain_`, and the running `flush` loops until nothing more was asked for. A `done`
-// whose END_STREAM has been framed waits in `sentDones_` and becomes the completion of the next `Conn::write`.
+// Re-entry. `processing_` marks that `process` is feeding nghttp2, and `flushing_` that `flush` is taking frames from
+// it. A call that wants to send, made meanwhile from a callback, queues its frame with nghttp2 and calls `afterIo`,
+// which then does no IO: while input is fed it returns at once, because the step that called `process` flushes next,
+// and during a flush it sets `flushAgain_`, which makes the running `flush` loop once more.
+//
+// Completions. nghttp2 reports that a frame was sent in the same call that hands out the frame's last bytes. The `done`
+// of a response whose END_STREAM is reported this way waits in `sentDones_` until `flush` passes those bytes to
+// `Conn::write`, and becomes the completion of that write. If the session fails first, `fatal` calls it with ECANCELED.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,20 +30,20 @@ namespace Eco::System::HttpSrv {
 
 namespace {
 
-// Returns the shared reactor.
+/// Returns the process's reactor.
 IoReactor& reactor() { return IoReactor::instance(); }
 
-// Returns the reactor time `ms` milliseconds from now, or 0 (no deadline) when `ms` is 0 or less.
+/// Returns the reactor time `ms` milliseconds from now, or 0 (no deadline) when `ms` is 0 or less.
 int64_t after(int64_t ms) { return ms > 0 ? reactor().nowMs() + ms : 0; }
 
-// Returns `s` with ASCII letters lower-cased.
+/// Returns `s` with ASCII letters lower-cased.
 std::string lowerAscii(std::string_view s) {
     std::string out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
 }
 
-// Returns `s` without leading and trailing spaces and tabs.
+/// Returns `s` without leading and trailing spaces and tabs.
 std::string trimmed(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
@@ -47,7 +51,7 @@ std::string trimmed(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// Returns whether `a` and `b` are equal, ignoring ASCII case.
+/// Returns whether `a` and `b` are equal, ignoring ASCII case.
 bool iequal(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -58,7 +62,7 @@ bool iequal(const std::string& a, const std::string& b) {
     return true;
 }
 
-// Returns the current time as an HTTP date (IMF-fixdate), such as "Wed, 07 Oct 2026 08:49:37 GMT".
+/// Returns the current time as an HTTP date (IMF-fixdate), such as "Wed, 07 Oct 2026 08:49:37 GMT".
 std::string httpDate() {
     std::time_t t = std::time(nullptr);
     struct tm g;
@@ -68,8 +72,8 @@ std::string httpDate() {
     return buf;
 }
 
-// Returns whether a response field named `lower` is dropped: a connection-specific field, which HTTP/2 forbids, or
-// `content-length`, which the server writes itself.
+/// Returns whether the response field `lower`, a lower-case name, is dropped whatever its value: a
+/// connection-specific field, which HTTP/2 forbids, or `content-length`, which the server writes itself.
 bool droppedResponseField(const std::string& lower) {
     return lower == "connection" || lower == "keep-alive" || lower == "proxy-connection" ||
            lower == "transfer-encoding" || lower == "upgrade" || lower == "content-length";
@@ -81,54 +85,61 @@ bool droppedResponseField(const std::string& lower) {
 // Stream state
 // ---------------------------------------------------------------------------
 
-// One open stream: the request as it arrives, then the response being sent, or the tunnel it became.
-//
-// `st` moves forward only: Headers until the header block ends, Body until END_STREAM, Delivered while the program
-// owes an answer (a CONNECT is Delivered as soon as its headers end), then Responding, or Tunnel once `bindTunnel`
-// binds it. A stream that closes in any state is erased by `closeStream`.
+/// One open stream: the request as it arrives, then the response being sent, or the tunnel it became. It lasts until
+/// `closeStream` erases it or the protocol is destroyed.
 struct Http2Protocol::Stream {
+    /// How far the stream has got. It only moves forward, and may skip states.
+    ///
+    /// Headers: the header block is arriving. Body: the rest of the request is. Delivered: the program owes an answer;
+    /// a CONNECT gets here as soon as its headers end. Responding: an answer from the program or from the server itself
+    /// is being sent, or the stream is being reset. Tunnel: `bindTunnel` has bound a handler.
     enum class St : uint8_t { Headers, Body, Delivered, Responding, Tunnel };
     int32_t id = 0;
     St st = St::Headers;
-    int64_t key = 0;            // the outstanding key while Delivered, else 0
+    int64_t key = 0;            ///< The outstanding key while Delivered, else 0.
     // The request.
     std::string method, scheme, authority, path, protocol;
     std::vector<std::pair<std::string, std::string>> headers;
-    int64_t cookieIndex = -1;   // the joined cookie field in `headers`
-    size_t headerBytes = 0;
-    bool tooLarge = false;
-    std::string body;           // counted in buffered_
+    int64_t cookieIndex = -1;   ///< The index in `headers` of the joined cookie field, or -1 for none.
+    size_t headerBytes = 0;     ///< The size of the header list so far, as counted against `maxHeaderSize`.
+    bool tooLarge = false;      ///< The header list passed `maxHeaderSize`, and is no longer stored.
+    std::string body;           ///< Counted in `buffered_`.
     bool isHead = false;
-    bool connect = false;       // CONNECT, with or without :protocol
-    int64_t deadline = 0;       // reactor time `after(cfg_.requestMs)` while Headers / Body; 0 = none
+    bool connect = false;       ///< The request is a CONNECT, with or without `:protocol`.
+    int64_t deadline = 0;       ///< The reactor time by which the request must be complete, or 0 for none.
     // The response.
-    bool rstAfterSend = false;  // RST_STREAM(NO_ERROR) after our END_STREAM
-    std::string out;            // DATA still to frame (from outOff)
+    bool rstAfterSend = false;  ///< Reset with NO_ERROR after our END_STREAM, if the client's side is still open.
+    std::string out;            ///< DATA to send; the bytes before `outOff` have been framed.
     size_t outOff = 0;
-    bool outEnd = false;        // END_STREAM after `out`
-    bool deferred = false;      // the data provider returned NGHTTP2_ERR_DEFERRED
-    std::function<void(int)> done;
+    bool outEnd = false;        ///< END_STREAM follows `out`.
+    bool deferred = false;      ///< nghttp2 has been told there is no DATA, and waits for a resume.
+    std::function<void(int)> done;   ///< What `respond` was given, until END_STREAM is sent or it fails; may be null.
     // Tunnels.
     std::unique_ptr<H2StreamHandler> tunnel;
-    bool notifyWritable = false;   // `out` reached Conn::kLowWatermark: onWritable when it drains
-    std::string tunnelIn;       // received before the tunnel was bound (counted in buffered_)
+    bool notifyWritable = false;   ///< `out` reached `Conn::kLowWatermark`: call `onWritable` when it drains.
+    std::string tunnelIn;       ///< Received by a CONNECT before a tunnel was bound; counted in `buffered_`.
 };
 
 // ---------------------------------------------------------------------------
 // nghttp2 callbacks
 // ---------------------------------------------------------------------------
 
-// The nghttp2 session callbacks. Each receives the `Http2Protocol` as its user data.
+/// The nghttp2 session callbacks, and the source of response DATA. Each callback gets the `Http2Protocol` as its user
+/// data.
+///
+/// They are static members of a nested struct, rather than free functions, so that they can use the protocol's private
+/// members. Except for `readData`, each returns 0, which tells nghttp2 to go on.
 struct Http2Protocol::Cb {
-    // Returns the protocol passed as user data `ud`.
+    /// Returns the protocol passed as the user data `ud`. It is valid for the callback, since it owns the session.
     static Http2Protocol* self(void* ud) { return static_cast<Http2Protocol*>(ud); }
 
-    // Returns whether `f` is the HEADERS frame that opens a request.
+    /// Returns whether `f` is a HEADERS frame that opens a request, rather than one that carries trailers.
     static bool isRequestHeaders(const nghttp2_frame* f) {
         return f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST;
     }
 
-    // Opens a stream for a new request and starts its request deadline.
+    /// Opens a stream for a new request and starts its request deadline. Ignores trailers, and everything once the
+    /// connection has ended.
     static int beginHeaders(nghttp2_session*, const nghttp2_frame* f, void* ud) {
         Http2Protocol* p = self(ud);
         if (p->done_ || !isRequestHeaders(f)) return 0;
@@ -139,16 +150,17 @@ struct Http2Protocol::Cb {
         return 0;
     }
 
-    // Records one request header field, counting it against `maxHeaderSize` and joining cookie fields.
+    /// Records one request header field, counting it against `maxHeaderSize` and joining cookie fields. Trailers, and
+    /// the fields after the limit was passed, are ignored.
     static int header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t nl,
                       const uint8_t* value, size_t vl, uint8_t, void* ud) {
         Http2Protocol* p = self(ud);
-        if (!isRequestHeaders(f)) return 0;   // trailers are ignored
+        if (!isRequestHeaders(f)) return 0;
         Stream* s = p->find(f->hd.stream_id);
         if (!s || s->tooLarge) return 0;
         s->headerBytes += nl + vl + 32;
         if (static_cast<int64_t>(s->headerBytes) > p->cfg_.maxHeaderSize) {
-            s->tooLarge = true;   // stop storing; 431 at the end of the block
+            s->tooLarge = true;   // `endHeaders` answers 431
             s->headers.clear();
             s->headers.shrink_to_fit();
             return 0;
@@ -178,7 +190,8 @@ struct Http2Protocol::Cb {
         return 0;
     }
 
-    // Acts on a received HEADERS or DATA frame: ends the header block, and handles END_STREAM.
+    /// Acts on a received HEADERS or DATA frame: ends the header block of a request, and on END_STREAM completes the
+    /// request or tells the bound tunnel.
     static int frameRecv(nghttp2_session*, const nghttp2_frame* f, void* ud) {
         Http2Protocol* p = self(ud);
         if (p->done_) return 0;
@@ -208,8 +221,9 @@ struct Http2Protocol::Cb {
         }
     }
 
-    // Takes a piece of DATA for stream `sid`: buffers it as body, keeps it for a pending tunnel, hands it to a bound
-    // tunnel, or drops it, giving back flow-control window as the header's file comment describes.
+    /// Takes a piece of DATA for stream `sid`: buffers it as body, keeps it for a CONNECT not yet answered, hands it to
+    /// a bound tunnel, or drops it, giving back flow-control window as the header's file comment describes. Answers 413
+    /// when the body would pass `maxBodySize`.
     static int dataChunk(nghttp2_session* session, uint8_t, int32_t sid, const uint8_t* data,
                          size_t len, void* ud) {
         Http2Protocol* p = self(ud);
@@ -234,7 +248,7 @@ struct Http2Protocol::Cb {
             return 0;
         case Stream::St::Delivered:
             if (s->connect) {
-                // Kept for a tunnel, with its stream window not given back, so the window bounds it.
+                // The stream window is not given back, so it bounds `tunnelIn`.
                 s->tunnelIn.append(reinterpret_cast<const char*>(data), len);
                 p->buffered_ += len;
                 p->connPending_ += len;
@@ -255,14 +269,15 @@ struct Http2Protocol::Cb {
         }
     }
 
-    // Forgets stream `sid`, closed with error code `code`.
+    /// Forgets stream `sid`, which nghttp2 has closed with error code `code`.
     static int streamClose(nghttp2_session*, int32_t sid, uint32_t code, void* ud) {
         self(ud)->closeStream(sid, code);
         return 0;
     }
 
-    // After a frame with END_STREAM is sent, moves the stream's `done` to wait for the write, and resets the stream
-    // with NO_ERROR if it was marked for that (`rstAfterSend`) and the client's side is still open.
+    /// When nghttp2 reports a frame with END_STREAM as sent, moves the stream's `done` to `sentDones_`, and resets the
+    /// stream with NO_ERROR if it was marked for that (`rstAfterSend`) and the client's side is still open. Ignores
+    /// other frames.
     static int frameSend(nghttp2_session* session, const nghttp2_frame* f, void* ud) {
         Http2Protocol* p = self(ud);
         if ((f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) ||
@@ -281,7 +296,7 @@ struct Http2Protocol::Cb {
         return 0;
     }
 
-    // Fails the stream's `done` with ECANCELED when its HEADERS or DATA cannot be sent.
+    /// Fails the stream's `done` with ECANCELED when nghttp2 reports that its HEADERS or DATA could not be sent.
     static int frameNotSend(nghttp2_session*, const nghttp2_frame* f, int, void* ud) {
         Http2Protocol* p = self(ud);
         if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
@@ -294,8 +309,10 @@ struct Http2Protocol::Cb {
         return 0;
     }
 
-    // Copies up to `len` queued response bytes of stream `sid` into `buf`, sets EOF once an ended queue is empty, and
-    // returns NGHTTP2_ERR_DEFERRED for a tunnel with nothing queued, until `tunnelWrite` or `tunnelEnd` resumes it.
+    /// Supplies the DATA of a response: copies up to `len` queued bytes of stream `sid` into `buf` and returns how
+    /// many, setting EOF in `flags` with the last bytes of an ended queue. For a tunnel that has nothing queued and has
+    /// not been ended it returns NGHTTP2_ERR_DEFERRED, after which nghttp2 does not ask again until `tunnelWrite` or
+    /// `tunnelEnd` resumes the stream. For a stream that is not open it returns an error that fails only that stream.
     static nghttp2_ssize readData(nghttp2_session*, int32_t sid, uint8_t* buf, size_t len,
                                   uint32_t* flags, nghttp2_data_source*, void* ud) {
         Http2Protocol* p = self(ud);
@@ -395,7 +412,7 @@ void Http2Protocol::onOpen(Conn& c) {
         closing_ = true;
         (void)nghttp2_session_terminate_session(session_, NGHTTP2_NO_ERROR);
     } else {
-        c.setDeadline(Conn::kTimerIdle, after(cfg_.headersMs));   // the first bytes (slowloris)
+        c.setDeadline(Conn::kTimerIdle, after(cfg_.headersMs));
     }
     afterIo(c);
 }
@@ -426,10 +443,9 @@ void Http2Protocol::process(Conn& c) {
             take = std::min(avail, frameLeft_);
             frameLeft_ -= take;
         } else {
-            // A frame boundary: one frame at a time, so the outstanding cap
-            // (maxConcurrentStreams) stops exactly at a frame.
+            // A frame boundary. Feeding one frame at a time lets the cap stop input before the next request.
             if (capped()) break;
-            if (avail < 9) break;
+            if (avail < 9) break;   // a frame header is 9 bytes, the first 3 the payload's length
             const auto* h = reinterpret_cast<const unsigned char*>(in_.data() + inOff_);
             size_t total = 9 + ((static_cast<size_t>(h[0]) << 16) | (static_cast<size_t>(h[1]) << 8) |
                                 static_cast<size_t>(h[2]));
@@ -503,15 +519,13 @@ void Http2Protocol::flush(Conn& c) {
 
 void Http2Protocol::afterIo(Conn& c) {
     if (done_ || !session_) return;
-    // A call from inside nghttp2 only queues; the running step frames it.
     if (processing_) return;
     if (flushing_) {
         flushAgain_ = true;
         return;
     }
-    // Frame what is queued first (answered streams close when their
-    // END_STREAM is out, so input held back by the cap then finds them
-    // closed), then the input, then its answers (SETTINGS ACK, ...).
+    // What is queued goes first: an answered stream can close once its END_STREAM is out, so that input held back
+    // by the cap then finds it closed. The second flush sends nghttp2's replies to the input, such as acknowledgements.
     flush(c);
     if (done_) return;
     process(c);
@@ -543,8 +557,8 @@ void Http2Protocol::notifyWritable() {
     }
 }
 
-// The stream may end inside a call the handler itself made (a reset framed by its own tunnelReset), so the last
-// reference is dropped by a later reactor command.
+// A stream may end inside a call its handler made, such as a `tunnelReset`, so the last reference is dropped by a later
+// reactor command. The pointer is shared only because the command must be copyable.
 void Http2Protocol::retireTunnel(std::unique_ptr<H2StreamHandler> t, uint32_t code) {
     if (!t) return;
     std::shared_ptr<H2StreamHandler> sp(std::move(t));
@@ -559,7 +573,7 @@ void Http2Protocol::maybeClose(Conn& c) {
     bool live = false;
     for (const auto& kv : streams_) {
         Stream::St st = kv.second->st;
-        // A request still arriving can complete unless the peer half-closed.
+        // After the peer's FIN the rest of a request cannot arrive.
         bool arriving = !peerEof_ && (st == Stream::St::Headers || st == Stream::St::Body);
         if (arriving || st == Stream::St::Delivered || st == Stream::St::Responding ||
             st == Stream::St::Tunnel) {
@@ -570,7 +584,7 @@ void Http2Protocol::maybeClose(Conn& c) {
     bool finished = !wantRead && !wantWrite;
     bool drained = (peerEof_ || closing_) && !live && !wantWrite;
     if (!finished && !drained) return;
-    // Everything framed is queued on the Conn: close after it (FIN, drain).
+    // What was framed is already queued on the `Conn`, which sends it before it closes.
     done_ = true;
     for (auto& kv : streams_) {
         Stream& s = *kv.second;
@@ -587,11 +601,9 @@ void Http2Protocol::maybeClose(Conn& c) {
 }
 
 void Http2Protocol::fatal(Conn& c) {
-    // A connection error: nghttp2 has usually queued a GOAWAY; send what is
-    // framed, then close.
     if (done_) return;
     if (session_) {
-        for (int i = 0; i < 4; ++i) {   // bounded: the GOAWAY and little else
+        for (int i = 0; i < 4; ++i) {   // bounded: enough for a GOAWAY, not for everything queued
             const uint8_t* data = nullptr;
             nghttp2_ssize n = nghttp2_session_mem_send2(session_, &data);
             if (n <= 0) break;
@@ -643,7 +655,7 @@ void Http2Protocol::onEof(Conn& c) {
 }
 
 void Http2Protocol::onError(Conn& c, int /*err*/, const std::string& /*code*/) {
-    if (!c.aborted()) c.abort(false);   // onCloseAll fails what is pending
+    if (!c.aborted()) c.abort(false);   // `onCloseAll` fails what is pending
 }
 
 void Http2Protocol::onWritable(Conn& c) {
@@ -655,10 +667,10 @@ void Http2Protocol::onTimer(Conn& c, int timerId) {
     if (done_) return;
     if (timerId == Conn::kTimerIdle) {
         if (closing_) {
-            c.abort(false);   // closeServer's deadline
+            c.abort(false);   // the server's close deadline
             return;
         }
-        // Idle (or no first bytes): GOAWAY(NO_ERROR); the session then ends.
+        // Once this GOAWAY is sent nghttp2 wants no more IO, and `maybeClose` closes the connection.
         (void)nghttp2_session_terminate_session(session_, NGHTTP2_NO_ERROR);
         afterIo(c);
         return;
@@ -693,7 +705,7 @@ void Http2Protocol::onCloseAll(Conn& /*c*/) {
         }
         if (s.tunnel) retireTunnel(std::move(s.tunnel), NGHTTP2_CANCEL);
     }
-    // The keys stay in sh_->keys: the close hook reports them (ConnGone).
+    // The keys stay in `sh_->keys`, for the close hook to report.
 }
 
 // --- Requests ------------------------------------------------------------------
@@ -726,7 +738,7 @@ void Http2Protocol::endHeaders(Stream& s) {
             return;
         }
     }
-    // The authority (from `:authority`, or else Host) must be a valid Host value, as HTTP/1's Host is.
+    // `s.authority` is `:authority` or, without one, the Host value.
     if (!s.authority.empty() && !validHostValue(s.authority)) {
         ownResponse(s, 400);
         return;
@@ -737,7 +749,7 @@ void Http2Protocol::endHeaders(Stream& s) {
             ownResponse(s, 501);
             return;
         }
-        deliver(s);   // on HEADERS: a CONNECT never ends
+        deliver(s);   // now, since its END_STREAM may not come before it is answered
     }
 }
 
@@ -794,7 +806,7 @@ void Http2Protocol::consumeConnection() {
     if (connPending_ == 0 || !session_) return;
     size_t budget = static_cast<size_t>(
         std::max<int64_t>(cfg_.maxBodySize * 2, static_cast<int64_t>(kInitialWindow)));
-    if (buffered_ > budget) return;   // released when bodies are delivered or dropped
+    if (buffered_ > budget) return;
     (void)nghttp2_session_consume_connection(session_, connPending_);
     connPending_ = 0;
 }
@@ -804,7 +816,7 @@ void Http2Protocol::ownResponse(Stream& s, int64_t status) {
     s.headers.clear();
     s.st = Stream::St::Responding;
     s.deadline = 0;
-    s.rstAfterSend = true;   // RST_STREAM(NO_ERROR) if the request is still open
+    s.rstAfterSend = true;
     ResponseData r;
     r.status = status;
     if (!submitResponse(s, r, false)) {
@@ -813,7 +825,7 @@ void Http2Protocol::ownResponse(Stream& s, int64_t status) {
 }
 
 bool Http2Protocol::submitResponse(Stream& s, const ResponseData& r, bool tunnelHead) {
-    int64_t status = (r.status < 200 || r.status > 999) ? 500 : r.status;   // 1xx / 101 → 500
+    int64_t status = (r.status < 200 || r.status > 999) ? 500 : r.status;
     bool noBody = status == 204 || status == 304;
     std::vector<std::pair<std::string, std::string>> fields;
     fields.reserve(r.headers.size() + 3);
@@ -874,7 +886,7 @@ void Http2Protocol::closeStream(int32_t id, uint32_t code) {
         d(ECANCELED);
     }
     if (s->tunnel) retireTunnel(std::move(s->tunnel), code);
-    // A delivered, unanswered key stays outstanding, so rapid resets still count against the cap.
+    // `keyStream_` is left alone, so that rapid resets still count against the cap.
     consumeConnection();
 }
 
@@ -887,13 +899,13 @@ bool Http2Protocol::respond(Conn& c, int64_t key, ResponseData r, bool /*forceCl
     retireKey(key);
     Stream* s = find(sid);
     if (!s || s->st != Stream::St::Delivered) {
-        afterIo(c);   // a reset stream: the cap may have freed
+        afterIo(c);   // retiring the key may have lifted the cap
         return false;
     }
     s->key = 0;
     s->st = Stream::St::Responding;
     if (s->connect) {
-        // A CONNECT not handed off: the request side is still open.
+        // The CONNECT did not become a tunnel, and the client's side of its stream may still be open.
         buffered_ -= std::min(buffered_, s->tunnelIn.size());
         s->tunnelIn.clear();
         s->rstAfterSend = true;

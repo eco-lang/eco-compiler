@@ -1,6 +1,8 @@
-//===- EcoLazyEngine.cpp - The lazy JIT engine ----------------------------===//
+//===- EcoLazyEngine.cpp - The engine that lowers a program as it runs ----===//
 
 #include "EcoLazyEngine.h"
+
+#include "../codegen/Passes/EcoSymbolScan.h"
 #include "EcoLoopSwap.h"
 
 #include "EcoJitTls.h"
@@ -52,64 +54,82 @@ namespace eco::jit {
 
 namespace rp = eco::run::cache;
 
-/**
- * The run profile's state for one run (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md
- * Design 2, 5, 6). Per unit: the key and first publication, written once by the publishing thread
- * before the release store of `ready`; the low-bar vote. The monitor builds snapshots and joins;
- * no lock but `snapMu` (the monitor against a test host's last snapshot).
- */
+/// The state of the run profile, the cache's record of which units earlier runs found hot, for this run.
+///
+/// It exists only in a run with a unit cache and tiering. The thread that publishes a unit writes its `key`, `ord` and
+/// `firstNs` once, before `ready`, and then marks the unit if it is already known to be predicted hot. The monitor's
+/// thread joins, which is to apply the cache's record to this run, and makes snapshots of this run for the cache.
+/// `runProfileFlush` can make a snapshot on another thread, so `snapMu` lets one be made at a time.
 struct LazyEngine::RunProf {
+    /// Hashes a key by its first bytes, which will do since a key is itself a hash.
     struct KeyHash {
+        /// Returns the hash of `k`.
         size_t operator()(const rp::ProfileKey &k) const {
             size_t h;
             std::memcpy(&h, k.data(), sizeof h);
             return h;
         }
     };
-    using Votes = std::unordered_map<rp::ProfileKey, uint8_t, KeyHash>;   // value: 1 predicted
+    /// The units predicted to be hot, by key. The value is always 1.
+    using Votes = std::unordered_map<rp::ProfileKey, uint8_t, KeyHash>;
 
     rp::RunProfileMode mode = rp::RunProfileMode::Off;
-    bool lb = false, sd = false;   // in use (mode On, after Design 13)
-    std::string dropped;           // techniques asked for but off, and why
-    uint32_t units = 0;
+    // Whether the lower threshold for units predicted hot, and the seeding of speculation, are in use.
+    bool lb = false, sd = false;
+    std::string dropped;           // which techniques were asked for but are not in use, and why
+    uint32_t units = 0;            // the code units; the arrays have one element more
+    // For each unit, the key of its tier-0 object. Valid once `ready` is set, as are `ord` and `firstNs`.
     std::unique_ptr<rp::ProfileKey[]> key;
-    std::unique_ptr<std::atomic<uint8_t>[]> ready;      // 1: key, ord and firstNs written
+    std::unique_ptr<std::atomic<uint8_t>[]> ready;      // whether the unit was published with its key noted
+    // The place, from 1, in the order in which noted units were published after main; 0 for one published before.
     std::unique_ptr<uint32_t[]> ord;
-    std::unique_ptr<int64_t[]> firstNs;                 // hotMonotonicNs of the publication
-    std::unique_ptr<std::atomic<uint8_t>[]> predicted;  // 1: the vote predicts it (LB)
-    std::atomic<uint32_t> nextOrd{0};
+    std::unique_ptr<int64_t[]> firstNs;                 // when it was published, on the clock of `hotMonotonicNs`
+    // Whether the record predicts the unit to be hot. Set by the join or, for a unit published later, at publication.
+    std::unique_ptr<std::atomic<uint8_t>[]> predicted;
+    std::atomic<uint32_t> nextOrd{0};                   // the last `ord` given out
+    // The predictions, and the pointer through which other threads see them. Set once, by the join in mode `On`;
+    // otherwise null.
     std::unique_ptr<Votes> votesOwner;
     std::atomic<const Votes *> votes{nullptr};
-    // The monitor's (and runProfileFlush's, under snapMu).
+    // Guards the making of a snapshot, and `lastSnapNs`, `lastHot` and `lastSeen`.
     std::mutex snapMu;
-    bool joined = false;
+    bool joined = false;       // used by the monitor's thread only
+    // When a round of the monitor last made a snapshot, even one it did not report, or 0.
     int64_t lastSnapNs = 0;
+    // How many hot units, and how many others, the last snapshot of a round had. A round that finds the same reports
+    // none.
     size_t lastHot = SIZE_MAX, lastSeen = SIZE_MAX;
-    // Totals (any thread reads).
+    // Counts for `totals`: records and runs in the cache's record, units predicted hot among those published, units
+    // seeded, snapshots reported to the cache, and units noted.
     std::atomic<uint32_t> records{0}, runs{0}, predictedCount{0}, seeded{0}, snapshots{0},
         published{0};
-    std::atomic<int64_t> joinNs{0};
+    std::atomic<int64_t> joinNs{0};   // how long after main the join was, or 0
 };
 
 char LinkLeftNoTrace::ID = 0;
 
 namespace {
 
+/// The function that the calling thread is making a unit for. See `currentLoweringFunction`.
 thread_local llvm::StringRef tlLoweringFunction;
+/// Why the calling thread is making a unit. See `currentLoweringReason`.
 thread_local LowerReason tlLoweringReason = LowerReason::Start;
-// Inside a unit's work on this compile thread: `unitBegins` was called and
-// `unitEnds` is still owed (a Demand item lowers and publishes in one go).
+/// Whether this compile thread has called `unitBegins` for a unit or a loop entry and still owes `unitEnds`. It is not
+/// set while the thread prepares the split facts for tier 1. A unit that is lowered because of a first call, or before
+/// main, is also published within the same pair, if its lowering succeeds.
 thread_local bool tlInUnit = false;
-// The site id of the lazy loop entry this compile thread lowers or links
-// (HEAP_108), UINT32_MAX otherwise: an absorbed fatal error's log row.
+/// The site id of the loop entry this compile thread is making, or UINT32_MAX. It tells `absorbSpeculativeFatal`
+/// which row of the unit log to write.
 thread_local uint32_t tlLoweringSite = UINT32_MAX;
+/// The engine that is the target of the resolver, or null.
 std::atomic<LazyEngine *> gRunning{nullptr};
-// Held by the before-exit hook while it uses the running engine, and by
-// ~LazyEngine while it stops being the running one, so the hook never uses an
-// engine being destroyed (06 review S10).
+/// Held by the hook that runs before the process exits while it uses `gRunning`, and by the destructor while it
+/// clears that, so that the hook never uses an engine that is being destroyed.
 std::mutex gRunningMutex;
+/// Set by the first thread that calls `LazyEngine::reportFatal`.
 std::atomic_flag gLateReporter = ATOMIC_FLAG_INIT;
 
+/// Returns the time in nanoseconds on a clock that never goes back, the one of `hotMonotonicNs`.
 int64_t monotonicNs() {
 #if defined(_WIN32)
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -122,6 +142,7 @@ int64_t monotonicNs() {
 #endif
 }
 
+/// Returns the operating system's id of the calling thread.
 int64_t currentTid() {
 #if defined(_WIN32)
     return (int64_t)GetCurrentThreadId();
@@ -134,14 +155,14 @@ int64_t currentTid() {
 #endif
 }
 
-// Blocks the calling thread for ever (a second failing compile thread, or a
-// mutator whose unit failed: the process is ending).
+/// Blocks the calling thread for ever. For a thread that cannot go on while another one ends the process.
 [[noreturn]] void blockForever() {
     for (;;)
         std::this_thread::sleep_for(std::chrono::hours(24));
 }
 
-// Returns `text` on one line: each line break becomes "; ".
+/// Returns `text` as one line: line feeds at its end are removed, and each other one becomes "; ". Carriage returns are
+/// dropped.
 std::string oneLine(llvm::StringRef text) {
     std::string out;
     for (char c : text.rtrim("\n")) {
@@ -159,26 +180,36 @@ llvm::StringRef currentLoweringFunction() { return tlLoweringFunction; }
 
 LowerReason currentLoweringReason() { return tlLoweringReason; }
 
-/**
- * The unit log (Design 18, `ECO_RUN_UNIT_LOG=<prefix>`): five CSV files a
- * row at a time, each row one `write` on a file opened for appending, by the
- * thread the event happens on, from a stack buffer (nothing on the Elm heap).
- */
+/// The unit log, the files that `ECO_RUN_UNIT_LOG=<prefix>` asks for, which record what the engine did.
+///
+/// Five CSV files grow during the run: `<prefix>.functions.csv`, `plan`, `events`, `code` and `objects`. The thread on
+/// which something happens writes its row at once, with a single write to a file opened for appending. Writing a row
+/// allocates nothing, so it is safe on the mutator too. The files of the end, `<prefix>.hot.csv` and others, are
+/// written whole by `finishForExit`, if the run looked for hot units.
+///
+/// A row of `events` or `objects` that is not about a code unit has a negative number in place of the unit. In `events`
+/// that is main (-1), the exit (-4), the outcome of tiering (-5) or that of loop swapping (-6). In `objects` it is the
+/// stubs (-2), the data unit (-3), the counters (-4), the swap page (-6) or the memory of the call-target profile (-7).
+/// The rows of `code` are about functions, by index, apart from one for the stubs (-2).
+///
+/// Rows can be written by several threads at once. The files of the end must be written by one at a time. The five
+/// files stay open until the log is destroyed. A log must not be copied, because each copy would close the same files.
 class UnitLog {
 public:
-    // Opens `<prefix>.{functions,plan,events,code,objects}.csv`; returns null
-    // after a message on stderr if one cannot be created.
+    /// Creates the five files, replacing old ones, and removes the `hot.csv`, `profile.csv` and `feedback.txt` that an
+    /// earlier run left. An old `runprof.csv` stays, unless this run writes one.
+    ///
+    /// `epochNs` is the time that the log's times count from, on the clock of `monotonicNs`. Returns null, after a
+    /// message on stderr, if a file cannot be created.
     static std::unique_ptr<UnitLog> open(const std::string &prefix, int64_t epochNs) {
         auto log = std::unique_ptr<UnitLog>(new UnitLog());
         log->epochNs_ = epochNs;
-        // `<prefix>.hot.csv` is written only at the end of a run that
-        // detected hot units (`writeHot`): one left by an earlier run goes
-        // now, so the files of a prefix are always of one run.
+        // A run without hot detection writes no files at its end, and old ones must not pass for its own.
         log->hotPath_ = prefix + ".hot.csv";
         std::remove(log->hotPath_.c_str());
         log->prefix_ = prefix;
-        std::remove((prefix + ".profile.csv").c_str());   // CGEN_112, likewise
-        std::remove((prefix + ".feedback.txt").c_str());  // P3.5, likewise
+        std::remove((prefix + ".profile.csv").c_str());
+        std::remove((prefix + ".feedback.txt").c_str());
         const char *names[] = {"functions", "plan", "events", "code", "objects"};
         for (int k = 0; k < 5; ++k) {
             std::string path = prefix + "." + names[k] + ".csv";
@@ -207,9 +238,11 @@ public:
             }
     }
 
+    /// The files that grow during the run.
     enum File { Functions = 0, Plan, Events, Code, Objects };
 
-    // Writes one formatted row to `file`.
+    /// Adds a row to `file`, formatted as `printf` does. The format must include the line break. A row longer than
+    /// 1023 bytes is cut off there, and loses its line break.
 #if defined(__GNUC__)
     __attribute__((format(printf, 3, 4)))
 #endif
@@ -225,13 +258,10 @@ public:
             n = (int)sizeof buf - 1;
         writeAll(file, buf, (size_t)n);
     }
-    // Writes `text` (any length) to `file` as one write.
+    /// Adds `s`, of any length, to `file`.
     void text(File file, const std::string &s) { writeAll(file, s.data(), s.size()); }
-    // Writes `<prefix>.hot.csv` with `s` as its whole content. Returns false
-    // after a message on stderr when the file cannot be created.
-    // Writes `<prefix>.<name>` (a file written once, at the end of a run)
-    // with `s` as its whole content. Returns false after a message on
-    // stderr when the file cannot be created.
+    /// Writes `<prefix>.<name>` with `s` as its whole content. Returns false, after a message on stderr, if the file
+    /// cannot be created. A write that fails later is not reported.
     bool writeExtra(const std::string &name, const std::string &s) {
         const std::string saved = hotPath_;
         hotPath_ = prefix_ + "." + name;
@@ -239,6 +269,7 @@ public:
         hotPath_ = saved;
         return ok;
     }
+    /// Writes `<prefix>.hot.csv`, as `writeExtra` does its file.
     bool writeHot(const std::string &s) {
 #if defined(_WIN32)
         int fd = _open(hotPath_.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
@@ -257,17 +288,20 @@ public:
 #endif
         return true;
     }
-    // Seconds since the epoch, for a monotonic time `ns`.
+    /// Returns the seconds from the epoch to the time `ns`.
     double seconds(int64_t ns) const { return (double)(ns - epochNs_) / 1e9; }
+    /// Returns the epoch given to `open`.
     int64_t epochNs() const { return epochNs_; }
 
 private:
+    /// Creates a log without files, for `open` to fill in.
     UnitLog() = default;
+    /// Writes the `n` bytes at `p` to `file`.
     void writeAll(File file, const char *p, size_t n) { writeFd(fd_[file], p, n); }
-    // Writes all `n` bytes at `p` to `fd`: a write a signal interrupted is
-    // made again and a short one continued (rows are written on the mutator
-    // too, which takes the sample signal, SYS_013). Any other error ends the
-    // row there.
+    /// Writes the `n` bytes at `p` to the file descriptor `fd`.
+    ///
+    /// It goes on after a short write, and after one that a signal interrupted, since the mutator may be sampled with
+    /// signals. Any other error ends it silently.
     static void writeFd(int fd, const char *p, size_t n) {
         while (n > 0) {
 #if defined(_WIN32)
@@ -283,16 +317,16 @@ private:
             n -= (size_t)w;
         }
     }
-    int fd_[5] = {-1, -1, -1, -1, -1};
+    int fd_[5] = {-1, -1, -1, -1, -1};   // by `File`; -1 is not open
     int64_t epochNs_ = 0;
-    std::string hotPath_;
+    std::string hotPath_;   // the file that `writeHot` writes
     std::string prefix_;
 };
 
 namespace {
 
-// The first 8 bytes of SHA-256 over the units and their members' names in
-// order, as 16 hex digits.
+/// Returns the first 8 bytes of a SHA-256 hash, as 16 hexadecimal digits. The hash is over the names of the members
+/// of each unit in turn, so it identifies how the program is divided.
 std::string planHash(const UnitPlan &plan) {
     llvm::SHA256 h;
     for (const Unit &u : plan.units) {
@@ -306,23 +340,22 @@ std::string planHash(const UnitPlan &plan) {
     return llvm::toHex(llvm::ArrayRef<uint8_t>(d.data(), 8), /*LowerCase=*/true);
 }
 
-// The first 8 bytes of SHA-256 over `bytes`, as 16 hex digits (objects.csv).
+/// Returns the first 8 bytes of the SHA-256 hash of `bytes`, as 16 hexadecimal digits.
 std::string objectHash(llvm::StringRef bytes) {
     std::array<uint8_t, 32> d = llvm::SHA256::hash(
         llvm::ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
     return llvm::toHex(llvm::ArrayRef<uint8_t>(d.data(), 8), /*LowerCase=*/true);
 }
 
-// The before-exit hook (eco_set_before_exit_hook): stops the running
-// engine's compile threads before `std::exit` runs anything.
+/// Stops the background work of the running engine, if there is one. The runtime calls it before it ends the process.
 void stopEngineBeforeExit() {
     std::lock_guard<std::mutex> lock(gRunningMutex);
     if (LazyEngine *e = LazyEngine::running())
         e->finishForExit();
 }
 
-// Adds the [start, end) ranges of `ranges` up: the lowest start and the
-// total size.
+/// Returns the lowest start of the [start, end) `ranges` and the sum of their sizes, which is not the distance to
+/// their end. Both are 0 if there are none.
 std::pair<uint64_t, uint64_t> span(const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
     uint64_t lo = UINT64_MAX, size = 0;
     for (auto [a, b] : ranges) {
@@ -332,8 +365,7 @@ std::pair<uint64_t, uint64_t> span(const std::vector<std::pair<uint64_t, uint64_
     return {ranges.empty() ? 0 : lo, size};
 }
 
-// Returns the lowest start and the highest end of `ranges` ({0, 0} for none):
-// what a publication hook is told an object's code is.
+/// Returns the lowest start and the highest end of the [start, end) `ranges`, or 0 and 0 if there are none.
 std::pair<uint64_t, uint64_t> bounds(const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
     if (ranges.empty())
         return {0, 0};
@@ -345,10 +377,10 @@ std::pair<uint64_t, uint64_t> bounds(const std::vector<std::pair<uint64_t, uint6
     return {lo, hi};
 }
 
-// The slot symbol of a function `f` is `__eco_slot.f` (HEAP_101).
+/// What the symbol of a function's slot begins with. The function's public name follows.
 constexpr char kSlotPrefix[] = "__eco_slot.";
 
-// A start-up row of the lowering report (tiering 12, S0), or nothing without a report.
+/// Returns a scope that records its duration in `stats` as the row `name`, or null if `stats` is null.
 std::unique_ptr<LoweringStats::Scope> startScope(LoweringStats *stats, const char *name) {
     return stats ? std::make_unique<LoweringStats::Scope>(*stats, name)
                  : std::unique_ptr<LoweringStats::Scope>();
@@ -361,14 +393,10 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                    mlir::OwningOpRef<mlir::ModuleOp> frozen, UnitPlan plan,
                    ObjectLoweringOptions lowering, std::unique_ptr<EcoJIT> jit,
                    LazyEngineOptions options) {
-    // The engine; declared before `beforeFailure`, so that on a failure the
-    // engine (which owns the context, module and JIT once they are moved in)
-    // is destroyed only after `beforeFailure` ran.
+    // Declared before `beforeFailure`, and so destroyed after it has run. The engine comes to own the context, the
+    // module and the JIT, which a thread that this function waits for may still be using.
     std::unique_ptr<LazyEngine> e;
-    // Tiering 12, B4: runs on every failure, before the engine and the
-    // module, context and JIT it was given are destroyed: the loader's
-    // background external-name check reads all of them (and, R-B39, runs on
-    // the context's thread pool), so it is joined here.
+    // Calls `beforeCreateFails` on every path that returns an error.
     struct BeforeFailure {
         std::function<void()> fn;
         bool succeeded = false;
@@ -380,10 +408,8 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     if (gRunning.load())
         return llvm::make_error<LoweringError>(LoweringStage::Symbols,
                                                "another JIT program is running in this process");
-    // Compile threads clone and translate units from this one context at the
-    // same time (review finding F8): that needs its multithreading on, and
-    // every dialect loaded before the threads start (loading one is not
-    // thread-safe).
+    // The compile threads work in this one context at the same time. So it must have multithreading on, and must have
+    // loaded every dialect before they start, because loading one is not thread-safe.
     if (!context->isMultithreadingEnabled())
         return llvm::make_error<LoweringError>(
             LoweringStage::Symbols, "the JIT needs an MLIR context with multithreading enabled");
@@ -402,18 +428,22 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     if (!e->module_ && !(e->options_.moduleLoad && e->options_.prebuiltFacts))
         return llvm::make_error<LoweringError>(
             LoweringStage::Plan, "the engine needs a module, or a background load and its facts");
-    if (e->options_.prebuiltFacts) {   // tiering 12: loaded from the program cache
+    if (e->options_.prebuiltFacts) {
         e->facts_ = std::move(e->options_.prebuiltFacts);
     } else {
         auto factsScope = startScope(e->options_.stats, "  start: split facts (base)");
         SplitFactsParams fp = splitFactsParamsForLevel(lowering.optLevel);
-        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto facts = buildSplitFacts(*e->module_, fp.imports, fp.leafMaxOps, nullptr, false,
+                                     e->options_.scan.get());
         factsScope.reset();
         if (!facts)
             return llvm::make_error<LoweringError>(LoweringStage::Plan,
                                                    llvm::toString(facts.takeError()));
         e->facts_ = std::move(*facts);
     }
+    // With bodies still to be read, the facts for tier 1 can only be computed from the scan.
+    if (e->options_.scan && !e->options_.scan->bodies)
+        e->options_.scan.reset();
     auto tablesScope = startScope(e->options_.stats, "  start: engine tables");
     installUnitDiagnosticRouting(*e->context_);
 
@@ -421,8 +451,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         e->programNames_.insert(f.name);
         e->programNames_.insert(f.mlirName);
     }
-    // Every global's name, from the facts (the same names as the module's globals: the facts'
-    // nodes are its symbols), so no module is needed here (A5).
+    // The names of the globals come from the facts, because the module may still be loading.
     forEachSplitFactsGlobal(*e->facts_, [&](llvm::StringRef name) { e->programNames_.insert(name); });
     uint64_t ops = 0;
     for (const Unit &u : e->plan_.units) {
@@ -443,12 +472,10 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     }
     e->held_.resize(units + 1);
     e->hot_.assign(units, 0);
-    // The compile threads, the speculative ones among them (S) and the tier
-    // threads (k), all known before anything is lowered.
+    // The compile threads, and how many of them speculate or do tier work.
     const unsigned threads = effectiveJitThreads(e->options_.threads, availableCpuCount());
     SpeculationOptions spec;
-    // Sync mode tiers inside the first call's pause: every unit published
-    // after main is then a demand publication.
+    // In sync mode speculation is off, so that every unit made at tier 0 after main is made for a first call.
     spec.policy = e->options_.tierSync && e->options_.tier == TierPolicy::On
                       ? SpeculatePolicy::Off
                       : e->options_.speculate;
@@ -456,8 +483,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     if (spec.speculativeThreads == 0)
         spec.policy = SpeculatePolicy::Off;
     e->options_.speculate = spec.policy;
-    // Tier-up (HEAP_106): which units may ever be lowered again, the policy
-    // as the load resolved it, and what this engine itself rules out.
+    // Which units may tier, and whether the run does.
     e->tierEligible_.assign(units + 1, 0);
     for (uint32_t u = 0; u < units; ++u)
         if (eco::jit::tierEligible(e->plan_.units[u].ops, e->plan_.units[u].pinned, /*isData=*/false)) {
@@ -489,11 +515,11 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     }
     if (e->tierOn_) {
         e->tierThreads_ = tierFallback ? 1 : tierK;
-        e->options_.coreSync = true;   // the barrier is registered in `start`
+        e->options_.coreSync = true;
         e->hotBody_ = std::make_unique<std::atomic<uint64_t>[]>(e->plan_.index.functions.size());
         for (size_t i = 0; i < e->plan_.index.functions.size(); ++i)
             e->hotBody_[i].store(0, std::memory_order_relaxed);
-        // The selection, by unit.
+        // The units that the host selected.
         const TierSelection &sel = e->options_.tierSelect;
         if (sel.kind == TierSelection::Kind::Half) {
             e->tierSelected_.assign(units + 1, 0);
@@ -517,10 +543,8 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             }
         }
     }
-    // The counting detector (CGEN_108, test hosts only): which units count,
-    // fixed here for the run, so `request(unit)` gives the same answer for
-    // every lowering of a unit. Only with tiering on, and only units that may
-    // tier. A stop of tiering later (membarrier, facts) leaves them counting.
+    // What the units count is fixed here, so that `request` always gives the same answer for a unit. If tiering stops
+    // later, they go on counting.
     if (e->options_.tierHotCalls == 0)
         e->options_.tierHotCalls = kTierHotCalls;
     if (e->tierOn_ && tierDetectCounts(e->options_.tierDetect)) {
@@ -532,11 +556,9 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             if (e->tierEligible_[u])
                 e->counting_[u] = (uint8_t)form;
     }
-    // The tier-0 profile (CGEN_112; on by default in eco-run, user ruling
-    // U20): which units record, fixed here for the run as the counting form
-    // is. Only with tiering on, at base level 0 (at another level partition
-    // opt runs before the probes and may rewrite or remove the numbered
-    // sites: Design 2), and only units that may tier.
+    // What the units record of their call targets is chosen here too, but `start` drops it for all units if the code
+    // slab has no room. At a higher base level the optimiser would run over the numbered call sites and could change or
+    // remove them.
     if (e->tierOn_ && e->options_.tierProfile != UnitProfiling::None && lowering.optLevel == 0) {
         e->profiling_.assign(units + 1, (uint8_t)UnitProfiling::None);
         for (uint32_t u = 0; u < units; ++u)
@@ -547,9 +569,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             e->profileBlocks_[u].store(0, std::memory_order_relaxed);
         e->profileRecords_.resize(units + 1);
     }
-    // The run profile (JitRunProfile, JITC_007): only with the cache and tiering on. LB needs
-    // the counting detector; it runs beside the tier-0 profile (Design 13's rule retired by
-    // the user's OD11 ruling, 2026-12-21).
+    // The run profile. The lower threshold for units predicted hot needs a count to compare with it.
     if (e->options_.runProfile == rp::RunProfileMode::Off) {
         e->runProfOff_ = "off";
     } else if (!e->options_.unitCache) {
@@ -586,18 +606,15 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         }
         e->runProf_ = std::move(r);
     }
-    // Loop swapping (CGEN_109, test hosts only): which units' tier-0 objects
-    // carry swap sites, fixed here for the run as the counting form is. Only
-    // with tiering on, at base level 0 (at another level the optimiser would
-    // run over the sites), and only units that may tier.
+    // Which units have the sites at which a loop can move to tier 1 is fixed here. At a higher base level the optimiser
+    // would run over them.
     if (e->tierOn_ && e->options_.tierSwap != TierSwap::Off && lowering.optLevel == 0) {
         e->swapSites_.assign(units + 1, 0);
         for (uint32_t u = 0; u < units; ++u)
             e->swapSites_[u] = e->tierEligible_[u];
         e->swapFacts_.resize(units + 1);
         e->swapTables_.resize(units + 1);
-        // The lazy modes (HEAP_108): each sited unit's site ids, at most
-        // kSwapMaxLoops per member (what `planLoopSwaps` can admit).
+        // `planLoopSwaps` admits at most `kSwapMaxLoops` loops in a function, so this is enough ids.
         if (tierSwapLazy(e->options_.tierSwap)) {
             e->siteBase_.assign(units + 1, 0);
             uint64_t next = 0;
@@ -614,9 +631,8 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                                        : e->loopWait_ ? 1 : kTierLoopRequestAfter;
         }
     }
-    // Hot detection (SYS_014). The index's hook is the engine's own and comes
-    // first, so it sees every publication `start` makes. This is the one
-    // place that names the kind of hot source.
+    // The hot source. The hook that feeds the index comes before the host's, and before `start`, so that it sees
+    // every publication.
     if (e->tierOn_) {
         HotMonitor::Config mc;
         std::unique_ptr<HotSource> sampler;
@@ -633,8 +649,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             sampler = std::make_unique<HotSampler>(*index, sc);
         }
         if (!e->counting_.empty()) {
-            // The count source reads the counter page `start` makes. Alone it
-            // needs no index, no hook, no signal and no timer.
+            // It reads the counters that `start` will take from the slab. Alone it needs no index, signal or timer.
             CountSource::Config cc;
             cc.counted.assign(e->counting_.begin(), e->counting_.begin() + units);
             cc.hotCalls = e->options_.tierHotCalls;
@@ -645,8 +660,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                 mc.period = std::chrono::nanoseconds(e->options_.tierCountScanNs);
         }
         if (sampler && counter) {
-            // Either detector (`both`, `both-loops`): one source over the two,
-            // so the monitor and its one listener call stay as they are.
+            // One source over the two, so that the monitor sees a single one.
             auto either = std::make_unique<EitherSource>(std::move(sampler), std::move(counter), units);
             e->eitherSource_ = either.get();
             e->hotSource_ = std::move(either);
@@ -656,13 +670,10 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             e->hotSource_ = std::move(sampler);
         }
         mc.units = units;
-        // Registered with the host like a compile thread; it lowers nothing,
-        // so the unit hooks are never called on it.
+        // To the host the monitor's thread is like a compile thread that never makes a unit.
         mc.threadStarted = e->options_.compileThreadHooks.threadStarted;
         mc.threadEnding = e->options_.compileThreadHooks.threadEnding;
-        // The lazy request path (HEAP_108): after each round the monitor
-        // reads the wanted sites' loop words and queues the requested ones.
-        // The run profile's join and snapshots (JitRunProfile, Design 5-6) follow it.
+        // After each round the monitor also looks for loops that ask for an entry, and serves the run profile.
         if (e->loopSites_ || e->runProf_) {
             LazyEngine *engine = e.get();
             mc.afterPoll = [engine](int64_t now, bool last) {
@@ -679,14 +690,13 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
     LazyEngine *self = e.get();
     spec.heldBytes = e->options_.speculationHeldBytes ? e->options_.speculationHeldBytes
                                                       : kDefaultSpeculationHeldBytes;
-    // Memory admission (Design 7). The scheduler calls `admit` under its
-    // mutex, so it reads only a cached value; speculative threads refresh it,
-    // at most every 100 ms, without the mutex (the files are read outside any
-    // lock the mutator or thread 0 waits for, 06 review S6).
+    // Whether there is memory for one more background job. The scheduler asks under its mutex, so `admit` only reads a
+    // cached value. The background threads refresh it outside the mutex, normally at most every 100 ms, because that
+    // means reading files, for which nobody should wait.
     struct Reading {
         std::atomic<uint64_t> bytes{0};
-        std::atomic<int64_t> atNs{0};   // monotonicNs() of the last reading
-        std::mutex refreshing;          // one reader of the files at a time
+        std::atomic<int64_t> atNs{0};   // when it was read last
+        std::mutex refreshing;          // held by the thread that is reading
     };
     auto reading = std::make_shared<Reading>();
     if (spec.policy != SpeculatePolicy::Off || e->tierOn_) {
@@ -702,32 +712,28 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             return;
         std::unique_lock<std::mutex> lock(reading->refreshing, std::try_to_lock);
         if (!lock.owns_lock())
-            return;   // another thread is reading
+            return;
         reading->bytes.store(availableMemoryBytes(), std::memory_order_relaxed);
         reading->atNs.store(monotonicNs(), std::memory_order_relaxed);
     };
-    // Bounded speculation: within reach of first calls, and quiet once the
-    // program stops reaching new code.
+    // Limits on speculation: how many steps it goes from a starting point, such as a unit that was called, and when it
+    // stops because the program calls hardly any new ones.
     spec.reach = kSpeculationReach;
     spec.quiet = kSpeculationQuiet;
     spec.quietPercent = kSpeculationQuietPercent;
-    // Each speculative thread lowers its priority once, before any speculative
-    // work (the reference graph build included): it never takes other work
-    // again (Design 6).
+    // A speculative thread lowers its priority for good, where the system allows it. It never takes a first call from
+    // the queue, though a first call may wait for the unit that it is lowering. It does tier work if there is no tier
+    // thread.
     spec.enterSpeculativeRole = [] { setSpeculativePriority(); };
-    // Policy Refs: the reference graphs, built on speculative thread 1 after
-    // main (read the split facts and the plan only), with closure-wrapper
-    // units transparent: the first step from a called unit follows every
-    // reference, later steps direct calls only. The unit log's `refs` keep the
-    // full graph.
+    // For the policy `Refs`: which units refer to which. The first step from a unit follows every reference, later
+    // steps only direct calls. Units of closure wrappers are looked through. Only the facts and the plan are read.
     spec.buildRefs = [self](const std::atomic<bool> &cancel) {
         return buildSpeculationRefs(*self->facts_, self->plan_, &cancel);
     };
     spec.buildDeepRefs = [self](const std::atomic<bool> &cancel) {
         return buildSpeculationRefs(*self->facts_, self->plan_, &cancel, kSpeculationDeepEdgeKinds);
     };
-    // Tier-up (HEAP_106): the scheduler's callbacks. Admission reads the same
-    // cached value as speculation's, and each counts the other's jobs.
+    // The callbacks for tier work. They share the cached amount of memory with speculation.
     TierOptions tier;
     if (e->tierOn_) {
         tier.policy = TierPolicy::On;
@@ -749,10 +755,9 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             return self->lowerHot(u, queuedAt, cancel);
         };
         tier.publish = [self](uint32_t u) { return self->publishHotUnit(u); };
-        // U21 (warm-run tier stall): with the program manifest a tier job taken before the tier
-        // facts are prepared looks its unit up without the module, and a miss is parked holding
-        // no thread; with the module loading in the background the facts are built only once it
-        // is there (their build would wait for it, holding a tier thread).
+        // With the manifest, a tier job can look for its object before the facts are ready, and a job that finds none
+        // waits without holding a thread. While the module is still loading, the facts are not begun outside sync mode,
+        // since that would hold a thread too.
         if (e->options_.unitCache && e->options_.manifest)
             tier.lookup = [self](uint32_t u, std::chrono::steady_clock::time_point queuedAt,
                                  const std::atomic<bool> *cancel) { return self->lookupHot(u, queuedAt, cancel); };
@@ -760,13 +765,13 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
             std::shared_ptr<ProgramModuleLoad> load = e->options_.moduleLoad;
             tier.moduleReady = [load] { return load->ended(); };
         }
-        // A lowered object nobody will link (the exit, or a stop): freed, and
-        // its row written. Under the scheduler's mutex.
+        // Frees an object that nobody will publish, because of a stop or the exit. Called under the scheduler's
+        // mutex.
         tier.dropped = [self](uint32_t u, TierState state) {
             self->tierLowered_[u].reset();
             self->logTierRow(u, state == TierState::Cancelled ? "cancelled" : "abandoned");
         };
-        // Lazy loop entries (HEAP_108): entry jobs beside the unit jobs.
+        // The jobs that make loop entries.
         if (e->loopSites_) {
             tier.entrySites = e->loopSites_;
             tier.lowerEntry = [self](uint32_t u, uint32_t site, std::chrono::steady_clock::time_point queuedAt,
@@ -774,8 +779,7 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
                 return self->lowerLoopEntry(u, site, queuedAt, cancel);
             };
             tier.publishEntry = [self](uint32_t u, uint32_t site) { return self->publishLoopEntry(u, site); };
-            // Under the scheduler's mutex: frees a lowered object, writes the
-            // row, ends a wait.
+            // Called under the scheduler's mutex.
             tier.droppedEntry = [self](uint32_t, uint32_t site, EntryState state) {
                 {
                     std::lock_guard<std::mutex> lock(self->entryMutex_);
@@ -795,19 +799,15 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
         [self](uint32_t u, uint32_t requester) { return self->publishUnit(u, requester); },
         std::move(spec), std::move(tier));
     e->scheduler_->setPlanTotals(e->plan_.index.functions.size(), units, ops);
-    // Detection reaches the scheduler through this one call (HEAP_106): the
-    // monitor's listener runs on the monitor thread with no lock held. A
-    // profiled unit's block is read first, in the poll that gives the
-    // verdict (CGEN_112; P3.5, Design 5a (e), kept for the sites by U20): the snapshot point is then
-    // the detector's threshold plus at most one poll period, in every run,
-    // and not wherever the tier queue reaches the unit. The tier job finds
-    // the block read and takes its feedback.
+    // The monitor calls this on its own thread, holding no lock, when it finds a unit hot. The call-target profile is
+    // read first, so that what tier 1 learns from it depends on the threshold and at most one period of the monitor,
+    // not on how long the job is queued.
     if (e->hotMonitor_) {
         UnitScheduler *scheduler = e->scheduler_.get();
         e->hotMonitor_->setOverListener([self, scheduler](uint32_t unit, uint64_t) {
-            if (!self->profiling_.empty())   // fixed once `start` returned
+            if (!self->profiling_.empty())   // not changed once `start` has returned
                 self->readProfile(unit, /*byTier=*/true);
-            // A verdict at the run profile's low bar goes to class B (JitRunProfile, Design 7).
+            // A unit whose count reached only the lower threshold of the run profile is queued behind the others.
             const bool lowBar = self->countSource_ && self->countSource_->lowBarVerdict(unit);
             (void)scheduler->requestTierUp(unit, lowBar);
         });
@@ -817,18 +817,17 @@ LazyEngine::create(std::unique_ptr<mlir::MLIRContext> context,
 }
 
 LazyEngine::~LazyEngine() {
-    // A host that never called `finishForExit` (a failed run, a test): the
-    // timer and the monitor end here, before the index they read is freed.
+    // The host may not have called `finishForExit`, for example after a failed start.
     stopHotDetection(/*writeLog=*/false);
-    // A5: no compile thread may still wait on a held module load when the scheduler joins them.
+    // Before the scheduler is stopped, because a compile thread may be waiting for the module, and the scheduler waits
+    // for the threads.
     if (options_.moduleLoad)
         options_.moduleLoad->stopForExit();
     if (scheduler_)
         scheduler_->finishForExit();
     {
-        // Stop being the running engine before anything is freed, so the
-        // before-exit hook cannot reach this one any more; this waits while
-        // the hook uses it.
+        // From here on the hook that runs before the process exits cannot reach this engine. This waits if it is
+        // using it.
         std::lock_guard<std::mutex> lock(gRunningMutex);
         LazyEngine *self = this;
         if (gRunning.compare_exchange_strong(self, nullptr)) {
@@ -837,8 +836,8 @@ LazyEngine::~LazyEngine() {
         }
     }
     scheduler_.reset();
-    // No program runs and no stub can be called any more (the compile threads are joined and the resolve target
-    // is cleared), and the slab is still mapped: JitCode's contract (2) and (3) (HEAP_101).
+    // The ranges may be removed now, since none of the code can run any more. That must happen while the slab still
+    // exists.
     for (uint64_t id : jitCodeIds_)
         Elm::StackUnwind::JitCode::remove(id);
     jitCodeIds_.clear();
@@ -865,7 +864,12 @@ llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> LazyEngine::buildUnitModule(ui
     auto mod = sourceModule();
     if (!mod)
         return mod.takeError();
-    return buildUnitModuleFor(*mod, *facts_, plan_, unit);
+    // The time recorded is that of the clone alone, without the wait for a background load.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto m = buildUnitModuleFor(*mod, *facts_, plan_, unit);
+    if (options_.stats)
+        options_.stats->record("  unit module clone", std::chrono::steady_clock::now() - t0);
+    return m;
 }
 
 llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>>
@@ -885,7 +889,8 @@ void LazyEngine::seedSpeculation(std::span<const uint32_t> units) {
 
 namespace {
 
-// U21: a feedback digest (64 hex digits, UnitFeedback::digest) as the manifest's 32 bytes and back.
+/// Converts `hex`, the 64 hexadecimal digits of a `UnitFeedback::digest`, to bytes. Returns false if it does not have
+/// that form; `out` may then be partly written.
 bool digestFromHex(llvm::StringRef hex, Digest &out) {
     if (hex.size() != 64)
         return false;
@@ -897,6 +902,7 @@ bool digestFromHex(llvm::StringRef hex, Digest &out) {
     }
     return true;
 }
+/// Returns `d` as 64 lower-case hexadecimal digits, the opposite of `digestFromHex`.
 std::string hexOfDigest(const Digest &d) {
     static const char hex[] = "0123456789abcdef";
     std::string s;
@@ -907,9 +913,10 @@ std::string hexOfDigest(const Digest &d) {
     return s;
 }
 
+/// Returns the unit log's word for `v`, a cache code as in `TierRecord::cache`. The text is static.
 const char *cacheColumn(uint8_t v) { return v == 1 ? "hit" : v == 2 ? "miss" : v == 3 ? "fallback" : "none"; }
 
-// The symbol name an object gives a global named `name`.
+/// Returns the name that the object file format of the host gives the symbol `name`.
 std::string objectSymbolName(llvm::StringRef name) {
 #if defined(__APPLE__)
     return "_" + name.str();
@@ -918,10 +925,15 @@ std::string objectSymbolName(llvm::StringRef name) {
 #endif
 }
 
-// The pre-link check of a cached object (plans/eco-run-jit-13-warm-start-cache.md, Design 8):
-// the facts name the unit's bodies (none for the data unit), and the object parses and defines
-// every body, and for the data unit every non-local global its module defines. Catches an entry
-// that is a valid object of another unit, which only a key bug could produce.
+/// Returns an error if `l`, an object from the cache with its facts, does not fit `request`.
+///
+/// For a code unit the facts must name exactly the bodies the request asks for, and the object must define them. For
+/// the data unit the facts must name no bodies, and the object must define the names in `dataNames` or, if that is
+/// null, each global that `module` defines and other objects can see. A tier-1 object must also pass
+/// `hotObjectRefusal`, as one that is lowered in this run does. This is meant to catch a valid object that belongs to
+/// another unit, as a mistake in the cache keys could cause.
+///
+/// `module` is used only for the data unit without `dataNames`.
 llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitRequest &request,
                          mlir::ModuleOp module, const std::vector<std::string> *dataNames = nullptr) {
     const bool isData = kind == CachedKind::DataUnit;
@@ -929,7 +941,7 @@ llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitReques
         return llvm::createStringError(why);
     };
     std::vector<std::string> want;
-    if (isData && dataNames) {   // a manifest hit (A4): the names from the facts
+    if (isData && dataNames) {
         if (!l.bodies.empty())
             return bad("the data unit's facts name bodies");
         want = *dataNames;
@@ -977,8 +989,7 @@ llvm::Error preLinkCheck(const LoweredUnit &l, CachedKind kind, const UnitReques
     for (const std::string &n : want)
         if (!defined.contains(objectSymbolName(n)))
             return bad("no symbol " + n);
-    // A tier-1 entry never passed `lowerUnitModule` in this run, where a fresh
-    // tier-1 object is checked: the same check, on the facts' bodies (CGEN_107).
+    // `lowerUnitModule` checks this for an object lowered in this run, which one from the cache is not.
     if (kind == CachedKind::HotUnit)
         if (const std::string refusal = eco::hotObjectRefusal(l.object->getMemBufferRef(), l.bodies);
             !refusal.empty())
@@ -1031,7 +1042,7 @@ bool LazyEngine::manifestLookup(uint32_t unit, uint32_t manifestId, CachedKind k
     }
     if (count)
         (ok ? manifest->noteHit() : manifest->noteMiss());
-    if (!hit && absent)   // R-B37: the key stands; only the object is missing
+    if (!hit && absent)
         *absent = entry.key;
     if (options_.stats && kind != CachedKind::HotUnit) {
         const char *suffix = isData ? " (data)" : "";
@@ -1052,29 +1063,28 @@ bool LazyEngine::cacheLookup(uint32_t unit, CachedKind kind, mlir::ModuleOp modu
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     if (known && options_.manifest && !options_.manifestVerifyKeys) {
-        // R-B37: the manifest's key, whose entry manifestLookup found absent: no digest, no
-        // second lookup; the object lowered below is stored under it.
+        // `manifestLookup` found no object under this key. If the one that will be lowered is stored, it is under this
+        // key.
         entry.key = *known;
         options_.manifest->reused.fetch_add(1, std::memory_order_relaxed);
         if (options_.stats && recordStats)
             options_.stats->record("JIT link + load", Clock::now() - t0);
         return false;
     }
-    const Digest content = unitContentDigest(module);
+    const Digest content = isData ? moduleStructureDigest(module) : unitContentDigest(module);
     std::string lines;
     appendUnitRequestKey(request, lines);
     entry.key = cache.key(kind,
                           isData ? llvm::StringRef(request.moduleName) : llvm::StringRef(headName(unit)),
                           currentLoweringReason(), content, lines);
     entry.key.objectName = request.moduleName;
-    if (known && options_.manifest) {   // R-B37's check (test hosts)
+    if (known && options_.manifest) {
         options_.manifest->keysChecked.fetch_add(1, std::memory_order_relaxed);
         if (known->digest != entry.key.digest)
             options_.manifest->keysDiffer.fetch_add(1, std::memory_order_relaxed);
     }
-    if (options_.manifest && manifestId != UINT32_MAX) {   // tiering 12, A4
-        // U21: a tier-1 entry records its request's feedback, from which the fallback lookup of
-        // a later run rebuilds this request's key lines.
+    if (options_.manifest && manifestId != UINT32_MAX) {
+        // For a tier-1 object the feedback is recorded too, so that `fallbackLookup` can ask for it in a later run.
         std::optional<ProgramManifest::HotFeedback> fb;
         if (kind == CachedKind::HotUnit) {
             fb.emplace();
@@ -1127,8 +1137,8 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
         return llvm::make_error<LoweringCancelled>();
     if (unit == dataUnitId() && lowering_.dataSliceGlobals > 0)
         return produceDataSlices(cancel, use);
-    // Tiering 12, A4: a code unit's entry through the manifest, with no unit module built.
-    std::optional<UnitCacheKey> absentKey;   // R-B37
+    // A code unit whose object is found through the manifest needs no module.
+    std::optional<UnitCacheKey> absentKey;
     if (use == CacheUse::Lookup && unit != dataUnitId() && options_.manifest) {
         HeldUnit held;
         HeldCacheEntry entry;
@@ -1154,7 +1164,7 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
     const UnitRequest req = request(unit);
     HeldUnit held;
     HeldCacheEntry entry;
-    // The module digested is the module lowered (13 Design 1).
+    // Unless the manifest's key is reused, the key is computed from the very module that is lowered.
     const bool hit = use != CacheUse::None &&
                      cacheLookup(unit, unit == dataUnitId() ? CachedKind::DataUnit : CachedKind::CodeUnit,
                                  **m, req, use == CacheUse::Lookup, /*recordStats=*/true, entry,
@@ -1168,7 +1178,7 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
         }
         held.lowered = std::move(*lowered);
     }
-    m->release()->erase();   // the unit's MLIR is not needed any more
+    m->release()->erase();
     if (use != CacheUse::None)
         held.cached.push_back(std::move(entry));
     requests_[unit].cache.store(use == CacheUse::None ? 0 : hit ? 1 : 2, std::memory_order_relaxed);
@@ -1182,18 +1192,16 @@ llvm::Expected<HeldUnit> LazyEngine::produce(uint32_t unit, const std::atomic<bo
 
 llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *cancel,
                                                        CacheUse use) {
-    // Tiering 12, B1: the slices built directly from their own globals
-    // (cloneDataSliceModule, the same modules as the serial path's) and built,
-    // looked up and lowered in parallel on the compile threads, which are all
-    // idle before main; then assembled in slice order exactly as the serial
-    // path assembles them. (EcoSplit's fault hook, ECO_SPLIT_FAULT_DROP_COVERED, acts in
-    // buildModuleFromRoles, which both paths use.)
+    // Each slice is cloned from its own globals, not from a clone of the whole data unit, so the slices can be made
+    // on several threads. Before main the compile threads have nothing else to do. The results are put together in
+    // the order of the slices, as `produceDataSlicesSerial` does.
     if (options_.startupEager)
         return produceDataSlicesSerial(cancel, use);
     const unsigned n = lowering_.dataSliceGlobals;
-    // Tiering 12, A5: the slice count from the facts alone; the full plan (roles and uses, read
-    // from the module's operations) only once a slice misses, after the module's latch.
-    const unsigned slices = dataSliceCount(*facts_, n);
+    // The number of slices follows from the facts alone. The full plan reads the module, which may still be loading,
+    // so it is made only when a slice has to be built. A global's slice depends only on its name and the number of
+    // slices, so the names in the facts, the manifest and the plan agree.
+    const unsigned slices = dataSliceCount(splitFactsGlobalDefinitions(*facts_), n);
     std::once_flag planOnce;
     std::optional<DataSlicePlan> plan;
     std::string planError;
@@ -1224,9 +1232,8 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
         std::optional<llvm::Error> error;
     };
     std::vector<Part> parts(slices);
-    // The caller's unit state, for parts that run on other compile threads:
-    // the crash report's mark (SYS_011; the name lives for the run) and the
-    // lowering reason the cache key reads.
+    // Parts that run on other compile threads take over this thread's reason, for the cache keys and the host's hooks,
+    // and its function name, for a handler of LLVM's fatal errors.
     const LowerReason reason = tlLoweringReason;
     const llvm::StringRef function = tlLoweringFunction;
     auto one = [&](uint32_t part) {
@@ -1247,8 +1254,8 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
             }
             UnitRequest r = request(dataUnitId());
             r.moduleName += "." + std::to_string(part);
-            // Tiering 12, A4: the slice's entry through the manifest, with no slice module.
-            std::optional<UnitCacheKey> absentKey;   // R-B37
+            // A slice whose object is found through the manifest needs no module.
+            std::optional<UnitCacheKey> absentKey;
             if (use == CacheUse::Lookup && options_.manifest) {
                 const auto tm = std::chrono::steady_clock::now();
                 const std::vector<std::string> names = dataSliceExportedNames(*facts_, n, part);
@@ -1291,7 +1298,7 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
                 }
                 p.slice = std::move(*lowered);
                 if (use != CacheUse::None)
-                    p.entry.facts = encodeUnitFacts(p.slice);   // before the slices' facts are merged
+                    p.entry.facts = encodeUnitFacts(p.slice);   // now, because the slices' facts are merged below
             }
             m->release()->erase();
         }();
@@ -1305,9 +1312,10 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
         }
     };
     if (!scheduler_->runPartsBeforeMain(slices, one))
-        for (uint32_t k = 0; k < slices; ++k)   // not before main: on this thread
+        for (uint32_t k = 0; k < slices; ++k)
             one(k);
-    // The first failing slice in slice order decides, as in the serial path.
+    // The error of the first slice that failed, in the order of the slices, so that it does not depend on the
+    // threads.
     for (Part &p : parts)
         if (p.error) {
             llvm::Error err = std::move(*p.error);
@@ -1342,12 +1350,9 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlices(const std::atomic<bool> *
 
 llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<bool> *cancel,
                                                              CacheUse use) {
-    // The data unit in slices of at most `dataSliceGlobals` global definitions,
-    // in module order (buildDataUnitModuleFor), each lowered as an object of its
-    // own: slice 0 is the held unit's object, the others its `moreObjects`.
-    // The number of slices comes from the definitions the slicer indexes (of
-    // its clone, 11 review L9), known once slice 0 is built. With a cache each
-    // slice is an entry of its own (kind data, object name `eco-data.<k>`).
+    // Slice 0 becomes the unit's `object`, and the others its `moreObjects`. The number of slices, a power of two, is
+    // known only once slice 0 is built, because it comes from the definitions in the clone. In the cache each slice
+    // is an object of its own, with the object name `eco-data.<k>`.
     const unsigned n = lowering_.dataSliceGlobals;
     unsigned slices = 1;
     bool allHit = true;
@@ -1363,7 +1368,7 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<b
         if (!m)
             return m.takeError();
         if (part == 0)
-            slices = (unsigned)std::max<uint64_t>(1, (defined + n - 1) / n);
+            slices = dataSliceCount(defined, n);
         UnitRequest r = request(dataUnitId());
         r.moduleName += "." + std::to_string(part);
         LoweredUnit slice;
@@ -1386,7 +1391,7 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<b
             }
             slice = std::move(*lowered);
             if (use != CacheUse::None)
-                entry.facts = encodeUnitFacts(slice);   // before the slices' facts are merged
+                entry.facts = encodeUnitFacts(slice);   // now, because the slices' facts are merged below
         }
         allHit &= hit;
         m->release()->erase();
@@ -1411,8 +1416,8 @@ llvm::Expected<HeldUnit> LazyEngine::produceDataSlicesSerial(const std::atomic<b
 
 namespace {
 
-// The copies of a held unit's missed objects for the cache's writer, taken just before the link
-// consumes them (13 Design 1): one per entry, empty for a hit.
+/// Returns what to store in the cache for the objects of `lowered`: one element for each of `entries`, empty for an
+/// object that came from the cache. The objects are copied, so this must run before the link, which consumes them.
 std::vector<std::optional<CachedUnit>> storeCopies(const LoweredUnit &lowered,
                                                    const std::vector<HeldCacheEntry> &entries) {
     std::vector<std::optional<CachedUnit>> copies(entries.size());
@@ -1432,8 +1437,8 @@ std::vector<std::optional<CachedUnit>> storeCopies(const LoweredUnit &lowered,
     return copies;
 }
 
-// Whether `text` names the object `name` as a whole word (so `eco-data.1` is
-// not found in `eco-data.10`).
+/// Returns whether `text` contains `name` with no letter, digit, `_`, `.` or `-` directly before or after it, so that
+/// `eco-data.1` is not found in `eco-data.10`. Returns false for an empty `name`.
 bool namesObject(llvm::StringRef text, llvm::StringRef name) {
     if (name.empty())
         return false;
@@ -1446,10 +1451,12 @@ bool namesObject(llvm::StringRef text, llvm::StringRef name) {
     return false;
 }
 
-// The cache entries a failed link of a unit's objects implicates (13 review
-// K6): none when the slab is full (no object caused it); else, when the error
-// names any of the unit's objects, the hits among those (none when it names
-// only fresh ones); else every hit of the unit.
+/// Returns the indices of the `entries` whose objects from the cache may have caused a link to fail with the message
+/// `error`.
+///
+/// There are none if the message says that the code slab did not supply memory, which is no object's fault. If the
+/// message names any of the objects, they are the named ones that came from the cache. Otherwise they are all that
+/// did.
 std::vector<size_t> implicatedHits(llvm::StringRef error,
                                    const std::vector<HeldCacheEntry> &entries) {
     std::vector<size_t> hits, namedHits;
@@ -1480,9 +1487,7 @@ llvm::Error LazyEngine::publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAb
         std::fwrite(held.lowered.diagnostics.data(), 1, held.lowered.diagnostics.size(), stderr);
         std::fflush(stderr);
     }
-    // The tier-0 ABI rule (CGEN_107, HEAP_106): a fresh lowering says whether
-    // every member kept its ABI; a cached object does, because an object
-    // whose lowering did not is never stored (below, JITC_003).
+    // An object from the cache has a stable ABI, because an object without one is not stored (below).
     const bool isCode = unit != dataUnitId();
     const bool firstHit = !held.cached.empty() && held.cached[0].hit;
     abi.stable = !isCode || firstHit || held.lowered.abiStable;
@@ -1496,11 +1501,9 @@ llvm::Error LazyEngine::publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAb
         std::any_of(entries.begin(), entries.end(), [](const HeldCacheEntry &e) { return e.hit; });
     llvm::Error err = linkAndPublish(unit, std::move(held.lowered));
     if (err && anyHit) {
-        // A link with a cached object failed (13 Design 8). The entries the error implicates
-        // (13 review K6: none for a full slab) are deleted unless a fresh lowering then fails the
-        // same way, which shows the cached objects were not the cause. A link that left no trace
-        // is retried with a fresh lowering on this thread (M33g); any other failure would recur
-        // with a fresh object and takes 05's path at once.
+        // The object from the cache may be bad. If nothing stayed linked, a fresh object is tried. If that then fails
+        // with the same message, the cache was not to blame and its entries are kept. In all other cases the
+        // implicated entries are removed. If something stayed linked, the unit cannot be linked again.
         const bool relink = err.isA<LinkLeftNoTrace>();
         const std::string text = llvm::toString(std::move(err));
         const std::vector<size_t> implicated = implicatedHits(text, entries);
@@ -1542,14 +1545,12 @@ llvm::Error LazyEngine::publishHeldWith(uint32_t unit, HeldUnit held, TierZeroAb
     }
     if (err)
         return err;
-    // Committed only after the unit linked and was published (JITC_003).
-    // A code unit's object whose lowering changed a member's ABI is linked but
-    // never stored, so every tier-0 cache hit is abiStable.
+    // Only now that the unit is published are its objects handed to the cache. An object that changed the ABI of a
+    // function is withheld, which is what the assumption above relies on.
     const LowerReason why = currentLoweringReason();
     for (size_t k = 0; k < entries.size(); ++k)
         cache->linked(entries[k].key, why,
                       abi.stable ? std::move(copies[k]) : std::optional<CachedUnit>());
-    // The run profile (JitRunProfile, Design 2): the unit's tier-0 entry key, as published.
     if (runProf_ && isCode)
         runProfilePublished(unit, entries[0].key);
     return llvm::Error::success();
@@ -1559,10 +1560,10 @@ UnitRequest LazyEngine::request(uint32_t unit) const {
     if (unit == dataUnitId())
         return dataUnitRequest(lowering_);
     UnitRequest r = unitRequestFor(plan_, unit, lowering_);
-    r.counting = unitCounting(unit);   // CGEN_108: None unless a test host's detector counts
-    r.profiling = unitProfiling(unit);   // CGEN_112: Targets by default in eco-run (U20)
-    if (unitSwapSites(unit))           // CGEN_109: only with a test host's loop swapping
-        r.loopSwap = loopSites_ ? LoopSwap::LazySites : LoopSwap::Sites;   // CGEN_110: lazy
+    r.counting = unitCounting(unit);
+    r.profiling = unitProfiling(unit);
+    if (unitSwapSites(unit))
+        r.loopSwap = loopSites_ ? LoopSwap::LazySites : LoopSwap::Sites;
     return r;
 }
 
@@ -1575,10 +1576,10 @@ uint64_t LazyEngine::address(llvm::StringRef n) const {
 
 llvm::Error LazyEngine::start() {
 #if ECO_FP_WALK
-    // HEAP_101: where the frame-record walk is built, a JIT host steps host frames with the private libunwind copy,
-    // whose FDE cache never holds the JIT's FDEs. A host that lacks it (built without eco::private_unwind, or whose
-    // weak ecopu_* references bind where the copy is not visible) would fall back to the public copy and scan every
-    // JIT FDE at each host frame of each collection: correct but the cost HEAP_101 removes, with no sign. Refuse it.
+    // This stack walk steps over the host's own frames with a private copy of libunwind, whose cache never holds the
+    // JIT's unwind data. Without that copy it would use the public one, and search the unwind data of every JIT
+    // object at each host frame of each collection. The result would be right but slow, with nothing to show why, so
+    // it is refused.
     if (!Elm::StackUnwind::privateUnwinderLinked())
         return llvm::make_error<LoweringError>(
             LoweringStage::Symbols,
@@ -1588,10 +1589,9 @@ llvm::Error LazyEngine::start() {
     const uint32_t units = (uint32_t)plan_.units.size();
     const auto &fns = plan_.index.functions;
     const int64_t tid = currentTid();
-    // From here on the publication hooks are fixed (HEAP_105).
+    // From here on no hook can be added.
     started_ = true;
-    // Whether this engine can publish tier-1 objects. Never a failure of the
-    // load: the host reads `hotPublication()` and runs without tiering.
+    // Whether tier-1 objects can be published. If not, that is no error: the run goes on at tier 0.
 #if defined(__linux__) && defined(__x86_64__)
     if (!CoreSync::publicUnwinderLocked())
         hotPublication_ = HotPublication::UnwinderUnlocked;
@@ -1603,8 +1603,6 @@ llvm::Error LazyEngine::start() {
 #else
     hotPublication_ = HotPublication::Platform;
 #endif
-    // Tiering needs it: without the barrier (or off the platform) the run
-    // goes on at tier 0.
     if (tierOn_.load() && hotPublication_.load() != HotPublication::Ready)
         stopTiering(hotPublication_.load() == HotPublication::NoMembarrier ? TierOff::CoreSync
                                                                           : TierOff::Platform);
@@ -1641,19 +1639,16 @@ llvm::Error LazyEngine::start() {
                   speculativeThreads(), tierPolicyName(tierPolicy()),
                   (double)options_.tierHotNs / 1e6, kTierUpLevel, tierThreads_,
                   tierEligibleCount_,
-                  // Only under a counting detector (CGEN_108): the sampler's line is unchanged.
+                  // Each of the following fields is written only if the run has the thing it describes.
                   ((counting_.empty()
                         ? std::string()
                         : std::string(" tier_detect=") + tierDetectName(options_.tierDetect) +
                               " tier_hot_calls=" + std::to_string(options_.tierHotCalls)) +
-                   // Only with loop swapping (CGEN_109).
                    (swapSites_.empty() ? std::string()
                                        : std::string(" tier_swap=") + tierSwapName(options_.tierSwap)) +
-                   // Only with the tier-0 profile (CGEN_112).
                    (profiling_.empty() ? std::string()
                                        : std::string(" tier_profile=") +
                                              unitProfilingName(options_.tierProfile)) +
-                   // Only with the run profile (JitRunProfile): its mode and the techniques used.
                    (!runProf_ ? std::string()
                               : std::string(" runprof=") + rp::runProfileModeName(runProf_->mode) +
                                     " runprof_use=" + rp::runProfileUseName(runProfileUse())))
@@ -1666,7 +1661,7 @@ llvm::Error LazyEngine::start() {
     }
     logScope.reset();
 
-    // 6. The stub block.
+    // The stubs.
     {
         auto blockScope = startScope(stats, "start: stub block");
         auto stubs = StubBlock::create(jit_->codeSlab(), fns, 0, (uint32_t)fns.size(),
@@ -1676,8 +1671,7 @@ llvm::Error LazyEngine::start() {
             return llvm::make_error<LoweringError>(LoweringStage::Link,
                                                    llvm::toString(stubs.takeError()));
         stubs_ = std::move(*stubs);
-        // Tiering 12, B2: the stubs' and slots' symbols are defined when a link first asks for
-        // them (the generator below, after the pages); eagerly only under the start-up of before.
+        // The symbols of the stubs and slots are normally defined by the generator below, when a link asks for one.
         auto symScope = options_.startupEager ? startScope(stats, "start: stub symbols") : nullptr;
         std::vector<std::pair<std::string, uint64_t>> stubSyms, slotSyms;
         if (options_.startupEager) {
@@ -1700,22 +1694,22 @@ llvm::Error LazyEngine::start() {
         jit_->announceObject(stubObject);
         announceScope.reset();
 
-        // HEAP_101: what a pc is, for the GC stack walk: the slab (every unit), the stub block's code (stubs and lazy
-        // entries, which have no frame) and the resolver (whose frame never meets a collection, HEAP_102). Here, on
-        // the loading thread before any program runs and before any unit is linked (JitCode's contract (1), (3));
-        // ~LazyEngine removes them. Units published later lie inside the slab and add no range.
+        // Tells the garbage collector's stack walk what the program's addresses are. The whole slab is code that can
+        // have frames, so units linked later need no range of their own. The stubs and lazy entries have no frame,
+        // and the resolver's is never on the stack during a collection. No code of the program can run yet, as
+        // `JitCode` requires.
         {
             namespace JitCode = Elm::StackUnwind::JitCode;
             const auto [slabLo, slabHi] = jit_->codeSlabRange();
             jitCodeIds_.push_back(JitCode::add(slabLo, slabHi, JitCode::Kind::Code));
             const auto [stubLo, stubHi] = stubs_->codeRange();
             jitCodeIds_.push_back(JitCode::add(stubLo, stubHi, JitCode::Kind::Stubs));
-            // SYS_014: a sample in a stub or a lazy entry is the engine's.
-            // No unit is linked yet, so this is the index's first record.
+            // A sample taken in a stub or a lazy entry belongs to the engine and not to a unit.
             if (codeIndex_)
                 codeIndex_->add(stubLo, stubHi, kEngineUnit, 0);
 #if defined(__x86_64__) && defined(__ELF__)
-            // The resolver written for lazy use (M33c); elsewhere no resolver frame can exist.
+            // Only this form of the resolver is registered. The arm64 one is unverified, and on other targets the
+            // resolver only ends the process.
             jitCodeIds_.push_back(JitCode::add(reinterpret_cast<uintptr_t>(&__eco_jit_resolver),
                                                reinterpret_cast<uintptr_t>(&__eco_jit_resolver_end),
                                                JitCode::Kind::Resolver));
@@ -1729,19 +1723,16 @@ llvm::Error LazyEngine::start() {
                       cs, ce - cs, ds, dsize, log_->seconds(monotonicNs()));
         }
     }
-    // The counter page (CGEN_108), only under a counting detector: one word
-    // per unit, taken from the slab here, after the stub block and before any
-    // unit is linked, so that no link ever re-protects its pages and every
-    // unit reaches its word with a 32-bit pc-relative displacement. Each
-    // counting unit's word is an absolute symbol, as a slot is. The pages
-    // hold integers only: never a root, and no pc is ever inside them.
+    // The counters, one word for each unit. They are taken from the slab here, before any unit is linked, so that no
+    // link changes the protection of their pages, and every unit can reach its word with a 32-bit displacement. The
+    // garbage collector need not know of them, since they are only numbers.
     if (!counting_.empty()) {
         auto pageScope = startScope(stats, "start: counter page");
         std::string error;
         counterPage_ = CounterPage::create(jit_->codeSlab(), units, error);
         if (!counterPage_)
             return llvm::make_error<LoweringError>(LoweringStage::Link, error);
-        if (options_.startupEager) {   // else the generator below (B2)
+        if (options_.startupEager) {
             auto symScope = startScope(stats, "  start: counter symbols");
             std::vector<std::pair<std::string, uint64_t>> counterSyms;
             for (uint32_t u = 0; u < units; ++u)
@@ -1759,11 +1750,9 @@ llvm::Error LazyEngine::start() {
                       counterPage_->start(), counterPage_->start(), counterPage_->bytes(),
                       log_->seconds(monotonicNs()));
     }
-    // The profile arena (CGEN_112), only with the tier-0 profile: taken from
-    // the slab here for the reasons the counter page is. Each profiled
-    // unit's block is defined by the generator below once its first tier-0
-    // object is about to link. A slab too small for it turns profiling off
-    // for the run (no unit is lowered yet), never fails it.
+    // The memory for the call-target profile, taken here for the same reasons. A unit gets its block just before its
+    // first object is linked, and the generator here then defines the block's symbol. If the slab is too small, the
+    // run goes on without a profile. No unit has been lowered yet, so none asks for one.
     if (!profiling_.empty()) {
         auto arenaScope = startScope(stats, "start: profile arena");
         const uint64_t bytes = profileArenaBytes(jit_->codeSlab().size(),
@@ -1804,17 +1793,14 @@ llvm::Error LazyEngine::start() {
                           log_->seconds(monotonicNs()));
         }
     }
-    // The swap page (CGEN_109, HEAP_107), only with loop swapping: the
-    // transfer area and two words per unit, taken from the slab here for the
-    // reasons the counter page is. The area and each sited unit's word are
-    // absolute symbols. Never a root: nothing can collect while the area
+    // The words for loop swapping, taken here for the same reasons. The transfer area carries a loop's values from
+    // tier-0 code into its entry. The garbage collector need not look at it, because nothing can collect while it
     // holds a value that is still to be read.
     if (!swapSites_.empty()) {
         auto pageScope = startScope(stats, "start: swap page");
         std::string error;
-        // Under the lazy modes (HEAP_108) the page has the requests and wait
-        // words and, per sited unit, a region: its transfers word and its
-        // loop words; the unit's symbol names the region.
+        // In the lazy modes each unit with swap sites has a region, which holds its count of transfers and a loop word
+        // for each site id. The unit's symbol then names the region.
         if (loopSites_) {
             std::vector<uint32_t> words(units, 0);
             for (uint32_t u = 0; u < units; ++u)
@@ -1834,8 +1820,7 @@ llvm::Error LazyEngine::start() {
             swapSyms.push_back({kSwapRequestsName, swapPage_->requestsAddress()});
             swapSyms.push_back({kSwapWaitName, swapPage_->waitAddress()});
         }
-        // Each sited unit's word: here only under the start-up of before step 12; otherwise
-        // defined by B2's generator (below) when a link first asks for it.
+        // The units' own words are normally defined by the generator below.
         if (options_.startupEager)
             for (uint32_t u = 0; u < units; ++u)
                 if (swapSites_[u])
@@ -1850,12 +1835,11 @@ llvm::Error LazyEngine::start() {
                       swapPage_->start(), swapPage_->start(), swapPage_->bytes(),
                       log_->seconds(monotonicNs()));
     }
-    // Tiering 12, B2: the stub, slot and counter symbols, defined by a generator when a link
-    // first asks for each. A program name that is also defined eagerly (the runtime table, the
-    // inline-TLS words, the swap page's names) failed the eager `defineAbsolute` with a duplicate
-    // definition; a generator would let the eager one win in silence, so the same failure is
-    // checked for here, with the message of before. So is a generated name that is also a program
-    // function (a function named `__eco_slot.<f>`), which collided the same way.
+    // The symbols of stubs, slots, counters and swap words, defined when a link first asks for them. If the program
+    // had a function with the name of a symbol that is already defined, such as one of the runtime, the generator
+    // would never be asked and the other symbol would win silently. So this looks for such a clash, and for a program
+    // function with the name of a slot, counter or swap word, and reports it with the message that defining the
+    // symbols at once would give.
     if (!options_.startupEager) {
         auto symScope = startScope(stats, "start: stub symbols");
         const auto &byName = plan_.index.byName;
@@ -1936,7 +1920,7 @@ llvm::Error LazyEngine::start() {
                 address = counters->address(u);
                 return true;
             }
-            if (swap && name.consume_front(kSwapWordPrefix)) {   // a sited unit's swap word
+            if (swap && name.consume_front(kSwapWordPrefix)) {
                 auto it = index.find(name);
                 if (it == index.end())
                     return false;
@@ -1955,10 +1939,10 @@ llvm::Error LazyEngine::start() {
         return llvm::make_error<LoweringError>(LoweringStage::Symbols,
                                                "another JIT program is running in this process");
     }
-    // Every exit through std::exit stops the compile threads first (Design 9).
+    // An exit through the runtime then stops the background work first.
     eco_set_before_exit_hook(&stopEngineBeforeExit);
 
-    // 7. The data unit first: units reference its globals by PC32.
+    // The data unit comes first, because the other units refer to its globals by their distance.
     {
         auto dataScope = startScope(stats, "start: data unit");
         const uint32_t d = dataUnitId();
@@ -1970,8 +1954,7 @@ llvm::Error LazyEngine::start() {
             return llvm::make_error<LoweringError>(startErrorStage_, startError_);
         }
     }
-    // Then the start-up and pinned units (every unit in eager mode), in
-    // parallel on the compile threads.
+    // Then the start-up and pinned units, or all units.
     std::vector<uint32_t> before;
     if (options_.eager) {
         for (uint32_t u = 0; u < units; ++u)
@@ -2024,8 +2007,7 @@ void LazyEngine::logSpecRow(uint32_t unit, const char *outcome, uint64_t objectB
     char loweredText[32] = "";
     if (lowered)
         std::snprintf(loweredText, sizeof loweredText, "%.6f", log_->seconds(lowered));
-    // A speculative job starts as soon as its thread takes it: request_s is
-    // start_s.
+    // A speculative job begins when its thread takes it, so the row has the same time twice.
     const double start = log_->seconds(r.startNs.load(std::memory_order_relaxed));
     log_->row(UnitLog::Events, "%u,spec,,%.6f,%.6f,%s,,,%d,%" PRIu64 ",%s,%s\n", unit, start,
               start, loweredText, UnitScheduler::currentThreadNumber(), objectBytes,
@@ -2051,7 +2033,8 @@ LowerOutcome LazyEngine::lowerUnit(uint32_t unit, uint32_t requester, LowerReaso
     const int64_t startNs = monotonicNs();
     r.startNs.store(startNs, std::memory_order_relaxed);
     auto finish = [&](LowerOutcome outcome) {
-        // A lowered demand unit stays "in the unit" until it is published.
+        // After a lowering for a first call, or before main, the thread goes on to publish the unit within this piece
+        // of work.
         if (speculative || outcome.result != LowerResult::Lowered) {
             if (options_.compileThreadHooks.unitEnds)
                 options_.compileThreadHooks.unitEnds();
@@ -2072,7 +2055,7 @@ LowerOutcome LazyEngine::lowerUnit(uint32_t unit, uint32_t requester, LowerReaso
             return finish({LowerResult::Cancelled, 0});
         }
         if (speculative) {
-            // Never reported: the unit is lowered again on its first call.
+            // Not reported, since the unit is lowered again on its first call.
             llvm::consumeError(std::move(err));
             r.loweredNs.store(loweredNs, std::memory_order_relaxed);
             logSpecRow(unit, "failed", 0);
@@ -2098,7 +2081,7 @@ LowerOutcome LazyEngine::lowerUnit(uint32_t unit, uint32_t requester, LowerReaso
 bool LazyEngine::publishUnit(uint32_t unit, uint32_t requester) {
     const bool isData = unit == dataUnitId();
     if (!tlInUnit) {
-        // A held unit: its own unit of work on this thread.
+        // The unit was lowered ahead, so publishing it is a piece of work of its own.
         setOnCompileThread(true);
         tlLoweringFunction = requesterName(unit, requester);
         tlLoweringReason = LowerReason::Demand;
@@ -2117,9 +2100,8 @@ bool LazyEngine::publishUnit(uint32_t unit, uint32_t requester) {
         if (llvm::Error err = publishHeldWith(unit, std::move(held), abi))
             error = llvm::toString(std::move(err));
         else if (!isData) {
-            // Before the scheduler marks the unit Published: a unit whose
-            // tier-0 lowering changed an ABI is never tiered (HEAP_106), since
-            // a redirect is sound only between two lowerings that kept it.
+            // Tier-1 code can take the place of tier-0 code only if both kept the ABI of the functions. This is
+            // settled before the scheduler counts the unit as published, and so before it can be queued as hot.
             tierZeroAbiStable_[unit] = abi.stable ? 1 : 0;
             if (!abi.stable && scheduler_->abandonTier(unit) && options_.verbose) {
                 std::string names;
@@ -2132,8 +2114,7 @@ bool LazyEngine::publishUnit(uint32_t unit, uint32_t requester) {
     }
     const bool ok = error.empty();
     const int64_t publishedNs = monotonicNs();
-    // The tail (05 Design 9 step 9): everything of the unit is recorded before
-    // the scheduler marks it Published and releases the mutator.
+    // All this is recorded before the scheduler counts the unit as published and lets the mutator go on.
     if (ok && !isData) {
         const Request &r = requests_[unit];
         const int64_t startNs = r.startNs.load(std::memory_order_relaxed);
@@ -2192,13 +2173,13 @@ void LazyEngine::reportFailure(uint32_t unit, uint32_t requester, LoweringStage 
 }
 
 void LazyEngine::reportFatal(const std::string &function, const std::string &line) {
-    // One reporter; any other failing thread waits for the end.
+    // Only the first thread to fail reports.
     if (gLateReporter.test_and_set())
         blockForever();
     if (options_.lateFailure) {
         options_.lateFailure(function, line);
     } else {
-        // The guest's buffered output first: `_Exit` does not flush it.
+        // What the program has printed goes out first; `_Exit` would lose it.
         std::cout.flush();
         std::fflush(nullptr);
         std::fprintf(stderr, "%scannot lower or link %s: %s\n", options_.fatalPrefix.c_str(),
@@ -2210,9 +2191,8 @@ void LazyEngine::reportFatal(const std::string &function, const std::string &lin
 }
 
 llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
-    // The packed slab's premise (CodeSlab.h, HEAP_102): no JIT code runs while
-    // a unit links, so before start() returned (the loading thread waits) or
-    // while the mutator is parked.
+    // The link may make pages with published code writable, so no JIT code may run meanwhile. Until `start` has
+    // returned, no program runs. After that the mutator must be parked.
     if (loaded_.load() && parked_.load() == 0) {
         std::fprintf(stderr,
                      "%sinternal error: unit %u would be linked while JIT code may run "
@@ -2224,41 +2204,31 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
     std::lock_guard<std::mutex> lock(linkMutex_);
     const auto t0 = std::chrono::steady_clock::now();
     const bool isData = unit == dataUnitId();
-    // The object's hash for the unit log (objects.csv), before the link
-    // takes the buffer.
-    // Keyed by the object's name, which the linked object carries (the data
-    // slices come back in input order, but a slice that defines nothing is
-    // not linked: 11 review L7).
+    // The hashes for the unit log, taken before the link consumes the objects. They are found by the object's name,
+    // since slices that define nothing are missing from what the link returns.
     llvm::StringMap<std::string> shas;
     if (log_) {
         shas[lowered.object->getBufferIdentifier()] = objectHash(lowered.object->getBuffer());
         for (const auto &more : lowered.moreObjects)
             shas[more->getBufferIdentifier()] = objectHash(more->getBuffer());
     }
-    // 6. 03's per-unit check (names outside the program must be in the
-    // table; a unit's slot calls name `__eco_slot.n` of program functions,
-    // which the stub block defines) and the GC-leaf ledger, before anything
-    // is linked.
+    // The names that come from outside the program, for the symbol check. A check that fails before the link returns
+    // `LinkLeftNoTrace`.
     std::vector<std::string> outside;
-    // No object references a body, of either tier, that it does not define
-    // (CGEN_106, CGEN_107: every other unit's function is reached through its
-    // stub or slot; review finding F4).
+    // A function of another unit is reached through its stub or slot, never by the address of a body.
     for (const std::string &n : lowered.externalNames)
         if (llvm::StringRef(n).starts_with(kLazyBodyPrefix) ||
             llvm::StringRef(n).starts_with(kHotBodyPrefix))
             return llvm::make_error<LinkLeftNoTrace>(
                 "the unit references " + n +
                 ", the body of a function of another unit (CGEN_106, CGEN_107)");
-    // A unit names no counter but its own, and only when its request counts
-    // (CGEN_108): an object lowered for another request (a cached entry used
-    // where it must not be) fails here with no trace and is lowered afresh.
+    // The counter, swap word and profile block that the unit may refer to are its own, and only if its request asks for
+    // them. An object that breaks this, for example one made for another request and found in the cache by mistake, is
+    // refused.
     const std::string ownCounter =
         !isData && unitCounting(unit) != UnitCounting::None
             ? std::string(kUnitCounterPrefix) + plan_.index.functions[plan_.units[unit].members[0]].name
             : std::string();
-    // The same for loop swapping (CGEN_109): only a unit whose request has
-    // swap sites names the transfer area and a swap word, and only its own;
-    // its facts say sites exactly when it names them.
     const bool sited = !isData && unitSwapSites(unit);
     const std::string ownSwapWord =
         sited ? std::string(kSwapWordPrefix) + plan_.index.functions[plan_.units[unit].members[0]].name
@@ -2266,15 +2236,12 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
     if (!sited && !lowered.swap.empty())
         return llvm::make_error<LinkLeftNoTrace>(
             "the unit has swap facts and its request no swap sites (CGEN_109)");
-    // Lazy sites (CGEN_110): one site digest per site, and no more sites than
-    // the unit's region has loop words.
+    // In the lazy modes a unit has one digest for each site, and its region must have a loop word for each.
     if (sited && loopSites_ && !lowered.swap.empty() &&
         (lowered.swap.siteDigests.size() != lowered.swap.entries.size() ||
          lowered.swap.entries.size() > siteBase_[unit + 1] - siteBase_[unit]))
         return llvm::make_error<LinkLeftNoTrace>(
             "the unit's lazy swap facts do not fit its region (CGEN_110)");
-    // The tier-0 profile (CGEN_112): a unit names no block but its own, and
-    // only when its request profiles; its facts have a layout exactly then.
     const bool profiled = !isData && unitProfiling(unit) != UnitProfiling::None && profileArena_;
     const std::string ownProfile =
         profiled ? std::string(kUnitProfilePrefix) + plan_.index.functions[plan_.units[unit].members[0]].name
@@ -2297,7 +2264,7 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
                     "the unit references the counter " + n + ", which is not its own (CGEN_108)");
             continue;
         }
-        // The lazy page-wide words (CGEN_110): only a lazy-sited unit's.
+        // The words that all units share in the lazy modes.
         if (n == kSwapRequestsName || n == kSwapWaitName) {
             if (lowered.swap.empty() || !loopSites_)
                 return llvm::make_error<LinkLeftNoTrace>(
@@ -2327,9 +2294,9 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
         return llvm::make_error<LinkLeftNoTrace>(llvm::toString(std::move(err)));
     if (llvm::Error err = ledger_.check(lowered.gcReport))
         return llvm::make_error<LinkLeftNoTrace>(llvm::toString(std::move(err)));
-    // The unit's block, before the link that names it (the generator gives
-    // its address): from the arena, or the sink when it is full. A unit has
-    // one block for the run, so a later tier-0 object must have its layout.
+    // The unit's block must exist before the link, which asks for its address. If there is no room, the unit counts
+    // in the shared sink. A unit keeps its block for the whole run, so an object linked in a second attempt must use
+    // it in the same way.
     if (profiled && !lowered.profile.empty()) {
         std::lock_guard<std::mutex> plock(profileMutex_);
         ProfileRecord &rec = profileRecords_[unit];
@@ -2348,7 +2315,7 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
         rec.linked = true;
     }
     const auto tLink = std::chrono::steady_clock::now();
-    // One object, or the data unit's slices together (JITLink only).
+    // One object, or the slices of the data unit together.
     std::vector<JitObject> linked;
     if (lowered.moreObjects.empty()) {
         auto one = jit_->linkObject(std::move(lowered.object), lowered.bodies);
@@ -2365,13 +2332,12 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
             return llvm::make_error<LinkLeftNoTrace>(llvm::toString(all.takeError()));
         linked = std::move(*all);
         if (linked.empty())
-            linked.emplace_back();   // the slices defined nothing
+            linked.emplace_back();   // no slice defined anything
     }
     const auto tLinked = std::chrono::steady_clock::now();
     const JitObject *object = &linked[0];
     ledger_.commit(lowered.gcReport);
-    // Target feedback (P4, Design 5): the data unit's descriptors by address,
-    // on this thread before main, sealed once; read without a lock afterwards.
+    // The table that names call targets. Other threads read it without a lock once it is ready.
     if (isData && !descNamesReady_.load(std::memory_order_relaxed) &&
         options_.tierProfile == UnitProfiling::Targets && !profiling_.empty()) {
         for (const JitObject &o : linked)
@@ -2381,8 +2347,7 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
         descNames_.seal();
         descNamesReady_.store(true, std::memory_order_release);
     }
-    // The unit's swap facts, for the comparison when its tier-1 object is
-    // published (HEAP_107).
+    // Kept to be compared with the unit's tier-1 code.
     if (sited) {
         swapFacts_[unit] = lowered.swap;
         if (!lowered.swap.empty()) {
@@ -2390,12 +2355,9 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
             swapUnitsLinked_.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    // The unit's initialisers, in order, on this compile thread (Design 5):
-    // they must not touch the Elm heap; one that reaches a stub fails the run.
-    // With inline TLS (CGEN_104) an initialiser that pushed a root range or
-    // allocated would use this compile thread's own TLS words, which are null
-    // (the 12 review's T7): one more reason for the rule. Today the only
-    // initialiser is the call census's registration.
+    // An initialiser must not touch the Elm heap: this is not the mutator, and the words that compiled code allocates
+    // and keeps its roots with are null on this thread. One that calls a function not published yet ends the run
+    // (`failFromInitialiser`).
     for (uint64_t p = object->initArray.first; p + 8 <= object->initArray.second; p += 8) {
         auto fn = *reinterpret_cast<void (**)()>(p);
         if (fn)
@@ -2410,8 +2372,7 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
         for (size_t k = 0; k < lowered.bodies.size(); ++k) {
             auto it = where.find(lowered.bodies[k]);
             if (it == where.end() || it->second == 0) {
-                // Linked, but a body cannot be found: nothing points into the
-                // unit, and it cannot be relinked (its symbols are defined).
+                // Its symbols are defined now, so the unit cannot be linked again.
                 return llvm::createStringError(std::errc::invalid_argument,
                                                "unit %u: no address for %s", unit,
                                                lowered.bodies[k].c_str());
@@ -2419,7 +2380,6 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
             bodies[k] = it->second;
         }
     }
-    // 7. The unit log's code and object rows.
     if (log_) {
         const int64_t now = monotonicNs();
         if (!isData) {
@@ -2440,14 +2400,12 @@ llvm::Error LazyEngine::linkAndPublish(uint32_t unit, LoweredUnit lowered) {
                       log_->seconds(now), shas.lookup(linked[k].name).c_str());
         }
     }
-    // The publication hooks (HEAP_105): the object is linked and described,
-    // and no slot points at it yet.
     if (!isData && !publishHooks_.empty()) {
         const auto [codeLo, codeHi] = bounds(object->code);
         for (const PublishHook &hook : publishHooks_)
             hook(unit, 0, codeLo, codeHi);
     }
-    // 8. One release store per slot, in member order.
+    // From here on the program can reach the unit.
     if (!isData) {
         const Unit &u = plan_.units[unit];
         for (size_t k = 0; k < u.members.size(); ++k)
@@ -2485,14 +2443,11 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
                                        "tier-1 object of unit %u refused: %s (HEAP_105)", unit,
                                        why.c_str());
     };
-    // Before start() returned nothing is tiered: the loading thread links
-    // packed, and the stub block may not exist yet.
+    // The stubs may not exist yet.
     if (!loaded_.load())
         return refuse("the engine has not started");
     std::lock_guard<std::mutex> lock(linkMutex_);
-    // Whether this engine can publish hot at all. Without the option the
-    // barrier is registered here, late: it is needed only before the first
-    // redirect.
+    // The barrier can still be registered here, because it need be registered only before its first use.
     if (hotPublication_.load() == HotPublication::Off)
         hotPublication_ = CoreSync::registerProcess() ? HotPublication::Ready
                                                       : HotPublication::NoMembarrier;
@@ -2516,7 +2471,7 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
     const Unit &u = plan_.units[unit];
     if (u.pinned)
         return refuse("a pinned unit is never lowered again (CGEN_107)");
-    // Exact under the link lock: tier-0 publication holds it too.
+    // The slots cannot change during the check, since every publication holds the link lock.
     for (uint32_t member : u.members)
         if (stubs_->slotValue(member) == stubs_->lazyEntryAddress(member))
             return refuse("the unit is not published (the slot of " +
@@ -2536,21 +2491,18 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
         if (lowered.bodies[k] != kHotBodyPrefix + plan_.index.functions[u.members[k]].name)
             return refuse("body " + lowered.bodies[k] + " is not " + kHotBodyPrefix +
                           plan_.index.functions[u.members[k]].name);
-    // No object references a body, of either tier, that it does not define
-    // (CGEN_106, CGEN_107), then the per-unit symbol check and the GC-leaf
-    // ledger, as `linkAndPublish`.
+    // The rules on references are those of `linkAndPublish`, and stricter.
     std::vector<std::string> outside;
     for (const std::string &n : lowered.externalNames) {
         if (llvm::StringRef(n).starts_with(kLazyBodyPrefix) ||
             llvm::StringRef(n).starts_with(kHotBodyPrefix))
             return refuse("the object references " + n +
                           ", a body it does not define (CGEN_106, CGEN_107)");
-        // Tier-1 code never counts (CGEN_108).
+        // Tier-1 code does not count.
         if (llvm::StringRef(n).starts_with(kUnitCounterPrefix))
             return refuse("the object references the counter " + n +
                           ": a tier-1 object carries no counter (CGEN_108)");
-        // And carries no swap check; it names the transfer area only when it
-        // has loop entries, in a run with loop swapping (CGEN_109).
+        // It does not test whether to move a loop either. Only loop entries read the transfer area.
         if (llvm::StringRef(n).starts_with(kSwapWordPrefix) ||
             llvm::StringRef(n).starts_with(kLoopEntryPrefix) || n == kSwapRequestsName ||
             n == kSwapWaitName)
@@ -2570,14 +2522,15 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
     }
     if (llvm::Error err = jit_->checkUnitSymbols(outside))
         return refuse(oneLine(llvm::toString(std::move(err))));
-    // A leaf declaration of an unstamped owner would skip a safepoint, and so
-    // would a tier-1 body that can collect where its tier-0 body could not:
-    // units linked since may call it without one.
+    // If a function cannot collect garbage, its callers may keep no roots during the call. So the object must be
+    // right about the functions it calls, and its own functions must not collect if their tier-0 code could not,
+    // since units linked since then may rely on it.
     if (llvm::Error err = ledger_.check(lowered.gcReport))
         return refuse(oneLine(llvm::toString(std::move(err))));
     if (llvm::Error err = ledger_.checkRelower(lowered.gcReport))
         return refuse(oneLine(llvm::toString(std::move(err))));
-    // The slab's reserve. Exact under the link lock: only links take slab.
+    // Room is kept in the slab for units that the program needs to go on. Only links and the start take from it, so
+    // the free bytes cannot change between this test and the link.
     auto need = jit_->slabNeed(*lowered.object, LinkPlacement::FreshPages);
     if (!need)
         return refuse(oneLine(llvm::toString(need.takeError())));
@@ -2591,34 +2544,25 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
     const std::string sha = log_ ? objectHash(lowered.object->getBuffer()) : std::string();
     if (options_.tierSeam)
         (void)options_.tierSeam(TierSeam::HotBeforeLink, unit, &lowered);
-    // Loop swapping (HEAP_107): the unit is armed only when its tier-1
-    // object has loop entries and its swap facts equal those of its tier-0
-    // object (the same loops, numbered the same, with the same live-ins).
-    // Otherwise the object is published as any tier-1 object and its
-    // entries, if any, are dead code. After the seam, which a test uses to
-    // alter the facts.
-    // Under the lazy modes (HEAP_108) a unit object has no entries and
-    // nothing of this applies: its loops are wanted after the stores.
+    // A loop can move only if both tiers' objects have the same loops, with the same numbers and the same values to
+    // carry over. Otherwise the object is published without that. This comes after the seam, with which a test
+    // changes the facts. In the lazy modes the entries are objects of their own, so there is nothing to compare here.
     const bool swapKnown = unit < swapFacts_.size() && !loopSites_;
     const bool swapAny = !lowered.swap.empty() || (swapKnown && !swapFacts_[unit].empty());
     bool arm = swapKnown && swapPage_ && !lowered.swap.empty() && lowered.swap == swapFacts_[unit];
 
-    // From here on the order is HEAP_105's. Running out of memory is not a
-    // refusal any more: an exception would skip the returns that close the
-    // slab's link window, so it ends the run as a late failure does.
+    // From here on, a `std::bad_alloc` that reaches this function ends the run. One thrown by the link can leave the
+    // slab's link window open.
     try {
-        // 1. The link on fresh pages: relocation, unwind registration, the
-        // stack map section, the object listeners. A failure leaves no
-        // definition and the window closed.
+        // If this fails, nothing of the object is defined and the window is closed.
         auto object = jit_->linkObject(std::move(lowered.object), lowered.bodies,
                                        LinkPlacement::FreshPages);
         if (!object)
             return refuse("the link failed: " + oneLine(llvm::toString(object.takeError())));
         if (options_.tierSeam)
             (void)options_.tierSeam(TierSeam::HotAfterLink, unit, &lowered);
-        // 2. The ledger: the unit's leaf declarations (its definitions are tier 0's).
         ledger_.commitRelower(lowered.gcReport);
-        // 3. Every member's tier-1 body address, before any store.
+        // All addresses are found before any slot changes.
         llvm::StringMap<uint64_t> where;
         for (const JitSymbol &s : object->symbols)
             where[s.name] = s.address;
@@ -2626,13 +2570,11 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
         for (size_t k = 0; k < u.members.size(); ++k) {
             auto it = where.find(lowered.bodies[k]);
             if (it == where.end() || !jit_->codeSlab().contains(it->second))
-                // Linked, but a body cannot be found: the object stays in
-                // the slab and nothing points into it.
+                // The object stays in the slab, and nothing leads to it.
                 return refuse("the linked object has no address for " + lowered.bodies[k]);
             bodies[k] = it->second;
         }
-        // The swap table (HEAP_107): every entry's address, by site number,
-        // complete before the unit's swap word names it.
+        // The addresses of the loop entries by site number.
         std::unique_ptr<uint64_t[]> swapTable;
         if (arm) {
             swapTable = std::make_unique<uint64_t[]>(lowered.swap.entries.size());
@@ -2649,9 +2591,6 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
                 std::fprintf(stderr, "%stier: swap: %s not armed: its tier-0 and tier-1 loop plans differ\n",
                              options_.fatalPrefix.c_str(), headName(unit));
         }
-        // The unit log's rows of the tier-1 object (HEAP_106): its members'
-        // bodies with tier 1, repeating the function indices, and the object
-        // as kind `hot`.
         if (log_) {
             llvm::StringMap<uint64_t> sizes;
             for (const JitSymbol &s : object->symbols)
@@ -2665,7 +2604,6 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
                       "hot,%u,%" PRIx64 ",%" PRIu64 ",%" PRIx64 ",%" PRIu64 ",%.6f,%s\n", unit, cs,
                       csize, ds, dsize, log_->seconds(monotonicNs()), sha.c_str());
         }
-        // 4. The publication hooks.
         if (!publishHooks_.empty()) {
             const auto [codeLo, codeHi] = bounds(object->code);
             for (const PublishHook &hook : publishHooks_)
@@ -2676,18 +2614,15 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
                 hotBody_[u.members[k]].store(bodies[k], std::memory_order_release);
         if (options_.tierSeam && options_.tierSeam(TierSeam::HotBeforeStores, unit, &lowered))
             return llvm::Error::success();
-        // 5. The barrier: every core passes a point after all the writes
-        // above before a slot can lead the mutator to the new code.
+        // After this every core sees the new code. Only then may a slot lead to it.
         CoreSync::beforeRedirect();
-        // 6. The stores. Nothing from here on can fail. Under the swap mode
-        // `Only` (a test leg) the slots keep their tier-0 bodies.
+        // From here on nothing is refused. Running out of memory still ends the run.
         hot_[unit] = 1;
         if (!slotsKept())
             for (size_t k = 0; k < u.members.size(); ++k)
                 stubs_->redirect(u.members[k], bodies[k]);
-        // The lazy modes (HEAP_108): the want, once per loop word of the
-        // unit's tier-0 sites (not under `LazyCheck`), then the site joins the
-        // monitor's list.
+        // In the lazy modes other than `LazyCheck`, each loop with a site now counts down to its request, and the
+        // monitor, if it runs, looks for that.
         if (loopScanner_ && options_.tierSwap != TierSwap::LazyCheck && unit < swapFacts_.size()) {
             const size_t n = swapFacts_[unit].entries.size();
             for (uint32_t k = 0; k < n; ++k) {
@@ -2696,9 +2631,8 @@ llvm::Error LazyEngine::publishHot(uint32_t unit, LoweredUnit lowered) {
             }
             loopWanted_.fetch_add(n, std::memory_order_relaxed);
         }
-        // 7. The swap word (HEAP_107): one release store, after everything a
-        // swap site reaches is linked, registered and past the barrier. The
-        // table lives until the engine is destroyed.
+        // Tier-0 loops may use the entries once this store is seen. The table is kept, since they can read it at any
+        // time.
         if (arm) {
             const uint64_t *table = swapTable.get();
             swapTables_[unit] = std::move(swapTable);
@@ -2717,8 +2651,7 @@ void *LazyEngine::resolve(uint32_t i) {
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t unit = plan_.index.functions[i].unit;
     if (scheduler_->state(unit) != UnitState::Published) {
-        // Who asked, for the unit log; the scheduler's queue orders these
-        // writes before the compile thread reads them.
+        // For the unit log. The compile thread reads these after it has taken the unit from the scheduler's queue.
         requests_[unit].requestNs = monotonicNs();
         requests_[unit].tid = currentTid();
     }
@@ -2730,14 +2663,13 @@ void *LazyEngine::resolve(uint32_t i) {
     LoweringStats::timelineMark("lazy pause", false);
     serializeInstructionStream();
     const uint64_t body = stubs_->slotValue(i);
-    // The evidence that tier-1 code runs (HEAP_106): a first call after main
-    // that enters a tier-1 body; in sync mode every first call of a unit of
-    // the set must.
+    // Counts the first calls that entered tier-1 code. Tests take them as the evidence that such code runs. In sync
+    // mode a unit that is to tier must be at tier 1 by now.
     if (hotBody_ && mainStartedFlag_.load(std::memory_order_relaxed)) {
         if (body != 0 && body == hotBody_[i].load(std::memory_order_acquire))
             tierEntries_.fetch_add(1, std::memory_order_relaxed);
         else if (options_.tierSync && tierEligible_[unit] &&
-                 // Under the swap modes `Only` and `LazyOnly` every first call enters tier 0.
+                 // In the modes that keep the slots, every call enters tier 0.
                  !slotsKept() &&
                  (tierSelected_.empty() || tierSelected_[unit]) &&
                  scheduler_->tierState(unit) != TierState::Abandoned)
@@ -2747,9 +2679,8 @@ void *LazyEngine::resolve(uint32_t i) {
 }
 
 void LazyEngine::failFromInitialiser(uint32_t i) {
-    // An initialiser runs under the link lock, so waiting for another unit
-    // would never end, and it cannot return an error: the run ends, before or
-    // after main alike.
+    // Not an error that could be returned. Waiting would never end, since no unit can be published until the
+    // initialiser returns.
     const std::string &n = plan_.index.functions[i].name;
     llvm::StringRef requesting = tlLoweringFunction;
     reportFatal(requesting.empty() ? n : requesting.str(),
@@ -2757,16 +2688,15 @@ void LazyEngine::failFromInitialiser(uint32_t i) {
 }
 
 void LazyEngine::markMainStarted() {
-    if (options_.moduleLoad)   // a test host's hold (A5) opens once main has started
+    if (options_.moduleLoad)   // a test can hold the load back until now
         options_.moduleLoad->mainStarted();
-    // Hot detection first (SYS_014), on the mutator: whether the source runs
-    // is known before the scheduler queues anything for after main.
+    // The monitor starts first, so that before the scheduler learns that main has started it is known whether hot units
+    // will be found.
     if (hotMonitor_ && tierOn_.load()) {
         std::string why;
         if (hotMonitor_->start(why)) {
             mainNs_ = hotMonitor_->startedNs();
-            // Either detector: a sampler that cannot start leaves the run on
-            // counting alone (CGEN_108).
+            // If only the sampler could not start, the run goes on with counting.
             if (eitherSource_ && !eitherSource_->sampling()) {
                 tierSamplingOffDetail_ = eitherSource_->sampleOff();
                 if (options_.verbose)
@@ -2775,27 +2705,23 @@ void LazyEngine::markMainStarted() {
             }
         } else {
             tierOffDetail_ = why;
-            // Forced mode needs no detection: tiering goes on without it.
+            // In forced mode units need not be found hot.
             if (options_.tierHotNs != 0 && !options_.tierSync)
                 stopTiering(TierOff::Timer);
             else if (options_.verbose)
                 std::fprintf(stderr, "%stier: sampling off (timer)\n", options_.fatalPrefix.c_str());
         }
     }
-    // From here on a tier job may use the cache (JITC_001): before the
-    // scheduler is told, because sync mode tiers the units published before
-    // main inside that call.
+    // Before the scheduler is told, because in sync mode that call already makes tier-1 objects.
     tierLookupsOpen_.store(true, std::memory_order_release);
-    // The wait mode (HEAP_108): a requesting back edge waits for its entry
-    // only when the monitor runs to see the request.
+    // A loop may wait for its entry only if the monitor runs, which is what sees its request.
     if (loopWait_ && swapPage_ && hotMonitor_ && hotMonitor_->startedNs() != 0) {
         swapPage_->setWait(true);
         loopWaitOn_ = true;
     }
     scheduler_->markMainStarted();
     mainStartedFlag_.store(true, std::memory_order_relaxed);
-    // The host enters main through eco_main's stub: when its unit is already
-    // hot (sync mode), main itself starts in tier-1 code.
+    // The host enters main through its stub, without `resolve`, so this first call is counted here.
     if (hotBody_ && !slotsKept())
         if (auto it = plan_.index.byName.find("eco_main"); it != plan_.index.byName.end())
             if (scheduler_->tierState(plan_.index.functions[it->second].unit) == TierState::Hot)
@@ -2809,9 +2735,8 @@ void LazyEngine::markMainStarted() {
 
 bool LazyEngine::stackMapsComplete() {
     serializeInstructionStream();
-    // CGEN_104 decided the TLS offsets on the loading thread; the program thread, which runs every
-    // unit, must see its words at the same offsets (the 12 review's T3). Nothing has run JIT code
-    // yet, and the lowered units cannot be changed to the call form now: a mismatch ends the run.
+    // The offsets were found on the thread that loaded the program, and the lowered code relies on them. It cannot be
+    // changed now, so if they do not hold on this thread the program cannot run.
     if (const auto &tls = jit_->hostTls()) {
         if (llvm::Error err = checkHostTlsOffsets(*tls)) {
             std::fprintf(stderr, "%sinline TLS: %s on the program thread (CGEN_104)\n",
@@ -2858,7 +2783,7 @@ LazyTotals LazyEngine::totals() const {
         t.runProfSeeded = r.seeded.load();
         t.runProfSnapshots = r.snapshots.load();
         t.runProfUnits = r.published.load();
-        t.runProfJoinNs = (uint64_t)r.joinNs.load();   // 0: not joined
+        t.runProfJoinNs = (uint64_t)r.joinNs.load();
         if (countSource_)
             t.runProfLowBarVerdicts = countSource_->lowBarVerdicts();
     }
@@ -2869,22 +2794,21 @@ void LazyEngine::stopHotDetection(bool writeLog) {
     if (!hotMonitor_)
         return;
     std::lock_guard<std::mutex> lock(hotStopMutex_);
-    // The timer goes first, then the monitor makes its last round and is
-    // joined (HotMonitor::stop). Idempotent.
     const bool ran = hotMonitor_->startedNs() != 0;
+    // `stop` returns when the monitor's thread has made its last round and ended.
     hotMonitor_->stop();
     if (!writeLog || !log_ || !ran || hotLogWritten_)
         return;
     hotLogWritten_ = true;
     HotLog hot;
     hotSource_->describe(hot);
-    // The state is the unit's tier state as the run ends (HEAP_106).
+    // Each unit's row has its tier state at this moment.
     HotMonitor *monitor = hotMonitor_.get();
     UnitScheduler *scheduler = scheduler_.get();
     log_->writeHot(formatHotCsv(hot, *monitor, mainNs_.load(), [scheduler](uint32_t unit) {
         return tierStateName(scheduler->tierState(unit));
     }));
-    // The run profile (JitRunProfile, Design 11): one row per unit published with its key.
+    // One row for each unit whose key the run profile noted.
     if (runProf_) {
         const RunProf &r = *runProf_;
         const int64_t main = mainNs_.load();
@@ -2914,9 +2838,8 @@ void LazyEngine::stopHotDetection(bool writeLog) {
         }
         log_->writeExtra("runprof.csv", csv);
     }
-    // The tier-0 profile (CGEN_112): one row per unit with a layout, from its
-    // tier job's snapshot (`read` tier) or, for a unit that never tiered,
-    // from one taken now (`read` exit).
+    // One row for each unit with a call-target profile. A profile that was not read for tier 1 is read now, which the
+    // last column shows.
     if (!profiling_.empty() && profileArena_) {
         std::string csv = "unit,functions,matched,mismatch,sites,armed,arms,emitted,inlined,fallback,void,read\n";
         for (uint32_t u = 0; u < profileRecords_.size(); ++u) {
@@ -2945,12 +2868,19 @@ void LazyEngine::stopHotDetection(bool writeLog) {
 }
 
 std::string LazyEngine::feedbackDump() const {
-    // One block per unit whose profile was read (P3.5's diagnosis, Design
-    // 5a): `unit <u> <head> read <tier|exit> count <counter word at the
-    // snapshot> over_ns <verdict - main> snap_ns <snapshot - main>`, the
-    // layout as `l <line>` (the facts' `profile` lines), `w <words>`, the
-    // canonical text as `t <line>` and `d <digest|->`, then `end`.
-    std::string out = "# eco-run feedback v2 min=" +   // v2 (U20): sites only, no edges
+    // For each unit whose profile was read:
+    //
+    //   unit <u> <head> read <tier|exit> count <n> over_ns <t> snap_ns <t> void <0|1>
+    //   l <text>           the layout
+    //   w <word>...        the words as they were read
+    //   t <text>           the feedback's text, line by line
+    //   d <digest>         the feedback's digest, or - if there is none
+    //   end
+    //
+    // `count` is the unit's counter when its words were read, or 0 if they were not read or no units are counted.
+    // `over_ns` is when the unit was found hot and `snap_ns` when its words were read, both from the start of the
+    // monitor, or -1 if that did not happen. A void unit used the shared sink, so it has no words.
+    std::string out = "# eco-run feedback v2 min=" +
                       std::to_string(options_.tierProfileMin < 0 ? (int64_t)kTierSiteSamplesMin
                                                                  : options_.tierProfileMin) +
                       "\n";
@@ -2971,7 +2901,7 @@ std::string LazyEngine::feedbackDump() const {
         for (const ProfileFunction &f : rec.layout.functions) {
             out += "l f " + std::to_string(f.member) + " " + f.hash + " " + std::to_string(f.blocks) + " " +
                    (f.lost ? "1" : "0") + "\nl e";
-            for (const ProfileSite &site : f.sites) {   // as the facts write them
+            for (const ProfileSite &site : f.sites) {
                 out += " s" + std::to_string(site.ordinal) + ":" + std::to_string(site.n);
                 if (site.word >= 0)
                     out += "@" + std::to_string(site.word);
@@ -3005,7 +2935,7 @@ ProfileSummary LazyEngine::profileSummary() const {
             continue;
         ++out.units;
         out.voidUnits += rec.isVoid;
-        if (!rec.read || !rec.byTier)   // the tier job's read, not the unit log's at exit
+        if (!rec.read || !rec.byTier)   // a profile read at exit does not count
             continue;
         ++out.read;
         out.functions += rec.stats.functions;
@@ -3049,7 +2979,7 @@ void LazyEngine::readProfile(uint32_t unit, bool byTier) {
     rec.read = true;
     rec.byTier = byTier;
     const uint64_t block = profileBlocks_[unit].load(std::memory_order_acquire);
-    if (!rec.isVoid && rec.layout.words == 0) {   // every site lost: counted, no feedback
+    if (!rec.isVoid && rec.layout.words == 0) {   // the layout has no words, so there is no block
         (void)quantiseProfile(rec.layout, {}, 1, &rec.stats);
         return;
     }
@@ -3061,7 +2991,7 @@ void LazyEngine::readProfile(uint32_t unit, bool byTier) {
     const DescriptorNames *names =
         descNamesReady_.load(std::memory_order_acquire) ? &descNames_ : nullptr;
     rec.feedback = quantiseProfile(rec.layout, words, min, &rec.stats, names);
-    if (log_) {   // the unit log's feedback.txt (P3.5, Design 5a)
+    if (log_) {
         rec.snapWords = words;
         rec.snapCount = count;
         rec.snapNs = monotonicNs();
@@ -3073,23 +3003,18 @@ SpeculationNote LazyEngine::speculationNote(uint32_t unit) const {
 }
 
 void LazyEngine::finishForExit() {
-    // A5 (JITC_003's exit rule): a background load not started never runs; a parse in progress
-    // ends first. Before anything waits for work that may wait on the module's latch.
+    // First, because work that is waited for below may be waiting for the module. A load that has not begun never
+    // does; one that is parsing ends first.
     if (options_.moduleLoad)
         options_.moduleLoad->stopForExit();
     if (!scheduler_)
         return;
-    // A test host's drain (HEAP_106): the tier queues empty before anything
-    // is cancelled, so the exit path sees every tier-up land.
+    // A test host can have this wait, up to a limit, for the tier work to finish before the scheduler closes.
     bool drainTimedOut = false;
     const bool firstCall = !exitNoted_.exchange(true);
-    // Under a counting detector (CGEN_108) a drain first takes the counts as
-    // the program left them: the monitor makes its last round here, so every
-    // unit at or above the threshold at exit has its verdict and is queued
-    // before the drain waits, however short the program was. (The sampler
-    // alone keeps its order: it stops after the drain, below. With either
-    // detector the sample timer stops here too, which is before the
-    // scheduler closes, as SYS_014 asks.)
+    // With a detector that counts, the monitor makes its last round before that wait. So a unit that reached the
+    // threshold just before the exit can still be found and queued, however short the program was. A sampler alone
+    // stops after the wait.
     if (firstCall && options_.tierDrainLimit.count() > 0 && !counting_.empty())
         stopHotDetection(/*writeLog=*/false);
     if (firstCall && options_.tierDrainLimit.count() > 0 &&
@@ -3097,12 +3022,11 @@ void LazyEngine::finishForExit() {
         drainTimedOut = true;
         std::fprintf(stderr, "%stier test: drain timed out\n", options_.fatalPrefix.c_str());
     }
-    // SYS_014: the sample timer and then the monitor stop before anything
-    // else, so no unit is queued while the scheduler closes.
+    // The monitor stops before the scheduler closes, so that it queues nothing then.
     stopHotDetection(/*writeLog=*/false);
     const int64_t startNs = monotonicNs();
     const ExitWait w = scheduler_->finishForExit();
-    // Then the unit log gets its `hot.csv`, with each unit's final tier state.
+    // The files of the log's end, now that each unit's tier state is final.
     stopHotDetection(/*writeLog=*/true);
     if (log_ && w.first && options_.speculate != SpeculatePolicy::Off) {
         const int64_t endNs = startNs + std::chrono::duration_cast<std::chrono::nanoseconds>(w.wait).count();
@@ -3112,9 +3036,7 @@ void LazyEngine::finishForExit() {
     }
     if (!w.first)
         return;
-    // What tiering came to: the unit log's `tier-check` row when tiering ran,
-    // and the process-wide record a host's check reads after the engine is
-    // gone.
+    // What came of tiering: a row in the unit log, and a record that a test host can check once the engine is gone.
     const LazyTotals t = totals();
     if (log_ && t.tierPolicy)
         log_->row(UnitLog::Events,
@@ -3122,8 +3044,7 @@ void LazyEngine::finishForExit() {
                   " published=%u\n",
                   log_->seconds(monotonicNs()), t.tierEntries, t.tierFirstCallsTier0,
                   t.tierPublished);
-    // Only with loop swapping (CGEN_109): what it came to; under the lazy
-    // modes (HEAP_108) also what the loop entries came to.
+    // The same for loop swapping.
     if (log_ && t.tierPolicy && !swapSites_.empty()) {
         char loops[512] = "";
         if (loopSites_)
@@ -3140,9 +3061,7 @@ void LazyEngine::finishForExit() {
                   " swap_units=%u armed=%u refused=%u swaps=%" PRIu64 "%s\n",
                   log_->seconds(monotonicNs()), tierSwapName(options_.tierSwap), t.tierSwapSites,
                   t.tierSwapUnits, t.tierSwapArmed, t.tierSwapRefused, t.tierSwaps, loops);
-        // Per unit with an armed entry: its transfers and armed entries
-        // (the measurement's waste: entries armed in a unit that never
-        // transferred).
+        // For each unit with an armed entry, how often a loop moved. This shows entries that were made for nothing.
         if (loopSites_ && swapPage_) {
             std::vector<uint32_t> armedIn(plan_.units.size(), 0);
             {
@@ -3230,9 +3149,9 @@ void LazyEngine::noteTierAbandoned(uint32_t unit, const std::string &reason) {
 }
 
 namespace {
-// Whether two levels' split facts are the same set.
+/// Returns whether two levels have the same split facts, because their parameters are equal.
 bool sameFactsParams(const SplitFactsParams &a, const SplitFactsParams &b) {
-    return a.imports == b.imports && a.leafMaxOps == b.leafMaxOps && a.soloThreshold == b.soloThreshold;
+    return a.imports == b.imports && a.leafMaxOps == b.leafMaxOps;
 }
 } // namespace
 
@@ -3261,10 +3180,9 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
         tierFactsSource_.store(TierFactsSource::Base, std::memory_order_release);
         return true;
     }
-    // Serial, on this (tier) thread at its priority, and cancellable: the
-    // build reads the frozen module beside the units other threads clone.
-    // It is no unit's work, so it is named for the host's crash report
-    // (SYS_011) the way a tier job is; the mark ends on every path.
+    // The facts are no unit's work. To the host's hooks they are shown under a name of their own, on every path from
+    // here. They are computed on this thread alone, and that can be cancelled. Other threads may be cloning units from
+    // the module meanwhile.
     struct FactsMark {
         const CompileThreadHooks &hooks;
         explicit FactsMark(const CompileThreadHooks &h) : hooks(h) {
@@ -3280,7 +3198,7 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
     } mark(options_.compileThreadHooks);
     std::string why;
     try {
-        // A5: after the background load's latch, on this tier thread.
+        // This may wait for the module to be loaded.
         auto mod = sourceModule();
         if (!mod) {
             if (options_.verbose)
@@ -3288,12 +3206,11 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
                              options_.fatalPrefix.c_str(), oneLine(llvm::toString(mod.takeError())).c_str());
             return false;
         }
-        // Tiering 12, A5 (S9): the program set's item, decoded only now that a unit is hot in
-        // this run (HEAP_106). A bad item is reported (the cache removes it) and the facts are
-        // built as without it.
+        // The facts that an earlier run stored. If they are bad, the cache is told, and they are computed.
         const uint64_t workStart = monotonicNs();
+        const symscan::ProgramScan *scan = options_.moduleLoad ? options_.moduleLoad->scan() : options_.scan.get();
         if (std::unique_ptr<llvm::MemoryBuffer> item = std::move(options_.cachedTierFacts)) {
-            auto loaded = decodeSplitFacts(*mod, item->getBuffer());
+            auto loaded = decodeSplitFacts(*mod, item->getBuffer(), scan);
             if (loaded) {
                 tierFactsWorkNs_.store(monotonicNs() - workStart, std::memory_order_relaxed);
                 tierFacts_ = std::move(*loaded);
@@ -3307,8 +3224,8 @@ bool LazyEngine::prepareTier(const std::atomic<bool> &cancel) {
             if (cancel.load(std::memory_order_relaxed))
                 return false;
         }
-        auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold, &cancel,
-                                     /*serial=*/true);
+        auto facts = buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, &cancel,
+                                     /*serial=*/true, scan);
         if (facts) {
             tierFacts_ = std::move(*facts);
             tierFactsUsed_ = tierFacts_.get();
@@ -3351,27 +3268,25 @@ TierLowerResult LazyEngine::lookupHot(uint32_t unit, std::chrono::steady_clock::
 
 bool LazyEngine::fallbackLookup(uint32_t unit, const UnitRequest &request, HeldCacheEntry &entry,
                                 LoweredUnit &out) {
-    // Only where this run's request may carry feedback at all: ECO_RUN_TIER_PROFILE=off (the
-    // profile, and so every arm, off) takes no object built from feedback (CGEN_113).
+    // Without profiling this run must not use an object that was made from feedback.
     if (!options_.tierFeedbackFallback || profiling_.empty() || !options_.manifest)
         return false;
     const std::optional<ProgramManifest::HotFeedback> recorded = options_.manifest->hotFeedback(unit);
     if (!recorded)
         return false;
-    // The recorded request's feedback: its key line names the digest only, so a feedback holding
-    // just the digest rebuilds the request's key lines exactly. Never lowered: a miss below
-    // lowers this run's own request.
+    // The key depends on the digest of the feedback only, so feedback with nothing but the digest gives the key of
+    // the recorded request. It is only looked up, never lowered.
     std::shared_ptr<UnitFeedback> fb;
     if (recorded->present) {
         fb = std::make_shared<UnitFeedback>();
         fb->digest = hexOfDigest(recorded->digest);
     }
     if ((fb ? fb->digest : std::string()) == (request.feedback ? request.feedback->digest : std::string()))
-        return false;   // this run's own request, whose lookup just missed
+        return false;   // it is this run's own request, which was just looked up
     UnitRequest previous = request;
     previous.feedback = std::move(fb);
-    // The manifest's entry is used only when the rebuilt request's digest equals the recorded
-    // one: the request differs from this run's in its feedback alone.
+    // The manifest gives a key only if its recorded request equals this one, so the two runs' requests differ in the
+    // feedback alone.
     const bool hit = manifestLookup(unit, unit, CachedKind::HotUnit, previous, nullptr, entry, out,
                                     /*absent=*/nullptr, /*count=*/false);
     std::lock_guard<std::mutex> plock(profileMutex_);
@@ -3385,8 +3300,7 @@ bool LazyEngine::fallbackLookup(uint32_t unit, const UnitRequest &request, HeldC
 TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::time_point queuedAt,
                                     const std::atomic<bool> *cancel, bool lookupOnly) {
     TierRecord &rec = tierRecords_[unit];
-    // The scheduler's clock is the log's (CLOCK_MONOTONIC), as the driver's
-    // epoch assumes.
+    // The scheduler's clock must count from the same moment as the log's.
     rec.hotNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(queuedAt.time_since_epoch())
                         .count(),
                     std::memory_order_relaxed);
@@ -3398,10 +3312,10 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
     if (options_.compileThreadHooks.unitBegins)
         options_.compileThreadHooks.unitBegins(headName(unit));
     rec.startNs.store(monotonicNs(), std::memory_order_relaxed);
-    // Every path ends here. A job that ends without an object writes its row
-    // now; a lowered one when it is linked or dropped.
+    // Every return below goes through here; an exception that leaves the function does not. If there is an object, its
+    // row is written when it is published or dropped.
     auto finish = [&](TierLowerResult result, const std::string &why) {
-        if (result != TierLowerResult::Deferred)   // a parked job writes its row when it ends
+        if (result != TierLowerResult::Deferred)   // a later job of the unit, if there is one, writes the row
             rec.loweredNs.store(monotonicNs(), std::memory_order_relaxed);
         if (result == TierLowerResult::Abandoned) {
             logTierRow(unit, "abandoned");
@@ -3418,7 +3332,7 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
         return result;
     };
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
-    // A test's latch: the job stays in flight until the exit cancels it.
+    // A test host can have the job wait until the exit cancels it.
     if (options_.tierHoldLower && cancel) {
         while (!cancelled())
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -3426,17 +3340,12 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
     }
     if (cancelled())
         return finish(TierLowerResult::Cancelled, "");
-    // Only after the facts were prepared (the scheduler's mutex orders their write before this
-    // read); a lookup-only job (U21) never reads them.
+    // The scheduler's mutex makes this thread see the facts. A job that only looks up does without them.
     if (!lookupOnly && !tierFactsUsed_)
         return finish(TierLowerResult::Abandoned, "lowering: the tier split facts were not built");
-    // Stage 1 with the tier facts, then the cache (kind hot, JITC_001) or
-    // stage 2 at the tier level with hot bodies. No statistics (the shared
-    // phase rows stay tier 0's). Running out of memory here abandons the
-    // unit: no link was begun.
-    // The unit's tier-0 profile, read once, before stage 1 (CGEN_112, Design
-    // 5), and its feedback attached to the request: keyed (`feedback=`) and
-    // applied by the lowering as arms (CGEN_113).
+    // The call-target profile must be read before the request is made, because the feedback is part of its key. The
+    // lowering statistics leave this job out, since their rows are those of tier 0. Running out of memory only gives
+    // the unit up here, because no link has begun.
     std::shared_ptr<const UnitFeedback> feedback;
     if (!profiling_.empty()) {
         readProfile(unit, /*byTier=*/true);
@@ -3445,23 +3354,17 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
     try {
         UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
         req.feedback = feedback;
-        // Loop entries (CGEN_109), for a unit whose tier-0 object has swap
-        // sites, unless the mode only measures the check.
-        // Under the lazy modes (CGEN_110) a unit object carries no form: it is
-        // the switch-off object, and entries are lowered one by one.
+        // The object gets the unit's loop entries if its tier-0 code can use them. In the lazy modes each entry is an
+        // object of its own.
         if (unitSwapSites(unit) && options_.tierSwap != TierSwap::Check && !loopSites_)
             req.loopSwap = LoopSwap::Entries;
         TierJob job;
-        // The module digested is the module lowered. Only after main: a tier
-        // job exists only for a unit found hot in this run, and the flag
-        // turns a scheduling bug into a miss rather than an early hit.
+        // A tier job runs only after main has started. The flag makes sure that otherwise the cache is not used.
         const bool looked =
             options_.unitCache && tierLookupsOpen_.load(std::memory_order_acquire);
-        // Tiering 12, A4: the entry through the manifest first, in this job (the hot rule of
-        // JITC_001 unchanged), with no tier-1 unit module built. U21: then, on a miss, the
-        // entry of the request the manifest recorded for the unit (the fallback). A unit parked
-        // by its lookup-only job made both lookups then: they are not repeated.
-        std::optional<UnitCacheKey> absentKey;   // R-B37
+        // First the object for this run's feedback, then that of an earlier run's, both without the module. If the
+        // unit's `lookupHot` has done this, it is not done again.
+        std::optional<UnitCacheKey> absentKey;
         TierLookupNote &note = tierLookupNotes_[unit];
         bool hit = false, viaFallback = false;
         if (looked && !note.done) {
@@ -3473,20 +3376,20 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
             absentKey = note.absent;
         }
         if (!hit && lookupOnly) {
-            // U21: the unit needs the module and the facts; the scheduler parks it.
+            // The scheduler queues the unit again when the facts are ready, unless tiering stops or the exit begins
+            // first.
             note.done = looked;
             note.absent = absentKey;
             return finish(TierLowerResult::Deferred, "");
         }
         std::optional<mlir::OwningOpRef<mlir::ModuleOp>> m;
         if (!hit) {
-            auto mod = sourceModule();   // A5: after the module's latch
+            auto mod = sourceModule();
             if (!mod)
                 return finish(TierLowerResult::Abandoned,
                               "lowering: " + oneLine(llvm::toString(mod.takeError())));
-            // Feedback arms (CGEN_113): each descriptor's sat[n] entry from its
-            // initializer, and the symbols the arms need in the module (the
-            // key is unchanged: the text names the descriptors).
+            // Finds what the feedback's descriptors lead to, and has the module contain those symbols. The feedback's
+            // digest stays the same, and so does the key.
             req.feedback = resolveFeedbackArms(*tierFactsUsed_, req.feedback);
             const std::vector<std::string> extra =
                 req.feedback ? armImportNames(*tierFactsUsed_, *req.feedback) : std::vector<std::string>();
@@ -3495,15 +3398,13 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
                 return finish(TierLowerResult::Abandoned,
                               "lowering: " + oneLine(llvm::toString(built.takeError())));
             m = std::move(*built);
-            // An entry whose facts or pre-link check fail is deleted in there,
-            // and the unit is lowered afresh below, in this job.
+            // If the cache has a bad object, this removes it, and the unit is lowered.
             hit = looked && cacheLookup(unit, CachedKind::HotUnit, **m, req, /*lookup=*/true,
                                         /*recordStats=*/false, job.entry, job.lowered, unit,
                                         absentKey ? &*absentKey : nullptr);
         }
         if (hit) {
-            // Only abiStable tier-1 objects are stored (below), and the key
-            // fixes the module and every lowering input.
+            // No other tier-1 object is stored (below).
             job.lowered.abiStable = true;
             job.lowered.abiChanged.clear();
         } else {
@@ -3520,10 +3421,10 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
             }
             job.lowered = std::move(*lowered);
         }
-        if (feedback) {   // CGEN_112: what the feedback did (a hit reports nothing)
+        if (feedback) {
             std::lock_guard<std::mutex> plock(profileMutex_);
             ProfileRecord &pr = profileRecords_[unit];
-            pr.tierHit = hit && !viaFallback;   // a fallback hit is counted apart (U21)
+            pr.tierHit = hit && !viaFallback;   // the other kind of hit is counted apart
             pr.applied = hit ? ProfileApplied() : job.lowered.profileApplied;
         }
         if (m)
@@ -3534,10 +3435,8 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
                 names += (names.empty() ? "" : " ") + n;
             return finish(TierLowerResult::Abandoned, "ABI changed: " + names);
         }
-        // The copy for the cache's writer, taken before the link consumes
-        // the object and queued only once the unit is published
-        // (`publishHotUnit`, JITC_003). Its facts keep the warnings, as a
-        // tier-0 entry's do.
+        // What to store once the unit is published. The link consumes the object, so it is copied. The diagnostics
+        // stay in the copy, as they do for tier 0.
         if (looked && !hit) {
             CachedUnit copy;
             copy.object = llvm::MemoryBuffer::getMemBufferCopy(
@@ -3545,7 +3444,7 @@ TierLowerResult LazyEngine::tierJob(uint32_t unit, std::chrono::steady_clock::ti
             copy.facts = encodeUnitFacts(job.lowered);
             job.copy = std::move(copy);
         }
-        job.lowered.diagnostics.clear();   // the unit printed its own at tier 0
+        job.lowered.diagnostics.clear();   // the tier-0 lowering has already printed the unit's
         job.cache = !looked ? 0 : viaFallback ? 3 : hit ? 1 : 2;
         rec.cache.store(job.cache, std::memory_order_relaxed);
         rec.objectBytes.store(job.lowered.object->getBufferSize(), std::memory_order_relaxed);
@@ -3575,22 +3474,19 @@ bool LazyEngine::publishHotUnit(uint32_t unit) {
             if (llvm::Error err = publishHot(unit, std::move(job.lowered)))
                 error = oneLine(llvm::toString(std::move(err)));
         } catch (const std::bad_alloc &) {
-            // Before the link began (publishHot ends the run itself once it
-            // has): nothing of the object is linked.
+            // Normally the link had not begun, since `publishHot` ends the run for a `std::bad_alloc` that the link or
+            // a later step throws.
             error = "out of memory before the link";
             objectAtFault = false;
         }
         if (UnitObjectCache *cache = options_.unitCache; cache && job.cache != 0) {
             if (error.empty()) {
-                // Committed only after the unit's slots were redirected
-                // (JITC_003): the copy of a miss, nothing after a hit.
+                // Only now that the unit is published.
                 cache->linked(job.entry.key, LowerReason::TierUp, std::move(job.copy));
             } else if (job.entry.hit && objectAtFault &&
                        !llvm::StringRef(error).contains(CodeSlab::kExhaustedPrefix) &&
                        !llvm::StringRef(error).contains(kTierSlabReserveRefusal)) {
-                // A cached object that publishHot refused (JITC_001): the
-                // entry goes, unless the slab or its tier reserve was full.
-                // No second link: the unit stays at tier 0 for this run.
+                // The object from the cache may be at fault, so it is removed. The unit is not lowered again.
                 cache->loadFailed(job.entry.key, error);
             }
         }
@@ -3609,7 +3505,7 @@ bool LazyEngine::publishHotUnit(uint32_t unit) {
     return ok;
 }
 
-// --- Lazy loop entries (CGEN_110, HEAP_108) ---
+// The loop entries of the lazy modes, each made when its loop asks for it.
 
 static_assert(kTierLoopRequestAfterMax < kLoopWordNever && kLoopWordNever + 1 == kLoopWordLimit,
               "the countdown stays below the loop word's other states (HEAP_108)");
@@ -3617,8 +3513,7 @@ static_assert(kTierLoopRequestAfterMax < kLoopWordNever && kLoopWordNever + 1 ==
 std::pair<uint32_t, uint32_t> LazyEngine::siteOf(uint32_t site) const {
     if (siteBase_.empty() || site >= loopSites_)
         return {UINT32_MAX, UINT32_MAX};
-    // The last unit whose first site id is at most `site` (units without
-    // sites share their successor's).
+    // The last unit whose first id is not above `site`. A unit without ids has the same first id as the next one.
     const auto it = std::upper_bound(siteBase_.begin(), siteBase_.end(), site);
     const uint32_t unit = (uint32_t)(it - siteBase_.begin()) - 1;
     return {unit, site - siteBase_[unit]};
@@ -3662,8 +3557,7 @@ void LazyEngine::logLoopRow(uint32_t site, const char *outcome) {
 }
 
 void LazyEngine::endLoopWait(uint32_t site) {
-    // Wait mode only: the requesting back edge spins until its word is not 0;
-    // `never` sends it on in tier-0 code (HEAP_108).
+    // The loop goes round until its word changes. This value sends it on in tier-0 code.
     if (!loopWait_ || !swapPage_)
         return;
     const auto [unit, k] = siteOf(site);
@@ -3686,8 +3580,7 @@ std::vector<uint32_t> LazyEngine::scanLoopRequests(bool forward) {
         }
         if (!forward)
             continue;
-        // A request the scheduler does not queue ends here (one it ends
-        // itself, at exit or after a stop, has its row and its wait ended).
+        // If the scheduler took the request and ended it at once, it has already done this through `droppedEntry`.
         if (!scheduler_->requestLoopEntry(s.unit, s.id) &&
             scheduler_->entryState(s.id) == EntryState::None) {
             logLoopRow(s.id, "abandoned");
@@ -3712,7 +3605,7 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
         j.startNs = monotonicNs();
         j.thread = UnitScheduler::currentThreadNumber();
     }
-    // Named for the host's crash report by the entry, as a tier-up (SYS_011).
+    // The host's hooks get the entry's name, and the public name of its function is what a failure reports.
     const auto fn = plan_.index.byName.find(loopEntryFunction(entry));
     setOnCompileThread(true);
     tlLoweringFunction = fn != plan_.index.byName.end() ? llvm::StringRef(plan_.index.functions[fn->second].name)
@@ -3744,7 +3637,7 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
         return result;
     };
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
-    // A test's latch, as `lowerHot`'s: the job stays in flight until the exit cancels it.
+    // A test host can have the job wait until the exit cancels it.
     if (options_.tierHoldLower && cancel) {
         while (!cancelled())
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -3757,13 +3650,11 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
     if (!tierFactsUsed_)
         return finish(TierLowerResult::Abandoned, "the tier split facts were not built");
     try {
-        auto mod = sourceModule();   // A5: after the module's latch
+        auto mod = sourceModule();   // may wait for the module to be loaded
         if (!mod)
             return finish(TierLowerResult::Abandoned, oneLine(llvm::toString(mod.takeError())));
         UnitRequest req = hotUnitRequestFor(plan_, unit, lowering_);
-        // The unit's feedback (CGEN_112): an entry continues its unit's
-        // tier-1 code with the same arms (CGEN_113). The read is
-        // the unit's one read.
+        // The entry goes on with the unit's work in tier 1, so it gets the same feedback.
         if (!profiling_.empty()) {
             readProfile(unit, /*byTier=*/true);
             req.feedback = resolveFeedbackArms(*tierFactsUsed_, profileFeedback(unit));
@@ -3776,7 +3667,7 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
         req.loopSwap = LoopSwap::Entry;
         req.loopEntry = entry;
         req.moduleName = "eco-loop-" + entry.substr(sizeof(kLoopEntryPrefix) - 1);
-        // Never cached (CGEN_110): no lookup, no store.
+        // Loop entries are not put in the unit cache.
         auto lowered = lowerUnitModule(**m, req, /*stats=*/nullptr, cancel);
         m->release()->erase();
         if (!lowered) {
@@ -3791,7 +3682,7 @@ TierLowerResult LazyEngine::lowerLoopEntry(uint32_t unit, uint32_t site,
             return finish(TierLowerResult::Abandoned, "ABI changed (CGEN_107)");
         if (options_.tierSeam && options_.tierSeam(TierSeam::EntryLowered, unit, &*lowered))
             return finish(TierLowerResult::Abandoned, "failed by a test seam");
-        lowered->diagnostics.clear();   // the unit printed its own at tier 0
+        lowered->diagnostics.clear();   // the tier-0 lowering has already printed the unit's
         std::lock_guard<std::mutex> lock(entryMutex_);
         LoopEntryJob &j = entryJobs_[site];
         j.objectBytes = lowered->object->getBufferSize();
@@ -3822,8 +3713,8 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
     tlInUnit = true;
     if (options_.compileThreadHooks.unitBegins)
         options_.compileThreadHooks.unitBegins(entry.empty() ? headName(unit) : entry.c_str());
-    // Every path ends here: the row, and for anything but Armed the end of a
-    // wait and, under --verbose, the reason.
+    // Every return below goes through here; an exception that leaves the function does not. A loop that waits for an
+    // entry it will not get is sent on.
     auto end = [&](EntryState state, const std::string &why) {
         logLoopRow(site, entryStateName(state));
         if (state != EntryState::Armed) {
@@ -3866,8 +3757,8 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
         return failed("an entry object is one abiStable object without bodies");
     if (options_.tierSeam)
         (void)options_.tierSeam(TierSeam::EntryBeforeLink, unit, &lowered);
-    // The facts check (CGEN_110): the entry the tier-0 site jumps to, made
-    // from the same loop plan text.
+    // The entry must be the one that the tier-0 loop jumps to, and made from the same loop with the same values to
+    // carry over.
     const LoopSwapFacts &cold = swapFacts_[unit];
     if (lowered.swap.entries != std::vector<std::string>{entry} || k >= cold.siteDigests.size() ||
         lowered.swap.digest != cold.siteDigests[k])
@@ -3899,7 +3790,7 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
         return failed(std::string(kTierSlabReserveRefusal) + "the code slab has " + std::to_string(freeBytes) +
                       " bytes free");
     const std::string sha = log_ ? objectHash(lowered.object->getBuffer()) : std::string();
-    // HEAP_105's order, with one arm store in place of the slot stores.
+    // The order is that of `publishHot`, with one store to the loop's word in place of those to the slots.
     try {
         auto object = jit_->linkObject(std::move(lowered.object), {entry}, LinkPlacement::FreshPages);
         if (!object)
@@ -3923,7 +3814,7 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
                 hook(unit, 1, codeLo, codeHi);
         }
         CoreSync::beforeRedirect();
-        // Nothing from here on can fail.
+        // Nothing can fail from here on, apart from running out of memory.
         swapPage_->armLoop(unit, k, address);
         loopTextBytes_.fetch_add(csize, std::memory_order_relaxed);
         std::lock_guard<std::mutex> jobLock(entryMutex_);
@@ -3936,6 +3827,7 @@ EntryState LazyEngine::publishLoopEntry(uint32_t unit, uint32_t site) {
 }
 
 namespace {
+/// The function that `setThreadFatalPark` set for the calling thread, or null.
 thread_local ThreadFatalPark tlFatalPark = nullptr;
 } // namespace
 
@@ -3943,21 +3835,19 @@ void setThreadFatalPark(ThreadFatalPark park) { tlFatalPark = park; }
 
 void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *reason)) {
     if (tlFatalPark)
-        tlFatalPark(reason, beforePark);   // never returns
+        tlFatalPark(reason, beforePark);
     if (!absorbableLowerReason(tlLoweringReason) || !onCompileThread())
         return;
-    // Only inside the backend stage: before it (cloning from, or translating
-    // out of, the shared MLIR context) the fatal error may have left a shared
-    // lock held, and a parked thread holding it would hang the run and its
-    // exit; there the run ends as for a demand job (06 review S1).
+    // Earlier than that, the thread may hold a lock of the MLIR context that all threads share. If it were parked
+    // with the lock, the run and its exit would hang.
     if (!inUnitBackendStage())
         return;
     LazyEngine *e = LazyEngine::running();
     if (!e || !e->scheduler_)
         return;
-    // Find the unit for the log: the head this thread announced.
+    // The unit's row in the unit log. The unit is found by the function this thread is working for.
     const int number = UnitScheduler::currentThreadNumber();
-    // An entry job's row (HEAP_108) is written when the scheduler ends it.
+    // The row of a loop entry is written when the scheduler ends its job.
     if (e->log_ && tlLoweringSite == UINT32_MAX) {
         auto it = e->plan_.index.byName.find(tlLoweringFunction);
         if (it != e->plan_.index.byName.end()) {
@@ -3968,14 +3858,17 @@ void absorbSpeculativeFatal(const char *reason, void (*beforePark)(const char *r
                 e->log_->row(UnitLog::Events, "%u,spec,,,,,,,%d,0,none,fatal\n", unit, number);
         }
     }
-    e->scheduler_->absorbFatalOnThisThread(beforePark, reason);   // never returns on a speculative job
+    e->scheduler_->absorbFatalOnThisThread(beforePark, reason);   // returns only if this is no background job
 }
 
 namespace {
 
-std::string *gFatalPrefix = nullptr;   // installDefaultFatalHandlers' prefix, leaked
+/// The prefix of the lines that `defaultFatalHandler` prints. Set once by `installDefaultFatalHandlers` and never
+/// freed.
+std::string *gFatalPrefix = nullptr;
 
-// The default LLVM fatal-error and bad-alloc handler (installDefaultFatalHandlers).
+/// Handles LLVM's fatal errors and failed allocations as `installDefaultFatalHandlers` describes. `reason` is LLVM's
+/// message.
 void defaultFatalHandler(void *, const char *reason, bool) {
     absorbSpeculativeFatal(reason);
     std::cout.flush();
@@ -4003,7 +3896,7 @@ void installDefaultFatalHandlers(llvm::StringRef prefix) {
 
 unsigned LazyEngine::compileThreads() const { return scheduler_->threads(); }
 
-// ========== The run profile (JitRunProfile, plans/jit-runtime-opt-02-cached-profiles.md) ==========
+// The run profile.
 
 rp::RunProfileMode LazyEngine::runProfileMode() const {
     return runProf_ ? runProf_->mode : rp::RunProfileMode::Off;
@@ -4027,8 +3920,9 @@ void LazyEngine::runProfilePublished(uint32_t unit, const UnitCacheKey &key) {
     std::copy(key.digest.begin(), key.digest.end(), r.key[unit].begin());
     r.ord[unit] = mainStartedFlag_.load(std::memory_order_relaxed) ? r.nextOrd.fetch_add(1) + 1 : 0;
     r.firstNs[unit] = hotMonotonicNs();
-    // Ordered against the join's map (seq_cst on both sides, Design 6): whichever of the two
-    // comes second marks the unit.
+    // The join stores its predictions and then reads `ready`. This stores `ready` and then reads the predictions. So
+    // whichever comes second sees the other's store, and the unit is not missed. If both see it, the exchange makes
+    // one of them count it. That needs the sequentially consistent order.
     r.ready[unit].store(1, std::memory_order_seq_cst);
     r.published.fetch_add(1, std::memory_order_relaxed);
     const RunProf::Votes *votes = r.votes.load(std::memory_order_seq_cst);
@@ -4047,7 +3941,7 @@ rp::ProfileSnapshot LazyEngine::runProfileSnapshot(int64_t nowNs, int64_t settle
     rp::ProfileSnapshot snap;
     const int64_t main = mainNs_.load();
     snap.runMs = nowNs > main ? (uint64_t)(nowNs - main) / 1000000 : 0;
-    // Forced mode: every eligible unit published is hot (Design 2).
+    // In forced mode the monitor may not have found the units hot, although they are treated so.
     const bool forced = options_.tierHotNs == 0 || options_.tierSync;
     auto msOf = [main](int64_t ns) { return ns > main ? (uint64_t)(ns - main) / 1000000 : 0; };
     for (uint32_t u = 0; u < r.units; ++u) {
@@ -4065,7 +3959,7 @@ rp::ProfileSnapshot LazyEngine::runProfileSnapshot(int64_t nowNs, int64_t settle
         } else if (nowNs - r.firstNs[u] >= settleNs) {
             o.verdict = rp::ProfileVerdict::Seen;
         } else {
-            continue;   // `none`: called too recently
+            continue;   // published too recently to say that it is not hot
         }
         snap.observations.push_back(std::move(o));
     }
@@ -4076,7 +3970,7 @@ void LazyEngine::runProfileJoin(int64_t nowNs) {
     RunProf &r = *runProf_;
     std::shared_ptr<const rp::RunProfileRead> read = options_.unitCache->runProfile();
     if (!read)
-        return;   // the reader is not done: the next round asks again
+        return;   // the cache is still reading it, so the next round asks again
     r.joined = true;
     r.joinNs.store(std::max<int64_t>(1, nowNs - mainNs_.load()));
     const rp::ProfileSection *own = read->own();
@@ -4085,8 +3979,9 @@ void LazyEngine::runProfileJoin(int64_t nowNs) {
         r.runs.store(own->runs);
     }
     if (r.mode != rp::RunProfileMode::On)
-        return;   // `record` uses nothing
-    // 1. The votes of the own section (Design 4), at most kProfilePredictMax.
+        return;
+    // The units that earlier runs of this program predict to be hot. If there are too many, those that were hot in
+    // the most runs are taken.
     std::vector<const rp::ProfileRecord *> predicted;
     if (own)
         for (const rp::ProfileRecord &rec : own->records)
@@ -4105,7 +4000,7 @@ void LazyEngine::runProfileJoin(int64_t nowNs) {
     const RunProf::Votes *published = votes.get();
     r.votesOwner = std::move(votes);
     r.votes.store(published, std::memory_order_seq_cst);
-    // 2. The units already published.
+    // Units published from now on look the predictions up themselves. This does it for the earlier ones.
     for (uint32_t u = 0; u < r.units; ++u) {
         if (!r.ready[u].load(std::memory_order_seq_cst) || !published->count(r.key[u]))
             continue;
@@ -4116,11 +4011,11 @@ void LazyEngine::runProfileJoin(int64_t nowNs) {
                 countSource_->setLowBar(u);
         }
     }
-    // 3. Early facts (LB with at least one predicted record).
+    // Some unit will probably get hot, so the facts for tier 1 may be prepared before one does.
     if (r.lb && !published->empty())
         scheduler_->profileJoined(/*prepareEarly=*/true);
-    // SD (Design 9): the record's code units in first-link order, mapped by head, without those
-    // already published.
+    // From now on speculation takes first the units that the cache lists as linked by the last recorded run, in the
+    // order of that record. Those already published are left out.
     if (r.sd) {
         std::vector<uint32_t> seeds;
         for (const std::string &head : options_.unitCache->lastRunHeads(CachedKind::CodeUnit)) {
@@ -4141,7 +4036,7 @@ void LazyEngine::runProfileJoin(int64_t nowNs) {
 
 void LazyEngine::runProfileTick(int64_t nowNs, bool last) {
     RunProf &r = *runProf_;
-    // The last round builds nothing and joins nothing (Design 5): nothing waits at exit.
+    // The last round does nothing, so that the exit does not wait for it.
     if (last || !mainStartedFlag_.load(std::memory_order_relaxed))
         return;
     const int64_t main = mainNs_.load();
@@ -4160,7 +4055,7 @@ void LazyEngine::runProfileTick(int64_t nowNs, bool last) {
     for (const rp::ProfileObservation &o : snap.observations)
         (o.verdict == rp::ProfileVerdict::Hot ? hot : seen) += 1;
     if (hot == r.lastHot && seen == r.lastSeen)
-        return;   // nothing changed
+        return;
     r.lastHot = hot;
     r.lastSeen = seen;
     r.snapshots.fetch_add(1, std::memory_order_relaxed);

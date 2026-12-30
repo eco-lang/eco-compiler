@@ -1,8 +1,4 @@
-//===- EcoJITLink.cpp - JITLink pieces for the code slab, measured first --===//
-//
-// See EcoJITLink.h (plans/eco-run-jit-11-jitlink.md, Designs 3-5).
-//
-//===----------------------------------------------------------------------===//
+//===- EcoJITLink.cpp - EcoJIT's JITLink layer on the code slab -----------===//
 
 #include "EcoJITLink.h"
 
@@ -26,10 +22,17 @@ using namespace llvm::jitlink;
 using namespace llvm::orc;
 
 #if defined(__linux__)
-// LLVM libunwind's dynamic registration (cmake/LLVMLibunwind.cmake links it).
+// Functions of LLVM libunwind, declared here because its installed headers do not
+// declare them.
+
+/// Registers the FDE at address `fde`.
 extern "C" void __unw_add_dynamic_fde(uintptr_t fde);
+/// Removes the FDE that was registered at address `fde`.
 extern "C" void __unw_remove_dynamic_fde(uintptr_t fde);
+/// Registers the FDEs of the `.eh_frame` section at address `start`. It is not told
+/// the size, so the section must end with a terminator.
 extern "C" void __unw_add_dynamic_eh_frame_section(uintptr_t start);
+/// Removes the FDEs of the section that was registered at address `start`.
 extern "C" void __unw_remove_dynamic_eh_frame_section(uintptr_t start);
 #endif
 
@@ -37,49 +40,58 @@ namespace eco::jit {
 
 namespace {
 
+/// Creates an error with the message `text`.
 Error slabError(const std::string &text) {
     return make_error<StringError>(text, inconvertibleErrorCode());
 }
 
+/// Returns the size of a page in bytes.
 uint64_t pageSize() { return sys::Process::getPageSizeEstimate(); }
 
+/// Returns the smallest multiple of `a` that is at least `n`.
 uint64_t roundUp(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
-// One segment of an allocation: where it lies and how it is protected at the end.
+/// One segment of an allocation: where it lies in the slab, and the protection that
+/// the graph asks for.
 struct Placed {
-    uint8_t *p = nullptr;
+    uint8_t *p = nullptr;   ///< Memory of the slab, which owns it.
     uint64_t bytes = 0;
     MemProt prot = MemProt::None;
 };
 
+/// Returns whether `p` allows execution.
 bool isExec(MemProt p) { return (p & MemProt::Exec) != MemProt::None; }
 
-// The deallocation actions of one finalised allocation.
+/// The deallocation actions of one finalised allocation. JITLink holds the address of
+/// one as its handle on the allocation, and `SlabMemoryManager::deallocate` frees it.
 struct Finalized {
     std::vector<shared::WrapperFunctionCall> deallocs;
 };
 
-/**
- * An allocation between `allocate` and `finalize`: its segments are in the
- * slab already (working memory is target memory, in process).
- */
+/// The memory of one graph, from its allocation until it is finalised or abandoned.
+///
+/// JITLink allows the memory it writes to and the memory the code runs in to be
+/// different. Here they are the same, so finalising copies nothing.
+///
+/// It refers to the slab, the record, the graph and the manager's count, all of which
+/// must outlive it. Exactly one of `finalize` and `abandon` must be called.
 class SlabInFlightAlloc final : public JITLinkMemoryManager::InFlightAlloc {
 public:
-    // `G` outlives the allocation's finalisation: its allocation actions are
-    // read then, after the fixup passes (the EH-frame plugin's) added theirs.
-    // `codeInFlight`, when non-null, is the manager's count of allocations
-    // with code between `allocate` and `finalize`/`abandon`; this one holds
-    // one of them and gives it back when it ends.
+    /// Creates the allocation of `G` with the segments `placed`. `record` may be null.
+    ///
+    /// `G` is kept rather than its allocation actions, because plugins may add actions
+    /// until the memory is finalised. `codeInFlight` is null for a graph without code.
+    /// Otherwise it is the manager's count of allocations with code that have not ended,
+    /// in which this one is counted already.
     SlabInFlightAlloc(CodeSlab &slab, SlabLayout layout, LinkRecord *record,
                       std::vector<Placed> placed, LinkGraph &G, std::atomic<int> *codeInFlight)
         : slab_(slab), layout_(layout), record_(record), placed_(std::move(placed)), graph_(G),
           codeInFlight_(codeInFlight) {}
 
     void finalize(OnFinalizedFunction onFinalized) override {
-        // Final protections and a coherent instruction cache first, then the
-        // actions (the unwind registration), as the plan's Design 3 orders it.
-        // The code is sealed (or left as it failed, for `endLink`) when this
-        // returns: another graph with code may be allocated from then on.
+        // The actions come after the final protections, so the unwinder is told of the
+        // code only once it can run. `endCode` comes before either callback, which may
+        // allocate the next graph.
         for (const Placed &s : placed_) {
             if (!protectFinal(s)) {
                 endCode();
@@ -100,14 +112,15 @@ public:
     }
 
     void abandon(OnAbandonedFunction onAbandoned) override {
-        // The code may share a page with published code: fill it with traps
-        // and make it executable again (05 review finding F1). The bytes are
-        // never handed out again.
         trapCode(slab_, layout_, placed_);
         endCode();
         onAbandoned(Error::success());
     }
 
+    /// Fills the code among `placed` with bytes 0xcc and makes its pages executable, for a
+    /// link that will not be completed. Earlier code can share those pages and must be
+    /// able to run again. A failure to change the protection is ignored, as the link
+    /// fails in any case.
     static void trapCode(CodeSlab &slab, SlabLayout layout, const std::vector<Placed> &placed) {
         for (const Placed &s : placed) {
             if (!isExec(s.prot) || s.bytes == 0)
@@ -123,7 +136,8 @@ public:
     }
 
 private:
-    // This allocation's code is sealed or trapped: no longer in flight.
+    /// Takes this allocation out of the manager's count, so that another graph with code
+    /// may be allocated. Does nothing the second time, or for a graph without code.
     void endCode() {
         if (codeInFlight_) {
             codeInFlight_->fetch_sub(1);
@@ -131,12 +145,13 @@ private:
         }
     }
 
+    /// Gives the segment `s` its final protection, and prepares the instruction cache if it
+    /// is code. Returns false if the system refuses. Packed data stays writable.
     bool protectFinal(const Placed &s) {
         if (s.bytes == 0)
             return true;
         if (layout_ == SlabLayout::Packed) {
-            // Code is sealed read-execute; data stays read-write, as the
-            // RuntimeDyld engine leaves it (05 review finding F6).
+            // Read-only and writable data share pages, so read-only data stays writable too.
             return !isExec(s.prot) || slab_.sealCode(s.p, s.bytes);
         }
         unsigned flags = sys::Memory::MF_READ;
@@ -154,27 +169,24 @@ private:
 
     CodeSlab &slab_;
     SlabLayout layout_;
-    LinkRecord *record_;
+    LinkRecord *record_;   ///< Null if nothing is to be recorded.
     std::vector<Placed> placed_;
     LinkGraph &graph_;
-    std::atomic<int> *codeInFlight_;
+    std::atomic<int> *codeInFlight_;   ///< Null without code, or once `endCode` has run.
 };
 
-/**
- * The JITLink memory manager over the code slab (EcoJITLink.h).
- */
+/// The memory manager that `makeSlabJITLinkMemoryManager` returns.
 class SlabMemoryManager final : public JITLinkMemoryManager {
 public:
+    /// Creates a manager with the arguments of `makeSlabJITLinkMemoryManager`.
     SlabMemoryManager(CodeSlab &slab, SlabLayout layout, LinkRecord *record)
         : slab_(slab), layout_(layout), record_(record) {}
 
     void allocate(const JITLinkDylib *, LinkGraph &G, OnAllocatedFunction onAllocated) override {
         BasicLayout layout(G);
-        // Never two graphs with code in flight (CGEN_105): one graph's
-        // finalisation seals pages the other may still be fixing up, and the
-        // slab's prepared window would let the second write a sealed page
-        // (11 review L2). Enforced here, not only by the callers' one object
-        // per lookup.
+        // Two graphs with code must not be in progress together: finalising one seals
+        // pages that the other may still be writing to, and in a link window the slab
+        // would hand out room on a sealed page as if it were writable.
         bool hasCode = false;
         for (auto &kv : layout.segments())
             hasCode |= isExec(kv.first.getMemProt()) &&
@@ -235,8 +247,6 @@ public:
     }
 
     void deallocate(std::vector<FinalizedAlloc> allocs, OnDeallocatedFunction onDeallocated) override {
-        // Runs the deallocation actions (the unwind deregistration); the
-        // memory stays with the slab, which never frees.
         Error err = Error::success();
         for (FinalizedAlloc &a : allocs) {
             auto *f = a.release().toPtr<Finalized *>();
@@ -247,35 +257,40 @@ public:
     }
 
 private:
-    CodeSlab &slab_;
+    CodeSlab &slab_;       ///< Must outlive the manager.
     SlabLayout layout_;
-    LinkRecord *record_;
-    // Allocations with code between allocate and finalize/abandon: 0 or 1.
+    LinkRecord *record_;   ///< Null if nothing is to be recorded; else it must outlive the manager.
+    /// The number of allocations with code that are neither finalised nor abandoned. It is 0
+    /// or 1, except for a moment while a further one is being refused.
     std::atomic<int> codeInFlight_{0};
 };
 
-// Whether `name` is a stack map section's name (ELF or Mach-O).
+/// Returns whether `name` is the name of the stack map section, in ELF or Mach-O.
 bool isStackMapSection(StringRef name) {
     return name == ".llvm_stackmaps" || name == "__LLVM_STACKMAPS,__llvm_stackmaps";
 }
 
-// Whether `name` holds initialisers the lazy engine runs itself.
+/// Returns whether `name` is the name of a section of initialisers, in ELF or Mach-O.
+/// These are pointers to functions to call before the object is used. Nothing here
+/// calls them.
 bool isInitArraySection(StringRef name) {
     return name == ".init_array" || name.starts_with(".init_array.") ||
            name == "__DATA,__mod_init_func";
 }
 
-/**
- * Keeps the stack map and initialiser sections alive through pruning (nothing
- * refers to them) and fills the link's record after fixups.
- */
+/// The plugin that keeps the stack map and initialiser sections, and describes each
+/// graph in a `LinkRecord`, which must outlive it.
 class LinkRecordPlugin final : public LinkGraphLinkingLayer::Plugin {
 public:
+    /// Creates a plugin that writes to `record` and keeps a reference to it.
     explicit LinkRecordPlugin(LinkRecord &record) : record_(record) {}
 
     void modifyPassConfig(MaterializationResponsibility &, LinkGraph &G,
                           PassConfiguration &config) override {
         record_.graphStarted(G.getName());
+        // JITLink drops a block that no live symbol leads to, so each block of these
+        // sections gets a live symbol of its own. The stack map is read as one run of
+        // bytes, which several blocks need not form.
         config.PrePrunePasses.insert(config.PrePrunePasses.begin(), [](LinkGraph &G) -> Error {
             for (Section &sec : G.sections()) {
                 const bool stackMaps = isStackMapSection(sec.getName());
@@ -300,12 +315,19 @@ public:
     void notifyTransferringResources(JITDylib &, ResourceKey, ResourceKey) override {}
 
 private:
-    LinkRecord &record_;
+    LinkRecord &record_;   ///< Must outlive the plugin.
 };
 
-// For each record of [p, end) up to a zero length word: fn(record, isFDE,
-// the CIE an FDE refers to). False if a record runs past `end`, uses the
-// 64-bit length form, or no terminator is found.
+/// Calls `fn` for each record of the `.eh_frame` bytes [p, end), up to the terminator,
+/// which is a length word of 0. Returns whether a terminator was found.
+///
+/// `fn` receives the address of the record, whether it is an FDE, and the address of
+/// the CIE that the FDE refers to, which is null if the record is a CIE. That last
+/// address is computed and not checked.
+///
+/// The walk stops, and the result is false, at a record that runs past `end`, is too
+/// short to hold its second word, or uses the 64-bit length form. `fn` has then been
+/// called for the records before it.
 template <typename Fn>
 bool forEachEHRecord(const uint8_t *p, const uint8_t *end, Fn fn) {
     while (p + 4 <= end) {
@@ -323,6 +345,8 @@ bool forEachEHRecord(const uint8_t *p, const uint8_t *end, Fn fn) {
     return false;
 }
 
+/// The counts that `ehFrameRegistrationCounts` returns, in the order of the members of
+/// `EHFrameCounts`.
 std::atomic<uint64_t> gSection{0}, gPerFDE{0}, gFdes{0}, gDeregistered{0};
 
 } // namespace
@@ -498,8 +522,11 @@ EHFrameCounts ehFrameRegistrationCounts() {
 
 } // namespace eco::jit
 
-// The allocation actions of the EH-frame plugin: SPSError(SPSExecutorAddrRange),
-// called in process by the memory manager's finalisation and deallocation.
+// The two actions that the unwind plugin attaches to a graph. The memory manager runs
+// them in this process. `data` and `size` are an address range in ORC's serialised form
+// (SPS), and the result is an `Error` in that form.
+
+/// Registers the `.eh_frame` section in the given range with `registerEHFrameSection`.
 extern "C" shared::CWrapperFunctionBuffer eco_jit_register_eh_frame_section(const char *data,
                                                                             size_t size) {
     return shared::WrapperFunction<shared::SPSError(shared::SPSExecutorAddrRange)>::handle(
@@ -511,6 +538,7 @@ extern "C" shared::CWrapperFunctionBuffer eco_jit_register_eh_frame_section(cons
         .release();
 }
 
+/// Deregisters the `.eh_frame` section in the given range with `deregisterEHFrameSection`.
 extern "C" shared::CWrapperFunctionBuffer eco_jit_deregister_eh_frame_section(const char *data,
                                                                               size_t size) {
     return shared::WrapperFunction<shared::SPSError(shared::SPSExecutorAddrRange)>::handle(

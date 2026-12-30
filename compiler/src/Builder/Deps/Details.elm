@@ -1,6 +1,6 @@
 module Builder.Deps.Details exposing
-    ( Details(..), DetailsData, BuildID, ValidOutline(..)
-    , Local(..), LocalData, Foreign(..), Status
+    ( Details(..), DetailsData, ValidOutline(..)
+    , Local(..), LocalData, Imported, AskedPart, Foreign(..), Status
     , Extras, Interfaces
     , PackageTypedArtifacts, packageTypedArtifactsDecoder
     , load, verifyInstall
@@ -14,56 +14,57 @@ result is the _project details_: a record of the project and its dependencies
 that the build of the project's own modules starts from, stored in `d.dat` so
 that the work is not repeated.
 
-The details are made from `elm.json`. Its dependencies are solved to exact
-versions, and every package in the solution is then verified in parallel, one
-thread per package: found in the package cache, copied in from a local package
-linked with `--local-package`, or downloaded and checked against its published
+The details are made from the project's outline, the contents of its `elm.json`.
+Its dependencies are solved to exact versions, and each package in the solution
+is then verified on a thread of its own: found in the package cache, copied in
+from a linked local package, or downloaded and checked against its published
 hash. A package is compiled in the package cache, and its artifacts are kept
-there for reuse by every project.
+there, so that other projects can reuse them.
 
 Two ideas decide when work can be reused.
 
 A package's artifacts depend on the versions of its own dependencies it was
 compiled against. That set of versions is the package's _fingerprint_, and a
-package's cached artifacts record every fingerprint they are valid for. A
-package whose cached artifacts can be read is compiled again only when the
-solution gives it a fingerprint they do not record.
+package's cached artifacts list the fingerprints they may be reused for. They
+are not reused when the solution gives the package a fingerprint that is not
+listed. The fingerprint of a local package's _source_ is another thing: it tells
+whether the source has changed (`Builder.File.fingerprintPackageSource`).
 
-Stored details are reused only while they still describe the project:
-`elm.json` unchanged, the same build path, the same local package sources and,
-when the caller asks, the same back-end configuration (see `load`). Each reuse
-raises a build counter, the `BuildID`, which the build of the project's own
-modules uses to decide what to recompile (see `LocalData`).
+Stored details are reused only while they still describe the project; `load`
+lists the tests. Their entries for the project's own modules, which decide what
+is compiled again (see `LocalData`), are dropped when an earlier build was
+stopped before it stored its own.
 
 There are two build paths, and they keep separate artifacts. The JavaScript
-path compiles each package to an untyped object graph stored in its
-`artifacts.dat`; the typed (MLIR) path compiles it to a typed object graph and
-type environment stored in its `typed-artifacts.dat`. The details record which
-path they were made for, and a typed build's details carry an empty untyped
-graph. Typed artifacts are read back with `loadTypedObjects`.
+path stores a package's untyped object graph in its `artifacts.dat`; the typed
+path, for output made through MLIR, stores its typed object graph and type
+environment in its `typed-artifacts.dat`. Either file also has the package's
+interfaces and fingerprints. The details record which path they were made for,
+and those made for the typed path carry an empty untyped graph. Typed artifacts
+are read back with `loadTypedObjects`.
 
-Fresh details hold the interfaces and merged object graph of every
-dependency, and are written to `d.dat` together with copies of both in `i.dat`
-and `o.dat`. A module of a package that is not a direct dependency is visible
-to the project only through its types, and the _foreign modules_, those the
-project can import, are the ones its direct dependencies expose.
+Fresh details hold the interfaces and the merged untyped object graph of the
+dependencies. They are written to `d.dat`, and the two parts are also written
+on their own, to `i.dat` and `o.dat`. An interface is whole for a module that
+its package exposes, if that package is a direct dependency, and reduced to its
+types otherwise. The modules that the direct dependencies expose are the
+project's _foreign modules_.
 
-Most of the file is the machinery of building one package: crawling its
-modules from the exposed ones, compiling them in parallel with each module
-waiting on its imports through MVars, and writing the artifacts and docs. The
-encoders and decoders at the end serve both the stored files (`d.dat`, `i.dat`,
-`o.dat`, `artifacts.dat`, `typed-artifacts.dat`) and values passed through
-MVars, which are stored in binary form.
+The largest part of the file is the building of one package: crawling its
+modules from the exposed ones, compiling them on parallel threads, where each
+module waits for its imports through MVars, and writing the artifacts and docs.
+The encoders and decoders at the end are for the stored files and for the MVar
+functions of `Utils.Main`, which take them but do not use them.
 
 
 # Core Types
 
-@docs Details, DetailsData, BuildID, ValidOutline
+@docs Details, DetailsData, ValidOutline
 
 
 # Module Status Tracking
 
-@docs Local, LocalData, Foreign, Status
+@docs Local, LocalData, Imported, AskedPart, Foreign, Status
 
 
 # Build Artifacts
@@ -105,8 +106,10 @@ import Builder.Reporting.Exit as Exit
 import Builder.Reporting.Exit.Help as Help
 import Builder.Reporting.ModuleError as ModuleError
 import Builder.Stuff as Stuff
+import Bytes exposing (Bytes)
 import Bytes.Decode
 import Bytes.Encode
+import Codec.Utf8 as Utf8
 import Compiler.Compile as Compile
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A
@@ -123,7 +126,9 @@ import Compiler.IR.Kernel.Chunk as Chunk
 import Compiler.IR.Optimized as Opt
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.Optimized as TOpt
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.IR.Typed.TypeTable as TypeTable
 import Compiler.Json.Decode as D
 import Compiler.Json.Encode as E
 import Compiler.Parse.Error as Syntax
@@ -139,6 +144,7 @@ import Result.Extra
 import System.Crash exposing (crash)
 import System.IO exposing (FilePath, MVar)
 import Task exposing (Task)
+import Time
 import Utils.Bytes.Decode as BD
 import Utils.Bytes.Encode as BE
 import Utils.Main as Utils
@@ -207,8 +213,8 @@ stdDictMapM_ f =
     Dict.foldl (\_ a acc -> Task.andThen (\_ -> Task.map (\_ -> ()) (f a)) acc) (Task.succeed ())
 
 
-{-| Returns every value of the dictionary if all are `Ok`, and otherwise an `Err`
-found while folding the entries in key order.
+{-| Returns every value of the dictionary if all are `Ok`, and otherwise the
+`Err` with the highest key.
 -}
 stdSequenceResult : Dict comparable (Result e v) -> Result e (Dict comparable v)
 stdSequenceResult =
@@ -252,51 +258,43 @@ stdSequenceMaybe =
 modules needs to know about the project and its dependencies, and what decides
 whether the stored copy in `d.dat` can be reused.
 
-`time` is the modification time of the project's `elm.json` when the details
-were made. `locals` is empty in details made by this module; the build of the
+`outlineHash` is the hash (`Eco.Hash.bytes128`) of the `elm.json` text the details
+were made from. `locals` is empty in freshly made details; the build of the
 project's own modules fills it. `foreigns` holds only modules exposed by a
 direct dependency. `deps` is the exact version of every package in the
 solution, direct or not. `hasTypedOpt` says whether the dependencies were built
-for the typed (MLIR) path rather than the JavaScript path. `configHash` is the
-hash of the back-end configuration the details were made under, and
-`localFingerprint` combines the fingerprints of the sources of every package
-linked with `--local-package`; `load` compares both with the current ones.
+for the typed path rather than the JavaScript path. `configHash` is the hash of
+the back-end configuration given when the details were made, or of the default
+one if none was given. `kernelPackage` is the package that `--kernel-package`
+said the project's modules belong to. `localFingerprint` combines the source
+fingerprints of the linked local packages, or is `"changed"`, which no such
+combination equals, when the source of one was edited while it was copied (see
+`copiedFingerprint`).
 
 -}
 type alias DetailsData =
-    { time : File.Time
+    { outlineHash : String
     , outline : ValidOutline
-    , buildID : BuildID
     , locals : Dict ModuleName.Raw Local
     , foreigns : Dict ModuleName.Raw Foreign
     , extras : Extras
     , deps : Dict Pkg.Name V.Version
     , hasTypedOpt : Bool
     , configHash : String
+    , kernelPackage : Maybe Pkg.Name
     , localFingerprint : String
     }
 
 
-{-| The project details: the record `load` returns and stores in `d.dat`, with
-the fields described at `DetailsData`.
+{-| The project details that `load` returns and `d.dat` stores, with the fields
+described at `DetailsData`.
 -}
 type Details
     = Details DetailsData
 
 
-{-| A build counter. `load` adds one to it each time it reuses stored details,
-and fresh details start at 0. A local module records the counter values at
-which its interface last changed and at which it was last compiled (see
-`LocalData`).
-
-This is a name for `Int`, not a new type.
-
--}
-type alias BuildID =
-    Int
-
-
-{-| The project's `elm.json` after its dependencies have been verified.
+{-| What the details keep of the project's outline, besides the versions in
+`DetailsData`.
 
 `ValidApp` carries the source directories of an application.
 
@@ -310,27 +308,56 @@ type ValidOutline
     | ValidPkg Pkg.Name (List ModuleName.Raw) (Dict Pkg.Name V.Version)
 
 
-{-| What the details record about one of the project's own modules, from its
-last compilation.
+{-| What the details record about one of the project's own modules, from the last
+compilation that was saved in them.
 
-Two things decide whether such a module must be compiled again. `time` is the
-file's modification time when it was last compiled, and any difference from the
-current time, earlier or later, counts as a change, so a reverted file is
-caught too. `lastChange` is the `BuildID` at which the module's interface last
-changed, and `lastCompile` the `BuildID` at which the module was last compiled;
-they differ when a recompilation left the interface as it was. A module whose
-`lastCompile` is below the `lastChange` of one of its imports is out of date,
-which can happen when a project has several entry points and some modules are
-compiled less often than their imports. `Builder.Build` applies these rules.
+`source` is the hash (`Eco.Hash.bytes128`) of the bytes that were compiled, and a
+file with any other hash counts as changed. It is empty, which is no file's hash,
+when the file was edited between the crawl, which `deps` is from, and the
+compilation. Where the file was is not recorded. `interface` is the hash of the
+module's `.eci` file. `imports` has, for each import that is an Elm module of the
+project, what this module was compiled against.
+
+A module is out of date when what one of its `imports` records is not what that
+import offers now (see `Imported`). That can last for many builds: the module may have had errors, been blocked, or
+not been reached from the entry points that were built. The docstring of
+`Builder.Build` has the full rules for compiling a module again.
 
 -}
 type alias LocalData =
-    { path : FilePath
-    , time : File.Time
+    { source : String
     , deps : List ModuleName.Raw
     , hasMain : Bool
-    , lastChange : BuildID
-    , lastCompile : BuildID
+    , interface : String
+    , imports : Dict ModuleName.Raw Imported
+    }
+
+
+{-| What a module was compiled against in one of its imports.
+
+`interface` is the hash of an interface of the import (its `LocalData.interface`)
+against which the module would compile to what it is now. `part` is what the module
+asks the import for. A module is up to date with an import that has this
+`interface`, and also with one whose interface differs and whose asked part does
+not (CANON\_007).
+
+`part` is `Nothing` when the module compiled against the whole interface only, and
+then nothing but `interface` may be compared.
+
+-}
+type alias Imported =
+    { interface : String
+    , part : Maybe AskedPart
+    }
+
+
+{-| The names a module asks an import for, and the hash of the part of the import's
+interface that they name (`Compiler.IR.Canonical.Interface.askedPart`), encoded as an
+interface. The module was compiled against exactly that part.
+-}
+type alias AskedPart =
+    { asked : I.Asked
+    , hash : String
     }
 
 
@@ -351,12 +378,11 @@ type Foreign
     = Foreign Pkg.Name (List Pkg.Name)
 
 
-{-| The interfaces and object graph of the dependencies, as the details carry
-them: the interfaces of every module of every dependency, and the dependencies'
-merged object graph. This module writes the whole of both into `d.dat`.
+{-| The interfaces of the dependencies' modules and the dependencies' merged
+untyped object graph, as the details carry them.
 
-After a typed build the object graph is empty, because typed dependencies are
-loaded with `loadTypedObjects` instead.
+In details made for the typed path the object graph is empty, because typed
+graphs are loaded with `loadTypedObjects` instead.
 
 -}
 type alias Extras =
@@ -365,10 +391,15 @@ type alias Extras =
     }
 
 
-{-| The interfaces of every module of every dependency, keyed by canonical module
-name. A module of a package that is not a direct dependency appears reduced to
-its types, by `Compiler.IR.Canonical.Interface.privatize`, and a module that its package
-does not expose is reduced by `Compiler.IR.Canonical.Interface.private`.
+{-| The interfaces of the modules of the packages in the solution, keyed by
+canonical module name. For each package these are the modules it exposes and the
+modules of its own that those import, directly or not. Kernel modules have no
+interface.
+
+A module that its package does not expose, or whose package is not a direct
+dependency, has only its types here
+(`Compiler.IR.Canonical.Interface.DependencyInterface`).
+
 -}
 type alias Interfaces =
     EveryDict.Dict String ModuleName.Canonical I.DependencyInterface
@@ -378,8 +409,9 @@ type alias Interfaces =
 -- ====== LOAD ARTIFACTS ======
 
 
-{-| Returns an MVar holding the dependencies' merged object graph, filled at
-once from the details. It always holds `Just` the graph.
+{-| Returns an MVar holding the dependencies' merged untyped object graph, taken
+from the details. It always holds `Just` the graph, which is empty in details
+made for the typed path.
 -}
 loadObjects : Details -> Task Never (MVar (Maybe Opt.GlobalGraph))
 loadObjects (Details detailsData) =
@@ -389,20 +421,22 @@ loadObjects (Details detailsData) =
 {-| Returns an MVar that a forked thread fills with the typed object graph and
 global type environment of every dependency in the details, merged.
 
-Only dependencies are loaded, from each package's `typed-artifacts.dat` in the
-package cache; the project's own modules are not included. `locals` is only
-used to build the package-cache value.
+They are read from each package's `typed-artifacts.dat` in the package cache;
+the project's own modules are not included. `locals` must be the linked local
+packages the details were made with, because where a linked package's file is
+depends on its source.
 
 The MVar holds `Err paths` when the `typed-artifacts.dat` of one or more
 dependencies is missing or cannot be decoded. Those files live in the package
-cache, outside the project, so stored details can outlive them. `load`
-regenerates the details when one is missing; a file that exists but cannot be
-decoded is reported only here.
+cache, outside the project, so stored details can outlive them. Before it
+reuses details for the typed path, `load` checks that the files exist, but not
+that they can be decoded.
 
 -}
 loadTypedObjects : List ( Pkg.Name, FilePath ) -> Details -> Task Never (MVar (Result (List FilePath) PackageTypedArtifacts))
 loadTypedObjects locals (Details detailsData) =
-    fork (BE.result (BE.list BE.string) packageTypedArtifactsEncoder)
+    -- The encoder is not used (`fork`), and a graph with shared types has none.
+    fork (\_ -> BE.bool True)
         (Stuff.getPackageCache locals
             |> Task.andThen (loadPackageTypedArtifacts detailsData.deps)
         )
@@ -426,12 +460,13 @@ loadPackageTypedArtifacts deps cache =
                                         Ok arts ->
                                             { typedGraph = GA.addTypedGlobalGraph arts.typedGraph acc.typedGraph
                                             , typeEnv = TypeEnv.mergeGlobalTypeEnv arts.typeEnv acc.typeEnv
+                                            , hash = acc.hash ++ arts.hash
                                             }
 
                                         Err _ ->
                                             acc
                                 )
-                                { typedGraph = TOpt.emptyGlobalGraph, typeEnv = TypeEnv.emptyGlobalTypeEnv }
+                                { typedGraph = TOpt.emptyGlobalGraph, typeEnv = TypeEnv.emptyGlobalTypeEnv, hash = "" }
                                 loadedArtifacts
                             )
 
@@ -450,53 +485,48 @@ loadSinglePackageTypedArtifacts cache pkg vsn =
         path : String
         path =
             Stuff.typedPackageArtifacts cache pkg vsn
-
-        project : TypedArtifactCache -> PackageTypedArtifacts
-        project (TypedArtifactCache _ _ typedGraph typeEnv) =
-            { typedGraph = typedGraph, typeEnv = typeEnv }
     in
-    File.readBinary typedArtifactCacheDecoder path
-        |> Task.map (Maybe.map project >> Result.fromMaybe path)
+    File.readBinaryHashed sharedTypedArtifactsDecoder path
+        |> Task.map (Maybe.map (\( hash, arts ) -> withHash hash arts) >> Result.fromMaybe path)
 
 
 
 -- ====== PACKAGE TYPED ARTIFACTS ======
 
 
-{-| The typed object graph and global type environment of a set of packages,
-which is what the typed path needs from dependencies.
+{-| The typed object graph and global type environment of a set of packages. `hash` is the
+hashes of the files they were read from, one after the other in the order of the
+packages' names. The graph has its repeated types marked as shared.
 -}
 type alias PackageTypedArtifacts =
-    { typedGraph : TOpt.GlobalGraph Name
+    { typedGraph : TOpt.GlobalGraph SharedType.Var
     , typeEnv : TypeEnv.GlobalTypeEnv
+    , hash : String
     }
 
 
-{-| Encodes typed artifacts as their graph followed by their type environment.
--}
-packageTypedArtifactsEncoder : PackageTypedArtifacts -> Bytes.Encode.Encoder
-packageTypedArtifactsEncoder arts =
-    Bytes.Encode.sequence
-        [ TOpt.globalGraphEncoder arts.typedGraph
-        , TypeEnv.globalTypeEnvEncoder arts.typeEnv
-        ]
+withHash : String -> PackageTypedArtifacts -> PackageTypedArtifacts
+withHash hash arts =
+    { arts | hash = hash }
 
 
-{-| A decoder for typed artifacts written by `packageTypedArtifactsEncoder`.
+{-| A decoder for typed artifacts written as their graph followed by their type
+environment.
 -}
 packageTypedArtifactsDecoder : Bytes.Decode.Decoder PackageTypedArtifacts
 packageTypedArtifactsDecoder =
-    Bytes.Decode.map2 PackageTypedArtifacts
-        TOpt.globalGraphDecoder
+    Bytes.Decode.map3 PackageTypedArtifacts
+        (TOpt.globalGraphDecoderWith TypeTable.sharedDecoder)
         TypeEnv.globalTypeEnvDecoder
+        BD.string
 
 
 
 -- ====== LOAD TYPE ENVIRONMENTS ======
 
 
-{-| Returns an MVar holding the interfaces of every dependency module, filled
-at once from the details. It always holds `Just` the interfaces.
+{-| Returns an MVar holding the interfaces of the dependencies' modules, taken
+from the details. It always holds `Just` the interfaces.
 -}
 loadInterfaces : Details -> Task Never (MVar (Maybe Interfaces))
 loadInterfaces (Details detailsData) =
@@ -509,7 +539,9 @@ loadInterfaces (Details detailsData) =
 
 {-| Verifies the dependencies of `outline` for the project at `root`: solves them,
 downloads and builds whatever the package cache lacks, and writes fresh
-details, as `load` does when it regenerates, without reading stored details.
+details, as `load` does when it regenerates. It reads neither the stored details
+nor the outline in the project's `elm.json`. The details record the hash of that
+file, so the caller must have written `outline` to it.
 
 The dependencies are built for the JavaScript path, the details go to the
 default `eco-stuff` location with no build directory, and they record the
@@ -522,16 +554,17 @@ verifyInstall scope root (Solver.Env env) outline =
     localPackagesFingerprint (Stuff.localPackages env.cache)
         |> Task.andThen
             (\localFingerprint ->
-                File.getTime (root ++ "/elm.json")
+                File.readHashed (root ++ "/elm.json")
+                    |> Task.map Tuple.first
                     |> Task.andThen (runVerifyInstall scope root env.cache env.manager env.connection env.registry localFingerprint outline)
             )
 
 
-{-| Runs `verifyInstall` once `elm.json`'s modification time `time` and the
+{-| Runs `verifyInstall` once the hash of `elm.json`, `outlineHash`, and the
 local packages' fingerprint are known.
 -}
-runVerifyInstall : BW.Scope -> FilePath -> Stuff.PackageCache -> Http.Manager -> Solver.Connection -> Registry.Registry -> String -> Outline.Outline -> File.Time -> Task Never (Result Exit.Details ())
-runVerifyInstall scope root cache manager connection registry localFingerprint outline time =
+runVerifyInstall : BW.Scope -> FilePath -> Stuff.PackageCache -> Http.Manager -> Solver.Connection -> Registry.Registry -> String -> Outline.Outline -> String -> Task Never (Result Exit.Details ())
+runVerifyInstall scope root cache manager connection registry localFingerprint outline outlineHash =
     let
         key : Reporting.Key msg
         key =
@@ -539,14 +572,14 @@ runVerifyInstall scope root cache manager connection registry localFingerprint o
 
         env : Env
         env =
-            Env { key = key, scope = scope, root = root, maybeBuildDir = Nothing, cache = cache, manager = manager, connection = connection, registry = registry, needsTypedOpt = False, showPackageErrors = False, configHash = Config.hash Config.default, localFingerprint = localFingerprint }
+            Env { key = key, scope = scope, root = root, maybeBuildDir = Nothing, cache = cache, manager = manager, connection = connection, registry = registry, needsTypedOpt = False, showPackageErrors = False, configHash = Config.hash Config.default, kernelPackage = Nothing, localFingerprint = localFingerprint }
     in
     case outline of
         Outline.Pkg pkg ->
-            Task.run (Task.map (\_ -> ()) (verifyPkg env time pkg))
+            Task.run (Task.map (\_ -> ()) (verifyPkg env outlineHash pkg))
 
         Outline.App app ->
-            Task.run (Task.map (\_ -> ()) (verifyApp env time app))
+            Task.run (Task.map (\_ -> ()) (verifyApp env outlineHash app))
 
 
 
@@ -557,50 +590,59 @@ runVerifyInstall scope root cache manager connection registry localFingerprint o
 `d.dat` (under `maybeBuildDir`) when it is still valid and regenerating it
 otherwise.
 
-Stored details are reused, with `BuildID` raised by one, only when all of these
-hold: `elm.json` has the same modification time; they were made for the same
-path (typed when `needsTypedOpt`, JavaScript otherwise); the fingerprint of the
-packages in `locals` is unchanged; for a typed build, every dependency's
-`typed-artifacts.dat` still exists; and, when `maybeConfigHash` is `Just`, it
-equals the stored hash. With `Nothing` the configuration is not compared at
-all, and regenerated details store the default configuration's hash.
+Stored details are reused only when all of these hold: they can be decoded;
+`elm.json` has the contents they were made from; they were made for the same path
+(typed when `needsTypedOpt`, JavaScript otherwise) and with the same
+`maybeKernelPackage`; the source fingerprints of the linked packages in `locals` are
+unchanged; for the typed path, a `typed-artifacts.dat` exists for every package
+of the solution; and, when `maybeConfigHash` is `Just`, it equals the stored
+hash. With `Nothing` the configuration is not compared at all, and regenerated
+details store the default configuration's hash.
 
-Regenerating reads `elm.json`, solves the dependencies, downloads and builds
-any package whose cached artifacts were not built against the solved versions
-of its own dependencies, and writes `o.dat`, `i.dat` and `d.dat`. The fresh
-details have `BuildID` 0 and no local modules. When `showPackageErrors` is set,
-a package's compile errors are printed to stderr.
+They are reused without their local modules when the marker file
+(`Stuff.buildingWithBuildDir`) is there: a build was stopped after it may have
+written module files and before it stored the entries that describe them. The
+build of the project's own modules then compiles every one of them.
+
+Regenerating reads `elm.json`, solves the dependencies, brings into the package
+cache the packages whose source is not there, builds those without cached
+artifacts for the solved versions of their own dependencies, and writes `o.dat`,
+`i.dat` and `d.dat` in the background, within `scope`. The fresh details have
+no local modules. When `showPackageErrors` is set, a package's
+compile errors are printed to stderr.
 
 -}
-load : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> Task Never (Result Exit.Details Details)
-load style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy =
-    File.getTime (root ++ "/elm.json")
-        |> Task.andThen (loadWithTime style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy)
+load : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Maybe Pkg.Name -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> Task Never (Result Exit.Details Details)
+load style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy =
+    File.readHashed (root ++ "/elm.json")
+        |> Task.andThen (loadWithOutline style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy)
 
 
-{-| Continues `load` once `elm.json`'s modification time `newTime` is known, by
-reading the stored details.
+{-| Continues `load` once `elm.json` is read, as its hash and its bytes, by reading
+the stored details. If new details are made, it is from these bytes: a file read a
+second time might have changed, and the details would then record the hash of
+another outline than their own.
 -}
-loadWithTime : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> File.Time -> Task Never (Result Exit.Details Details)
-loadWithTime style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy newTime =
-    File.readBinary detailsDecoder (Stuff.detailsWithBuildDir root maybeBuildDir)
-        |> Task.andThen (handleCachedDetails style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy newTime)
+loadWithOutline : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Maybe Pkg.Name -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> ( String, Bytes ) -> Task Never (Result Exit.Details Details)
+loadWithOutline style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson =
+    File.readBinaryOfVersion detailsOfOtherVersion detailsDecoder (Stuff.detailsWithBuildDir root maybeBuildDir)
+        |> Task.andThen (handleCachedDetails style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson)
 
 
 {-| Continues `load` with the stored details, if any, by computing the
 fingerprint of the packages in `locals`.
 -}
-handleCachedDetails : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> File.Time -> Maybe Details -> Task Never (Result Exit.Details Details)
-handleCachedDetails style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy newTime maybeDetails =
+handleCachedDetails : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Maybe Pkg.Name -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> ( String, Bytes ) -> Maybe Details -> Task Never (Result Exit.Details Details)
+handleCachedDetails style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson maybeDetails =
     localPackagesFingerprint locals
-        |> Task.andThen (handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy newTime maybeDetails)
+        |> Task.andThen (handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson maybeDetails)
 
 
-{-| Returns the stored details with `BuildID` raised by one if they are still
-valid, and regenerated details otherwise, by the tests `load` describes.
+{-| Returns the stored details if they are still valid, and regenerated details
+otherwise, by the tests `load` describes.
 -}
-handleCachedDetailsWithFingerprint : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> File.Time -> Maybe Details -> String -> Task Never (Result Exit.Details Details)
-handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHash needsTypedOpt showPackageErrors locals registryPolicy newTime maybeDetails localFingerprint =
+handleCachedDetailsWithFingerprint : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> Maybe String -> Maybe Pkg.Name -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> ( String, Bytes ) -> Maybe Details -> String -> Task Never (Result Exit.Details Details)
+handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHash maybeKernelPackage needsTypedOpt showPackageErrors locals registryPolicy elmJson maybeDetails localFingerprint =
     let
         resolvedConfigHash : String
         resolvedConfigHash =
@@ -608,14 +650,26 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
 
         regenerate : Task Never (Result Exit.Details Details)
         regenerate =
-            generate style scope root maybeBuildDir resolvedConfigHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy newTime
+            generate style scope root maybeBuildDir resolvedConfigHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors locals registryPolicy elmJson
+
+        reuse : DetailsData -> Task Never (Result Exit.Details Details)
+        reuse detailsData =
+            File.exists (Stuff.buildingWithBuildDir root maybeBuildDir)
+                |> Task.map
+                    (\wasStopped ->
+                        if wasStopped then
+                            Ok (Details { detailsData | locals = Dict.empty })
+
+                        else
+                            Ok (Details detailsData)
+                    )
     in
     case maybeDetails of
         Nothing ->
             regenerate
 
         Just (Details detailsData) ->
-            if detailsData.time /= newTime then
+            if detailsData.outlineHash /= Tuple.first elmJson then
                 regenerate
 
             else if needsTypedOpt /= detailsData.hasTypedOpt then
@@ -623,6 +677,10 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
                 regenerate
 
             else if configChanged maybeConfigHash detailsData.configHash then
+                regenerate
+
+            else if maybeKernelPackage /= detailsData.kernelPackage then
+                -- The entries of the project's modules are for the package they belonged to.
                 regenerate
 
             else if localFingerprint /= detailsData.localFingerprint then
@@ -634,14 +692,14 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
                     |> Task.andThen
                         (\allExist ->
                             if allExist then
-                                Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+                                reuse detailsData
 
                             else
                                 regenerate
                         )
 
             else
-                Task.succeed (Ok (Details { detailsData | buildID = detailsData.buildID + 1 }))
+                reuse detailsData
 
 
 {-| Returns whether the package cache holds a `typed-artifacts.dat` for every
@@ -661,8 +719,8 @@ typedPackageArtifactsExist locals deps =
 
 {-| Returns one string combining each local package's name with the fingerprint
 of its source, as `Builder.File.fingerprintPackageSource` computes it, in
-package-name order. It is stored in `d.dat` so that a change to a local
-package's source makes `load` regenerate the details.
+package-name order. It is stored in `d.dat` so that `load` regenerates the
+details when the fingerprint of a local package's source changes.
 -}
 localPackagesFingerprint : List ( Pkg.Name, FilePath ) -> Task Never String
 localPackagesFingerprint locals =
@@ -671,9 +729,16 @@ localPackagesFingerprint locals =
         |> Utils.listTraverse
             (\( pkg, path ) ->
                 File.fingerprintPackageSource path
-                    |> Task.map (\fp -> Pkg.toChars pkg ++ "=" ++ fp)
+                    |> Task.map (localPackageEntry pkg)
             )
         |> Task.map (String.join ";")
+
+
+{-| Returns what `localPackagesFingerprint` has for one package.
+-}
+localPackageEntry : Pkg.Name -> String -> String
+localPackageEntry pkg fingerprint =
+    Pkg.toChars pkg ++ "=" ++ fingerprint
 
 
 {-| Returns whether the configuration hash the caller supplied differs from the
@@ -693,23 +758,24 @@ configChanged maybeConfigHash storedConfigHash =
 -- ====== GENERATE ======
 
 
-{-| Makes fresh details: reads `elm.json` and the package registry, then
-verifies and builds the dependencies, reporting progress in `style`.
+{-| Makes fresh details: decodes `elm.json`, given as its hash and its bytes, reads
+the package registry, then verifies and builds the dependencies, reporting progress
+in `style`.
 -}
-generate : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> File.Time -> Task Never (Result Exit.Details Details)
-generate style scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy time =
+generate : Reporting.Style -> BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> ( String, Bytes ) -> Task Never (Result Exit.Details Details)
+generate style scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors locals registryPolicy ( outlineHash, elmJson ) =
     Reporting.trackDetails style
         (\key ->
-            initEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy
-                |> Task.andThen (verifyOutline time)
+            initEnv key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors locals registryPolicy (Utf8.decode elmJson)
+                |> Task.andThen (verifyOutline outlineHash)
         )
 
 
 {-| Verifies the dependencies of the outline in `result` as a package or an
 application, passing an earlier failure through.
 -}
-verifyOutline : File.Time -> Result Exit.Details ( Env, Outline.Outline ) -> Task Never (Result Exit.Details Details)
-verifyOutline time result =
+verifyOutline : String -> Result Exit.Details ( Env, Outline.Outline ) -> Task Never (Result Exit.Details Details)
+verifyOutline outlineHash result =
     case result of
         Err exit ->
             Task.succeed (Err exit)
@@ -717,10 +783,10 @@ verifyOutline time result =
         Ok ( env, outline ) ->
             case outline of
                 Outline.Pkg pkg ->
-                    Task.run (verifyPkg env time pkg)
+                    Task.run (verifyPkg env outlineHash pkg)
 
                 Outline.App app ->
-                    Task.run (verifyApp env time app)
+                    Task.run (verifyApp env outlineHash app)
 
 
 
@@ -743,6 +809,7 @@ type alias EnvData =
     , needsTypedOpt : Bool
     , showPackageErrors : Bool
     , configHash : String
+    , kernelPackage : Maybe Pkg.Name
     , localFingerprint : String
     }
 
@@ -754,48 +821,49 @@ type Env
 
 
 {-| Returns the environment and the project's outline, reading the package
-registry on a forked thread while `elm.json` is read.
+registry on a forked thread while `elmJson`, the text of `elm.json`, is decoded and
+checked.
 -}
-initEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-initEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors locals registryPolicy =
+initEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> Bool -> List ( Pkg.Name, FilePath ) -> Registry.RegistryPolicy -> String -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
+initEnv key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors locals registryPolicy elmJson =
     fork resultRegistryProblemEnvEncoder (Solver.initEnv registryPolicy locals)
-        |> Task.andThen (initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors)
+        |> Task.andThen (initEnvWithMVar key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors elmJson)
 
 
-{-| Reads the project's outline and then combines it with the registry result
-that `mvar` will hold.
+{-| Makes the project's outline from the text of `elm.json` and then combines it with
+the registry result that `mvar` will hold.
 -}
-initEnvWithMVar : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-initEnvWithMVar key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar =
-    Outline.read root
-        |> Task.andThen (handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar)
+initEnvWithMVar : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> Bool -> String -> MVar (Result Exit.RegistryProblem Solver.Env) -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
+initEnvWithMVar key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors elmJson mvar =
+    Outline.parseAndValidateOutline root elmJson
+        |> Task.andThen (handleOutlineForEnv key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors mvar)
 
 
-{-| Returns the environment and outline once the outline is read, or the
-outline's problem.
+{-| Waits for the registry result in `mvar` and combines it with the outline that
+was made, or returns the outline's problem without waiting.
 -}
-handleOutlineForEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Result Exit.Outline Outline.Outline -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
-handleOutlineForEnv key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors mvar eitherOutline =
+handleOutlineForEnv : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> Bool -> MVar (Result Exit.RegistryProblem Solver.Env) -> Result Exit.Outline Outline.Outline -> Task Never (Result Exit.Details ( Env, Outline.Outline ))
+handleOutlineForEnv key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors mvar eitherOutline =
     case eitherOutline of
         Err problem ->
             Task.succeed (Err (Exit.DetailsBadOutline problem))
 
         Ok outline ->
             Utils.readMVar resultRegistryProblemEnvDecoder mvar
-                |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline)
+                |> Task.map (combineEnvAndOutline key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors outline)
 
 
 {-| Builds the environment from the solver environment and the settings, or
-reports that the registry could not be read.
+returns the registry problem that kept the solver environment from being made.
 -}
-combineEnvAndOutline : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> Bool -> Outline.Outline -> Result Exit.RegistryProblem Solver.Env -> Result Exit.Details ( Env, Outline.Outline )
-combineEnvAndOutline key scope root maybeBuildDir configHash localFingerprint needsTypedOpt showPackageErrors outline maybeEnv =
+combineEnvAndOutline : Reporting.DKey -> BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> Bool -> Outline.Outline -> Result Exit.RegistryProblem Solver.Env -> Result Exit.Details ( Env, Outline.Outline )
+combineEnvAndOutline key scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt showPackageErrors outline maybeEnv =
     case maybeEnv of
         Err problem ->
             Err (Exit.DetailsCannotGetRegistry problem)
 
         Ok (Solver.Env env) ->
-            Ok ( Env { key = key, scope = scope, root = root, maybeBuildDir = maybeBuildDir, cache = env.cache, manager = env.manager, connection = env.connection, registry = env.registry, needsTypedOpt = needsTypedOpt, showPackageErrors = showPackageErrors, configHash = configHash, localFingerprint = localFingerprint }, outline )
+            Ok ( Env { key = key, scope = scope, root = root, maybeBuildDir = maybeBuildDir, cache = env.cache, manager = env.manager, connection = env.connection, registry = env.registry, needsTypedOpt = needsTypedOpt, showPackageErrors = showPackageErrors, configHash = configHash, kernelPackage = maybeKernelPackage, localFingerprint = localFingerprint }, outline )
 
 
 
@@ -809,8 +877,8 @@ dependencies (not the test dependencies) count as direct.
 A package listed in both sets is reported as hand-edited dependencies.
 
 -}
-verifyPkg : Env -> File.Time -> Outline.PkgOutline -> Task Exit.Details Details
-verifyPkg env time (Outline.PkgOutline pkgData) =
+verifyPkg : Env -> String -> Outline.PkgOutline -> Task Exit.Details Details
+verifyPkg env outlineHash (Outline.PkgOutline pkgData) =
     if Con.goodElm pkgData.elm then
         union noDups pkgData.deps pkgData.testDeps
             |> Task.andThen (verifyConstraints env)
@@ -825,7 +893,7 @@ verifyPkg env time (Outline.PkgOutline pkgData) =
                         exactDeps =
                             Dict.map (\_ (Solver.Details v _) -> v) solution
                     in
-                    verifyDependencies env time (ValidPkg pkgData.name exposedList exactDeps) solution pkgData.deps
+                    verifyDependencies env outlineHash (ValidPkg pkgData.name exposedList exactDeps) solution pkgData.deps
                 )
 
     else
@@ -842,8 +910,8 @@ of packages from the listed ones, or the sets overlap as `checkAppDeps`
 forbids.
 
 -}
-verifyApp : Env -> File.Time -> Outline.AppOutline -> Task Exit.Details Details
-verifyApp env time ((Outline.AppOutline appData) as outline) =
+verifyApp : Env -> String -> Outline.AppOutline -> Task Exit.Details Details
+verifyApp env outlineHash ((Outline.AppOutline appData) as outline) =
     if V.isSupportedElm appData.elm then
         checkAppDeps outline
             |> Task.andThen
@@ -852,7 +920,7 @@ verifyApp env time ((Outline.AppOutline appData) as outline) =
                         |> Task.andThen
                             (\actual ->
                                 if Dict.size stated == Dict.size actual then
-                                    verifyDependencies env time (ValidApp appData.srcDirs) actual appData.depsDirect
+                                    verifyDependencies env outlineHash (ValidApp appData.srcDirs) actual appData.depsDirect
 
                                 else
                                     Task.throw Exit.DetailsHandEditedDependencies
@@ -964,16 +1032,16 @@ union tieBreaker deps1 deps2 =
         (Task.succeed Dict.empty)
 
 
-{-| A tie-breaker that fails as hand-edited dependencies whenever a package is
-listed twice.
+{-| Fails as hand-edited dependencies. As the tie-breaker of `union` it refuses a
+package that is listed twice.
 -}
 noDups : k -> v -> v -> Task Exit.Details v
 noDups _ _ _ =
     Task.throw Exit.DetailsHandEditedDependencies
 
 
-{-| A tie-breaker that accepts a package listed twice with the same version and
-fails as hand-edited dependencies otherwise.
+{-| Returns the version of a package listed twice if both versions are equal, and
+fails as hand-edited dependencies otherwise. It is a tie-breaker for `union`.
 -}
 allowEqualDups : k -> v -> v -> Task Exit.Details v
 allowEqualDups _ v1 v2 =
@@ -989,7 +1057,7 @@ allowEqualDups _ v1 v2 =
 
 
 {-| Runs `work` on a forked thread and returns at once an MVar that receives its
-result. `encoder` is what the MVar needs to store the value.
+result. `encoder` is an argument of `Utils.Main.putMVar`, which does not use it.
 -}
 fork : (a -> Bytes.Encode.Encoder) -> Task Never a -> Task Never (MVar a)
 fork encoder work =
@@ -1009,8 +1077,8 @@ fork encoder work =
 and writes the fresh details (see `writeVerifiedArtifacts`). `directDeps`
 names the direct dependencies; only its keys are used.
 -}
-verifyDependencies : Env -> File.Time -> ValidOutline -> Dict Pkg.Name Solver.Details -> Dict Pkg.Name a -> Task Exit.Details Details
-verifyDependencies ((Env envData) as env) time outline solution directDeps =
+verifyDependencies : Env -> String -> ValidOutline -> Dict Pkg.Name Solver.Details -> Dict Pkg.Name a -> Task Exit.Details Details
+verifyDependencies ((Env envData) as env) outlineHash outline solution directDeps =
     let
         depVersions : Dict Pkg.Name V.Version
         depVersions =
@@ -1020,8 +1088,50 @@ verifyDependencies ((Env envData) as env) time outline solution directDeps =
         (Reporting.report envData.key (Reporting.DStart (Dict.size solution))
             |> Task.andThen (\_ -> Utils.newEmptyMVar)
             |> Task.andThen (verifyAllDeps env solution)
-            |> Task.andThen (finalizeDependencies envData.scope envData.root envData.maybeBuildDir envData.configHash envData.localFingerprint envData.needsTypedOpt time outline directDeps depVersions)
+            |> Task.andThen
+                (\deps ->
+                    copiedFingerprint env depVersions
+                        |> Task.andThen (\localFingerprint -> finalizeDependencies envData.scope envData.root envData.maybeBuildDir envData.configHash envData.kernelPackage localFingerprint envData.needsTypedOpt outlineHash outline directDeps depVersions deps)
+                )
         )
+
+
+{-| Returns what the details may record as the fingerprint of the local packages:
+the one taken before they were copied, if the copy of each package in
+`depVersions` has the fingerprint its source had then, and otherwise `"changed"`.
+
+A copy has another one when its source was edited while it was copied, and the
+details are then made from what no fingerprint describes. If they recorded the
+first one, taking the edit back would make them look valid, and a build that
+reuses details does not look at the copies. `"changed"` makes the next build make
+the details, and the copy, again.
+
+-}
+copiedFingerprint : Env -> Dict Pkg.Name V.Version -> Task Never String
+copiedFingerprint (Env envData) depVersions =
+    let
+        isExact : ( Pkg.Name, V.Version ) -> Task Never Bool
+        isExact ( pkg, vsn ) =
+            case Stuff.localPackageFingerprint envData.cache pkg of
+                Just fingerprint ->
+                    if List.member (localPackageEntry pkg fingerprint) (String.split ";" envData.localFingerprint) then
+                        isLocalCopyFresh (Stuff.package envData.cache pkg vsn) fingerprint
+
+                    else
+                        Task.succeed False
+
+                Nothing ->
+                    Task.succeed True
+    in
+    Utils.listTraverse isExact (Dict.toList depVersions)
+        |> Task.map
+            (\exact ->
+                if List.all identity exact then
+                    envData.localFingerprint
+
+                else
+                    "changed"
+            )
 
 
 {-| Starts one thread per package in `solution` to verify it, publishes every
@@ -1043,8 +1153,8 @@ verifyAllDeps ((Env envData) as env) solution mvar =
 package problem found. A package that failed only because one of its
 dependencies did is not reported itself.
 -}
-finalizeDependencies : BW.Scope -> FilePath -> Maybe String -> String -> String -> Bool -> File.Time -> ValidOutline -> Dict Pkg.Name a -> Dict Pkg.Name V.Version -> Dict Pkg.Name Dep -> Task Never (Result Exit.Details Details)
-finalizeDependencies scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps depVersions deps =
+finalizeDependencies : BW.Scope -> FilePath -> Maybe String -> String -> Maybe Pkg.Name -> String -> Bool -> String -> ValidOutline -> Dict Pkg.Name a -> Dict Pkg.Name V.Version -> Dict Pkg.Name Dep -> Task Never (Result Exit.Details Details)
+finalizeDependencies scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt outlineHash outline directDeps depVersions deps =
     case Utils.dictSequenceResult deps of
         Err _ ->
             Stuff.getElmHome
@@ -1057,15 +1167,15 @@ finalizeDependencies scope root maybeBuildDir configHash localFingerprint needsT
                     )
 
         Ok artifacts ->
-            writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps artifacts depVersions
+            writeVerifiedArtifacts scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt outlineHash outline directDeps artifacts depVersions
 
 
 {-| Builds fresh details from the verified packages and writes `o.dat`, `i.dat`
 and `d.dat` through the background writer.
 
-The fresh details have `BuildID` 0 and no local modules. Their interfaces cover
-every module of every package, reduced to types for packages outside
-`directDeps`, and their foreign modules come only from `directDeps`.
+The fresh details have no local modules. Their interfaces are those of all the
+packages, reduced to types for packages outside `directDeps`,
+and their foreign modules come only from `directDeps`.
 
 -}
 writeVerifiedArtifacts :
@@ -1073,15 +1183,16 @@ writeVerifiedArtifacts :
     -> FilePath
     -> Maybe String
     -> String
+    -> Maybe Pkg.Name
     -> String
     -> Bool
-    -> File.Time
+    -> String
     -> ValidOutline
     -> Dict Pkg.Name a
     -> Dict Pkg.Name Artifacts
     -> Dict Pkg.Name V.Version
     -> Task Never (Result Exit.Details Details)
-writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint needsTypedOpt time outline directDeps artifacts depVersions =
+writeVerifiedArtifacts scope root maybeBuildDir configHash maybeKernelPackage localFingerprint needsTypedOpt outlineHash outline directDeps artifacts depVersions =
     let
         objs : Opt.GlobalGraph
         objs =
@@ -1098,15 +1209,15 @@ writeVerifiedArtifacts scope root maybeBuildDir configHash localFingerprint need
         details : Details
         details =
             Details
-                { time = time
+                { outlineHash = outlineHash
                 , outline = outline
-                , buildID = 0
                 , locals = Dict.empty
                 , foreigns = foreigns
                 , extras = { interfaces = ifaces, objects = objs }
                 , deps = depVersions
                 , hasTypedOpt = needsTypedOpt
                 , configHash = configHash
+                , kernelPackage = maybeKernelPackage
                 , localFingerprint = localFingerprint
                 }
     in
@@ -1202,10 +1313,10 @@ type alias VerifyDepContext =
     }
 
 
-{-| Verifies one package of the solution: refreshes it if it is a local package,
-uses the package cache if it already holds the package's source, and downloads
-it otherwise, then builds it unless its cached artifacts were built against
-the same versions of its dependencies.
+{-| Verifies one package of the solution. A linked local package is copied into
+the package cache if its copy there is not up to date, and any other package is
+downloaded unless the cache holds its `src/` directory. The package is then
+built, unless its cached artifacts are reused.
 -}
 verifyDep : Env -> MVar (Dict Pkg.Name (MVar Dep)) -> Dict Pkg.Name Solver.Details -> Pkg.Name -> Solver.Details -> Task Never Dep
 verifyDep (Env envData) depsMVar solution pkg ((Solver.Details vsn directDeps) as details) =
@@ -1223,8 +1334,7 @@ verifyDep (Env envData) depsMVar solution pkg ((Solver.Details vsn directDeps) a
 
 
 {-| Chooses how to verify a package, given whether the cache holds its `src/`
-directory: a local package is always seeded from its source, whatever the
-cache holds.
+directory. A local package goes to `seedLocalPackage` in either case.
 -}
 handleDepExistence : VerifyDepContext -> Bool -> Task Never Dep
 handleDepExistence ctx exists =
@@ -1239,28 +1349,27 @@ handleDepExistence ctx exists =
 
 
 {-| Seeds (or refreshes) a locally linked package in the cache, then verifies it
-as a cached package. The `--local-package` path, the _seed_, is treated as a
-read-only source: its `src/` and `elm.json` are copied into the writable cache
-directory, and the package is built there like any other cached dependency, so
-`artifacts.dat`, `typed-artifacts.dat` and `docs.json` land in the package
-cache, not in the seed. A seed with no `src/` directory is reported as a local
-package that was not found.
+as a cached package. The directory the package is linked to is the _seed_. Its
+source is copied into the cache directory
+(`Builder.File.copyPackageSource`), and the package is built there like any
+other cached dependency, so `artifacts.dat`, `typed-artifacts.dat` and
+`docs.json` land in the package cache, not in the seed. A seed with no `src/`
+directory is reported as a local package that was not found.
 
-The copy is kept in step with the seed through a fingerprint (see
-`Builder.File.fingerprintPackageSource`) stored in `eco-local-fingerprint` in
-the cache directory. When the seed's fingerprint differs from the stored one
-(or none is stored), the cache directory is replaced, under the registry lock:
+The cache directory's name carries the seed's source fingerprint
+(`Builder.Stuff.package`), so a seed whose fingerprint has changed gets a new
+directory, and the old one is left for any build that is reading it. Concurrent
+builds are not locked out (`Utils.Main.lockWithFileLock` takes no lock), so the
+copy is made in a directory of its own and renamed into place when it is
+complete (`Utils.Main.dirPublishDirectory`); when two builds make the same copy,
+the first one to finish is kept.
 
-1.  the whole cache directory is removed, which also deletes stale `src/` files,
-    `artifacts.dat`, `typed-artifacts.dat`, `docs.json` and the old fingerprint;
-2.  the seed is copied in afresh;
-3.  the fingerprint is written **last**.
-
-The copy is not staged in a temporary directory and renamed into place, since
-no directory-rename operation is available. Writing the fingerprint last gives
-the same protection: an interrupted refresh leaves no fingerprint, so the next
-build sees a mismatch and refreshes again. The fingerprint is checked again
-inside the lock so that concurrent refreshes do not repeat the copy.
+`eco-local-fingerprint` in the copy holds the fingerprint of the copy itself. It
+differs from the one in the name when the seed was edited during the copying, also
+if the edit was taken back. This build uses such a copy, but its details do not
+count as made from the seed (`copiedFingerprint`), and a later build whose seed has
+the fingerprint in the name replaces it. Making a copy also removes the package's
+other copies that were made more than 30 days before it.
 
 -}
 seedLocalPackage : VerifyDepContext -> Task Never Dep
@@ -1271,8 +1380,7 @@ seedLocalPackage ctx =
                 |> Task.andThen
                     (\sourceExists ->
                         if sourceExists then
-                            File.fingerprintPackageSource source
-                                |> Task.andThen (refreshLocalPackageIfStale ctx source)
+                            fillLocalPackageIfMissing ctx source
                                 |> Task.andThen (\_ -> handleCachedDep ctx)
 
                         else
@@ -1283,22 +1391,25 @@ seedLocalPackage ctx =
             Task.succeed (Err (Just (Exit.BD_LocalPackageNotFound ctx.pkg)))
 
 
-{-| Replaces the cache copy of a local package with a fresh copy of `source`,
-unless the cache already holds a copy with fingerprint `fingerprint` (see
-`seedLocalPackage`).
+{-| Copies `source` into the cache directory of a local package, unless
+`isLocalCopyFresh` accepts the copy there (see `seedLocalPackage`).
 -}
-refreshLocalPackageIfStale : VerifyDepContext -> FilePath -> String -> Task Never ()
-refreshLocalPackageIfStale ctx source fingerprint =
+fillLocalPackageIfMissing : VerifyDepContext -> FilePath -> Task Never ()
+fillLocalPackageIfMissing ctx source =
     let
         cacheDir : FilePath
         cacheDir =
             Stuff.package ctx.cache ctx.pkg ctx.vsn
 
-        refresh : Task Never ()
-        refresh =
-            Utils.dirRemoveDirectoryRecursiveIfExists cacheDir
-                |> Task.andThen (\_ -> File.copyPackageSource source cacheDir)
-                |> Task.andThen (\_ -> File.writeUtf8 (localFingerprintPath cacheDir) fingerprint)
+        fingerprint : String
+        fingerprint =
+            Maybe.withDefault "" (Stuff.localPackageFingerprint ctx.cache ctx.pkg)
+
+        fill : FilePath -> Task Never ()
+        fill copy =
+            File.copyPackageSource source copy
+                |> Task.andThen (\_ -> File.fingerprintPackageSource copy)
+                |> Task.andThen (File.writeUtf8 (localFingerprintPath copy))
     in
     isLocalCopyFresh cacheDir fingerprint
         |> Task.andThen
@@ -1307,23 +1418,86 @@ refreshLocalPackageIfStale ctx source fingerprint =
                     Task.succeed ()
 
                 else
-                    Stuff.withRegistryLock ctx.cache
-                        (isLocalCopyFresh cacheDir fingerprint
-                            |> Task.andThen
-                                (\freshInLock ->
-                                    if freshInLock then
-                                        Task.succeed ()
-
-                                    else
-                                        refresh
-                                )
-                        )
+                    removeStaleLocalCopy cacheDir fingerprint
+                        |> Task.andThen (\_ -> Utils.dirPublishDirectory cacheDir fill)
+                        |> Task.andThen (\_ -> removeOldLocalCopies (Stuff.packageVersionsDir ctx.cache ctx.pkg) cacheDir)
             )
 
 
-{-| Returns whether the cache copy at `cacheDir` was made from a seed with
-fingerprint `fingerprint`: its `src/` exists and its stored fingerprint, with
-surrounding whitespace trimmed, matches.
+{-| Removes the copy at `cacheDir` if there is one with another fingerprint than
+`fingerprint`, as there is when the seed was edited while it was copied.
+A directory without an `eco-local-fingerprint` file is left alone, and so is a
+copy that has the right fingerprint, which another build may just have made.
+-}
+removeStaleLocalCopy : FilePath -> String -> Task Never ()
+removeStaleLocalCopy cacheDir fingerprint =
+    File.exists (localFingerprintPath cacheDir)
+        |> Task.andThen
+            (\isCopy ->
+                if isCopy then
+                    File.readUtf8 (localFingerprintPath cacheDir)
+                        |> Task.andThen
+                            (\stored ->
+                                if String.trim stored == fingerprint then
+                                    Task.succeed ()
+
+                                else
+                                    Utils.dirRemoveDirectoryRecursiveIfExists cacheDir
+                            )
+
+                else
+                    Task.succeed ()
+            )
+
+
+{-| Removes the copies of a local package under `versionsDir` that were made more
+than 30 days before the one at `cacheDir`, so that editing a linked package does
+not fill the disk. A copy is a directory holding an `eco-local-fingerprint`
+file, which a downloaded package's has not, and that file's modification time
+says when it was made. A directory with `.tmp-` in its name is a copy that is
+not finished, and its own modification time is used. Nothing checks whether
+another build is still using a copy that is removed.
+-}
+removeOldLocalCopies : FilePath -> FilePath -> Task Never ()
+removeOldLocalCopies versionsDir cacheDir =
+    let
+        maxAge : Int
+        maxAge =
+            30 * 24 * 60 * 60 * 1000
+
+        removeIfOld : Int -> FilePath -> Task Never ()
+        removeIfOld now copy =
+            let
+                dated : FilePath
+                dated =
+                    if String.contains ".tmp-" copy then
+                        copy
+
+                    else
+                        localFingerprintPath copy
+            in
+            Utils.dirModifiedBefore (now - maxAge) dated
+                |> Task.andThen
+                    (\old ->
+                        if old then
+                            Utils.dirRemoveDirectoryRecursiveIfExists copy
+
+                        else
+                            Task.succeed ()
+                    )
+    in
+    Task.map2 Tuple.pair
+        (Utils.dirGetModificationTime (localFingerprintPath cacheDir))
+        (Utils.dirListDirectory versionsDir)
+        |> Task.andThen
+            (\( now, names ) ->
+                Utils.mapM_ (\name -> removeIfOld (Time.posixToMillis now) (Utils.fpCombine versionsDir name)) names
+            )
+
+
+{-| Returns whether the cache copy at `cacheDir` is of a seed with fingerprint
+`fingerprint`: its `src/` exists and its stored fingerprint, with surrounding
+whitespace trimmed, matches.
 -}
 isLocalCopyFresh : FilePath -> String -> Task Never Bool
 isLocalCopyFresh cacheDir fingerprint =
@@ -1347,8 +1521,8 @@ isLocalCopyFresh cacheDir fingerprint =
             )
 
 
-{-| Returns the path of the file holding the seed fingerprint in a local
-package's cache directory.
+{-| Returns the path of the file holding the fingerprint of a local package's copy,
+in its cache directory.
 -}
 localFingerprintPath : FilePath -> FilePath
 localFingerprintPath cacheDir =
@@ -1370,7 +1544,7 @@ rebuilds them.
 checkArtifactCache : VerifyDepContext -> Task Never Dep
 checkArtifactCache ctx =
     if ctx.needsTypedOpt then
-        File.readBinary typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
+        File.readBinaryOfVersion typedArtifactsOfOtherVersion typedArtifactCacheDecoder (Stuff.typedPackageArtifacts ctx.cache ctx.pkg ctx.vsn)
             |> Task.andThen (handleTypedArtifactCache ctx)
 
     else
@@ -1378,9 +1552,9 @@ checkArtifactCache ctx =
             |> Task.andThen (handleArtifactCache ctx)
 
 
-{-| Reuses a package's `artifacts.dat` when it was built against the solved
-versions of the package's dependencies, and builds the package otherwise,
-keeping the fingerprints already recorded.
+{-| Reuses a package's `artifacts.dat` when it lists the package's fingerprint in
+this solution, and builds the package otherwise, keeping the fingerprints
+already listed.
 -}
 handleArtifactCache : VerifyDepContext -> Maybe ArtifactCache -> Task Never Dep
 handleArtifactCache ctx maybeCache =
@@ -1396,10 +1570,11 @@ handleArtifactCache ctx maybeCache =
                 build ctx.key ctx.cache ctx.depsMVar ctx.pkg ctx.details ctx.fingerprint fingerprints ctx.needsTypedOpt ctx.showPackageErrors
 
 
-{-| Reuses a package's `typed-artifacts.dat` when it was built against the
-solved versions of the package's dependencies, and builds the package
-otherwise. The object graph in the returned `Artifacts` is empty, because the
-typed path loads typed objects with `loadTypedObjects` instead.
+{-| Reuses a package's `typed-artifacts.dat` when it lists the package's
+fingerprint in this solution, and builds the package otherwise, keeping the
+fingerprints already listed. The object graph in the returned `Artifacts` is
+empty, because the typed path loads typed objects with `loadTypedObjects`
+instead.
 -}
 handleTypedArtifactCache : VerifyDepContext -> Maybe TypedArtifactCache -> Task Never Dep
 handleTypedArtifactCache ctx maybeCache =
@@ -1450,20 +1625,20 @@ handleDownloadResult ctx result =
 -- ====== ARTIFACT CACHE ======
 
 
-{-| The contents of a package's `artifacts.dat`: every fingerprint the stored
-artifacts are valid for, and the artifacts. One build is valid for several
-fingerprints because rebuilding a package against a new set of dependency
-versions adds the new fingerprint to those already recorded.
+{-| The contents of a package's `artifacts.dat`: the fingerprints the stored
+artifacts may be reused for, and the artifacts. There can be several
+fingerprints because building the package again adds the new one to those
+already listed, while the artifacts are those of the last build.
 -}
 type ArtifactCache
     = ArtifactCache (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) Artifacts
 
 
 {-| The contents of a package's `typed-artifacts.dat`: the fingerprints the
-stored artifacts are valid for, the interfaces, the typed object graph and the
-global type environment. It holds interfaces and fingerprints as well, so that
-it is self-contained: a package built for the typed path writes only this
-file, and one built for the JavaScript path writes only `artifacts.dat`.
+stored artifacts may be reused for, as in `ArtifactCache`, the interfaces, the
+typed object graph and the global type environment. It has fingerprints and
+interfaces of its own because building a package for the typed path does not
+write `artifacts.dat`.
 -}
 type TypedArtifactCache
     = TypedArtifactCache (EverySet (List ( ( String, String ), ( Int, Int, Int ) )) Fingerprint) (Dict ModuleName.Raw I.DependencyInterface) (TOpt.GlobalGraph Name) TypeEnv.GlobalTypeEnv
@@ -1492,7 +1667,7 @@ toComparableFingerprint fingerprint =
 
 {-| What building one package needs. `fingerprint` is the set of dependency
 versions this build is against, and `fingerprints` the ones the cached
-artifacts were already valid for.
+artifacts already list.
 -}
 type alias BuildContext =
     { key : Reporting.DKey
@@ -1508,8 +1683,8 @@ type alias BuildContext =
 
 {-| Builds a package from the cache: reads its `elm.json`, waits for its own
 dependencies, crawls and compiles its modules, and writes its artifacts. An
-`elm.json` that cannot be read or describes an application makes the build
-broken.
+`elm.json` that `Builder.Elm.Outline.read` returns a problem for, or that
+describes an application, makes the build broken.
 -}
 build :
     Reporting.DKey
@@ -1705,8 +1880,8 @@ waitAndCollectCompileResults ctx exposedDict docsStatus rmvar rmvars =
         |> Task.andThen (writePackageArtifacts ctx exposedDict docsStatus)
 
 
-{-| Writes a package's artifacts and returns them when every module compiled,
-and reports the package broken otherwise.
+{-| Writes a package's artifacts and returns them when `partitionResults` finds
+no error, and reports the package broken otherwise.
 
 A typed build writes `typed-artifacts.dat` and returns an empty object graph;
 a JavaScript build writes `artifacts.dat`. Either adds the current fingerprint
@@ -1787,10 +1962,9 @@ writePackageArtifacts ctx exposedDict docsStatus resultDict =
                 reportBuildBroken ctx
 
 
-{-| Splits compile results into the errors and the successful results. Errors
-with an empty `source` are dropped: they mark modules that were not compiled
-because an import failed (see `compile`), and the import's own error is the
-one to report.
+{-| Splits compile results into the errors and the successful results. An error
+with an empty `source` is left out. `compile` gives a module such an error when
+it was not compiled because an import failed.
 -}
 partitionResults : Dict ModuleName.Raw (Result ModuleError.Module ok) -> ( List ModuleError.Module, Dict ModuleName.Raw ok )
 partitionResults dict =
@@ -2072,8 +2246,9 @@ crawlModule foreignDeps mvar pkg src docsStatus name =
 {-| Decides what module `name` is, given whether its `.elm` file exists.
 
 A name that several dependencies expose cannot be resolved, nor can one that a
-dependency exposes and the package also defines. A kernel name in a kernel
-package is looked for as a `.js` file. Anything else needs its `.elm` file.
+dependency exposes and the package also defines. A name that no dependency
+exposes and that has no `.elm` file is looked for as a `.js` file if it is a
+kernel name in a kernel package, and cannot be resolved otherwise.
 
 -}
 resolveCrawlAction : Dict ModuleName.Raw ForeignInterface -> MVar StatusDict -> Pkg.Name -> FilePath -> DocsStatus -> ModuleName.Raw -> FilePath -> Bool -> Task Never (Maybe Status)
@@ -2232,8 +2407,9 @@ getDepHome fi =
 
 {-| The result of compiling one module of a package.
 
-`RLocal` carries the interface, the object graph, and, for a typed build only,
-the typed object graph and type environment, followed by the module's docs
+`RLocal` carries the interface, the untyped object graph (only the stub
+`Compiler.IR.Optimized.typedPathStub` in a typed build), and, for a typed build
+only, the typed object graph and type environment, followed by the module's docs
 when they were needed and could be made. `RForeign` carries the interface of a
 module from a dependency. `RKernelLocal` carries a kernel module's code, and
 `RKernelForeign` stands for a kernel module with no code in the package.
@@ -2406,8 +2582,12 @@ getInterface result =
 -- ====== MAKE DOCS ======
 
 
-{-| Whether a package's docs must be generated while it is built. Only the
-package's exposed modules are ever marked as needing them.
+{-| Whether docs must be made while a package is built.
+
+`DocsNeeded` is given to the package's exposed modules when the cache has no
+`docs.json` for it. `DocsNotNeeded` is given to them otherwise, and to the
+modules that the crawl reaches through imports.
+
 -}
 type DocsStatus
     = DocsNeeded
@@ -2449,7 +2629,7 @@ makeDocs status modul =
 
 
 {-| Writes the package's `docs.json` from the docs of its compiled modules, when
-the docs were needed.
+the docs were needed. A module whose docs could not be made is left out.
 -}
 writeDocs : Stuff.PackageCache -> Pkg.Name -> V.Version -> DocsStatus -> Dict ModuleName.Raw DResult -> Task Never ()
 writeDocs cache pkg vsn status results =
@@ -2485,8 +2665,9 @@ toDocs result =
 
 
 {-| Downloads a package version into the cache: fetches its `endpoint.json` for
-the archive's URL and expected hash, downloads the archive, and unpacks it
-only if its SHA matches the expected hash.
+the archive's URL and expected hash, downloads the archive, and unpacks it into
+the cache (`Builder.File.writePackage`) only if its SHA matches the expected
+hash.
 -}
 downloadPackage : Stuff.PackageCache -> Http.Manager -> Pkg.Name -> V.Version -> Task Never (Result Exit.PackageProblem ())
 downloadPackage cache manager pkg vsn =
@@ -2534,73 +2715,76 @@ endpointDecoder =
 -- ====== ENCODERS and DECODERS ======
 
 
-{-| Encodes project details in the format of `d.dat`, starting with
-`detailsFormatVersion`.
+{-| Encodes project details in the format of `d.dat`, whose first byte is the
+version of the format.
+
+The second byte is the version of the format of typed graphs. Details made before that
+format changed count as stale: reusing them would skip the check of the packages'
+`typed-artifacts.dat`, and the build would then stop at files it cannot read.
+
 -}
 detailsEncoder : Details -> Bytes.Encode.Encoder
 detailsEncoder (Details detailsData) =
     Bytes.Encode.sequence
         [ Bytes.Encode.unsignedInt8 detailsFormatVersion
-        , File.timeEncoder detailsData.time
+        , Bytes.Encode.unsignedInt8 TOpt.typedGraphFormatVersion
+        , BE.string detailsData.outlineHash
         , validOutlineEncoder detailsData.outline
-        , BE.int detailsData.buildID
         , BE.stdDict ModuleName.rawEncoder localEncoder detailsData.locals
         , BE.stdDict ModuleName.rawEncoder foreignEncoder detailsData.foreigns
         , extrasEncoder detailsData.extras
         , BE.stdDict Pkg.nameEncoder V.versionEncoder detailsData.deps
         , BE.bool detailsData.hasTypedOpt
         , BE.string detailsData.configHash
+        , BE.maybe Pkg.nameEncoder detailsData.kernelPackage
         , BE.string detailsData.localFingerprint
         ]
 
 
 {-| A decoder for project details in the format `detailsEncoder` writes. It
-fails on details stored in another format version, so that `load` makes them
-afresh.
+fails on details stored in another format version, or when typed graphs had
+another one, so that `load` makes them afresh.
 -}
 detailsDecoder : Bytes.Decode.Decoder Details
 detailsDecoder =
     detailsFormatVersionDecoder
-        |> Bytes.Decode.andThen (\() -> File.timeDecoder)
+        |> Bytes.Decode.andThen (\() -> TOpt.formatVersionDecoder)
+        |> Bytes.Decode.andThen (\() -> BD.string)
         |> Bytes.Decode.andThen
-            (\time ->
+            (\outlineHash ->
                 validOutlineDecoder
                     |> Bytes.Decode.andThen
                         (\outline ->
-                            BD.int
+                            BD.stdDict ModuleName.rawDecoder localDecoder
                                 |> Bytes.Decode.andThen
-                                    (\buildID ->
-                                        BD.stdDict ModuleName.rawDecoder localDecoder
+                                    (\locals ->
+                                        BD.stdDict ModuleName.rawDecoder foreignDecoder
                                             |> Bytes.Decode.andThen
-                                                (\locals ->
-                                                    BD.stdDict ModuleName.rawDecoder foreignDecoder
+                                                (\foreigns ->
+                                                    extrasDecoder
                                                         |> Bytes.Decode.andThen
-                                                            (\foreigns ->
-                                                                extrasDecoder
+                                                            (\extras ->
+                                                                BD.stdDict Pkg.nameDecoder V.versionDecoder
                                                                     |> Bytes.Decode.andThen
-                                                                        (\extras ->
-                                                                            BD.stdDict Pkg.nameDecoder V.versionDecoder
+                                                                        (\deps ->
+                                                                            BD.bool
                                                                                 |> Bytes.Decode.andThen
-                                                                                    (\deps ->
-                                                                                        BD.bool
-                                                                                            |> Bytes.Decode.andThen
-                                                                                                (\hasTypedOpt ->
-                                                                                                    Bytes.Decode.map2 Tuple.pair BD.string BD.string
-                                                                                                        |> Bytes.Decode.map
-                                                                                                            (\( configHash, localFingerprint ) ->
-                                                                                                                Details
-                                                                                                                    { time = time
-                                                                                                                    , outline = outline
-                                                                                                                    , buildID = buildID
-                                                                                                                    , locals = locals
-                                                                                                                    , foreigns = foreigns
-                                                                                                                    , extras = extras
-                                                                                                                    , deps = deps
-                                                                                                                    , hasTypedOpt = hasTypedOpt
-                                                                                                                    , configHash = configHash
-                                                                                                                    , localFingerprint = localFingerprint
-                                                                                                                    }
-                                                                                                            )
+                                                                                    (\hasTypedOpt ->
+                                                                                        Bytes.Decode.map3 (\configHash kernelPackage localFingerprint -> { configHash = configHash, kernelPackage = kernelPackage, localFingerprint = localFingerprint }) BD.string (BD.maybe Pkg.nameDecoder) BD.string
+                                                                                            |> Bytes.Decode.map
+                                                                                                (\{ configHash, kernelPackage, localFingerprint } ->
+                                                                                                    Details
+                                                                                                        { outlineHash = outlineHash
+                                                                                                        , outline = outline
+                                                                                                        , locals = locals
+                                                                                                        , foreigns = foreigns
+                                                                                                        , extras = extras
+                                                                                                        , deps = deps
+                                                                                                        , hasTypedOpt = hasTypedOpt
+                                                                                                        , configHash = configHash
+                                                                                                        , kernelPackage = kernelPackage
+                                                                                                        , localFingerprint = localFingerprint
+                                                                                                        }
                                                                                                 )
                                                                                     )
                                                                         )
@@ -2617,7 +2801,7 @@ layout fail to decode rather than decoding into the wrong values.
 -}
 detailsFormatVersion : Int
 detailsFormatVersion =
-    1
+    5
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2636,6 +2820,16 @@ detailsFormatVersionDecoder =
             )
 
 
+{-| A decoder that tells from the two version bytes of `d.dat` whether another
+version of the compiler wrote it.
+-}
+detailsOfOtherVersion : Bytes.Decode.Decoder Bool
+detailsOfOtherVersion =
+    Bytes.Decode.map2 (\details typedGraph -> details /= detailsFormatVersion || typedGraph /= TOpt.typedGraphFormatVersion)
+        Bytes.Decode.unsignedInt8
+        Bytes.Decode.unsignedInt8
+
+
 {-| Encodes the dependencies' interfaces, as stored in `i.dat` and `d.dat`.
 -}
 interfacesEncoder : Interfaces -> Bytes.Encode.Encoder
@@ -2650,16 +2844,14 @@ interfacesDecoder =
     BD.assocListDict ModuleName.toComparableCanonical ModuleName.canonicalDecoder I.dependencyInterfaceDecoder
 
 
-{-| Encodes the result of reading the registry, so that it can pass through an
-MVar.
+{-| Encodes the result of making the solver environment.
 -}
 resultRegistryProblemEnvEncoder : Result Exit.RegistryProblem Solver.Env -> Bytes.Encode.Encoder
 resultRegistryProblemEnvEncoder =
     BE.result Exit.registryProblemEncoder Solver.envEncoder
 
 
-{-| A decoder for the result of reading the registry, as it passes through an
-MVar.
+{-| A decoder for the result of making the solver environment.
 -}
 resultRegistryProblemEnvDecoder : Bytes.Decode.Decoder (Result Exit.RegistryProblem Solver.Env)
 resultRegistryProblemEnvDecoder =
@@ -2745,6 +2937,30 @@ typedArtifactCacheDecoder =
         (BD.everySet toComparableFingerprint fingerprintDecoder)
         (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
         TOpt.globalGraphDecoder
+        TypeEnv.globalTypeEnvDecoder
+
+
+{-| A decoder that tells whether another version of the compiler wrote a
+`typed-artifacts.dat`, from the version that its typed graph begins with.
+-}
+typedArtifactsOfOtherVersion : Bytes.Decode.Decoder Bool
+typedArtifactsOfOtherVersion =
+    Bytes.Decode.map3 (\_ _ typedGraph -> typedGraph /= TOpt.typedGraphFormatVersion)
+        (BD.everySet toComparableFingerprint fingerprintDecoder)
+        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+        Bytes.Decode.unsignedInt8
+
+
+{-| A decoder for the typed graph and type environment in `typed-artifacts.dat`, with
+the graph's repeated types marked as shared. The fingerprints and interfaces before
+them are read and dropped, and the hash is left empty.
+-}
+sharedTypedArtifactsDecoder : Bytes.Decode.Decoder PackageTypedArtifacts
+sharedTypedArtifactsDecoder =
+    Bytes.Decode.map4 (\_ _ typedGraph typeEnv -> { typedGraph = typedGraph, typeEnv = typeEnv, hash = "" })
+        (BD.everySet toComparableFingerprint fingerprintDecoder)
+        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+        (TOpt.globalGraphDecoderWith TypeTable.sharedDecoder)
         TypeEnv.globalTypeEnvDecoder
 
 
@@ -2955,12 +3171,11 @@ statusDictDecoder =
 localEncoder : Local -> Bytes.Encode.Encoder
 localEncoder (Local localData) =
     Bytes.Encode.sequence
-        [ BE.string localData.path
-        , File.timeEncoder localData.time
+        [ BE.string localData.source
         , BE.list ModuleName.rawEncoder localData.deps
         , BE.bool localData.hasMain
-        , BE.int localData.lastChange
-        , BE.int localData.lastCompile
+        , BE.string localData.interface
+        , BE.stdDict ModuleName.rawEncoder importedEncoder localData.imports
         ]
 
 
@@ -2969,13 +3184,50 @@ modules, in the format `localEncoder` writes.
 -}
 localDecoder : Bytes.Decode.Decoder Local
 localDecoder =
-    BD.map6 (\path time deps hasMain lastChange lastCompile -> Local { path = path, time = time, deps = deps, hasMain = hasMain, lastChange = lastChange, lastCompile = lastCompile })
+    Bytes.Decode.map5 (\source deps hasMain interface imports -> Local { source = source, deps = deps, hasMain = hasMain, interface = interface, imports = imports })
         BD.string
-        File.timeDecoder
         (BD.list ModuleName.rawDecoder)
         BD.bool
-        BD.int
-        BD.int
+        BD.string
+        (BD.stdDict ModuleName.rawDecoder importedDecoder)
+
+
+{-| Encodes what a module was compiled against in one import.
+-}
+importedEncoder : Imported -> Bytes.Encode.Encoder
+importedEncoder imported =
+    Bytes.Encode.sequence
+        [ BE.string imported.interface
+        , BE.maybe askedPartEncoder imported.part
+        ]
+
+
+{-| A decoder for what `importedEncoder` writes.
+-}
+importedDecoder : Bytes.Decode.Decoder Imported
+importedDecoder =
+    Bytes.Decode.map2 Imported
+        BD.string
+        (BD.maybe askedPartDecoder)
+
+
+{-| Encodes an asked part as its names and its hash.
+-}
+askedPartEncoder : AskedPart -> Bytes.Encode.Encoder
+askedPartEncoder part =
+    Bytes.Encode.sequence
+        [ I.askedEncoder part.asked
+        , BE.string part.hash
+        ]
+
+
+{-| A decoder for what `askedPartEncoder` writes.
+-}
+askedPartDecoder : Bytes.Decode.Decoder AskedPart
+askedPartDecoder =
+    Bytes.Decode.map2 AskedPart
+        I.askedDecoder
+        BD.string
 
 
 {-| Encodes a verified outline.
@@ -3039,8 +3291,8 @@ foreignDecoder =
         (BD.list Pkg.nameDecoder)
 
 
-{-| Encodes the dependencies' artifacts as the details carry them: every
-interface, then the whole object graph.
+{-| Encodes the dependencies' artifacts as the details carry them: the
+interfaces, then the object graph.
 -}
 extrasEncoder : Extras -> Bytes.Encode.Encoder
 extrasEncoder extras =

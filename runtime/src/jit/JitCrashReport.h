@@ -1,15 +1,42 @@
 //===- JitCrashReport.h - eco-run's crash report --------------------------===//
 //
-// A native executable that crashes leaves a core file a debugger can
-// symbolise; JIT code leaves nothing that names its functions. So eco-run
-// prints a report on stderr when a fatal signal arrives: the first line says
-// whose crash it is, then a frame-pointer backtrace whose JIT frames carry
-// their function names. The process then ends by that same signal, as the
-// native executable would (master ruling M24, SYS_011 EcoRunCrashReport;
-// plans/eco-run-jit-15-tooling-and-release.md, D6). On by default; off with
-// ECO_RUN_CRASH_REPORT=0.
+// Prints a report on standard error when a fatal signal arrives, so that a crash
+// in JIT code can be traced to a function.
 //
-// No LLVM header (library EcoRunCrashReport).
+// The core file of a native executable can be read with the executable's
+// symbols. Code that a JIT compiled is in no executable, so a debugger normally
+// cannot name its functions from a core file. The process therefore names them
+// itself, from the code map of `JitCodeMap.h`, before it dies.
+//
+// The first line of the report says whose crash it is. `eco-run` is blamed for a
+// crash on a thread registered as a compile thread, and for one before the
+// program started. Any other crash is the program's, and so is a stack overflow
+// on the program thread at any time. The report can mistake a thread that is not
+// registered for one that is, and then its first line can blame the wrong side.
+//
+// A backtrace follows, then a line for each registered compile thread that
+// `noteCrashReporterParked` recorded as parked after an LLVM fatal error. The
+// signal then goes to the action that was installed before the reporter's; the
+// default one ends the process by that signal, as it would end a native
+// executable.
+//
+// The backtrace follows frame pointers and reads only the stack of the thread
+// the report takes to have crashed, so it needs to know where that stack is. A
+// thread makes it known by registering. For a thread it finds no registration
+// for, the report shows only the place where it stopped. Code compiled without
+// frame pointers can be missing from the backtrace or end it early. An address
+// outside JIT code is shown with the nearest runtime symbol at or before it, if
+// one is close enough; that may not be the function it is in.
+//
+// Registering also gives the thread an alternate signal stack, a separate piece of
+// memory for the handler to run on, without which a stack overflow could not be
+// reported.
+//
+// A host installs the reporter with `installCrashReporter`; `eco-run` does so
+// unless `ECO_RUN_CRASH_REPORT` is `0`. Until then the other functions, apart
+// from `markGuestStarted`, do nothing. On Windows none of them does anything.
+//
+// This header and its source file include no LLVM header.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,61 +45,84 @@
 
 namespace eco::run {
 
-// Stage 1: saves the current actions of the crash signals and installs the
-// reporter for them; registers the calling (main) thread's stack and an
-// alternate signal stack for it; builds the runtime symbol index. Call once,
-// on the main thread, right after the command line was parsed.
-// `programName` is copied. No-op on Windows.
+/// Installs the reporter for the crash signals, which are SIGSEGV, SIGBUS,
+/// SIGILL, SIGFPE and SIGABRT, and on 64-bit Arm also SIGTRAP, and registers
+/// the calling thread with an alternate signal stack. Calls after the first do
+/// nothing.
+///
+/// Call it on the main thread, before starting a thread that is to register. The
+/// report calls the program `programName`, which is copied and cut to 255 bytes; if
+/// it is null the name is "program". The function allocates memory that is never
+/// freed.
 void installCrashReporter(const char *programName);
 
-// Stage 2: call right after eco::installExitStatistics() (just before
-// eco::runProgram). For each signal whose current action is not the reporter
-// itself (installExitStatistics replaced it with the GC-statistics handler),
-// saves that action as the previous one and installs the reporter again,
-// chaining to it. Where the reporter is still installed (a build without
-// ENABLE_GC_STATS: installExitStatistics installed nothing), the stage-1
-// previous action is kept, so the reporter never chains to itself.
+/// Installs the reporter again for each crash signal whose action has been
+/// replaced since. After a report, such a signal goes to the action found now.
+///
+/// Call it after code that sets signal actions of its own, such as
+/// `eco::installExitStatistics` in a build with GC statistics. A signal that
+/// still has the reporter keeps its earlier previous action, so the reporter never
+/// passes a signal to itself. Calls must not overlap.
 void rearmCrashReporter();
 
-// From now on a crash is the guest's (wording only: every crash ends by its
-// signal).
+/// Records that the program has started, so that later crashes are reported as the
+/// program's, except those that the report puts down to a compile thread. It
+/// changes only the wording of the report.
 void markGuestStarted();
 
-// The kind of a registered thread; it chooses the report's first line.
+/// What a registered thread does, which the first line of a report depends on.
+///
+/// `Program` is the thread that runs the Elm program; at most one thread may be
+/// registered as this at a time. `Compile` is a thread that compiles, or does other
+/// background work for the JIT engine.
 enum class CrashThreadKind { Program, Compile };
 
-// On the calling thread: registers its stack (and, on Linux, its kernel
-// thread id, by which the handler finds the slot) in a free slot and gives it
-// an alternate signal stack. Called on the program thread (eco-run's
-// installStackMap hook, kind Program, before __eco_init_globals runs) and on
-// each of the lazy engine's compile threads (CompileThreadHooks::threadStarted,
-// kind Compile). Without a free slot the thread stays unregistered (frame 0
-// only). forgetCrashReporterThread (afterMain hook,
-// CompileThreadHooks::threadEnding) undoes both, on the same thread.
+/// Registers the calling thread as one of kind `kind`, and gives it an alternate
+/// signal stack. Does nothing if this function has already registered it.
+///
+/// Call it before the thread runs code that may crash. Several threads may call it
+/// at once. At most 62 threads can be registered as `Compile` at a time; one more
+/// is left unregistered, with no error, and gets no alternate stack here. A
+/// failure to get the alternate stack or to find the thread's stack is not
+/// reported either.
 void prepareCrashReporterThread(CrashThreadKind kind = CrashThreadKind::Program);
+
+/// Undoes `prepareCrashReporterThread`, which must have been called on this same
+/// thread; otherwise it does nothing. Call it before the thread ends.
+///
+/// If registering gave the thread an alternate signal stack, the thread is left
+/// with none, even if it had one before.
 void forgetCrashReporterThread();
 
-// What a compile thread is lowering, for the report's wording.
+/// Why a compile thread is working on a unit, which is what the JIT compiles in
+/// one piece. The report adds a mark to the unit's name for some of the reasons.
 enum class CrashLoweringKind : unsigned char {
-    Demand,        // a first call, a start-up or pinned unit, or eager mode: no mark
-    Speculative,   // 06: ahead of the unit's first call      -> " (speculative)"
-    TierUp,        // tiering: again at the tier-up level     -> " (tier-up)"
+    Demand,        ///< Any reason but the two below. Has no mark.
+    Speculative,   ///< Work begun ahead of the unit's first call. Marked "speculative".
+    TierUp,        ///< Tiering, which compiles hot code again at a higher level. Marked "tier-up".
 };
 
-// On a registered compile thread: the function whose unit it starts lowering
-// (a name that lives for the whole run, from 05's program index), or null when
-// the unit is done. `kind` says why the unit is being lowered: ahead of its
-// first call (06) or again for tiering (plans/eco-run-tiering.md); the report
-// marks both.
+/// Records `functionName` as the name of what the calling thread is working on,
+/// for the reason `kind`, or, if `functionName` is null, that the work is done.
+/// A report of a crash on this thread shows the first 200 bytes of the name,
+/// which need not be a function's.
+///
+/// The name is kept, not copied. It must stay valid until the next call on this
+/// thread or until `forgetCrashReporterThread`, and for ever if the thread is
+/// parked meanwhile. Does nothing on a thread not registered as `Compile`.
 void noteCrashReporterLowering(const char *functionName,
                                CrashLoweringKind kind = CrashLoweringKind::Demand);
 
-// On a registered compile thread that sub-plan 06 is about to park for ever
-// after an LLVM fatal error in a speculative or tier-up job (06 calls it, through the
-// `beforePark` argument eco-run passes to absorbSpeculativeFatal, once the
-// thread is certain to park): copies at most 159 bytes of `reason` into the
-// slot and marks it parked. Never undone (a parked thread never runs
-// threadEnding). Not async-signal-safe; never called from the crash handler.
+/// Records that the calling thread is about to be parked, that is, stopped for
+/// ever, because of the LLVM fatal error `reason`. If the process crashes later, the
+/// report lists the thread, with the reason and the name last given to
+/// `noteCrashReporterLowering`, if there is one.
+///
+/// Call it only when the thread is certain to be parked: nothing removes the
+/// record, not even `forgetCrashReporterThread`. `reason` is copied and cut to
+/// 159 bytes. The function takes no lock, but must not be called in a signal
+/// handler. Does nothing if `reason` is null or on a thread not registered as
+/// `Compile`.
 void noteCrashReporterParked(const char *reason);
 
 } // namespace eco::run

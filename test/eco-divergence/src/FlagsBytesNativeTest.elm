@@ -1,12 +1,11 @@
 module FlagsBytesNativeTest exposing (main)
 
-{-| `Bytes` in a program's flags type.
+{-| A program whose flags type holds `Bytes` compiles and starts natively. The host builds native
+flags as a value of the flags type, not as JSON text, so the compiler must not reject the type with
+BAD FLAGS.
 
-Native flags are a value of the flags type built by the host
-(plans/native-port-values.md, "Flags"), so they may hold `Bytes`; before, they
-were JSON text, and a native build rejected this program with BAD FLAGS. The
-harness gives no flags here (JSON text cannot carry `Bytes`), so a `Maybe` flags
-type starts with `Nothing`.
+The test harness writes flags as JSON, which cannot carry `Bytes`, so it gives none here, and the
+`Maybe` flags are `Nothing`. Flags that do hold `Bytes` are not tested by this program.
 
 -}
 

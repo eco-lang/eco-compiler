@@ -1,9 +1,12 @@
 module TemplatePapOrderTest exposing (main)
 
-{-| A partial application passed to a List template evaluates its bound arguments once, when the partial
-application is made, before any element is processed (plans/eco-span-06-eta-expand.md D1.4: the template
-projects them out of the closure; D7: a kernel's partial application let-binds them). Recorded from Elm on
-node.
+{-| A partial application passed to `List.map` evaluates its bound argument once, when the partial
+application is made, before any element is processed. eco compiles `List.map` to a loop that calls
+the function directly, and evaluating the bound argument inside that loop would break the rule.
+
+The bound arguments here log when they are evaluated: one is given to an Elm function and one to
+`String.startsWith`, a kernel function. The expected lines are what Elm gives on node. They check
+the two results and that each argument is logged, but not how often or in which order.
 
 -}
 
@@ -13,6 +16,8 @@ node.
 -- CHECK: kernelResult: [True,False]
 
 
+{-| Returns the sum. It is partially applied to a bound argument that logs.
+-}
 add : Int -> Int -> Int
 add a b =
     a + b

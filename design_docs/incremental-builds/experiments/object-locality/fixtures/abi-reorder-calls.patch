@@ -1,0 +1,11 @@
+--- a/src/Main.elm
++++ b/src/Main.elm
+@@ -15,7 +15,7 @@
+ report : () -> ()
+ report () =
+     let
+-        xs = UsersB.run 3 ++ UsersC.run 3
++        xs = UsersC.run 3 ++ UsersB.run 3
+         _ = Debug.log "e1" (xs, Lib.other1 4, Lib.other2 xs)
+     in
+     ()

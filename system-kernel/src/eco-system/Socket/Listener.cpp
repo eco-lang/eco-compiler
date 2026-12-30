@@ -16,11 +16,11 @@ namespace Eco::System {
 
 namespace {
 
-/// Returns the shared reactor.
+/// Returns the process's reactor, which is never destroyed.
 IoReactor& reactor() { return IoReactor::instance(); }
 
-/// Closes `fd` if it is not negative, and unlinks `path` if `ownsPath` is set and `path` is not empty. Does nothing on
-/// Windows.
+/// Closes `fd` if it is not negative, and unlinks `path` if `ownsPath` is set and `path` is not empty. Failures are
+/// ignored. Does nothing on Windows.
 void closeFdAndPath(int fd, bool ownsPath, const std::string& path) {
 #ifndef _WIN32
     if (fd >= 0) (void)::close(fd);
@@ -38,7 +38,8 @@ ListenerHandler::ListenerHandler(int fd, int64_t listenerId, uint64_t gen, bool 
       ownsPath_(ownsPath), factory_(std::move(factory)) {}
 
 ListenerHandler::~ListenerHandler() {
-    // Only reachable with an open fd if the listener was never registered.
+    // The fd is still open only if the listener was neither registered nor closed: the reactor keeps a registered one
+    // alive, and `closeNow` sets `fd_` to -1.
     if (fd_ >= 0 && key() == 0) closeFdAndPath(fd_, ownsPath_, unixPath_);
 }
 
@@ -70,7 +71,7 @@ void ListenerHandler::connClosed() {
 void ListenerHandler::updateInterest() {
     if (key() == 0 || closed_) return;
     int e = reactor().setInterest(key(), canAccept(), false);
-    if (e != 0 && !backoff_) {   // cannot watch the fd now: retry later
+    if (e != 0 && !backoff_) {   // `onTimer` tries again
         backoff_ = true;
         reactor().setTimer(key(), reactor().nowMs() + kBackoffMs);
     }
@@ -97,8 +98,8 @@ void ListenerHandler::acceptLoop() {
         if (cfd < 0) {
             if (err == EAGAIN || err == EWOULDBLOCK) return;
             if (err == ECONNABORTED || err == EINTR || err == EPROTO) continue;
-            // EMFILE, ENFILE, ENOBUFS, ENOMEM, or anything unexpected: pause rather than spin on a
-            // level-triggered fd that stays readable.
+            // EMFILE, ENFILE, ENOBUFS, ENOMEM, or anything unexpected: the fd may stay readable, so trying again at
+            // once could spin.
             backoff_ = true;
             reactor().setTimer(key(), reactor().nowMs() + kBackoffMs);
             return;
@@ -117,14 +118,14 @@ void ListenerHandler::acceptLoop() {
         handshaking_.push_back(Handshake{c, reserved});
         auto self = std::static_pointer_cast<ListenerHandler>(shared_from_this());
         if (protocolFactory_) {
-            // Counted as open until the fd closes; a failed handshake closes it too.
             ++open_;
-            std::weak_ptr<ListenerHandler> weak = self;
+            std::weak_ptr<ListenerHandler> weak = self;   // an open connection need not keep the listener alive
             c->addCloseHook([weak](Conn&) {
                 if (auto l = weak.lock()) l->connClosed();
             });
         }
         int64_t deadline = factory_ ? reactor().nowMs() + kHandshakeTimeoutMs : 0;
+        // A handshake that ends at once calls `established` from inside this call.
         c->beginServer(deadline, [self](Conn& conn, bool ok) { self->established(conn, ok); });
     }
 #endif
@@ -191,13 +192,13 @@ void ListenerHandler::closeNow(bool post) {
         std::vector<Handshake> hs;
         hs.swap(handshaking_);
         for (auto& h : hs) h.conn->abort(false);
-        if (key() != 0) reactor().remove(key());   // the reactor requires removal before the fd is closed
+        if (key() != 0) reactor().remove(key());   // before the fd is closed, as `IoHandler` requires
         closeFdAndPath(fd_, ownsPath_, unixPath_);
         fd_ = -1;
         ownsPath_ = false;
     }
     if (!post || protocolFactory_) return;
-    // Posted only after the fd is closed and the path unlinked, so the address is free when it arrives.
+    // Posted even if the listener was closed already, because each caller of `close` may be waiting for an event.
     SocketEvent ev;
     ev.kind = SocketEvent::Kind::ListenerClosed;
     ev.gen = gen_;

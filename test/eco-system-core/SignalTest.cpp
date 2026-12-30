@@ -1,21 +1,27 @@
-// SignalService unit tests of eco-system-core-test (system-kernel/src/eco-system/Core/SignalService.cpp),
-// next to the ones in EcoSystemCoreTest.cpp.
+// Three ways in which `SignalService` could mishandle a process signal without an ordinary use of it showing the fault:
+// a subscription that is never given back, a signal that goes to the wrong handler, and a program that takes a signal
+// the runtime keeps for itself. The basic behaviour of the service is tested in EcoSystemCoreTest.cpp.
 //
-// SIG-03: `SignalService::addListener` subscribed first and then `push_back`ed; a throwing
-//   `push_back` left `counts_` one too high, so the signal's previous disposition was never
-//   restored. Fixed: the room is reserved before subscribing. Child scenario "signal/add-listener-push-back-oom" fills `listeners_` to a power-of-two capacity,
-//   lowers RLIMIT_AS so that the next reallocation fails, and checks subscribers == listeners and
-//   that SIG_IGN comes back once every listener is removed. (A RLIMIT_AS window instead of a
-//   replacement global operator new, so this file defines no global symbol another file could
-//   collide with.)
-// SIG-04: `chainToPrevious` swapped the previous disposition in, raised, and swapped ours back; an
-//   instance of the signal that arrived in that window went to the old disposition, not to Eco.
-//   The in-process check makes the previous handler re-raise once (pending while it runs, so
-//   delivered on return): before the fix it ran twice and nothing was queued. Fixed: a previous
-//   handler is called directly with ours left installed, so the second instance is queued.
-// SIG-05: `subscribe` refuses a signal reserved with `eco_signal_reserve` (SYS_013): child scenario
-//   "signal/reserved-refused" reserves the sampler's signal and checks that no subscription, listener
-//   or handler results, and that other signals are still accepted.
+// These are the checks of the "signal" area of `eco-system-core-test`. A *subscription* installs the service's handler
+// for a signal, and giving back the last one normally restores the disposition the handler replaced. A *listener* is a
+// callback that holds one subscription. The listener used here does nothing.
+//
+// Two of the tests run their steps in a child scenario, a fresh process that prints one line of results for the
+// parent to check: one lowers its own address space limit, and the other makes a reservation that lasts for the life
+// of the process. The third runs in the test process.
+//
+// What the tests establish:
+//   * When `addListener` throws `std::bad_alloc` because its listener list cannot grow, no subscription is left
+//     behind: once every listener is removed, SIGUSR2 is ignored again, as it was at the start. The scenario reads
+//     /proc/self/statm, so the test fails where that file does not exist.
+//   * When `chainToPrevious` calls a previous handler that raises the same signal again, that handler runs once and
+//     the second instance reaches the service's queue. Removing the listener puts the previous handler back.
+//   * On Linux, a signal reserved with `eco_signal_reserve` is refused by `subscribe` and `addListener` and keeps its
+//     default action, while SIGUSR1 and an unreserved real-time signal can still be subscribed to. Elsewhere this
+//     test prints "skipped" and checks nothing.
+//
+// Among what is not tested: `addListener` when the pipe or the reader thread cannot be set up; and `chainToPrevious`
+// with a `SA_SIGINFO` or `SA_RESETHAND` handler or with the default action.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -46,23 +52,28 @@ using namespace Eco::System;
 
 namespace {
 
+/// Returns the handler now installed for `signo`, or `SIG_DFL` or `SIG_IGN`. If the action cannot be read, returns a
+/// null pointer.
 void (*currentHandler(int signo))(int) {
     struct sigaction sa {};
     ::sigaction(signo, nullptr, &sa);
     return sa.sa_handler;
 }
 
+/// Returns whether `needle` occurs in `hay`.
 bool contains(const std::string& hay, const std::string& needle) {
     return hay.find(needle) != std::string::npos;
 }
 
 // ---------------------------------------------------------------------------
-// SIG-03
+// Running out of memory in addListener
 // ---------------------------------------------------------------------------
 
+/// Does nothing. It is the listener the tests add.
 void noopListener(int, void*) {}
 
-// Pages of address space this process has mapped (/proc/self/statm, first field).
+/// Returns the size of this process's address space in pages, from the first field of /proc/self/statm, or -1 if it
+/// cannot be read.
 long mappedPages() {
     FILE* f = std::fopen("/proc/self/statm", "r");
     if (!f) return -1;
@@ -72,6 +83,13 @@ long mappedPages() {
     return pages;
 }
 
+/// Makes `addListener` run out of memory while its listener list grows, then removes every listener and prints what is
+/// left.
+///
+/// SIGUSR2 is ignored at the start. The printed line says whether `addListener` threw (`threw`), how many listeners
+/// were added under the memory limit first (`extra`), the subscriptions and listeners held after that, whether SIGUSR2
+/// is ignored again at the end (`restored`), and the subscriptions still held then (`left`). Returns 0 once that line
+/// is printed, whatever it says, and 1 if the scenario could not be set up.
 int scenarioAddListenerPushBackOom() {
     initCoreRuntime();
     auto& svc = SignalService::instance();
@@ -80,11 +98,11 @@ int scenarioAddListenerPushBackOom() {
     sigemptyset(&ign.sa_mask);
     ::sigaction(SIGUSR2, &ign, nullptr);
 
-    // 32768 listeners: libstdc++/libc++ grow by doubling from empty, so `listeners_` (the only
-    // ones in this fresh process) is now exactly full, and the next push_back reallocates 2 MiB.
+    // `addListener` doubles the list's capacity from 4, and this fresh process has no other listeners, so after this
+    // many the list is full. The next one needs room for 65536 records of 32 bytes, which is 2 MiB.
     constexpr size_t kFill = 32768;
     std::vector<SignalService::ListenerId> ids;
-    ids.reserve(kFill + 100000);   // no allocation of ours inside the window
+    ids.reserve(kFill + 100000);   // so that `push_back` below does not allocate under the limit
     for (size_t i = 0; i < kFill; ++i) {
         auto id = svc.addListener(SIGUSR2, &noopListener, nullptr);
         if (id == 0) {
@@ -94,7 +112,8 @@ int scenarioAddListenerPushBackOom() {
         ids.push_back(id);
     }
 
-    // Leave 512 KiB of address space: small allocations still succeed, the 2 MiB growth cannot.
+    // Leaves 512 KiB of address space to map, too little for a new 2 MiB block. The limit is on the process itself, so
+    // no replacement `operator new`, which would affect the whole test binary, is needed.
     struct rlimit saved {};
     if (::getrlimit(RLIMIT_AS, &saved) != 0) return 1;
     const long pages = mappedPages();
@@ -109,6 +128,7 @@ int scenarioAddListenerPushBackOom() {
         std::printf("SIG-03 precondition: setrlimit failed: %s\n", std::strerror(errno));
         return 1;
     }
+    // The first call is expected to throw. The others are for an allocator that still had room for that growth.
     bool threw = false;
     size_t extra = 0;
     for (size_t i = 0; i < 100000; ++i) {
@@ -126,7 +146,7 @@ int scenarioAddListenerPushBackOom() {
 
     const int subs = svc.subscribers(SIGUSR2);
     const int listeners = svc.listenerCount(SIGUSR2);
-    // Remove from the newest: each removal then erases the vector's last element.
+    // Newest first, so that each removal erases the last element and moves none.
     for (size_t i = ids.size(); i-- > 0;) svc.removeListener(ids[i]);
     const bool restored = currentHandler(SIGUSR2) == SIG_IGN;
     std::printf("SIG-03 threw=%d extra=%zu subscribers=%d listeners=%d restored=%d left=%d\n", threw ? 1 : 0,
@@ -135,6 +155,11 @@ int scenarioAddListenerPushBackOom() {
     return 0;
 }
 
+/// Checks that the out-of-memory scenario exits with 0, that `addListener` threw in it, and that SIGUSR2 was ignored
+/// again after the last listener was removed.
+///
+/// A subscription taken before the failed growth and not given back would keep the service's handler installed. The
+/// counts the scenario prints are not checked, only shown when a check fails.
 void testAddListenerPushBackOom() {
     std::printf("signal/add-listener-push-back-throw-leaks-no-subscription\n");
     auto r = ChildScenario::runChildScenario("signal/add-listener-push-back-oom", {}, 60000);
@@ -144,7 +169,7 @@ void testAddListenerPushBackOom() {
     CHECK_MSG(at != std::string::npos, "stdout: " + r.out);
     if (at == std::string::npos) return;
     std::string line = r.out.substr(at, r.out.find('\n', at) - at);
-    // Precondition: the push_back did throw inside addListener.
+    // Precondition: without the exception, the check below would say nothing about a failed `addListener`.
     CHECK_MSG(contains(line, "threw=1 "), line);
     if (!contains(line, "threw=1 ")) return;
     CHECK_MSG(contains(line, "restored=1"),
@@ -152,17 +177,28 @@ void testAddListenerPushBackOom() {
 }
 
 // ---------------------------------------------------------------------------
-// SIG-04
+// A second instance of a signal while the previous handler runs
 // ---------------------------------------------------------------------------
 
+/// How many times `prevHandlerReraise` has run since the test last set it to 0.
 std::atomic<int> g_reraiseHits{0};
-// The "previous" SIGUSR2 handler: on its first call it raises SIGUSR2 again. SIGUSR2 is blocked
-// while it runs, so the second instance stays pending and is delivered as soon as it returns,
-// while chainToPrevious still has this handler installed.
+/// Counts its calls, and on the first one raises SIGUSR2 again. This is the handler the service finds installed.
+///
+/// `chainToPrevious` calls it with SIGUSR2 blocked, so the second instance stays pending until the signal mask is
+/// restored after the call, and then goes to whichever handler is installed.
 extern "C" void prevHandlerReraise(int) {
     if (g_reraiseHits.fetch_add(1) == 0) ::raise(SIGUSR2);
 }
 
+/// Checks that a signal raised while `chainToPrevious` runs the previous handler goes to the service's queue: the
+/// previous handler runs once and something is queued 20 ms later. Also checks that removing the listener puts the
+/// previous handler back.
+///
+/// If the previous handler were installed again for the call, it would get the second instance too: it would run twice
+/// and nothing would be queued.
+///
+/// The number of queued signals is only shown in the message, not checked. SIGUSR2 has its default action afterwards,
+/// whatever it had before, unless the listener could not be added.
 void testChainToPreviousSecondInstance() {
     std::printf("signal/chain-to-previous-queues-a-signal-arriving-in-the-window\n");
     auto& svc = SignalService::instance();
@@ -179,13 +215,14 @@ void testChainToPreviousSecondInstance() {
     if (lid == 0) return;
 
     svc.chainToPrevious(SIGUSR2);
+    // `hasReady` does not read the pipe itself, so the service's reader thread needs time to queue the signal.
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const int hits = g_reraiseHits.load();
     const bool queued = svc.hasReady();
     int popped = 0;
     while (svc.tryPop(stray)) ++popped;
     svc.removeListener(lid);
-    CHECK(currentHandler(SIGUSR2) == &prevHandlerReraise);   // restored on removal
+    CHECK(currentHandler(SIGUSR2) == &prevHandlerReraise);
 
     struct sigaction dfl {};
     dfl.sa_handler = SIG_DFL;
@@ -199,10 +236,13 @@ void testChainToPreviousSecondInstance() {
 }
 
 // ---------------------------------------------------------------------------
-// A reserved signal is refused (SYS_013, SYS_003)
+// A reserved signal is refused
 // ---------------------------------------------------------------------------
 
-// In a child, because a reservation lasts for the life of the process.
+/// Reserves the sample signal, tries to subscribe and listen to it, then subscribes to two signals that are not
+/// reserved, and prints the results on one line. Returns 0 whatever they are.
+///
+/// This must run in a child, because a reservation lasts for the life of the process.
 int scenarioReservedRefused() {
     initCoreRuntime();
     auto& svc = SignalService::instance();
@@ -212,7 +252,7 @@ int scenarioReservedRefused() {
     const int subs = svc.subscribers(sig);
     const auto lid = svc.addListener(sig, &noopListener, nullptr);
     const bool stillDefault = currentHandler(sig) == SIG_DFL;
-    // An ordinary signal is still accepted, and one that is not reserved in the same range too.
+    // An ordinary signal, and a real-time one next to the reserved one.
     const bool usr1 = svc.subscribe(SIGUSR1);
     if (usr1) svc.unsubscribe(SIGUSR1);
     const bool other = svc.subscribe(sig - 1);
@@ -224,6 +264,9 @@ int scenarioReservedRefused() {
     return 0;
 }
 
+/// Checks the line the reserved-signal scenario prints: the reservation succeeded, `subscribe` and `addListener` both
+/// refused the signal, no subscription is counted, its action is still the default one, and the other two signals were
+/// accepted. On a platform other than Linux it prints that it is skipped.
 void testReservedRefused() {
     std::printf("signal/reserved-refused\n");
 #if defined(__linux__)

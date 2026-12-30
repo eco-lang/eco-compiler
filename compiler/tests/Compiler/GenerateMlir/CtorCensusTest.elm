@@ -1,21 +1,26 @@
 module Compiler.GenerateMlir.CtorCensusTest exposing (suite)
 
-{-| Tests for `Compiler.GenerateMlir.CtorCensus`, the constructor census of
-plans/constructor-representation-levels.md (unit M0): the level of a custom
-type from its constructors, the payload class of a constructor, and the table
-that gives each construction its census id.
+{-| Tests `Compiler.GenerateMlir.CtorCensus`, the table that lets a run count how
+often each kind of constructor is built. A wrong class or id would not change what a
+program computes, only make the counts misleading.
 
-The tests establish:
+  - "levels": a type with one constructor of one field has level 1; one constructor of
+    two fields, level 2; `Maybe`, level 3; and a constructor of two fields beside one
+    of none, level 4.
+  - "payload classes": the field of a level 1 constructor is `unboxed` for a Float and
+    `boxed` for a String. The field of `Just` is `adm` for a record and a String, and
+    `inadm` for an Int.
+  - "off gives no ids": with the census off, looking up a `Just` of a record gives
+    `Nothing`.
+  - "on: ids by shape, unknown shape is 0, one row per class": for a program with a `Maybe`
+    of a record and a `Maybe Int`, the two `Just`s have different ids, that of the
+    record is above 0, and a constructor the table does not have gets 0. The rendered
+    table has three rows for a `Just`: these two and the one for bytes decoder fusion,
+    which is always there.
 
-  - a type with one constructor of one field is level 1, one constructor of
-    several fields level 2, several constructors of at most one field level 3,
-    and anything else level 4;
-  - a level-1 field of type Int, Float or Char is `unboxed`, any other `boxed`;
-  - `Maybe` of a record is `adm`, of an `Int` is `inadm`, of a `String` is
-    `spare` (it is nullable with a spare null word, since `Just ""` is Empty);
-  - with the census off every lookup gives `Nothing`; with it on, two shapes
-    of the same constructor and field types share an id, an unknown shape gets
-    id 0, and the rendered table has one row per class.
+Among what is not tested: the `+kv` mark, the tagged labels, types other than `Maybe`
+that have its shape, instantiations that share a class, and
+`CtorCensus.idForBytesFusionJust`.
 
 -}
 
@@ -27,26 +32,36 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
+{-| Returns the constructor with the given name, tag and field types.
+-}
 shape : String -> Int -> List Mono.MonoType -> Mono.CtorShape
 shape name tag fields =
     { name = name, tag = tag, fieldTypes = fields }
 
 
+{-| The record type `{ x : Int }`.
+-}
 rec : Mono.MonoType
 rec =
     Mono.mRecord (Dict.fromList [ ( "x", Mono.MInt ) ])
 
 
+{-| Returns elm/core's `Maybe` of the given type.
+-}
 maybeOf : Mono.MonoType -> Mono.MonoType
 maybeOf t =
     Mono.mCustom ModuleName.maybe "Maybe" [ t ]
 
 
+{-| Returns the constructors of `Maybe` of the given type, `Just` first.
+-}
 maybeShapes : Mono.MonoType -> List Mono.CtorShape
 maybeShapes t =
     [ shape "Just" 0 [ t ], shape "Nothing" 1 [] ]
 
 
+{-| The tests of levels, payload classes and ids.
+-}
 suite : Test
 suite =
     describe "Compiler.GenerateMlir.CtorCensus"
@@ -61,16 +76,16 @@ suite =
         , test "payload classes" <|
             \_ ->
                 let
-                    cls t s =
-                        CtorCensus.payloadClass (\_ -> Nothing) t s (List.head s |> Maybe.withDefault (shape "" 0 []))
+                    cls s =
+                        CtorCensus.payloadClass s (List.head s |> Maybe.withDefault (shape "" 0 []))
                 in
-                [ CtorCensus.payloadClass (\_ -> Nothing) Mono.MUnit [ shape "W" 0 [ Mono.MFloat ] ] (shape "W" 0 [ Mono.MFloat ])
-                , CtorCensus.payloadClass (\_ -> Nothing) Mono.MUnit [ shape "W" 0 [ Mono.MString ] ] (shape "W" 0 [ Mono.MString ])
-                , cls (maybeOf rec) (maybeShapes rec)
-                , cls (maybeOf Mono.MInt) (maybeShapes Mono.MInt)
-                , cls (maybeOf Mono.MString) (maybeShapes Mono.MString)
+                [ CtorCensus.payloadClass [ shape "W" 0 [ Mono.MFloat ] ] (shape "W" 0 [ Mono.MFloat ])
+                , CtorCensus.payloadClass [ shape "W" 0 [ Mono.MString ] ] (shape "W" 0 [ Mono.MString ])
+                , cls (maybeShapes rec)
+                , cls (maybeShapes Mono.MInt)
+                , cls (maybeShapes Mono.MString)
                 ]
-                    |> Expect.equal [ "unboxed", "boxed", "adm", "inadm", "spare" ]
+                    |> Expect.equal [ "unboxed", "boxed", "adm", "inadm", "adm" ]
         , test "off gives no ids" <|
             \_ ->
                 CtorCensus.idForShape (CtorCensus.build False [] Mono.layoutMapEmpty Mono.layoutMapEmpty) "Just" [ rec ]

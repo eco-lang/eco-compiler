@@ -38,30 +38,21 @@ The tests establish:
     `eco_gc_alloc_region_fast`, which has neither kernel prefix. The expected
     rows are looked up in the table, so the test also checks that each of them
     exists.
-  - Test 6: `gcLeafEligibleFor` (of `FactsValidation`) is True for `( "Elm", "String", "length" )` and False
-    for `( "Elm", "List", "cons" )`, which is listed but allocates, and for
-    `( "Elm", "Platform", "sendToApp" )`, which is not listed; `droppableFor` is False
-    for `( "Elm", "Debug", "log" )` (values written out). For every row,
-    `gcLeafEligibleFor` and `droppableFor` of its key agree with
-    `gcLeafEligible` and `droppable` of its record, and all three key forms
-    (with `hoistableFor`) are False for the unlisted `( "Elm", "Platform", "sendToApp" )`.
-  - Test 7: the table has 108 rows and 108 distinct keys (57, plus the 18 audited
-    `VirtualDom` rows of plans/elm-html-native-kernel.md P8, plus eco/system's two `Bitmap` rows of
-    plans/seq-data-structures-performance.md A1, plus eco/system's `FNV.hash` row of
-    plans/seqdict-hash-once-per-function.md A2, plus its `FNV.hashed` and `FNV.value` rows of
-    plans/hashed-values-and-hash-consing.md H3, plus its 18 Dynamic rows of plans/dynamic.md, plus its two
-    `JsonAuto` rows of plans/json-value-native-representation.md, plus the six `Char` rows of
-    plans/native-perf-gaps-from-jvm-study.md P2.1, plus the two eco/kernel `Hash` rows of its P2.2).
-  - Test 8: the kernel prefix is part of the key (SD-16,
-    plans/kernel-table-prefix-keys.md). A row is found only under its own
-    kernel's prefix, by `lookup` and by `lookupSymbol` alike: `Utils.equal` and
-    `Utils.compare` only as `Elm`, `MVar.put` only as `Eco`.
+  - Test 6: `gcLeafEligibleFor` (of `FactsValidation`) is True for
+    `( "Elm", "String", "length" )` and False for `( "Elm", "List", "cons" )`, which is listed but
+    allocates; `droppableFor` is False for `( "Elm", "Debug", "log" )`. For every row,
+    `gcLeafEligibleFor` and `droppableFor` of its key agree with `gcLeafEligible` and `droppable` of
+    its record. These two and `hoistableFor` are False for `( "Elm", "Platform", "sendToApp" )`,
+    which is not listed.
+  - Test 7: the table has the number of rows written in the test, and as many distinct keys.
+  - Test 8: the kernel prefix is part of the key. `Utils.equal` is found by `lookup`, and
+    `Utils.compare` by `lookupSymbol`, as `Elm` and not as `Eco`; `MVar.put` is found by both as
+    `Eco` and not as `Elm`.
 
-Among what is not tested: `hoistableFor` on a listed key (`hoistable` is not
-exposed, so it cannot be compared with a record form), `costClass` and
-`devirtOf`; the `_Char` suffix in `lookupSymbol`; a key form answering True for
-`droppableFor`; the signatures the shim returns for `wave3BorrowAdditions`; and
-whether any row is true of the C++ kernel it describes.
+Among what is not tested: `hoistableFor` on a listed key (`hoistable` is not exposed, so it cannot
+be compared with a record form), `costClass` and `devirtOf`; the `_Char` and `_typed` endings in
+`lookupSymbol`; the signatures the shim returns for `wave3BorrowAdditions`; and whether any row is
+true of the C++ kernel it describes.
 
 -}
 
@@ -153,7 +144,7 @@ suite =
                     ]
                     ()
         , Test.test "7. the table has the expected size and no duplicate keys" <|
-            \_ -> Expect.equal ( 108, 108 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
+            \_ -> Expect.equal ( 109, 109 ) ( List.length KF.rows, List.length (uniqueKeys KF.rows) )
         , Test.test "8. the kernel prefix is part of the key (SD-16)" <|
             \_ ->
                 Expect.all
@@ -205,23 +196,11 @@ dedupeSorted xs =
             xs
 
 
-{-| The 28 kernel keys whose rows are expected to be gc-leaf, written out by
-hand rather than computed from the table.
+{-| The kernel keys whose rows are expected to be gc-leaf, written out by hand rather than
+computed from the table.
 
-It includes `( "Elm", "Basics", "not" )` and `( "Elm", "Basics", "round" )`. Their rows record
-that `not` returns one of the embedded `True` and `False` constants and that
-`round`'s only export takes and returns unboxed numbers, so neither allocates.
-The two `VirtualDom` URI filters return their argument or the embedded empty
-string, copying it only into C++ memory, so they do not allocate either, and nor does its JSON filter
-since a String is its own `Json.Value` (plans/json-value-native-representation.md).
-eco/system's two `Bitmap` kernels count bits of raw Ints, its `FNV.hash` walks its
-argument without allocating (plans/seqdict-hash-once-per-function.md A2), and its `FNV.value` reads a
-field of a `Hash.Hashed` (plans/hashed-values-and-hash-consing.md H3). Its Dynamic kernels
-`isSupported`, `typeIdOf`, `unsafeValue`, `typeKind` and `fieldIndex` read a Dynamic's slots or the
-type graph and allocate nothing on the Elm heap (plans/dynamic.md). The six `Char` kernels map one
-scalar to another through static tables (plans/native-perf-gaps-from-jvm-study.md P2.1). The two `Hash`
-kernels read a String in place, and `modBy`, `idiv` and `remainderBy` map two raw Ints to one (its P2.2).
-`String.startsWith` and `endsWith` are not here: a rope tested again is copied flat (its P8.1 C2).
+`String.startsWith` and `String.endsWith` are not among them although `String.contains` is: their
+rows say that they may allocate, because a rope can be copied flat.
 
 -}
 stampable : List ( String, String, String )
@@ -268,19 +247,14 @@ stampable =
 
 {-| The keys the borrow shim answers for beyond those in `legacyBorrowGolden`.
 
-Each of these rows carries a devirtualization registration, which lets a call
-site call the kernel directly rather than through a closure, and a filled-in
-`params` list. The shim answers for any row whose `params` is non-empty, so
-these kernels are among its answers. The two `Bitmap` rows and the `FNV.hash` row have no
-registration, but their `params` are filled in, so the shim answers for them too, as for every Dynamic row
-with a parameter (plans/dynamic.md), the six `Char` rows, the two `Hash` rows and
-the three Int division rows (`modBy`, `idiv`, `remainderBy`). Test 4 checks only that the shim answers
-for them; test 3 does not check their signatures.
+The shim answers for a row when its `params` is not empty. Test 4 checks that it answers for these
+kernels; no test checks the signatures it gives for them.
 
 -}
 wave3BorrowAdditions : List ( String, String, String )
 wave3BorrowAdditions =
-    [ ( "Eco", "Bitmap", "index" )
+    [ ( "Elm", "Bytes", "decodeNullable" )
+    , ( "Eco", "Bitmap", "index" )
     , ( "Eco", "Bitmap", "popCount32" )
     , ( "Eco", "Dynamic", "childAt" )
     , ( "Eco", "Dynamic", "children" )

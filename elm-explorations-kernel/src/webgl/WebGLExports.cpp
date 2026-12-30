@@ -1,28 +1,22 @@
 //===- WebGLExports.cpp - Elm.Kernel.WebGL (elm-explorations/webgl) ---------===//
 //
-// The native kernel of elm-explorations/webgl 1.1.3's `WebGL` module
-// (plans/eco-0.3.0-elm-explorations-08-webgl-kernel.md, decision D2 of the series).
+// Lets a program that uses elm-explorations/webgl link and run natively, where there is no GPU context and no DOM.
+// The kernels of the kernel module `Elm.Kernel.WebGL` are defined here, and none of them draws anything.
+// `ExplorationsKernelExports.h` states what each one returns.
 //
-// Nothing renders natively: there is no GPU context and no DOM. A WebGL program still compiles, links
-// and runs, and its values are ordinary heap values:
+// The package declares `Shader` and `Entity` as a constructor without fields, but the values built here have the fields
+// that `ExplorationsKernelExports.h` gives. Two of the places where this difference matters:
 //
-// - `shader` is the call monomorphization makes of a `[glsl| |]` literal (no Elm source names it): a
-//   ctor-0 Custom of the GLSL text and the Lists of attribute and uniform names (W1). The JS target
-//   keeps its own `{ src, attributes, uniforms }` object.
-// - `entity` is a ctor-0 Custom of its five arguments (settings, the two shaders, the mesh, the
-//   uniforms). No kernel reads a Shader or an Entity back in 0.3.0; `Shader` and `Entity` are
-//   kernel-owned and function-bearing in Visibility.elm, so no representation pass reshapes them, and the
-//   GC reads the field count from the header, not from their (field-less) Elm declarations.
-// - `toHtml` is an empty `canvas` element with the caller's facts, built by VirtualDom.node as any
-//   `Html.node "canvas" attrs []` is; the options and entities are not read. Html.Dom.htmlToString writes
-//   it as `<canvas ...></canvas>`. The package's JS kernel draws into a live canvas instead (or shows an
-//   "Enable WebGL" link without a context): design_docs/elm-divergence.md.
-// - The fifteen `enable*` kernels set GL state in the JS kernel, which alone calls
-//   `WebGL.Internal.enableOption` / `enableSetting`. Here each reads nothing and returns unit; they exist
-//   so that every kernel the package names links.
+// - The collector takes the number of fields from the object's header, not from the Elm type.
+// - The compiler module `Compiler.IR.Kernel.Visibility` names both types in `kernelOwned`, so the passes that change
+//   how custom types are represented leave them alone. It also names both in `functionBearingTypes`. An Entity can hold
+//   functions, because the type of its uniforms is a type variable.
+//
+// The package's JavaScript kernel, which the JavaScript output uses, differs: its `toHtml` draws the entities into a
+// live canvas, or shows an "Enable WebGL" link if it gets no WebGL context.
 //
 // The behaviour is that of WebGL.js (BSD-3-Clause, elm-explorations); the code is new. The JVM twin is
-// elm-explorations-kernel/jvm/src/eco/kernel/explorations/webgl/WebGL.java (JVM_KERN_002).
+// elm-explorations-kernel/jvm/src/eco/kernel/explorations/webgl/WebGL.java, whose results must match these.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,7 +36,7 @@ HPointer dec(HPtr h) { return Export::decode(h.toBits()); }
 /// Returns the kernel word for the heap handle `h`.
 HPtr enc(HPointer h) { return HPtr::fromBits(Export::encode(h)); }
 
-/// Returns unit, the result of every enable kernel.
+/// Returns the word for `()`, the result of every `enable*` kernel. Allocates nothing.
 HPtr unitResult() { return enc(alloc::unit()); }
 
 } // namespace
@@ -50,12 +44,13 @@ HPtr unitResult() { return enc(alloc::unit()); }
 extern "C" {
 
 HPtr Elm_Kernel_WebGL_shader(HPtr src, HPtr attributes, HPtr uniforms) {
-    // alloc::custom roots its boxed fields across the one allocation.
+    // No guard is needed: `alloc::custom` roots its boxed fields across the one allocation.
     return enc(alloc::custom(0, {alloc::boxed(dec(src)), alloc::boxed(dec(attributes)), alloc::boxed(dec(uniforms))}, 0));
 }
 
 HPtr Elm_Kernel_WebGL_entity(HPtr settings, HPtr vert, HPtr frag, HPtr mesh, HPtr uniforms) {
-    // Every field boxed, whatever the uniforms' type: the kernel's ABI passes it boxed (a type variable).
+    // `uniforms` can be stored as a heap word whatever its Elm type is: the kernel's Elm signature has a type
+    // variable there, so the argument never arrives as a raw Int, Float or Char.
     return enc(alloc::custom(0,
                              {alloc::boxed(dec(settings)), alloc::boxed(dec(vert)), alloc::boxed(dec(frag)),
                               alloc::boxed(dec(mesh)), alloc::boxed(dec(uniforms))},
@@ -65,7 +60,8 @@ HPtr Elm_Kernel_WebGL_entity(HPtr settings, HPtr vert, HPtr frag, HPtr mesh, HPt
 HPtr Elm_Kernel_WebGL_toHtml(HPtr options, HPtr factList, HPtr entities) {
     (void)options;
     (void)entities;
-    // The tag String's allocation is a GC point: the caller's facts are rooted across it.
+    // Allocating the tag String may run a collection, so the attributes are rooted across it. The tag itself needs no
+    // root, because nothing allocates between its creation and the call that takes it.
     HPointer facts = dec(factList);
     StackRootGuard guard(&facts);
     HPointer tag = alloc::allocStringFromUTF8("canvas");

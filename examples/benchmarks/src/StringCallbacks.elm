@@ -1,21 +1,31 @@
 module StringCallbacks exposing (bench)
 
-{-| `String.foldl`, `String.any`, `String.all`, `String.filter` and `String.map` with small
-functions over 2,000 short words (3 to 12 characters, about one word in eleven with a non-ASCII
-letter), `n` passes. Each call calls its function once per character, so the work is the
-kernel's per-call setup and its call of the function, not the text.
+{-| Times `String.foldl`, `String.any`, `String.all`, `String.filter` and `String.map`, each given a
+small function, on short Strings. A short String has few characters to work through, so the cost of
+starting the call is a larger share of the time than on a long one.
 
-Checked at every size against the same figures computed from the generator's `List Char`s,
-without any `String` function.
+The Strings are 2,000 words of 3 to 12 characters, about one in eleven of them with a non-ASCII
+letter. A pass runs the five functions over the words and reduces the results to five totals, the
+`Figures`. Each pass is checked against the same totals computed from the characters the words are
+made of, as `List Char`s and without any `String` function. The totals are sums and counts, so the
+check does not compare the filtered and mapped words themselves.
 
 -}
 
 
+{-| The number of words in a pass.
+-}
 wordCount : Int
 wordCount =
     2000
 
 
+{-| Returns character `j` of word `w`, both counted from 0.
+
+It is 'é' as the second character of a word whose number is a multiple of 11. Otherwise it is a digit
+where `w + j` is a multiple of 7, and a letter from 'a' to 'z' elsewhere.
+
+-}
 charAt : Int -> Int -> Char
 charAt w j =
     if modBy 11 w == 0 && j == 1 then
@@ -28,28 +38,40 @@ charAt w j =
         Char.fromCode (97 + modBy 26 (w * 7 + j * 13))
 
 
+{-| The characters of each word. Word `w` has `3 + w mod 10` of them.
+-}
 wordChars : List (List Char)
 wordChars =
     List.map (\w -> List.map (charAt w) (List.range 0 (2 + modBy 10 w))) (List.range 0 (wordCount - 1))
 
 
+{-| Returns whether `c` is a letter from 'a' to 'z' or lies outside ASCII. In these words that is every
+character but the digits.
+-}
 isLetter : Char -> Bool
 isLetter c =
     Char.isLower c || Char.toCode c > 127
 
 
-{-| The figures of one pass: code-point sum, words with a digit, all-letter words, characters
-other than 'a', and the code-point sum after 'e' becomes 'f'.
+{-| The totals of one pass over the words, one for each of the five `String` functions.
+
+`codes` is the sum of the code points, and `mapped` is that sum after `swapE`. `withDigit` and
+`allLetters` count words, and `notA` counts the characters other than 'a'.
+
 -}
 type alias Figures =
     { codes : Int, withDigit : Int, allLetters : Int, notA : Int, mapped : Int }
 
 
+{-| The totals of no words, which a pass starts from.
+-}
 zero : Figures
 zero =
     { codes = 0, withDigit = 0, allLetters = 0, notA = 0, mapped = 0 }
 
 
+{-| Returns 'f' for 'e', and any other character unchanged.
+-}
 swapE : Char -> Char
 swapE c =
     if c == 'e' then
@@ -59,6 +81,8 @@ swapE c =
         c
 
 
+{-| Returns 1 for `True` and 0 for `False`.
+-}
 countIf : Bool -> Int
 countIf b =
     if b then
@@ -68,6 +92,8 @@ countIf b =
         0
 
 
+{-| Returns the totals of `words`, computed with the five `String` functions.
+-}
 pass : List String -> Figures
 pass words =
     List.foldl
@@ -83,6 +109,8 @@ pass words =
         words
 
 
+{-| The totals a pass must give, computed from `wordChars` with `List` functions.
+-}
 expected : Figures
 expected =
     List.foldl
@@ -98,6 +126,9 @@ expected =
         wordChars
 
 
+{-| Makes `n` passes over the words and returns whether each gave the `expected` totals. The passes
+after a wrong one are skipped. With `n` below 1 there is no pass, and the result is `True`.
+-}
 bench : Int -> Bool
 bench n =
     let

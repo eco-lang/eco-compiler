@@ -1,10 +1,11 @@
 module StringIndexesTest exposing (main)
 
-{-| Checks that `String.indexes` returns every position where a substring occurs, without overlaps as in elm/core, and an empty list when it never does.
+{-| `String.indexes` returns every position where a substring occurs, without overlaps as in
+elm/core, and an empty list when it does not occur.
 
-`"he"` occurs in `"he says hello"` at positions 0 and 8; `"xyz"` does not occur
-in `"hello"`. `"aa"` occurs in `"aaaa"` at 0 and 2 only, and `"<"` is found at UTF-16
-unit positions in a String with a non-ASCII character.
+`"he"` occurs in `"he says hello"` at positions 0 and 8; `"xyz"` does not occur in `"hello"`.
+`"aa"` occurs in `"aaaa"` at 0 and 2 only, and `"<"` is found at UTF-16 unit positions in a String
+with a non-ASCII character.
 
 -}
 

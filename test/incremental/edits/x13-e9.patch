@@ -1,0 +1,11 @@
+--- a/Compiler/Core/Name.elm
++++ b/Compiler/Core/Name.elm
+@@ -144,7 +144,7 @@
+ -}
+ hasDot : Name -> Bool
+ hasDot =
+-    String.contains "."
++    \n -> String.contains "." n
+ 
+ 
+ {-| Splits a name at every `.`, so `Elm.Kernel.List` gives

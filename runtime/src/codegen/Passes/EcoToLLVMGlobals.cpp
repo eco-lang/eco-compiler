@@ -1,41 +1,42 @@
 //===- EcoToLLVMGlobals.cpp - Global variable lowering patterns -----------===//
 //
-// Lowers the module-level state of an Elm program to LLVM: its globals, its
-// type table, and the caches that let a constant or a string literal be read
-// with a load once its slot is set. The contracts are on the declarations in
-// `EcoToLLVMInternal.h`; this comment says how they are implemented.
+// Lowers the module-level state of an Elm program to LLVM: its globals, the description of its types, and the caches
+// that let a constant or a string literal be read without a call once its slot is set. The contracts are on the
+// declarations in `EcoToLLVMInternal.h`; this comment says how they are implemented.
 //
-// Every global this file makes to hold an Elm value is an internal i64,
-// initialised to 0. The word 0 means "unset": a heap pointer is a non-zero
-// address and every embedded constant has `ptr_ind` set, so no `!eco.value`
-// word is 0. Reads and writes convert between the i64 and
-// `ptr addrspace(1)` through `globalLoadI64ToValue` and
-// `globalStoreValueToI64` (REP_LLVM_002).
+// Each `eco.global` becomes an internal i64 global, initialised to 0. In a global that holds an `!eco.value` word, 0
+// means "unset": a heap pointer is a non-zero address and every embedded constant has `ptr_ind` set, so no such word is
+// 0. Such a word is converted to and from `ptr addrspace(1)` through `globalLoadI64ToValue` and
+// `globalStoreValueToI64`.
 //
-// `__eco_init_globals` registers every internal i64 global in the module as a
-// GC root, except two kinds of cache slot that register themselves or need no
-// root:
+// `__eco_init_globals` registers the module's internal i64 globals as GC roots, except three kinds of cache slot:
 //
-// - A CAF slot, `__eco_caf$<thunk>`, caches the value of a constant defined at
-//   top level (a CAF), compiled as a function of no arguments. The thunk
-//   stores into it what `eco_caf_promote` returns, and that runtime function
-//   roots the slot itself when the value stays in the collected heap.
-// - A string-literal slot, `__eco_strlit$<literal global>`, is written only by
-//   the runtime's `*_fill` functions, and only with a PermanentSpace word,
-//   which never moves and is never collected, so it needs no root.
+// - A CAF slot, `__eco_caf$<thunk>`, caches the value of a constant defined at top level (a CAF), which is compiled as
+//   a function of no arguments, its thunk. The thunk stores into it what `eco_caf_promote` returns, and that runtime
+//   function roots the slot itself when the value stays in the collected heap.
+// - A scalar CAF slot, `__eco_cafs$<thunk>`, does the same for an Int, Float or Char and holds its raw bits, so it must
+//   never be a root. 0 is a valid scalar, so a separate i8 global, `__eco_cafs_init$<thunk>`, says whether it is set.
+// - A string-literal slot, `__eco_strlit$<literal global>`, is written only by the runtime's `*_fill` functions, and
+//   only with a PermanentSpace word, which never moves and is never collected, so it needs no root.
 //
-// A rewritten call site reads a slot and makes the call only if it is 0. That
-// test is built as an `scf.if` rather than new blocks, because the functions it
-// is inserted into may still hold `scf` regions, which must stay single-block.
+// A rewritten call site tests the slot, or the flag of a scalar one, and makes the call only if the slot is unset. The
+// test is built as an `scf.if` rather than new blocks, because the functions it is inserted into may still hold `scf`
+// regions, which must stay single-block.
 //
-// The type table becomes `__eco_type_graph`, a 112-byte struct of seven
-// (pointer, count, padding) triples. Six of the arrays it points to hold no
-// pointers (types, fields, constructors, function argument type ids, type
-// metadata and its items) and
-// are emitted as little-endian byte blobs, in the layouts of `EcoTypeInfo`,
-// `EcoFieldInfo` and `EcoCtorInfo` (`allocator/TypeInfo.hpp`) and of u32. The
-// string array holds pointers and is built with `insertvalue`, as is the root
-// struct.
+// A module describes its types in at most one of two forms, and each has its own lowering here:
+//
+// - An `eco.type_table` becomes `__eco_type_graph`, a 112-byte struct of seven (pointer, count, padding) triples. Six
+//   of the arrays it points to hold no pointers (types, fields, constructors, function argument type ids, type
+//   metadata and its items) and are emitted as little-endian byte blobs, in the layouts of `allocator/TypeInfo.hpp`.
+//   The string array holds pointers and is built with `insertvalue`, as is the root struct.
+// - Each `eco.type_desc` becomes a global of its own, in the layout of `allocator/TypeDesc.hpp`. The comment above
+//   `lowerOneTypeDesc` gives the struct.
+//
+// `__eco_program_info` tells a host that embeds the program where to find these types and which of them is the type of
+// the host's flags. `createProgramInfo` makes it.
+//
+// This file writes the offsets, kinds and sizes of both layouts as numbers of its own. No compile-time check compares
+// them with the two headers, so they must be changed together.
 //
 //===----------------------------------------------------------------------===//
 
@@ -55,10 +56,8 @@ namespace {
 // eco.global -> LLVM global variable declaration
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that replaces `eco.global` with an internal i64 global of the
- * same name, initialised to 0, the unset word.
- */
+/// The pattern that replaces `eco.global` with an internal i64 global of the
+/// same name, initialised to 0.
 struct GlobalOpLowering : public OpConversionPattern<GlobalOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -86,10 +85,8 @@ struct GlobalOpLowering : public OpConversionPattern<GlobalOp> {
 // eco.load_global -> LLVM load from global address
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that replaces `eco.load_global` with an i64 load from the global,
- * converted to `ptr addrspace(1)` by `globalLoadI64ToValue`.
- */
+/// The pattern that replaces `eco.load_global` with an i64 load from the global,
+/// converted to `ptr addrspace(1)` by `globalLoadI64ToValue`.
 struct LoadGlobalOpLowering : public OpConversionPattern<LoadGlobalOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -116,10 +113,8 @@ struct LoadGlobalOpLowering : public OpConversionPattern<LoadGlobalOp> {
 // eco.store_global -> LLVM store to global address
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that replaces `eco.store_global` with a store of the value,
- * converted to i64 by `globalStoreValueToI64`, into the global.
- */
+/// The pattern that replaces `eco.store_global` with a store of the value,
+/// converted to i64 by `globalStoreValueToI64`, into the global.
 struct StoreGlobalOpLowering : public OpConversionPattern<StoreGlobalOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -145,15 +140,27 @@ struct StoreGlobalOpLowering : public OpConversionPattern<StoreGlobalOp> {
 // eco.type_table -> LLVM globals for type graph
 //===----------------------------------------------------------------------===//
 
-/**
- * The pattern that replaces `eco.type_table` with `__eco_type_graph` and the
- * private arrays it points to.
- *
- * If the module already has `__eco_type_graph`, the op is erased and nothing
- * is emitted. An absent or empty array becomes a null pointer and a count of
- * 0. An entry of the wrong shape becomes zero bytes, and an attribute that is
- * not an integer is written as 0.
- */
+/// The pattern that replaces `eco.type_table` with `__eco_type_graph` and the
+/// private arrays it points to.
+///
+/// If the module already has `__eco_type_graph`, the op is erased and nothing
+/// is emitted. An absent or empty array becomes a null pointer and a count of 0.
+///
+/// The op's verifier does not check its entries. The entries of `func_args` are
+/// integers, and those of `types`, `fields`, `ctors` and `type_meta` are
+/// arrays. Here an entry of the latter four that is not an array, or is too
+/// short for any entry of its table, becomes zero bytes, except that a metadata
+/// entry gets the name index 0xFFFFFFFF, "no name". A type entry too short only
+/// for its kind keeps its id and kind and has zero data. Where an integer is
+/// expected, any other attribute is written as 0. An entry of `strings` that is
+/// not a string is left out but still counted. The later strings then move down
+/// by one index, and the last pointers of the array are undefined.
+///
+/// `report_fatal_error` stops the compiler if a type has more than 65,535
+/// metadata items, or if, in a nullable type, the name index of the constructor
+/// without fields or the index of the null word does not fit the bits it is
+/// packed into. A negative name index of a metadata entry means "no name". Most
+/// other numbers are cut to the width of their field.
 struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -194,14 +201,12 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointToStart(module.getBody());
 
-        // The four pointer-free arrays are each one `[N x i8]` global with a
-        // byte-string initializer, not a chain of `insertvalue` ops: such a
-        // chain costs one op per field, and LLVM copies the aggregate again for
-        // each `insertvalue` when it folds the chain. The structs have no
-        // padding beyond their explicit pad fields, so the packed bytes are the
-        // array-of-structs layout. Alignment is set because an i8 array would
-        // otherwise be 1-aligned, and the runtime reads it through struct
-        // pointers.
+        // Each pointer-free array is one `[N x i8]` global with a byte-string
+        // initializer, not a chain of `insertvalue` ops, which would cost one op
+        // per field. The structs have no padding beyond their explicit pad
+        // fields, so the packed bytes are the array-of-structs layout. Alignment
+        // is set because an i8 array would otherwise be 1-aligned, and the
+        // runtime reads it through struct pointers.
         auto appendU32 = [](std::string &b, uint64_t v) {
             b.push_back(char(v & 0xFF));
             b.push_back(char((v >> 8) & 0xFF));
@@ -373,7 +378,7 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                 uint32_t typeId = static_cast<uint32_t>(intAt(typeArr, 0));
                 uint8_t kind = static_cast<uint8_t>(intAt(typeArr, 1));
 
-                // An unknown kind, or a known one with too few elements, leaves
+                // An unknown kind, or one whose entry is too short for it, leaves
                 // `data` zero.
                 char data[12] = {0};
                 auto putU16 = [&](size_t off, uint64_t v) {
@@ -407,8 +412,8 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                     }
                     break;
                 case 4: // Custom: first_ctor (u32) @0, ctor_count (u32) @4
-                case 7: // Wrapper (an erased wrapper, MONO_031): laid out as Custom
-                case 9: // Tagged (a tagged union, HEAP_086): laid out as Custom; a bare
+                case 7: // Wrapper (a type the compiler erased to its one field): laid out as Custom
+                case 9: // Tagged (words carry the constructor index): laid out as Custom; a bare
                         // constructor's field_count carries bit 31
                     if (typeArr.size() >= 4) {
                         putU32(0, intAt(typeArr, 2));
@@ -427,10 +432,11 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                         // EcoConstraintKind.
                     data[0] = char(intAt(typeArr, 2) & 0xFF);
                     break;
-                case 8: // Nullable (REP_CONSTANT_003): field_type_id (u32) @0,
+                case 8: // Nullable (the field constructor's value is its field): field_type_id (u32) @0,
                         // null_name (u32) @4 holding the name's string index in bits
                         // 0-19, the null word's null-cons flag in bit 20 and its index
-                        // in bits 21-30 (HEAP_085), value_name (u32) @8
+                        // in bits 21-30, and in bit 31 whether the nullary constructor is
+                        // declared first; value_name (u32) @8
                     if (typeArr.size() >= 7) {
                         int64_t nameIdx = intAt(typeArr, 3);
                         int64_t wordIdx = intAt(typeArr, 6);
@@ -443,7 +449,8 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
                         putU32(0, intAt(typeArr, 2));
                         putU32(4, static_cast<uint32_t>(nameIdx)
                                       | (intAt(typeArr, 5) ? (1u << 20) : 0u)
-                                      | (static_cast<uint32_t>(wordIdx) << 21));
+                                      | (static_cast<uint32_t>(wordIdx) << 21)
+                                      | (typeArr.size() >= 8 && intAt(typeArr, 7) ? (1u << 31) : 0u));
                         putU32(8, intAt(typeArr, 4));
                     }
                     break;
@@ -548,6 +555,31 @@ struct TypeTableOpLowering : public OpConversionPattern<TypeTableOp> {
     }
 };
 
+//===----------------------------------------------------------------------===//
+// eco.type_id -> load of the descriptor's runtime id
+//===----------------------------------------------------------------------===//
+
+/// The pattern that replaces `eco.type_id @K` with a 32-bit load of word 0 of
+/// the descriptor global `@K` (`EcoTypeDesc::runtime_id`), zero-extended to i64.
+///
+/// The id is not known at compile time: `registerTypeDescs` writes it at startup,
+/// and must have run before the load does.
+struct TypeIdOpLowering : public OpConversionPattern<TypeIdOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult
+    matchAndRewrite(TypeIdOp op, OpAdaptor adaptor,
+                    ConversionPatternRewriter &rewriter) const override {
+        auto loc = op.getLoc();
+        auto *ctx = rewriter.getContext();
+        auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+        Value addr = LLVM::AddressOfOp::create(rewriter, loc, ptrTy, op.getDesc());
+        Value id = LLVM::LoadOp::create(rewriter, loc, IntegerType::get(ctx, 32), addr, /*alignment=*/8);
+        rewriter.replaceOpWithNewOp<LLVM::ZExtOp>(op, op.getType(), id);
+        return success();
+    }
+};
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -563,6 +595,7 @@ void eco::detail::populateEcoGlobalPatterns(
     patterns.add<LoadGlobalOpLowering>(typeConverter, ctx);
     patterns.add<StoreGlobalOpLowering>(typeConverter, ctx);
     patterns.add<TypeTableOpLowering>(typeConverter, ctx);
+    patterns.add<TypeIdOpLowering>(typeConverter, ctx);
 }
 
 //===----------------------------------------------------------------------===//
@@ -576,9 +609,9 @@ void eco::detail::createGlobalRootInitFunction(
     // CAF slots are left out because `eco_caf_promote` roots a slot itself, at
     // its first evaluation, when the value stays in the collected heap; rooting
     // every slot up front would keep slots that are never evaluated in the
-    // root set. A scalar CAF's slot holds raw Int, Float or Char bits and is
-    // never a root (HEAP_035). String-literal slots hold only PermanentSpace words and need no
-    // root. Globals are top-level, so only the module body is scanned.
+    // root set. A scalar CAF's slot holds raw Int, Float or Char bits, which the
+    // collector would misread as a heap word. String-literal slots hold only
+    // PermanentSpace words and need no root.
     SmallVector<LLVM::GlobalOp> ecoGlobals;
     llvm::for_each(module.getOps<LLVM::GlobalOp>(), [&](LLVM::GlobalOp globalOp) {
         if (globalOp.getLinkage() == LLVM::Linkage::Internal &&
@@ -589,13 +622,19 @@ void eco::detail::createGlobalRootInitFunction(
             ecoGlobals.push_back(globalOp);
         }
     });
+    // Registered in name order, not module order, so this function does not
+    // change when the front end emits its globals in another order.
+    llvm::sort(ecoGlobals, [](LLVM::GlobalOp a, LLVM::GlobalOp b) {
+        return a.getSymName() < b.getSymName();
+    });
 
     LLVM::GlobalOp typeGraphGlobal = nullptr;
     if (auto sym = module.lookupSymbol<LLVM::GlobalOp>("__eco_type_graph")) {
         typeGraphGlobal = sym;
     }
+    LLVM::GlobalOp typeRootsGlobal = module.lookupSymbol<LLVM::GlobalOp>(kTypeRootsName);
 
-    if (ecoGlobals.empty() && !typeGraphGlobal)
+    if (ecoGlobals.empty() && !typeGraphGlobal && !typeRootsGlobal)
         return;
 
     auto *ctx = runtime.ctx;
@@ -620,6 +659,14 @@ void eco::detail::createGlobalRootInitFunction(
             loc, ptrTy, typeGraphGlobal.getSymName());
         LLVM::CallOp::create(builder, loc, regFunc, ValueRange{typeGraphAddr});
     }
+    if (typeRootsGlobal) {
+        // The count is loaded, not written here, so this function does not change when a type is added.
+        auto regFunc = runtime.getOrCreateRegisterTypeDescs(builder);
+        Value roots = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootsName);
+        Value countAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootCountName);
+        Value count = LLVM::LoadOp::create(builder, loc, IntegerType::get(ctx, 32), countAddr);
+        LLVM::CallOp::create(builder, loc, regFunc, ValueRange{roots, count});
+    }
 
     if (!ecoGlobals.empty()) {
         auto addRootFunc = runtime.getOrCreateGcAddRoot(builder);
@@ -633,13 +680,41 @@ void eco::detail::createGlobalRootInitFunction(
     LLVM::ReturnOp::create(builder, loc, ValueRange{});
 }
 
-void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
+void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType, StringRef flagsDesc) {
     auto *ctx = module.getContext();
     auto loc = module.getLoc();
     OpBuilder builder(ctx);
     builder.setInsertionPointToEnd(module.getBody());
     auto ptrTy = LLVM::LLVMPointerType::get(ctx);
     auto i32Ty = IntegerType::get(ctx, 32);
+    auto i32 = [&](int64_t v) -> Value {
+        return LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(static_cast<int32_t>(v)));
+    };
+
+    if (auto roots = module.lookupSymbol<LLVM::GlobalOp>(kTypeRootsName)) {
+        // The leading 2 is the form's version number. A reader tells the two forms apart by the first 32-bit word. In
+        // the other form, on a little-endian target, that is the low half of a pointer that is null or 8-aligned, and
+        // so is never 2.
+        auto rootsTy = dyn_cast<LLVM::LLVMArrayType>(roots.getGlobalType());
+        int64_t count = rootsTy ? static_cast<int64_t>(rootsTy.getNumElements()) : 0;
+        auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {i32Ty, i32Ty, ptrTy, ptrTy});
+        auto global = LLVM::GlobalOp::create(builder, loc, infoTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                             "__eco_program_info", Attribute());
+        global.setAlignment(8);
+        Block *init = builder.createBlock(&global.getInitializerRegion());
+        builder.setInsertionPointToStart(init);
+        Value info = LLVM::UndefOp::create(builder, loc, infoTy);
+        info = LLVM::InsertValueOp::create(builder, loc, info, i32(2), ArrayRef<int64_t>{0});
+        info = LLVM::InsertValueOp::create(builder, loc, info, i32(count), ArrayRef<int64_t>{1});
+        Value rootsAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, kTypeRootsName);
+        info = LLVM::InsertValueOp::create(builder, loc, info, rootsAddr, ArrayRef<int64_t>{2});
+        Value flags = flagsDesc.empty() ? Value(LLVM::ZeroOp::create(builder, loc, ptrTy))
+                                        : Value(LLVM::AddressOfOp::create(builder, loc, ptrTy, flagsDesc));
+        info = LLVM::InsertValueOp::create(builder, loc, info, flags, ArrayRef<int64_t>{3});
+        LLVM::ReturnOp::create(builder, loc, ValueRange{info});
+        return;
+    }
+
     auto infoTy = LLVM::LLVMStructType::getLiteral(ctx, {ptrTy, i32Ty, i32Ty});
     auto global = LLVM::GlobalOp::create(builder, loc, infoTy, /*isConstant=*/true, LLVM::Linkage::External,
                                          "__eco_program_info", Attribute());
@@ -652,17 +727,364 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
         graph = LLVM::ZeroOp::create(builder, loc, ptrTy);
     Value info = LLVM::UndefOp::create(builder, loc, infoTy);
     info = LLVM::InsertValueOp::create(builder, loc, info, graph, ArrayRef<int64_t>{0});
-    Value ft = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(static_cast<int32_t>(flagsType)));
-    info = LLVM::InsertValueOp::create(builder, loc, info, ft, ArrayRef<int64_t>{1});
-    Value zero = LLVM::ConstantOp::create(builder, loc, i32Ty, builder.getI32IntegerAttr(0));
-    info = LLVM::InsertValueOp::create(builder, loc, info, zero, ArrayRef<int64_t>{2});
+    info = LLVM::InsertValueOp::create(builder, loc, info, i32(flagsType), ArrayRef<int64_t>{1});
+    info = LLVM::InsertValueOp::create(builder, loc, info, i32(0), ArrayRef<int64_t>{2});
     LLVM::ReturnOp::create(builder, loc, ValueRange{info});
 }
 
 //===----------------------------------------------------------------------===//
-// CAF memoization guard (CGEN_068)
+// eco.type_desc -> one self-contained global per type
+//===----------------------------------------------------------------------===//
 //
-// The guarded thunk has this shape:
+// A descriptor global is one literal struct:
+//
+//   { header, [k x field], [m x ctor], [p x ptr], [q x i32], [b x i8] }
+//
+// where each array after the header is present only when non-empty, and
+//
+//   header = { i32 runtime_id, i8 kind, i8 builtin, i8 flags, i8 version, i64 key_a, i64 key_b, i64 shape,
+//              ptr name, i32 n, i32 n_items, ptr a, ptr b, ptr items }        (EcoTypeDesc, 72 bytes)
+//   field  = { ptr name, ptr type }                                            (EcoFieldDesc, 16 bytes)
+//   ctor   = { i32 tag, i32 field_count | bare << 31, ptr name, ptr fields }  (EcoCtorDesc, 24 bytes)
+//
+// With i64 and pointers of 8 bytes, aligned to 8, this is the C layout of `allocator/TypeDesc.hpp`, which also says
+// what `n`, `a`, `b` and `items` mean for each kind. `test/codegen/type_desc_graph_dump.mlir` lowers descriptors of
+// every kind and reads them back through the runtime.
+//
+// The ptr array holds a function's argument types, or a Nullable's two constructor names, followed for a type of the
+// custom family (Custom, Wrapper, Nullable, Tagged) by its type arguments. The i32 array holds a record's slots in
+// field-name order. The bytes are the names, NUL-terminated, each distinct name once. Pointers to names and to the
+// descriptor's own arrays are GEPs into the global itself, and a pointer to another type is the address of its global.
+// Where the array `a` would point to is empty (a record without fields, say), `n` is 0 and `a` is the descriptor's own
+// address.
+
+namespace {
+
+/// The `EcoTypeDesc::flags` bit that says the descriptor carries metadata, a copy of `Elm::kDescHasMeta`. The lowering
+/// always sets it.
+constexpr int64_t kDescHasMeta = 0x80;
+/// The layout version written into each descriptor, a copy of `Elm::kTypeDescVersion`, which registration requires.
+constexpr int64_t kTypeDescVersion = 1;
+
+/// Creates the global that `d` lowers to, at `builder`'s insertion point, which must be at module level. `d` itself
+/// stays in the module.
+///
+/// `d` must satisfy its verifier: most of the attributes its kind needs are read without a check. Fails, with an error
+/// on `d` and before creating anything, if the kind is unknown.
+LogicalResult lowerOneTypeDesc(TypeDescOp d, OpBuilder &builder) {
+    MLIRContext *ctx = builder.getContext();
+    Location loc = d.getLoc();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i8Ty = IntegerType::get(ctx, 8);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto i64Ty = IntegerType::get(ctx, 64);
+    auto headerTy = LLVM::LLVMStructType::getLiteral(
+        ctx, {i32Ty, i8Ty, i8Ty, i8Ty, i8Ty, i64Ty, i64Ty, i64Ty, ptrTy, i32Ty, i32Ty, ptrTy, ptrTy, ptrTy});
+    auto fieldTy = LLVM::LLVMStructType::getLiteral(ctx, {ptrTy, ptrTy});
+    auto ctorTy = LLVM::LLVMStructType::getLiteral(ctx, {i32Ty, i32Ty, ptrTy, ptrTy});
+
+    const int32_t kind = d.getKind();
+    auto symOf = [](Attribute a) { return cast<FlatSymbolRefAttr>(a).getValue(); };
+
+    // A pointer to be stored in the global, recorded before the global's type, and so the GEPs into it, are known.
+    struct PtrRef {
+        enum { Null, Name, Type, Self } what = Null;  // Nothing below makes a `Self`.
+        uint64_t name = 0;      // Name: offset in `bytes`
+        StringRef type;         // Type: a descriptor symbol
+        unsigned member = 0;    // Self: struct member and element index
+        uint64_t index = 0;
+    };
+    std::string bytes;
+    llvm::StringMap<uint64_t> nameAt;
+    auto name = [&](StringRef s) {
+        PtrRef r;
+        r.what = PtrRef::Name;
+        auto [it, added] = nameAt.try_emplace(s, bytes.size());
+        if (added) {
+            bytes.append(s.data(), s.size());
+            bytes.push_back('\0');
+        }
+        r.name = it->second;
+        return r;
+    };
+    auto type = [&](StringRef sym) {
+        PtrRef r;
+        r.what = PtrRef::Type;
+        r.type = sym;
+        return r;
+    };
+    struct Field { PtrRef name, type; };
+    struct Ctor { int64_t tag, count; PtrRef name; uint64_t firstField; uint64_t nFields; };
+    std::vector<Field> fields;
+    std::vector<Ctor> ctors;
+    std::vector<PtrRef> ptrs;
+    std::vector<int64_t> items;
+
+    int64_t n = 0;
+    PtrRef a, b, itemsRef, typeName;
+    enum { None, Fields, Ctors, Ptrs, Items } aIs = None, bIs = None, itemsIs = None;
+    uint64_t bIndex = 0, itemsIndex = 0;
+    int64_t nItems = 0;
+
+    auto addNamedFields = [&](ArrayAttr list) {
+        for (Attribute e : list) {
+            auto pair = cast<ArrayAttr>(e);
+            fields.push_back({name(cast<StringAttr>(pair[0]).getValue()), type(symOf(pair[1]))});
+        }
+    };
+    const bool customFamily = kind == 4 || kind == 7 || kind == 8 || kind == 9;
+    switch (kind) {
+    case 0: // Primitive
+        n = d.getPrim().value_or(0);
+        break;
+    case 6: // Polymorphic
+        n = d.getConstraint().value_or(0);
+        break;
+    case 1: // List
+        a = type(d.getElemAttr().getValue());
+        break;
+    case 2: { // Tuple
+        ArrayAttr elems = d.getElemsAttr();
+        for (Attribute e : elems)
+            fields.push_back({PtrRef(), type(symOf(e))});
+        n = static_cast<int64_t>(elems.size());
+        aIs = Fields;
+        break;
+    }
+    case 3: { // Record
+        addNamedFields(d.getFieldsAttr());
+        n = static_cast<int64_t>(d.getFieldsAttr().size());
+        aIs = Fields;
+        for (int32_t slot : d.getNameOrder().value_or(ArrayRef<int32_t>()))
+            items.push_back(slot);
+        nItems = static_cast<int64_t>(items.size());
+        if (nItems) itemsIs = Items;
+        break;
+    }
+    case 4:   // Custom
+    case 7:   // Wrapper
+    case 9: { // Tagged
+        ArrayAttr cs = d.getCtorsAttr();
+        for (Attribute c : cs) {
+            auto e = cast<ArrayAttr>(c);
+            auto fs = cast<ArrayAttr>(e[3]);
+            Ctor ctor;
+            ctor.tag = cast<IntegerAttr>(e[0]).getInt();
+            ctor.name = name(cast<StringAttr>(e[1]).getValue());
+            ctor.firstField = fields.size();
+            ctor.nFields = fs.size();
+            ctor.count = static_cast<int64_t>(fs.size()) | (cast<IntegerAttr>(e[2]).getInt() ? (int64_t(1) << 31) : 0);
+            addNamedFields(fs);
+            ctors.push_back(ctor);
+        }
+        n = static_cast<int64_t>(cs.size());
+        aIs = Ctors;
+        break;
+    }
+    case 8: { // Nullable
+        a = type(d.getFieldAttr().getValue());
+        n = d.getNullWord().value_or(0);
+        bIs = Ptrs;
+        bIndex = ptrs.size();
+        ptrs.push_back(name(d.getNullName().value_or("")));
+        ptrs.push_back(name(d.getValueName().value_or("")));
+        break;
+    }
+    case 5: { // Function
+        ArrayAttr args = d.getArgsAttr();
+        for (Attribute x : args)
+            ptrs.push_back(type(symOf(x)));
+        n = static_cast<int64_t>(args.size());
+        aIs = Ptrs;
+        b = type(d.getRetAttr().getValue());
+        break;
+    }
+    default:
+        return d.emitError("type descriptor lowering: unknown kind ") << kind;
+    }
+    if (customFamily) {
+        if (std::optional<StringRef> tn = d.getTypeName())
+            typeName = name(*tn);
+        if (ArrayAttr args = d.getTypeArgsAttr(); args && !args.empty()) {
+            itemsIs = Ptrs;
+            itemsIndex = ptrs.size();
+            for (Attribute x : args)
+                ptrs.push_back(type(symOf(x)));
+            nItems = static_cast<int64_t>(args.size());
+        }
+    }
+
+    SmallVector<Type> members{headerTy};
+    unsigned fieldsMember = 0, ctorsMember = 0, ptrsMember = 0, itemsMember = 0, bytesMember = 0;
+    if (!fields.empty()) {
+        fieldsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(fieldTy, fields.size()));
+    }
+    if (!ctors.empty()) {
+        ctorsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(ctorTy, ctors.size()));
+    }
+    if (!ptrs.empty()) {
+        ptrsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(ptrTy, ptrs.size()));
+    }
+    if (!items.empty()) {
+        itemsMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(i32Ty, items.size()));
+    }
+    if (!bytes.empty()) {
+        bytesMember = members.size();
+        members.push_back(LLVM::LLVMArrayType::get(i8Ty, bytes.size()));
+    }
+    auto descTy = LLVM::LLVMStructType::getLiteral(ctx, members);
+
+    StringRef self = d.getSymName();
+    auto global = LLVM::GlobalOp::create(builder, loc, descTy, /*isConstant=*/false, LLVM::Linkage::External, self,
+                                         Attribute());
+    global.setAlignment(8);
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(builder.createBlock(&global.getInitializerRegion()));
+
+    Value selfAddr = LLVM::AddressOfOp::create(builder, loc, ptrTy, self);
+    Value nullPtr = LLVM::ZeroOp::create(builder, loc, ptrTy);
+    auto gep = [&](unsigned member, uint64_t index) -> Value {
+        SmallVector<LLVM::GEPArg> idx{0, static_cast<int32_t>(member), static_cast<int32_t>(index)};
+        return LLVM::GEPOp::create(builder, loc, ptrTy, descTy, selfAddr, idx);
+    };
+    auto ptrValue = [&](const PtrRef &r) -> Value {
+        switch (r.what) {
+        case PtrRef::Null:
+            return nullPtr;
+        case PtrRef::Name:
+            return gep(bytesMember, r.name);
+        case PtrRef::Type:
+            return LLVM::AddressOfOp::create(builder, loc, ptrTy, r.type);
+        case PtrRef::Self:
+            return gep(r.member, r.index);
+        }
+        return nullPtr;
+    };
+    // Truncates `v` to the width of `t`: 0xFFFFFFFF in an i32, and a flags byte with bit 7 set, are outside the signed
+    // range.
+    auto cst = [&](Type t, int64_t v) -> Value {
+        llvm::APInt bits(t.getIntOrFloatBitWidth(), static_cast<uint64_t>(v), /*isSigned=*/false,
+                         /*implicitTrunc=*/true);
+        return LLVM::ConstantOp::create(builder, loc, t, builder.getIntegerAttr(t, bits));
+    };
+    auto arrayRef = [&](int which, uint64_t index) -> Value {
+        switch (which) {
+        case Fields: return gep(fieldsMember, index);
+        case Ctors: return gep(ctorsMember, index);
+        case Ptrs: return gep(ptrsMember, index);
+        case Items: return gep(itemsMember, index);
+        default: return Value();
+        }
+    };
+
+    ArrayRef<int64_t> key = d.getKey();
+    Value v = LLVM::UndefOp::create(builder, loc, descTy);
+    auto put = [&](Value x, ArrayRef<int64_t> pos) { v = LLVM::InsertValueOp::create(builder, loc, v, x, pos); };
+    put(cst(i32Ty, static_cast<int64_t>(0xFFFFFFFFu)), {0, 0});
+    put(cst(i8Ty, kind), {0, 1});
+    put(cst(i8Ty, d.getBuiltin()), {0, 2});
+    put(cst(i8Ty, (d.getFlags() & 0x7F) | kDescHasMeta), {0, 3});
+    put(cst(i8Ty, kTypeDescVersion), {0, 4});
+    put(cst(i64Ty, key.size() > 0 ? key[0] : 0), {0, 5});
+    put(cst(i64Ty, key.size() > 1 ? key[1] : 0), {0, 6});
+    put(cst(i64Ty, d.getShape()), {0, 7});
+    put(ptrValue(typeName), {0, 8});
+    put(cst(i32Ty, n), {0, 9});
+    put(cst(i32Ty, nItems), {0, 10});
+    put(aIs != None ? arrayRef(aIs, 0) : ptrValue(a), {0, 11});
+    put(bIs != None ? arrayRef(bIs, bIndex) : ptrValue(b), {0, 12});
+    put(itemsIs != None ? arrayRef(itemsIs, itemsIndex) : nullPtr, {0, 13});
+
+    for (size_t i = 0; i < fields.size(); ++i) {
+        put(ptrValue(fields[i].name), {fieldsMember, static_cast<int64_t>(i), 0});
+        put(ptrValue(fields[i].type), {fieldsMember, static_cast<int64_t>(i), 1});
+    }
+    for (size_t i = 0; i < ctors.size(); ++i) {
+        const Ctor &c = ctors[i];
+        put(cst(i32Ty, c.tag), {ctorsMember, static_cast<int64_t>(i), 0});
+        put(cst(i32Ty, c.count), {ctorsMember, static_cast<int64_t>(i), 1});
+        put(ptrValue(c.name), {ctorsMember, static_cast<int64_t>(i), 2});
+        put(c.nFields ? gep(fieldsMember, c.firstField) : nullPtr, {ctorsMember, static_cast<int64_t>(i), 3});
+    }
+    for (size_t i = 0; i < ptrs.size(); ++i)
+        put(ptrValue(ptrs[i]), {ptrsMember, static_cast<int64_t>(i)});
+    for (size_t i = 0; i < items.size(); ++i)
+        put(cst(i32Ty, items[i]), {itemsMember, static_cast<int64_t>(i)});
+    if (!bytes.empty()) {
+        auto bytesTy = LLVM::LLVMArrayType::get(i8Ty, bytes.size());
+        Value str = LLVM::ConstantOp::create(builder, loc, bytesTy, builder.getStringAttr(bytes));
+        put(str, {bytesMember});
+    }
+    LLVM::ReturnOp::create(builder, loc, ValueRange{v});
+    return success();
+}
+
+} // namespace
+
+void eco::detail::createTypeRoots(OpBuilder &builder, Location loc, ArrayRef<std::string> names) {
+    MLIRContext *ctx = builder.getContext();
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i32Ty = IntegerType::get(ctx, 32);
+    auto rootsTy = LLVM::LLVMArrayType::get(ptrTy, names.size());
+    auto roots = LLVM::GlobalOp::create(builder, loc, rootsTy, /*isConstant=*/true, LLVM::Linkage::External,
+                                        kTypeRootsName, Attribute());
+    roots.setAlignment(8);
+    {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(builder.createBlock(&roots.getInitializerRegion()));
+        Value arr = LLVM::UndefOp::create(builder, loc, rootsTy);
+        for (size_t i = 0; i < names.size(); ++i) {
+            Value addr = LLVM::AddressOfOp::create(builder, loc, ptrTy, names[i]);
+            arr = LLVM::InsertValueOp::create(builder, loc, arr, addr, ArrayRef<int64_t>{static_cast<int64_t>(i)});
+        }
+        LLVM::ReturnOp::create(builder, loc, ValueRange{arr});
+    }
+    LLVM::GlobalOp::create(builder, loc, i32Ty, /*isConstant=*/true, LLVM::Linkage::External, kTypeRootCountName,
+                           builder.getI32IntegerAttr(static_cast<int32_t>(names.size())));
+}
+
+LogicalResult eco::detail::lowerTypeDescs(ModuleOp module, eco::PartProducts *part) {
+    SmallVector<TypeDescOp> descs(module.getOps<TypeDescOp>());
+    if (descs.empty())
+        return success();
+    for (TypeTableOp t : module.getOps<TypeTableOp>())
+        return t.emitError("type descriptor lowering: the module holds both eco.type_table and eco.type_desc ops "
+                           "(CGEN_035)");
+    MLIRContext *ctx = module.getContext();
+    auto keyOf = [](TypeDescOp d) {
+        ArrayRef<int64_t> k = d.getKey();
+        return std::make_pair(k.size() > 0 ? uint64_t(k[0]) : 0, k.size() > 1 ? uint64_t(k[1]) : 0);
+    };
+    llvm::stable_sort(descs, [&](TypeDescOp a, TypeDescOp b) { return keyOf(a) < keyOf(b); });
+
+    // The globals go in key order before the module's first descriptor, followed by the roots and their count. The
+    // descriptors are erased last, because the first of them marks the insertion point.
+    TypeDescOp firstInModule = *module.getOps<TypeDescOp>().begin();
+    OpBuilder builder(ctx);
+    builder.setInsertionPoint(firstInModule);
+    SmallVector<std::string> names;
+    for (TypeDescOp d : descs) {
+        names.push_back(d.getSymName().str());
+        if (part)
+            part->typeDescs.push_back({keyOf(d), names.back()});
+        if (failed(lowerOneTypeDesc(d, builder)))
+            return failure();
+    }
+    if (!part)
+        createTypeRoots(builder, descs.front().getLoc(), names);
+    for (TypeDescOp d : descs)
+        d.erase();
+    return success();
+}
+
+//===----------------------------------------------------------------------===//
+// CAF memoization guard
+//
+// The guarded thunk of a CAF whose value is a `ptr addrspace(1)` has this shape:
 //
 //   entry:  %bits = load i64 from @__eco_caf$<name>
 //           cond_br (%bits != 0), ^hit, ^body
@@ -678,7 +1100,7 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
 //===----------------------------------------------------------------------===//
 
 //===----------------------------------------------------------------------===//
-// Scalar CAFs (CGEN_068, HEAP_035)
+// Scalar CAFs
 //
 // A thunk returning i64, f64 or i32 keeps its value's bits in the i64 global
 // `__eco_cafs$<name>` (the lowered eco.global) and whether it has one in the
@@ -686,16 +1108,19 @@ void eco::detail::createProgramInfo(ModuleOp module, uint32_t flagsType) {
 //
 //   entry:  %set = load i8 from @__eco_cafs_init$<name>
 //           cond_br (%set != 0), ^hit, ^body
-//   ^hit:   return fromSlotBits(load i64 from @__eco_cafs$<name>)
+//   ^hit:   return fromScalarSlotBits(load i64 from @__eco_cafs$<name>)
 //   ^body:  <original body>, where every `llvm.return %r` becomes
-//           store toSlotBits(%r), @__eco_cafs$<name>
+//           store toScalarSlotBits(%r), @__eco_cafs$<name>
 //           store 1 : i8, @__eco_cafs_init$<name>
 //           return %r
 //
 // No GC pointer is involved, so there is no barrier, no promotion and no root.
 //===----------------------------------------------------------------------===//
 
+/// The start of the name of a scalar CAF's value slot; the thunk's symbol follows. The front end gives the `eco.global`
+/// of such a slot its name, so it must use the same prefix.
 static constexpr llvm::StringLiteral kScalarCafSlotPrefix = "__eco_cafs$";
+/// The start of the name of the flag that says whether a scalar CAF's slot is set; the thunk's symbol follows.
 static constexpr llvm::StringLiteral kScalarCafFlagPrefix = "__eco_cafs_init$";
 
 bool eco::detail::isScalarCafType(Type t) {
@@ -709,8 +1134,8 @@ bool eco::detail::isScalarCafGlobalName(llvm::StringRef name) {
            name.starts_with(kScalarCafFlagPrefix);
 }
 
-// The i64 that `v`, of a type `isScalarCafType` accepts, is kept as in its
-// slot: the value itself, its bits (f64), or its zero extension (i32).
+/// Emits the conversion of `v`, whose type `isScalarCafType` must accept, to the i64 its slot keeps, and returns that:
+/// `v` itself (Int), its bits (Float) or its zero extension (Char).
 static Value toScalarSlotBits(OpBuilder &b, Location loc, Value v) {
     auto i64Ty = b.getI64Type();
     Type t = v.getType();
@@ -721,8 +1146,8 @@ static Value toScalarSlotBits(OpBuilder &b, Location loc, Value v) {
     return LLVM::ZExtOp::create(b, loc, i64Ty, v);
 }
 
-// The value of type `t` whose slot bits are `bits`: the inverse of
-// `toScalarSlotBits`.
+/// Emits the conversion of the slot bits `bits` back to the type `t`, and returns the value: the inverse of
+/// `toScalarSlotBits`.
 static Value fromScalarSlotBits(OpBuilder &b, Location loc, Value bits, Type t) {
     if (t == bits.getType())
         return bits;
@@ -756,6 +1181,8 @@ void eco::detail::materializeScalarCafFlags(
     }
 }
 
+/// Gives `func`, a scalar CAF, its memoization guard, as `installCafMemoGuard` describes, and returns success. `func`
+/// must have a body, take no arguments and return a type `isScalarCafType` accepts.
 static LogicalResult installScalarCafMemoGuard(LLVM::LLVMFuncOp func) {
     auto *ctx = func.getContext();
     auto loc = func.getLoc();
@@ -773,7 +1200,7 @@ static LogicalResult installScalarCafMemoGuard(LLVM::LLVMFuncOp func) {
     OpBuilder builder(ctx);
 
     // The existing returns are rewritten before the hit block is made, so its
-    // return is not. The value is stored before the flag is set.
+    // return is not.
     SmallVector<LLVM::ReturnOp> rets;
     body.walk([&](LLVM::ReturnOp r) { rets.push_back(r); });
     for (LLVM::ReturnOp r : rets) {
@@ -856,7 +1283,8 @@ LogicalResult eco::detail::installCafMemoGuard(LLVM::LLVMFuncOp func,
 
     // The existing returns are rewritten before the hit block is made, so its
     // return is not. Each returns what `eco_caf_promote` returned, which may
-    // be a copy in PermanentSpace, so the first caller shares the cached value.
+    // be a copy in PermanentSpace, so the call that computes the value returns
+    // the same object as later calls.
     SmallVector<LLVM::ReturnOp> rets;
     body.walk([&](LLVM::ReturnOp r) { rets.push_back(r); });
     for (LLVM::ReturnOp r : rets) {
@@ -905,8 +1333,10 @@ LogicalResult eco::detail::installCafMemoGuard(LLVM::LLVMFuncOp func,
 //     scf.yield llvm.call @thunk()   // the guarded thunk fills the slot
 //   }
 //
-// so a call that hits the cache makes no call, and has no statepoint. The
-// load and test carry no GC pointer, and `%v` is an ordinary `ptr<1>` value.
+// so a use that hits the cache does not call the thunk, and has no statepoint.
+// `%bits` may be the address of an object in the collected heap, held as an i64
+// that RS4GC does not track, so nothing that can collect may come between the
+// load and the conversion. `%v` is an ordinary `ptr<1>` value.
 //
 // A call of a scalar CAF tests the callee's `__eco_cafs_init$` flag instead,
 // and its hit arm yields the `__eco_cafs$` slot's bits converted back to the
@@ -1002,30 +1432,31 @@ void eco::detail::rewriteCafCallSitesFast(
 //===----------------------------------------------------------------------===//
 // String-literal interning cache
 //
-// Each evaluation of a string literal is a call such as
+// Evaluating a non-empty string literal, or a non-empty text of a string case,
+// is a call such as
 //
-//   %s = llvm.call @eco_alloc_string_literal_utf8(@__eco_str_N, len)
+//   %s = llvm.call @eco_alloc_string_literal_utf8(@__eco_str_<h>, len)
 //
 // which is not gc-leaf, because it may allocate, so RS4GC makes it a
 // statepoint. The cache gives each literal global an i64 slot and tests it, as
 // the CAF fast path does:
 //
-//   %bits  = llvm.load @__eco_strlit$__eco_str_N
+//   %bits  = llvm.load @__eco_strlit$__eco_str_<h>
 //   %isset = llvm.icmp ne %bits, 0
 //   scf.if %isset -> ptr<1> {
-//     scf.yield __eco_slot_to_hptr(%bits)            // no call, no statepoint
+//     scf.yield globalLoadI64ToValue(%bits)          // no runtime call, no statepoint
 //   } else {
 //     scf.yield llvm.call @eco_string_literal_utf8_fill(
-//                   @__eco_str_N, len, @__eco_strlit$__eco_str_N)
+//                   @__eco_str_<h>, len, @__eco_strlit$__eco_str_<h>)
 //   }
 //
-// The `*_fill` functions store into the slot only a value in PermanentSpace
-// (HEAP_036); a literal that is not there leaves its slot 0, and every
-// evaluation of it then takes the call.
+// The `*_fill` functions store into the slot only a value in PermanentSpace,
+// because nothing roots the slot; a literal that is not there leaves its slot 0,
+// and every evaluation of it then takes the call.
 //===----------------------------------------------------------------------===//
 
-// Returns whether the string-literal cache is on: true unless
-// `ECO_STRLIT_CACHE` is exactly `0`. The variable is read once per process.
+/// Returns whether the string-literal cache is on: true unless
+/// `ECO_STRLIT_CACHE` is exactly `0`. The variable is read once per process.
 static bool strLitCacheEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_STRLIT_CACHE");
@@ -1034,8 +1465,8 @@ static bool strLitCacheEnabled() {
     return on;
 }
 
-// Returns whether `callee` names one of the two runtime functions that
-// allocate a string literal.
+/// Returns whether `callee` names one of the two runtime functions that
+/// return the String of a literal without filling a cache slot.
 static bool isStringLiteralAllocCallee(llvm::StringRef callee) {
     return callee == "eco_alloc_string_literal_utf8" ||
            callee == "eco_alloc_string_literal";
@@ -1084,8 +1515,9 @@ void eco::detail::materializeStringLiteralSlots(ModuleOp module,
                                        builder.getI64IntegerAttr(0));
     }
 
-    // Declared here rather than with the other runtime declarations, so that
-    // a module compiled with the cache off has no declaration of them.
+    // Declared here because `rewriteStringLiteralCallSitesFast`, which adds the
+    // calls to them, may run on several functions in parallel and so must not add
+    // to the module.
     for (const char *name :
          {"eco_string_literal_fill", "eco_string_literal_utf8_fill"}) {
         if (module.lookupSymbol<LLVM::LLVMFuncOp>(name))

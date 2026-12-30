@@ -1,8 +1,8 @@
 module SleepRun exposing (main)
 
-{-| Sleeps 30 seconds, then logs `woke` (plans/eco-run-jit-15-tooling-and-release.md, Step 8).
-The sleep is a scheduler timer, so the process is idle and alive while the crash-report tests
-send it a signal or stop it in a debugger.
+{-| A program that sleeps for 30 seconds and then logs `woke`. The crash-report tests of
+test/eco-run/run-eco-run-tests.sh need a process that is alive and idle while they send it a signal
+or stop it in a debugger.
 -}
 
 import Process

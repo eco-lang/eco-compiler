@@ -1,35 +1,42 @@
 //===- EcoToLLVMValueAgg.cpp - Value-aggregate lowering patterns ----------===//
 //
-// Lowers value aggregates, the tuples, records, custom values, cons cells and
-// closure environments that live in SSA registers instead of on the heap, to
-// the LLVM dialect.
+// The native lowering can keep a tuple, record, custom value, cons cell or closure environment in SSA registers
+// instead of on the heap. Such a value is a *value aggregate*. This file lowers the operations that build value
+// aggregates and that move them to and from the heap.
 //
-// A value aggregate has an eco aggregate type (`!eco.tuple2`, a record, custom,
-// cons or `!eco.closure_env` type), which the type converter turns into an LLVM
-// struct. Building one (`eco.make.*`) is a chain of `insertvalue`s and reading
-// a closure environment slot (`eco.project.closure` on an environment) is one
-// `extractvalue`; neither touches the heap.
+// A value aggregate has an eco aggregate type, such as `!eco.tuple2` or `!eco.closure_env`, which the type
+// converter turns into an LLVM struct with one element per field. Building one (`eco.make.*`, other than
+// `eco.make.closure`) is a chain of `insertvalue`s, and reading a slot of a closure environment
+// (`eco.project.closure`) is one `extractvalue`. The projections from the other value aggregates are lowered in
+// EcoToLLVMHeap.cpp, and `eco.project.closure` on a heap closure in EcoToLLVMClosures.cpp.
 //
-// Three operations move values between SSA and the heap, and they are most of
-// this file:
+// Most of this file is the three operations that touch the heap:
 //
-// - `eco.to_heap` allocates the heap object with the same layout the matching
-//   `eco.construct.*` lowering produces, and stores the fields into it.
-// - `eco.from_heap` loads each field of a heap object and builds the struct.
-// - `eco.make.closure` allocates a Closure whose captures come from a closure
-//   environment.
+// - `eco.to_heap` allocates a heap object and stores the fields of a value aggregate into it.
+// - `eco.from_heap` loads the fields of a heap object into a value aggregate.
+// - `eco.make.closure` allocates a Closure and stores the captures of a closure environment into it.
 //
-// Two facts shape these. First, an allocation may collect and move every
-// nursery object, so `eco.to_heap` extracts every field from the struct before
-// the allocation. Second, slot kinds (2 bits per field: 0 boxed, 1 Int, 2 Float,
-// 3 Char; see `slotKindOf`) are derived from the SSA element types, not read
-// from an attribute, except that a cons cell's head kind comes first from the
-// op's `head_kind`.
+// Two facts shape them. The first is that an allocation may run a collection, which can move heap objects.
+// RS4GC, the LLVM pass that makes generated code pick up the new addresses, updates a pointer held as a value
+// of its own but not one inside a struct. `eco.to_heap` therefore takes every field out of the struct before it
+// allocates. `eco.make.closure` takes the captures out afterwards and relies on a later step:
+// `EcoPtrIntVerify.h` describes a fold, run before RS4GC, that replaces an `extractvalue` by the value that was
+// put into the struct. The fold can do so only where the environment is built in the same function and does not
+// pass through a block argument. Elsewhere a boxed capture would be left with its old address, so the
+// `eco-to-llvm` pass rejects an environment with a boxed capture that is a function argument or result, a block
+// argument, or a result of an op with regions.
 //
-// Each allocation has two forms. When `inlineAllocEnabled()` holds (and, for a
-// record, custom or closure, the object is at most 4096 bytes), the object is
-// bump-allocated inline with its header as a constant. Otherwise an
-// `eco_alloc_*` function is called.
+// The second is that a heap object records the kinds of its slots: 0 for a boxed value, 1 for a raw Int, 2 for a raw
+// Float, 3 for a raw Char. The tail of a cons cell is the exception: it is always boxed, and no kind is recorded for
+// it. The kind of a stored field comes from its type before conversion (`slotKindOf`), not from an attribute, except
+// that for a cons cell's head the op's `head_kind` is used if it is not 0. A closure also records a kind for each
+// parameter not yet supplied, always 0, and the kind of its result, which is an attribute.
+//
+// An object is allocated in one of two ways. When `inlineAllocEnabled()` holds and the object is at most 4096
+// bytes, the allocation is inline, the header is a constant, and the fields are stored directly. Otherwise an
+// `eco_alloc_*` function is called. After such a call the fields of a tuple, record or custom value are stored
+// directly when `inlineDerefExtEnabled()` holds and by calls of `eco_store_*` functions when it does not. A cons
+// cell's are then always stored by calls, and a closure's captures always directly.
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,8 +54,8 @@ namespace {
 // Helpers
 //===----------------------------------------------------------------------===//
 
-// Builds a value of the LLVM struct type `structTy` whose field i is
-// `elements[i]`.
+/// Emits the `insertvalue`s that build a value of the LLVM struct type `structTy` whose field i is `elements[i]`, and
+/// returns that value. A field past the end of `elements` is left undefined.
 static Value buildStruct(ConversionPatternRewriter &rewriter, Location loc,
                          Type structTy, ValueRange elements) {
     Value agg = LLVM::UndefOp::create(rewriter, loc, structTy);
@@ -59,12 +66,12 @@ static Value buildStruct(ConversionPatternRewriter &rewriter, Location loc,
     return agg;
 }
 
-// Returns `val` as the i64 word a store function takes: a boxed value through
-// `heapStoreValueToI64`, a narrower integer zero-extended, an f64 bitcast, and
-// anything else unchanged.
-//
-// `widenFieldToI64` in EcoToLLVMHeap.cpp is a separate copy of this function;
-// the two must change together.
+/// Returns `val` as the i64 word that a heap slot holds: a boxed value through `heapStoreValueToI64`, a narrower
+/// integer zero-extended, an f64 bitcast, and anything else, an i64 included, unchanged.
+///
+/// The collector does not track the word of a boxed value, so the caller must use it at once, in a store or as an
+/// argument of a gc-leaf call. `widenFieldToI64` in EcoToLLVMHeap.cpp is a separate copy of this function, and the two
+/// must change together.
 static Value widenFieldToI64Local(Value val, Location loc,
                                   ConversionPatternRewriter &rewriter) {
     auto i64Ty = IntegerType::get(rewriter.getContext(), 64);
@@ -80,11 +87,8 @@ static Value widenFieldToI64Local(Value val, Location loc,
     return val;
 }
 
-// Returns the slot kinds of `elements`, as `slotKindOf` gives them, packed 2
-// bits each into one word with the first in the lowest bits.
-//
-// Used for tuples, whose kinds fit one word; at most 32 elements are allowed,
-// which is asserted. Records and customs use `packKinds` instead.
+/// Returns the slot kinds of `elements`, as `slotKindOf` gives them, packed 2 bits each into one word with the first
+/// in the lowest bits. There must be at most 32 elements; this is asserted.
 static int64_t kindBitmapFor(ArrayRef<Type> elements) {
     assert(elements.size() <= 32 && "kindBitmapFor: more kinds than one word");
     SmallVector<uint8_t> kinds;
@@ -93,7 +97,8 @@ static int64_t kindBitmapFor(ArrayRef<Type> elements) {
     return static_cast<int64_t>(kindsWord(kinds, 0, elements.size()));
 }
 
-// Returns field `index` of the struct value `agg`, of LLVM type `fieldTy`.
+/// Emits an `extractvalue` of field `index` of the struct value `agg`, and returns it. `fieldTy` must be the field's
+/// LLVM type.
 static Value extractField(ConversionPatternRewriter &rewriter, Location loc,
                           Value agg, int64_t index, Type fieldTy) {
     return LLVM::ExtractValueOp::create(rewriter,
@@ -104,9 +109,7 @@ static Value extractField(ConversionPatternRewriter &rewriter, Location loc,
 // eco.make.* -> insertvalue chain
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.make.tuple2` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.tuple2` to an LLVM struct of its operands, in order.
 struct Tuple2MakeOpLowering : public OpConversionPattern<Tuple2MakeOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -122,9 +125,7 @@ struct Tuple2MakeOpLowering : public OpConversionPattern<Tuple2MakeOp> {
     }
 };
 
-/**
- * The lowering of `eco.make.tuple3` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.tuple3` to an LLVM struct of its operands, in order.
 struct Tuple3MakeOpLowering : public OpConversionPattern<Tuple3MakeOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -140,9 +141,7 @@ struct Tuple3MakeOpLowering : public OpConversionPattern<Tuple3MakeOp> {
     }
 };
 
-/**
- * The lowering of `eco.make.record` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.record` to an LLVM struct of its operands, in order.
 struct RecordMakeOpLowering : public OpConversionPattern<RecordMakeOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -158,13 +157,15 @@ struct RecordMakeOpLowering : public OpConversionPattern<RecordMakeOp> {
     }
 };
 
-/**
- * The lowering of `eco.make.custom` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.custom` to an LLVM struct of its operands, in order. The constructor tag is not part of
+/// the struct.
+///
+/// An op with a `_census_id` attribute also gets a call of `eco_ctor_census_count`, which counts, each time it runs,
+/// one construction in registers for that id.
 struct CustomMakeOpLowering : public OpConversionPattern<CustomMakeOp> {
-    const EcoRuntime &runtime; // Declares the census counter; must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     CustomMakeOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                          const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -174,7 +175,6 @@ struct CustomMakeOpLowering : public OpConversionPattern<CustomMakeOp> {
                     ConversionPatternRewriter &rewriter) const override {
         Type structTy = getTypeConverter()->convertType(op.getResult().getType());
         if (!structTy) return failure();
-        // The constructor census counts an SSA construction (M0).
         if (auto idAttr = op->getAttrOfType<IntegerAttr>("_census_id")) {
             auto i32Ty = rewriter.getI32Type();
             auto idVal = LLVM::ConstantOp::create(rewriter, op.getLoc(), i32Ty,
@@ -190,9 +190,7 @@ struct CustomMakeOpLowering : public OpConversionPattern<CustomMakeOp> {
     }
 };
 
-/**
- * The lowering of `eco.make.cons` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.cons` to an LLVM struct of its operands, in order.
 struct ConsMakeOpLowering : public OpConversionPattern<ConsMakeOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -208,9 +206,7 @@ struct ConsMakeOpLowering : public OpConversionPattern<ConsMakeOp> {
     }
 };
 
-/**
- * The lowering of `eco.make.closure_env` to a struct built from its operands, in order.
- */
+/// The lowering of `eco.make.closure_env` to an LLVM struct of its operands, in order.
 struct ClosureEnvMakeOpLowering : public OpConversionPattern<ClosureEnvMakeOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -230,18 +226,19 @@ struct ClosureEnvMakeOpLowering : public OpConversionPattern<ClosureEnvMakeOp> {
 // eco.to_heap
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.to_heap`, which allocates the heap object for a tuple,
- * record, custom or cons aggregate and stores its fields.
- *
- * The object has the layout the corresponding `eco.construct.*` lowering in
- * EcoToLLVMHeap.cpp writes. A closure environment operand is not handled and
- * the match fails.
- */
+/// The lowering of `eco.to_heap`, which allocates the heap object for a tuple, record, custom value or cons cell held
+/// in a struct, and stores its fields.
+///
+/// The object is laid out as the matching `eco.construct.*` lowering in EcoToLLVMHeap.cpp lays it out, except that a
+/// custom value gets no constructor-census id and no hash slot, which `eco.construct.custom` can add. For a closure
+/// environment the match fails; `eco.make.closure` is the operation that puts one on the heap.
+///
+/// Nothing between the allocation and the last store can collect. That matters because the payload of an inline
+/// allocation is not zeroed by default, so until then a slot may hold anything.
 struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     ToHeapOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                      const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -264,20 +261,17 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 getTypeConverter()->convertType(elts[0]),
                 getTypeConverter()->convertType(elts[1])
             };
-            // Extracted before the allocation, so that a boxed field is a
-            // scalar ptr addrspace(1) that RS4GC relocates across it.
+            // Extracted before the allocation, so that RS4GC can relocate a boxed field across it.
             Value a = extractField(rewriter, loc, agg, 0, llvmElts[0]);
             Value b = extractField(rewriter, loc, agg, 1, llvmElts[1]);
 
             int64_t mask = kindBitmapFor(elts);
 
-            // No zero-initialisation: nothing can collect before the stores
-            // (HEAP_034).
             if (inlineAllocEnabled()) {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagTuple2,
                     static_cast<uint64_t>(mask) & 0xF, layout::Tuple2Size);
-                Value tuple = emitInlineAllocWithHeader(
+                Value tuple = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::Tuple2Size, header);
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::Tuple2FirstOffset, a, elts[0]);
@@ -290,8 +284,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             auto unboxedVal = LLVM::ConstantOp::create(rewriter,
                 loc, i32Ty, static_cast<int32_t>(mask));
 
-            // The kinds are passed to the allocation itself, so the header
-            // is right from the start.
             Value tuple = emitAllocWithSafepoint(
                 op, rewriter, runtime,
                 runtime.getOrCreateAllocTuple2Uninit(rewriter),
@@ -302,7 +294,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             auto storeFieldF64   = runtime.getOrCreateStoreTupleFieldF64(rewriter);
 
             auto storeOne = [&](unsigned idx, Value v, Type origTy) {
-                // The tuple is fresh, so it is stored to directly (HEAP_031).
                 if (inlineDerefExtEnabled()) {
                     emitFreshFieldStore(rewriter, loc, tuple,
                         layout::HeaderSize + int64_t(idx) * layout::PtrSize, v, origTy);
@@ -349,7 +340,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagTuple3,
                     static_cast<uint64_t>(mask) & 0x3F, layout::Tuple3Size);
-                Value tuple = emitInlineAllocWithHeader(
+                Value tuple = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::Tuple3Size, header);
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::Tuple3FirstOffset, a, elts[0]);
@@ -374,7 +365,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             auto storeFieldF64   = runtime.getOrCreateStoreTupleFieldF64(rewriter);
 
             auto storeOne = [&](unsigned idx, Value v, Type origTy) {
-                // The tuple is fresh, so it is stored to directly (HEAP_031).
                 if (inlineDerefExtEnabled()) {
                     emitFreshFieldStore(rewriter, loc, tuple,
                         layout::HeaderSize + int64_t(idx) * layout::PtrSize, v, origTy);
@@ -408,14 +398,13 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
         if (auto rec = dyn_cast<eco::RecordType>(srcTy)) {
             ArrayRef<Type> fields = rec.getFields();
             int64_t fieldCount = static_cast<int64_t>(fields.size());
-            // Kinds of fields past the 32 in the header go in K extension
-            // kind words after the last field (HEAP_019).
+            // The kinds of the first 32 fields go in the word after the header, and the rest in K extension kind
+            // words after the last field.
             PackedKinds pk = packKinds(slotKindsOfTypes(fields), layout::RecordHdrSlots);
             const uint64_t K = pk.ext.size();
             const int64_t mask = static_cast<int64_t>(pk.hdrBits);
 
-            // Extracted before the allocation, so that only scalars are live
-            // across it.
+            // Extracted before the allocation, as for a tuple.
             SmallVector<Value, 8> extracted;
             extracted.reserve(fieldCount);
             for (int64_t i = 0; i < fieldCount; ++i) {
@@ -427,7 +416,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             if (inlineAllocEnabled() && recByteSize <= 4096) {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagRecord, K, static_cast<uint64_t>(fieldCount));
-                Value objHPtr = emitInlineAllocWithHeader(
+                Value objHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, recByteSize, header);
                 emitInlineAllocMetaWord(rewriter, loc, objHPtr,
                                         static_cast<uint64_t>(mask));
@@ -459,7 +448,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             for (int64_t i = 0; i < fieldCount; ++i) {
                 Type origTy = fields[i];
                 Value fieldVal = extracted[i];
-                // The record is fresh, so it is stored to directly (HEAP_031).
                 if (inlineDerefExtEnabled()) {
                     emitFreshFieldStore(rewriter, loc, objHPtr,
                         layout::RecordFieldsOffset + i * layout::PtrSize, fieldVal, origTy);
@@ -492,13 +480,12 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
         if (auto cus = dyn_cast<eco::CustomType>(srcTy)) {
             ArrayRef<Type> fields = cus.getFields();
             int64_t fieldCount = static_cast<int64_t>(fields.size());
-            // Kinds of fields past the 24 in the header go in extension kind
-            // words, as for a record.
+            // As for a record, but the word after the header holds the kinds of only 24 fields.
             PackedKinds pk = packKinds(slotKindsOfTypes(fields), layout::CustomHdrSlots);
             const uint64_t K = pk.ext.size();
             const int64_t mask = static_cast<int64_t>(pk.hdrBits);
 
-            // Extracted before the allocation, as for a record.
+            // Extracted before the allocation, as for a tuple.
             SmallVector<Value, 8> extracted;
             extracted.reserve(fieldCount);
             for (int64_t i = 0; i < fieldCount; ++i) {
@@ -506,9 +493,8 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 extracted.push_back(extractField(rewriter, loc, agg, i, llvmElt));
             }
 
-            // The constructor tag and the kinds share one word (tag in bits
-            // 0-15, kinds above); on the inline path this replaces the
-            // eco_set_unboxed call.
+            // The constructor tag (bits 0 to 15) and the kinds (the bits above) share the word after the header. The
+            // inline path stores it whole; the other path sets the kinds with `eco_set_unboxed`.
             uint64_t cusByteSize = layout::customByteSize(static_cast<uint64_t>(fieldCount));
             if (inlineAllocEnabled() && cusByteSize <= 4096) {
                 uint64_t bitmap = static_cast<uint64_t>(mask);
@@ -518,7 +504,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                     value_enc::TagCustom, K, static_cast<uint64_t>(fieldCount));
                 uint64_t meta = (static_cast<uint64_t>(op.getTag()) & 0xFFFF)
                               | (bitmap << 16);
-                Value objHPtr = emitInlineAllocWithHeader(
+                Value objHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, cusByteSize, header);
                 emitInlineAllocMetaWord(rewriter, loc, objHPtr, meta);
                 for (int64_t i = 0; i < fieldCount; ++i) {
@@ -550,7 +536,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             for (int64_t i = 0; i < fieldCount; ++i) {
                 Type origTy = fields[i];
                 Value fieldVal = extracted[i];
-                // The object is fresh, so it is stored to directly (HEAP_031).
                 if (inlineDerefExtEnabled()) {
                     emitFreshFieldStore(rewriter, loc, objHPtr,
                         layout::CustomFieldsOffset + i * layout::PtrSize, fieldVal, origTy);
@@ -575,6 +560,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             }
             emitExtKindWordStoresCall(rewriter, loc, objHPtr, layout::CustomFieldsOffset,
                                       static_cast<uint64_t>(fieldCount), pk.ext, storeI64Func);
+            // `eco_alloc_custom` leaves these kinds 0, so there is nothing to set when every one is 0.
             if (mask != 0) {
                 auto bitmapVal = LLVM::ConstantOp::create(rewriter,
                     loc, i64Ty, mask);
@@ -593,8 +579,8 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             Value head = extractField(rewriter, loc, agg, 0, llvmHead);
             Value tail = extractField(rewriter, loc, agg, 1, llvmTail);
 
-            // The head kind is the op's head_kind; when that is boxed, it is
-            // derived from the head type instead.
+            // The head kind is the op's `head_kind`. When that is 0, which is also its default, the kind comes from
+            // the head type.
             uint32_t kind = static_cast<uint32_t>(op.getHeadKind()) & 0x3;
             if (kind == 0 && op.getHeadUnboxed()) {
                 Type ht = cons.getHead();
@@ -608,13 +594,13 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 else if (ht.isF64())  kind = 2;
                 else if (eco::isEcoCharType(ht)) kind = 3;
             }
-            // emitFreshFieldStore chooses the word from the head type, not
-            // from `kind`; the two agree unless head_kind names an unboxed
-            // kind for a head type that is not that kind.
+            // `emitFreshFieldStore` chooses the word from the head type, not from `kind`. The op's verifier rejects a
+            // `head_kind` that names an unboxed kind other than the head type's, but it accepts an `i1` head, for which
+            // the two disagree: `kind` is 0 (boxed) and the word stored is a raw 0 or 1.
             if (inlineAllocEnabled()) {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagCons, kind, layout::ConsSize);
-                Value consHPtr = emitInlineAllocWithHeader(
+                Value consHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::ConsSize, header);
                 emitFreshFieldStore(rewriter, loc, consHPtr,
                     layout::ConsHeadOffset, head, cons.getHead());
@@ -627,8 +613,6 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             auto kindVal = LLVM::ConstantOp::create(rewriter, loc, i32Ty,
                 static_cast<int32_t>(kind));
 
-            // The head kind is passed to the allocation itself, so the header
-            // is right from the start.
             Value consHPtr = emitAllocWithSafepoint(
                 op, rewriter, runtime,
                 runtime.getOrCreateAllocConsUninit(rewriter),
@@ -666,28 +650,28 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
 // eco.from_heap
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.from_heap`, which reads every field of a heap tuple,
- * record, custom or cons object into the struct of its value aggregate type.
- *
- * The object is read with the layout `eco.to_heap` writes. A closure
- * environment result is not handled and the match fails.
- */
+/// The lowering of `eco.from_heap`, which reads every field of a heap tuple, record, custom value or cons cell into an
+/// LLVM struct.
+///
+/// The result type alone decides which object is expected and how each slot is read. The generated code does not check
+/// that the object has the expected tag or slot kinds, so the operand must be the address of an object of that shape.
+/// An embedded constant is not one, and neither is the list node that views a chunk of elements (`ConsChunk`) where a
+/// cons cell is expected. For a closure environment the match fails.
 struct FromHeapOpLowering : public OpConversionPattern<FromHeapOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     FromHeapOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                        const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Returns the field at `offsetBytes` in the object at `ptr`, as a value of
-    // the LLVM type `elemTy`.
-    //
-    // `ptr` is either a `ptr addrspace(1)` or an address-space-0 pointer, and
-    // the field address is in the same space. The 64-bit slot is loaded as i64,
-    // then turned into a boxed value, bitcast to f64 or truncated to a narrower
-    // integer; any other `elemTy` is loaded directly at that type.
+    /// Emits a load of the slot at `offsetBytes` in the object at `ptr`, and returns it as a value of the LLVM type
+    /// `elemTy`.
+    ///
+    /// `ptr` is a `ptr addrspace(1)` or a pointer in address space 0, and the slot is addressed in the same space. The
+    /// slot is loaded as an i64, which is then returned as it is, turned into a boxed value, bitcast to f64 or
+    /// truncated to a narrower integer, as `elemTy` requires. For any other `elemTy` a value of that type is loaded
+    /// from the slot's address.
     Value loadFieldAt(ConversionPatternRewriter &rewriter, Location loc,
                       Value ptr, int64_t offsetBytes, Type elemTy) const {
         auto *ctx = rewriter.getContext();
@@ -724,8 +708,6 @@ struct FromHeapOpLowering : public OpConversionPattern<FromHeapOp> {
         Type structTy = getTypeConverter()->convertType(resTy);
         if (!structTy) return failure();
 
-        // The operand must be a heap object, not an embedded constant: both
-        // forms of resolution treat it as an address.
         Value ptr;
         if (inlineDerefExtEnabled()) {
             ptr = inlineResolvedBase(rewriter, loc, adaptor.getValue(), runtime);
@@ -792,23 +774,23 @@ struct FromHeapOpLowering : public OpConversionPattern<FromHeapOp> {
 // eco.make.closure
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.make.closure`, which allocates a Closure of the op's
- * arity for the op's function and stores the captures of a closure
- * environment into it.
- *
- * The evaluator slot holds the descriptor emitted for the bare function (see
- * `emitEvalDescAddrForFuncSymbol`), so the function must already take the
- * closure calling convention; no wrapper is made. The parameter kinds in the
- * packed word are the capture kinds, with the remaining parameters up to the
- * arity boxed; kinds past the 20 that fit the packed word go in extension
- * kind words after the arity slots. The result kind is the op's optional
- * `_result_kind` attribute, boxed when absent.
- */
+/// The lowering of `eco.make.closure`, which allocates a Closure of the op's arity for the op's function and stores the
+/// captures of a closure environment into its first value slots.
+///
+/// The closure's evaluator is the descriptor of the function itself (see `emitEvalDescAddrForFuncSymbol`). No wrapper
+/// is made, so the function must already take its arguments as one array.
+///
+/// The closure records the kind of each parameter up to the arity: those of the captures come from their types, and the
+/// rest are boxed. The first 20 kinds go in the closure's packed word and the others in extension kind words after the
+/// value slots. The closure's result kind is the op's `_result_kind` attribute, or boxed if there is none. The runtime
+/// takes the result kind from the closure, not from the descriptor, whose own result kind may differ.
+///
+/// The value slots of the parameters not yet supplied are left unwritten by default, so they may hold anything. The
+/// collector looks for references in only as many slots as there are captures.
 struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     MakeClosureOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                           const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -845,8 +827,7 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
         uint64_t cloByteSize = layout::ClosureBaseSize +
             static_cast<uint64_t>(arity + numExt) * layout::PtrSize;
         if (inlineAllocEnabled() && cloByteSize <= 4096) {
-            // Only the evaluator is stored here; the packed word at offset 8
-            // is stored below, on both paths.
+            // The packed word, at offset 8, is stored below for both paths.
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagClosure, 0, static_cast<uint64_t>(arity + numExt));
             closureHPtr = emitInlineAllocWithHeader(
@@ -867,8 +848,7 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
                 ValueRange{funcPtr, arityConst});
         }
 
-        // Nothing between the allocation and the stores below can collect,
-        // so the closure is fresh and is stored to directly (HEAP_031).
+        // Nothing between the allocation and the last store below can collect, so the closure is written directly.
         Value closurePtr;
         Type storeGepTy;
         if (inlineDerefExtEnabled()) {
@@ -882,8 +862,8 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
             storeGepTy = ptrTy;
         }
 
-        // The packed word overwrites the one the out-of-line allocation
-        // wrote (HEAP_078).
+        // After `eco_alloc_closure` this replaces the packed word it wrote, which has no captures and only boxed kinds.
+        // After an inline allocation it is the first.
         uint8_t resultKind = 0;
         if (auto a = op->getAttrOfType<IntegerAttr>("_result_kind"))
             resultKind = static_cast<uint8_t>(a.getInt() & 3);
@@ -900,6 +880,7 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
 
         for (int64_t i = 0; i < numCaptured; ++i) {
             Type llvmElt = getTypeConverter()->convertType(captures[i]);
+            // Extracted after the allocation, unlike the fields in `eco.to_heap`; see the file comment.
             Value cap = extractField(rewriter, loc, envAgg, i, llvmElt);
 
             if (auto intTy = dyn_cast<IntegerType>(cap.getType());
@@ -919,7 +900,7 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
             LLVM::StoreOp::create(rewriter, loc, cap, slotPtr);
         }
 
-        // Extension kind words, zero words included (HEAP_077).
+        // Zero words are stored too, because by default an inline allocation does not zero its payload.
         for (int64_t j = 0; j < numExt; ++j) {
             int64_t off = layout::ClosureValuesOffset + (arity + j) * layout::PtrSize;
             auto offConst = LLVM::ConstantOp::create(rewriter,
@@ -940,18 +921,14 @@ struct MakeClosureOpLowering : public OpConversionPattern<MakeClosureOp> {
 // eco.project.closure on a closure environment
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.project.closure` whose operand is a closure
- * environment, to an `extractvalue`.
- *
- * It has benefit 2, so it is tried before the heap-closure lowering in
- * EcoToLLVMClosures.cpp, and its match fails for an operand that did not
- * convert to a struct, which leaves the op to that lowering.
- */
+/// The lowering of `eco.project.closure` on a closure environment, to an `extractvalue`.
+///
+/// The match fails for an operand that did not convert to a struct, which leaves a heap closure to the lowering in
+/// EcoToLLVMClosures.cpp. This pattern has benefit 2, so it is tried before that one.
 struct ProjectClosureFromEnvLowering
     : public OpConversionPattern<ProjectClosureOp> {
 
-    // Creates the pattern.
+    /// Creates the pattern, which keeps a reference to `typeConverter`. The converter must outlive it.
     ProjectClosureFromEnvLowering(EcoTypeConverter &typeConverter,
                                   MLIRContext *ctx)
         : OpConversionPattern<ProjectClosureOp>(typeConverter, ctx,
@@ -964,7 +941,7 @@ struct ProjectClosureFromEnvLowering
         if (!isa<LLVM::LLVMStructType>(env.getType()))
             return failure();
 
-        // The verifier has checked the index and the result type.
+        // The op's verifier checks that the index is in range and that the result has the capture's type.
         Type resultLLVMTy = getTypeConverter()->convertType(op.getResult().getType());
         if (!resultLLVMTy)
             return failure();

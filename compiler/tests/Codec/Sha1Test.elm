@@ -1,8 +1,16 @@
 module Codec.Sha1Test exposing (suite)
 
-{-| `Codec.Sha1.hex` against the FIPS 180 examples and messages whose lengths sit around the
-padding boundaries (55/56 and 63/64/65 bytes leave no room, exactly room, or a whole extra
-block for the length). Expected digests are from `sha1sum` / Python's `hashlib`.
+{-| Checks `Codec.Sha1.hex` against known digests, since a wrong digest would make a good download
+look corrupt.
+
+The messages are the empty one, "abc", a 56-byte text, a million letters "a", and runs of counting
+bytes whose lengths sit around the padding boundaries. SHA-1 pads a message with one marker byte
+and an 8-byte length to a whole number of 64-byte blocks. So 55 bytes just fit in one block and 56
+do not, 119 just fit in two, and 63, 64, 65 and 128 are at or beside a block's end.
+
+"abc", the 56-byte text and the million "a" are the examples of the SHA standard, FIPS 180. The
+expected digests come from `sha1sum` and Python's `hashlib`, not from the code under test.
+
 -}
 
 import Bytes exposing (Bytes)
@@ -12,18 +20,22 @@ import Expect
 import Test exposing (Test)
 
 
+{-| Returns the UTF-8 bytes of `s`, which are its ASCII codes for the texts used here.
+-}
 ascii : String -> Bytes
 ascii s =
     Encode.encode (Encode.string s)
 
 
-{-| The bytes 0, 1, 2, … n - 1.
+{-| Returns the bytes 0, 1, 2, … n - 1, for an `n` of at most 256.
 -}
 counting : Int -> Bytes
 counting n =
     Encode.encode (Encode.sequence (List.map Encode.unsignedInt8 (List.range 0 (n - 1))))
 
 
+{-| The digest tests.
+-}
 suite : Test
 suite =
     Test.describe "Codec.Sha1"

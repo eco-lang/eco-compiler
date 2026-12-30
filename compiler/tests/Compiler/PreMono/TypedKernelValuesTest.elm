@@ -1,35 +1,54 @@
 module Compiler.PreMono.TypedKernelValuesTest exposing (suite)
 
-{-| Tests for `Compiler.PreMono.TypedKernelValues`
-(plans/eco-span-02-canonical-kinds.md, G2), on source compiled through the
-pipeline. The test environment has no `Json.Decode` or `Task` module, so the
-programs refer to kernels directly, which the pass matches as it matches a
-reference to a kernel alias; the E2E tests `KernelValueCallbackTest` and
-`HashValueCallbackTest` cover aliases (`Json.Decode.succeed`, `Hash.value`).
+{-| Tests for `Compiler.PreMono.TypedKernelValues`, the pass that turns a
+polymorphic kernel used as a function value into a lambda around a full call. A
+closure over the kernel itself would take and return its type variables boxed,
+even where the closure's Elm type says `Int`, `Float` or `Char`.
+
+The programs are compiled from source through the pipeline. The test environment
+has no `Json.Decode` functions and no `Task` module, so they refer to kernels
+directly, which the pass matches as it matches a reference to a kernel alias. The
+E2E programs `KernelValueCallbackTest` and `HashValueCallbackTest` cover aliases
+(`Json.Decode.succeed`, `Hash.value`).
+
+What the pass does is read from its counts, `values` and `partials`:
 
   - `List.map2 JsArray.unsafeGet`: a kernel whose result is a bare type
-    variable, used as a value, rewritten;
+    variable, used as a value, is rewritten.
   - `List.map (String.foldl f 0)`: an under-applied kernel whose accumulator is
-    a bare type variable, rewritten;
-  - a saturated `JsArray.unsafeGet 0 empty`: left alone;
-  - `List.map2 Basics.add`: a kernel whose ABI is fixed (it selects a typed
-    variant by name), left alone;
-  - every node the pass builds has fresh ids (`Fresh.assertMinted`), with one
-    rewrite and with two kernel values in one program;
-  - a partial kernel whose supplied argument is let-bound outside the lambda
-    (`String.foldl f 0`, `f` a lambda) gives that binding and its use arrow
-    ids of their own, not the argument's;
-  - run after `TypedDebugValues` on the state it returns, as the pipeline runs
-    it, the lambdas the pass builds take ids the `Debug` lambdas did not;
-  - with `inline.etaKernels` (plans/eco-span-06 D7), an under-applied kernel
-    of a pure value module whose ABI is fixed (`Basics.add 1`) is rewritten too,
-    as is a kernel value no alias names (none does in the test environment); a
-    saturated kernel call, and a kernel of another module (`JsArray.push 1`),
-    are left alone;
-  - compiled to MLIR, under the solver engine and the substitution engine, the
-    value use builds no closure naming the kernel itself, and compiles at all:
-    the REP_CLOSURE_003 check in both engines would crash on a kernel value
-    whose ABI boxes an `Int` its type has.
+    a bare type variable is rewritten.
+  - `JsArray.unsafeGet 0 JsArray.empty`: a full call is left alone.
+  - `List.map2 Basics.add`: a kernel whose ABI is fixed, because a typed variant
+    of it is selected by name, is left alone.
+
+With the option `inline.etaKernels`, which adds the kernels of the pure value
+modules (`Basics`, `Bitwise`, `Char`, `String` and `Utils`) even where their ABI
+is fixed:
+
+  - `List.map (Basics.add 1)` is rewritten.
+  - `List.map2 Basics.add` is rewritten. The option covers a kernel used as a
+    value only when no alias names the kernel, and none does in the test
+    environment.
+  - `Basics.add 1 2`, a full call, is left alone.
+  - `List.map (JsArray.push 1)`, a kernel of another module, is left alone.
+
+`Fresh.assertMinted` checks that no lambda or arrow of the rewritten graph lacks
+an id or shares one:
+
+  - after one rewrite, and after two kernel values in one program;
+  - after the rewrite of `String.foldl f 0`, `f` a lambda. The pass binds `f` with
+    a `let` outside the new lambda, and the binding and its use need arrow ids of
+    their own, not the argument's;
+  - after this pass runs on the graph and id state that `TypedDebugValues`
+    returns, as the pipeline runs it. The lambdas built here must not take ids
+    that the `Debug` lambdas took.
+
+Compiled to MLIR, `List.map2 JsArray.unsafeGet`, under the solver engine and
+under the substitution engine, and `List.map (String.foldl f 0)`, under the
+solver engine, build no closure that names a kernel. For the first program, that
+it compiles at all is meant to be part of the check: outside a kernel alias's own
+definition, both engines crash on a kernel used as a function value whose ABI boxes
+an `Int` that its type has.
 
 -}
 
@@ -57,6 +76,8 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The tests the module docstring lists, one or more for each entry.
+-}
 suite : Test
 suite =
     describe "Compiler.PreMono.TypedKernelValues"
@@ -172,6 +193,9 @@ suite =
         ]
 
 
+{-| `List.map2 JsArray.unsafeGet [ 0 ] [ JsArray.push 7 JsArray.empty ]`, with the
+kernels named directly: a kernel used as a value whose result is an `Int`.
+-}
 unsafeGetAsValue : Src.Expr
 unsafeGetAsValue =
     callExpr (qualVarExpr "List" "map2")
@@ -181,6 +205,10 @@ unsafeGetAsValue =
         ]
 
 
+{-| `List.map (String.foldl (\c n -> n + 1) 0) [ "ab" ]`, with the kernels named
+directly and `+` as `Basics.add`: a kernel given two of its three arguments, the
+first of them a lambda.
+-}
 foldlPartial : Src.Expr
 foldlPartial =
     callExpr (qualVarExpr "List" "map")
@@ -192,11 +220,17 @@ foldlPartial =
         ]
 
 
+{-| Checks that the pass, run on `programOf body` with `etaKernels` off, reports
+the given counts.
+-}
 expectMetrics : Src.Expr -> TypedKernelValues.Metrics -> Expect.Expectation
 expectMetrics =
     expectMetricsWith False
 
 
+{-| Checks that the pass, run on `programOf body` with the option `etaKernels` as
+given, reports the counts `expected`.
+-}
 expectMetricsWith : Bool -> Src.Expr -> TypedKernelValues.Metrics -> Expect.Expectation
 expectMetricsWith etaKernels body expected =
     case Pipeline.runToAssigned (programOf body) of
@@ -211,6 +245,9 @@ expectMetricsWith etaKernels body expected =
             metrics |> Expect.equal expected
 
 
+{-| Checks that no operation in the MLIR text builds a closure over a function whose
+name starts with `Elm_Kernel_`.
+-}
 expectNoKernelClosure : Result String { a | mlirOutput : String } -> Expect.Expectation
 expectNoKernelClosure result =
     case result of
@@ -222,7 +259,7 @@ expectNoKernelClosure result =
                 |> Expect.equal 0
 
 
-{-| A module whose `testValue` is `Debug.toString body`, so that `testValue` is
+{-| Builds a module whose `testValue` is `Debug.toString body`, so that `testValue` is
 a `String` whatever `body`'s type.
 -}
 programOf : Src.Expr -> Src.Module

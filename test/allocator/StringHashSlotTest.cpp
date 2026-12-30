@@ -1,14 +1,45 @@
-/**
- * Tests for String hash slots (HEAP_088, plans/hash-reuse-explicit-vs-cached.md Part B).
- *
- * Every allocation route gives a String whose object size is what `getObjectSize` computes and whose
- * hash slot, when its form has one, is 0 (a flat String's is its last 4 bytes). The nursery is
- * dirtied first with Strings whose slots are filled, so a route that leaves the slot unwritten reads
- * garbage rather than a lucky 0. The value hash fills a slot with `stringRawUncached` (the raw CRC32C
- * of definition v4), reads it back, and the slot survives minor and major collections.
- * `checkStringHashSlot` rejects a wrong slot. A short flat String has a slot only when its builder gives
- * it one (`kHashSlotFlag`: short slices, decoded Strings, literals), and then it behaves as a long one.
- */
+// Tests of the hash slot of a String.
+//
+// A String can cache the CRC32C state of its UTF-16 units, its *raw state*, in a 32-bit hash slot (`stringHashSlot` in
+// Heap.hpp). The String's hash is computed from that state and the length, and 0 means that no state is cached. A
+// function that allocates a String and leaves its slot unwritten can give a String whose hash is wrong and which `==`
+// finds unequal to its own copy, and nothing fails at the allocation.
+//
+// Slices, ropes, UTF-8 views and large Strings always have a slot. A *flat* String, one whose units are in the object
+// itself as UTF-16 or as ASCII bytes (a UTF-8 leaf), has one from `T` units up, and a shorter one has one only if its
+// header has `kHashSlotFlag`.
+//
+// Most of the Strings are lowercase letters made by `text`. The tests never write the units of those from
+// `eco_alloc_string`, `eco_alloc_string_fast` and `eco_alloc_string_slow`. The Strings that a test checks are kept as
+// roots in a `Pool`, except some literals. The tests that call `dirtyNursery` first do so to put nonzero data in memory
+// that their own allocations may reuse, since an unwritten slot in memory never used before may read as 0.
+//
+// What the tests establish:
+// - At seven lengths, `allocString`, `allocStringBlank`, `makeUtf8LeafFromBytes`, `allocAsciiOut`, `eco_alloc_string`,
+//   `eco_alloc_string_fast` and `eco_alloc_string_slow` give a String with a slot of 0 from `T` units up, and without a
+//   slot below. The exception is `makeUtf8LeafFromBytes` for one byte, which gives a shared String with a filled slot.
+//   `eco_alloc_string_fast` is not checked at a length for which it returns 0. A slice, a UTF-8 view, a rope and a
+//   large String have a slot of 0, and two literals of more than `T` units have a filled one.
+// - Hashing five forms of the same 300 units gives one number and fills each slot with the raw state. The slots and the
+//   hash are the same after each of two minor collections and a major one. Hashing a tuple fills the slot of a String
+//   in it.
+// - A literal has a filled slot after it is hashed.
+// - The recorded height of a rope stops at `kRopeHeightMax`.
+// - `checkStringHashSlot` accepts a correct slot and rejects two wrong ones.
+// - `StringOps::equal` answers False from two filled slots that differ, and True for equal units when one slot is
+//   empty. That it finds a difference by reading units is not checked.
+// - Slots filled after their Strings have survived collections hold the raw state after later collections.
+// - Short flat Strings with `kHashSlotFlag`: which of the functions tried give the flag, the size of the object, that
+//   hashing fills the slot and then uses it, and that flag and slot are kept by three minor collections and a major
+//   one.
+//
+// Among what is not tested: ways of making a String other than those named, such as decoding Bytes and appending;
+// Strings with units outside ASCII; configurations other than the default; the number of bytes an allocation really
+// takes, because sizes are only compared with what the header implies; and two threads filling one slot. Nor do they
+// show which code emptied a slot: `initHeaderForTag` zeroes the last 8 bytes of a flat String of 16 bytes or more, so
+// for six of the seven functions a slot of 0 does not show that the function cleared it. `eco_alloc_string_fast` does
+// not call `initHeaderForTag`, so if it left the slot unwritten the test could fail, but only at a length for which it
+// returns a String and where the memory held something other than 0.
 
 #include "StringHashSlotTest.hpp"
 #include "../../runtime/src/allocator/StringOps.hpp"
@@ -28,14 +59,23 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// The length in units from which every flat String has a hash slot.
 constexpr u32 T = kStringHashSlotMinUnits;
 
-// A fixed block of HPointer slots rooted as one range record.
+/// A block of `kMax` heap words that are roots from its construction to its destruction, so a collection that moves an
+/// object corrects the word for it here.
+///
+/// The words are pushed on the calling thread's root stack, and the destructor returns that stack to where it was at
+/// construction. A `Pool` must therefore be destroyed on the thread that made it, in the reverse order of any other
+/// roots pushed there. Setting `used` to 0 lets `put` fill the block again from the start. The old words stay roots
+/// until they are overwritten.
 struct Pool {
+    /// The number of words, one for each bit of the mask that `ecoRootRangePush` takes.
     static constexpr unsigned kMax = 64;
     HPointer slot[kMax];
     unsigned used = 0;
     EcoRootMark mark;
+    /// Fills the block with the empty String and makes it a root.
     Pool() {
         for (auto& s : slot) s = alloc::emptyString();
         mark = ecoRootMark();
@@ -44,26 +84,33 @@ struct Pool {
     ~Pool() { ecoRootRelease(mark); }
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
+    /// Stores `h` in the next free word and returns its index. Fails the test if the block is full.
     unsigned put(HPointer h) {
         if (used >= kMax) TEST_FAIL("Pool full");
         slot[used] = h;
         return used++;
     }
+    /// Returns the object that word `i` refers to. The pointer is valid until the next collection.
     void* obj(unsigned i) { return Allocator::instance().resolve(slot[i]); }
 };
 
+/// Returns `h` as an `HPointer`.
 HPointer hp(HPtr h) { return h.toHPointer(); }
 
+/// Returns `n` lowercase letters, a sequence that repeats every 26 and whose starting letter depends on `seed`.
 std::string text(size_t n, char seed) {
     std::string s(n, 'a');
     for (size_t i = 0; i < n; ++i) s[i] = static_cast<char>('a' + (i * 7 + seed) % 26);
     return s;
 }
 
+/// Returns the ASCII text `s` as UTF-16 units.
 std::u16string wide(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
-// Fills the nursery with unrooted Strings of many lengths whose hash slots are filled, then collects,
-// so that later allocations reuse memory holding filled slots and String units.
+/// Leaves String units and filled hash slots in nursery memory that later allocations may reuse.
+///
+/// Four times, it makes and hashes UTF-8 leaves and UTF-16 Strings of 1 to 397 units, roots none of them, and runs a
+/// minor collection.
 void dirtyNursery() {
     for (int round = 0; round < 4; ++round) {
         for (size_t n = 1; n < 400; n += 3) {
@@ -79,9 +126,12 @@ void dirtyNursery() {
     }
 }
 
-// Checks that the String `o` has the object size its header gives, that it has a slot exactly when
-// Checks that `o` is a shared one-unit String (plans/native-perf-gaps-from-jvm-study.md P8.2), which one ASCII byte
-// gives instead of a new leaf: a UTF-8 leaf in PermanentSpace with kHashSlotFlag and its slot filled, as a literal's.
+/// Checks that `o` is a shared one-unit String, which `makeUtf8LeafFromBytes` gives for one ASCII byte in place of a
+/// new leaf: a one-byte UTF-8 leaf in `PermanentSpace`, with `kHashSlotFlag` and a slot that holds its raw state.
+/// `what` begins the message of a failure.
+///
+/// With the environment variable `ECO_CAF_PERMANENT` set to a value that starts with `0` there are no shared Strings,
+/// and the check fails.
 void checkSharedUnit(void* o, const std::string& what) {
     Header* h = getHeader(o);
     if (!Elm::PermanentSpace::instance().contains(o)) TEST_FAIL(what + ": a one-unit leaf is not the shared one");
@@ -91,7 +141,13 @@ void checkSharedUnit(void* o, const std::string& what) {
     if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
 }
 
-// `wantSlot`, and that the slot is 0 and, in a flat String, the object's last 4 bytes, after its units.
+/// Checks that the new String `o` has a hash slot if `wantSlot` is true, and otherwise has none, and that the slot is
+/// 0. `what` begins the message of a failure.
+///
+/// For a flat String with a slot it also checks that the slot follows the units, that it is the last 4 bytes of the
+/// size `getObjectSize` gives, and that this size is no more than 11 bytes above that of the header and units. Nothing
+/// is checked about the size of a String without a slot. `getObjectSize` works from the header, so the space really
+/// allocated is not checked.
 void checkFresh(void* o, bool wantSlot, const std::string& what) {
     Header* h = getHeader(o);
     u32* slot = stringHashSlot(o);
@@ -113,6 +169,12 @@ void checkFresh(void* o, bool wantSlot, const std::string& what) {
     if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(what + ": " + bad);
 }
 
+/// Checks new Strings from seven allocation functions at seven lengths with `checkFresh`, or `checkSharedUnit` for the
+/// one-byte result of `makeUtf8LeafFromBytes`; then one literal of each encoding, a slice, a UTF-8 view, a rope and a
+/// large String.
+///
+/// The slice and the view are 5 units long, so their slots do not come from their length. The rope's children have
+/// empty slots and at least `T` units, so `makeRope` has no raw state to give it.
 void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
@@ -145,8 +207,7 @@ void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
         p.used = 0;
     }
 
-    // Literals (interned by address, so each needs storage of its own that outlives the test) of at
-    // least T units have their slot filled at intern, before they are published (B3).
+    // Literals are interned by the address of their text, so each needs storage of its own that outlives the test.
     static std::u16string lit16 = wide(text(T + 5, 9));
     static std::string lit8 = text(T + 6, 10);
     for (void* o : {p.obj(p.put(hp(eco_alloc_string_literal(reinterpret_cast<const uint16_t*>(lit16.data()),
@@ -157,7 +218,7 @@ void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
         if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(std::string("literal: ") + bad);
     }
 
-    // The forms that always have a slot: slice (of a UTF-16 leaf), UTF-8 view, rope, large String.
+    // The forms that have a slot whatever their length.
     const std::string big = text(600, 4);
     const std::u16string bigW = wide(big);
     unsigned base16 = p.put(alloc::allocString(reinterpret_cast<const u16*>(bigW.data()), bigW.size()));
@@ -172,8 +233,11 @@ void test_every_route_writes_a_zero_slot() { G1SyntheticHeapScope g1Synthetic;
     checkFresh(p.obj(large), true, "allocString (large)");
 }
 
-// The value hash fills a slot with the uncached hash, reads it back, and the same units in another
-// form hash alike; the slot survives a minor and a major collection.
+/// Checks that five forms of the same 300 units start with an empty slot, hash to one number, the same on a second
+/// call, and then hold their raw state; that hashing a tuple fills the slot of a String in it; and that the five slots
+/// and hashes are the same after each of two minor collections and a major one.
+///
+/// The forms are a UTF-16 String, a UTF-8 leaf, a rope of one of each, a slice and a UTF-8 view.
 void test_fill_and_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
@@ -184,7 +248,6 @@ void test_fill_and_survive_gc() { G1SyntheticHeapScope g1Synthetic;
         p.put(alloc::allocString(reinterpret_cast<const u16*>(w.data()), w.size())),
         p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()), 300)),
     };
-    // The same 300 units as a rope of two leaves, a slice and a view of longer Strings.
     unsigned l = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()), 100));
     unsigned r = p.put(alloc::allocString(reinterpret_cast<const u16*>(w.data()) + 100, 200));
     ids.push_back(p.put(StringOps::makeRope(p.slot[l], p.slot[r])));
@@ -207,7 +270,6 @@ void test_fill_and_survive_gc() { G1SyntheticHeapScope g1Synthetic;
         if (loadStringHashSlot(p.obj(i)) != want) TEST_FAIL("slot not filled with stringRawUncached");
         if (eco_hash_string(HPtr::fromHPointer(p.slot[i])) != h) TEST_FAIL("a slot hit gives another hash");
     }
-    // A String nested in a tuple fills through the walker.
     std::u16string w2 = wide(text(T, 7));
     unsigned nested = p.put(alloc::allocString(reinterpret_cast<const u16*>(w2.data()), w2.size()));
     Unboxable a, b;
@@ -231,7 +293,8 @@ void test_fill_and_survive_gc() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// A literal of at least T units has its slot filled (at intern, in PermanentSpace).
+/// Checks that a UTF-8 literal of `3 * T` units holds its raw state after it is hashed. It does not show whether the
+/// slot was filled before that, nor check where the literal is.
 void test_literal_fills() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     static std::string lit = text(T * 3, 11);
@@ -242,7 +305,8 @@ void test_literal_fills() { G1SyntheticHeapScope g1Synthetic;
     if (loadStringHashSlot(o) != stringRawUncached(o)) TEST_FAIL("literal's slot not filled");
 }
 
-// A rope's height saturates at kRopeHeightMax instead of overflowing header.unboxed.
+/// Checks that a rope to which a leaf is appended again and again records its true height up to `kRopeHeightMax` and
+/// that value from then on, for 10 appends more, and that its length is still right at the end.
 void test_rope_height_saturates() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -259,7 +323,8 @@ void test_rope_height_saturates() { G1SyntheticHeapScope g1Synthetic;
     if (StringOps::length(p.obj(acc)) != 10 * (kRopeHeightMax + 11)) TEST_FAIL("rope length wrong");
 }
 
-// Negative control: checkStringHashSlot rejects a wrong number.
+/// Checks that `checkStringHashSlot` accepts the slot of a hashed String, and rejects it after 1 is added to it and
+/// after it is overwritten with a fill pattern.
 void test_check_rejects_wrong_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -276,8 +341,9 @@ void test_check_rejects_wrong_slot() { G1SyntheticHeapScope g1Synthetic;
     slot[0] = 0;
 }
 
-// `StringOps::equal` answers from two filled, different slots without reading units; equal units in
-// different forms with filled slots still compare equal.
+/// Checks `StringOps::equal` on hashed Strings of `T + 20` units: equal units in two forms are equal, and Strings that
+/// differ in one unit are not. Then, with the units made the same but the two slots still different, it must answer
+/// False, which shows that the slots decided the answer; and with one slot emptied it must answer True.
 void test_equal_fast_reject() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -293,16 +359,20 @@ void test_equal_fast_reject() { G1SyntheticHeapScope g1Synthetic;
     for (unsigned i : {ax, bx, ay}) eco_hash_string(HPtr::fromHPointer(p.slot[i]));
     if (!StringOps::equal(p.obj(ax), p.obj(bx))) TEST_FAIL("equal units in two forms compare unequal");
     if (StringOps::equal(p.obj(ax), p.obj(ay))) TEST_FAIL("different units compare equal");
-    // Overwrite y's units with x's, keeping y's (now stale) slot: only the fast path answers False.
+    // Now `ay` has the units of `x` and the slot of `y`, so only a comparison of the slots can answer False.
     std::memcpy(static_cast<ElmStringUtf8Leaf*>(p.obj(ay))->bytes, x.data(), x.size());
     if (StringOps::equal(p.obj(ax), p.obj(ay))) TEST_FAIL("equal did not use the filled, different slots");
-    // With one slot empty, equal reads the units.
     *stringHashSlot(p.obj(ay)) = 0;
     if (!StringOps::equal(p.obj(ax), p.obj(ay))) TEST_FAIL("equal with an empty slot did not read units");
 }
 
-// A slot filled after its String survived collections (in the nursery and promoted) is a write the P1
-// census must ignore: in validate builds (census mode 2 aborts) this test dies if the masking is missing.
+/// Checks that 40 Strings, half of them hashed after one minor collection and half after three, all hold their raw
+/// state after a major and another minor collection.
+///
+/// Filling a slot writes to an object that has survived a collection. The write census (P1Census.hpp), which looks for
+/// such writes, must not count this one. The test checks that only where the census is compiled in and its mode is 2,
+/// the default with `ECO_HEAP_VALIDATE`: there a write it counts aborts the process. The census looks at only a sample
+/// of the promoted objects. In other builds and modes only the slots are checked.
 void test_fill_after_survival() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     Pool p;
@@ -325,11 +395,15 @@ void test_fill_after_survival() { G1SyntheticHeapScope g1Synthetic;
     }
 }
 
-// A short flat String with `kHashSlotFlag` (plans/hashed-self-hashing-constructors.md 4.2): the builders that
-// give one (`makeUtf8LeafFromBytes` with `slot`, a short slice of a UTF-8 or UTF-16 String, a literal) and
-// those that do not; its size counts the slot word; the value hash fills the slot and then reads it (a
-// planted number changes the hash: the negative control); its hash, `==` and `Hash.hashed` view agree with
-// an unflagged String of the same units; and the flag and slot survive minor and major collections.
+/// Checks short flat Strings with `kHashSlotFlag`, in four parts.
+///
+/// - `makeUtf8LeafFromBytes` with and without `slot`, at lengths from 1 to `T`: with it a leaf shorter than `T` has the
+///   flag and a slot, which its size includes. Both leaves have the same hash and are equal, and hashing fills the
+///   slot. Changing the slot changes the next hash, which shows that the hash reads it.
+/// - A 6-unit slice of a UTF-8 leaf and of a UTF-16 String is a flagged UTF-8 leaf with a slot of 0.
+/// - A literal of 5 bytes and one of 6 UTF-16 units have the flag and a filled slot.
+/// - 30 leaves of 1 to 30 units, made with `slot` and hashed, have the same flag, slot and hash after each of three
+///   minor collections and a major one. The one of 1 unit is the shared String, which no collection moves.
 void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
     initAllocator();
     dirtyNursery();
@@ -342,7 +416,7 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
         unsigned slotted = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(s.data()),
                                                                   static_cast<u32>(n), /*slot=*/true));
         if (n == 1) {
-            // One byte: both are the shared one-unit String (P8.2), whose slot is already filled.
+            // Both are the shared String of that letter, whose slot is filled already.
             checkSharedUnit(p.obj(plain), "unslotted leaf" + tagN);
             checkSharedUnit(p.obj(slotted), "slotted leaf" + tagN);
         } else {
@@ -359,7 +433,6 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
         if (loadStringHashSlot(p.obj(slotted)) != stringRawUncached(p.obj(slotted)))
             TEST_FAIL("the hash did not fill the slot" + tagN);
         if (!StringOps::equal(p.obj(plain), p.obj(slotted))) TEST_FAIL("slotted and unslotted compare unequal" + tagN);
-        // Negative control: a planted raw state is what the next hash reads.
         u32* slot = stringHashSlot(p.obj(slotted));
         const u32 real = *slot;
         *slot = real ^ 0x5A5A5A5Au;
@@ -367,7 +440,6 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
         *slot = real;
     }
 
-    // Short slices are slotted UTF-8 leaves, of a UTF-8 leaf and of a UTF-16 String alike.
     const std::string src = text(200, 13);
     const std::u16string srcW = wide(src);
     unsigned b8 = p.put(StringOps::makeUtf8LeafFromBytes(reinterpret_cast<const u8*>(src.data()), 200));
@@ -380,7 +452,6 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
         checkFresh(p.obj(sl), true, "short slice");
     }
 
-    // A short literal has a slot, filled at intern.
     static std::string lit8 = text(5, 14);
     static std::u16string lit16 = wide(text(6, 15));
     for (HPtr l : {eco_alloc_string_literal_utf8(reinterpret_cast<const uint8_t*>(lit8.data()), 5),
@@ -391,7 +462,6 @@ void test_short_flagged_slot() { G1SyntheticHeapScope g1Synthetic;
         if (const char* bad = checkStringHashSlot(o)) TEST_FAIL(std::string("short literal: ") + bad);
     }
 
-    // The flag and the filled slot survive collections, nursery and promoted.
     std::vector<unsigned> ids;
     std::vector<int64_t> want;
     for (int i = 0; i < 30; ++i) {

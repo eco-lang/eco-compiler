@@ -5,50 +5,62 @@
 
 namespace Elm {
 
-// Code that copies a heap object, or checks a collector's work against an independent trace,
-// needs to find the object's children without depending on any one collector's own scan. This
-// component is that walk: one function, `visitHeapChildren`, that reads an object's tag and hands
-// each of its child slots to a callable.
+// Code that copies heap objects, or that checks a collector's work by tracing the heap a second time, needs to find
+// an object's children without relying on a collector's own scan. This component is that walk: one function,
+// `visitHeapChildren`, which reads an object's tag and hands each of its child slots to a callable.
 //
-// A child slot is a field that may hold an HPointer. For an `HPointer` field that is always so. For
-// an `Unboxable` field it is so only when the field's 2-bit slot kind, read from the header or the
-// object's kind words as `allocator/Heap` lays out, is 00 (boxed). A child slot can still hold an
-// embedded constant or a word that is not a heap address, so the walk does not say that a slot
-// points into the heap; telling those apart is left to the callable.
+// A child slot is a field that is read as an HPointer. A field declared `HPointer` always is one. A field declared
+// `Unboxable` is one only when its 2-bit slot kind, kept where `Heap.hpp` describes, is 0 (boxed); any other kind
+// means that the field holds the bits of an Int, Float or Char.
 //
-// The walk is modelled on the old generation's mark scan, `OldGenSpace::markChildren`, and like it
-// treats the `body` of a large String or Bytes header as a child. It differs in what it refuses.
-// Some tags are declined: the function visits nothing and returns false, so that a caller copying
-// objects can give up on the value. A `Process` is declined because its fields are changed in place
-// while it runs; `Free`, `Forward` and any tag not listed are declined because they are not live
-// objects with a known layout.
+// A child slot need not refer to an object in the collected heap. It may hold null, an embedded constant, or the
+// address of an object in permanent or snapshot space. The `body` of a large String or Bytes is a child slot too, and
+// addresses memory that has no `Header`. The walk passes all of these on, and leaves it to the callable to tell them
+// apart. The word in a slot does not show that it addresses a large body. The tag of the object that holds the slot
+// does.
+//
+// The walk declines some tags, which means that it visits nothing and says so in its result. `Tag_Free` and
+// `Tag_Forward` do not mark live objects. A `Process` is a live object and has children, but is declined as well, so
+// a caller that must follow them has to read its fields itself.
+//
+// The collectors copy and mark with per-tag scans of their own, which differ from this one in places:
+// `forEachChildSlot` in NurseryChildWalk.hpp, for example, visits a `Process` and leaves out large bodies. A new tag
+// needs a case here even if its objects have no children, because without one it is declined. In the collectors'
+// scans only a tag with child slots needs one.
 
-// Calls `visit` on each child slot of the heap object `obj`, and returns whether its tag is one
-// the walk handles.
-//
-// `obj` must point at a heap object's header, and that object must not move while the call runs.
-// `visit` is called as `visit(HPointer&)`, with a reference to the slot inside `obj`, so it may
-// rewrite the slot; the reference is valid only for that call. It is called once per child slot,
-// in field order, whatever the slot holds, so it must itself
-// skip embedded constants and words that are not heap addresses.
-//
-// Pointer-free objects return true with no call. `Tag_Process`, `Tag_Free`, `Tag_Forward` and
-// unknown tags return false with no call. Only the live part of a variable-length object is
-// visited: a `Closure`'s first `n_values` slots, a `ListBacking`'s `elems[hd, header.size)` and an
-// `ElmArray`'s `elements[0, length)`. Every value of a `DynRecord` is visited, whatever its
-// `unboxed` field holds.
+/// Calls `visit` on each child slot of the heap object `obj`, in field order, and returns whether the walk handles the
+/// object's tag.
+///
+/// False means that the object was declined and nothing was visited, not that it has no children: it is the result for
+/// `Tag_Process`, `Tag_Free`, `Tag_Forward` and any tag without a case here. An object that holds no HPointers gives
+/// true with no calls.
+///
+/// `obj` must point at the `Header` of a heap object, so it must not be null or the body of a large String or Bytes.
+/// The object must not move during the call.
+///
+/// `visit` is called as `visit(HPointer&)`, and its result is ignored. The reference is to the slot inside `obj`, so
+/// `visit` may rewrite the slot, and it is valid until the object next moves or is freed. `visit` must not change the
+/// object's header, counts or slot kinds, which the walk goes on reading. It must allow for a slot that holds null,
+/// an embedded constant, the address of an object outside the collected heap, or the address of a large body, which
+/// must not be read as an object. The word of a slot can hold other bits besides the address, so read the address
+/// with `hpToAddr` and replace it with `retarget`, both in Heap.hpp.
+///
+/// Of an object with room for more slots than it uses, only those in use are visited, since the others may never have
+/// been written: the first `n_values` of a `Closure`, `elems[hd, header.size)` of a `ListBacking` and
+/// `elements[0, length)` of an `ElmArray`. Every value of a `DynRecord` is visited, whatever its `unboxed` field
+/// holds. Hash slots are not visited.
 template <typename F>
 inline bool visitHeapChildren(void *obj, F &&visit) {
     Header *hdr = getHeader(obj);
     switch (hdr->tag) {
-        // Pointer-free leaves.
+        // These hold no HPointers.
         case Tag_Int:
         case Tag_Float:
         case Tag_Char:
         case Tag_String:
         case Tag_StringUtf8Leaf:
         case Tag_ByteBuffer:
-        case Tag_Tensor: // HEAP_099: dims and elements only.
+        case Tag_Tensor:
         case Tag_FieldGroup:
             return true;
 
@@ -78,7 +90,6 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             return true;
         }
         case Tag_ListBacking: {
-            // Slots below hd are uninitialized.
             if ((hdr->unboxed & 0x3) == 0) {
                 ListBacking *lb = static_cast<ListBacking *>(obj);
                 for (u32 i = lb->hd; i < hdr->size; i++)
@@ -87,8 +98,8 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             return true;
         }
         case Tag_Custom: {
-            // The first slots take their kinds from the bitmap after the header, the rest from
-            // the extension kind words in the tail.
+            // `customSlotKind` would serve for every field. The first loop reads the bitmap directly, without that
+            // function's test for the fields whose kinds are in extension words. The `Record` case does the same.
             Custom *c = static_cast<Custom *>(obj);
             const u32 n = hdr->size, h = n < CUSTOM_HDR_SLOTS ? n : CUSTOM_HDR_SLOTS;
             for (u32 i = 0; i < h; i++)
@@ -114,16 +125,12 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             return true;
         }
         case Tag_Closure: {
-            // Slots from n_values on hold no applied argument yet. A closure with no
-            // arguments applied therefore has no children.
             Closure *cl = static_cast<Closure *>(obj);
             for (u32 i = 0; i < cl->n_values; i++)
                 if (closureSlotKind(cl, i) == 0) visit(cl->values[i].p);
             return true;
         }
         case Tag_Task: {
-            // Not declined: the scheduler installs a kill handle on a copy of a Task, not on
-            // the Task itself.
             Task *t = static_cast<Task *>(obj);
             if ((t->header.unboxed & 0x3) == 0) visit(t->value.p);
             visit(t->callback);
@@ -132,7 +139,6 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             return true;
         }
         case Tag_Array: {
-            // Slots from length up to the capacity are uninitialized.
             ElmArray *arr = static_cast<ElmArray *>(obj);
             if ((arr->header.unboxed & 0x3) == 0)
                 for (u32 i = 0; i < arr->length; i++)
@@ -149,7 +155,6 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             visit(static_cast<ElmByteBufferSlice *>(obj)->base);
             return true;
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
             ElmHashed *hd = static_cast<ElmHashed *>(obj);
             if (hashedValueKind(hd) == 0) visit(hd->value.p);
             return true;
@@ -167,7 +172,7 @@ inline bool visitHeapChildren(void *obj, F &&visit) {
             visit(static_cast<LargeByteHeader *>(obj)->body);
             return true;
 
-        // Declined: a Process is changed in place; the others are not live objects.
+        // Declined. A Process has children all the same: `root`, `stack` and `mailbox`.
         case Tag_Process:
         case Tag_Free:
         case Tag_Forward:

@@ -3,14 +3,20 @@ module Eco.MVar exposing
     , new, read, take, put, drop
     )
 
-{-| MVar concurrency primitives: create, read, take, and put.
+{-| Elm processes share no variables, and this module gives them a way to hand
+values to one another and to wait for one another.
 
-MVars are mutable variables that can be empty or full. Operations on empty
-or full MVars block until the MVar reaches the required state.
+An _MVar_ is a cell that is either empty or holds one value. `put` fills an empty
+one, `take` empties a full one, and `read` looks at the value and leaves it there.
+An operation that finds the MVar in the wrong state waits until another process
+changes it: `read` and `take` wait while it is empty, and `put` waits while it is
+full. Only the process that runs the operation waits; others go on running.
 
-The kernel implementation stores Elm values directly in a JS-side dict
-without any Bytes serialization. The encoder/decoder parameters are accepted
-for API compatibility with the XHR variant but are ignored at runtime.
+The MVar hands over the value itself, and nothing is converted to or from bytes.
+The encoder and decoder arguments are not used.
+
+An MVar keeps its value until the value is taken or the MVar is dropped, so one
+that is no longer needed should be given to `drop`.
 
 `read`, `take` and `put` fail with an `IOError` (an `OtherIOError` whose
 message is `MVar not found: <id>`) when the MVar was dropped, or was never
@@ -35,14 +41,18 @@ import Eco.Kernel.MVar
 import Task exposing (Task)
 
 
-{-| An opaque mutable variable that can hold a value of type `a`.
-An MVar is either empty or contains exactly one value.
+{-| A reference to a cell that is either empty or holds one value of type `a`.
+
+The `Int` is the number `new` gave the cell. The constructor is exposed, so an
+`MVar` can be made from any `Int` and for any `a`. `read`, `take` and `put` fail
+when no cell has that number, but nothing checks that the value has that type.
+
 -}
 type MVar a
     = MVar Int
 
 
-{-| Create a new empty MVar.
+{-| A task that creates an empty MVar, a new one each time it is run.
 -}
 new : Task x (MVar a)
 new =
@@ -50,9 +60,8 @@ new =
         |> Task.map MVar
 
 
-{-| Read the value from an MVar without removing it.
-Blocks if the MVar is empty. The decoder parameter is ignored; values are
-returned directly from the JS-side store. Fails when there is no such MVar.
+{-| Reads the value of an MVar and leaves it there. Waits while the MVar is empty.
+Fails when there is no such MVar. The decoder is not used.
 -}
 read : Bytes.Decode.Decoder a -> MVar a -> Task IOError a
 read decoder (MVar id) =
@@ -60,9 +69,9 @@ read decoder (MVar id) =
         |> Task.mapError IOErr.ofKernelTuple
 
 
-{-| Take the value from an MVar, leaving it empty.
-Blocks if the MVar is empty. The decoder parameter is ignored; values are
-returned directly from the JS-side store. Fails when there is no such MVar.
+{-| Takes the value out of an MVar, which lets a waiting `put` fill it again.
+Waits while the MVar is empty. Fails when there is no such MVar. The decoder is
+not used.
 -}
 take : Bytes.Decode.Decoder a -> MVar a -> Task IOError a
 take decoder (MVar id) =
@@ -70,9 +79,9 @@ take decoder (MVar id) =
         |> Task.mapError IOErr.ofKernelTuple
 
 
-{-| Put a value into an MVar. Blocks if the MVar is already full.
-The encoder parameter is ignored; the value is stored directly in the
-JS-side store without serialization. Fails when there is no such MVar.
+{-| Puts `value` into an MVar. Waits while the MVar is full. A waiting `take` may
+receive the value at once, which leaves the MVar empty. Fails when there is no
+such MVar. The encoder is not used.
 -}
 put : (a -> Bytes.Encode.Encoder) -> MVar a -> a -> Task IOError ()
 put encoder (MVar id) value =
@@ -80,10 +89,12 @@ put encoder (MVar id) value =
         |> Task.mapError IOErr.ofKernelTuple
 
 
-{-| Destroy an MVar, removing it from the store entirely.
-Any pending waiters are abandoned. Use only when no further access will occur:
-a later `read`, `take` or `put` of it fails. Dropping an MVar that does not
-exist is not an error.
+{-| Removes an MVar, together with any value it holds. Dropping an MVar that does
+not exist is not an error.
+
+Use it only when nothing will use the MVar again. A later `read`, `take` or `put`
+of it fails, and one that is already waiting never completes.
+
 -}
 drop : MVar a -> Task x ()
 drop (MVar id) =

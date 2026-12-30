@@ -1,21 +1,14 @@
 module ListMapTemplateTwoLevelTaintTest exposing (main)
 
-{-| Checks that `List.map` applies its callback to the elements from last to
-first when the callback passes a logging sorter to a top-level function that
-applies it.
+{-| eco calls the callback of `List.map` on the first element first, whatever the callback does.
+A fold keeps elm/core's order, because its result depends on it. The order of a map shows in
+`Debug.log` output, and there eco differs from stock Elm, whose `List.map` is a `List.foldr` and, on
+a list this short, starts from the last element.
 
-elm/core defines `List.map` with `List.foldr`, which, on a list this short,
-applies the callback to the last element first. The callback is
-`\x -> hof sorter x`, where `hof h v` is `h v` and `sorter` sorts with a
-comparator that logs its first argument. The inner lists are `[1, 1]` and
-`[2, 2]`, so the number logged names the list being sorted whichever way the
-comparator's arguments are ordered: the expected output is the log for
-`[2, 2]` immediately followed by the log for `[1, 1]`, then the unchanged
-sorted lists.
-
-eco now calls a `List.map` callback first element first whatever it does (plans/eco-span-05 D1,
-SPAN_014): only folds keep elm/core's order, so the `Debug.log` lines below come in list order, the
-reverse of stock Elm's.
+Here the callback `\x -> hof sorter x` passes a logging sorter to a top-level function that applies
+it, so the log is two calls away. The inner lists are `[1, 1]` and `[2, 2]`, so the number logged
+names the list being sorted, whichever way round `List.sortWith` passes the arguments. The log for
+`[1, 1]` must be immediately followed by the log for `[2, 2]`, and the sorted lists are unchanged.
 
 -}
 
@@ -26,6 +19,8 @@ reverse of stock Elm's.
 import Html exposing (text)
 
 
+{-| Compares two integers with `compare`, logging the first.
+-}
 loggingCompare : Int -> Int -> Order
 loggingCompare a b =
     let

@@ -22,17 +22,18 @@ namespace Eco::System {
 
 namespace {
 
-/// The most plaintext bytes one `write` passes to OpenSSL, which bounds the ciphertext one write leaves pending.
+/// The most plaintext bytes one `write` offers to OpenSSL, which bounds the ciphertext one write leaves pending.
 constexpr size_t kMaxPlain = 64 * 1024;
 /// The most ciphertext bytes one `recv` moves into the read BIO.
 constexpr size_t kRecvChunk = 32 * 1024;
-/// The message of a failed handshake whose peer went away with no TLS error to report.
+/// The message recorded for a failed handshake when there is no verification failure, no OpenSSL error and no earlier
+/// error to report, as when the peer closes the connection.
 constexpr const char* kDisconnected =
     "Client network socket disconnected before secure TLS connection was established";
 
 /// A transport that stands for a TLS session that could not be set up: its handshake, reads, writes and shutdown all
-/// fail, with the error it was made with. A factory returns one instead of null so that the connection fails rather
-/// than falling back to plain bytes.
+/// fail, with the error it was made with and `errNo` 0. A factory returns one instead of null so that the connection
+/// fails rather than falling back to plain bytes.
 class FailedTransport final : public Transport {
 public:
     /// Creates a transport that fails with `code` and `message`.
@@ -53,9 +54,10 @@ public:
 /// by `std::unique_ptr` and must not be copied or moved: either would free the `SSL` object twice.
 class TlsTransport final : public Transport {
 public:
-    /// Creates the transport for `ssl`, whose memory BIOs must already be attached, over the socket `fd`, and takes
-    /// ownership of `ssl`. `cfg` is kept alive as long as the transport. `verify`, `serverName` and `ipLiteral` are
-    /// used only to report a failed certificate verification on a client.
+    /// Creates the transport for `ssl`, which must not be null and must already have its memory BIOs attached and its
+    /// role set, over the non-blocking socket `fd`. It takes ownership of `ssl`, but not of `fd`, which must stay open
+    /// while the transport is called. `cfg` is kept alive as long as the transport. `verify`, `serverName` and
+    /// `ipLiteral` are used only to report a failed certificate verification on a client.
     TlsTransport(int fd, SSL* ssl, std::shared_ptr<void> cfg, bool isServer, bool verify,
                  std::string serverName, bool ipLiteral)
         : fd_(fd), ssl_(ssl), cfg_(std::move(cfg)), isServer_(isServer), verify_(verify),
@@ -67,7 +69,8 @@ public:
     ~TlsTransport() override { SSL_free(ssl_); }
 
     /// Returns 1 with exactly one of `wantRead` and `wantWrite` set when it must wait for the socket, and 0 only once
-    /// the final flight has been sent. On failure it sends what OpenSSL queued (usually an alert), best effort.
+    /// the final flight has been sent. When OpenSSL fails the handshake, it tries once to send what OpenSSL queued,
+    /// such as an alert.
     int handshake() override {
         wantRead = wantWrite = false;
         ERR_clear_error();
@@ -93,7 +96,7 @@ public:
                     return 1;
                 }
                 ssize_t g = fill();
-                if (g >= 0) continue;   // on EOF, the next step reports the failure
+                if (g >= 0) continue;   // at the end of input, the next step reports the failure
                 if (g == -1) {
                     wantRead = true;
                     return 1;
@@ -110,14 +113,15 @@ public:
         }
     }
 
-    /// Reads from the socket, one chunk each time OpenSSL needs input, until a record yields plaintext or the socket
-    /// would block. A close_notify is the end of input, and so is a TCP FIN without one where the context set
-    /// `SSL_OP_IGNORE_UNEXPECTED_EOF`; every later call returns 0. A failed `recv` reports the errno's name.
+    /// Returns plaintext that OpenSSL already holds without reading the socket. Otherwise reads the socket, one chunk
+    /// each time OpenSSL needs input, until there is plaintext or the socket would block. A close_notify is the end of
+    /// input, and so is a TCP FIN without one where the context set `SSL_OP_IGNORE_UNEXPECTED_EOF`; every later call
+    /// returns 0. A broken transport can still be read.
     ssize_t read(char* buf, size_t n) override {
         wantRead = wantWrite = false;
         if (readEof_) return 0;
         ERR_clear_error();
-        (void)sendOut();   // best effort: a failed send is reported by the next write or flush
+        (void)sendOut();   // best effort: write, flush, or shutdownWrite unless `shut_` is Done, reports a failure
         for (;;) {
             size_t got = 0;
             int rc = SSL_read_ex(ssl_, buf, n, &got);
@@ -154,8 +158,9 @@ public:
     }
 
     /// Accepts at most `kMaxPlain` bytes, and none (returning -1 with `wantWrite` set) while earlier output is still
-    /// pending. Accepted bytes are encrypted at once; records the socket does not take stay pending.
-    /// Once the transport is broken, every call returns -2, with the error of the send that broke it.
+    /// pending. Accepted bytes are encrypted at once; records the socket does not take stay pending. If sending the
+    /// records fails, it returns -2, although OpenSSL has taken the bytes and some may have been sent. Once the
+    /// transport is broken, every call returns -2, with the error of the send that broke it.
     ssize_t write(const char* buf, size_t n) override {
         wantRead = wantWrite = false;
         if (broken_) return sendFailure();
@@ -194,9 +199,10 @@ public:
         }
     }
 
-    /// Queues a close_notify, unless the handshake has not completed or the session has failed or is broken, and
-    /// then shuts down the socket's write side once everything pending has been sent, unless a send fails or the
-    /// transport is broken. Returns 1 while that waits for the socket.
+    /// Queues a close_notify, unless the handshake has not completed, an OpenSSL call has failed or the transport is
+    /// broken. Then shuts down the socket's write side once everything pending has been sent, which `flush` completes
+    /// if it has to wait. A broken transport fails instead, unless a `flush` has already failed. Once the shutdown has
+    /// finished, or it or a `flush` has failed, calls return 0.
     int shutdownWrite() override {
         wantRead = wantWrite = false;
         if (shut_ == Shut::Done) return 0;
@@ -213,7 +219,8 @@ public:
         return rc < 0 ? -1 : 0;
     }
 
-    /// Returns false once the transport is broken, whatever was queued.
+    /// Also returns true while only the shutdown of the socket's write side is left to do, so that `flush` is called
+    /// for it. Returns false once the transport is broken.
     bool hasPendingWrite() const override {
         if (broken_) return false;
         return outOff_ < out_.size() || BIO_ctrl_pending(wbio_) > 0 || shut_ == Shut::Pending;
@@ -248,7 +255,7 @@ public:
     }
 
     /// Reports the protocol version and cipher by OpenSSL's names, and the ALPN protocol selected, empty when none
-    /// was. Returns false until the handshake has completed.
+    /// was. Returns false until OpenSSL has completed the handshake.
     bool info(TlsInfo& out) const override {
         if (!hsDone_) return false;
         const char* v = SSL_get_version(ssl_);
@@ -265,12 +272,12 @@ public:
 
 private:
     /// How far `shutdownWrite` has got: not asked for, waiting for pending output to be sent before the FIN, or
-    /// finished.
+    /// over: finished, failed, or ended by a failed `flush` even if it was not asked for.
     enum class Shut : uint8_t { None, Pending, Done };
 
     /// Sends the pending ciphertext, taking more from the write BIO as it goes. Returns 0 when nothing is left, 1 when
-    /// the socket would block, or -2 when the transport is broken, either already or by a failed send, which drops
-    /// everything pending and sets the errno error.
+    /// the socket would block, or -2 when the transport is broken. A failed send breaks it: everything pending is
+    /// dropped and the errno error is recorded. If it was broken already, the shared error fields are left alone.
     int sendOut() {
         if (broken_) return -2;
         for (;;) {
@@ -300,7 +307,7 @@ private:
             outOff_ = 0;
             (void)BIO_reset(wbio_);
             failErrno(e);
-            sendErrNo_ = errNo;   // kept apart: a later failed recv overwrites the shared fields (TLS-08)
+            sendErrNo_ = errNo;   // kept apart: a later failed read overwrites the shared fields
             sendErrCode_ = errCode;
             sendErrMessage_ = errMessage;
             return -2;
@@ -348,8 +355,9 @@ private:
     }
 
     /// Records why the handshake failed with the `SSL_get_error` result `err`, as the header's file comment describes,
-    /// marks the session failed, and sends what OpenSSL queued, best effort. A failed verification takes precedence
-    /// over an OpenSSL error; an error code already set is kept when there is neither.
+    /// sets `fatal_`, and tries once to send what OpenSSL queued. If that send fails, its error replaces the one
+    /// recorded. A failed verification takes precedence over an OpenSSL error; an error code already set is kept when
+    /// there is neither.
     void handshakeFailed(int err) {
         fatal_ = true;
         unsigned long e = ERR_peek_error();
@@ -379,7 +387,7 @@ private:
     }
 
     /// Records why a read or write failed with the `SSL_get_error` result `err`: the queued OpenSSL error, or else
-    /// ECONNRESET. Marks the session failed, so that `shutdownWrite` sends no close_notify.
+    /// ECONNRESET. Sets `fatal_`, so that `shutdownWrite` sends no close_notify.
     void protocolFailed(int err) {
         fatal_ = true;
         unsigned long e = ERR_peek_error();
@@ -399,7 +407,7 @@ private:
     SSL* ssl_;    ///< Owned; freed in the destructor; never null.
     BIO* rbio_ = nullptr;   ///< The read BIO, owned by `ssl_`.
     BIO* wbio_ = nullptr;   ///< The write BIO, owned by `ssl_`.
-    std::shared_ptr<void> cfg_;   ///< Kept alive: a server context's ALPN callback points to it.
+    std::shared_ptr<void> cfg_;   ///< Only kept alive: a server context's ALPN callback points to it.
     const bool isServer_;
     const bool verify_;
     const std::string serverName_;
@@ -409,22 +417,22 @@ private:
     size_t outOff_ = 0;
     bool hsDone_ = false;
     bool sockEof_ = false;     ///< `recv` returned 0.
-    bool readEof_ = false;     ///< The session reported the end of input.
+    bool readEof_ = false;     ///< `read` has returned 0, and always will.
     bool broken_ = false;      ///< A send failed: nothing more goes out.
     int sendErrNo_ = 0;           ///< The error of the send that set `broken_`.
     std::string sendErrCode_;
     std::string sendErrMessage_;
-    bool fatal_ = false;       ///< The handshake, a read or a write failed.
+    bool fatal_ = false;       ///< An OpenSSL call failed, so no close_notify may be sent. Not for socket errors.
     Shut shut_ = Shut::None;
 };
 
-// TLS-01: copying or moving would free the `SSL` object twice; `Transport` deletes the copy operations, which also
-// suppresses the implicit moves.
+// A copy or a move would free the `SSL` object twice. `Transport` deletes the copy operations, which also leaves this
+// class with no move operations.
 static_assert(!std::is_copy_constructible_v<TlsTransport> && !std::is_copy_assignable_v<TlsTransport> &&
               !std::is_move_constructible_v<TlsTransport> && !std::is_move_assignable_v<TlsTransport>);
 
-/// Attaches a new read and write memory BIO to `ssl`, which then owns them, and returns true, or returns false,
-/// with nothing attached, when one cannot be allocated.
+/// Attaches a new read and a new write memory BIO to `ssl`, which then owns them, and returns true. Returns false, with
+/// nothing attached, when one cannot be allocated. `ssl` must not be null.
 bool attachBios(SSL* ssl) {
     BIO* r = BIO_new(BIO_s_mem());
     BIO* w = BIO_new(BIO_s_mem());
@@ -438,7 +446,7 @@ bool attachBios(SSL* ssl) {
 }
 
 /// Returns a `FailedTransport` for the first OpenSSL error queued on this thread, with a message prefixed by `what`,
-/// and clears the queue.
+/// which must not be null, and clears the queue. With no error queued the code is `ERR_SSL_UNKNOWN`.
 std::unique_ptr<Transport> failed(const char* what) {
     unsigned long e = ERR_get_error();
     ERR_clear_error();

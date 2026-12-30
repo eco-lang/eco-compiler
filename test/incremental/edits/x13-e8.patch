@@ -1,0 +1,13 @@
+--- a/Compiler/IR/Mono.elm
++++ b/Compiler/IR/Mono.elm
+@@ -3961,8 +3961,8 @@
+ {-| Returns the type of an expression. For `MonoUnit` it is `MUnit`.
+ -}
+ typeOf : MonoExpr -> MonoType
+-typeOf expr =
+-    case expr of
++typeOf e =
++    case e of
+         MonoLiteral _ t ->
+             t
+ 

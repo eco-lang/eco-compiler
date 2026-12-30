@@ -1,9 +1,13 @@
 //===- FileSystem.cpp - eco/system kernel module FileSystem (bodies) ------===//
 //
-// The bodies behind FileSystem.hpp. Everything here runs on the eco thread except the lambda that
-// `fsPoolSubmit` hands to the pool, which runs the worker operation on a worker thread and captures only the
-// operation, a copy of its `FsArgs` and, for a FileSystem handle, the handle's id. The open-handle table is
-// guarded by a mutex because those lambdas update it too.
+// Everything here runs on the eco thread except the lambdas that `fsPoolSubmit` hands to the pool, and what they
+// call. Those run the worker operation on a worker thread, and capture only plain data: the operation, its `FsArgs`
+// and, for a handle, the id. They also update the open-handle table, so a mutex guards it.
+//
+// A close must not free an fd while another worker is using it. Each table entry therefore counts the operations
+// submitted on it, and the close waits on its worker for that count to reach 0. If a heap reset drops the entry, the
+// close may go ahead while an operation is still running. The wait cannot starve the operations it waits for of a
+// worker: the pool starts jobs in the order they were submitted, so they already have one.
 //
 //===----------------------------------------------------------------------===//
 
@@ -34,7 +38,7 @@ namespace Eco::System::Fs {
 
 namespace {
 
-/// Closes `fd`: `::close`, or the CRT's `::_close` on Windows, which has no POSIX `close`.
+/// Closes `fd`, and returns 0, or -1 with `errno` set.
 int closeFd(int fd) {
 #if defined(_WIN32)
     return ::_close(fd);
@@ -44,37 +48,39 @@ int closeFd(int fd) {
 }
 
 
-/// One open FileSystem handle: its fd, the operations on it submitted and not yet finished, and whether a close
-/// has been asked for, after which no new operation may start.
+/// One open handle. All its members are guarded by `HandleTable::m`.
 struct HandleEntry {
     int fd = -1;
-    int inFlight = 0;
-    bool closing = false;
+    int inFlight = 0;       ///< The operations submitted on the handle and not yet finished, a close not counted.
+    bool closing = false;   ///< Whether a close is pending. No operation may start while this is set.
 };
 
-/// The open-handle table: each handle id that a successful `open` returned and whose close has not yet finished.
-/// Ids count up from 1 and are never reused, so a closed handle cannot come to name a later open's fd (FS-01).
-/// Guarded by `m`: the eco thread looks ids up and the pool workers count operations out; `idle` is notified
-/// whenever an entry's `inFlight` drops.
+/// The open-handle table: each handle whose close has not finished, by id, until `currentHandles` drops it after a heap
+/// reset.
+///
+/// `m` guards every other member except `idle`, for reading as well as writing, since pool workers use the table too.
 struct HandleTable {
     std::mutex m;
-    std::condition_variable idle;
+    std::condition_variable idle;   ///< Notified whenever an entry's `inFlight` drops, for closes that wait on it.
     std::unordered_map<int64_t, HandleEntry> entries;
-    int64_t nextId = 1;
-    uint64_t generation = 0;   // The heap generation the entries were opened in; 0 before the first check.
+    int64_t nextId = 1;        ///< Only ever goes up, so that an old id cannot come to name a later file.
+    uint64_t generation = 0;   ///< The heap generation the entries were opened in; 0 before the first check.
 };
 
-/// Returns the open-handle table, created on first use and never destroyed, so a worker finishing at exit never
-/// uses a destroyed table. Any thread; the eco thread uses `currentHandles`.
+/// Returns the open-handle table, created on first use. It is never destroyed, so a worker still running while the
+/// process exits can use it. Any thread may call this; code on the eco thread that looks up or adds a handle calls
+/// `currentHandles` instead.
 HandleTable& openHandles() {
     static auto* t = new HandleTable();   // leaky
     return *t;
 }
 
-/// Returns the open-handle table after making it belong to the current heap generation. A heap reset (tests
-/// only) ends the program that opened the handles, so the first eco-thread call after one closes the fd of every
-/// idle handle with `::close` and empties the table (RESET-04); a handle with an operation or a close still
-/// running is only dropped, its fd left to that work. `nextId` keeps counting, so no id is reused. Eco thread.
+/// Returns the open-handle table, first dropping any handles from before a heap reset. Eco thread only.
+///
+/// A reset ends the program that opened the handles, so nothing else would close their fds. The first call after one
+/// closes the fd of each idle handle and empties the table. A handle with a close pending is dropped and its fd left to
+/// that close. One with an operation pending is dropped too, and its fd stays open, because the operation may be using
+/// it.
 HandleTable& currentHandles() {
     auto& t = openHandles();
     const uint64_t gen = Allocator::instance().heapGeneration();
@@ -92,7 +98,8 @@ HandleTable& currentHandles() {
     return t;
 }
 
-/// Counts one operation on handle `id` as finished and wakes a close waiting for it. Any thread.
+/// Counts one operation on handle `id` as finished and wakes the closes that are waiting. Does nothing to the table if
+/// a heap reset has dropped the handle. Any thread.
 void handleOpDone(int64_t id) {
     auto& t = openHandles();
     {
@@ -104,7 +111,7 @@ void handleOpDone(int64_t id) {
 }
 
 /// Returns a copy of the payload `captured`, built by `packFsArgs`, with `s2` copied as Bytes when `s2Bytes`
-/// and as a String otherwise. Does not allocate on the Elm heap, so the raw tuple pointers it reads stay valid.
+/// and as a String otherwise. Does not allocate on the Elm heap, so the raw tuple pointers it uses stay valid.
 FsArgs unpack(HPointer captured, bool s2Bytes) {
     FsArgs a;
     Tuple2* outer = asTuple2(captured);
@@ -122,8 +129,8 @@ FsArgs unpack(HPointer captured, bool s2Bytes) {
 
 /// Returns a message in node's style for errno `err` named `code`: `code`, ": ", and `strerror(err)` with its
 /// first letter lower-cased, followed by ", " and `syscall` when that is not empty, and then, only in that case,
-/// by the quoted `path` when that is not empty, as in "ENOENT: no such file or directory, open '/x'". `syscall` may be
-/// null. Eco thread only, since `strerror` is not synchronised.
+/// by the quoted `path` when that is not empty, as in "ENOENT: no such file or directory, open '/x'". `syscall`
+/// may be null. Eco thread only, since `strerror` is not synchronised.
 std::string nodeMessage(const char* code, int err, const char* syscall, const std::string& path) {
     const char* m = std::strerror(err);
     std::string desc = m ? m : "unknown error";
@@ -165,7 +172,7 @@ HPointer dirList(const std::vector<std::pair<std::string, int64_t>>& entries) {
 /// Returns the Task for the finished operation in `pr`, which must hold an `FsRes`: the FErr failure when it
 /// failed, and otherwise a Task that succeeds with the value its `kind` names. For a stream kind, the fd is
 /// handed to a new `FdChannel` with the options in the result, the channel to a new stream pair, and the
-/// Task succeeds with the pair's id. It is the completion for every kind but `Open`.
+/// Task succeeds with the pair's id. It is the pool completion for every `FsKind` but `Open`.
 HPointer fsComplete(PoolResult& pr) {
     FsRes& r = pr.as<FsRes>();
     if (r.err != 0 || !r.code.empty()) return failRes(r);
@@ -203,7 +210,7 @@ HPointer fsComplete(PoolResult& pr) {
 
 /// Returns the Task for a finished `open`, as `fsComplete` does. When the open succeeded, it first adds the new
 /// fd to the open-handle table under a fresh id, which the Task succeeds with in place of the fd; if that cannot
-/// be done, the fd is closed before the exception goes on.
+/// be done, the fd is closed before the exception goes on. It is the pool completion for `FsKind::Open`.
 HPointer fsCompleteOpen(PoolResult& pr) {
     FsRes& r = pr.as<FsRes>();
     if (r.err == 0 && r.code.empty()) {
@@ -279,7 +286,7 @@ HPointer fsPoolSubmit(FsOp op, FsKind kind, HPointer captured, HPointer resume) 
             }
         }
         // From here until the submit returns, a handle's mark (closing, or one more in flight) must be undone if
-        // anything throws: otherwise the handle would stay unusable with its fd open (FS-03).
+        // anything throws: otherwise no close of the handle could finish, and its fd would stay open for good.
         try {
             if (kind == FsKind::TempDir) args.s1 = joinTmp(tmpDirectoryString(), args.s1);
 
@@ -289,8 +296,6 @@ HPointer fsPoolSubmit(FsOp op, FsKind kind, HPointer captured, HPointer resume) 
             CompleteFn complete = kind == FsKind::Open ? &fsCompleteOpen : &fsComplete;
             std::function<PoolResult()> work;
             if (isClose) {
-                // The close waits for the operations started before it, so none can reach the fd once it is
-                // closed and perhaps reused; they were submitted earlier, so a worker has already taken each.
                 work = [op, id, a = std::move(args)]() -> PoolResult {
                     auto& t = openHandles();
                     {
@@ -309,6 +314,7 @@ HPointer fsPoolSubmit(FsOp op, FsKind kind, HPointer captured, HPointer resume) 
                 };
             } else if (handle) {
                 work = [op, id, a = std::move(args)]() -> PoolResult {
+                    // A destructor, so that an operation that throws is counted as finished too.
                     struct Done {
                         int64_t id;
                         ~Done() { handleOpDone(id); }

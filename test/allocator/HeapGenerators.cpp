@@ -1,3 +1,23 @@
+// Property tests of the collector need arbitrary object graphs. A generated graph is only a description, a list of
+// nodes and the indices of its roots, and this file turns the nodes into real heap objects.
+//
+// The nodes are built in order, and a node's boxed fields may refer only to nodes built before it, so a graph has no
+// cycles. A description holds arbitrary child numbers. Each is reduced modulo the number of objects built so far, and
+// where there are none yet the field holds the Empty constant. The field group of a `DynRecord` is the exception: its
+// number is not reduced, and the field is Empty when the number is out of range. When it is in range, the object it
+// names may have any tag.
+//
+// The objects are for a collector to trace, not for Elm code to use:
+//   - every unboxed field of one object holds the same value, and its slot is marked as an Int whatever the value is,
+//     even a Float or the word of an embedded constant. A collector does not trace a slot of any unboxed kind;
+//   - a closure's evaluator is an arbitrary word, so the closure must never be called.
+//
+// Nothing here roots an object. `allocateHeapGraph` and `allocateList` allocate through `Allocator::allocate`, which
+// may collect, and they keep plain addresses between allocations. The caller must therefore give them a nursery with
+// room for everything they build, or a collection may leave those addresses stale. The addresses that
+// `allocateHeapGraph` returns can go stale at any later collection in the same way. An address that
+// `allocateHeapGraphInOldGen` returns goes stale when a major collection frees its object or a compaction moves it.
+
 #include <cassert>
 #include <algorithm>
 #include "Allocator.hpp"
@@ -7,11 +27,7 @@
 
 namespace Elm {
 
-// ============================================================================
-// Allocation Implementation
-// ============================================================================
-
-// Helper to create a constant HPointer.
+/// Returns the word for the embedded constant `c`. For `Const_NullCons`, the index in the word is 0.
 static HPointer createConstant(Constant c) {
     HPointer ptr{};
     ptr.ptr_ind = 1;
@@ -19,31 +35,35 @@ static HPointer createConstant(Constant c) {
     return ptr;
 }
 
-// Helper to build a 2-bit-per-slot unboxed bitmap for variable-sized structures.
-// `max_bits` is the bitmap width (as used by the container); slots consume
-// 2 bits each. Test harnesses pass Int (kind 01) as the default primitive kind.
+/// Returns the bitmap of 2-bit slot kinds for `boxed_flags`: 0, boxed, where the flag is true, and 1, Int, where it is
+/// false.
+///
+/// `max_bits` is the width in bits of the container's bitmap field. Flags past the `max_bits / 2` slots it covers are
+/// ignored. An object may have fewer fields than there are flags, and the kinds past its last field are then set too.
 static u64 buildUnboxedBitmap(const std::vector<bool>& boxed_flags, size_t max_bits) {
     u64 bitmap = 0;
     const size_t max_slots = max_bits / 2;
     for (size_t i = 0; i < std::min(boxed_flags.size(), max_slots); i++) {
-        if (!boxed_flags[i]) {  // Unboxed when flag is false — encode as Int (kind 01).
+        if (!boxed_flags[i]) {
             bitmap |= (1ULL << (2 * i));
         }
     }
     return bitmap;
 }
 
-// Helper to make Unboxable for ConsHeadDesc.
+/// Returns the slot value that `head` describes for the head of a list cell.
+///
+/// A boxed head refers to the object of `allocated` at `head.child_index` modulo their number, or is Empty when there
+/// are none. Otherwise the value is the one `head.unboxed` selects: a raw Int, Float or Char from `head`, or the word
+/// of an embedded constant.
 static Unboxable makeUnboxableFromConsHead(const ConsHeadDesc& head, const std::vector<void*>& allocated) {
     Unboxable val;
     if (head.head_boxed && !allocated.empty()) {
         size_t idx = head.child_index % allocated.size();
         val.p = AllocatorTestAccess::toPointer(allocated[idx]);
     } else if (head.head_boxed && allocated.empty()) {
-        // No objects to reference, use Nil constant.
         val.p = createConstant(Const_Empty);
     } else {
-        // Unboxed: use primitive value or constant based on head.unboxed.
         switch (head.unboxed) {
             case UnboxedInt:
                 val.i = head.int_val;
@@ -80,19 +100,21 @@ static Unboxable makeUnboxableFromConsHead(const ConsHeadDesc& head, const std::
     return val;
 }
 
+/// Returns the value for one field of the object that `desc` describes.
+///
+/// When `is_boxed`, the field refers to the object of `allocated` at `child_index` modulo their number, or is Empty
+/// when there are none. Otherwise the value is the one `desc.unboxed` selects: a raw Int, Float or Char from `desc`,
+/// or the word of an embedded constant.
 static Unboxable makeUnboxable(bool is_boxed, const HeapObjectDesc &desc, const std::vector<void *> &allocated,
                                size_t child_index) {
     Unboxable val;
 
     if (is_boxed && !allocated.empty()) {
-        // Boxed: pointer to existing object.
         size_t idx = child_index % allocated.size();
         val.p = AllocatorTestAccess::toPointer(allocated[idx]);
     } else if (is_boxed && allocated.empty()) {
-        // No objects to reference, use Nil constant.
         val.p = createConstant(Const_Empty);
     } else {
-        // Unboxed: use primitive value or constant based on desc.unboxed.
         switch (desc.unboxed) {
             case UnboxedInt:
                 val.i = desc.int_val;
@@ -130,40 +152,38 @@ static Unboxable makeUnboxable(bool is_boxed, const HeapObjectDesc &desc, const 
     return val;
 }
 
+// The cells are built from the last element to the first, so that each cell's tail exists before the cell does.
 HPointer allocateList(const ListDesc& list_desc, const std::vector<void*>& allocated) {
     auto& alloc = Allocator::instance();
 
-    // Start with Nil constant (the unified empty constant).
     HPointer tail = createConstant(Const_Empty);
 
-    // Build list from end to beginning.
     for (auto it = list_desc.elements.rbegin(); it != list_desc.elements.rend(); ++it) {
         void* cons_obj = alloc.allocate(sizeof(Cons), Tag_Cons);
         Cons* cons = static_cast<Cons*>(cons_obj);
         Header* hdr = getHeader(cons_obj);
 
-        // Set head (boxed or unboxed).
         cons->head = makeUnboxableFromConsHead(*it, allocated);
 
-        // Set tail to previous tail.
         cons->tail = tail;
 
-        // Set unboxed flag in header (bit 0 = head unboxed).
+        // The kind of the head: boxed, or Int whatever the raw value is.
         hdr->unboxed = it->head_boxed ? 0 : 1;
 
-        // Update tail for next iteration.
         tail = AllocatorTestAccess::toPointer(cons_obj);
     }
 
-    return tail;  // Returns head of list (or Nil if empty).
+    return tail;
 }
 
+// `Allocator::allocate` writes the whole header, `size` included. Only a String's `size` is set again here, because the
+// allocator works it out from a byte count that has been rounded up. For the same reason a `FieldGroup`'s `size` may be
+// one more than its `count`.
 std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) {
     auto &alloc = Allocator::instance();
     std::vector<void *> allocated;
     allocated.reserve(nodes.size());
 
-    // Allocate all objects.
     for (const auto &desc: nodes) {
         void *obj = nullptr;
 
@@ -190,8 +210,7 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
             }
 
             case HeapObjectDesc::String: {
-                // Empty strings should use Const_Empty, not heap allocation.
-                // Generator should prevent this, but assert for safety.
+                // An empty String is the Empty constant, never a heap object. The generator makes no such description.
                 if (desc.string_chars.empty()) {
                     std::cerr << "ERROR: Empty string generated - should use Const_Empty" << std::endl;
                     std::abort();
@@ -213,16 +232,15 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
                 Tuple2 *tuple = static_cast<Tuple2 *>(obj);
                 Header *hdr = getHeader(obj);
 
-                // Create fields (may reference previously allocated objects).
                 tuple->a = makeUnboxable(desc.a_boxed, desc, allocated, desc.child_a);
                 tuple->b = makeUnboxable(desc.b_boxed, desc, allocated, desc.child_b);
 
-                // Set unboxed flags.
+                // One 2-bit kind per field: 0 is boxed, 1 is Int.
                 hdr->unboxed = 0;
                 if (!desc.a_boxed)
                     hdr->unboxed |= 1;
                 if (!desc.b_boxed)
-                    hdr->unboxed |= (1u << 2);  // slot 1 kind bits [2,3]
+                    hdr->unboxed |= (1u << 2);
                 break;
             }
 
@@ -231,27 +249,25 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
                 Tuple3 *tuple = static_cast<Tuple3 *>(obj);
                 Header *hdr = getHeader(obj);
 
-                // Create fields (may reference previously allocated objects).
                 tuple->a = makeUnboxable(desc.a_boxed, desc, allocated, desc.child_a);
                 tuple->b = makeUnboxable(desc.b_boxed, desc, allocated, desc.child_b);
                 tuple->c = makeUnboxable(desc.c_boxed, desc, allocated, desc.child_c);
 
-                // Set unboxed flags.
+                // One 2-bit kind per field: 0 is boxed, 1 is Int.
                 hdr->unboxed = 0;
                 if (!desc.a_boxed)
                     hdr->unboxed |= 1;
                 if (!desc.b_boxed)
-                    hdr->unboxed |= (1u << 2);  // slot 1 kind bits [2,3]
+                    hdr->unboxed |= (1u << 2);
                 if (!desc.c_boxed)
-                    hdr->unboxed |= (1u << 4);  // slot 2 kind bits [4,5]
+                    hdr->unboxed |= (1u << 4);
                 break;
             }
 
             case HeapObjectDesc::Custom: {
                 size_t num_values = std::min(desc.custom_values_boxed.size(), desc.custom_child_values.size());
-                // HEAP_044: a nullary ctor is an embedded constant, never a heap
-                // Custom (the validate pre-walk rejects one). Give a would-be
-                // 0-field Custom one unboxed Int field instead.
+                // A constructor without fields is an embedded constant, never a heap Custom, and heap validation
+                // aborts on one. A description with no fields gets one unboxed Int field instead.
                 const bool pad = (num_values == 0);
                 size_t size = sizeof(Custom) + (pad ? 1 : num_values) * sizeof(Unboxable);
                 obj = alloc.allocate(size, Tag_Custom);
@@ -289,13 +305,12 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
                 obj = alloc.allocate(size, Tag_DynRecord);
                 DynRecord *dynrec = static_cast<DynRecord *>(obj);
 
-                dynrec->unboxed = 0;  // DynRecord values are all HPointers.
+                dynrec->unboxed = 0;
 
-                // Set fieldgroup reference (clamp to valid range or use default).
+                // Not reduced modulo the count, unlike the values below.
                 if (!allocated.empty() && desc.dynrec_child_fieldgroup < allocated.size()) {
                     dynrec->fieldgroup = AllocatorTestAccess::toPointer(allocated[desc.dynrec_child_fieldgroup]);
                 } else {
-                    // Create Nil constant if no valid fieldgroup.
                     dynrec->fieldgroup = createConstant(Const_Empty);
                 }
 
@@ -324,8 +339,8 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
             }
 
             case HeapObjectDesc::Closure: {
-                // At most CLOSURE_HDR_SLOTS (20) values: all kinds inline, K = 0,
-                // so header.size == num_values (closure layout v2).
+                // With at most `CLOSURE_HDR_SLOTS` values, every kind fits in the closure's own bitmap and no extension
+                // kind words are needed.
                 size_t num_values = std::min({desc.closure_values_boxed.size(), desc.closure_child_values.size(),
                                               size_t{CLOSURE_HDR_SLOTS}});
                 size_t size = sizeof(Closure) + num_values * sizeof(Unboxable);
@@ -353,26 +368,31 @@ std::vector<void *> allocateHeapGraph(const std::vector<HeapObjectDesc> &nodes) 
     return allocated;
 }
 
+// A node whose allocation fails is left out of the result, so later objects then have a lower index than their nodes,
+// and references are resolved against the objects actually built.
+//
+// `OldGenSpace::allocate` writes a header that holds only a colour, so the tag and the kinds are set here, and so is
+// the size of a String, Custom, Record, DynRecord or FieldGroup.
 std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                                                const std::vector<HeapObjectDesc> &nodes) {
     std::vector<void *> allocated;
     allocated.reserve(nodes.size());
 
-    // Helper lambda for allocating and initializing header in old gen.
+    // Returns a new object with its tag set, or null if the old generation has no room. `header.size` is left at 0,
+    // and `getObjectSize` needs it for an object of variable size.
     auto allocInOldGen = [&oldgen](size_t size, Tag tag) -> void* {
         void* obj = oldgen.allocate(size);
         if (obj) {
             Header* hdr = getHeader(obj);
             hdr->tag = tag;
-            // Note: Don't overwrite color - allocate() already set it correctly
-            // based on current GC phase (Black during marking/sweeping, White otherwise).
+            // The colour is left alone: `allocate` chose it by the collector's phase, and an object allocated during
+            // a mark or sweep must stay black.
             hdr->age = 0;
             hdr->unboxed = 0;
         }
         return obj;
     };
 
-    // Allocate all objects.
     for (const auto &desc: nodes) {
         void *obj = nullptr;
 
@@ -402,7 +422,7 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
             }
 
             case HeapObjectDesc::String: {
-                // Empty strings should use Const_Empty, not heap allocation.
+                // An empty String is the Empty constant, never a heap object. The generator makes no such description.
                 if (desc.string_chars.empty()) {
                     std::cerr << "ERROR: Empty string generated - should use Const_Empty" << std::endl;
                     std::abort();
@@ -413,7 +433,7 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                 if (!obj) break;
                 ElmString *elm_string = static_cast<ElmString *>(obj);
                 Header* hdr = getHeader(obj);
-                hdr->size = desc.string_chars.size();  // Required for getObjectSize()
+                hdr->size = desc.string_chars.size();
                 initStringHashSlot(elm_string);
                 for (size_t i = 0; i < desc.string_chars.size(); i++) {
                     elm_string->chars[i] = desc.string_chars[i];
@@ -427,16 +447,15 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                 Tuple2 *tuple = static_cast<Tuple2 *>(obj);
                 Header *hdr = getHeader(obj);
 
-                // Create fields (may reference previously allocated objects).
                 tuple->a = makeUnboxable(desc.a_boxed, desc, allocated, desc.child_a);
                 tuple->b = makeUnboxable(desc.b_boxed, desc, allocated, desc.child_b);
 
-                // Set unboxed flags.
+                // One 2-bit kind per field: 0 is boxed, 1 is Int.
                 hdr->unboxed = 0;
                 if (!desc.a_boxed)
                     hdr->unboxed |= 1;
                 if (!desc.b_boxed)
-                    hdr->unboxed |= (1u << 2);  // slot 1 kind bits [2,3]
+                    hdr->unboxed |= (1u << 2);
                 break;
             }
 
@@ -446,37 +465,34 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                 Tuple3 *tuple = static_cast<Tuple3 *>(obj);
                 Header *hdr = getHeader(obj);
 
-                // Create fields (may reference previously allocated objects).
                 tuple->a = makeUnboxable(desc.a_boxed, desc, allocated, desc.child_a);
                 tuple->b = makeUnboxable(desc.b_boxed, desc, allocated, desc.child_b);
                 tuple->c = makeUnboxable(desc.c_boxed, desc, allocated, desc.child_c);
 
-                // Set unboxed flags.
+                // One 2-bit kind per field: 0 is boxed, 1 is Int.
                 hdr->unboxed = 0;
                 if (!desc.a_boxed)
                     hdr->unboxed |= 1;
                 if (!desc.b_boxed)
-                    hdr->unboxed |= (1u << 2);  // slot 1 kind bits [2,3]
+                    hdr->unboxed |= (1u << 2);
                 if (!desc.c_boxed)
-                    hdr->unboxed |= (1u << 4);  // slot 2 kind bits [4,5]
+                    hdr->unboxed |= (1u << 4);
                 break;
             }
 
             case HeapObjectDesc::Custom: {
                 size_t num_values = std::min(desc.custom_values_boxed.size(), desc.custom_child_values.size());
-                // HEAP_044 (as in the nursery generator above): a nullary ctor is
-                // an embedded constant, never a heap Custom -- the validate mark
-                // rejects one. Give a would-be 0-field Custom one unboxed field.
+                // As in `allocateHeapGraph`, a description with no fields gets one unboxed Int field.
                 const bool pad = (num_values == 0);
                 size_t size = sizeof(Custom) + (pad ? 1 : num_values) * sizeof(Unboxable);
-                // Narrow only (K = 0; sizes capped by gen::resize): wide objects are
-                // covered by WideObjectTest.cpp (HEAP_019).
+                // More fields would need extension kind words, which this function does not write. WideObjectTest.cpp
+                // tests objects that have them.
                 assert(num_values <= CUSTOM_HDR_SLOTS);
                 obj = allocInOldGen(size, Tag_Custom);
                 if (!obj) break;
                 Custom *custom = static_cast<Custom *>(obj);
                 Header* hdr = getHeader(obj);
-                hdr->size = pad ? 1 : num_values;  // Required for getObjectSize()
+                hdr->size = pad ? 1 : num_values;
 
                 custom->ctor = desc.ctor;
                 custom->unboxed = pad ? 1 : buildUnboxedBitmap(desc.custom_values_boxed, 48);
@@ -492,12 +508,12 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
             case HeapObjectDesc::Record: {
                 size_t num_values = std::min(desc.record_values_boxed.size(), desc.record_child_values.size());
                 size_t size = sizeof(Record) + num_values * sizeof(Unboxable);
-                assert(num_values <= RECORD_HDR_SLOTS);   // narrow only, as Custom above
+                assert(num_values <= RECORD_HDR_SLOTS);   // No extension kind words, as for a Custom.
                 obj = allocInOldGen(size, Tag_Record);
                 if (!obj) break;
                 Record *record = static_cast<Record *>(obj);
                 Header* hdr = getHeader(obj);
-                hdr->size = num_values;  // Required for getObjectSize()
+                hdr->size = num_values;
 
                 record->unboxed = buildUnboxedBitmap(desc.record_values_boxed, 64);
 
@@ -515,15 +531,14 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                 if (!obj) break;
                 DynRecord *dynrec = static_cast<DynRecord *>(obj);
                 Header* hdr = getHeader(obj);
-                hdr->size = num_values;  // Required for getObjectSize()
+                hdr->size = num_values;
 
-                dynrec->unboxed = 0;  // DynRecord values are all HPointers.
+                dynrec->unboxed = 0;
 
-                // Set fieldgroup reference (clamp to valid range or use default).
+                // Not reduced modulo the count, unlike the values below.
                 if (!allocated.empty() && desc.dynrec_child_fieldgroup < allocated.size()) {
                     dynrec->fieldgroup = AllocatorTestAccess::toPointer(allocated[desc.dynrec_child_fieldgroup]);
                 } else {
-                    // Create Nil constant if no valid fieldgroup.
                     dynrec->fieldgroup = createConstant(Const_Empty);
                 }
 
@@ -545,7 +560,7 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
                 if (!obj) break;
                 FieldGroup *fieldgroup = static_cast<FieldGroup *>(obj);
                 Header* hdr = getHeader(obj);
-                hdr->size = num_fields;  // Required for getObjectSize()
+                hdr->size = num_fields;
 
                 fieldgroup->count = num_fields;
                 for (size_t i = 0; i < num_fields; i++) {
@@ -555,8 +570,10 @@ std::vector<void *> allocateHeapGraphInOldGen(OldGenSpace& oldgen,
             }
 
             case HeapObjectDesc::Closure: {
-                // At most CLOSURE_HDR_SLOTS (20) values: all kinds inline, K = 0,
-                // so header.size == num_values (closure layout v2).
+                // With at most `CLOSURE_HDR_SLOTS` values, every kind fits in the closure's own bitmap and no extension
+                // kind words are needed.
+                // Unlike the other variable-sized objects here, `header.size` is left at 0, so `getObjectSize` counts
+                // none of the values.
                 size_t num_values = std::min({desc.closure_values_boxed.size(), desc.closure_child_values.size(),
                                               size_t{CLOSURE_HDR_SLOTS}});
                 size_t size = sizeof(Closure) + num_values * sizeof(Unboxable);

@@ -1,4 +1,21 @@
 //===- EcoUnitScheduler.cpp - Compile threads and unit states of the lazy JIT -===//
+//
+// One mutex guards the state of every unit, the queues and the totals. Each compile
+// thread runs the loop in `threadMain`: with the mutex held it looks for work in a fixed
+// order, takes the first piece it may do, and sleeps on `queueCv_` if there is none. A
+// function that does a piece of work marks it as in flight, releases the mutex while the
+// engine's callback runs, and takes the mutex again to record the result. Threads that
+// wait for a result, such as the mutator in `demand`, sleep on `stateCv_`.
+//
+// A compile thread whose work is held back by memory, or until the program's module is
+// loaded, sleeps with a time limit, because neither change sends a notification.
+//
+// `inFlight_` is what the exit waits for. When a speculative job that a first call has
+// joined ends, the unit is queued again as a continuation, to be published by thread 0,
+// and stays counted. That is why `finishForExit` can drop every other queued unit and
+// still let that first call go on.
+//
+//===----------------------------------------------------------------------===//
 
 #include "EcoUnitScheduler.h"
 
@@ -17,39 +34,33 @@
 
 namespace eco::jit {
 
-/**
- * A compile thread with an explicit stack size (std::thread cannot set one),
- * and its current job.
- */
+/// A compile thread and what it is doing. All members but `handle` and `cancel` are guarded by
+/// `mutex_`.
+///
+/// It holds a system handle because `std::thread` cannot set the size of the stack. The
+/// scheduler's destructor joins or detaches the thread; destroying this object does neither.
 struct UnitScheduler::Thread {
 #if defined(_WIN32)
     HANDLE handle = nullptr;
 #else
     pthread_t handle{};
 #endif
-    // Set by finishForExit when the thread runs a speculative job no first
-    // call waits for (the job's cancellation flag).
+    /// Tells the thread's speculative or tier job to cancel. It is cleared when a job begins.
     std::atomic<bool> cancel{false};
-    // Under mutex_: the unit of the job it runs (UINT32_MAX: none), whether
-    // that job is speculative, and whether the thread is parked for ever.
-    uint32_t unit = UINT32_MAX;
-    bool speculative = false;
-    bool parked = false;
-    // Whether the thread entered its speculative role (enterSpeculativeRole ran).
-    bool roleEntered = false;
-    // Under mutex_: the job it runs lowers `unit` for a tier-up; it links
-    // `unit`'s tier-1 object (compile thread 0); it entered the tier role
-    // (enterTierRole ran, or was not owed).
-    bool tier = false;
-    bool tierLinking = false;
-    bool tierEntered = false;
-    // Under mutex_: with `tier`, the site whose entry object the job lowers
-    // (HEAP_108); UINT32_MAX for a unit's tier job.
-    uint32_t entrySite = UINT32_MAX;
+    uint32_t unit = UINT32_MAX;   ///< The unit it works on, or `UINT32_MAX` if none.
+    bool speculative = false;     ///< The work is a speculative job.
+    bool parked = false;          ///< It hit an LLVM fatal error and never works again.
+    bool roleEntered = false;     ///< `enterSpeculativeRole` has been called for it, if there is one.
+    bool tier = false;            ///< The work is lowering `unit`, or a loop entry of it, at tier 1.
+    bool tierLinking = false;     ///< The work is linking a tier-1 object of `unit`.
+    bool tierEntered = false;     ///< `enterTierRole` has been called for it, or need not be.
+    uint32_t entrySite = UINT32_MAX;   ///< With `tier`, the site being lowered, or `UINT32_MAX` for a whole unit.
 };
 
 namespace {
 
+/// Runs the `std::function<void()>` that `arg` points to, as the body of a new thread, and then
+/// deletes it.
 #if defined(_WIN32)
 unsigned __stdcall threadEntry(void *arg) {
     static_cast<std::function<void()> *>(arg)->operator()();
@@ -64,13 +75,13 @@ void *threadEntry(void *arg) {
 }
 #endif
 
-// Tier jobs, facts builds and tier links in flight, over every scheduler of
-// the process (tierWorkInFlightForTest).
+/// The number of pieces of tier work in flight in the process, over every scheduler: units and
+/// loop entries being lowered or linked, and builds of the split facts.
 std::atomic<unsigned> gTierWorkInFlight{0};
 
-// Blocks every signal on the calling thread except the synchronous ones a
-// crash report needs (HEAP_106): a compile thread runs no handler of the
-// program's, whatever mask its creator had.
+/// Blocks signals on the calling thread, so that the program's signal handlers do not run on a
+/// compile thread. The signals that report a crash are left out, because a crash report needs
+/// them. Does nothing on Windows.
 void blockAsynchronousSignals() {
 #if !defined(_WIN32)
     sigset_t set;
@@ -145,9 +156,6 @@ UnitScheduler::UnitScheduler(uint32_t units, unsigned threads, size_t stackBytes
                      : speculation_.policy == SpeculatePolicy::Refs ? 2
                                                                     : 0;
     totals_.specThreads = (uint16_t)speculation_.speculativeThreads;
-    // Tiering: k is at most the threads above the speculative ones; with none
-    // of those a speculative thread lowers tier jobs (the fallback), and
-    // without one of either nothing could.
     if (tier_.policy != TierPolicy::On || !tier_.lower || !tier_.publish)
         tier_.policy = TierPolicy::Off;
     tier_.threads = std::min(tier_.threads, threads - 1 - speculation_.speculativeThreads);
@@ -217,8 +225,7 @@ UnitScheduler::~UnitScheduler() {
         WaitForSingleObject(t->handle, INFINITE);
         CloseHandle(t->handle);
 #else
-        // A parked thread never returns: it is left inside LLVM's fatal-error
-        // handler with its stack and context (Design 8).
+        // A parked thread never returns from LLVM's fatal-error handler, so it cannot be joined.
         if (parked[k]) {
             pthread_detach(t->handle);
             continue;
@@ -229,7 +236,9 @@ UnitScheduler::~UnitScheduler() {
 }
 
 namespace {
+/// The number of this compile thread in its scheduler, or -1 on any other thread.
 thread_local int tlThreadNumber = -1;
+/// The scheduler this compile thread belongs to, or null on any other thread.
 thread_local UnitScheduler *tlScheduler = nullptr;
 } // namespace
 
@@ -250,12 +259,9 @@ bool UnitScheduler::takeItem(int number, Item &out) {
         }
         return false;
     };
-    // While speculating after main only thread 0 publishes and serves first
-    // calls (Design 3); before main, or without speculation, every thread
-    // does (05).
     if (speculativeRole(number))
         return false;
-    // After finishForExit only continuations (already in flight) are taken.
+    // Once the exit has begun only continuations, which are in flight already, are taken.
     return takeFrom(publishQueue_, closing_) || takeFrom(demandQueue_, closing_);
 }
 
@@ -285,28 +291,22 @@ bool UnitScheduler::takeSpeculative(uint32_t &unit, bool &budgetBound) {
                 return false;
         }
     }
-    // Quiet (bounded speculation): no new job once the quiet window has passed
-    // since the latest first call after main; the next first call notifies the
-    // threads. Armed until the first one.
     if (firstCallSeen_) {
         const auto window = speculationQuietWindow(lastFirstCall_ - mainStartedAt_,
                                                    speculation_.quiet, speculation_.quietPercent);
         if (!speculationArmed(std::chrono::steady_clock::now() - lastFirstCall_, window))
             return false;
     }
-    // The budgets (Design 7): held bytes, then memory admission.
     budgetBound = true;
     if (speculation_.heldBytes != 0 && heldBytes_ >= speculation_.heldBytes)
         return false;
-    // Tier jobs and the facts build count too (HEAP_106): with tiering off
-    // this is the speculative jobs alone.
     if (speculation_.admit && !speculation_.admit(backgroundRunning()))
         return false;
     budgetBound = false;
     if (fromSeeds) {
         unit = seeds_.front();
         seeds_.pop_front();
-        anchorOf_[unit] = UINT32_MAX;   // seeds sit above every anchor
+        anchorOf_[unit] = UINT32_MAX;   // above the anchor of any first call
         depthOf_[unit] = 0;
     } else if (refs) {
         std::pop_heap(heap_.begin(), heap_.end());
@@ -332,7 +332,6 @@ void UnitScheduler::noteReferences(uint32_t anchor, uint32_t depth, uint32_t uni
 
 void UnitScheduler::noteReferencesLocked(uint32_t anchor, uint32_t depth, uint32_t unit,
                                          std::span<const uint32_t> refs) {
-    // Bounded speculation: nothing beyond the reach of the units first calls published.
     if (speculation_.policy != SpeculatePolicy::Refs || !withinSpeculationReach(depth, speculation_.reach))
         return;
     for (uint32_t r : refs)
@@ -350,8 +349,6 @@ void UnitScheduler::offerRefsLocked(uint32_t unit, uint32_t anchor, uint32_t dep
             publishedBeforeRefs_.push_back({unit, anchor});
         return;
     }
-    // Depth 1 (a published unit or a seed): the first graph; deeper (a held
-    // unit's references): the deep graph, when there is one.
     const auto &graph = depth > 1 && deepRefsBuilt_ ? deepRefs_ : refs_;
     if (unit < graph.size())
         noteReferencesLocked(anchor, depth, unit, graph[unit]);
@@ -372,14 +369,11 @@ void UnitScheduler::threadMain(int number) {
             runItem(lock, item);
             continue;
         }
-        // Parts of a start-up job (runPartsBeforeMain), before main only.
         if (!mainStarted_ && runOnePart(lock))
             continue;
-        // Compile thread 0 alone links tier objects, one at a time and only
-        // when no demand or publish item is queued, at its normal priority
-        // (HEAP_106): a first call waits for at most one tier link.
-        // An entry object first (HEAP_108): an activation runs tier-0 code
-        // until it is armed.
+        // One link, and then back to the start of the loop, so that a first call queued
+        // meanwhile waits for one link at most. Loop entries come first, because a loop that
+        // asked for one is running tier-0 code until it is armed.
         if (number == 0 && !entryLinkQueue_.empty() && !closing_) {
             runEntryLink(lock);
             continue;
@@ -389,8 +383,6 @@ void UnitScheduler::threadMain(int number) {
             continue;
         }
         if (speculativeRole(number) && number <= (int)speculation_.speculativeThreads) {
-            // Once, before any speculative work on this thread (the engine lowers
-            // its priority there), without the mutex.
             Thread &self = *threads_[(size_t)number];
             if (!self.roleEntered) {
                 self.roleEntered = true;
@@ -401,12 +393,8 @@ void UnitScheduler::threadMain(int number) {
                 }
                 continue;
             }
-            // Policy Refs: speculative thread 1 builds the reference graph once,
-            // after main, without the mutex (Design 5).
             if (speculation_.policy == SpeculatePolicy::Refs && number == 1 && !refsReady_ &&
                 !refsBuilding_ && !closing_) {
-                // The build is work in flight: finishForExit cancels it and
-                // waits for it, so no compile thread works after it returns.
                 refsBuilding_ = true;
                 ++inFlight_;
                 lock.unlock();
@@ -417,7 +405,7 @@ void UnitScheduler::threadMain(int number) {
                     if (speculation_.buildDeepRefs)
                         deep = speculation_.buildDeepRefs(refsCancel_);
                 } catch (const std::bad_alloc &) {
-                    graph.clear();   // no graph: Refs speculates nothing (HEAP_103)
+                    graph.clear();
                     deep.clear();
                 }
                 lock.lock();
@@ -441,14 +429,11 @@ void UnitScheduler::threadMain(int number) {
                 runSpeculative(lock, number, unit);
                 continue;
             }
-            // The fallback (no tier thread exists): when speculation has no
-            // job this thread may take now (none left, quiet, or held back by
-            // a budget, which can last for the rest of the run), it lowers
-            // tier jobs, one at a time.
+            // This comes before the wait for memory below, which can last for the rest of the
+            // run and would otherwise keep tier jobs from being lowered.
             if (tier_.fallback && tierTurn(lock, number, /*limit=*/1, /*enterRole=*/false))
                 continue;
-            // Blocked only by a budget: look again after 50 ms (memory and
-            // held bytes change without a notification); otherwise wait.
+            // A change in the available memory sends no notification, so look again soon.
             if (budgetBound && !closing_) {
                 if (speculation_.refreshAdmission) {
                     lock.unlock();
@@ -459,8 +444,6 @@ void UnitScheduler::threadMain(int number) {
                 continue;
             }
         } else if (tierRole(number)) {
-            // A tier thread lowers its priority only when it never serves a
-            // first call: with speculative threads (then only thread 0 does).
             if (tierTurn(lock, number, tier_.threads,
                          /*enterRole=*/speculation_.speculativeThreads > 0))
                 continue;
@@ -488,19 +471,15 @@ void UnitScheduler::runItem(std::unique_lock<std::mutex> &lock, const Item &item
         ok = lowered.result == LowerResult::Lowered && publish_(u, item.requester);
     }
     lock.lock();
-    // Sync mode: the unit's tier-1 object is lowered and linked here, before
-    // the unit is Published and its first call released.
+    // Before the unit is marked Published, so that its first call goes straight to tier 1.
     if (ok && tier_.sync && mainStarted_ && tierOn() && !closing_ && tierCandidate(u))
         runTierSync(lock, u);
     self.unit = UINT32_MAX;
     states_[u] = ok ? UnitState::Published : UnitState::Failed;
-    // Forced mode: hot at its publication.
     if (ok && tier_.forced && !tier_.sync && mainStarted_ && tierOn() && !closing_ &&
         tierCandidate(u))
         queueTierLocked(u);
     if (ok) {
-        // Policy Refs: what a published unit refers to is offered, anchored at
-        // this first call's ordinal (start-up units: 0).
         const uint32_t anchor = mainStarted_ && item.requester != kNoRequester ? ++demandOrdinal_ : 0;
         offerRefsLocked(u, anchor, 1);
     }
@@ -513,7 +492,7 @@ void UnitScheduler::runItem(std::unique_lock<std::mutex> &lock, const Item &item
     demanded_[u] = 0;
     --inFlight_;
     stateCv_.notify_all();
-    queueCv_.notify_all();   // the held budget may have room again
+    queueCv_.notify_all();   // there may be room for held objects again
 }
 
 void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int number, uint32_t u) {
@@ -531,11 +510,9 @@ void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int numbe
     try {
         outcome = lower_(u, kNoRequester, LowerReason::Speculative, &self.cancel);
     } catch (const std::bad_alloc &) {
-        // Out of memory in a speculative job is a failed speculative lowering
-        // (HEAP_103): the unit is lowered again on its first call.
         outcome = LowerOutcome{LowerResult::Failed, 0};
     }
-    // Memory admission reads files: refresh it here, without the mutex.
+    // This may read files, so it is done before the mutex is taken.
     if (speculation_.refreshAdmission)
         speculation_.refreshAdmission();
     const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -556,11 +533,9 @@ void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int numbe
         heldBytes_ += outcome.heldBytes;
         heldNs_ += ns;
         totals_.heldPeakBytes = std::max(totals_.heldPeakBytes, heldBytes_);
-        // Policy Refs: a held unit's references come next, one level deeper
-        // (from the deep graph, when there is one).
         offerRefsLocked(u, anchorOf_[u], depthOf_[u] + 1);
         if (demanded_[u]) {
-            // Joined: thread 0 publishes it; the job stays in flight.
+            // `inFlight_` is not lowered here: the continuation inherits this job's count.
             states_[u] = UnitState::InProgress;
             publishQueue_.push_front({u, requester_[u], WorkKind::Publish, true});
         } else {
@@ -573,8 +548,8 @@ void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int numbe
         speculationFailedLocked(u);
         break;
     case LowerResult::Cancelled:
-        // Only finishForExit cancels; a first call that joined after it is
-        // left waiting, as a first call after finishForExit is.
+        // Only `finishForExit` sets the flag, and not for a job that a first call has joined.
+        // No call can join afterwards.
         totals_.specCancelled += 1;
         states_[u] = UnitState::NotStarted;
         demanded_[u] = 0;
@@ -588,7 +563,7 @@ void UnitScheduler::runSpeculative(std::unique_lock<std::mutex> &lock, int numbe
 void UnitScheduler::speculationFailedLocked(uint32_t u) {
     specFailed_[u] = 1;
     if (demanded_[u]) {
-        // Lowered again for the first call that waits, on thread 0.
+        // `inFlight_` is not lowered here: the continuation inherits this job's count.
         states_[u] = UnitState::InProgress;
         demandQueue_.push_front({u, requester_[u], WorkKind::Demand, true});
     } else {
@@ -603,6 +578,8 @@ void UnitScheduler::setAfterExitHandler(std::function<void(const char *)> handle
 }
 
 namespace {
+/// Ends the process with status 125, after flushing its output and printing on stderr that `what`
+/// happened after the JIT had stopped. Exit handlers do not run.
 [[noreturn]] void defaultAfterExit(const char *what) {
     std::fflush(nullptr);
     std::fprintf(stderr, "eco JIT: %s after the JIT stopped for exit\n", what);
@@ -672,8 +649,7 @@ void UnitScheduler::demand(uint32_t unit, uint32_t requester) {
     if (states_[unit] == UnitState::Published)
         return;
     if (!closing_) {
-        // A first call re-arms speculation (bounded speculation's quiet window),
-        // and speculative threads waiting in a quiet spell look again.
+        // This opens the quiet window again, so speculative threads must look for work.
         if (mainStarted_) {
             firstCallSeen_ = true;
             lastFirstCall_ = std::chrono::steady_clock::now();
@@ -697,7 +673,7 @@ void UnitScheduler::demand(uint32_t unit, uint32_t requester) {
             break;
         case UnitState::InProgress:
             if (speculative_[unit] && !demanded_[unit]) {
-                demanded_[unit] = 1;   // joined: the job's end hands it to thread 0
+                demanded_[unit] = 1;   // `runSpeculative` sees this when the job ends
                 joined_[unit] = 1;
                 requester_[unit] = requester;
             }
@@ -706,10 +682,8 @@ void UnitScheduler::demand(uint32_t unit, uint32_t requester) {
             break;
         }
     }
-    // After finishForExit began, a unit not in flight for a call is never made:
-    // not started, held, or lowered by a speculative job no call joined (which
-    // finishForExit cancelled, 06 review S2). JIT code runs after exit began.
-    // A Failed unit was reported by its compile thread, which ends the process.
+    // Once the exit has begun, a unit in one of these states will never be published. `Failed` is
+    // not among them, because the engine reports the failure and ends the process.
     auto notMadeForACall = [&] {
         const UnitState st = states_[unit];
         return closing_ && (st == UnitState::NotStarted || st == UnitState::Held ||
@@ -735,7 +709,6 @@ void UnitScheduler::markMainStarted() {
     mainStarted_ = true;
     mainStartedAt_ = std::chrono::steady_clock::now();
     totals_.tierPolicy = tierOn() ? 1 : 0;
-    // Forced mode: the units published before main are hot now, in id order.
     std::vector<uint32_t> queued;
     if (tierOn() && tier_.forced && !closing_)
         for (uint32_t u = 0; u < states_.size(); ++u)
@@ -744,8 +717,6 @@ void UnitScheduler::markMainStarted() {
                 queued.push_back(u);
             }
     queueCv_.notify_all();
-    // Sync mode: main starts only once each of them is at tier 1 or will
-    // never be.
     if (tier_.sync && !queued.empty())
         stateCv_.wait(lock, [&] {
             if (closing_)
@@ -839,22 +810,18 @@ ExitWait UnitScheduler::finishForExit() {
         seeds_.clear();
         heap_.clear();
         next_ = (uint32_t)states_.size();
-        // Running speculative jobs that no first call waits for stop at their
-        // next cancellation point; a joined one finishes and is published.
         for (auto &t : threads_)
             if (t->speculative && t->unit != UINT32_MAX && !demanded_[t->unit])
                 t->cancel.store(true, std::memory_order_relaxed);
         refsCancel_.store(true, std::memory_order_relaxed);
-        // Tier work (HEAP_106): queued units stay Queued and never run;
-        // lowered objects thread 0 has not taken are dropped; jobs that are
-        // lowering and the facts build stop at their next cancellation point;
-        // a tier link in progress finishes.
+        // Units that wait to be lowered at tier 1 are taken off the queues and stay Queued. Lowered
+        // objects that thread 0 has not taken are dropped as Cancelled.
         w.tierJobsWaited = tierRunning_ + tierLinking_ + (tierPreparing_ ? 1u : 0u);
         closingAt_ = t0;
         tierExitPending_ = tierBusy();
         tierQueue_.clear();
         tierLowQueue_.clear();
-        unparkLocked(Unpark::Drop);   // U21: parked units stay Queued, as queued ones do
+        unparkLocked(Unpark::Drop);
         prepareEarly_ = false;
         for (uint32_t u : tierLinkQueue_) {
             tierStates_[u] = TierState::Cancelled;
@@ -863,8 +830,7 @@ ExitWait UnitScheduler::finishForExit() {
                 tier_.dropped(u, TierState::Cancelled);
         }
         tierLinkQueue_.clear();
-        // Entry jobs (HEAP_108): queued and lowered-not-linked ones end
-        // Cancelled; running ones get their cancel flag below.
+        // Loop entries end as Cancelled even if they were only queued, unlike units.
         for (const EntryJob &job : entryQueue_)
             dropEntryLocked(job, EntryState::Cancelled);
         for (const EntryJob &job : entryLinkQueue_)
@@ -877,9 +843,8 @@ ExitWait UnitScheduler::finishForExit() {
         tierPrepareCancel_.store(true, std::memory_order_relaxed);
         queueCv_.notify_all();
     }
-    // On one of this scheduler's compile threads inside its own item (a unit's
-    // code exiting through the before-exit hook, 06 review S4) that item cannot
-    // end while this waits: wait for every other.
+    // The caller can be a compile thread in the middle of its own work, if code that runs while a
+    // unit is linked ends the process. That piece of work cannot end while this waits.
     const unsigned own = tlScheduler == this && tlThreadNumber >= 0 &&
                                  threads_[(size_t)tlThreadNumber]->unit != UINT32_MAX
                              ? 1u
@@ -901,20 +866,16 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
     {
         std::unique_lock<std::mutex> lock(mutex_);
         Thread &self = *threads_[(size_t)tlThreadNumber];
-        // Only a job that lowers and holds no link lock: a speculative job or
-        // a tier job. Never thread 0's tier link, nor a demand item.
+        // A link may hold a lock of the engine, which a parked thread would never release, and a
+        // first call cannot do without its unit. So neither of those is absorbed.
         if ((!self.speculative && !self.tier) || self.unit == UINT32_MAX)
             return;
-        // Before anything is published: whoever sees specFatal or the unit's failure sees the
-        // thread noted (the crash report lists it as parked). Under the lock, so beforePark must
-        // not take it (noteCrashReporterParked only writes this thread's slot).
         if (beforePark)
             beforePark(reason);
         const uint32_t u = self.unit;
         self.unit = UINT32_MAX;
         self.parked = true;
         if (self.tier && self.entrySite != UINT32_MAX) {
-            // An entry job (HEAP_108): the entry fails; the unit stays Hot.
             const uint32_t site = self.entrySite;
             self.entrySite = UINT32_MAX;
             self.tier = false;
@@ -927,8 +888,6 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
                 tier_.droppedEntry(u, site, EntryState::Failed);
             tierWorkEndedLocked();
         } else if (self.tier) {
-            // The unit stays at tier 0; another tier thread takes this one's
-            // place (tierRole counts unparked threads).
             self.tier = false;
             --tierRunning_;
             --inFlight_;
@@ -946,13 +905,13 @@ void UnitScheduler::absorbFatalOnThisThread(void (*beforePark)(const char *reaso
         stateCv_.notify_all();
         queueCv_.notify_all();
     }
-    // Parked for ever: LLVM's fatal-error handler must not return, and this
-    // thread's stack may hold LLVM state that cannot be unwound.
+    // The thread cannot be ended instead, because its stack may hold LLVM state that cannot be
+    // unwound.
     for (;;)
         std::this_thread::sleep_for(std::chrono::hours(24));
 }
 
-// --- Tiering (HEAP_106) ---
+// Tiering
 
 TierState UnitScheduler::tierState(uint32_t unit) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -970,8 +929,7 @@ bool UnitScheduler::tierRole(int number) const {
     const int first = (int)speculation_.speculativeThreads + 1;
     if (number < first || threads_[(size_t)number]->parked)
         return false;
-    // The first k unparked threads above the speculative ones: a thread parked
-    // after an absorbed fatal error is replaced by the next one.
+    // Parked threads are not counted, so the next thread takes the place of one that is parked.
     unsigned before = 0;
     for (int n = first; n < number; ++n)
         before += threads_[(size_t)n]->parked ? 0 : 1;
@@ -1088,11 +1046,9 @@ void UnitScheduler::tierWorkEndedLocked() {
 
 bool UnitScheduler::wantTierPrepare(bool &budgetBound) const {
     budgetBound = false;
-    // An entry job needs the split facts too (HEAP_108).
-    // The run profile's early facts (Design 7): wanted from the join on, with empty queues.
     if (tierPrepared_ || tierPreparing_ || (!tierWorkQueuedLocked() && !prepareEarly_))
         return false;
-    // U21: the facts need the module, and their build would wait for it holding this thread.
+    // Without the module the build would wait for it and occupy this thread.
     if (!const_cast<UnitScheduler *>(this)->moduleThereLocked())
         return false;
     if (tier_.admit && !tier_.admit(backgroundRunning(), kTierFactsBytes)) {
@@ -1103,7 +1059,6 @@ bool UnitScheduler::wantTierPrepare(bool &budgetBound) const {
 }
 
 void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
-    // Work in flight: finishForExit cancels it and waits for it.
     tierPreparing_ = true;
     ++inFlight_;
     gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
@@ -1127,9 +1082,9 @@ void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
     totals_.tierFactsNs += ns;
     if (ok) {
         tierPrepared_ = true;
-        unparkLocked(Unpark::Requeue);   // U21: the parked units are lowered now
+        unparkLocked(Unpark::Requeue);
     } else if (!closing_)
-        stopTieringLocked();   // tier 0 for the rest of the run
+        stopTieringLocked();
     tierWorkEndedLocked();
     stateCv_.notify_all();
     queueCv_.notify_all();
@@ -1137,7 +1092,6 @@ void UnitScheduler::runTierPrepare(std::unique_lock<std::mutex> &lock) {
 
 bool UnitScheduler::takeTier(uint32_t &unit, bool &budgetBound, unsigned limit) {
     budgetBound = false;
-    // Before the facts are prepared only a job `lookup` can serve is taken (U21).
     if ((!tierPrepared_ && !tier_.lookup) || (tierQueue_.empty() && tierLowQueue_.empty()) ||
         tierRunning_ >= limit)
         return false;
@@ -1145,8 +1099,6 @@ bool UnitScheduler::takeTier(uint32_t &unit, bool &budgetBound, unsigned limit) 
         budgetBound = true;
         return false;
     }
-    // Class A (full-bar verdicts) before class B (low-bar verdicts, JitRunProfile); each FIFO by
-    // the time the unit became hot.
     std::deque<uint32_t> &q = !tierQueue_.empty() ? tierQueue_ : tierLowQueue_;
     unit = q.front();
     q.pop_front();
@@ -1155,8 +1107,6 @@ bool UnitScheduler::takeTier(uint32_t &unit, bool &budgetBound, unsigned limit) 
 
 bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, unsigned limit,
                              bool enterRole) {
-    // With nothing queued a tier thread still builds the facts when the run profile asked for
-    // them early (Design 7, "fix B" in profiled runs only).
     const bool early = prepareEarly_ && !tierPrepared_ && !tierPreparing_ && !tierStopped_;
     if (!mainStarted_ || !tierOn() || closing_ || (!tierWorkQueuedLocked() && !early))
         return false;
@@ -1175,7 +1125,7 @@ bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, uns
         runTierPrepare(lock);
         return true;
     }
-    // Entry jobs before unit jobs (HEAP_108).
+    // Loop entries come first, because a loop that asked for one is running tier-0 code until then.
     EntryJob job;
     if (!budgetBound && takeEntry(job, budgetBound, limit)) {
         runEntry(lock, number, job);
@@ -1186,8 +1136,7 @@ bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, uns
         runTier(lock, number, unit);
         return true;
     }
-    // Held back only by memory admission: look again after 50 ms, as
-    // speculation does.
+    // A change in the available memory sends no notification, so look again soon.
     if (budgetBound) {
         if (tier_.refreshAdmission) {
             lock.unlock();
@@ -1197,7 +1146,7 @@ bool UnitScheduler::tierTurn(std::unique_lock<std::mutex> &lock, int number, uns
         queueCv_.wait_for(lock, std::chrono::milliseconds(50));
         return true;
     }
-    // U21: tier work waits for the module, whose load sends no notification: look again soon.
+    // The end of the module's load sends no notification either.
     if (!tierPrepared_ && !tierPreparing_ && !moduleThereLocked()) {
         queueCv_.wait_for(lock, std::chrono::milliseconds(kTierModulePollMs));
         return true;
@@ -1226,7 +1175,7 @@ void UnitScheduler::unparkLocked(Unpark how) {
         }
     }
     if (how == Unpark::Requeue) {
-        // Latest first to the front: the queues' fronts end in the order the units became hot.
+        // Each is pushed to the front, so the unit that became hot last goes first.
         std::vector<uint32_t> units;
         for (const auto &p : tierParked_)
             units.push_back(p.first);
@@ -1248,7 +1197,7 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     self.tier = true;
     self.cancel.store(false, std::memory_order_relaxed);
     const auto queuedAt = tierQueuedAt_[u];
-    // U21: taken before the facts are prepared, the job only looks its unit up.
+    // Read under the mutex: the facts can become ready while the lookup runs.
     const bool lookupOnly = !tierPrepared_;
     lock.unlock();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1256,10 +1205,10 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     try {
         r = lookupOnly ? tier_.lookup(u, queuedAt, &self.cancel) : tier_.lower(u, queuedAt, &self.cancel);
     } catch (const std::bad_alloc &) {
-        r = TierLowerResult::Abandoned;   // no link was begun: tier 0 stays
+        r = TierLowerResult::Abandoned;
     }
     if (r == TierLowerResult::Deferred && !lookupOnly)
-        r = TierLowerResult::Abandoned;   // `lower` never defers
+        r = TierLowerResult::Abandoned;   // only `lookup` may defer
     if (tier_.refreshAdmission)
         tier_.refreshAdmission();
     const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1278,9 +1227,6 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     }
     switch (r) {
     case TierLowerResult::Deferred:
-        // U21: the unit needs the facts. At the exit it stays Queued and never runs, after a stop
-        // it is Abandoned, once the facts are prepared it goes back to its queue's front, and
-        // before that it is parked, holding no thread.
         totals_.tierParked += 1;
         if (closing_) {
             tierStates_[u] = TierState::Queued;
@@ -1290,6 +1236,7 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
         } else {
             tierStates_[u] = TierState::Queued;
             tierParked_.push_back({u, std::chrono::steady_clock::now()});
+            // The facts became ready during the lookup, so nothing else would requeue it.
             if (tierPrepared_)
                 unparkLocked(Unpark::Requeue);
         }
@@ -1297,7 +1244,6 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
     case TierLowerResult::Lowered:
         totals_.tierLowered += 1;
         if (closing_ || tierStopped_) {
-            // Nobody will link it: at exit Cancelled, after a stop Abandoned.
             const TierState s = closing_ ? TierState::Cancelled : TierState::Abandoned;
             tierStates_[u] = s;
             (closing_ ? totals_.tierCancelled : totals_.tierAbandoned) += 1;
@@ -1305,7 +1251,7 @@ void UnitScheduler::runTier(std::unique_lock<std::mutex> &lock, int number, uint
                 tier_.dropped(u, s);
         } else {
             tierStates_[u] = TierState::Linking;
-            tierLinkQueue_.push_back(u);   // compile thread 0 links it
+            tierLinkQueue_.push_back(u);
         }
         break;
     case TierLowerResult::Abandoned:
@@ -1352,15 +1298,15 @@ void UnitScheduler::runTierLink(std::unique_lock<std::mutex> &lock) {
 }
 
 void UnitScheduler::runTierSync(std::unique_lock<std::mutex> &lock, uint32_t u) {
-    // The demand item of `u` is in flight on this thread; this is part of it.
+    // `inFlight_` is not raised, because this is part of the first call's work, which is counted.
     tierStates_[u] = TierState::Lowering;
     tierQueuedAt_[u] = std::chrono::steady_clock::now();
     totals_.tierQueued += 1;
     const auto queuedAt = tierQueuedAt_[u];
     ++tierLinking_;
     gTierWorkInFlight.fetch_add(1, std::memory_order_relaxed);
-    // What every tier job needs, once: built here, or awaited when another
-    // thread builds it. No memory admission: the mutator waits for this.
+    // The split facts are built here, or awaited if another thread builds them. Neither memory
+    // admission nor `moduleReady` is asked, because the mutator is waiting for the result.
     while (!tierPrepared_ && tierOn() && !closing_) {
         if (tierPreparing_) {
             stateCv_.wait(lock);
@@ -1395,7 +1341,7 @@ void UnitScheduler::runTierSync(std::unique_lock<std::mutex> &lock, uint32_t u) 
     tierWorkEndedLocked();
 }
 
-// --- Lazy loop entries (HEAP_108) ---
+// Loop entries
 
 EntryState UnitScheduler::entryState(uint32_t site) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1405,14 +1351,12 @@ EntryState UnitScheduler::entryState(uint32_t site) const {
 bool UnitScheduler::requestLoopEntry(uint32_t unit, uint32_t site) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Not the unit's tier state: a want is stored inside the unit's
-        // publication, before the unit is marked Hot here, and a request can
-        // be seen before that; the engine checks the unit itself.
+        // The unit's tier state is not tested. The engine lets loops ask for entries while it
+        // publishes the unit, so a request can be seen before the unit is marked Hot here.
         if (site >= entryStates_.size() || unit >= tierStates_.size() ||
             entryStates_[site] != EntryState::None || !mainStarted_)
             return false;
         if (closing_ || !tierOn()) {
-            // Seen after the exit began or tiering stopped: it ends here.
             dropEntryLocked({unit, site, {}}, closing_ ? EntryState::Cancelled : EntryState::Abandoned);
             return false;
         }
@@ -1439,7 +1383,7 @@ bool UnitScheduler::takeEntry(EntryJob &job, bool &budgetBound, unsigned limit) 
         budgetBound = true;
         return false;
     }
-    job = entryQueue_.front();   // FIFO by the time the request was seen
+    job = entryQueue_.front();
     entryQueue_.pop_front();
     return true;
 }
@@ -1460,7 +1404,7 @@ void UnitScheduler::runEntry(std::unique_lock<std::mutex> &lock, int number, con
     try {
         r = tier_.lowerEntry(job.unit, job.site, job.queuedAt, &self.cancel);
     } catch (const std::bad_alloc &) {
-        r = TierLowerResult::Abandoned;   // no link was begun
+        r = TierLowerResult::Abandoned;
     }
     if (tier_.refreshAdmission)
         tier_.refreshAdmission();
@@ -1482,11 +1426,11 @@ void UnitScheduler::runEntry(std::unique_lock<std::mutex> &lock, int number, con
             dropEntryLocked(job, closing_ ? EntryState::Cancelled : EntryState::Abandoned);
         else {
             entryStates_[job.site] = EntryState::Linking;
-            entryLinkQueue_.push_back(job);   // compile thread 0 links it
+            entryLinkQueue_.push_back(job);
         }
         break;
     case TierLowerResult::Abandoned:
-    case TierLowerResult::Deferred:   // `lowerEntry` never defers
+    case TierLowerResult::Deferred:   // only `lookup` may defer
         entryStates_[job.site] = EntryState::Failed;
         totals_.tierLoopFailed += 1;
         break;
@@ -1515,7 +1459,7 @@ void UnitScheduler::runEntryLink(std::unique_lock<std::mutex> &lock) {
     try {
         end = tier_.publishEntry(job.unit, job.site);
     } catch (const std::bad_alloc &) {
-        end = EntryState::Failed;   // before the link began (the engine ends the run after)
+        end = EntryState::Failed;
     }
     if (end != EntryState::Armed && end != EntryState::Refused)
         end = EntryState::Failed;

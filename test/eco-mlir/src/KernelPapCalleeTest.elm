@@ -1,15 +1,21 @@
 module KernelPapCalleeTest exposing (main)
 
-{-| A partial application of a kernel wrapper given to a template is called directly as a `CallbackPap`
-(plans/eco-span-06-eta-expand.md D1.4): the callee is the wrapper's forwarding specialization, the bound
-arguments projected from the pap closure once and passed first, and the forwarder's kernel call is
-saturated inside it.
+{-| `String.append` and `String.contains`, each given one argument, work as callbacks of `List.map`
+and `List.filter`.
 
-  - `List.map (String.append prefix)`: the bound argument a variable;
-  - `List.filter (String.contains "b")`: the bound argument a literal.
+The argument already supplied is a variable in `List.map (String.append prefix)` and a literal in
+`List.filter (String.contains "b")`.
 
-With `inline.etaKernels` (D7, off by default, `Compiler.PreMono.TypedKernelValuesTest` covers it) these
-would be lambdas instead.
+
+## eco
+
+Both are core functions that wrap a kernel function. The compiler can call such a partial
+application directly for each element, passing the supplied argument first. The output would be the
+same without this, so the CHECK-MLIR lines assert that the list ops name `String.append` and
+`String.contains` as their `callee`.
+
+The compiler setting `inline.etaKernels`, off by default, turns these partial applications into
+lambdas instead. `compiler/tests/Compiler/PreMono/TypedKernelValuesTest.elm` covers it.
 
 -}
 
@@ -20,6 +26,8 @@ would be lambdas instead.
 -- CHECK-MLIR: "eco.list.filter"({{[^)]*}}) <{callee = @String_contains_$_{{[0-9]+}}
 
 
+{-| Puts `prefix` before each word, with a partial application that holds it.
+-}
 prefixAll : String -> List String -> List String
 prefixAll prefix words =
     List.map (String.append prefix) words

@@ -1,10 +1,12 @@
 module HashedRawPrimitiveTest exposing (main)
 
-{-| A `Hash.Hashed Int` holds its Int raw (HEAP_089, plans/primitive-boxing-elimination.md
-step 6f): `Hash.hashed 5` calls `Eco_Kernel_FNV_hashed_Int`, `Hash.value` at
-Int is one raw load (`eco.hashed.value ... -> i64`), a generic `Hashed a -> a` at
-Int reads it alike, `==` reads the value by its kind, and the wrapper hashes as
-the Int does (`TestHash.hash`, the value hash through a set). Nothing is boxed.
+{-| Checks that a `Hash.Hashed` of an Int, Float or Char holds the value raw, so that making one
+and reading it back allocates no box.
+
+`BOXES` allows no boxed primitive in the whole run. The `CHECK-MLIR` lines look for the kernel
+function that takes a raw Int, and for a read of the value as an `i64`. The output shows that the
+value comes back, also through a generic function, that `==` tells equal Ints from different ones,
+and that the `Hashed` has the hash of its Int.
 
 -}
 
@@ -25,11 +27,15 @@ import Task
 import TestHash
 
 
+{-| Returns the value of a `Hashed`, in a function that is generic in its type.
+-}
 unwrap : Hashed a -> a
 unwrap h =
     Hash.value h
 
 
+{-| Logs what the `CHECK` lines compare. The result is not used.
+-}
 report : () -> Int
 report () =
     let

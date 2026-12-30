@@ -1,7 +1,10 @@
 //===- ClassFile.cpp - JVM class-file writer --------------------------------===//
 //
-// Constant pool, descriptors, modified UTF-8 and class serialization. See
-// ClassFile.h.
+// A constant is built directly in its serialized form, a tag byte and then its
+// contents, all numbers big-endian. Those bytes are both what the file will hold
+// and the key by which a repeated constant is found. A constant that refers to
+// others contains their indices, so its parts are requested first, and equal
+// parts make equal bytes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -14,43 +17,51 @@ namespace eco::jvm {
 
 namespace {
 
-// Constant-pool tags (JVMS table 4.4-B).
-constexpr u8 Tag_Utf8 = 1;
-constexpr u8 Tag_Integer = 3;
-constexpr u8 Tag_Float = 4;
-constexpr u8 Tag_Long = 5;
-constexpr u8 Tag_Double = 6;
-constexpr u8 Tag_Class = 7;
-constexpr u8 Tag_String = 8;
-constexpr u8 Tag_Fieldref = 9;
-constexpr u8 Tag_Methodref = 10;
-constexpr u8 Tag_InterfaceMethodref = 11;
-constexpr u8 Tag_NameAndType = 12;
-constexpr u8 Tag_MethodHandle = 15;
-constexpr u8 Tag_MethodType = 16;
+// The tag bytes, each of which starts one kind of constant.
+constexpr u8 Tag_Utf8 = 1;                ///< Text in modified UTF-8.
+constexpr u8 Tag_Integer = 3;             ///< A 32-bit integer.
+constexpr u8 Tag_Float = 4;               ///< A 32-bit floating-point number.
+constexpr u8 Tag_Long = 5;                ///< A 64-bit integer.
+constexpr u8 Tag_Double = 6;              ///< A 64-bit floating-point number.
+constexpr u8 Tag_Class = 7;               ///< A class, interface or array type.
+constexpr u8 Tag_String = 8;              ///< A Java string constant.
+constexpr u8 Tag_Fieldref = 9;            ///< A field of a class or an interface.
+constexpr u8 Tag_Methodref = 10;          ///< A method of a class.
+constexpr u8 Tag_InterfaceMethodref = 11; ///< A method of an interface.
+constexpr u8 Tag_NameAndType = 12;        ///< The name and descriptor of a member.
+constexpr u8 Tag_MethodHandle = 15;       ///< A member and what to do with it.
+constexpr u8 Tag_MethodType = 16;         ///< A method descriptor.
 
+/// Appends the low 8 bits of `v` to `s`.
 void put1(std::string &s, u32 v) { s.push_back(static_cast<char>(v & 0xFF)); }
+/// Appends the low 16 bits of `v` to `s`, high byte first.
 void put2(std::string &s, u32 v) {
     put1(s, v >> 8);
     put1(s, v);
 }
+/// Appends the 32 bits of `v` to `s`, high byte first.
 void put4(std::string &s, u32 v) {
     put2(s, v >> 16);
     put2(s, v);
 }
 
+/// Appends the low 8 bits of `v` to `b`.
 void put1(std::vector<u8> &b, u32 v) { b.push_back(static_cast<u8>(v & 0xFF)); }
+/// Appends the low 16 bits of `v` to `b`, high byte first.
 void put2(std::vector<u8> &b, u32 v) {
     put1(b, v >> 8);
     put1(b, v);
 }
+/// Appends the 32 bits of `v` to `b`, high byte first.
 void put4(std::vector<u8> &b, u32 v) {
     put2(b, v >> 16);
     put2(b, v);
 }
 
-// Decodes one code point (surrogates allowed) at text[i], advancing i. Returns -1 on invalid
-// UTF-8: truncation, a bad continuation byte, an overlong form or a value above U+10FFFF.
+/// Decodes the code point that starts at `text[i]` and moves `i` past it. `i` must be less than `text.size()`.
+///
+/// Returns -1 and leaves `i` alone on a truncated sequence, a bad first or continuation byte, an overlong form or a
+/// value above U+10FFFF. An encoded surrogate is accepted.
 i32 decodeOne(std::string_view text, size_t &i) {
     u8 b0 = static_cast<u8>(text[i]);
     if (b0 < 0x80) {
@@ -92,6 +103,7 @@ i32 decodeOne(std::string_view text, size_t &i) {
     return static_cast<i32>(cp);
 }
 
+/// Appends one UTF-16 code unit to `out` in modified UTF-8. `unit` must be at most 0xFFFF.
 void encodeUnit(std::string &out, u32 unit) {
     if (unit != 0 && unit < 0x80) {
         out.push_back(static_cast<char>(unit));
@@ -105,6 +117,7 @@ void encodeUnit(std::string &out, u32 unit) {
     }
 }
 
+/// Returns the number of bytes `encodeUnit` appends for `unit`.
 size_t unitLength(u32 unit) {
     if (unit != 0 && unit < 0x80) {
         return 1;
@@ -112,7 +125,8 @@ size_t unitLength(u32 unit) {
     return unit < 0x800 ? 2 : 3;
 }
 
-// Parses one field type at d[i], advancing i.
+/// Parses the field type that starts at `d[i]` and moves `i` past it. Returns `std::nullopt` if there is none or it is
+/// malformed, and `i` may then have moved.
 std::optional<DescType> parseOneType(std::string_view d, size_t &i) {
     if (i >= d.size()) {
         return std::nullopt;
@@ -389,6 +403,8 @@ u16 ConstantPool::nameAndType(std::string_view name, std::string_view descriptor
 }
 
 namespace {
+/// Returns the serialized form of a reference to a member: `tag`, then the indices of its owner and of its name and
+/// type.
 std::string memberEntry(u8 tag, u16 cls, u16 nat) {
     std::string e;
     put1(e, tag);

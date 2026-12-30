@@ -1,10 +1,14 @@
 //===- JvmTypeTable.cpp - Serialising eco.type_table for the JVM runtime ----===//
 //
-// Writes the module's eco.type_table as the text payload of
-// design_docs/jvm-backend/lowering.md §5: a mechanical transcription of
-// the op's attributes (types, fields, ctors, func_args, strings, type_meta),
-// one line per inner array or element, which eco.runtime.TypeTable.register
-// parses. An element of an unexpected shape is an error naming the attribute.
+// Defines `typeTablePayload` (EcoToJvmModule.h).
+//
+// The text is parsed by hand-written Java, `eco.runtime.TypeTable`, which rejects a first line or a section name that
+// it does not know. So a new section, or a change to the first line or to a section's name, needs a matching change
+// there. A change to the form of a section's lines needs one too, unless the parser already reads the new form. The
+// parser accepts the sections in any order. That parser splits the whole text into lines before it looks at any
+// section, and uses the count on a section's first line to find where the section ends. So the count must equal the
+// number of lines written for that section, and the line of an element must contain no line feed except the one that
+// ends it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,7 +20,13 @@ namespace eco::jvm {
 
 namespace {
 
-// Appends "<name> <count>\n" and one line per inner integer array.
+/// Appends to `out` the section called `name` for `a`, an array of integer arrays: a line with `name` and the number of
+/// inner arrays, then a line for each inner array with its integers separated by spaces.
+///
+/// `a` and `name` must not be null. Each integer must be signless and at most 64 bits wide, which is not checked, and
+/// is written as a signed number, so an `i1` holding `true` is written as -1. Returns whether it succeeded. If `a` is
+/// not an array, an element of `a` is not an array, or an element of an inner array is not an integer, it sets `err`
+/// to a message that names the attribute as `name`, and leaves in `out` what was appended before the error.
 bool intRows(mlir::Attribute a, const char *name, std::string &out, std::string &err) {
     auto arr = llvm::dyn_cast<mlir::ArrayAttr>(a);
     if (!arr) {
@@ -93,6 +103,7 @@ bool typeTablePayload(mlir::Operation *op, std::string &out, std::string &err) {
                 err = "eco.type_table attribute 'strings' has a non-string element";
                 return false;
             }
+            // Going byte by byte is safe in UTF-8, where no byte of a multi-byte character equals an ASCII character.
             for (char c : s.getValue()) {
                 if (c == '\\') {
                     out += "\\\\";

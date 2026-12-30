@@ -1,18 +1,20 @@
 module KernelSequenceTest exposing (main)
 
-{-| The kernels plans/eco-span-06-eta-expand.md's extension moves into MLIR, where eco's result differs from
-JavaScript's, so the values here were recorded from eco's C++ kernels before the change:
+{-| Comparisons and String functions that the compiler emits as inline op sequences instead of
+kernel calls must give the kernel's results, also at the edges where a sequence could differ
+unnoticed. Some of the results are eco's and not those of Elm on JavaScript:
 
-  - `compare` and `<` on pairs and lists of Floats holding NaN: eco orders Floats totally (CGEN_086), NaN
-    equal to NaN and above every number, part by part as `Utils.cpp` does;
-  - `String.toInt` on 17 to 20 characters, around the 64-bit limits, where JavaScript's own arithmetic is
-    inexact: the inline sequence takes 1 to 18 units, the kernel the rest.
+  - `pairs`, `lists`, `ops`: `compare`, `<`, `<=`, `>` and `>=` on pairs and lists of Floats that
+    hold NaN. eco orders Floats totally: NaN equals NaN and is above every number, and -0 equals 0.
+  - `ints`: `String.toInt` on Strings of 18 to 20 characters, around the 64-bit limits, where
+    JavaScript's own arithmetic is inexact. The inline sequence reads at most 18 units, and a longer
+    String goes to the kernel.
+  - `strings`: `String.startsWith`, `String.toLower`, `String.cons` and `Char.toUpper`.
 
-The MLIR checks: no `compare` reaches the `Utils` kernels (the pairs and lists are compared inline: Float's
-total order tests NaN with `arith.cmpf uno`, and the sign becomes an `Order` through `eco.int.cmp_order`),
-and the String sequences are there (`eco.string.shape` starts each, `eco.span.copy` is `String.cons`'s). `String.cons`
-tests that UTF-8 Strings are enabled and allocates its short UTF-8 leaf inline (`eco.small_u8`,
-plans/native-vs-js-gaps.md N6).
+The MLIR lines check that no `Utils` comparison kernel is named, that the module has the NaN test
+(`arith.cmpf uno`) and the op that turns a sign into an `Order` (`eco.int.cmp_order`), and that it
+has ops of the String sequences: the test of a String's form, the test that UTF-8 Strings are
+enabled, the inline allocation of a short UTF-8 String, and the copy of a range of units.
 
 -}
 
@@ -31,6 +33,8 @@ plans/native-vs-js-gaps.md N6).
 -- CHECK: strings: ([True,False],["abc"],(["abc"],['A','Z']))
 
 
+{-| NaN, written as a division.
+-}
 nan : Float
 nan =
     0 / 0

@@ -1,22 +1,24 @@
-//===- EcoRunLaunch.hpp - how `eco run` hands a program to eco-run --------===//
+//===- EcoRunLaunch.hpp - How `eco run` hands a program to `eco-run` ------===//
 //
-// `eco run` compiles a program to MLIR in the `eco` process and then replaces that process with
-// `eco-run`, which lowers the MLIR lazily and runs it in memory (plans/eco-run-jit-09-cli.md; the
-// index plans/eco-run-jit.md, sections 3.1, 3.2 and 3.4; invariant ExecHandOver). This header holds
-// every decision of that hand-over as pure helpers, plus the exec itself:
+// `eco run` compiles an Elm program to MLIR, the compiler's intermediate form, and leaves the rest to a second
+// executable, `eco-run`, which turns the MLIR into machine code in memory and runs it. This component is the
+// step between the two: it finds `eco-run`, builds its command line, and gives the process over to it.
 //
-// - `locateEcoRun`: where `eco-run` is looked for, in order: `ECO_RUN`, beside `eco`, and the
-//   build-tree path only when `eco` itself lies inside that build tree.
-// - `ecoRunArgv`: the `eco-run` command line. Of the lowering options only `-O<n>` is passed;
-//   `eco-run` lowers each unit on first call on its own automatic thread count.
-// - `staleHandOffFiles`: hand-off files of the same root that a killed run left behind.
-// - `replaceProcess`: the exec (POSIX), or spawn, wait and exit (Windows, with the CMake option
-//   ECO_RUN_WINDOWS).
-// - `runUnsupportedReason` / `runUnsupportedHere`: the refusal of a Windows build made with
-//   ECO_RUN_WINDOWS=OFF.
+// The program travels in a hand-off file. `eco run` writes the program's MLIR to
+// `eco-run-<root module>-<process id>.mlir`, and `eco-run` can be told to delete the file once it has read it. A
+// run that ends before then leaves its file behind, so this component also finds old ones.
 //
-// It is header-only so that the unit-test binary, which does not link the native driver, can run
-// every helper and the exec in a spawned child. Nothing here touches the Elm heap.
+// The arguments meant for the Elm program, called the guest here, travel on the same command line, after a
+// `--` that keeps `eco-run` from reading them as its own.
+//
+// On POSIX `eco-run` replaces the program in this process and takes over its id and standard streams, so whatever
+// started `eco run` sees one process from start to end. On Windows `eco-run` is a child instead, and this
+// process waits for it and ends with its exit code. The CMake option `ECO_RUN_WINDOWS` can turn that off, and
+// `eco run` is then refused on Windows.
+//
+// Only `replaceProcess` gives up the process. The decisions that lead to it are separate functions, which can be
+// called without that effect. Everything is in this header, so using it does not require linking the library
+// that holds `eco_native_run_jit`, the function that puts the steps together. Nothing here touches the Elm heap.
 //
 //===----------------------------------------------------------------------===//
 
@@ -35,8 +37,8 @@
 #include <system_error>
 #include <vector>
 
-// The CMake option ECO_RUN_WINDOWS (default ON) defines this to 1; a translation unit built
-// without the definition sees `eco run` as not enabled on Windows. It has no effect elsewhere.
+// The switch that lets `eco run` start `eco-run` on Windows: 1 if it may, 0 if it is refused. The CMake option of
+// the same name, on by default, defines it as 1. Without a definition it is 0. It changes nothing on other systems.
 #ifndef ECO_RUN_WINDOWS
 #define ECO_RUN_WINDOWS 0
 #endif
@@ -45,7 +47,8 @@
 #if ECO_RUN_WINDOWS
 #include "Spawn.hpp"
 #include <windows.h>
-extern "C" [[noreturn]] void eco_terminate_process(int code); // RuntimeExports.cpp
+// Defined in the runtime library. `RuntimeExports.h` has its contract.
+extern "C" [[noreturn]] void eco_terminate_process(int code);
 #endif
 #else
 #include "SignalReserve.hpp"
@@ -54,24 +57,26 @@ extern "C" [[noreturn]] void eco_terminate_process(int code); // RuntimeExports.
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <spawn.h>
+// The environment of this process, which `replaceProcess` passes on.
 extern char **environ;
 #endif
 #endif
 
 namespace eco::platform {
 
-// ---- the Windows refusal (only a build with ECO_RUN_WINDOWS=OFF refuses) ----
+// ---- the Windows refusal ----
 
-// The message of the refusal, written to stderr before `eco run` exits 1.
+/// The reason given when `eco run` is refused on Windows.
 inline constexpr const char *kRunUnsupportedOnWindows = "eco run is not supported on Windows yet";
 
-// The reason `eco run` cannot start eco-run on a platform, or null when it can: refused on
-// Windows unless the build enabled it with the CMake option ECO_RUN_WINDOWS (default ON).
+/// Returns why `eco run` cannot start `eco-run`, or null if it can. It is refused only when `windows` is true and
+/// `windowsEnabled` is false. The text is a constant that is never freed.
 constexpr const char *runUnsupportedReason(bool windows, bool windowsEnabled) {
     return (windows && !windowsEnabled) ? kRunUnsupportedOnWindows : nullptr;
 }
 
-// `runUnsupportedReason` for this build.
+/// Returns why this build of `eco run` cannot start `eco-run`, or null if it can, as `runUnsupportedReason` does
+/// for the system it was built for and its `ECO_RUN_WINDOWS`.
 inline const char *runUnsupportedHere() {
 #if defined(_WIN32)
     return runUnsupportedReason(true, ECO_RUN_WINDOWS != 0);
@@ -80,30 +85,37 @@ inline const char *runUnsupportedHere() {
 #endif
 }
 
-// ---- finding eco-run (index 3.4) ----
+// ---- finding eco-run ----
 
 #if defined(_WIN32)
+/// The file name of the `eco-run` executable.
 inline constexpr const char *kEcoRunFileName = "eco-run.exe";
 #else
+/// The file name of the `eco-run` executable.
 inline constexpr const char *kEcoRunFileName = "eco-run";
 #endif
 
-/** The places `locateEcoRun` looks in, as plain data so the tests can give any of them. */
+/// What `locateEcoRun` needs to know about its surroundings to find `eco-run`.
 struct EcoRunPlaces {
-    const char *ecoRunEnv; // getenv("ECO_RUN"); null or "" when unset
-    std::string ecoPath;   // the running eco's path (currentExecutablePath); "" when unknown
-    std::string buildPath; // the build tree's eco-run (EcoBootConfig.h); "" when the build had none
-    std::string buildRoot; // the build tree's root (EcoBootConfig.h)
+    /// The value of the environment variable `ECO_RUN`. Null and "" both mean that it is not set. The string is
+    /// not owned, and must stay valid until `locateEcoRun` returns.
+    const char *ecoRunEnv;
+    std::string ecoPath;   ///< The path of the running `eco`, or "" if it is not known.
+    std::string buildPath; ///< The `eco-run` of the tree `eco` was built in, or "" if that build had none.
+    std::string buildRoot; ///< The root directory of that build tree. If empty, the tree is not used.
 };
 
-/** The result of `locateEcoRun`: the path to start, or, when it is empty, why none was found. */
+/// The outcome of `locateEcoRun`: the `path` of the `eco-run` to start or, when `path` is empty, the reason in
+/// `error`.
 struct EcoRunFound {
     std::string path;
     std::string error;
 };
 
-// True when `path` lies under `root`: both made weakly canonical, then compared component by
-// component, so /b2/x is not under /b. False when either cannot be made canonical.
+/// Returns whether `path` is `root` or lies inside it. Neither may be empty.
+///
+/// Symbolic links are resolved in the part of each path that exists. Whole components are compared, so `/b2/x`
+/// is not inside `/b`. The result is false if the file system reports an error for either path.
 inline bool isUnder(const std::string &path, const std::string &root) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -115,16 +127,21 @@ inline bool isUnder(const std::string &path, const std::string &root) {
         return false;
     r = r.lexically_normal();
     if (!r.has_filename() && r.has_relative_path())
-        r = r.parent_path(); // drop a trailing '/'
+        r = r.parent_path(); // Drops a trailing '/', which would count as a component.
     auto mismatch = std::mismatch(r.begin(), r.end(), p.begin(), p.end());
     return mismatch.first == r.end();
 }
 
-// Finds the eco-run to start (index 3.4). A non-empty `ECO_RUN` is used if `isExecutable` accepts
-// it and is otherwise an error naming it, with no fall-through: a wrong explicit setting must not
-// silently run another eco-run. Then eco-run beside eco. Then the build tree's eco-run, only when
-// eco itself lies inside that build tree, so an installed eco never execs a path baked in on the
-// build machine. When nothing is found, the error lists the three places and why each was not used.
+/// Finds the `eco-run` to start. `isExecutable` decides whether the file at a path can be run.
+///
+/// If `ECO_RUN` is set, only that path is considered. When it cannot be run the result is an error and no other
+/// place is tried, so that a wrong setting does not silently run another `eco-run`. Otherwise the `eco-run` in
+/// the directory of `eco` is taken, or failing that the one in the build tree. The build tree counts only if
+/// `eco` itself lies inside it, so that an installed `eco` never runs a path that was compiled into it on the
+/// build machine.
+///
+/// The error can have several lines and does not end with a newline. When all places fail, it lists them with
+/// the reason for each. Its "not there" also covers a file that exists but that `isExecutable` refused.
 inline EcoRunFound locateEcoRun(const EcoRunPlaces &p,
                                 const std::function<bool(const std::string &)> &isExecutable) {
     if (p.ecoRunEnv && *p.ecoRunEnv) {
@@ -155,42 +172,48 @@ inline EcoRunFound locateEcoRun(const EcoRunPlaces &p,
     return {{}, msg};
 }
 
-// ---- the eco-run command line (index 3.2) ----
+// ---- the eco-run command line ----
 
-/** What `eco run` asks eco-run to do: the input of `ecoRunArgv`. */
+/// What `eco run` asks `eco-run` to do, as `ecoRunArgv` turns it into a command line.
 struct EcoRunRequest {
-    std::string mlirPath;    // absolute, so it never starts with '-'
-    std::string programName; // the guest's argv[0]; "" leaves eco-run's default
-    std::string cacheDir;    // "" -> --no-cache
-    int optLevel = -1;       // the level of every lazy unit, clamped to 3; negative: leave out
-    bool optimize = false;   // send --optimize in the place of -O<n> (optLevel is then unused)
-    bool deleteInput = true;
+    /// The program to run. It must not start with `-`, which `eco-run` would take for an option. An absolute
+    /// path never does.
+    std::string mlirPath;
+    std::string programName; ///< The name the guest sees as its `argv[0]`. If empty, `eco-run` chooses one.
+    std::string cacheDir;    ///< The directory of `eco-run`'s cache of compiled code. Empty means no cache.
+    int optLevel = -1;       ///< The level for `-O<n>`; above 3 counts as 3. Negative means that none is sent.
+    bool optimize = false;   ///< Sends `--optimize` instead of a level, and `optLevel` is then ignored.
+    bool deleteInput = true; ///< Whether `eco-run` deletes the file at `mlirPath` once it has read it.
     std::vector<std::string> guestArgs;
 };
 
-// The level code by which `eco run` asks for `eco-run --optimize` (runtime/src/codegen/
-// EcoNativeAPI.h; `Terminal.Make.runLevel` in the compiler sends it for an optimized-mode build
-// at the mode's default level).
+/// The level code that asks for `eco-run`'s `--optimize` instead of a numbered level.
+///
+/// A level code is the one number in which the compiler passes on the optimization it wants, and
+/// `ecoRunRequestLevel` says what each value means. The compiler, which is written in Elm, has this value as a
+/// literal of its own, so the two must be changed together.
 inline constexpr int kEcoRunOptimizeLevel = -2;
 
-// Puts the level code `eco run` hands over into the request: `kEcoRunOptimizeLevel` asks for
-// --optimize, any other negative value leaves the level out (`runLevel` sends -1 for a dev-mode
-// build at the mode's default level: eco-run's own default is dev mode, which tiers from -O0),
-// 0 and above is -O<n>.
+/// Sets `optimize` and `optLevel` of `r` from the level code `level`, and leaves the rest of `r` alone.
+///
+/// `kEcoRunOptimizeLevel` asks for `--optimize`. From 0 up the code is the level of `-O<n>`. Any other negative
+/// code sends neither, which leaves `eco-run` in its development mode.
 inline void ecoRunRequestLevel(int level, EcoRunRequest &r) {
     r.optimize = level == kEcoRunOptimizeLevel;
     r.optLevel = r.optimize ? -1 : level;
 }
 
-// The argv that starts `exe` on the request:
-//   exe [--optimize | -O<n>] --program-name=<p> (--cache-dir=<d> | --no-cache) --delete-input <mlir> -- <guest args>
-// --optimize when the request says so (eco-run then starts every unit at -O0 and lowers hot units
-// again at -O2, or lowers every unit at -O2 when tiering is off; SYS_010), else -O<n>, or no
-// level option at all (dev mode: tiered from -O0, or every unit at -O0 when tiering is off).
-// No --split, --parallel-opt, --jit-threads, --eager or --speculate: eco-run lowers lazily on its
-// own automatic thread count, and ECO_JIT_EAGER, ECO_RUN_SPECULATE and ECO_JIT_UNIT_MAX_OPS reach
-// it through the environment. `--` is always sent, so a guest's `-O3` never reaches eco-run's
-// parser.
+/// Returns the command line that makes the `eco-run` at `exe` carry out `r`, with `exe` as its first element:
+///
+///     exe [--optimize | -O<n>] [--program-name=<name>] (--cache-dir=<dir> | --no-cache) [--delete-input]
+///         <mlir path> -- <guest arguments>
+///
+/// The `--` is there even without guest arguments. `eco-run` reads no options after it, so a guest argument such
+/// as `-O3` reaches the guest. What the level options mean is decided by `eco::run::chooseRunLevel`: with neither
+/// of them, and with `--optimize`, functions may start at a low level and be compiled again when they prove hot.
+///
+/// No other option is sent. The number of compile threads and the like are left to `eco-run`'s defaults and to
+/// the environment variables it reads, such as `ECO_JIT_EAGER` and `ECO_RUN_SPECULATE`.
 inline std::vector<std::string> ecoRunArgv(const std::string &exe, const EcoRunRequest &r) {
     std::vector<std::string> a{exe};
     if (r.optimize)
@@ -210,12 +233,16 @@ inline std::vector<std::string> ecoRunArgv(const std::string &exe, const EcoRunR
 
 // ---- stale hand-off files ----
 
-// The hand-off files of the same root as `mlirPath` in its directory, other than `mlirPath`
-// itself, last modified more than `maxAge` before `now`. The prefix is the file name of
-// `mlirPath` up to and including its last '-'; a candidate matches when its name is the prefix,
-// one or more ASCII digits, then ".mlir", and it is a regular file. Such files are left only by a
-// run killed between the write and eco-run's read, or by a run that could not start eco-run.
-// Every filesystem error is swallowed; the result is sorted.
+/// Returns the hand-off files that earlier runs of the same root module seem to have left beside `mlirPath`, sorted
+/// by path. It deletes nothing.
+///
+/// Files are judged by name and age. The prefix is the file name of `mlirPath` up to and including its last `-`,
+/// and a name matches if it is that prefix, one or more digits, and `.mlir`. The file must also be a regular file
+/// last modified more than `maxAge` before `now`. `mlirPath` itself is never in the result, and need not exist. If
+/// its file name has no `-`, or it has no directory part, the result is empty.
+///
+/// File system errors are not reported. A file that cannot be examined is left out, and if the directory cannot
+/// be read, or not to its end, the result holds what was found until then.
 inline std::vector<std::filesystem::path> staleHandOffFiles(const std::filesystem::path &mlirPath,
                                                             std::filesystem::file_time_type now,
                                                             std::chrono::seconds maxAge) {
@@ -257,34 +284,42 @@ inline std::vector<std::filesystem::path> staleHandOffFiles(const std::filesyste
 
 #if defined(_WIN32) && ECO_RUN_WINDOWS
 namespace detail {
-// Lets eco survive Ctrl-C and Ctrl-Break while the child decides; a handler routine, unlike
-// SetConsoleCtrlHandler(nullptr, TRUE), is not inherited by the child.
+/// Tells Windows that Ctrl-C and Ctrl-Break have been handled, so that they do not end this process while it waits
+/// for `eco-run`. Any other event is left to the next handler.
+///
+/// `eco-run` shares the console, receives these events itself and decides what to do. A handler function is not
+/// inherited by a child, whereas the setting made by `SetConsoleCtrlHandler(nullptr, TRUE)` is, and would make
+/// `eco-run` ignore Ctrl-C as well.
 inline BOOL WINAPI ignoreCtrl(DWORD type) {
     return type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT;
 }
 } // namespace detail
 #endif
 
-// Replaces this process with argv[0] run with `argv`. Returns only on failure: -3 and the reason in
-// `err`, with the signal mask, the SIGPIPE disposition and the actions of the reserved signals as
-// they were before the call.
-//
-// First the C++ and C streams are flushed (Elm's writes are already on their descriptors).
-// - Linux and other POSIX but Apple: the calling thread's signal mask is emptied and SIGPIPE set to
-//   SIG_DFL, the two pieces of signal state eco itself changes, and every signal reserved with
-//   `eco_signal_reserve` is set to be ignored (SYS_013; SignalReserve.hpp says why), so the new
-//   image starts with those ignored; then `execv`. Environment, working
-//   directory, descriptors 0-2 and the pid carry over; threads, heap and every close-on-exec
-//   descriptor go; no atexit handler runs. Inherited dispositions (an ignored SIGINT of a
-//   background job) pass on, as to a native executable; eco-run's initProgramProcess ignores
-//   SIGPIPE again.
-// - macOS: posix_spawn with POSIX_SPAWN_SETEXEC (replaces the process like execve),
-//   POSIX_SPAWN_CLOEXEC_DEFAULT (closes every descriptor but 0-2, whatever its flag), and the
-//   empty mask and default SIGPIPE set for the new image only. Unverified: no macOS host was used.
-// - Windows with ECO_RUN_WINDOWS: eco-run is spawned (spawnChild, SYS_007) with the standard
-//   handles inherited in a kill-on-close Job, waited for, and this process ends with its exit code
-//   through eco_terminate_process; it never returns after a successful start. Unverified.
-// - Windows without it: returns -3 with kRunUnsupportedOnWindows at once.
+/// Gives this process over to the program at the path `argv[0]`, run with the arguments `argv`. Returns only on
+/// failure, with the result -3 and the reason in `err`. An empty `argv` is a failure.
+///
+/// The C++ streams `std::cout` and `std::cerr` and all C output streams are flushed first, even if the call then
+/// fails. On success no `atexit` handler or static destructor of this process runs.
+///
+/// On POSIX the new program replaces this one and keeps its process id, environment, working directory and
+/// standard streams. All other threads of this process end. The new program starts with no signal blocked and
+/// with the default action for SIGPIPE, which the runtime sets to be ignored when a program starts and which
+/// would otherwise stay ignored. A signal that this process ignores for another reason, such as SIGINT in a
+/// background job, stays ignored. The systems differ in two ways:
+/// - On macOS every descriptor but 0 to 2 is closed. Elsewhere only those marked close-on-exec are.
+/// - Except on macOS, the signals reserved with `eco_signal_reserve` are ignored during the change and in the new
+///   program, for the reason `ignoreReservedSignalsForExec` gives.
+///
+/// After a failure on POSIX the calling thread's signal mask and the signal actions are as they were before the call,
+/// but a reserved signal that was pending or arrived in between may be lost. Except on macOS, a signal that the
+/// caller had blocked can be delivered during the call.
+///
+/// On Windows the new program is a child with the same standard streams, in a Job that is meant to end it if this
+/// process ends first. This process waits for it, ignoring Ctrl-C and Ctrl-Break, and then ends with its exit
+/// code. A build without `ECO_RUN_WINDOWS` fails with `kRunUnsupportedOnWindows`.
+///
+/// No unit test runs the macOS and Windows code.
 inline int replaceProcess(const std::vector<std::string> &argv, std::string &err) {
     std::cout.flush();
     std::cerr.flush();
@@ -311,7 +346,7 @@ inline int replaceProcess(const std::vector<std::string> &argv, std::string &err
     const ep::ChildExit end = ep::waitChild(child);
     ep::releaseChild(child);
     std::fflush(nullptr);
-    // Not std::_Exit or exit: ExitProcess can hang on detached service threads (eco_entry.cpp).
+    // Not `exit` or `std::_Exit`: both end in `ExitProcess`, which can hang while detached service threads run.
     eco_terminate_process(end.exited ? end.code : end.signaled ? end.signal : 1);
 #else
     err = kRunUnsupportedOnWindows;
@@ -344,14 +379,11 @@ inline int replaceProcess(const std::vector<std::string> &argv, std::string &err
     err = "cannot start " + argv[0] + ": " + std::strerror(rc);
     return -3;
 #else
-    // The mask is emptied defensively (eco blocks nothing on this thread today); SIGPIPE is the
-    // disposition eco changed itself.
+    // The mask is emptied before the reserved signals are ignored. Until the exec, an ignored signal is
+    // discarded on arrival only if it is not blocked.
     sigset_t noMask, oldMask;
     sigemptyset(&noMask);
     pthread_sigmask(SIG_SETMASK, &noMask, &oldMask);
-    // After the mask is emptied, so no reserved signal is blocked: every reserved signal is ignored
-    // from here on, which discards its pending instances and every instance generated until the
-    // exec has replaced the image (SYS_013). The new image starts with them ignored.
     ReservedExecState reserved;
     ignoreReservedSignalsForExec(reserved);
     struct sigaction dfl {};

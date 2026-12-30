@@ -1,4 +1,11 @@
-//===- ProcessExports.cpp - C-linkage exports for Process module -----------===//
+// The kernel function behind `Process.sleep`, which suspends an Elm process without blocking the eco thread, the
+// thread that runs Elm code.
+//
+// Each run of the Task parks its process: it leaves the process's resume closure with the scheduler, which gives back
+// a number, the resume token, and it gives that token to `TimerService` with the delay. The timer thread sees only the
+// token and a deadline, never an Elm value. After the timer fires, the scheduler exchanges the token for the closure on
+// the eco thread and resumes the process with `()`. Until then, or until the process is killed, a hold, taken when the
+// closure is parked, stops the event loop from ending for lack of work. Killing the sleep withdraws its timer.
 
 #include "../KernelExports.h"
 #include "../ExportHelpers.hpp"
@@ -15,22 +22,23 @@ using namespace Elm::Kernel;
 using Export::encode;
 using Export::decode;
 
-// Withdraws a sleep's timer and returns Unit. This is the evaluator of the sleep's kill handle: `args[0]` is
-// the captured resume token, as raw Int bits, and `args[1]` is the `()` the handle is applied to. Must run on
-// the eco thread, as `withdrawParkedTimer` requires.
+/// Withdraws a sleep's timer and returns `()`, as an encoded heap word.
+///
+/// This is the evaluator of the kill handle that `sleepBindingBody` returns. `args[0]` is the captured resume token,
+/// as raw Int bits. `args[1]` is the argument the handle is applied to, and is ignored. Must run on the eco thread, as
+/// `withdrawParkedTimer` requires.
 static void* sleepKillEval(void* args[]) {
     uint64_t token = reinterpret_cast<uint64_t>(args[0]);
     Elm::Platform::withdrawParkedTimer(token);
     return reinterpret_cast<void*>(encode(Elm::alloc::unit()));
 }
 
-// Starts one run of a sleep and returns its kill handle. `bits` is the delay in milliseconds, a double's bits,
-// captured raw (plans/primitive-boxing-elimination.md step 6c). Parks `resume` under a Task hold, schedules a
-// timer for the delay carrying the resume token, and returns a closure of `sleepKillEval` that captures the
-// token. Allocates.
-//
-// The delay goes through `TimerService::sanitizeDelayMs`, Node's rule: a NaN, infinite or huge delay sleeps
-// 1 ms, while 0 and negative delays wake at once, so `Process.sleep 0` stays a yield.
+/// Starts one run of a sleep and returns its kill handle, a closure that withdraws the timer when applied.
+///
+/// `bits` is the delay in milliseconds, as the bits of a double. `TimerService::sanitizeDelayMs` turns a delay that
+/// is NaN, infinite or too large in magnitude into 1 ms. Any other delay of 0 or less fires as soon as the timer thread
+/// sees it, so `Process.sleep 0` is a yield. `resume` is the closure that resumes the sleeping process. It is parked
+/// under a Task hold, before the one Elm allocation here, so it needs no root. A GC point.
 static HPointer sleepBindingBody(uint64_t bits, HPointer resume) {
     double millis;
     std::memcpy(&millis, &bits, sizeof millis);
@@ -40,9 +48,8 @@ static HPointer sleepBindingBody(uint64_t bits, HPointer resume) {
     Elm::Platform::TimerService::instance().schedule(
         Elm::Platform::TimerService::sanitizeDelayMs(millis), resumeToken);
 
-    // Killing the sleep withdraws its timer (see `withdrawParkedTimer` for when the hold is released). The
-    // token is captured unboxed, and nothing allocates between `allocClosureK` and the capture, so `p` stays
-    // valid.
+    // Nothing allocates between `allocClosureK` and the capture, so `p` stays valid. The token is captured raw, as an
+    // Int.
     HPointer kill = Elm::alloc::allocClosureK(&sleepKillEval, /*max_values=*/2, Elm::PK_Boxed);
     void* p = Allocator::resolveFast(kill);
     Elm::alloc::closureCapture(p, Elm::alloc::unboxedInt(static_cast<int64_t>(resumeToken)),
@@ -53,7 +60,7 @@ static HPointer sleepBindingBody(uint64_t bits, HPointer resume) {
 extern "C" {
 
 HPtr Elm_Kernel_Process_sleep(double time) {
-    // The delay is captured raw, in a Float slot: no box.
+    // The binding takes its payload as 64 bits and holds it raw in a Float slot, so the delay is never boxed.
     uint64_t bits;
     std::memcpy(&bits, &time, sizeof bits);
     return HPtr::fromBits(encode(

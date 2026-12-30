@@ -14,10 +14,10 @@
 #endif
 
 #if ECO_FP_WALK
-// The private libunwind copy's four entry points (cmake/EcoPrivateUnwind.cmake). Weak: they resolve to
-// null in every executable that does not link the copy (native executables, shared objects, the
-// Stage D archives), and to the copy in the JIT hosts, which link its object directly. A weak
-// reference never pulls an archive member, so the copy is never picked up by accident.
+// The entry points of the private libunwind copy, which the build makes from libunwind by renaming these four
+// functions and hiding every other symbol. The references are weak, so they are null in an executable that does
+// not link the copy. A weak reference does not make the linker take a member out of an archive, so the copy is
+// used only where it is linked on purpose.
 extern "C" {
 __attribute__((weak)) int ecopu_init_local(unw_cursor_t*, unw_context_t*);
 __attribute__((weak)) int ecopu_step(unw_cursor_t*);
@@ -30,12 +30,13 @@ namespace Elm {
 namespace StackUnwind {
 
 // ============================================================================
-// JitCode (HEAP_101)
+// JitCode
 // ============================================================================
 
 namespace JitCode {
 namespace {
 
+/// One registered range, from `lo` up to but not including `hi`.
 struct Range {
     uintptr_t lo;
     uintptr_t hi;
@@ -43,23 +44,32 @@ struct Range {
     Kind kind;
 };
 
-// [lo, hi) spanning every range of one kind; empty (0, 0) when there is none. A pc outside a kind's
-// bound costs two compares, so a host frame outside the slab and outside the resolver costs six.
+/// The smallest single range that covers every registered range of one kind, or `lo == hi` if there is none.
+///
+/// For an address outside the bound of a kind, two comparisons settle whether a range of that kind holds it,
+/// without a look at the ranges.
 struct Bound {
     uintptr_t lo = 0;
     uintptr_t hi = 0;
 };
 
+/// The number of enumerators of `Kind`, `None` included.
 constexpr size_t kKinds = 4;
+
+/// The bound of each kind, indexed by the value of `Kind`. It must be recomputed whenever `ranges()` changes.
 Bound g_bounds[kKinds];
+
+/// The id given to the latest range, or 0 before the first. Ids are not reused.
 uint64_t g_lastId = 0;
 
-// Never destroyed: a walk may run after static destructors started (the exit collection).
+/// Returns the registered ranges, in the order they were added. The vector is never destroyed, so a walk made
+/// while the process is exiting can still read it.
 std::vector<Range>& ranges() {
     static std::vector<Range>* const r = new std::vector<Range>();
     return *r;
 }
 
+/// Prints `what` and the two values that explain it to stderr, and aborts the process.
 [[noreturn]] void fatal(const char* what, uintptr_t a, uintptr_t b) {
     std::fprintf(stderr, "[gc] FATAL: JitCode %s (%#lx, %#lx) (HEAP_101)\n", what,
                  static_cast<unsigned long>(a), static_cast<unsigned long>(b));
@@ -67,6 +77,7 @@ std::vector<Range>& ranges() {
     std::abort();
 }
 
+/// Sets `g_bounds` from `ranges()`.
 void recomputeBounds() {
     for (Bound& b : g_bounds) b = Bound{};
     for (const Range& r : ranges()) {
@@ -81,6 +92,7 @@ void recomputeBounds() {
     }
 }
 
+/// Returns whether a range of kind `kind` holds `pc`.
 bool inKind(uintptr_t pc, Kind kind) {
     const Bound& b = g_bounds[static_cast<size_t>(kind)];
     if (pc < b.lo || pc >= b.hi) return false;
@@ -163,11 +175,11 @@ bool currentThreadStackBounds(StackBounds& out) {
 
 #if defined(_WIN32)
 
-// Win64 implementation. A cursor holds its own copy of the `CONTEXT`, which `RtlVirtualUnwind` rewrites
+// The Windows implementation. A cursor holds its own copy of the `CONTEXT`, which `RtlVirtualUnwind` rewrites
 // in place to the caller's registers at each step.
 
-// Returns the field of `c` that holds the register with AMD64 DWARF number `r`, or null for a number
-// outside 0..16. The pointer is into `c`.
+/// Returns the field of `c` that holds the register with AMD64 DWARF number `r`, or null for a number above 16.
+/// The pointer is into `c`, and valid as long as it.
 static const DWORD64* dwarfRegInContext(const CONTEXT* c, uint16_t r) {
     switch (r) {
     case 0:  return &c->Rax;
@@ -194,12 +206,10 @@ static const DWORD64* dwarfRegInContext(const CONTEXT* c, uint16_t r) {
 static_assert(sizeof(CONTEXT) <= Context::kStorageSize && alignof(CONTEXT) <= 16,
               "Context's storage holds a CONTEXT");
 
-/**
- * The registers of the current frame, a copy taken from the `Context` and then unwound.
- */
+/// The registers of the current frame.
 struct Cursor::Impl { CONTEXT ctx; };
 
-// Windows has no Fast mode (M31 U2): `walk` is ignored.
+// There is no Fast mode here, so the requested mode is ignored.
 Cursor::Cursor(Context& ctx, Walk) : impl_(std::make_unique<Impl>()) {
     impl_->ctx = *static_cast<const CONTEXT*>(ctx.storage());
 }
@@ -259,8 +269,8 @@ bool Cursor::getRegister(uint16_t dwarfRegNum, uintptr_t& outValue) const {
 
 #else  // POSIX libunwind backend
 
-// Returns the libunwind register number for DWARF register `dwarfRegNum`. The mapping is the identity
-// on every architecture. On x86-64, DWARF 0..15 coincide with `UNW_X86_64_RAX`..`UNW_X86_64_R15`.
+/// Returns the libunwind register number for DWARF register `dwarfRegNum`. The two are the same: the constants in
+/// `libunwind.h` for the general registers of x86-64 and arm64 are their DWARF numbers.
 static int mapDwarfToUnwindReg(uint16_t dwarfRegNum) {
     return static_cast<int>(dwarfRegNum);
 }
@@ -268,6 +278,7 @@ static int mapDwarfToUnwindReg(uint16_t dwarfRegNum) {
 static_assert(sizeof(unw_context_t) <= Context::kStorageSize && alignof(unw_context_t) <= 16,
               "Context's storage holds an unw_context_t");
 
+/// libunwind's number for the frame pointer register.
 #if defined(__aarch64__)
 constexpr int kUnwFp = UNW_AARCH64_FP;
 #else
@@ -275,7 +286,7 @@ constexpr int kUnwFp = UNW_X86_64_RBP;
 #endif
 
 #if ECO_FP_WALK
-// One libunwind's four entry points: the public copy, or the private one.
+/// The entry points of one copy of libunwind, the public or the private one, so that a Fast cursor can use either.
 struct UnwApi {
     int (*init)(unw_cursor_t*, unw_context_t*);
     int (*step)(unw_cursor_t*);
@@ -283,9 +294,10 @@ struct UnwApi {
     int (*set)(unw_cursor_t*, unw_regnum_t, unw_word_t);
 };
 
+/// The entry points of the public libunwind.
 const UnwApi kPublicApi = {&unw_init_local, &unw_step, &unw_get_reg, &unw_set_reg};
 
-// The private copy's entry points, when it is linked; else null.
+/// Returns the entry points of the private copy, or null if it is not linked. The table is static.
 static const UnwApi* privateApi() {
     static const UnwApi api = {ecopu_init_local, ecopu_step, ecopu_get_reg, ecopu_set_reg};
     static const bool linked =
@@ -302,26 +314,26 @@ bool privateUnwinderLinked() {
 #endif
 }
 
-/**
- * The libunwind cursor, initialised from the `Context`'s `unw_context_t`.
- *
- * In Fast mode the cursor is the host-frame cursor (of the private copy when it is linked) and the
- * current frame's ip, sp and fp are kept here: after a frame-record step the host cursor is stale
- * (`hostValid` false) until `reseed` builds a fresh one at the next host frame.
- */
+/// The state of a cursor that uses libunwind.
+///
+/// Outside Fast mode the position is that of `cursor` alone. In Fast mode the position is `ip`, `sp` and `fp`, and
+/// `cursor`, the host cursor, is the state of the unwinder that steps host frames. `hostValid` becomes false when a
+/// step made without the host cursor leaves it behind, and when the host cursor's own step into a JIT frame
+/// returns 0. `reseed` puts the host cursor at the current frame and sets the flag again.
 struct Cursor::Impl {
     unw_cursor_t cursor;
     Counters counters;
 #if ECO_FP_WALK
+    // Used in Fast mode only, apart from `fast` itself.
     bool fast = false;
-    unw_context_t* base = nullptr;   // the start context, live for the cursor's lifetime
-    const UnwApi* api = nullptr;
+    unw_context_t* base = nullptr;   ///< The registers in the `Context` the cursor started from, which must outlive it.
+    const UnwApi* api = nullptr;     ///< The libunwind that `cursor` belongs to: a static table.
     uintptr_t ip = 0;
     uintptr_t sp = 0;
     uintptr_t fp = 0;
-    bool hostValid = true;
+    bool hostValid = true;           ///< Whether `stepHost` leaves the current frame with `cursor` as it is.
 
-    // Copies ip, sp and fp from the host cursor.
+    /// Sets `ip`, `sp` and `fp` from the host cursor, each to 0 if it cannot be read.
     void read() {
         unw_word_t v = 0;
         ip = api->get(&cursor, UNW_REG_IP, &v) == 0 ? static_cast<uintptr_t>(v) : 0;
@@ -329,11 +341,12 @@ struct Cursor::Impl {
         fp = api->get(&cursor, kUnwFp, &v) == 0 ? static_cast<uintptr_t>(v) : 0;
     }
 
-    // A fresh host cursor at the current frame. IP is set to the return address minus one: setting
-    // IP looks the pc up without backing up, and the call instruction's row is at ra - 1, so the
-    // lookup lands in the right function also when the call is the last instruction of its function
-    // (the step reads the caller's IP from the stack, not this one). IP before SP: setting IP adds the
-    // old frame's args_size to SP, which the SP set then overwrites.
+    /// Puts the host cursor at the current frame, which must be a caller's, so that `ip` is a return address.
+    ///
+    /// The cursor is given `ip - 1`, which is in the call instruction, so that the unwind data is found for the
+    /// right function even when the call is the last instruction in it. SP is set after IP because setting IP may
+    /// change SP. Only these three registers are right; the others keep the values they had where the walk
+    /// started.
     void reseed() {
         api->init(&cursor, base);
         api->set(&cursor, UNW_REG_IP, static_cast<unw_word_t>(ip - 1));
@@ -343,8 +356,12 @@ struct Cursor::Impl {
         ++counters.reseeds;
     }
 
-    // One step of the public libunwind, which holds the JIT's FDEs, over a JIT frame without a record.
-    // Every attempt is counted, failed ones included (M27).
+    /// Leaves the current frame, which must be a caller's, with one step of the public libunwind, which has the
+    /// unwind data of JIT code. The host cursor is not used.
+    ///
+    /// The step starts from a cursor of its own, set up as `reseed` sets up the host cursor. If `unw_step` returns 0
+    /// or less, the walk does not move and the result is `HostStep::NoInfo`. IP is not read then, so an outermost
+    /// frame is not told apart from missing unwind data.
     HostStep publicStep() {
         unw_cursor_t pub;
         unw_init_local(&pub, base);
@@ -401,7 +418,7 @@ FpStep Cursor::stepFramePointer(const StackBounds& b) {
     if (!s.fast || !frameRecordPlausible(s.fp, s.sp, b)) return FpStep::Corrupt;
     const uintptr_t* rec = reinterpret_cast<const uintptr_t*>(s.fp);
     const uintptr_t ra = rec[1];
-    if (ra == 0) return FpStep::Corrupt;   // a compiled frame always has a caller
+    if (ra == 0) return FpStep::Corrupt;   // A frame left this way is taken to have a caller, so 0 is a bad record.
     s.sp = s.fp + 16;
     s.fp = rec[0];
     s.ip = ra;
@@ -419,7 +436,8 @@ HostStep Cursor::stepHost() {
     if (impl_->fast) {
         Impl& s = *impl_;
         if (!s.hostValid) {
-            if (JitCode::contains(s.ip)) return s.publicStep();   // a JIT frame with no record
+            // The public libunwind is used for a JIT frame here, whichever copy the host cursor belongs to.
+            if (JitCode::contains(s.ip)) return s.publicStep();
             s.reseed();
         }
         const uintptr_t oldSp = s.sp;
@@ -428,8 +446,8 @@ HostStep Cursor::stepHost() {
         s.read();
         if (rc > 0) return HostStep::Moved;
         if (s.ip == 0) return HostStep::Outermost;
-        // The private copy has no unwind data of JIT code: arriving in it, the step moved the
-        // registers and then found no information for the new pc. Arrival is decided by address.
+        // With the private copy, which has no unwind data for JIT code, a step into a JIT frame is expected to move
+        // the registers and still return 0. It is told from a failure by where the step arrived.
         if (s.sp != oldSp && JitCode::contains(s.ip)) {
             s.hostValid = false;
             return HostStep::Moved;
@@ -445,6 +463,7 @@ HostStep Cursor::stepHost() {
         return HostStep::NoInfo;
     }
     if (rc > 0) return HostStep::Moved;
+    // A result of 0 is not taken as proof that the outermost frame was left: IP must be 0 too.
     return ip() == 0 ? HostStep::Outermost : HostStep::NoInfo;
 }
 

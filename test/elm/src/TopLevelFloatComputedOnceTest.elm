@@ -1,11 +1,14 @@
 module TopLevelFloatComputedOnceTest exposing (main)
 
-{-| A top-level `Float` computed by a call is evaluated once, however often it
-is used (CGEN_068 scalar CAFs, plans/eco-0.3.0-elm-exp-issue-fixes.md F6).
-`ratio` calls `scale`, which logs, so it is neither a literal nor a constant that
-CGEN_082 folds. Each use depends on the one before, so the uses log in order on
-every backend, and the first one forces `ratio`. A second "computing ratio"
-line means the thunk ran again. Expected output from elm make + node.
+{-| A top-level `Float` computed by a call is evaluated once, however often it is used. Evaluating
+it again at each use would give the same results, so only the time taken, or a log line, would show
+it.
+
+`ratio` calls `scale`, which logs, so it is neither a literal nor a constant that the compiler folds
+into its uses. Each use depends on the one before, so the uses log in order on every backend, and
+the first one forces `ratio`. The check lines follow each other directly: a second "computing ratio"
+line between two uses means that the value was computed again. The expected output is meant to be
+that of the program built with `elm make` and run in node.
 
 -}
 
@@ -17,6 +20,8 @@ line means the thunk ran again. Expected output from elm make + node.
 import Html exposing (text)
 
 
+{-| Logs `k` and returns one and a half times it.
+-}
 scale : Float -> Float
 scale k =
     let
@@ -26,6 +31,8 @@ scale k =
     k * 1.5
 
 
+{-| The value under test, 3.75.
+-}
 ratio : Float
 ratio =
     scale 2.5

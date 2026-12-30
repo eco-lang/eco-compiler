@@ -30,9 +30,8 @@ Differences from elm/http:
 
   - A URL with a scheme other than `http:` or `https:` fails with `Http.BadUrl`. A URL with no
     scheme fails with `Http.BadUrl` on the JavaScript backend.
-  - The `timeout` covers everything up to the arrival of the final response's headers,
-    including connecting, following redirects and sending the body. Once the headers have
-    arrived the body may take as long as it needs.
+  - The `timeout` is for the arrival of the final response's headers, as [`request`](#request)
+    describes. Once the headers have arrived the body may take as long as it needs.
   - There is no `tracker`, so `Http.track` and `Http.cancel` do not apply. To cancel a request,
     run it with [`task`](#task) in a process started with `Process.spawn`, and stop it with
     `Process.kill` before the response headers arrive. After that, cancel the body stream
@@ -42,9 +41,10 @@ Differences from elm/http:
   - Redirects are followed, at most 20 of them; one more fails with `Http.NetworkError`, and a
     redirect to a URL that is not `http:` or `https:` fails with `Http.BadUrl` carrying the URL
     of the request. The status, headers and `Metadata.url` are those of the final response.
+    Redirects of a request with a stream body differ, as [`streamBody`](#streamBody) describes.
 
 Response header names are lower-cased, and a header that appears more than once has its values
-joined with `", "` in the order they arrived, as elm/http joins them.
+joined with `", "` in the order they arrived.
 
 
 # Requests
@@ -112,15 +112,16 @@ download a large file:
             , timeout = Nothing
             }
 
-The `method` is sent as [`Http.Method.toString`](Http-Method#toString) gives its name, so
-`UNKNOWN "PROPFIND"` sends `PROPFIND`. A name that is not an HTTP token, such as `UNKNOWN ""` or
-one holding a space, CR or LF, is not sent: the request fails at once with `Http.BadUrl`
-carrying the URL.
+The `method` is sent by its name, so `UNKNOWN "PROPFIND"` sends `PROPFIND`; the JavaScript backend
+sends the name in upper case. A name that is not an HTTP token, such as `UNKNOWN ""` or one holding
+a space, CR or LF, is not sent: the request fails at once with `Http.BadUrl` carrying the URL.
 
 The `timeout` is how many milliseconds to wait for the final response's headers before the
 request fails with `Http.Timeout`. It is rounded to whole milliseconds, at least 1, and
-`Nothing`, or a value of 0 or less, means no timeout. On the JavaScript backend a timeout above
-2147483647 milliseconds fails the request after 1 millisecond.
+`Nothing`, or a value of 0 or less, sets no such limit, though on the native and JVM backends
+connecting can still time out. On the JavaScript backend a timeout above 2147483647 milliseconds
+fails the request after 1 millisecond. On the native and JVM backends the request can fail later
+than its timeout, for example when looking up the host name takes long.
 
 A header in `headers` whose name is empty or holds a CR, LF or `:`, or whose value holds a CR or
 LF, is not sent. On the JavaScript backend a header that Node rejects, such as one whose name holds
@@ -157,12 +158,11 @@ request r =
 
 {-| The body of a request made with this module: nothing, a block of bytes, or a stream.
 
-A body other than [`emptyBody`](#emptyBody) carries a MIME type, and a non-empty MIME type is
-sent as the `Content-Type` header, unless it holds a CR or LF (or, on the JavaScript backend,
-something else Node rejects in a header value). An empty MIME type adds no `Content-Type` header
-on the JavaScript backend; on the native backend libcurl can add
-`Content-Type: application/x-www-form-urlencoded` in its place. A body is made with
-[`emptyBody`](#emptyBody), [`stringBody`](#stringBody), [`jsonBody`](#jsonBody),
+A body other than [`emptyBody`](#emptyBody) carries a MIME type, which is sent as the
+`Content-Type` header. One that is not fit for a header, such as one holding a CR or LF, is not
+sent. An empty MIME type adds no `Content-Type` header on the JavaScript backend; on the native and
+JVM backends the request can carry `Content-Type: application/x-www-form-urlencoded` in its place.
+A body is made with [`emptyBody`](#emptyBody), [`stringBody`](#stringBody), [`jsonBody`](#jsonBody),
 [`bytesBody`](#bytesBody) or [`streamBody`](#streamBody).
 
 -}
@@ -173,8 +173,8 @@ type Body
 
 
 {-| A body with nothing in it, and no MIME type, so it adds no `Content-Type` header of its own.
-On the native backend libcurl can still add `Content-Type: application/x-www-form-urlencoded`
-to a `POST`.
+On the native and JVM backends a `POST` that sets no `Content-Type` in its headers still carries
+`Content-Type: application/x-www-form-urlencoded`.
 -}
 emptyBody : Body
 emptyBody =
@@ -185,9 +185,9 @@ emptyBody =
 [MIME type](https://en.wikipedia.org/wiki/Media_type) `mimeType` as its `Content-Type` (an empty
 `mimeType` is treated as [`Body`](#Body) describes).
 
-A lone surrogate in `value` is not valid in UTF-8, and the two backends differ: it is sent as
-U+FFFD (the bytes `EF BF BD`) on the JavaScript backend, and in its 3-byte surrogate form on the
-native backend.
+A lone surrogate in `value` has no valid UTF-8 form, and the backends differ: it is sent as U+FFFD
+(the bytes `EF BF BD`) on the JavaScript backend, and in its 3-byte surrogate form on the native and
+JVM backends.
 
 -}
 stringBody : String -> String -> Body
@@ -195,7 +195,7 @@ stringBody mimeType value =
     BytesBody mimeType (kStringToUtf8 value)
 
 
-{-| Makes a body holding `value` as JSON text with no whitespace, sent with
+{-| Makes a body holding `value` as JSON text without indentation, sent with
 `Content-Type: application/json`.
 -}
 jsonBody : Json.Encode.Value -> Body
@@ -237,7 +237,7 @@ something large, like a file, can be sent without holding it all in memory:
 The end of the stream is the end of the body. The request reads the stream through a pipe, so
 the stream is locked, as [`Stream`](Stream) describes, while the request runs. A stream that is
 already locked when the request is sent makes the request fail at once with `Http.NetworkError`
-(on the JavaScript backend, a bad URL is reported first).
+(a bad method and, on the JavaScript backend, a bad URL are reported first).
 
 If the stream fails, because it is cancelled from its writing side or the resource behind it
 fails, a transfer still running is stopped: before the response headers the request fails with
@@ -245,12 +245,15 @@ fails, a transfer still running is stopped: before the response headers the requ
 [`fromStreamFailure`](#fromStreamFailure) reads as `Http.NetworkError`.
 If instead the transfer ends before the whole stream has been sent (the response is complete,
 the request has failed, or it was stopped), the rest is not sent, and the stream is cancelled,
-at the latest when it next has a value to send. A `HEAD` request sends no body: the stream is still
-read, and its values are dropped as they come. A 307 or 308 redirect fails with
-`Http.NetworkError`, because a stream cannot be sent twice. Other redirects differ between
-backends: on the JavaScript backend a 303, or a 301 or 302 after a `POST`, is followed as a `GET`
-without a body and any other fails with `Http.NetworkError`; on the native backend such a request
-can wait until its `timeout`, so set one.
+at the latest when it next has a value to send. On the JVM backend a response is read only once the
+whole stream has been sent.
+
+A `HEAD` request sends no body: the stream is still read, and its values are dropped as they come.
+With any other method, a 307 or 308 redirect makes the request fail, because a stream cannot be sent
+twice. Other redirects differ between backends: on the JavaScript backend a 303, or a 301 or 302
+after a `POST`, is followed as a `GET` without a body, and any other makes the request fail; on the
+native and JVM backends a request redirected with 301, 302 or 303 can wait until its `timeout`, so
+set one.
 
 -}
 streamBody : String -> Stream.Readable Bytes -> Body
@@ -385,8 +388,8 @@ failure that another module's stream made.
 Every failure of a body stream is `Http.NetworkError`: the connection closing before the body is
 complete, the transfer failing, or a [`streamBody`](#streamBody) whose stream failed. Once the
 response headers have arrived, the request no longer has a timeout, so a body stream never fails
-with `Http.Timeout`. `Stream.failureToString` gives the details, such as the message the network
-library reported.
+with `Http.Timeout`. `Stream.failureToString` gives the details, such as what went wrong with the
+connection.
 
 -}
 fromStreamFailure : Stream.Failure -> Maybe Http.Error
@@ -505,7 +508,7 @@ toResponse ( kind, badUrl, ( ( statusCode, statusText, url ), headers, streamId 
 
 {-| Builds the response headers from the kernel's header lines, which come with lower-cased
 names in the order they arrived. A name that appears more than once gets its values joined with
-`", "` in that order, as elm/http joins them.
+`", "` in that order.
 -}
 mergeHeaders : List ( String, String ) -> Dict String String
 mergeHeaders pairs =
@@ -552,7 +555,8 @@ kSend =
 
 
 {-| Encodes a string as UTF-8 bytes, in the kernel (`Eco.Kernel.Stream.stringToUtf8`). A lone
-surrogate becomes U+FFFD on the JavaScript backend and its 3-byte surrogate form natively.
+surrogate becomes U+FFFD on the JavaScript backend and its 3-byte surrogate form on the native and
+JVM backends.
 -}
 kStringToUtf8 : String -> Bytes
 kStringToUtf8 =

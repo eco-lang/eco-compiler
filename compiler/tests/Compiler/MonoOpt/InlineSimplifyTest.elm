@@ -1,8 +1,10 @@
 module Compiler.MonoOpt.InlineSimplifyTest exposing (suite)
 
-{-| Pins the metrics of the post-monomorphization inliner,
-`Compiler.MonoOpt.InlineSimplify.optimize`, on four small fixtures, each built
-for one rewrite: that the counter of that rewrite is positive.
+{-| Checks that the post-monomorphization inliner,
+`Compiler.MonoOpt.InlineSimplify.optimize`, does the rewrites it is there for.
+A rewrite that stopped happening would leave programs correct but slower, so
+nothing else need fail. Each of four small fixtures is built for one rewrite,
+and the test reads the counter of that rewrite in the inliner's metrics.
 
 Each fixture is a module named `Test` with one annotated `testValue : Int`,
 turned into a monomorphized graph by `TestLogic.TestPipeline.runToMono`; the
@@ -14,9 +16,9 @@ inliner is then called with `Config.default.inline`. The tests establish:
   - two nested `let`s that bind 1 and 2 and return 3: `letEliminations` is at
     least 2.
 
-With `report` on, the identity fixture's inline is attributed in
-`inlinedByCallee` and `inlineSourceSites`; with it off both maps are empty,
-while `inlineCount` and the optimized graph equal the report-on run's.
+A fifth test runs the identity fixture with the `report` setting on and off.
+With it on, `inlinedByCallee` and `inlineSourceSites` are not empty; with it
+off both are, while `inlineCount` and the optimized graph are the same.
 
 A `runToMono` error fails the test with its message. Over the standard
 catalogue, `TestLogic.GlobalOpt.MonoInlineSimplifyTest` checks the inliner's
@@ -53,8 +55,7 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| The tests that the inliner does, on each of the four fixtures, the rewrite
-the fixture is built for, as its metrics count it.
+{-| One test for each of the four fixtures, and the one of the `report` setting.
 -}
 suite : Test
 suite =

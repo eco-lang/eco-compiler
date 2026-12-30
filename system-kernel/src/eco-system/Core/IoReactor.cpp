@@ -1,9 +1,12 @@
 //===- IoReactor.cpp - The shared non-blocking IO event loop --------------===//
 //
-// The reactor's state falls in two parts. The command queue (under `cmdMu`), the quiesce handshake (`qMu`, `qCv`) and
-// the iteration counter are shared with other threads. The slot table, the timer heap and the event batch are touched
-// only on the reactor thread and have no lock. `cmdMu` is held only to push onto or swap out the queue, and no lock is
-// held while a handler or a command runs.
+// The slot table, the timer heap and the event batch are touched only on the reactor thread and have no lock. The
+// command queue, the quiesce handshake and the iteration counter are shared with other threads, under a mutex or as
+// atomics. The kernel's descriptors, which any thread uses to wake the loop, are set before the reactor thread starts
+// and do not change after that.
+//
+// A command is queued before the wake is sent, and the loop consumes the wake before it takes the queue. A command that
+// comes too late for one iteration therefore leaves a wake that ends the wait of the next.
 //
 // Timers live in a min-heap that is cancelled lazily: re-arming or cancelling a timer leaves its old entry in the heap,
 // and an entry counts only while its deadline and sequence number still match its slot's. Stale entries are discarded
@@ -31,7 +34,8 @@
 #include <utility>
 #include <vector>
 
-// Exactly one backend is selected: the Windows stub, epoll, or kqueue.
+// The backend is the code that waits for events. Exactly one of these macros is defined, to select it: `ECO_IOR_STUB`
+// for the Windows stub, `ECO_IOR_EPOLL`, or `ECO_IOR_KQUEUE`.
 #if defined(_WIN32)
 #define ECO_IOR_STUB 1
 #elif defined(__linux__)
@@ -51,32 +55,33 @@
 #error "IoReactor: no backend for this platform (epoll, kqueue or the WIN32 stub)"
 #endif
 
-// Reactor-thread-only entry points check their thread in assert builds.
+/// Asserts that the calling thread is the reactor thread. Does nothing with `NDEBUG`. It is a macro so that a failure
+/// names the line of the function that was called wrongly.
 #define ECO_IOR_REACTOR_ONLY() assert(::Eco::System::IoReactor::onReactorThread())
 
 namespace Eco::System {
 
 namespace {
 
-// Whether this thread is the reactor thread; set once by the reactor thread itself.
+/// Whether this thread is the reactor thread, which sets it when it starts.
 thread_local bool t_onReactor = false;
 
-// The event data that marks the wake event. No handler has this key, because generations start at 1 and skip 0.
+/// The key that the wake event is registered with. No handler has it, because generations start at 1 and skip 0.
 [[maybe_unused]] constexpr uint64_t kWakeKey = 0;
-// The most events one backend wait collects; the rest stay pending for the next iteration.
+/// The largest number of events that one wait collects. The rest stay pending for a later one.
 [[maybe_unused]] constexpr int kMaxEvents = 256;
 
-// Returns the slot index of `key`.
+/// Returns the slot index of `key`.
 inline uint32_t slotOf(uint64_t key) { return static_cast<uint32_t>(key & 0xFFFFFFFFu); }
-// Returns the generation of `key`.
+/// Returns the generation of `key`.
 inline uint32_t genOf(uint64_t key) { return static_cast<uint32_t>(key >> 32); }
-// Returns the key of slot `slot` at generation `gen`.
+/// Returns the key of slot `slot` at generation `gen`.
 inline uint64_t makeKey(uint32_t slot, uint32_t gen) {
     return static_cast<uint64_t>(slot) | (static_cast<uint64_t>(gen) << 32);
 }
 
-// Runs `f`, printing any exception it throws to stderr, labelled with `what`, and dropping it. An exception escaping
-// the reactor's detached thread would terminate the process.
+/// Runs `f`, printing any exception it throws to stderr, labelled with `what`, and dropping it. An exception escaping
+/// the reactor's detached thread would terminate the process.
 template <typename F>
 void guarded(const char* what, F&& f) {
     try {
@@ -90,8 +95,8 @@ void guarded(const char* what, F&& f) {
     }
 }
 
-// One readiness event collected from the backend: the key it was registered with, and readable, writable and
-// error-or-hangup.
+/// One readiness event collected from the kernel: the key its fd was registered under, and whether it is readable
+/// (`r`), is writable (`w`), or has an error, a hang-up or, with kqueue, end of file (`e`).
 struct Ev {
     uint64_t key;
     bool r, w, e;
@@ -113,59 +118,59 @@ int64_t IoReactor::nowMs() const {
 
 struct IoReactor::Impl {
     // --- shared ---------------------------------------------------------------
-    // Backend created and thread started. Written only by the constructor, before `instance()` returns.
+    /// Whether the reactor started. Written only by the constructor, so it needs no lock.
     bool ok = false;
 
     std::mutex cmdMu;
-    std::deque<std::function<void()>> cmds;   // under cmdMu
+    std::deque<std::function<void()>> cmds;   ///< Guarded by `cmdMu`.
 
     std::atomic<uint64_t> iterations{0};
 
-    std::atomic<bool> quiesceRequested{false};
+    std::atomic<bool> quiesceRequested{false};   ///< Never cleared once set.
     std::mutex qMu;
     std::condition_variable qCv;
-    bool quiesceAck = false;   // under qMu
+    bool quiesceAck = false;   ///< Whether the reactor thread has stopped for good. Guarded by `qMu`.
 
     // --- reactor thread only -----------------------------------------------
-    // One entry of the slot table; a handler's key names its index and its current generation.
+    /// One entry of the slot table. It holds a registered handler, or is free for the next one.
     struct Slot {
         std::shared_ptr<IoHandler> h;
-        int fd = -1;
-        uint32_t gen = 1;
-        bool live = false;
-        // The interest the kernel's event set holds for `fd`.
-        bool wantR = false;
-        bool wantW = false;
-        int64_t timerDeadline = 0;   // 0: none
-        uint64_t timerSeq = 0;   // the sequence number of the heap entry that is current for this slot
+        int fd = -1;   ///< Negative if the handler has none.
+        uint32_t gen = 1;   ///< The generation in the current handler's key, or in the next one's if the slot is free.
+        bool live = false;   ///< Whether a handler is registered here.
+        bool wantR = false;   ///< Whether the handler counts as having read interest.
+        bool wantW = false;   ///< Whether the handler counts as having write interest.
+        int64_t timerDeadline = 0;   ///< 0 when no timer is set.
+        uint64_t timerSeq = 0;   ///< The `seq` of the heap entry that is current for this slot.
     };
     std::vector<Slot> slots;
-    std::vector<uint32_t> freeSlots;   // LIFO
+    std::vector<uint32_t> freeSlots;   ///< Indexes of the free slots, reused last in, first out.
 
-    // One timer heap entry; current only while it matches its slot (see `timerValid`).
+    /// One entry of the timer heap. It is current only while it matches its slot (see `timerValid`).
     struct TimerEntry {
         int64_t deadline;
         uint64_t seq;
         uint64_t key;
     };
-    // Orders the heap by deadline, then by sequence number, earliest on top.
+    /// The order of the timer heap, which puts the earliest deadline on top and, of equal ones, the first set.
     struct TimerLater {
+        /// Returns whether `a` comes after `b`.
         bool operator()(const TimerEntry& a, const TimerEntry& b) const {
             return a.deadline > b.deadline || (a.deadline == b.deadline && a.seq > b.seq);
         }
     };
     std::priority_queue<TimerEntry, std::vector<TimerEntry>, TimerLater> timers;
-    uint64_t timerSeq = 0;
-    size_t liveTimers = 0;   // slots with a timer set; the heap may hold more entries than this
+    uint64_t timerSeq = 0;   ///< The `seq` given to the timer set last.
+    size_t liveTimers = 0;   ///< The number of slots with a timer set. The heap may hold more entries.
 
-    std::vector<Ev> batch;   // the events collected by the last backend wait
+    std::vector<Ev> batch;   ///< The handler events collected by the last wait.
 
     // --- backend --------------------------------------------------------------
-    int pollFd = -1;   // epoll / kqueue
-    int wakeFd = -1;   // eventfd (epoll only)
+    int pollFd = -1;   ///< The epoll or kqueue descriptor.
+    int wakeFd = -1;   ///< The eventfd used for the wake, with epoll only.
 
-    // Returns the slot `key` refers to, or null if the key is 0 or stale. The pointer is invalidated by `add`, which
-    // may grow the slot table.
+    /// Returns the slot of the handler registered under `key`, or null if there is none. The pointer is valid until the
+    /// next `add`, which may grow the slot table.
     Slot* live(uint64_t key) {
         uint32_t idx = slotOf(key);
         if (key == 0 || idx >= slots.size()) return nullptr;
@@ -174,14 +179,14 @@ struct IoReactor::Impl {
         return &s;
     }
 
-    // Returns whether `t` is the current timer of a registered slot.
+    /// Returns whether `t` is the current timer of a registered handler.
     bool timerValid(const TimerEntry& t) {
         Slot* s = live(t.key);
         return s && s->timerDeadline == t.deadline && s->timerSeq == t.seq;
     }
 
-    // Rebuilds the timer heap from its current entries once it holds more than 64 entries and more than four per
-    // live timer.
+    /// Rebuilds the timer heap from its current entries if it holds more than 64 entries and more than four for each
+    /// timer that is set.
     void maybeCompactTimers() {
         if (timers.size() <= 64 || timers.size() <= 4 * liveTimers) return;
         std::vector<TimerEntry> keep;
@@ -193,8 +198,8 @@ struct IoReactor::Impl {
         for (auto& t : keep) timers.push(t);
     }
 
-    // Returns the milliseconds from `now` until the earliest current timer (0 if it is due), or -1 if there is
-    // none. Discards stale entries from the top of the heap.
+    /// Returns the milliseconds from `now` until the earliest timer, 0 if it is due, or -1 if no timer is set. Discards
+    /// stale entries from the top of the heap.
     int64_t nextTimeout(int64_t now) {
         while (!timers.empty() && !timerValid(timers.top())) timers.pop();
         if (timers.empty()) return -1;
@@ -202,7 +207,7 @@ struct IoReactor::Impl {
         return d < 0 ? 0 : d;
     }
 
-    // Acknowledges a quiesce to any `quiesce` waiting for it, then blocks the calling thread for ever.
+    /// Acknowledges a quiesce to the threads that wait for it, then blocks the calling thread for ever.
     [[noreturn]] void park() {
         {
             std::lock_guard<std::mutex> lk(qMu);
@@ -213,34 +218,38 @@ struct IoReactor::Impl {
         for (;;) qCv.wait(lk);
     }
 
-    // Parks the calling thread if a quiesce has been requested.
+    /// Calls `park`, and so does not return, if a quiesce has been requested.
     void checkQuiesce() {
         if (quiesceRequested.load(std::memory_order_acquire)) park();
     }
 
-    // Creates the kernel event set and registers the wake event in it; returns false, with errno set, on failure.
-    // On failure the descriptors it opened are closed again and `pollFd`/`wakeFd` are back at -1.
+    /// Creates the kernel's event set and registers the wake event in it, and returns whether that worked. On failure
+    /// errno says why, and nothing is left open. The Windows stub always fails, and does not set errno.
     bool backendInit();
-    // Closes the descriptors a failed `backendInit` opened, keeping `errno` for the caller's message.
+    /// Closes the descriptors that a failed `backendInit` has opened and sets them to -1, preserving errno.
     void backendInitFailed();
-    // Makes the next or current backend wait return. May be called from any thread.
+    /// Makes the current wait return, or the next one if none is in progress. May be called from any thread.
     void wake();
-    // Consumes a wake that the last backend wait reported, so that it does not wake the next one.
+    /// Consumes a wake that the last wait reported, so that it does not end the next one.
     void resetWake();
-    // Waits up to `timeoutMs` (-1: for ever) and fills `batch` with the handler events collected; returns whether
-    // the wake event was among them.
+    /// Waits for events for at most `timeoutMs`, or without limit if that is negative. Replaces the contents of `batch`
+    /// with the handler events collected, and returns whether there was a wake as well. An interrupted or failed wait
+    /// collects nothing.
     bool backendWait(int64_t timeoutMs);
-    // Brings the kernel event set to interest (`r`, `w`) for slot `s`, registered under `key`, and leaves
-    // `s.wantR`/`s.wantW` saying what the kernel holds; returns 0 or an errno.
+    /// Changes the interest of slot `s`, whose handler is registered under `key`, to `r` and `w`, in the kernel's event
+    /// set and then in the slot. Returns 0, or an errno if a change failed, and the slot does not record that change.
+    ///
+    /// With epoll, a failure to take the fd out of the set is ignored. With kqueue, a failure to drop a direction is
+    /// ignored only if errno is ENOENT or EBADF. The Windows stub changes nothing and returns ENOTSUP.
     int backendCtl(Slot& s, uint64_t key, bool r, bool w);
 
-    // Calls the handler for `key` with the event (`r`, `w`, `e`), masked by its current interest; does nothing for a
-    // stale key, a handler with no interest, or an event left empty by the mask. Parks first if a quiesce is
-    // requested.
+    /// Calls `onReady` of the handler registered under `key` with `r` and `w`, masked by its current interest, and `e`.
+    /// Does nothing if there is no such handler, it has no interest, or the mask leaves nothing to report. Checks for a
+    /// quiesce first.
     void dispatchEvent(uint64_t key, bool r, bool w, bool e) {
         checkQuiesce();
         Slot* s = live(key);
-        if (!s) return;   // removed (stale generation)
+        if (!s) return;   // an old key: the handler has been removed
         r = r && s->wantR;
         w = w && s->wantW;
         if (!s->wantR && !s->wantW) return;   // no interest any more, even for an error or hangup
@@ -249,9 +258,9 @@ struct IoReactor::Impl {
         guarded("onReady", [&] { h->onReady(r, w, e); });
     }
 
-    // Calls `onTimer` for every timer due at `now`, in deadline order, parking first if a quiesce is requested. The
-    // due set is taken before any call, so a timer set by one of them fires at a later iteration, and one cancelled by
-    // an earlier call does not fire.
+    /// Calls `onTimer` for the timers due at `now`, in deadline order, checking for a quiesce before each. The due
+    /// timers are collected before the first call, so a timer that one of the calls sets waits for a later iteration,
+    /// and one that a call cancels or replaces does not fire here.
     void fireTimers(int64_t now) {
         std::vector<TimerEntry> due;
         while (!timers.empty()) {
@@ -266,7 +275,7 @@ struct IoReactor::Impl {
         }
         for (const TimerEntry& t : due) {
             checkQuiesce();
-            if (!timerValid(t)) continue;   // cancelled or removed by an earlier timer
+            if (!timerValid(t)) continue;   // cancelled, replaced or removed by an earlier timer
             Slot* s = live(t.key);
             s->timerDeadline = 0;
             --liveTimers;
@@ -275,8 +284,8 @@ struct IoReactor::Impl {
         }
     }
 
-    // Runs every command queued so far, in submission order. Commands submitted meanwhile wait for the next
-    // iteration.
+    /// Runs the commands queued so far, in order, checking for a quiesce before each. Commands submitted meanwhile wait
+    /// for the next iteration.
     void drainCommands() {
         std::deque<std::function<void()>> todo;
         {
@@ -289,7 +298,8 @@ struct IoReactor::Impl {
         }
     }
 
-    // Calls `onCloseAll` on every handler registered now, skipping one that an earlier call removed.
+    /// Calls `onCloseAll` on every handler registered now, except one that an earlier call removed, checking for a
+    /// quiesce before each.
     void closeAllNow() {
         std::vector<std::pair<uint64_t, std::shared_ptr<IoHandler>>> snap;
         for (uint32_t i = 0; i < slots.size(); ++i) {
@@ -358,7 +368,7 @@ bool IoReactor::Impl::backendWait(int64_t timeoutMs) {
     int t = timeoutMs < 0 ? -1 : (timeoutMs > INT_MAX ? INT_MAX : static_cast<int>(timeoutMs));
     int n = ::epoll_wait(pollFd, evs, kMaxEvents, t);
     batch.clear();
-    if (n <= 0) return false;   // timeout, or EINTR (the next iteration retries)
+    if (n <= 0) return false;   // timeout or error, such as EINTR; the next iteration waits again
     bool sawWake = false;
     for (int i = 0; i < n; ++i) {
         uint64_t key = evs[i].data.u64;
@@ -376,18 +386,21 @@ bool IoReactor::Impl::backendWait(int64_t timeoutMs) {
 int IoReactor::Impl::backendCtl(Slot& s, uint64_t key, bool r, bool w) {
     bool inKernel = s.wantR || s.wantW;
     if (!r && !w) {
-        // ENOENT: not in the set; EBADF: the fd is closed, and the entry stays only while a duplicate of it is open.
+        // A failure is ignored. ENOENT means that the fd is not in the set. EBADF means that it is already closed, and
+        // then its entry stays only while a duplicate of it is open.
         if (inKernel) (void)::epoll_ctl(pollFd, EPOLL_CTL_DEL, s.fd, nullptr);
         s.wantR = s.wantW = false;
         return 0;
     }
     struct epoll_event ev;
     std::memset(&ev, 0, sizeof(ev));
+    // EPOLLRDHUP is left out on purpose: with read interest, a peer's half close is reported as readiness to read.
     ev.events = (r ? EPOLLIN : 0u) | (w ? EPOLLOUT : 0u);
     ev.data.u64 = key;
     int op = inKernel ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
     if (::epoll_ctl(pollFd, op, s.fd, &ev) < 0) {
         int e = errno;
+        // The slot and the kernel's set disagree about whether the fd is in it: try the other operation.
         int alt = (e == ENOENT && op == EPOLL_CTL_MOD) ? EPOLL_CTL_ADD
                   : (e == EEXIST && op == EPOLL_CTL_ADD) ? EPOLL_CTL_MOD
                                                          : -1;
@@ -401,9 +414,9 @@ int IoReactor::Impl::backendCtl(Slot& s, uint64_t key, bool r, bool w) {
 #elif defined(ECO_IOR_KQUEUE)
 
 namespace {
-// The ident of the `EVFILT_USER` event used for the wake.
+/// The number that identifies the wake event among the `EVFILT_USER` events. Any would do, as there is one.
 constexpr uintptr_t kWakeIdent = 1;
-// Returns `key` as kqueue user data.
+/// Returns `key` in the form of the user data that kqueue hands back with an event.
 inline void* keyData(uint64_t key) { return reinterpret_cast<void*>(static_cast<uintptr_t>(key)); }
 } // namespace
 
@@ -442,7 +455,7 @@ bool IoReactor::Impl::backendWait(int64_t timeoutMs) {
     }
     int n = ::kevent(pollFd, nullptr, 0, evs, kMaxEvents, tsp);
     batch.clear();
-    if (n <= 0) return false;   // timeout, or EINTR
+    if (n <= 0) return false;   // timeout or error, such as EINTR; the next iteration waits again
     bool sawWake = false;
     for (int i = 0; i < n; ++i) {
         if (evs[i].filter == EVFILT_USER) {
@@ -457,7 +470,7 @@ bool IoReactor::Impl::backendWait(int64_t timeoutMs) {
 }
 
 int IoReactor::Impl::backendCtl(Slot& s, uint64_t key, bool r, bool w) {
-    // One kevent call per filter, so a failure leaves a known state.
+    // One call for each direction, so that after a failure it is known which change was made.
     auto change = [&](int16_t filter, bool want, bool& have) -> int {
         if (want == have) return 0;
         struct kevent kev;
@@ -465,7 +478,7 @@ int IoReactor::Impl::backendCtl(Slot& s, uint64_t key, bool r, bool w) {
                keyData(key));
         if (::kevent(pollFd, &kev, 1, nullptr, 0, nullptr) < 0) {
             int e = errno;
-            if (!want && (e == ENOENT || e == EBADF)) {   // not registered: already deleted
+            if (!want && (e == ENOENT || e == EBADF)) {   // not in the set any more
                 have = false;
                 return 0;
             }
@@ -497,14 +510,14 @@ int IoReactor::Impl::backendCtl(Slot&, uint64_t, bool, bool) { return ENOTSUP; }
 // ---------------------------------------------------------------------------
 
 IoReactor& IoReactor::instance() {
-    static IoReactor* r = new IoReactor();   // leaky
+    static IoReactor* r = new IoReactor();   // never deleted
     return *r;
 }
 
 #if ECO_TEST_HOOKS && !defined(ECO_IOR_STUB)
-// Test-only (SOCK-15): whether `ECO_IOR_FAIL_INIT_FOR_TEST` is set to anything but empty or `0`, which makes
-// the reactor's construction fail as though the event loop could not be created, leaving `ok` false for the
-// life of the process. Read once, by the constructor.
+/// Returns whether the environment variable `ECO_IOR_FAIL_INIT_FOR_TEST` is set to anything but the empty string or
+/// `0`. The constructor then leaves the reactor unstarted, as if the event loop could not be created. With it a test
+/// can check that socket operations report the failure instead of waiting for ever.
 static bool forcedInitFailureForTest() {
     const char* v = std::getenv("ECO_IOR_FAIL_INIT_FOR_TEST");
     return v && *v && !(v[0] == '0' && v[1] == '\0');
@@ -543,12 +556,12 @@ IoReactor::IoReactor() : impl_(new Impl()) {
 }
 
 bool IoReactor::submit(std::function<void()> fn) {
-    if (!impl_->ok || !fn) return false;   // Windows stub / no event loop: dropped
+    if (!impl_->ok || !fn) return false;   // dropped
     {
         std::lock_guard<std::mutex> lk(impl_->cmdMu);
         impl_->cmds.push_back(std::move(fn));
     }
-    impl_->wake();   // after the push, outside the mutex
+    impl_->wake();   // after the push, so that the iteration it starts finds the command
     return true;
 }
 
@@ -620,8 +633,7 @@ void IoReactor::remove(uint64_t key) {
     s->h.reset();
     m.freeSlots.push_back(slotOf(key));
     if (h) h->key_ = 0;
-    // `h` may be the last reference: the handler is destroyed here, after the
-    // slot table is consistent again.
+    // `h` may be the last reference. The handler is then destroyed here, when the slot table is consistent again.
 }
 
 void IoReactor::runOnce(int64_t timeoutMs) {
@@ -632,7 +644,7 @@ void IoReactor::runOnce(int64_t timeoutMs) {
     int64_t t = m.nextTimeout(nowMs());
     if (timeoutMs >= 0 && (t < 0 || timeoutMs < t)) t = timeoutMs;
     bool sawWake = m.backendWait(t);
-    if (sawWake) m.resetWake();   // before draining commands, so a submit made during the drain wakes the next wait
+    if (sawWake) m.resetWake();   // before draining: a submit that misses the drain must still wake the next wait
     m.fireTimers(nowMs());
     std::vector<Ev> evs;
     evs.swap(m.batch);
@@ -658,6 +670,7 @@ void IoReactor::closeAll() {
         m.closeAllNow();
         return;
     }
+    // Shared with the command, which may outlive this call if a quiesce ends the wait.
     struct Done {
         std::mutex mu;
         std::condition_variable cv;
@@ -676,7 +689,7 @@ void IoReactor::closeAll() {
     std::unique_lock<std::mutex> lk(st->mu);
     while (!st->done) {
         st->cv.wait_for(lk, std::chrono::milliseconds(50));
-        // A quiesced reactor never runs the command: do not hang.
+        // A quiesced reactor may never finish the command.
         if (!st->done && m.quiesceRequested.load(std::memory_order_acquire)) return;
     }
 }
@@ -685,7 +698,7 @@ bool IoReactor::quiesce(int64_t timeoutMs) {
     Impl& m = *impl_;
     if (!m.ok) return true;
     m.quiesceRequested.store(true, std::memory_order_release);
-    if (onReactorThread()) return true;   // nothing more is dispatched after the current call
+    if (onReactorThread()) return true;   // nothing more starts after the current call
     m.wake();
     std::unique_lock<std::mutex> lk(m.qMu);
     return m.qCv.wait_for(lk, std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs),

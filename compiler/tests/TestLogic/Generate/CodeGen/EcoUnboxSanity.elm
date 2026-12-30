@@ -39,6 +39,8 @@ The type environment is one map for the whole function, so a name defined more
 than once in a function is looked up with the type of the definition visited
 last.
 
+@docs expectEcoUnboxSanity
+
 -}
 
 import Compiler.IR.Source as Src

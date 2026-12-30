@@ -1,9 +1,11 @@
 module ProgramIntMsgTest exposing (main)
 
-{-| A program whose message type is `Int` (plans/primitive-boxing-zero.md §3, PLAT_MSG_001): `Task.perform
-identity` makes raw Int messages, which the Task manager's continuation and the worker pass to `update`
-raw. One command is mapped with `Cmd.map`, which the Task manager carries out as `Task.map` in the messages'
-own kinds. Nothing is boxed.
+{-| A program whose message type is `Int` itself, with no wrapper, gets its messages without boxing
+them. The runtime must pass a raw number from a finished task to `update`, also through `Cmd.map`.
+
+The program performs two tasks, one giving 5 and one giving 7 that `Cmd.map` doubles. The `CHECK`
+lines accept the two messages in either order and check their total. The `BOXES` line allows no
+boxed number.
 
 -}
 

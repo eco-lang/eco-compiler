@@ -1,8 +1,9 @@
 //===- Core.cpp - Shared helpers for eco/system kernels -------------------===//
 //
-// The builders here root each fresh HPointer local before the next allocation, and keep no raw heap pointer
-// across one, because any allocation may move objects. `alloc::tuple2` and `alloc::tuple3` root their own
-// boxed fields across their allocation, so a value passed straight to them needs no root of its own.
+// Any allocation on the Elm heap may move objects. So a new `HPointer` is either rooted before the next allocation or
+// passed straight to the function that makes that allocation, and no address of a heap object is kept across one.
+// `alloc::tuple2`, `alloc::tuple3` and the scheduler's Task constructors root the values they are given across their
+// own allocation, so a value passed to them needs no root here.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,8 +16,8 @@ namespace Eco::System {
 
 namespace {
 
-// Returns a new Elm Bytes value holding the bytes of `b`, or the empty-Bytes constant when `b` is empty
-// (HEAP_071: no zero-length buffer is allocated).
+/// Returns an Elm Bytes value holding a copy of the bytes of `b`. An empty Bytes is always the embedded constant, never
+/// an object of length 0. A GC point unless `b` is empty.
 HPointer makeBytes(const std::string& b) {
     if (b.empty()) return alloc::emptyBytes();
     alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(b.size());
@@ -36,7 +37,7 @@ std::string toStdString(HPointer s) {
 
 std::string toStdBytes(HPointer b) {
     std::string copy;
-    void* p = alloc::resolveBytesOrNull(b);   // nullptr for emptyBytes()
+    void* p = alloc::resolveBytesOrNull(b);   // null for the empty Bytes
     if (p) {
         auto v = alloc::byteBufferView(p);
         copy.assign(reinterpret_cast<const char*>(v.data), v.length);
@@ -49,7 +50,7 @@ std::string toStdBytes(HPointer b) {
 // ---------------------------------------------------------------------------
 
 HPointer succeed(HPointer v) {
-    return Scheduler::instance().taskSucceed(v);   // allocTask roots `v`
+    return Scheduler::instance().taskSucceed(v);
 }
 
 HPointer succeedUnit() {
@@ -78,11 +79,11 @@ HPointer failFErr(const std::string& code, const std::string& msg) {
     Elm::StackRootGuard g(&codeHP, &msgHP);
     msgHP = alloc::allocStringFromUTF8(msg);
     HPointer tup = alloc::tuple2(alloc::boxed(codeHP), alloc::boxed(msgHP), 0);
-    return Scheduler::instance().taskFail(tup);    // allocTask roots `tup`
+    return Scheduler::instance().taskFail(tup);
 }
 
 HPointer failErrno(int err) {
-    const char* m = std::strerror(err);            // not synchronised; eco thread only
+    const char* m = std::strerror(err);
     return failFErr(errnoName(err), m ? m : "");
 }
 
@@ -94,7 +95,6 @@ HPointer failSErr(int kind, const std::string& reason) {
 
 HPointer failRun(int kind, const std::string& code, int exitCode,
                  const std::string& out, const std::string& err) {
-    // ( Int kind, String code, ( Int exitCode, Bytes stdout, Bytes stderr ) )
     HPointer outHP = makeBytes(out);
     HPointer errHP = alloc::listNil();
     HPointer inner = alloc::listNil();
@@ -130,16 +130,14 @@ HPointer asyncFailure(ErrShape shape, HPointer& resume, uint64_t token,
                       bool counted, const char* what) {
     auto& s = Scheduler::instance();
     if (token != 0) {
-        // A registration left behind would keep its closure alive for the rest of the run. None left means
-        // the body completed the Task itself before it threw (and released the hold, if counted): the Task
-        // must not be resumed a second time, nor the hold released again.
+        // A registration left behind would keep its closure alive for the rest of the run. If none is left, the
+        // body completed the Task before it threw, and resuming or releasing again would do either one twice.
         HPointer parked = s.takePendingResume(token);
         if (alloc::isNil(parked)) return alloc::unit();
     }
     HPointer task = failureFor(shape, what);
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
-    // Released only after `resume` has run, so the hold covers the completion of the Task.
     if (token != 0 && counted) s.releaseHold(token);
     return alloc::unit();
 }
@@ -164,7 +162,7 @@ std::string failureReason(const std::string& origin, const std::string& code,
 }
 
 std::string errnoFailureReason(const std::string& origin, int err) {
-    const char* m = std::strerror(err);   // not synchronised; eco thread only
+    const char* m = std::strerror(err);
     std::string code = errnoName(err);
     return failureReason(origin, code, code + ": " + (m ? m : ""));
 }
@@ -175,8 +173,7 @@ bool isMarkedReason(const std::string& reason) {
 
 namespace {
 
-// Returns whether `code` is one the TLS layer reports: an "ERR_SSL_", "ERR_TLS_" or "CERT_" prefix, "_CERT"
-// anywhere, or "UNABLE_TO_VERIFY_LEAF_SIGNATURE".
+/// Returns whether `socketFailureReason` gives a failure with code `code` the origin "tls" rather than "socket".
 bool isTlsCode(const std::string& code) {
     return code.rfind("ERR_SSL_", 0) == 0 || code.rfind("ERR_TLS_", 0) == 0 ||
            code.rfind("CERT_", 0) == 0 || code.find("_CERT") != std::string::npos ||

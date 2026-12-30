@@ -1,0 +1,52 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/EraseWrappers.elm src/Compiler/MonoOpt/EraseWrappers.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/EraseWrappers.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/EraseWrappers.elm	2026-12-27 16:57:47.516918805 +0000
+@@ -1272,7 +1272,7 @@
+                     { repr
+                         | printShapes =
+                             if Mono.layoutMapValues repr.printShapes |> List.isEmpty then
+-                                g.ctorShapes
++                                changedShapes p.ctorShapes g.ctorShapes
+ 
+                             else
+                                 repr.printShapes
+@@ -1288,6 +1288,39 @@
+         )
+ 
+ 
++{-| Returns the entries of `before` that `after`, the table once wrapper types are erased,
++does not have in the same form: the erased types, and those that mention one. A type the
++erasure does not concern has no entry, so that whether the program has an erased wrapper at
++all shows only in the types that mention one.
++-}
++changedShapes : Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
++changedShapes after before =
++    let
++        sameShape : Mono.CtorShape -> Mono.CtorShape -> Bool
++        sameShape a b =
++            a.name == b.name && a.tag == b.tag && sameList Mono.eqKeyLayout a.fieldTypes b.fieldTypes
++
++        sameList : (a -> a -> Bool) -> List a -> List a -> Bool
++        sameList same xs ys =
++            List.length xs == List.length ys && List.all identity (List.map2 same xs ys)
++    in
++    Mono.layoutMapFoldl
++        (\key shapes acc ->
++            case Mono.layoutMapGet key after of
++                Just shapes1 ->
++                    if sameList sameShape shapes shapes1 then
++                        acc
++
++                    else
++                        Mono.layoutMapInsert key shapes acc
++
++                Nothing ->
++                    Mono.layoutMapInsert key shapes acc
++        )
++        Mono.layoutMapEmpty
++        before
++
++
+ {-| Returns a definition of the identity function on `payload`, whose closure has the
+ lambda id of `home` and `lambdaIndex`.
+ -}

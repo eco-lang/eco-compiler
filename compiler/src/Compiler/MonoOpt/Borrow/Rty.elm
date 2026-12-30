@@ -1,13 +1,17 @@
 module Compiler.MonoOpt.Borrow.Rty exposing (RTy(..), ResVar, freshRTy, allRes, topRes, zipRTy)
 
-{-| Borrow inference reasons about the heap objects a value owns, and this module
-says where those objects are in a value of a given type.
+{-| Borrow inference reasons about the heap objects in a value, and this module
+says where in a type it looks for them.
 
-A _resource_ is one place in a type that is a heap object: a string, a list
-cell, a tuple, a record, a custom-type value, a closure's environment, or an
+A _resource_ is one place in a type that is treated as a heap object: a string,
+a list, a tuple, a record, a custom-type value, a closure's environment, or an
 erased value (`MVar _ CEcoValue`) whose contents the analysis cannot see. Ints,
 floats, booleans, characters and unit are scalars and hold no resource. A
 `ResVar` names one resource.
+
+Not every object in a value has a resource of its own. The fields of a custom
+type's constructors have none, only its type arguments do, and neither do the
+argument and result types of a function.
 
 An `RTy` is the resource skeleton of a `MonoType`: the same shape, with a
 `ResVar` at every resource. `freshRTy` builds one, numbering the resources in
@@ -15,10 +19,8 @@ pre-order (a node before its children, children left to right), and `allRes`
 lists them back in that same order. That order is the canonical numbering of a
 type's resource positions.
 
-The counter that supplies fresh `ResVar`s is a plain `Int` passed in and handed
-back, so this module needs nothing from the modules that use it.
-
-`rcManaged` is a separate predicate on `MonoType`, not on skeletons.
+The counter that supplies fresh `ResVar`s is a plain `Int`, passed in and handed
+back.
 
 @docs RTy, ResVar, freshRTy, allRes, topRes, zipRTy
 

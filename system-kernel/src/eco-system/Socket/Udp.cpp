@@ -1,9 +1,20 @@
 //===- Udp.cpp - UDP sockets on the IoReactor -----------------------------===//
 //
-// The kernel bodies read the payload in two phases. First they copy everything they need out of the heap into C++
-// values, without allocating, so the raw pointers they read through stay valid; only then do they act and allocate.
-// The value builders likewise root each value they have made, or pass it straight to a helper that roots it,
-// before making the next.
+// Two rules here keep the code safe from a collector that moves objects whenever the Elm heap is allocated on.
+//
+//   * A kernel body whose payload is a heap value first copies everything it needs into C++ values, without allocating
+//     on the Elm heap, so that the raw pointers it reads through stay valid. Only then does it act.
+//   * A function that builds an Elm value roots each part it has made, or passes it straight to a helper that roots it,
+//     before it makes the next.
+//
+// Resuming a task only queues it. Elm code runs when a tagger is called or the scheduler is drained, and it can change
+// the table. Entry pointers are therefore not used after such a call, and a token or datagram is taken out of its entry
+// before it is delivered.
+//
+// The Elm values that go back to `Socket.Udp` have these names in the comments below. A *UdpT* is a bound socket,
+// `( id, ( address, port ) )`, and a *DgramT* a received datagram, `( data, ( fromAddress, fromPort ) )`. An *FErr* is
+// the error `( code, message )`. A kind mask gives each slot of a tuple two bits, from the lowest up: 0 for a boxed
+// value and 1 for a raw Int.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,7 +44,7 @@ namespace Eco::System {
 
 namespace {
 
-/// Returns the reactor.
+/// Returns the reactor, which is valid for the life of the process.
 IoReactor& reactor() { return IoReactor::instance(); }
 
 /// Closes `fd` if it is not negative, ignoring any error.
@@ -45,7 +56,7 @@ void closeQuietly(int fd) {
 #endif
 }
 
-/// Returns "address:port", the form error messages quote a destination in.
+/// Returns "address:port", the form in which error messages quote an address. An IPv6 address gets no brackets.
 std::string hostPort(const std::string& address, int64_t port) {
     return address + ":" + std::to_string(port);
 }
@@ -60,7 +71,7 @@ UdpHandler::UdpHandler(int fd, int64_t socketId, uint64_t gen, bool isV6)
     : fd_(fd), socketId_(socketId), gen_(gen), isV6_(isV6) {}
 
 UdpHandler::~UdpHandler() {
-    // A registered handler is kept alive by the reactor until close() removes it, so an open fd here means the
+    // The reactor keeps a registered handler alive until `close` removes it, so an open fd here means that the
     // handler was never registered.
     if (fd_ >= 0 && key() == 0) closeQuietly(fd_);
 }
@@ -130,16 +141,18 @@ void UdpHandler::receiveLoop() {
         if (n < 0) {
             int e = errno;
             if (e == EAGAIN || e == EWOULDBLOCK) return;
-            // EINTR, and the errors an ICMP report can leave pending on a datagram socket: try again.
+            // An interrupted call, or an error that an ICMP report about an earlier send can leave pending on the
+            // socket. Neither says anything about the next datagram, so read again.
             if (e == EINTR || e == ECONNREFUSED || e == ECONNRESET || e == EHOSTUNREACH ||
                 e == ENETUNREACH)
                 continue;
-            // Anything else (ENOMEM, ENOBUFS, ...): back off instead of spinning on a level-triggered fd.
+            // Anything else, such as ENOMEM. The fd may stay ready, and the reactor would report it at once, so
+            // reading pauses instead of spinning.
             backoff_ = true;
             reactor().setTimer(key(), reactor().nowMs() + kBackoffMs);
             return;
         }
-        if (mh.msg_flags & MSG_TRUNC) continue;   // longer than the buffer: dropped
+        if (mh.msg_flags & MSG_TRUNC) continue;   // longer than the buffer: dropped, and no credit is used
         from.len = mh.msg_namelen;
         SocketEvent ev;
         ev.kind = SocketEvent::Kind::Datagram;
@@ -150,7 +163,7 @@ void UdpHandler::receiveLoop() {
             ev.remote.port = 0;
         }
         ev.data.assign(buf_.data(), static_cast<size_t>(n));
-        if (credit_ > 0) --credit_;   // taken even when unlimited
+        if (credit_ > 0) --credit_;   // also while unlimited, since the datagram may go to a parked receive
         postSocketEvent(std::move(ev));
     }
 #endif
@@ -164,7 +177,7 @@ void UdpHandler::serviceSends() {
         if (n < 0) {
             int e = errno;
             if (e == EINTR) continue;
-            if (e == EAGAIN || e == EWOULDBLOCK) return;   // the caller watches for writability
+            if (e == EAGAIN || e == EWOULDBLOCK) return;   // `updateInterest` then asks for writability
             postOpDone(r.token, e, "send", r.what);
         } else {
             postOpDone(r.token, 0, "send", r.what);
@@ -184,7 +197,7 @@ void UdpHandler::send(uint64_t token, std::string address, int64_t port, std::st
     SendReq r{token, SockAddr(), std::move(data), what};
     int e = inetToSockaddr(address, port, r.to);
     if (e == 0) {
-        // On an IPv6-only socket the mapped address fails in sendto, with whatever error the system reports.
+        // On an IPv6-only socket the mapped address fails in `sendto`, with the error the system reports.
         if (r.to.family() == AF_INET6 && !isV6_) e = EAFNOSUPPORT;
         else if (r.to.family() == AF_INET && isV6_) (void)mapIPv4ToIPv6(r.to);
     }
@@ -194,7 +207,7 @@ void UdpHandler::send(uint64_t token, std::string address, int64_t port, std::st
     }
     bool idle = sendQ_.empty();
     sendQ_.push_back(std::move(r));
-    if (idle) serviceSends();   // otherwise it waits behind the sends already queued
+    if (idle) serviceSends();   // otherwise the front send is waiting for the socket to become writable
     updateInterest();
 #else
     (void)data;
@@ -226,7 +239,7 @@ void UdpHandler::membership(uint64_t token, bool join, std::string group, std::s
         std::memset(&mr, 0, sizeof(mr));
         const auto* g6 = reinterpret_cast<const struct sockaddr_in6*>(g.get());
         mr.ipv6mr_multiaddr = g6->sin6_addr;
-        // The address bits of `iface` are ignored; only its scope names the interface.
+        // The address bits of `iface` are ignored. Only its scope names the interface.
         uint32_t index = g6->sin6_scope_id;
         if (!iface.empty()) {
             SockAddr i;
@@ -253,7 +266,7 @@ void UdpHandler::close() {
     std::deque<SendReq> q;
     q.swap(sendQ_);
     for (auto& r : q) postOpDone(r.token, ECANCELED, "send", r.what);
-    if (key() != 0) reactor().remove(key());   // the reactor requires removal before the fd is closed
+    if (key() != 0) reactor().remove(key());   // must come before the fd is closed
     closeQuietly(fd_);
     fd_ = -1;
     SocketEvent ev;
@@ -305,8 +318,8 @@ UdpBindResult::~UdpBindResult() { closeQuietly(fd); }
 
 namespace {
 
-/// Returns `r` turned into the failure for errno `err`, closing its fd; `what` is the "address:port" the message
-/// quotes.
+/// Closes the fd of `r`, if it has one, and returns `r` as the failure for errno `err`. `what` is the "address:port"
+/// that the message quotes.
 UdpBindResult bindFailure(UdpBindResult r, int err, const std::string& what) {
     closeQuietly(r.fd);
     r.fd = -1;
@@ -340,11 +353,11 @@ UdpBindResult udpBindOn(const std::string& address, int64_t port, bool reuseAddr
         return bindFailure(std::move(r), e, what);
     }
     if (r.isV6) {
-        // Set either way, so the result does not depend on the system's default.
+        // Set in both cases, so that the result does not depend on the system's default.
         int v6 = ipv6Only ? 1 : 0;
         (void)::setsockopt(r.fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6, sizeof(v6));
     }
-    // Each buffer is raised to kMaxDatagram if it is smaller, never lowered; a failure is ignored.
+    // A buffer that is already large enough is left alone, because setting the size could lower it.
     for (int opt : {SO_SNDBUF, SO_RCVBUF}) {
         int cur = 0;
         socklen_t len = sizeof(cur);
@@ -381,9 +394,11 @@ UdpBindResult udpBindOn(const std::string& address, int64_t port, bool reuseAddr
 
 namespace {
 
-/// Closes every handler in `t`, releases the subscription holds and the holds of the parked receives, whose tasks
-/// are never resumed, and empties the table. The `UdpClosed` events that follow belong to the old heap generation
-/// and are not dispatched.
+/// Submits a close for every handler in `t` and empties the table, after a heap reset. No task is resumed, and the
+/// events that the handlers post belong to the old heap generation, so they are not dispatched.
+///
+/// The scheduler voids the old holds and drops the parked resumes when it first sees the new heap, which these calls
+/// make it do at the latest, so releasing the holds here has no effect.
 void resetTables(UdpTables& t) {
     auto& sched = Scheduler::instance();
     for (auto& kv : t.sockets) {
@@ -397,23 +412,23 @@ void resetTables(UdpTables& t) {
     t.sockets.clear();
 }
 
-/// Returns the Elm value `( id, ( address, port ) )` for socket `id` bound to `ep`, with both Ints unboxed.
+/// Returns the UdpT for socket `id` bound to `ep`, with both Ints raw.
 HPointer buildUdpT(int64_t id, const SockEndpoint& ep) {
     HPointer inner = alloc::listNil();
     Elm::StackRootGuard g(&inner);
     HPointer text = alloc::allocStringFromUTF8(ep.text);
-    // `text` is passed straight to tuple2, which roots its arguments.
+    // `text` needs no root: `tuple2` roots its arguments, and nothing allocates before that.
     inner = alloc::tuple2(alloc::boxed(text), alloc::unboxedInt(ep.port), 0x4);
     return alloc::tuple2(alloc::unboxedInt(id), alloc::boxed(inner), 0x1);
 }
 
-/// Returns the Elm value `( data, ( fromAddress, fromPort ) )` for the datagram `ev`, with the port unboxed.
+/// Returns the DgramT for the `Datagram` event `ev`, with the port raw.
 HPointer buildDgramT(const SocketEvent& ev) {
     HPointer data = alloc::listNil();
     HPointer from = alloc::listNil();
     Elm::StackRootGuard g(&data, &from);
     {
-        // Filled before anything else allocates; an empty payload gives the empty-Bytes constant.
+        // The bytes must be written before anything else allocates. For an empty payload `bb.bytes` is null.
         alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(ev.data.size());
         if (!ev.data.empty()) std::memcpy(bb.bytes, ev.data.data(), ev.data.size());
         data = bb.hp;
@@ -424,7 +439,7 @@ HPointer buildDgramT(const SocketEvent& ev) {
 }
 
 /// Fails the task parked under `token` with the FErr `( code, message )` and returns true, or returns false if
-/// nothing is parked under it. Releases no hold.
+/// nothing is parked under it. The token's hold is left to the caller in both cases.
 bool resumeFail(uint64_t token, const std::string& code, const std::string& message) {
     HPointer task = alloc::listNil();
     Elm::StackRootGuard g(&task);
@@ -436,8 +451,9 @@ bool resumeFail(uint64_t token, const std::string& code, const std::string& mess
     return true;
 }
 
-/// Delivers the held datagrams of socket `id` from the front, as the header's file comment describes, until none is
-/// held, no one takes them, or the socket closes. Runs the scheduler after each delivery.
+/// Delivers the held datagrams of socket `id`, oldest first, until none is held, nobody wants one, or the socket is
+/// closed. Each goes to the oldest parked receive, or, when none is parked, to every `onMessage` tagger. The scheduler
+/// runs after each delivery, so Elm code may have changed the table by the time this returns.
 void serveHeld(int64_t id) {
     auto& sched = Scheduler::instance();
     for (;;) {
@@ -447,8 +463,8 @@ void serveHeld(int64_t id) {
             uint64_t token = e->parkedReceives.front();
             e->parkedReceives.pop_front();
             HPointer resume = sched.takePendingResume(token);
-            if (alloc::isNil(resume)) continue;   // already completed; whoever did released its hold
-            HoldRelease release(token);   // released after the resume
+            if (alloc::isNil(resume)) continue;   // already taken: whoever took it releases the hold
+            HoldRelease release(token);   // at the end of the block, after the resume
             SocketEvent ev = std::move(e->held.front());
             e->held.pop_front();
             HPointer task = alloc::listNil();
@@ -469,7 +485,8 @@ void serveHeld(int64_t id) {
     }
 }
 
-/// Serves the held datagrams of every socket, in socket id order; the work `udpTablesSyncSubscriptions` requests.
+/// Delivers the held datagrams of every socket, as `serveHeld` does, in the order of the socket ids. It is the socket
+/// work that `udpTablesSyncSubscriptions` requests.
 void serveAllHeld() {
     std::vector<int64_t> ids;
     for (auto& kv : udpTables().sockets) {
@@ -481,11 +498,11 @@ void serveAllHeld() {
 
 // --- Event dispatchers ------------------------------
 
-/// Holds the datagram `ev` and serves the socket's held FIFO, or drops it if the socket is closed or unknown.
-/// Returns false: `serveHeld` already ran the scheduler after each delivery.
+/// Appends the datagram `ev` to its socket's held FIFO and delivers what can be delivered, or drops it if the socket is
+/// closed or unknown. Returns false, because `serveHeld` has already run the scheduler after each delivery.
 bool onDatagram(SocketEvent& ev) {
     UdpEntry* e = findUdp(ev.ownerId);
-    if (!e || e->closed) return false;   // closed: dropped
+    if (!e || e->closed) return false;   // dropped
     int64_t id = ev.ownerId;
     e->held.push_back(std::move(ev));
     while (e->held.size() > kMaxHeldDatagrams) e->held.pop_front();
@@ -493,17 +510,16 @@ bool onDatagram(SocketEvent& ev) {
     return false;
 }
 
-/// Erases the closed socket, releases its subscription hold and fails its parked receives with ECANCELED. Returns
-/// whether any task was resumed.
+/// Erases the entry of the socket that `ev` says is closed, releases its subscription hold, and fails its parked
+/// receives with ECANCELED. Returns whether any task was resumed.
 bool onUdpClosed(SocketEvent& ev) {
     UdpEntry* e = findUdp(ev.ownerId);
     if (!e) return false;
-    // Moved out before any task resumes, since Elm code can change the table.
     UdpEntry entry = std::move(*e);
     udpTables().sockets.erase(ev.ownerId);
-    HoldRelease subHold(entry.subHold);   // the subscription's hold, if any
+    HoldRelease subHold(entry.subHold);
     bool resumed = false;
-    // Parked receives remain only when the socket closed without `udpClose`, which fails them itself.
+    // Receives are still parked only if the handler closed without `udpCloseBody`, which fails them itself.
     for (uint64_t token : entry.parkedReceives) {
         HoldRelease receiveHold(token);
         resumed |= resumeFail(token, "ECANCELED", "receive ECANCELED");
@@ -511,8 +527,9 @@ bool onUdpClosed(SocketEvent& ev) {
     return resumed;
 }
 
-/// Completes a bind on the eco thread: returns the failure Task, or adds the bound socket to the table, starts its
-/// handler and returns the Task that succeeds with its `( id, ( address, port ) )`.
+/// Completes a bind on the eco thread. `pr` must hold the `UdpBindResult`. After a failure it returns the Task that
+/// fails with it. Otherwise it takes the socket over, adds it to the table, starts its handler, and returns the Task
+/// that succeeds with the UdpT.
 HPointer udpBindComplete(PoolResult& pr) {
     auto& r = pr.as<UdpBindResult>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
@@ -520,7 +537,7 @@ HPointer udpBindComplete(PoolResult& pr) {
     auto& t = udpTables();
     int64_t id = t.nextId++;
     int fd = r.fd;
-    r.fd = -1;   // released to the handler
+    r.fd = -1;   // the handler owns it from here
     auto h = std::make_shared<UdpHandler>(fd, id, currentHeapGeneration(), r.isV6);
     UdpEntry e;
     e.handler = h;
@@ -531,30 +548,32 @@ HPointer udpBindComplete(PoolResult& pr) {
     return succeed(ut);
 }
 
-// --- Payload decoding (no allocation) ----------------------------------------
+// --- Payload decoding, and completing a Task ----------------------------------------
 
 /// Returns whether `b` is the Elm `True` constant.
 bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elmTrue()); }
 
-/// Returns the Int in slot `slot` of a tuple whose kind mask is `mask`, whether the slot holds it unboxed or boxed.
+/// Returns the Int that `u` holds, raw or boxed, where `u` is slot `slot` of a tuple whose kind mask is `mask`. Does
+/// not allocate.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
     return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
-/// Returns the value of `captured`, a boxed Int.
+/// Returns the value of `captured`, which must be a boxed Int. Does not allocate.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
-/// Completes the body's Task at once by passing `task` to `resume`, and returns `()` as the kill handle.
+/// Completes a body's Task at once by passing the finished Task `task` to `resume`, and returns `()` as the kill
+/// handle. `resume` must be rooted by the caller.
 HPointer resumeNow(HPointer& resume, HPointer task) {
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
     return alloc::unit();
 }
 
-/// Reads `address` and `port` from `tuple`, an Elm `( String, Int )`.
+/// Reads the Elm `( String, Int )` `tuple` into `address` and `port`, without allocating on the Elm heap.
 void readHostPort(HPointer tuple, std::string& address, int64_t& port) {
     Tuple2* t = asTuple2(tuple);
     HPointer addr = t->a.p;
@@ -562,8 +581,9 @@ void readHostPort(HPointer tuple, std::string& address, int64_t& port) {
     address = toStdString(addr);
 }
 
-/// Parks `resume`, taking a hold named `site`, and returns the token, which it also stores in `token`; sets
-/// `counted`. The caller then submits the work whose `OpDone` completes it.
+/// Parks `resume` with a hold, stores the resume token in `token` and sets `counted`, as `ECO_SYSTEM_ASYNC_GUARD`
+/// needs, and returns the token. The caller must then submit the work whose `OpDone` completes the task. `site` names
+/// the caller in reports about holds, and must stay valid for the rest of the run.
 uint64_t startOp(HPointer& resume, uint64_t& token, bool& counted, const char* site) {
     auto& s = Scheduler::instance();
     token = s.parkResume(resume, HoldKind::Task, site);
@@ -642,7 +662,7 @@ bool cancelParkedReceive(uint64_t token) {
 // ---------------------------------------------------------------------------
 
 // udpBind : ( String, Int ) -> ( Bool, Bool, Bool ) -> Task FErr UdpT
-// Payload: tuple2( boxed ( address, port ), boxed ( reuseAddress, broadcast, ipv6Only ) ), mask 0.
+// Payload: tuple2( boxed ( address, port ), boxed ( reuseAddress, broadcast, ipv6Only ) ), kind mask 0.
 HPointer udpBindBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -661,7 +681,7 @@ HPointer udpBindBody(HPointer captured, HPointer resume) {
             ipv6Only = isElmTrue(st->c.p);
         }
         ensureUdpTables();
-        // Without the reactor the socket's handler would never run: a receive would park for ever (SOCK-15).
+        // Without the reactor the socket's handler would never run, and a receive would wait for ever.
         if (!socketIoAvailable()) return resumeNow(resume, socketIoUnavailable("bind"));
         auto& s = Scheduler::instance();
         token = s.parkResume(resume, HoldKind::Task, "Udp.bind");
@@ -677,7 +697,7 @@ HPointer udpBindBody(HPointer captured, HPointer resume) {
 }
 
 // udpSend : ( String, Int ) -> Bytes -> Int -> Task FErr ()
-// Payload: tuple3( boxed to, boxed data, Int socketId ), mask 0x10 (slot 2 unboxed).
+// Payload: tuple3( boxed to, boxed data, Int socketId ), kind mask 0x10 (slot 2 raw).
 HPointer udpSendBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -706,7 +726,8 @@ HPointer udpSendBody(HPointer captured, HPointer resume) {
     )
 }
 
-// udpReceive : Int -> Task FErr DgramT. Payload: the boxed socket id.
+// udpReceive : Int -> Task FErr DgramT
+// Payload: the socket id, a raw Int.
 HPointer udpReceiveBody(uint64_t captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;
@@ -726,8 +747,8 @@ HPointer udpReceiveBody(uint64_t captured, HPointer resume) {
         }
         token = Scheduler::instance().parkResume(resume, HoldKind::Task, "Udp.receive");
         counted = true;
-        // The kill handle is made before the token is queued: it allocates, and if it throws, the token
-        // asyncFailure completes is not left in the queue.
+        // The kill handle is made before the token is queued. If making it throws, the guard completes the token, which
+        // must then not be in the queue.
         HPointer kill = makeKillHandle(token, &cancelParkedReceive);
         e = findUdp(id);
         e->parkedReceives.push_back(token);
@@ -737,7 +758,8 @@ HPointer udpReceiveBody(uint64_t captured, HPointer resume) {
     )
 }
 
-// udpClose : Int -> Task Never (). Payload: the boxed socket id.
+// udpClose : Int -> Task Never ()
+// Payload: the socket id, a raw Int.
 HPointer udpCloseBody(uint64_t captured) {
     ECO_SYSTEM_BODY_GUARD(Never,
         int64_t id = static_cast<int64_t>(captured);
@@ -749,7 +771,7 @@ HPointer udpCloseBody(uint64_t captured) {
         parked.swap(e->parkedReceives);
         e->held.clear();
         if (auto h = e->handler) reactor().submit([h] { h->close(); });   // the subscription hold is released later
-        // `e` is not used past here: the resumes below can run Elm code, which may change the table.
+        // `onUdpClosed` does not fail these receives again, because they are no longer in the entry.
         auto& s = Scheduler::instance();
         for (uint64_t t : parked) {
             HoldRelease receiveHold(t);
@@ -765,7 +787,7 @@ HPointer udpCloseBody(uint64_t captured) {
 }
 
 // udpMembership : Bool -> String -> String -> Int -> Task FErr ()
-// Payload: tuple2( boxed ( join, group, iface ), Int socketId ), mask 0x4 (slot 1 unboxed).
+// Payload: tuple2( boxed ( join, group, iface ), Int socketId ), kind mask 0x4 (slot 1 raw).
 HPointer udpMembershipBody(HPointer captured, HPointer resume) {
     uint64_t token = 0;
     bool counted = false;

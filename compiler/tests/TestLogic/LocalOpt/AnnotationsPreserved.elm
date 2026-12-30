@@ -15,8 +15,9 @@ There are two checks:
 
   - Every value node of the local graph (a `Define`, `TrackedDefine`,
     `PortIncoming` or `PortOutgoing`, and each name a `Cycle` defines) has an
-    entry in the graph's `annotations`. This covers nodes typed optimization
-    creates or renames itself, which type checking never saw.
+    entry in the graph's `annotations`. This covers the constructor function of a
+    record alias, a `Define` that typed optimization creates itself, and is meant to
+    cover any other node it creates or renames, which type checking never saw.
   - For each name type checking annotated, the graph's `annotations` holds the
     same scheme, so typed optimization neither dropped nor overwrote it.
 
@@ -41,11 +42,12 @@ import TestLogic.TestPipeline as Pipeline
 
 
 {-| Builds an expectation that runs `srcModule` through typed optimization and
-passes when the local graph has an annotation under every name type checking
-annotated.
+passes when the local graph has an annotation for each of its value nodes, and
+the type checker's annotation under each name type checking annotated.
 
-It fails with the pipeline's own message when any stage up to and including
-typed optimization fails, and otherwise with one line per missing name.
+It fails with the pipeline's own message when a stage up to and including
+typed optimization returns an error, and otherwise with one line per missing or
+changed annotation.
 
 -}
 expectAnnotationsPreserved : Src.Module -> Expect.Expectation
@@ -112,8 +114,8 @@ collectAnnotationIssues result =
 
 {-| Returns the top-level value names a node of the local graph, stored under
 `name`, defines: `name` itself for a definition or a port, and every name a
-`Cycle` defines. Constructors, aliases, kernels, links and managers define
-none here.
+`Cycle` defines. The constructor function of a record alias is a definition
+here. Constructors of custom types, links and managers define none.
 -}
 valueNames : String -> TOpt.Node Name -> List String
 valueNames name node =

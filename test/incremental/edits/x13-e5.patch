@@ -1,0 +1,25 @@
+--- a/Compiler/Reporting/Doc.elm
++++ b/Compiler/Reporting/Doc.elm
+@@ -114,7 +114,7 @@
+ -}
+ fromChars : String -> Doc
+ fromChars =
+-    P.text
++    P.text << normalize
+ 
+ 
+ {-| Creates a document holding the name as it is, with no style.
+@@ -804,3 +804,13 @@
+ dullyellow : Doc -> Doc
+ dullyellow =
+     P.dullyellow
++
++
++normalize : String -> String
++normalize s =
++    keep s
++
++
++keep : String -> String
++keep s =
++    s

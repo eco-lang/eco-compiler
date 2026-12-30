@@ -1,15 +1,25 @@
-// Unit tests of the Bytes kernel's extern-"C" exports (elm-kernel/src/bytes/BytesExports.cpp).
+// Tests of two checks in the Bytes kernel that keep it inside its buffers. A bad range that `Bytes.Decode` asks for
+// has to fail the decode instead of reading outside the Bytes. An encoding too long for a Bytes value, whose length
+// is held in 32 bits, has to stop the program: cut to 32 bits, its size would be too small, and a buffer of that size
+// would be written past its end.
 //
-// read_bytes: the export `Elm_Kernel_Bytes_read_bytes` rejects a negative length (or offset), and an
-// overrun, by throwing `Elm::BytesDecodeFailure` (the decoder's Nothing). It is a pin (DEAD-14): the dead
-// `Elm::Kernel::Bytes` namespace API, deleted since, had a `read_bytes` with no negative-length check.
+// The read test uses a Bytes value of 8 bytes. The size tests use a forged encoder. An encoder is a tree of heap
+// objects that says what to write, and a sequence encoder stores the total width of its children, which the kernel
+// trusts. The forged one claims a width of 2^32 + 8 and has no children, so the tests need no 4 GiB of data. Cut to
+// 32 bits, that width would be 8.
 //
-// The 4 GiB limit (BYTES-04): `elm_encoder_size` narrowed the size_t encoder width to u32 with no check, so an
-// encoding wider than 4 GiB got a silently wrong size (and the fused and `Bytes.encode` paths then wrote past
-// the buffer they allocated). The cases forge a sequence encoder node whose cached width is 2^32 + 8 and whose
-// child list is empty, so nothing is written and no 4 GiB buffer is needed. It returned 8 before the fix; now
-// `elm_encoder_size` and `Elm_Kernel_Bytes_encode` die with a clear "exceeds the 4 GiB Bytes limit" error
-// before anything is allocated, which these crash tests (in a forked child) expect.
+// What the tests establish:
+//
+// - `Elm_Kernel_Bytes_read_bytes` returns for length 4 at offset 0. It throws `Elm::BytesDecodeFailure`, which
+//   `Bytes.decode` turns into Nothing, for lengths -1, `INT64_MIN` and 9 at offset 0, and for length 1 at offset -1.
+// - `elm_encoder_size`, given the forged encoder, ends the process with the message about the 4 GiB limit.
+// - `Elm_Kernel_Bytes_encode` does the same.
+//
+// The two size tests fork, so they are not registered on Windows.
+//
+// Among what is not tested: what a successful read returns; a negative length at an offset that brings their sum back
+// into range, which only the check of the sign refuses (the bounds check would refuse the negative lengths used
+// here); and widths on either side of the limit, 2^32 - 1 and 2^32.
 
 #include "BytesKernelTest.hpp"
 
@@ -35,6 +45,7 @@ using namespace Elm;
 
 namespace {
 
+/// Calls `read` and returns whether it throws `Elm::BytesDecodeFailure`. Any other exception passes through.
 template <typename F>
 bool throwsDecodeFailure(F&& read) {
     try {
@@ -45,8 +56,8 @@ bool throwsDecodeFailure(F&& read) {
     return false;
 }
 
-// DEAD-14 pin: Elm_Kernel_Bytes_read_bytes rejects a negative length or offset (and an overrun);
-// an in-range read still succeeds, so the rejection is not a blanket failure.
+/// Checks that a read inside an 8-byte value does not fail the decode, and that reads with a negative length, a
+/// negative offset, or a length past the end do.
 void testReadBytesRejectsNegativeLength() {
     initAllocator();
     std::vector<u8> data(8);
@@ -62,12 +73,14 @@ void testReadBytesRejectsNegativeLength() {
 
 // ---- The 4 GiB width limit -----------------------------------------------------------------------
 
-// The ctor of a sequence encoder node (`ENC_SEQ` in BytesExports.cpp): field 0 the unboxed total width, field 1
-// the boxed list of child encoders.
+/// The constructor index of a sequence encoder, whose field 0 is the total width, a raw Int, and whose field 1 is the
+/// list of child encoders. It must equal `ENC_SEQ` in `BytesExports.cpp`, which the compiler does not check.
 constexpr u32 kEncSeq = 8;
 
-// Forges a sequence encoder node of width 2^32 + 8 with an empty child list, from a real two-field encoder node
-// (a String encoder: field 0 unboxed width, field 1 boxed).
+/// Returns a sequence encoder that claims a width of 2^32 + 8 and has no children.
+///
+/// It is a String encoder overwritten in place, because that also has two fields, a raw Int and a heap word. The
+/// calling thread must have a heap. The result is not rooted, so it is good only until the next collection.
 HPtr forgeWideSequenceEncoder() {
     const char16_t text[] = u"hi";
     HPtr enc = Elm_Kernel_Bytes_write_string(
@@ -83,8 +96,11 @@ HPtr forgeWideSequenceEncoder() {
 }
 
 #if !defined(_WIN32)
-// Runs `call` on a forged wide encoder in a forked child, and fails unless the child dies with the
-// "exceeds the 4 GiB Bytes limit" message instead of returning.
+/// Runs `call` on a forged wide encoder in a forked child, and fails the test unless the child ends other than by
+/// exiting with 0 and its stderr has the Bytes kernel's message about an encoding of 2^32 + 8 bytes.
+///
+/// The child is not required to abort: with the message, any signal or non-zero exit passes. `what` names the call in
+/// the failure text.
 void checkWideEncoderRefused(const char* what, const std::function<void(HPtr)>& call) {
     ForkedChild::ChildResult r = ForkedChild::runInChild([&call]() -> int {
         initAllocator();
@@ -101,6 +117,8 @@ void checkWideEncoderRefused(const char* what, const std::function<void(HPtr)>& 
     }
 }
 
+/// Checks that `elm_encoder_size` ends the process for the wide encoder. If it returns, the failure text shows the
+/// size.
 void testEncoderSizeRefusesWide() {
     checkWideEncoderRefused("elm_encoder_size", [](HPtr enc) {
         const u32 sz = elm_encoder_size(enc);
@@ -108,8 +126,10 @@ void testEncoderSizeRefusesWide() {
     });
 }
 
+/// Checks that `Elm_Kernel_Bytes_encode` ends the process for the wide encoder.
 void testBytesEncodeRefusesWide() {
-    // The check comes before the buffer is allocated, so nothing near 4 GiB is allocated or zeroed.
+    // The allocator would refuse this size too, but with other words, so the message shows that the kernel's own
+    // check stopped it.
     checkWideEncoderRefused("Elm_Kernel_Bytes_encode", [](HPtr enc) { (void)Elm_Kernel_Bytes_encode(enc); });
 }
 #endif
@@ -117,8 +137,6 @@ void testBytesEncodeRefusesWide() {
 }  // namespace
 
 void registerBytesKernelTests(IsolatedTestRunner::IsolatedTestCaseSuite& suite) {
-    // Each case initializes the allocator, so each runs in its own process (and the width-limit
-    // cases fork a child that dies).
     suite.add(Testing::TestCase("bytes-kernel/read-bytes-rejects-negative-length", testReadBytesRejectsNegativeLength));
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("bytes-kernel/encoder-size-refuses-width-over-4-gib", testEncoderSizeRefusesWide));

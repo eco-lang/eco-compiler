@@ -1,11 +1,14 @@
 //===- MVar.cpp - MVar kernel module implementation -----------------------===//
 //
-// Each operation's Task is a Binding over a closure built here, and the closure's evaluator does all the
-// work on the MVar when the scheduler steps the Task. A fiber parks by handing its resume closure to the
-// scheduler with `parkResume`, which roots the closure, and queueing a `Waiter` holding the returned token.
-// Waking it takes the closure back, calls it with a succeeding Task, and releases the hold. Values held here
-// (slot values and putters' pending values) are rooted by a scanner registered once per heap generation
-// (`currentMVars`).
+// A process parks by handing its resume closure to `Scheduler::parkResume`, which keeps the closure alive and returns a
+// token. The MVar's queue keeps only that token, with a putter's value. To wake the process, the closure is taken back
+// and called with a Task that has succeeded, which puts the process on the scheduler's run queue, and then the hold is
+// released. No Elm code runs inside such a call, so the table of MVars does not change while a process is being woken,
+// and references into it stay good.
+//
+// The call can collect, though. A value of kind 0 is current while it is in the table, where the scanner sees it. Once
+// it is taken out, the function that holds it must root it across any call that may collect. That is why the code here
+// so often splits a `Val` into an `HPointer` that can be rooted and raw bits that need no root.
 //
 //===----------------------------------------------------------------------===//
 
@@ -30,48 +33,51 @@ namespace Eco::Kernel::MVar {
 using Elm::HPointer;
 using namespace Elm::alloc;
 
-// A value an MVar holds or a putter carries, in its own kind (plans/primitive-boxing-elimination.md step 6b): an
-// encoded HPointer when `kind` is 0, rooted by the scanner, else a raw Int, Float or Char that no scanner sees.
+/// A value in an MVar, or one that a parked putter carries.
 struct Val {
-    uint64_t bits;
-    uint8_t kind;
+    uint64_t bits;  ///< An `HPointer` word if `kind` is 0, otherwise the raw bits of an Int, Float or Char.
+    uint8_t kind;   ///< The slot kind: 0 a heap word or embedded constant, 1 Int, 2 Float, 3 Char.
 };
 
-// The boxed value `hp` as a Val.
+/// Returns `hp`, a heap word or an embedded constant, as a `Val` of kind 0. The result is not rooted.
 static Val valOf(HPointer hp) { return Val{Export::encode(hp), 0}; }
 
-// A fiber parked on one MVar queue.
+/// A process parked in one of an MVar's queues.
 struct Waiter {
-    // The resume token `parkResume` returned; it keys both the parked closure and its hold.
+    /// The token from `Scheduler::parkResume`, which names both the parked resume closure and the hold.
     uint64_t token;
-    // A putter's value to store; `listNil()` (kind 0) for readers and takers.
+    /// The value a putter is waiting to put. For a reader or taker it means nothing, and is `listNil()`.
     Val pendingValue;
 };
 
-// One MVar: its value, present when full, and its three queues of parked fibers in arrival order.
+/// One MVar. Between operations, one with a value has no readers or takers, and one without has no putters.
 struct MVarSlot {
-    std::optional<Val> value;
+    std::optional<Val> value;  ///< Absent when the MVar is empty.
     std::deque<Waiter> readers;
     std::deque<Waiter> takers;
     std::deque<Waiter> putters;
 };
 
-// Every live MVar, by id. After each evaluator returns, a full slot has no readers or takers and an empty
-// slot has no putters.
+/// The MVars that exist, by id. Everything but the root scanner must reach it through `currentMVars`, because after a
+/// heap reset its values belong to a heap that is gone.
 static std::unordered_map<int64_t, MVarSlot> s_mvars;
-// The id the next `newEmpty` hands out; it only increases, across heap resets too.
+/// The id of the next MVar. A heap reset does not set it back.
 static int64_t s_nextId = 1;
-// The heap generation (`Allocator::heapGeneration`) `s_mvars` and the root scanner belong to; 0 before the
-// first `currentMVars`.
+/// The heap generation (`Allocator::heapGeneration`) that `s_mvars` and the root scanner belong to, or 0 before the
+/// first call of `currentMVars`.
 static uint64_t s_mvarGeneration = 0;
 
+/// Adds a scanner of the words in `s_mvars` to the calling thread's root set. Each call adds another one.
 static void addRootScanner();
 
-// Returns `s_mvars`, made to belong to the current heap generation. On the first call in a generation it
-// registers the root scanner (`addRootScanner`) with the current root set. If MVars of an earlier generation
-// are left (a heap reset, which only tests make), they are dropped first: their values are values of the dead
-// heap, and the scheduler voided their waiters' holds and resume closures at the reset. An id of the old heap
-// then names no MVar, as after `drop`. Every access to `s_mvars` but the scanner's goes through here.
+/// Returns the table of MVars, brought up to date with the current heap generation.
+///
+/// The first call in a generation empties the table and adds the root scanner. Anything in the table then dates from
+/// before a heap reset: its values belong to the dead heap, and the scheduler discards the closures and voids the
+/// holds of its parked processes itself. An id from before the reset names no MVar afterwards.
+///
+/// The reference is to a static object. A reference to one MVar in it is valid until that MVar is dropped or the
+/// generation changes. Does not collect.
 static std::unordered_map<int64_t, MVarSlot>& currentMVars() {
     const uint64_t gen = Elm::Allocator::instance().heapGeneration();
     if (s_mvarGeneration != gen) {
@@ -86,8 +92,9 @@ static std::unordered_map<int64_t, MVarSlot>& currentMVars() {
 // Wake path
 // ============================================================================
 
-// Returns a Task that succeeds with `v` in its own kind: a raw Int, Float or Char is stored raw (the Task records
-// its kind, so the continuation gets it raw or unboxes it by its slot), never boxed. A GC point.
+/// Returns a new Task that succeeds with `v`, stored in its own kind. A GC point.
+///
+/// A `v` of kind 0 must be current. The caller must root it separately if it uses it afterwards.
 static HPointer succeedWith(Val v) {
     auto& sched = Elm::Platform::Scheduler::instance();
     if (v.kind == 0) return sched.taskSucceed(Export::decode(v.bits));
@@ -96,9 +103,10 @@ static HPointer succeedWith(Val v) {
     return sched.taskSucceedKind(u, v.kind);
 }
 
-// Resumes the fiber parked under `token` with a Task that succeeds with `value`, and releases its hold. If no
-// closure is parked under `token`, only releases the hold. `value` must be current; a boxed one is rooted here
-// across the allocations.
+/// Resumes the process parked under `token` with a Task that succeeds with `value`, and releases its hold. A GC point.
+///
+/// If no closure is parked under `token`, only the hold is released. A `value` of kind 0 must be current; it is rooted
+/// here for this function's own use only.
 static void wakeWaiter(uint64_t token, Val value) {
     auto& sched = Elm::Platform::Scheduler::instance();
     HPointer resumeClosure = sched.takePendingResume(token);
@@ -116,9 +124,11 @@ static void wakeWaiter(uint64_t token, Val value) {
     sched.releaseHold(token);
 }
 
-// Delivers `v`, arriving at the empty `slot`: resumes every reader with it, then hands it to the first taker,
-// leaving the slot empty, or stores it when there is no taker. A boxed `v` is rooted across the wakes; a raw one
-// needs no root.
+/// Delivers `v` to the empty `slot`: resumes every reader with it, then resumes the first taker with it or, if there is
+/// no taker, stores it in `slot`. A GC point.
+///
+/// `slot` must be in the table `currentMVars` returns, so that a stored value is scanned. A `v` of kind 0 must be
+/// current.
 static void processPutArrival(MVarSlot& slot, Val v) {
     HPointer vh = v.kind == 0 ? Export::decode(v.bits) : listNil();
     Elm::StackRootGuard guard(&vh);
@@ -137,8 +147,11 @@ static void processPutArrival(MVarSlot& slot, Val v) {
     }
 }
 
-// Refills `slot`, just emptied, from its putters: resumes the first with unit and delivers its value as
-// `processPutArrival` does, repeating while a taker consumed the value and putters remain.
+/// Refills `slot`, just emptied by a take, from its putters: resumes the first one with Unit and delivers its value as
+/// `processPutArrival` does. A GC point if there is a putter.
+///
+/// It goes on to the next putter while a taker consumes the value it delivers. A slot that was full has no takers, so
+/// for one of those a single putter is enough.
 static void processTakeDeparture(MVarSlot& slot) {
     while (!slot.value.has_value() && !slot.putters.empty()) {
         Waiter w = slot.putters.front();
@@ -153,8 +166,11 @@ static void processTakeDeparture(MVarSlot& slot) {
     }
 }
 
-// Resumes `resumeHP` with a Task failing with the IO error tuple (tag 0, empty path, "MVar not found: <id>").
-// An evaluator that found no MVar must call this; returning without resuming would leave the fiber stuck.
+/// Calls the resume closure `resumeHP` with a Task that fails with the IO error tuple for "MVar not found: <id>". A GC
+/// point.
+///
+/// An evaluator whose id names no MVar must call this before it returns, or the process that ran the Task would
+/// never go on.
 static void resumeNotFound(HPointer resumeHP, int64_t id) {
     HPointer failTask = listNil();
     {
@@ -169,16 +185,18 @@ static void resumeNotFound(HPointer resumeHP, int64_t id) {
 // Binding callback evaluators
 // ============================================================================
 //
-// The scheduler calls an evaluator each time it steps the Binding Task. `rawArgs` holds the captured values
-// in capture order, then the resume closure. These evaluators are the only code that reads or writes MVar
-// state for read, take and put. Each resumes the fiber or parks it, and returns encoded unit.
-
-// Performs `read`. Captured: [0] the MVar id (PK_Int). Passed: [1] the resume closure.
+// These are the evaluators of the closures in the Tasks that `read`, `take` and `put` make. The scheduler calls one
+// each time it runs such a Task. `rawArgs` holds the arguments captured when the Task was made and then the resume
+// closure of this run. A captured argument arrives in the kind it was captured with, so an id is the raw Int, and only
+// an argument of kind 0 is an `HPointer` word.
 //
-// `eco_closure_call_saturated` delivers each capture in `combined_args[i]` as raw primitive bits when its
-// `closure->unboxed[i]` kind is PK_Int / PK_Float / PK_Char, not as an HPointer to a boxed value. So the
-// captured mvar id is the raw int64; only boxed arguments (here, the resume closure) go through
-// Export::decode.
+// Each evaluator either calls the resume closure or parks it, and returns the word of Unit, which tells the scheduler
+// that there is no kill handle: killing a parked process does not take it out of the MVar's queue.
+//
+// The scheduler calls these directly, without the wrapper that `makeBinding` puts around a body. So they root their
+// own arguments, and no handler here catches a C++ exception. Parking does not collect, so that path roots nothing.
+
+/// Performs one `read`. `rawArgs[0]` is the MVar id, a raw Int, and `rawArgs[1]` the resume closure.
 static void* readBindingEvaluator(void* rawArgs[]) {
     int64_t id = static_cast<int64_t>(reinterpret_cast<uint64_t>(rawArgs[0]));
     uint64_t resumeEnc = reinterpret_cast<uint64_t>(rawArgs[1]);
@@ -192,7 +210,7 @@ static void* readBindingEvaluator(void* rawArgs[]) {
         return reinterpret_cast<void*>(Export::encode(unit()));
     }
     if (it->second.value.has_value()) {
-        // The value stays in the slot, where the scanner keeps it current, while the Task is made.
+        // The value needs no root here: it stays in the slot, and is not used after the Task is made.
         Elm::StackRootGuard guard(&resumeHP);
         HPointer succeedTask = succeedWith(it->second.value.value());
         Elm::StackRootGuard guard2(&succeedTask);
@@ -204,8 +222,7 @@ static void* readBindingEvaluator(void* rawArgs[]) {
     return reinterpret_cast<void*>(Export::encode(unit()));
 }
 
-// Performs `take`. Captured: [0] the MVar id (PK_Int). Passed: [1] the resume closure. Arguments arrive as
-// `readBindingEvaluator` describes.
+/// Performs one `take`. `rawArgs[0]` is the MVar id, a raw Int, and `rawArgs[1]` the resume closure.
 static void* takeBindingEvaluator(void* rawArgs[]) {
     int64_t id = static_cast<int64_t>(reinterpret_cast<uint64_t>(rawArgs[0]));
     uint64_t resumeEnc = reinterpret_cast<uint64_t>(rawArgs[1]);
@@ -221,7 +238,7 @@ static void* takeBindingEvaluator(void* rawArgs[]) {
     if (it->second.value.has_value()) {
         const Val taken = it->second.value.value();
         it->second.value.reset();
-        // A boxed value is rooted here once it leaves the slot; a raw one needs no root.
+        // Out of the slot, the value is no longer seen by the scanner.
         HPointer v = taken.kind == 0 ? Export::decode(taken.bits) : listNil();
         {
             Elm::StackRootGuard guard(&v, &resumeHP);
@@ -237,9 +254,11 @@ static void* takeBindingEvaluator(void* rawArgs[]) {
     return reinterpret_cast<void*>(Export::encode(unit()));
 }
 
-// Performs `put`. Captured: [0] the MVar id (PK_Int), [1] the value, of slot kind K (a raw Int, Float or Char for
-// K of 1 to 3, an encoded HPointer for 0). Passed: [2] the resume closure. Arguments arrive as
-// `readBindingEvaluator` describes. One instance per K, because an evaluator cannot see its closure's kinds.
+/// Performs one `put` of a value of slot kind `K`. `rawArgs[0]` is the MVar id, a raw Int, `rawArgs[1]` the value, and
+/// `rawArgs[2]` the resume closure.
+///
+/// The kind is a template argument, with one instance for each of 0 to 3, because an evaluator is given the bits of its
+/// arguments and not their kinds.
 template <uint8_t K>
 static void* putBindingEvaluator(void* rawArgs[]) {
     int64_t id = static_cast<int64_t>(reinterpret_cast<uint64_t>(rawArgs[0]));
@@ -281,12 +300,9 @@ int64_t newEmpty() {
     return id;
 }
 
-// read, take and put only build the Binding; because no MVar state is read here, the Tasks they return are
-// safe to share and to cache in memoized CAF slots.
-
 uint64_t read(uint64_t id) {
     int64_t mvarId = static_cast<int64_t>(id);
-    // readBindingEvaluator returns a boxed word (encoded unit), so the result kind is PK_Boxed.
+    // `PK_Boxed` is the kind of the evaluator's result, the word of Unit, not of the value read.
     HPointer cb = allocClosureK(
         reinterpret_cast<Elm::EvalFunction>(readBindingEvaluator), 2,
         Elm::PK_Boxed);
@@ -299,7 +315,7 @@ uint64_t read(uint64_t id) {
 
 uint64_t take(uint64_t id) {
     int64_t mvarId = static_cast<int64_t>(id);
-    // takeBindingEvaluator returns a boxed word (encoded unit), so the result kind is PK_Boxed.
+    // `PK_Boxed` is the kind of the evaluator's result, the word of Unit, not of the value taken.
     HPointer cb = allocClosureK(
         reinterpret_cast<Elm::EvalFunction>(takeBindingEvaluator), 2,
         Elm::PK_Boxed);
@@ -314,8 +330,7 @@ uint64_t put(uint64_t id, uint64_t bits, uint8_t kind) {
     int64_t mvarId = static_cast<int64_t>(id);
     HPointer valueHP = kind == 0 ? Export::decode(bits) : listNil();
     Elm::StackRootGuard guard(&valueHP);
-    // putBindingEvaluator returns a boxed word (encoded unit), so the result kind is PK_Boxed. The value is
-    // captured in its own kind: a raw Int, Float or Char is not boxed (REP_BOX_001).
+    // The evaluator must be the instance for the kind that the value is captured with below.
     Elm::EvalFunction eval = kind == 1   ? reinterpret_cast<Elm::EvalFunction>(putBindingEvaluator<1>)
                              : kind == 2 ? reinterpret_cast<Elm::EvalFunction>(putBindingEvaluator<2>)
                              : kind == 3 ? reinterpret_cast<Elm::EvalFunction>(putBindingEvaluator<3>)
@@ -335,8 +350,10 @@ uint64_t put(uint64_t id, uint64_t bits, uint8_t kind) {
     return Export::encode(task);
 }
 
-// Performs `drop` and returns a Task succeeding with unit. `captured` is the Tuple2 `drop` builds: the id
-// unboxed in field `a` (mask 0x1), unit in `b`.
+/// Performs one `drop`, as the body of the binding that `drop` makes, and returns a Task that succeeds with Unit.
+///
+/// `captured` is the pair `drop` builds: the MVar id as a raw Int, then Unit. A GC point, but `captured` is not used
+/// after anything collects.
 static HPointer dropBody(HPointer captured) {
     Tuple2* tup =
         static_cast<Tuple2*>(Elm::Allocator::resolveFast(captured));
@@ -344,7 +361,7 @@ static HPointer dropBody(HPointer captured) {
     auto& mvars = currentMVars();
     auto it = mvars.find(mvarId);
     if (it != mvars.end()) {
-        // Taking each closure lets it be collected; releasing each hold lets the event loop go quiescent.
+        // Releasing a hold does not remove the closure parked under its token, so both are done.
         auto& sched = Elm::Platform::Scheduler::instance();
         auto abandon = [&](std::deque<Waiter>& q) {
             while (!q.empty()) {
@@ -368,16 +385,13 @@ uint64_t drop(uint64_t id) {
     return Export::encode(Eco::Kernel::makeBinding<dropBody>(payload));
 }
 
-// Registers, with the current root set, the scanner `registerGcRootScanner` describes. Called by
-// `currentMVars` once per heap generation.
 static void addRootScanner() {
     Elm::Allocator::instance().getRootSet().addExternalRootScanner(
         [](Elm::RootSet::EvacuateFn evacuate) {
-            // Only kind-0 values are pointers: a raw Int, Float or Char is not evacuated.
+            // The bits of a raw Int, Float or Char must not be taken for an address, so they are skipped.
             for (auto& [id, slot] : s_mvars) {
                 if (slot.value.has_value() && slot.value->kind == 0) evacuate(slot.value->bits);
-                // Readers' and takers' `pendingValue` is the nil constant, and their closures are rooted
-                // by the scheduler.
+                // Readers and takers carry no value, and the scheduler roots the closures of every waiter.
                 for (auto& w : slot.putters) {
                     if (w.pendingValue.kind == 0) evacuate(w.pendingValue.bits);
                 }

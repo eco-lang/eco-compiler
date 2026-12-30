@@ -15,42 +15,48 @@ has been specialized to the types it is used at
 (`Compiler.IR.Mono.MonoGraph`). Code generation computes the heap
 layout of a record or tuple from its type alone, so the type carried by each
 construction must describe exactly what is built. The graph's `ctorShapes`
-table holds, for each custom type in the graph, the list of that type's
-constructors, each with a name, a runtime tag and field types.
+table is keyed by custom type and holds the list of that type's constructors,
+each with a name, a runtime tag and field types.
 
 Each exposed expectation takes one source module and runs it through
 `TestLogic.TestPipeline.runToMono`, so the module must meet that function's
 requirements (it must define `testValue`). Monomorphization there is the
-production pipeline's (the solver engine with lambda-set specialization). If
+production pipeline's (the solver engine with lambda-set specialization), and
+the representation passes, which erase some wrapper types, have run too. If
 `runToMono` returns an error, the expectation fails with its message. Otherwise
 it builds a list of checks from the graph and fails if any of them fails.
 
-Types are compared with `Mono.eqLayout`, not `==`: lambda-set annotations are
-per occurrence under the solver engine (LSS\_006) and a ⊤ carries a provenance
-code, so two occurrences of one layout can differ in annotation only.
+Types are compared with `Mono.eqLayout`, not `==`. The annotation on an arrow,
+which says what functions can flow through it, belongs to one occurrence of the
+type under the solver engine, and an annotation that says "any function" also
+carries a code for where it came from, so two occurrences of one layout can
+differ in their annotations only.
 
-Every expression of every node is visited, at any depth, including the
-branches a `case` holds inline in its decision tree (`MonoTraverse.foldExpr`).
+The expressions checked are those in the bodies of definitions, tail functions
+and ports, at any depth, including the branches a `case` holds inline in its
+decision tree (`MonoTraverse.foldExpr`).
 
 What the expectations establish:
 
-  - `expectRecordTupleLayoutsComplete` (MONO\_006): a record creation names
-    exactly the fields of its record type, each with an expression of that
-    field's type; a tuple creation has as many elements as its tuple type,
-    each of the element's type; a record update's type is the type of the
-    record it updates; and every tuple type anywhere in the graph has 2 or 3
-    elements.
-  - `expectRecordAccessMatchesLayout` (MONO\_007): for each record access, the
+  - `expectRecordTupleLayoutsComplete`: a record creation names every field of
+    its record type and no other, each with an expression of that field's type;
+    a tuple creation has as many elements as its tuple type, each of the
+    element's type; a record update's type is the type of the record it
+    updates; and a tuple type has 2 or 3 elements, which `Mono.TupleShape`
+    already guarantees, so that check cannot fail while tuples are held in one.
+  - `expectRecordAccessMatchesLayout`: for each record access, the
     accessed expression has a record type that has the field, and the access
     has that field's type; for each record update, the updated expression has
     a record type holding every updated field.
   - `expectCtorLayoutsConsistent`: in every `ctorShapes` entry, the
     constructor at position `i` of the list has the tag
-    `Compiler.IR.Runtime.CtorTag.effective` gives it: `i`, except for elm/core's
-    `Dict.RBNode_elm_builtin`, which has a reserved tag.
+    `Compiler.IR.Runtime.CtorTag.effective` gives it: `i`, except for the
+    constructors that function gives a reserved tag, such as elm/core's
+    `Dict.RBNode_elm_builtin`.
 
-Among what is not tested: constructor field counts and field types; the graph
-after global optimization.
+Among what is not tested: constructor field counts and field types; a record
+creation that names one field twice; the graph after global optimization; and
+the substitution engine's graph.
 
 -}
 
@@ -68,7 +74,7 @@ import TestLogic.TestPipeline as Pipeline
 
 {-| Returns an expectation that monomorphizes `srcModule` and checks that its
 record and tuple constructions are complete, as the module documentation
-describes for MONO\_006.
+describes.
 -}
 expectRecordTupleLayoutsComplete : Src.Module -> Expect.Expectation
 expectRecordTupleLayoutsComplete srcModule =
@@ -95,7 +101,9 @@ expectCtorLayoutsConsistent srcModule =
     expectOnGraph srcModule collectCtorLayoutChecks
 
 
-{-| Monomorphizes `srcModule` and applies `collect` to the graph.
+{-| Returns an expectation that monomorphizes `srcModule` and passes when every
+check `collect` makes from the graph passes, or when it makes none. It fails with
+the pipeline's message when `runToMono` returns an error.
 -}
 expectOnGraph : Src.Module -> (Mono.MonoGraph -> List (() -> Expect.Expectation)) -> Expect.Expectation
 expectOnGraph srcModule collect =
@@ -149,7 +157,7 @@ nodeBodies (Mono.MonoGraph data) =
 
 
 {-| Applies `check` to every expression of every node body, at any depth, and
-gathers the failure messages as checks.
+returns one failing check for each message it gives.
 -}
 collectExprChecks : (String -> Mono.MonoExpr -> List String) -> Mono.MonoGraph -> List (() -> Expect.Expectation)
 collectExprChecks check graph =
@@ -187,8 +195,9 @@ anyTypeWithin p monoType =
            )
 
 
-{-| One failing check per node in which some type, at any position
-`MonoTraverse.anyNodeType` reaches and at any depth, satisfies `bad`.
+{-| Returns one check, failing with `message`, for each node in which some type,
+at any position `MonoTraverse.anyNodeType` reaches and at any depth, satisfies
+`bad`.
 -}
 collectTypeChecks : String -> (Mono.MonoType -> Bool) -> Mono.MonoGraph -> List (() -> Expect.Expectation)
 collectTypeChecks message bad (Mono.MonoGraph data) =
@@ -210,11 +219,11 @@ collectTypeChecks message bad (Mono.MonoGraph data) =
 
 
 -- ============================================================================
--- RECORD AND TUPLE LAYOUT COMPLETENESS (MONO_006)
+-- RECORD AND TUPLE LAYOUT COMPLETENESS
 -- ============================================================================
 
 
-{-| The failure messages for one expression if it is a record creation, a
+{-| Returns the failure messages for one expression if it is a record creation, a
 tuple creation or a record update that does not match its type.
 -}
 checkConstruction : String -> Mono.MonoExpr -> List String
@@ -283,8 +292,9 @@ checkConstruction context expr =
             []
 
 
-{-| One failing check per node holding a tuple type with other than 2 or 3
-elements.
+{-| Returns one failing check per node holding a tuple type with other than 2 or
+3 elements. `Mono.TupleShape` has no other sizes, so the list is always empty while
+tuples are held in one.
 -}
 collectTupleArityChecks : Mono.MonoGraph -> List (() -> Expect.Expectation)
 collectTupleArityChecks =
@@ -301,11 +311,11 @@ collectTupleArityChecks =
 
 
 -- ============================================================================
--- RECORD ACCESS CONSISTENCY (MONO_007)
+-- RECORD ACCESS CONSISTENCY
 -- ============================================================================
 
 
-{-| The failure messages for one expression if it is a record access or update
+{-| Returns the failure messages for one expression if it is a record access or update
 that does not match the type of its record expression.
 -}
 checkRecordAccess : String -> Mono.MonoExpr -> List String
@@ -356,7 +366,7 @@ checkRecordAccess context expr =
 
 {-| Returns a failing check for each constructor in the graph's `ctorShapes`
 whose tag differs from the one `CtorTag.effective` gives its position in its
-type's constructor list.
+type's constructor list, and for each entry whose key is not a custom type.
 -}
 collectCtorLayoutChecks : Mono.MonoGraph -> List (() -> Expect.Expectation)
 collectCtorLayoutChecks (Mono.MonoGraph data) =
@@ -401,7 +411,7 @@ collectCtorLayoutChecks (Mono.MonoGraph data) =
         data.ctorShapes
 
 
-{-| The zero-based index `n`.
+{-| Returns the zero-based index `n`, taking a negative `n` as 0.
 -}
 indexFromInt : Int -> Index.ZeroBased
 indexFromInt n =

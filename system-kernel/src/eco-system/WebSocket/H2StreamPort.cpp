@@ -1,11 +1,14 @@
-//===- H2StreamPort.cpp - A WebSocket over an HTTP/2 stream (RFC 8441) ----===//
+//===- H2StreamPort.cpp - A WebSocket over an HTTP/2 stream ---------------===//
 //
-// Re-entrancy: every tunnel call may run the h2 session at once and call back
-// into this port (streamData, streamWritable, streamReset) and from there
-// into the core. Entry points keep the port alive (shared_from_this) across
-// such calls, input that arrives while the core runs is appended to in_ and
-// delivered by the running loop, and once the stream is gone (gone_) no
-// tunnel call is made.
+// Re-entrancy shapes this file. A call on the tunnel that changes the stream may run the HTTP/2 session at once, and
+// so call back into this port and from there into the core, while a call on the core may write, close or abort through
+// this port. Three rules keep that safe:
+//
+//   * A function that makes such a call, the destructor apart, first takes `shared_from_this()`, so the port outlives
+//     the call.
+//   * Input that arrives while `deliver` runs is appended to `in_`, and the running loop delivers it. Bytes therefore
+//     reach the core in order and never from inside another delivery.
+//   * After such a call `gone_` may have become true, so it is tested again before the tunnel is used.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,13 +28,14 @@ IoReactor& reactor() { return IoReactor::instance(); }
 
 } // namespace
 
-/// It refers to its port weakly, so a timer that fires after the port has been destroyed does nothing.
+// It refers to its port weakly, so that the reactor, which holds the timer, does not keep the port alive.
 struct H2StreamPort::Timer final : IoHandler {
     std::weak_ptr<H2StreamPort> port;
     void onReady(bool, bool, bool) override {}
     void onTimer() override {
         if (auto p = port.lock()) p->fire();
     }
+    // The port keeps the unregistered timer and does not register another, so its deadlines no longer run.
     void onCloseAll() override {
         if (key() != 0) reactor().remove(key());
     }
@@ -58,7 +62,7 @@ void H2StreamPort::bind(H2Tunnel* tunnel, std::string buffered) {
     deliver();
 }
 
-// What a paused codec does not take stays in in_, unconsumed, which is what holds the peer back.
+// What a paused core does not take stays in `in_`, uncredited, which is what holds the peer back.
 void H2StreamPort::deliver() {
     if (delivering_ || !bound_ || gone_) return;
     delivering_ = true;
@@ -135,7 +139,7 @@ void H2StreamPort::portCloseGraceful(int64_t drainMs) {
     ending_ = true;
     if (tunnel_) tunnel_->tunnelEnd();
     if (gone_) return;
-    // Every caller passes WsCore::kDrainMs; the fallback only keeps a stray 0 from ending the drain at once.
+    // Without assertions, the fallback below keeps a `drainMs` of 0 from ending the drain at once.
     assert(drainMs > 0 && "portCloseGraceful: callers pass WsCore::kDrainMs");
     deadlines_[Conn::kTimerDrain] = reactor().nowMs() + (drainMs > 0 ? drainMs : WsCore::kDrainMs);
     armTimer();
@@ -145,7 +149,7 @@ void H2StreamPort::portAbort() {
     if (gone_) return;
     auto self = shared_from_this();
     if (H2Tunnel* t = tunnel_) t->tunnelReset(kCancel);
-    streamReset(kCancel);   // does nothing if tunnelReset already reported the reset
+    streamReset(kCancel);   // does nothing if `tunnelReset` already reported the close
 }
 
 // --- Timers -------------------------------------------------------------------------------
@@ -167,9 +171,9 @@ void H2StreamPort::armTimer() {
     if (timer_->key() != 0) reactor().setTimer(timer_->key(), earliest);
 }
 
-// Handles expired ids in deadline order, one per round, clearing each before it is handled. An id that an earlier
-// handler re-arms for a later time is not handled in this call. The round limit bounds the loop if handlers keep
-// re-arming ids that have already passed.
+// Takes the expired ids in deadline order, one a round, and clears each before handling it. The choice is made afresh
+// each round, so an id that an earlier handler has cancelled, or moved to a time after `now`, is not handled. The round
+// limit bounds the loop if handlers keep setting deadlines that have already passed; the timer then runs what is left.
 void H2StreamPort::fire() {
     auto self = shared_from_this();
     int64_t now = reactor().nowMs();
@@ -182,7 +186,6 @@ void H2StreamPort::fire() {
         deadlines_[id] = 0;
         if (gone_) continue;
         if (id == Conn::kTimerDrain) {
-            // The stream was not closed within the drain time.
             portAbort();
         } else {
             core_->portTimer(id);

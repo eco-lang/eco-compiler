@@ -1,10 +1,12 @@
 module HashBytesTest exposing (main)
 
-{-| `TestHash.hash` of Bytes follows `==`, which compares Bytes by content in every form: a whole buffer
-and a slice of a larger buffer (`Bytes.Decode.bytes` of 32 or more bytes makes one) with the same 64
-bytes are equal, so they must hash alike (plans/hashed-values-and-hash-consing.md §2.1, definition
-v5 row 3). JavaScript hashes and compares Bytes by content too (src/Eco/Kernel/FNV.js,
-compiler/kernel-overrides/BytesEquality.js).
+{-| Checks that Bytes which are equal by `==` have the same hash, whatever form they are stored in.
+Without that, a `SeqDict` with Bytes as keys could miss a key it holds.
+
+The two values have the same 64 bytes. One is a whole buffer. The other is decoded out of a larger
+buffer with `Bytes.Decode.bytes`, which natively gives a slice of that buffer for 32 bytes or more.
+The checks are that they are equal, that their hashes are, and that a `SeqDict` keyed by the first
+finds the second.
 
 -}
 
@@ -26,11 +28,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns the encoders of 64 bytes that depend on `seed`.
+-}
 payload : Int -> List Encode.Encoder
 payload seed =
     List.map (\i -> Encode.unsignedInt8 (modBy 256 (i * 37 + seed))) (List.range 0 63)
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

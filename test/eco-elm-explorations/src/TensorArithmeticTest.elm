@@ -1,8 +1,21 @@
 module TensorArithmeticTest exposing (main)
 
-{-| `Tensor`'s element-wise arithmetic, `map` and `cast` on every element type: broadcasting, wrap-around,
-integer division by 0 and of the most negative value by -1, F32 rounding
-(plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md, Design 3).
+{-| `Tensor` arithmetic follows the rules of the element type, and a kernel that computed in
+another type might show it only at the edges.
+
+The program checks such edges for `add`, `sub`, `mul`, `div`, `map` and `cast`:
+
+  - broadcasting, including a scalar and an empty tensor;
+  - `F64` division by zero, and `F32` rounding and overflow;
+  - wrap-around in `I32` and `U8`;
+  - integer division, which truncates toward zero and gives 0 for a division by 0, and for `I32`
+    the most negative value divided by -1, which gives itself;
+  - `map` on `F64`, `U8`, `Boolean` and `I32`, and on an empty tensor;
+  - `cast` between some pairs of types, with NaN, an infinity and values out of range.
+
+Among what is not tested: `map` on `F32` and `I64`, wrap-around in `I64`, and arithmetic on
+`Boolean`, which ends the program.
+
 -}
 
 -- CHECK: F64 add: F64 [3] [1.5,0,1e+300]
@@ -42,6 +55,9 @@ import Tensor exposing (DType(..), Tensor)
 import TensorTestHelp exposing (run, show)
 
 
+{-| Creates a tensor from its element type, shape and elements. If they do not fit together it
+gives an empty `F64` tensor.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)

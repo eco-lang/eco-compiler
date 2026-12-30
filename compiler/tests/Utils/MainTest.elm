@@ -1,16 +1,19 @@
 module Utils.MainTest exposing (suite)
 
-{-| Regression tests for helpers in `Utils.Main`.
+{-| Tests of two helpers in `Utils.Main`. Without them an application's data could go to the wrong
+directory, or duplicates stop being detected, unnoticed.
 
-  - `appDataDirFor` keeps the per-OS rules of eco/kernel's `appDataDir`
-    (plans/compiler-io-on-eco-system.md §2.4; the scenarios of eco/kernel's old
-    `FileAppDataDir*Test` E2E tests): no XDG, macOS's Application Support,
-    `APPDATA` then the home directory on Windows, and `FileNotFound ""` with no
-    home.
-  - `dictFromListWith` once folded with `Dict.update k (Maybe.map ...)`, which
-    never inserts an absent key, so it always returned `Dict.empty` and its
-    callers (`Builder.Build.checkUniqueRoots`, `Builder.Build.checkRoots`,
-    `Builder.Elm.Outline.detectDuplicates`) never detected duplicates.
+`appDataDirFor` decides where an application's data goes on each platform: `~/.name` on Linux,
+Application Support on macOS, and on Windows `APPDATA` or, when that is empty, the home directory.
+When it needs a home directory and there is none (`""` or `"."`), it gives `FileNotFound ""`.
+
+`dictFromListWith` must insert a key it has not met. If it only updated keys already present, it
+would always return an empty `Dict`, and its callers (`Builder.Build.checkUniqueRoots`,
+`Builder.Build.checkRoots` and `Builder.Elm.Outline.detectDuplicates`) would never detect a
+duplicate.
+
+Among what is not tested: that XDG variables have no effect, since no test sets one, and the order
+in which `dictFromListWith` combines values.
 
 -}
 
@@ -22,6 +25,8 @@ import Test exposing (Test)
 import Utils.Main as Utils
 
 
+{-| Two tests of `dictFromListWith` and five of `appDataDirFor`.
+-}
 suite : Test
 suite =
     Test.describe "Utils.Main"

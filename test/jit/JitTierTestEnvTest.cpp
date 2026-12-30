@@ -1,8 +1,35 @@
-// The test hosts' tiering switches (runtime/src/jit/EcoTierTesting.h,
-// plans/eco-run-tiering-06-tier-scheduler.md, 06.5): the ECO_RUN_TIER_TEST_* variables as
-// applyTierTestEnvironment reads them, and the per-program check over the engine's process-wide
-// record. This is the one `test` source compiled with ECO_RUN_TIER_TESTING (test/CMakeLists.txt).
-// Every case runs in a forked child: the variables and the record are process-wide.
+// Many tests of tiering rely on switches that only test hosts read, and on a check that tier-1 code was really used. If
+// a switch were ignored, or the check always passed, some of those tests could go on passing without testing what they
+// are meant to. This file tests the switches and the check themselves.
+//
+// Tiering means that the JIT compiles the busy units of a running program again at a higher level, tier 1. A test host
+// is a program that runs Elm code through the JIT and is compiled with `ECO_RUN_TIER_TESTING`, as this file is. Two
+// functions of `EcoTierTesting.h` are tested here: `applyTierTestEnvironment` turns the `ECO_RUN_TIER_TEST_*` variables
+// into fields of `LoadOptions`, and `tierTestCheck` judges the process's `TierTestSnapshot`, the record of what tiering
+// came to in a run. That header defines forced mode, sync mode and the drain, and lists the values of each variable.
+//
+// The tests load no program. They set variables, or fill in a snapshot by hand, and look at what the functions return.
+// The environment and the snapshot belong to the whole process, so each test runs in a forked child.
+//
+// What the tests establish:
+// - `JitTier/TestEnvSelect`: some values of `SELECT`, `SYNC`, `DRAIN`, `HOLD`, `DETECT`, `HOT_CALLS`, `COUNT_SCAN_MS`,
+//   `SWAP`, `LOOP_AFTER`, `PROFILE`, `PROFILE_MIN` and `FALLBACK` that are accepted, with fields that they set, some
+//   that are refused, with all or the start of the message, and which settings need forced mode, sync mode or a
+//   counting detector.
+// - `JitTier/TestCheckFails`: which hand-made snapshots `tierTestCheck` fails, and with what message, which it passes,
+//   and when it reports a run as exempt.
+// - `JitTier/ProductProfileSwitch`: how `resolveProductTierProfile` reads `ECO_RUN_TIER_PROFILE`, a switch that is not
+//   only for test hosts, and that `ECO_RUN_TIER_TEST_PROFILE=off` replaces a profile that was already set.
+//
+// Among what is not tested:
+// - whether the engine obeys the options that are set;
+// - the values of `HOLD` other than `lower` and `lower-no-finish`;
+// - the variables `CACHE_SETTLE`, `MANIFEST_VERIFY`, `MODULE_LOAD`, `RUNPROF`, `RUNPROF_FLUSH`, `RUNPROF_TRUST`,
+//   `STARTUP` and `SWAP_LOG`;
+// - what `tierTestCheck` asks of a run in the swap modes `only` and `lazy-only`, or under a selection of units;
+// - `installTierExitChecker`.
+//
+// On Windows no test is registered.
 
 #include "JitTests.hpp"
 
@@ -22,7 +49,11 @@
 
 namespace {
 
-// Fails the child's scenario (which returns its exit status) with the condition's text.
+/// Ends the enclosing function with the result 1 if `cond` is false, after writing the condition's text and line to
+/// stderr.
+///
+/// It is a macro because it returns from the function that uses it, which must return an `int`. In a scenario given to
+/// `inChild`, that result is the child's exit status, so the test fails.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -38,12 +69,20 @@ using eco::jit::TierSelection;
 using eco::jit::TierTestEnvironment;
 using eco::jit::TierTestSnapshot;
 
+/// Runs `scenario` in a forked child, and fails the test unless the child exits normally with status 0. The message
+/// holds the child's wait status and what it wrote to stderr.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
+/// Unsets `ECO_RUN_TIER`, `ECO_RUN_TIER_HOT_MS`, `ECO_RUN_TIER_TEST_SWAP_LOG` and the twelve test variables that
+/// `testEnvSelect` sets.
+///
+/// `ECO_RUN_TIER_PROFILE` is not among them. Nor are the other test variables that `applyTierTestEnvironment` reads,
+/// such as `ECO_RUN_TIER_TEST_CACHE_SETTLE` and `ECO_RUN_TIER_TEST_RUNPROF`, so the tests see those as they were
+/// inherited.
 void clearEnvironment() {
     for (const char *v : {"ECO_RUN_TIER", "ECO_RUN_TIER_HOT_MS", "ECO_RUN_TIER_TEST_SELECT",
                           "ECO_RUN_TIER_TEST_SYNC", "ECO_RUN_TIER_TEST_DRAIN", "ECO_RUN_TIER_TEST_HOLD",
@@ -55,21 +94,25 @@ void clearEnvironment() {
         unsetenv(v);
 }
 
-// TestEnvSelect: half, list:<file>, SYNC, DRAIN and HOLD; a selection and sync need forced mode;
-// the swap, loop-countdown and profile variables.
+/// Checks what `applyTierTestEnvironment` makes of twelve of the test variables, not only of `SELECT`.
+///
+/// For each it checks some accepted values by fields they set, and some refused values by the message. Some messages
+/// are compared whole and others only up to the word "expected". It also checks that a selection and sync mode are
+/// refused without forced mode, that the swap modes `only` and `lazy-only` are refused without sync mode, and that
+/// `lazy-only` is refused with the sampling detector.
 void testEnvSelect() {
     inChild([] {
         clearEnvironment();
         std::string error;
         TierTestEnvironment env;
-        {   // nothing set: nothing changes
+        {   // no variable set
             LoadOptions o;
             CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env) && error.empty());
             CHILD_CHECK(!env.any && !o.tierSync && !o.tierHoldLower && o.tierDrainLimit.count() == 0);
             CHILD_CHECK(o.tierSelect.kind == TierSelection::Kind::All);
         }
         setenv("ECO_RUN_TIER_TEST_SELECT", "half", 1);
-        {   // without forced mode: an error
+        {   // without forced mode
             LoadOptions o;
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error == "ECO_RUN_TIER_TEST_SELECT needs forced mode (ECO_RUN_TIER_HOT_MS=0)");
@@ -80,7 +123,7 @@ void testEnvSelect() {
             CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error, &env));
             CHILD_CHECK(env.any && o.tierSelect.kind == TierSelection::Kind::Half);
         }
-        setenv("ECO_RUN_TIER_HOT_MS", "0", 1);   // forced by the environment from here on
+        setenv("ECO_RUN_TIER_HOT_MS", "0", 1);   // forced by the environment until `clearEnvironment` is called
         {
             char path[] = "/tmp/eco-tier-select-XXXXXX";
             const int fd = mkstemp(path);
@@ -125,8 +168,7 @@ void testEnvSelect() {
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error.rfind(std::string(v) + ": expected ", 0) == 0);
         }
-        // The detector switch (CGEN_108): three names, a threshold and a scan period; none
-        // needs forced mode.
+        // How hot units are found. Neither forced nor sync mode is on here, and none of these variables needs it.
         clearEnvironment();
         {
             LoadOptions o;
@@ -166,7 +208,7 @@ void testEnvSelect() {
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error.rfind(std::string(name) + ": expected ", 0) == 0);
         }
-        // The loop-swap switch (CGEN_109): four names; `only` needs sync mode.
+        // How running loops move to tier-1 code. The five modes in the table are accepted without sync mode.
         clearEnvironment();
         {
             LoadOptions o;
@@ -194,8 +236,7 @@ void testEnvSelect() {
             LoadOptions o;
             CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierSwap == eco::jit::TierSwap::Only);
         }
-        // The lazy modes (CGEN_110): `lazy-only` needs sync mode and a counting detector; the
-        // countdown is 1 to kTierLoopRequestAfterMax.
+        // Sync mode is still on, and the detector is the default one, which counts.
         setenv("ECO_RUN_TIER_TEST_SWAP", "lazy-only", 1);
         {
             LoadOptions o;
@@ -234,9 +275,8 @@ void testEnvSelect() {
             CHILD_CHECK(!eco::jit::applyTierTestEnvironment(o, error));
             CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_SWAP: expected ", 0) == 0);
         }
-        // The tier-0 profile (CGEN_112, CGEN_113): off or targets, each overriding what the
-        // product switch set; anything else is refused, the branch forms of P3 included (removed
-        // by U20); the sample minimum 0 to 2^32.
+        // The profile that tier-0 code records. Each option starts at the other value, so that a variable that is
+        // ignored is noticed.
         clearEnvironment();
         for (const auto &[text, want] :
              {std::pair<const char *, eco::UnitProfiling>{"off", eco::UnitProfiling::None},
@@ -267,7 +307,6 @@ void testEnvSelect() {
             CHILD_CHECK(error.rfind("ECO_RUN_TIER_TEST_PROFILE_MIN: expected ", 0) == 0);
         }
         clearEnvironment();
-        // U21: the feedback fallback's switch, on by default.
         CHILD_CHECK(LoadOptions().tierFeedbackFallback);
         for (const auto &[text, want] : {std::pair<const char *, bool>{"off", false}, {"on", true}}) {
             setenv("ECO_RUN_TIER_TEST_FALLBACK", text, 1);
@@ -292,12 +331,11 @@ void testEnvSelect() {
     });
 }
 
-// TestCheckFails: the per-program check fails a forced run whose tier-1 code did not run, and
-// passes or exempts the others.
-// ProductProfileSwitch (user ruling U20, CGEN_112, CGEN_113): the product switch
-// ECO_RUN_TIER_PROFILE is on when unset (kDefaultTierProfileOn), off and on as given, and any
-// other value is refused with the message eco-run prints before any work. The default of every
-// LoadOptions stays None: only eco-run's driver turns the switch into `Targets`.
+/// Checks that `resolveProductTierProfile` gives true for `ECO_RUN_TIER_PROFILE` when it is unset or `on` and false
+/// when it is `off`, and that it refuses four other values, the empty one among them, with the whole message.
+///
+/// It also checks that `LoadOptions` starts with no profile, so a host has to ask for one, and that
+/// `ECO_RUN_TIER_TEST_PROFILE=off` replaces a profile that the options already hold.
 void testProductProfileSwitch() {
     inChild([] {
         clearEnvironment();
@@ -319,7 +357,7 @@ void testProductProfileSwitch() {
         unsetenv("ECO_RUN_TIER_PROFILE");
         LoadOptions o;
         CHILD_CHECK(o.tierProfile == eco::UnitProfiling::None);
-        // A test host's variable overrides what the driver set from the product switch.
+        // As a host leaves the options when the product switch is on.
         o.tierProfile = eco::UnitProfiling::Targets;
         setenv("ECO_RUN_TIER_TEST_PROFILE", "off", 1);
         CHILD_CHECK(eco::jit::applyTierTestEnvironment(o, error) && o.tierProfile == eco::UnitProfiling::None);
@@ -328,10 +366,17 @@ void testProductProfileSwitch() {
     });
 }
 
+/// Checks the result of `tierTestCheck` for snapshots filled in by hand.
+///
+/// No snapshot here has a swap mode or a selection of units. Of these snapshots, a sync run fails if tier-1 code was
+/// never entered or if first calls ran at tier 0, and one with neither fault passes. A run with only a drain fails if
+/// no unit was published at tier 1, passes with one, and passes as exempt if it has no unit that may tier. The result
+/// is also empty, though the counts would fail a checked run, if `main` had not started, if tiering was off, or if the
+/// run had neither sync mode nor a drain. That the run is then not exempt is checked only for the first of these.
 void testCheckFails() {
     inChild([] {
         bool exempt = true;
-        CHILD_CHECK(eco::jit::tierTestCheck(&exempt).empty() && !exempt);   // no run yet
+        CHILD_CHECK(eco::jit::tierTestCheck(&exempt).empty() && !exempt);   // no snapshot stored yet
         TierTestSnapshot s;
         s.filled = s.ran = s.mainStarted = s.sync = true;
         s.eligible = 10;
@@ -346,7 +391,7 @@ void testCheckFails() {
         s.firstCallsTier0 = 0;
         eco::jit::setTierTestSnapshot(s);
         CHILD_CHECK(eco::jit::tierTestCheck(&exempt).empty() && !exempt);
-        // the drain leg: some unit must have tiered
+        // a drain without sync mode
         s.sync = false;
         s.drained = true;
         s.entries = 0;
@@ -356,7 +401,7 @@ void testCheckFails() {
         s.published = 1;
         eco::jit::setTierTestSnapshot(s);
         CHILD_CHECK(eco::jit::tierTestCheck().empty());
-        // exempt: no eligible unit; not checked: main never entered, tiering off, no test mode
+        // From here `published` stays 0, so a run that is checked and has an eligible unit would fail.
         s.published = 0;
         s.eligible = 0;
         eco::jit::setTierTestSnapshot(s);
@@ -382,6 +427,7 @@ void testCheckFails() {
 }  // namespace
 
 void registerJitTierTestEnvTests(Testing::TestSuite &suite) {
+    // The tests fork, so there are none on Windows.
 #if !defined(_WIN32)
     suite.add(Testing::TestCase("JitTier/TestEnvSelect", testEnvSelect));
     suite.add(Testing::TestCase("JitTier/TestCheckFails", testCheckFails));

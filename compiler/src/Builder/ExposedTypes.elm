@@ -4,30 +4,31 @@ module Builder.ExposedTypes exposing
     , TypeRef, head
     )
 
-{-| The answer to `eco make --exposed-types=<file.json>`: the exposed values of
-every root module of a build from paths, with their types, written as JSON to a
-file. eco-test (`eco-test/`) asks it which exposed values of the test modules
-are a `Test` or an `IndexedSuite`, so that it can name them in the runner it
-generates (plans/eco-0.3.0-elm-explorations-09-eco-test-front-end.md, Design 5).
+{-| Tells a tool outside the compiler which values a program's modules expose and
+what types they have, so that it can pick out the values of a type it knows,
+such as the tests of a test module. This is what
+`eco make --exposed-types=<file.json>` writes: a JSON file with the exposed
+values of the root modules of a build from paths (`Builder.Build.Root`).
 
-The file is version 1 of this shape:
+The file has this shape:
 
     { "version": 1,
       "modules":
         [ { "name": "Tests",
             "values":
-              [ { "name": "suite", "type": "Test",
+              [ { "name": "suite", "type": "Test.Test",
                   "head": [ { "package": "elm-explorations/test", "module": "Test", "name": "Test" },
                             { "package": "elm-explorations/test", "module": "Test.Internal", "name": "Test" } ] } ] } ] }
 
-Modules come sorted by name and the values of each module by name. `type` is
-the value's annotation printed in Elm syntax, as `--docs` prints it. `head` is
-the chain of named types the value's type _is_ (see `head`).
+Modules are sorted by name, and so are the values of each module. `type` is the
+value's type in Elm syntax, each named type written with its module. That is not
+enough to recognize a type, since the package is left out and an alias hides the
+type it stands for. `head` is there for that: it lists the named types that the
+value's type _is_, each with its package and module (see the function `head`).
 
-The values are those of each module's interface: the module's exports, with the
-annotation written in the source or, for a value without one, the inferred one.
-A root's interface comes from the build when the module was compiled, and from
-its `.eci` file when it was cached.
+The values and their types are those of each module's interface
+(`Compiler.IR.Canonical.Interface`). A root's interface comes from the build
+when the module was compiled in it, and otherwise from the module's `.eci` file.
 
 
 # Writing
@@ -70,13 +71,13 @@ import Utils.Task.Extra as Task
 -- ====== WRITING ======
 
 
-{-| Writes the exposed values of every root of `artifacts` to the file
+{-| Writes the exposed values of the roots of `artifacts` to the file
 `outputFile`, for the project at `root` built in the build dir
 `maybeBuildDir`.
 
-A root that is a cached module whose interface cannot be read fails with
-`GenerateCannotLoadArtifacts`, as code generation does, rather than leaving the
-module out.
+Fails with `GenerateCannotLoadArtifacts`, and writes nothing, when the interface
+of a cached root cannot be read. The MVar that holds the interface of a cached
+root must not have been dropped yet, or the program crashes.
 
 -}
 write : FilePath -> Maybe String -> FilePath -> Build.Artifacts -> Task Exit.Make ()
@@ -93,8 +94,8 @@ write root maybeBuildDir outputFile (Build.Artifacts artifacts) =
             )
 
 
-{-| The name and interface of one root, or `Nothing` when the interface of a
-cached root cannot be read.
+{-| Returns the name and interface of one root, or `Nothing` when the interface of
+a cached root cannot be read or no module in `modules` has the root's name.
 -}
 rootInterface : FilePath -> Maybe String -> List Build.Module -> Build.Root -> Task Exit.Make (Maybe ( ModuleName.Raw, I.Interface ))
 rootInterface root maybeBuildDir modules buildRoot =
@@ -127,7 +128,8 @@ rootInterface root maybeBuildDir modules buildRoot =
                     Task.succeed Nothing
 
 
-{-| The module named `name` among a build's modules.
+{-| Returns the first module named `name` among a build's modules, if there is
+one.
 -}
 findModule : ModuleName.Raw -> List Build.Module -> Maybe Build.Module
 findModule name modules =
@@ -157,15 +159,15 @@ findModule name modules =
 -- ====== ENCODING ======
 
 
-{-| The version of the file's shape, written as its `version` field. A reader
-that finds another number must not guess at the fields.
+{-| The version of the file's shape, written as its `version` field, by which a
+reader can tell whether it knows the shape.
 -}
 version : Int
 version =
     1
 
 
-{-| The whole file for the given modules, sorted by module name.
+{-| Encodes the whole file for the given modules, sorting them by name.
 -}
 encode : List ( ModuleName.Raw, I.Interface ) -> E.Value
 encode modules =
@@ -175,7 +177,7 @@ encode modules =
         ]
 
 
-{-| One module: its name and its exposed values, sorted by name.
+{-| Encodes one module: its name and its exposed values, sorted by name.
 -}
 encodeModule : ModuleName.Raw -> I.Interface -> E.Value
 encodeModule name (I.Interface iface) =
@@ -185,7 +187,7 @@ encodeModule name (I.Interface iface) =
         ]
 
 
-{-| One value: its name, its type in Elm syntax and its `head`.
+{-| Encodes one value: its name, its type in Elm syntax and its `head`.
 -}
 encodeValue : Name -> Can.Annotation Name -> E.Value
 encodeValue name ((Can.Forall _ tipe) as annotation) =
@@ -196,7 +198,7 @@ encodeValue name ((Can.Forall _ tipe) as annotation) =
         ]
 
 
-{-| A named type, as `{"package", "module", "name"}`.
+{-| Encodes a named type as an object with its package, module and name.
 -}
 encodeTypeRef : TypeRef -> E.Value
 encodeTypeRef ( ModuleName.Canonical pkg home, name ) =
@@ -218,19 +220,21 @@ type alias TypeRef =
     ( ModuleName.Canonical, Name )
 
 
-{-| The chain of named types that an annotation's type is, outermost first.
+{-| Returns the chain of named types that an annotation's type is, outermost
+first.
 
-Starting from the type, each alias adds itself and continues into the type it
-stands for, and a custom type with no arguments adds itself and ends the chain.
+Starting from the type, each alias adds itself and continues into its
+definition, and a custom type with no arguments adds itself and ends the chain.
 Anything else ends the chain and adds nothing: a custom type with arguments, a
-function, a record, a tuple, unit or a type variable. An annotation with a
-type variable anywhere in it has an empty chain, so a polymorphic value is
-never taken for a test.
+function, a record, a tuple, unit or a type variable. The chain of a polymorphic
+annotation is empty.
 
-So `suite : Test` gives the alias `Test.Test` then the custom type
-`Test.Internal.Test`; an unannotated test, whose inferred type has no alias,
-gives `Test.Internal.Test` alone; and `Int -> Test` and `List Test` give
-nothing.
+If `Test` is an alias of the custom type `Internal.Test`, the type `Test` gives
+both, the alias first, and `Internal.Test` gives itself alone. `Int -> Test` and
+`List Test` give nothing.
+
+In the body of a `Holey` alias (`Compiler.IR.Canonical.AliasType`) the alias's
+parameters are not replaced by the arguments.
 
 -}
 head : Can.Annotation Name -> List TypeRef
@@ -242,8 +246,8 @@ head (Can.Forall freeVars tipe) =
         []
 
 
-{-| The chain of `tipe`, as `head` describes, once the annotation is known to
-have no type variable.
+{-| Returns the chain of `tipe`, as `head` describes. It does not check for type
+variables, so the caller must have done that.
 -}
 headHelp : Can.Type Name -> List TypeRef
 headHelp tipe =
@@ -258,7 +262,8 @@ headHelp tipe =
             []
 
 
-{-| The type an alias stands for at one use.
+{-| Returns the definition of an alias at one use. A `Holey` one still has the
+alias's parameters where the arguments belong.
 -}
 aliasBody : Can.AliasType Name -> Can.Type Name
 aliasBody aliasType =
@@ -270,8 +275,9 @@ aliasBody aliasType =
             body
 
 
-{-| Tells whether a type variable occurs in `tipe`. An alias is looked at
-through its arguments, which are what its variables stand for at this use.
+{-| Returns whether a type variable occurs in `tipe`. For an alias with a `Holey`
+body it looks at the arguments, since the variables in that body are only the
+alias's parameters.
 -}
 hasVariable : Can.Type Name -> Bool
 hasVariable tipe =

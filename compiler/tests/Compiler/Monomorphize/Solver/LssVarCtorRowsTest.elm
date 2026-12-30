@@ -1,50 +1,33 @@
 module Compiler.Monomorphize.Solver.LssVarCtorRowsTest exposing (suite)
 
-{-| Checks, on two small fixtures, that the solver engine leaves no unresolved
-lambda set, `LVar`, on the payload of the constructor `Mk`, and that
-`Mono.enrichAnnotationsTopOnly` keeps an `LVar` base unchanged on a one-arrow
-function type.
+{-| Checks, on two small fixtures, that the types which the registry has for a
+constructor say nothing of the functions that are stored in it.
 
 A _lambda set_ is the set of functions that may reach an arrow, and
-`Mono.LambdaSetAnno` records it on every `MFunction`. `LSet` names the
-members, `LPartial` names some members and admits more, `LTop` means the
-members are unknown, and `LVar` is a set variable: a slot that nothing
-wrote. As `Mono.LambdaSetAnno` describes, consumers other than the
-analysis treat `LVar` as they treat `LTop`: it names no members, so no call
-through it can be devirtualized. A constructor's
-_registry row_ is one of its `( Global, MonoType )` entries in the graph's
-`reverseMapping`, one per specialization.
+`Mono.LambdaSetAnno` records it on every `MFunction`; `LTop`, written ⊤, means
+that the members are not known. A constructor's _registry row_ is one of its
+`( Global, MonoType )` entries in the graph's `reverseMapping`, one per
+specialization.
 
-Once specialization finishes, `Compiler.Monomorphize.Solver.Monomorphize` settles
-constructor rows from their sibling rows. Its pass that fills a variable
-slot on a constructor row from the sets of the sibling rows does so under a
-completeness rule of its own, and it heals rows that carry `LTop` with
-`Mono.enrichAnnotationsTopOnly`. That merge drops `LTop` contributors
-from the union it writes, so used on a never-written slot it could write a
-set that leaves out a function that reaches the slot; it therefore keeps an
-`LVar` base as it is.
+The code of a constructor stores its arguments and does not call them. Once
+specialization finishes, `Compiler.Monomorphize.Solver.Monomorphize` therefore
+gives each constructor row its type with every set ⊤ (`widenCtorRows`). With the
+sets, a constructor's symbol would name the functions that some module stores in
+it, and every other module that uses the constructor would change with them.
 
-The fixtures declare `type PS x = Mk Int (Int -> x) | Nope`, and the payload
-tests 1 and 2 read is `Mk`'s second argument, the arrow `Int -> x`.
-`fixtureClean` builds one `PS Int` with `Mk` and a literal lambda and
-consumes it, and also builds a `PS String` with `Nope` alone, so `Mk` is
-never constructed at `PS String`. `fixtureFlex` keeps `fixtureClean`'s
-`mkBox` and `useBox`, drops the `PS String` definitions, and adds a `Mk`
-construction whose payload is a function parameter rather than a literal
-lambda. Both are run by `runWith`.
+The fixtures declare `type PS x = Mk Int (Int -> x) | Nope`, and the tests read
+`Mk`'s second argument, the arrow `Int -> x`. `fixtureClean` builds one `PS Int`
+with `Mk` and a literal lambda and consumes it, and also builds a `PS String` with
+`Nope` alone. `fixtureFlex` keeps `fixtureClean`'s `mkBox` and `useBox`, drops the
+`PS String` definitions, and adds a `Mk` construction whose payload is a function
+parameter rather than a literal lambda. Both are run by `runWith`.
 
-  - Tests 1 and 2 require `fixtureClean` and `fixtureFlex` each to give at
-    least one `Mk` row, every `Mk` row to have a readable payload annotation
-    (curried or flat), and none of them to be `LVar`.
-  - Test 3 calls `Mono.enrichAnnotationsTopOnly` on one-arrow `Int -> Int`
-    types: an `LVar 3` base stays `LVar 3` against an `LSet [ 7 ]` source,
-    an `LTop` base becomes `LSet [ 7 ]`, and an `LSet [ 7 ]` base stays as it
-    is against an `LVar` source.
+  - Each fixture gives at least one `Mk` row, every `Mk` row has a readable
+    payload annotation (curried or flat), and all of them are ⊤.
+  - `fixtureFlex`, which constructs `Mk` with two functions, gives one `Mk` row.
 
-Among what is not tested: whether a payload was never a variable or was
-filled by settling, so the completeness rule's refusals are not exercised;
-payloads that are `LTop` or `LPartial`; and `Mono.enrichAnnotationsTopOnly` on nested
-arrows or on types other than functions.
+Among what is not tested: that the values keep their sets, and rows of
+constructors with no function in them.
 
 -}
 
@@ -74,71 +57,43 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| The three tests described in the module docstring.
+{-| The tests described in the module docstring.
 -}
 suite : Test
 suite =
-    Test.describe "completeness-gated ctor-row var writes"
-        [ Test.test "1. the clean fixture's ctor payload rows carry no var" <|
-            \() ->
-                case runWith fixtureClean of
-                    Ok g ->
-                        expectNoVarPayload g
-
-                    Err e ->
-                        Expect.fail e
-        , Test.test "2. the flex fixture's ctor payload rows carry no var either" <|
-            \() ->
-                case runWith fixtureFlex of
-                    Ok g ->
-                        expectNoVarPayload g
-
-                    Err e ->
-                        Expect.fail e
-        , Test.test "3. enrichAnnotationsTopOnly: LVar base never flips, LTop base heals (AR-V1 pin)" <|
-            \() ->
-                let
-                    varSide =
-                        Mono.mFunction (Mono.LVar 3) [ Mono.MInt ] Mono.MInt
-
-                    topSide =
-                        Mono.mFunction Mono.topPoison [ Mono.MInt ] Mono.MInt
-
-                    setSide =
-                        Mono.mFunction (Mono.LSet [ 7 ]) [ Mono.MInt ] Mono.MInt
-                in
-                Expect.equal
-                    [ Mono.headAnno (Mono.enrichAnnotationsTopOnly varSide setSide)
-                    , Mono.headAnno (Mono.enrichAnnotationsTopOnly topSide setSide)
-                    , Mono.headAnno (Mono.enrichAnnotationsTopOnly setSide varSide)
-                    ]
-                    [ Mono.LVar 3
-                    , Mono.LSet [ 7 ]
-                    , Mono.LSet [ 7 ]
-                    ]
+    Test.describe "constructor rows have no lambda sets"
+        [ Test.test "one function stored" <|
+            \() -> expectPayloads (\annos -> List.all Mono.isTopAnno annos) fixtureClean
+        , Test.test "two functions stored, one of them a parameter" <|
+            \() -> expectPayloads (\annos -> List.all Mono.isTopAnno annos) fixtureFlex
+        , Test.test "two functions stored, one row" <|
+            \() -> expectPayloads (\annos -> List.length annos == 1) fixtureFlex
         ]
 
 
-{-| Passes when the graph has at least one `Mk` row, the payload of every one
-can be read, and none of the payloads is an `LVar`.
+{-| Passes when the module's graph has at least one `Mk` row, the payload of every
+one can be read, and `holds` is true of the annotations of the payloads.
 -}
-expectNoVarPayload : Mono.MonoGraph -> Expect.Expectation
-expectNoVarPayload g =
-    case mkPayloadAnnos g of
-        [] ->
+expectPayloads : (List Mono.LambdaSetAnno -> Bool) -> Src.Module -> Expect.Expectation
+expectPayloads holds srcModule =
+    case Result.map mkPayloadAnnos (runWith srcModule) of
+        Err e ->
+            Expect.fail e
+
+        Ok [] ->
             Expect.fail "no Mk rows — fixture broken"
 
-        rows ->
+        Ok rows ->
             case List.foldr (Maybe.map2 (::)) (Just []) rows of
                 Nothing ->
                     Expect.fail "a Mk row's payload is not an arrow at the second parameter — reader or fixture broken"
 
                 Just annos ->
-                    if List.any isVar annos then
-                        Expect.fail ("expected no var row, got " ++ describe annos)
+                    if holds annos then
+                        Expect.pass
 
                     else
-                        Expect.pass
+                        Expect.fail ("the rows are " ++ describe annos)
 
 
 
@@ -367,18 +322,6 @@ mkPayloadAnnos (Mono.MonoGraph g) =
         )
         []
         g.registry.reverseMapping
-
-
-{-| Tells whether an annotation is a set variable, `LVar`.
--}
-isVar : Mono.LambdaSetAnno -> Bool
-isVar a =
-    case a of
-        Mono.LVar _ ->
-            True
-
-        _ ->
-            False
 
 
 {-| Renders annotations for a failure message, giving each set's member count

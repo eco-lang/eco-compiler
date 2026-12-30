@@ -1,10 +1,12 @@
-//===- Spawn.hpp - the runtime's spawn primitive, under its eco-system names ===//
+//===- Spawn.hpp - the runtime's spawn interface, in Eco::System ----------===//
 //
-// The eco-system ChildProcess code starts child processes with the runtime's spawn primitive, which lives in
-// `Elm::platform` (runtime/src/platform/Spawn.hpp). This header brings that primitive into `Eco::System` with
-// `using` declarations, so the ChildProcess files name it without the namespace. It defines nothing of its own:
-// `spawnChild`, `SpawnSpec`, `StdioMode`, `SpawnedChild` and the `kShell*` and `kEnv*` constants are the
-// runtime's, and their contracts are stated on the declarations in platform/Spawn.hpp.
+// The ChildProcess code of eco/system starts child processes with `spawnChild`, which belongs to the runtime and lives
+// in another namespace, `Elm::platform`. This header makes that function, and the types and constants of its
+// interface, usable in `Eco::System` without qualification. It declares no function, type or constant of its own.
+//
+// Each name below is documented on its declaration in `platform/Spawn.hpp` (runtime/src/platform), a different header
+// with the same file name. That header declares more than is brought in here, such as `registerProcessHandle`. Code
+// that needs one of the others names it in `Elm::platform`.
 //
 //===----------------------------------------------------------------------===//
 

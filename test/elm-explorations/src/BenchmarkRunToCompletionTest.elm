@@ -1,12 +1,15 @@
 module BenchmarkRunToCompletionTest exposing (main)
 
-{-| A whole benchmark suite steps to completion with `Benchmark.step` / `Benchmark.done`
-(plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md, test 3): warm-up, sizing and the 125
-samples, then the trend fit. The status words allow an analysis error (the fit depends on the
-timings) but never a measurement error. One operation only: with the plan's three (a `benchmark`
-and a two-entry `compare`) the test took about 37 s on the JIT and 45 s under eco's JS target, above the
-plan's 30 s limit, as each operation costs a fixed amount of measured time (warm-up, then 125
-samples sized to a target time), however fast it is.
+{-| A benchmark suite steps to completion with `Benchmark.step` and `Benchmark.done`: warm-up, the
+choice of a sample size, 125 samples, then the trend fitted to them. A measurement that failed, or
+a run that never became done, would go unnoticed in the tests of single samples.
+
+The status may be a success or an analysis error, since the fit depends on the timings, but not a
+measurement error.
+
+The suite holds one operation on purpose. Each operation costs a roughly fixed amount of measured
+time however fast it is (the warm-up, then 125 samples sized to a target time), so a `compare` or
+a second `benchmark` would make the test too slow.
 
 -}
 
@@ -20,16 +23,22 @@ import Benchmark.Status as Status
 import Task
 
 
+{-| The end of the run, carrying the finished suite.
+-}
 type Msg
     = Finished Benchmark
 
 
+{-| A group named `suite` with the one benchmark `sum`.
+-}
 suite : Benchmark
 suite =
     Benchmark.describe "suite"
         [ Benchmark.benchmark "sum" (\_ -> List.sum (List.range 1 10)) ]
 
 
+{-| Steps `b` until `Benchmark.done` holds for it.
+-}
 runAll : Benchmark -> Task.Task Never Benchmark
 runAll b =
     if Benchmark.done b then
@@ -39,6 +48,8 @@ runAll b =
         Benchmark.step b |> Task.andThen runAll
 
 
+{-| Returns the word logged for a status. `other` stands for a benchmark that has not finished.
+-}
 statusWord : Status.Status -> String
 statusWord status =
     case status of
@@ -55,6 +66,9 @@ statusWord status =
             "other"
 
 
+{-| Logs the status word of each benchmark in a report, labelled with `prefix` and its path of
+names.
+-}
 logReport : String -> Reporting.Report -> ()
 logReport prefix report =
     case report of

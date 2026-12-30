@@ -1,14 +1,20 @@
 module JsonAutoEqualityTest exposing (main)
 
-{-| `==` and the value hash on JSON views (plans/json-value-native-representation.md step 6.7): a view made by
-`Json.Auto.encode` equals, and hashes like, the Value its mapping describes, whichever way that Value was
-made, and two views of different types are equal when they map to the same JSON. Every row is checked in
-both orders; for every True row a `SeqSet` holding both sides must have one entry (a hashed set: a hash
-mismatch would keep two). A property check then generates values of a few types from fixed seeds and checks
-that each equals, and hashes like, its parsed text, and that a scalar's Value is its plain form.
+{-| Checks `==` and the value hash on _JSON views_. `Json.Auto.encode` of a value whose JSON is an
+array or object gives a view, which holds the typed value itself. A view must equal, and hash like,
+the Value its mapping describes, whichever way that Value was made; otherwise equal JSON would
+compare as different, or be kept twice in a hashed set.
 
-Each line prints True on both backends: under JavaScript (`Json.Auto.isSupported` False) the stubs make
-every `encode` the same object, so the checks are skipped there.
+  - `table`: each row of `rows` holds two Values and whether they are equal, checked in both orders.
+    For a pair that is equal, a `SeqSet` of both sides must have one entry: `SeqSet` is a hashed
+    set, so a hash mismatch would keep two. Views of different types are equal when they map to the
+    same JSON, while `Dynamic`s of those same values are not.
+  - `failures`: the names of the rows that fail.
+  - `property`: 200 records generated from a fixed seed each equal, and hash like, their own parsed
+    text, and an encoded Int or Maybe held in a record field equals its parsed text.
+
+Each line prints the same on every backend. In JavaScript, where `Json.Auto.isSupported` is False,
+`encode` gives the same object for every value, so the checks are skipped.
 
 -}
 
@@ -27,16 +33,22 @@ import System
 import Task
 
 
+{-| A type whose constructors have no arguments.
+-}
 type Colour
     = Red
     | Green
 
 
+{-| A type with constructors of one and of two arguments.
+-}
 type Shape
     = Circle Float
     | Rect Int Int
 
 
+{-| The record the property check generates.
+-}
 type alias Item =
     { id : Int, label : Maybe String, scores : List Float, shape : Shape, extra : Dict String Int }
 
@@ -46,22 +58,29 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Parses JSON text. Text that does not parse gives a String that says so.
+-}
 parse : String -> E.Value
 parse s =
     D.decodeString D.value s |> Result.withDefault (E.string ("parse failed: " ++ s))
 
 
+{-| A short name for `Json.Auto.encode`.
+-}
 enc : a -> E.Value
 enc =
     Json.Auto.encode
 
 
-{-| A row: its name, the two sides, and whether they are equal.
+{-| A row of the table: its name, the two sides, and whether they are equal.
 -}
 type alias Row =
     ( String, ( E.Value, E.Value ), Bool )
 
 
+{-| Returns whether the sides of a row compare as expected in both orders and, when they should be
+equal, count as one entry of a `SeqSet`.
+-}
 rowHolds : Row -> Bool
 rowHolds ( _, ( a, b ), expected ) =
     (a == b) == expected
@@ -69,36 +88,50 @@ rowHolds ( _, ( a, b ), expected ) =
         && (not expected || SeqSet.size (SeqSet.fromList [ a, b ]) == 1)
 
 
+{-| A `Nothing` whose payload type cannot be null in JSON, so it maps to `null`.
+-}
 nothingInt : Maybe Int
 nothingInt =
     Nothing
 
 
+{-| A nested Maybe that maps to `[null]`.
+-}
 justNothing : Maybe (Maybe Int)
 justNothing =
     Just Nothing
 
 
+{-| The outer `Nothing` of a nested Maybe, which maps to `[]`.
+-}
 nothingMM : Maybe (Maybe Int)
 nothingMM =
     Nothing
 
 
+{-| A record with a part that has no JSON, for which the mapping writes a sentinel object.
+-}
 withCmd : { a : Int, c : Cmd () }
 withCmd =
     { a = 1, c = Cmd.none }
 
 
+{-| A tuple with the same JSON as `list12`.
+-}
 pair : ( Int, Int )
 pair =
     ( 1, 2 )
 
 
+{-| A list with the same JSON as `pair`.
+-}
 list12 : List Int
 list12 =
     [ 1, 2 ]
 
 
+{-| The rows of the table.
+-}
 rows : List Row
 rows =
     [ ( "member order", ( enc { a = 1 + zero, b = "x" }, parse "{\"b\":\"x\",\"a\":1}" ), True )
@@ -128,6 +161,8 @@ rows =
     ]
 
 
+{-| A zero of type Int. Adding it to a literal makes that an Int rather than a `number`.
+-}
 zero : Int
 zero =
     0
@@ -137,11 +172,15 @@ zero =
 -- A small generator: a linear congruential sequence from a fixed seed.
 
 
+{-| Returns the number after `s` in a linear congruential sequence.
+-}
 next : Int -> Int
 next s =
     modBy 2147483647 (s * 48271)
 
 
+{-| Generates a record from the seed `s0`, and returns it with the seed for the next one.
+-}
 item : Int -> ( Item, Int )
 item s0 =
     let
@@ -192,6 +231,8 @@ item s0 =
     )
 
 
+{-| Generates `count` records from `seed`, in front of `acc`.
+-}
 items : Int -> Int -> List Item -> List Item
 items count seed acc =
     if count == 0 then
@@ -205,6 +246,10 @@ items count seed acc =
         items (count - 1) seed2 (it :: acc)
 
 
+{-| Returns whether the view of `it` equals its parsed text in both orders, counts as one entry with
+it in a `SeqSet`, and still equals it after another trip through text; and whether its `id` and
+`label`, each encoded in a record field, equal their parsed text.
+-}
 itemHolds : Item -> Bool
 itemHolds it =
     let
@@ -225,6 +270,8 @@ itemHolds it =
         && { v = enc it.label } == { v = parse (E.encode 0 (enc it.label)) }
 
 
+{-| Runs the checks and logs their three lines.
+-}
 report : () -> ()
 report () =
     let

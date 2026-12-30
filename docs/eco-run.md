@@ -14,7 +14,7 @@ read the warning under "Platform support" first.
 
 `eco run` takes the flags of `eco make` that choose how the program is built: `--optimize`,
 `--debug`, `--builddir=<name>`, `--local-package=<pkg=path>`, `--config=<file>`, `--stats`,
-`--no-cache`, and the settings flags (`--opt-level`/`-O`, `--mono-engine`, `--mono-lss`,
+`--no-cache`, and the settings flags (`--incremental`, `--opt-level`/`-O`, `--mono-engine`, `--mono-lss`,
 `--mono-lss-report`, `--inline-threshold`, `--inline-report`, `--borrow`). `--split-codegen` and
 `--parallel-opt` are accepted and ignored: they apply to `eco make` only. `--output`, `--report`,
 `--docs`, `--sourcemaps` and the other flags that only make sense for `eco make` are refused.
@@ -76,9 +76,10 @@ once whenever a program is switched between `ECO_RUN_TIER=off` and the default.
 ## Lazy lowering and `--eager`
 
 Before the program's `main` runs, `eco-run` parses and optimises the whole module and compiles
-only what `main` needs first: the global initialisers, and `main` with the functions certain to run
-with it. Every other function is compiled the first time it is called, together with the functions
-certain to run with it. Such a group is a **unit**. The program waits while its unit is compiled.
+only what `main` needs first: the global initialisers and `main` itself. Every other function is
+compiled the first time it is called. What is compiled at once is called a **unit**, and each
+function is a unit of its own, so an edit elsewhere does not change what a unit holds and its
+cached object stays usable. The program waits while its unit is compiled.
 This wait is a **pause**, and the lowering report counts pauses. Later calls of the function cost
 one extra jump. A short run therefore compiles only the part of the program it uses.
 
@@ -87,9 +88,11 @@ where pauses must not happen; the program behaves the same. `--jit-threads=<n>` 
 many threads compile units; 0, the default, means as many as the machine has CPUs available, at
 most 8.
 
-`ECO_JIT_UNIT_MAX_OPS=<n>` caps the size of a unit, in MLIR operations (default 1024). It is a
-tuning and testing knob: `0` makes every function a unit of its own. It changes the machine code,
-so cached objects are keyed by it.
+`ECO_JIT_UNIT_MAX_OPS=<n>` lets a unit of up to `n` MLIR operations also hold the functions that
+are certain to run with its first one and that nothing else calls or names. It is a measuring and
+testing knob. The default, `0`, puts no two functions together: whether nothing else calls a
+function is a question about the whole program, so with units of several functions an edit in one
+module can change the code of another. It changes the machine code, so cached objects are keyed by it.
 
 Most of the start before `main` runs on several threads: the program's data is compiled in
 parallel parts, the check that every runtime name the program calls exists runs beside it (a
@@ -345,7 +348,7 @@ touched are compiled again; the block of stubs is rebuilt on every run. A hit sk
 unit. Each directory is capped at 1 GiB (`ECO_RUN_CACHE_MAX_SIZE=<n>[K|M|G]`); above the cap the
 least recently used entries go.
 
-`eco run --no-cache` uses no object cache, and no front-end caches either. `ECO_RUN_CACHE=0` turns
+`eco run --no-cache`, or `--incremental=off`, uses no object cache, and no front-end caches either. `ECO_RUN_CACHE=0` turns
 off only the object cache. `ECO_RUN_CACHE_REPORT=<file>` appends one line per cache decision to
 the file. `eco-run --verbose` prints `eco-run: cache: ...` lines. To clear the cache, delete the
 `jit-cache` folder, or `eco-stuff`. `eco-run` alone has no cache unless it is given
@@ -396,6 +399,14 @@ still being read, units found hot are compiled again only from the cache: each o
 object is cached is switched over at once, and the others wait, holding no compile thread, until
 the module is there (user ruling U21 of 2026-12-21). `--verbose` prints `eco-run: tier: before the
 facts: ...` with how many waited and for how long.
+
+The optimised module itself is not stored for a program that `eco make` wrote as a bundle of
+fragments, which is the usual case. What each fragment was lowered to is stored instead, in an entry
+of its own, and the background load puts the module together from those. After an edit only the
+changed fragments are lowered again, so the compiler starts in about 3 s where it took about 12 s.
+`ECO_RUN_LINK=whole` lowers the whole program at once, as before, and stores the module.
+`ECO_RUN_LINK=verify` does both and stops with an error if they differ, which is slow and meant for
+checking `eco-run` itself.
 
 A prepared program that is damaged or of another build is deleted and the program is prepared
 again; it never changes what the program does. At most four prepared programs are kept per cache
@@ -594,7 +605,7 @@ too. Besides the time of each phase, summed over all units, it has 23 rows start
 These rows are totals, not phases: they show `-` instead of a percentage and are not part of the
 percentage base. `--eager` (every unit before `main`: the pause rows are 0), `--jit-threads`,
 `--speculate`/`ECO_RUN_SPECULATE` (with `off` the speculation rows are 0) and
-`ECO_JIT_UNIT_MAX_OPS` (more, smaller units: more pauses) change what they show.
+`ECO_JIT_UNIT_MAX_OPS` (fewer, larger units: fewer pauses) change what they show.
 `ECO_RUN_UNIT_LOG` gives the same quantities per unit.
 
 ## Platform support

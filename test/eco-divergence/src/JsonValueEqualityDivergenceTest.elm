@@ -1,11 +1,13 @@
 module JsonValueEqualityDivergenceTest exposing (main)
 
-{-| `==` on `Json.Encode.Value`s natively is JSON's instance equality, an equivalence relation with a
-consistent hash (plans/json-value-native-representation.md, Equality; HEAP_093). elm/core's `_Utils_eqHelp`
-compares two JavaScript objects one-sidedly (`for (key in x)` over the left side only), so for Values of
-different shapes JavaScript answers differently; these rows record the native answers, with JavaScript's in
-the comment at each. NaN is no Value natively (`Encode.float (0/0)` is null), and an Int beyond 2^53 keeps
-its 64 bits.
+{-| Natively `==` on two `Json.Encode.Value`s asks whether they are the same JSON. That is an
+equivalence relation, and the hash of a Value agrees with it. Elm's `_Utils_eqHelp` compares two
+JavaScript objects by the keys of the left one only, so for Values of different shapes its answer
+can be `True` and can depend on the order of the operands.
+
+The CHECK lines are the native answers, and the comment above each row gives JavaScript's. The last
+three rows are about numbers. Natively NaN is not a Value, so `Encode.float (0 / 0)` is null, and an
+Int beyond 2^53 keeps its 64 bits.
 
 -}
 

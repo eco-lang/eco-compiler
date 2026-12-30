@@ -14,22 +14,24 @@ the bookkeeping that does so.
 A `Tracker` is a computation that produces a value while carrying three pieces
 of state from one step to the next:
 
-  - The _dependency set_: every global, constructor, kernel module and `Debug`
-    function the expression refers to.
+  - The _dependency set_: the globals, constructors, kernel modules and `Debug`
+    functions registered as used.
   - The _field counts_: for each record field name, how many times it was
     registered.
   - A counter from which fresh temporary names are made.
 
-A computation also reads an environment it cannot change (`Env`): which
-integer literals the type checker found used at type `Int`.
+A computation also reads an environment it cannot change (`Env`), which says
+which integer literals with a `Can.WideInt` are used at type `Int`.
 
-`run` starts a computation with all three empty and returns the first two with
-the result; `runWith` does the same with a given environment. The counter starts at 0 on every `run`, so a generated name is
-unique only within one `run`.
+`run` and `runWith` start a computation with an empty dependency set, empty field
+counts and a counter of 0, and return the first two with the result. `runWith` is
+also given the environment. Since the counter starts again each time, a generated
+name is unique only within one run.
 
-The `register*` functions are where state is added; `pure`, `map`, `andThen`,
-`traverse`, `traverseMaybe` and `mapTraverse` combine computations, each passing the state on
-in order.
+The `register*` functions add to the dependency set and the field counts, and
+`generate` moves the counter on. `pure`, `map`, `andThen`, `traverse`,
+`traverseMaybe` and `mapTraverse` build and combine computations, passing the
+state on in order.
 
 
 # Core Type
@@ -77,8 +79,8 @@ import Dict exposing (Dict)
 
 {-| A computation that produces an `a` while adding to a dependency set and
 field counts and drawing fresh names, as the module docstring describes.
-Outside this module, a value is made by the functions here and only taken apart
-by `run`.
+Outside this module, one is made with the functions here, and `run` or `runWith`
+gives its result.
 -}
 type Tracker a
     = Tracker
@@ -139,24 +141,26 @@ runWith env (Tracker k) =
 -- ====== ENVIRONMENT ======
 
 
-{-| What a computation may read but not change: `wideIntsAtInt`, the node ids of
-the module's integer literals with a `Can.WideInt` that the type checker found
-used at type `Int` (`Compiler.Compile.typeCheck`).
+{-| What a computation may read but not change.
+
+`wideIntsAtInt` holds the node ids of the integer literals with a `Can.WideInt`
+that are used at type `Int`, as opposed to `Float` or an open number type.
+
 -}
 type alias Env =
     { wideIntsAtInt : EverySet Int Int
     }
 
 
-{-| The environment `run` uses: no literal known to be used at `Int`.
+{-| The environment `run` uses, which lists no literal as used at type `Int`.
 -}
 emptyEnv : Env
 emptyEnv =
     { wideIntsAtInt = EverySet.empty }
 
 
-{-| Whether the integer literal with node id `id` is one the environment lists
-as used at type `Int`.
+{-| Returns a computation that tells whether the environment lists the integer
+literal with node id `id` as used at type `Int`. It leaves the state unchanged.
 -}
 isWideIntAtInt : Int -> Tracker Bool
 isWideIntAtInt id =
@@ -169,9 +173,10 @@ isWideIntAtInt id =
 -- ====== NAME GENERATION ======
 
 
-{-| A fresh temporary name: `_v0`, `_v1` and so on, in order, within one `run`.
+{-| A computation that produces a fresh temporary name: `_v0`, `_v1` and so on, in
+order, within one run.
 
-The counter restarts with every `run`, so the same name can be produced in two
+The counter restarts with each run, so the same name can be produced in two
 runs. None can clash with a name from source, as `Name.fromVarIndex` describes.
 
 -}
@@ -445,7 +450,8 @@ traverseMaybe func maybe =
 
 
 {-| Returns a computation that runs `func` on each value of `dict`, in ascending
-key order, and produces a dictionary of their values under the same keys.
+order of the projected keys, and produces a dictionary of the results under the
+same keys. `toComparable` is the key projection the new dictionary is built with.
 -}
 mapTraverse : (k -> comparable) -> (a -> Tracker b) -> DataMap.Dict comparable k a -> Tracker (DataMap.Dict comparable k b)
 mapTraverse toComparable func dict =

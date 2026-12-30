@@ -1,12 +1,17 @@
 //===- UtilsExports.cpp - C-linkage exports for Utils module ---------------===//
 //
-// The `extern "C"` wrappers for `Utils.hpp`, declared in `KernelExports.h`, together with the variants
-// that take Int, Float or Char raw and the typed String and List entry points the compiler's lowering
-// calls. They convert words with `Export::toPtr`, which turns every embedded constant into a null
-// pointer, so any export whose result depends on telling two constants apart decides that on the words.
+// `KernelExports.h` says what each of these functions does. Most of those that take Elm values as words turn the words
+// into addresses with `Export::toPtr` and leave the work to `Utils.hpp`, `StringOps` or `ListOps`. Two things are
+// decided here.
 //
-// The back end may treat an export as a gc-leaf call, one that allocates nothing on the GC heap and so
-// needs no statepoint. Where it matters, a note below says whether an export may be treated so.
+// Constants. `Export::toPtr` gives null for every embedded constant, so the functions of `Utils.hpp` cannot tell one
+// constant from another. `==` and `/=` must, so `equalRespectingConstants` looks at the words first. The ordering
+// functions need not: the only constants of a comparable type are `""` and `[]`, and one type has at most one of them.
+//
+// Collection. Native code calls some of these functions as gc-leaf, which means with no provision for a collection
+// during the call. The String and Order functions named `eco_string_cmp*`, `eco_order_*` and `Eco_Runtime_*` are always
+// called so, and `==` and other comparisons can be. None of the functions here except the three that append allocates
+// on the Elm heap, and one called as gc-leaf must not start to.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,24 +31,18 @@ HPtr Elm_Kernel_Utils_compare(HPtr a, HPtr b) {
     return HPtr::fromBits(Export::encode(result));
 }
 
-// Not gc-leaf, although `Utils::cmp3` allocates nothing: the back end treats every kernel export as
-// possibly allocating unless it is listed as gc-leaf.
-//
-// The return type must stay `int64_t`. The caller declares the result as a 64-bit integer, and returning
-// `int` would leave the upper 32 bits of the return register undefined on SysV x86-64; `int64_t` makes
-// the widening the C++ conversion, which sign-extends.
+// The result must stay an `int64_t`, here and in `eco_string_cmp3`. The caller declares it as a 64-bit integer, and
+// an `int` result would leave the upper 32 bits of the return register unspecified on SysV x86-64. Returning
+// `int64_t` makes the compiler sign-extend the `int` that the comparison gives.
 int64_t Elm_Kernel_Utils_cmp3(HPtr a, HPtr b) {
     return Utils::cmp3(Export::toPtr(a.toBits()), Export::toPtr(b.toBits()));
 }
 
-// May be treated as gc-leaf: `StringOps::compare` allocates nothing on the GC heap. Defined here rather
-// than beside the runtime exports so that it converts words with `Export::toPtr`, as the polymorphic
-// path does; the runtime exports' own helper resolves every non-constant word with `Allocator::resolve`
-// instead. The return type must stay `int64_t`, as for the export above.
 int64_t eco_string_cmp3(HPtr a, HPtr b) {
     void* pa = Export::toPtr(a.toBits());
     void* pb = Export::toPtr(b.toBits());
-    // Two nulls are both "", the only String constant.
+    // Two nulls are both `""`, the only String constant. The two tests after this one are needed because
+    // `StringOps::compare` orders null before every String, even one of length 0.
     if (pa == pb) return 0;
     if (!pa) return alloc::isZeroLengthString(pb) ? 0 : -1;
     if (!pb) return alloc::isZeroLengthString(pa) ? 0 : 1;
@@ -68,7 +67,8 @@ HPtr Elm_Kernel_Utils_compare_Int(int64_t a, int64_t b) {
     return HPtr::fromBits(enc);
 }
 
-// Uses `Utils::compareFloat`'s total order, unlike the Float `lt`/`gt` variants below, which are IEEE.
+// `Utils::compareFloat` is used because the C++ operators, which the Float `lt`, `le`, `gt` and `ge` below use, give
+// no order for a NaN.
 HPtr Elm_Kernel_Utils_compare_Float(double a, double b) {
     const int c = Utils::compareFloat(a, b);
     uint64_t enc = (c < 0)  ? Utils::getOrderLT()
@@ -77,8 +77,7 @@ HPtr Elm_Kernel_Utils_compare_Float(double a, double b) {
     return HPtr::fromBits(enc);
 }
 
-// Chars arrive as `uint64_t` because the caller does not promise to zero-extend them, so only the low 32
-// bits are read. They compare in code-point order.
+// The caller does not promise to zero-extend a Char, so only the low 32 bits are read.
 HPtr Elm_Kernel_Utils_compare_Char(uint64_t a_raw, uint64_t b_raw) {
     const uint32_t a = static_cast<uint32_t>(a_raw & 0xFFFFFFFFu);
     const uint32_t b = static_cast<uint32_t>(b_raw & 0xFFFFFFFFu);
@@ -89,33 +88,40 @@ HPtr Elm_Kernel_Utils_compare_Char(uint64_t a_raw, uint64_t b_raw) {
     return HPtr::fromBits(enc);
 }
 
-/// Returns whether the words `aBits` and `bBits` are equal Elm values.
+/// Returns whether the words `aBits` and `bBits` are equal Elm values. They must be of one Elm type.
 ///
-/// When either is an embedded constant the words decide: two constants are equal when their words are,
-/// and a constant is unequal to a heap value except that the Empty constant equals a String of length 0.
-/// Otherwise the result is `Utils::equal` on the two objects. The words must be tested first because
-/// `Export::toPtr` turns every constant into null, and `Utils::equal` reports two nulls equal, which
-/// would make True equal False.
+/// If either is an embedded constant, the words decide. Two constants are equal when their words are. A constant and
+/// a heap value are unequal, except that `""` equals a String object of length 0, also when both carry the same
+/// constructor index. If neither is a constant, words with different constructor indices are unequal, and otherwise
+/// `Utils::equal` decides. If either is a `Hash.Hashed` held as a view, the two are unequal if their hashes differ, and
+/// otherwise both are first replaced by the values they hold.
+///
+/// The words must be looked at before `Export::toPtr` is used: it gives null for every constant, and `Utils::equal`
+/// takes two nulls for equal, which would make True equal False.
 static bool equalRespectingConstants(uint64_t aBits, uint64_t bBits) {
-    // Two `Hashed` values of which one is a view (HEAP_091): the hashes, then the values' words.
+    // At least one is a view, so both are `Hashed` values. If their hashes agree, `unwrapHashedViews` replaces both
+    // words by those of the values they hold.
     if (__builtin_expect(isViewBits(aBits | bBits), 0)) {
         if (aBits == bBits) return true;
         if (!Utils::unwrapHashedViews(aBits, bBits)) return false;
     }
-    // A whole-word test is enough because Elm compares only values of one type, and one type never has two
-    // different constants with the same word.
+    // Comparing whole words is enough because both values are of one type, and no type has two different constants
+    // with the same word.
     const bool aConst = isConstantBits(aBits);
     const bool bConst = isConstantBits(bBits);
     if (aConst || bConst) {
         if (aBits == bBits) return true;
         if (aConst == bConst) return false;
-        // The same tag (HEAP_086), then the exact Empty word under it: a spare null word (HEAP_085) is not the
-        // empty String, and a bare `A ""` equals a bare `A` over a String of length 0.
+        // In a tagged union, `A ""` can be the word of `""` with the index of `A` in the tag bits, and must equal `A`
+        // of a String object of length 0, whose word has the same index. The tags must therefore agree. A spare word,
+        // which stands for a constructor without fields, has the same form as a tagged `""`. It does not match a
+        // String of the same type, because its level is an index that no String of that type has: otherwise the spare
+        // word and that constructor's `""` would be one word.
         return wordTag(aBits) == wordTag(bBits) &&
                isExactEmptyBits((aConst ? aBits : bBits) & ~WORD_TAG_MASK) &&
                alloc::isZeroLengthString(Export::toPtr(aConst ? bBits : aBits));
     }
-    // Two heap words of different constructors of a tagged union are unequal, even over one address (HEAP_086).
+    // In a tagged union, two constructors can hold the same object, so the words can differ in the index alone.
     if (wordTag(aBits) != wordTag(bBits)) return false;
     return Utils::equal(Export::toPtr(aBits), Export::toPtr(bBits));
 }
@@ -144,8 +150,8 @@ HPtr Elm_Kernel_Utils_ge(HPtr a, HPtr b) {
     return HPtr::fromBits(Export::encodeBoxedBool(Utils::ge(Export::toPtr(a.toBits()), Export::toPtr(b.toBits()))));
 }
 
-// The C++ operators give Elm's results: IEEE 754 comparison for Floats, so a NaN is unequal to itself and
-// orders with nothing, and code-point order on the low 32 bits for Chars. Each returns True or False.
+// The C++ operators on `double` follow IEEE 754, as Elm's Float comparisons do. The Char variants compare the low 32
+// bits, for the reason given at `Elm_Kernel_Utils_compare_Char`.
 HPtr Elm_Kernel_Utils_equal_Int   (int64_t  a, int64_t  b) { return HPtr::fromBits(Export::encodeBoxedBool(a == b)); }
 HPtr Elm_Kernel_Utils_equal_Float (double   a, double   b) { return HPtr::fromBits(Export::encodeBoxedBool(a == b)); }
 HPtr Elm_Kernel_Utils_equal_Char  (uint64_t a, uint64_t b) { return HPtr::fromBits(Export::encodeBoxedBool((a & 0xFFFFFFFFu) == (b & 0xFFFFFFFFu))); }
@@ -175,16 +181,15 @@ HPtr Elm_Kernel_Utils_append(HPtr a, HPtr b) {
     uint64_t b_bits = b.toBits();
     void* ptrA = Export::toPtr(a_bits);
     void* ptrB = Export::toPtr(b_bits);
-    // Both empty: either word will do.
+    // Both are `""` or both are `[]`, so either word will do. `Utils::append` does not accept two nulls.
     if (!ptrA && !ptrB) return a;
     HPointer result = Utils::append(ptrA, ptrB);
     return HPtr::fromBits(Export::encode(result));
 }
 
-// These reach the same `StringOps::append` and `ListOps::append` as `Utils::append`, so either operand may
-// be in any String form or any list spine form. Not gc-leaf: both may allocate. Neither wrapper
-// allocates before that call, so there is nothing for it to root; the callee roots what it needs across
-// its own allocations.
+// `eco_string_append` and `eco_list_append` call the functions that `Utils::append` calls, so they take every form of
+// String or list that it takes. Both may collect. Neither roots its operands, because nothing here allocates before
+// that call, and the function called roots what it needs.
 HPtr eco_string_append(HPtr a, HPtr b) {
     void* pa = Export::toPtr(a.toBits());
     void* pb = Export::toPtr(b.toBits());
@@ -196,12 +201,11 @@ HPtr eco_string_append(HPtr a, HPtr b) {
 HPtr eco_list_append(HPtr a, HPtr b) {
     void* pa = Export::toPtr(a.toBits());
     void* pb = Export::toPtr(b.toBits());
-    // `[]` is the Empty constant, which `toPtr` turns into null.
+    // `[]` is an embedded constant, so its address is null.
     if (!pa) return b;
     if (!pb) return a;
     auto& allocator = Allocator::instance();
-    // Nothing allocates between the two wraps. `pa` and `pb` must not be used after `ListOps::append`,
-    // which may move the objects.
+    // `ListOps::append` may move the objects, so `pa`, `pb`, `la` and `lb` must not be used after it.
     HPointer la = allocator.wrap(pa);
     HPointer lb = allocator.wrap(pb);
     HPointer result = ListOps::append(la, lb);

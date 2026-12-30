@@ -1,6 +1,7 @@
 module LssKeyedFanoutTest exposing (main)
 
-{-| Three different lambdas of the same type, passed to one recursive higher-order function, each keep their own behaviour.
+{-| Three different lambdas of the same type, passed to one recursive higher-order function, each
+keep their own behaviour.
 
 `applyN f n acc` applies `f` to `acc` `n` times. With `n` = 3:
 
@@ -10,12 +11,10 @@ module LssKeyedFanoutTest exposing (main)
 
 ## eco
 
-Exercises keyed specialization in lambda-set specialization
-(plans/lss-lambda-set-specialization.md). Without keying, the shared `applyN` specialization's set
-joins to all three lambdas (LSS_010 in design_docs/invariants.csv) and no call is upgraded. Keyed
-under budget, each lambda gets its own `applyN` specialization with a singleton set, and all three
-internal `f acc` sites fast-dispatch. With `mono.lss.maxSpecsPerGlobal` exhausted mid-global, later
-demands fall back to the widened key and the join. Output must be the same in every configuration.
+Lambda-set specialization can compile a separate copy of `applyN` for each lambda, so that `f acc`
+is a direct call in each copy. When the setting `mono.lss.maxSpecsPerGlobal` limits the number of
+copies, later lambdas share one. The output must be the same either way; the test itself checks
+only the configuration it is built with.
 
 -}
 
@@ -26,6 +25,8 @@ demands fall back to the widened key and the join. Output must be the same in ev
 import Html exposing (text)
 
 
+{-| Applies `f` to `acc` `n` times.
+-}
 applyN : (Int -> Int) -> Int -> Int -> Int
 applyN f n acc =
     if n <= 0 then

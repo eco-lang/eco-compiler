@@ -1,33 +1,38 @@
 module Builder.Eco.FEStats exposing
     ( Handle
     , PhaseName(..), ModuleStage(..)
-    , init, finalize, disabled
-    , withPhase, withPhaseLazy, withModuleStage
+    , init, finalize, disabled, isEnabled
+    , withPhase, withPhaseLazy, withModuleStage, recordDetails, countAskedFallback
     , prettyPrint
     )
 
-{-| `eco make --stats` reports where the front end spent its time, and this
-module collects and prints those figures.
+{-| The `--stats` flag of a build asks where the front end spent its time, and
+this module collects and prints those figures.
 
-Two kinds of measurement are kept. A _phase_ is one of six whole steps of the
-pipeline, from the dependency check to MLIR generation, and gets one wall-clock
-duration each. A _module stage_ is one of three per-module steps (crawl, check,
-build), and gets a histogram over the modules it ran for: how many
-samples fell in each duration bucket, their count, sum, minimum and maximum, and
-the five slowest modules. Each phase and module-stage measurement is wall-clock
-time between the start and the end of its task, so it includes any time the
-task spent waiting.
+Two kinds of measurement are kept. A _phase_ is one of the whole steps of the
+pipeline, from the dependency check to MLIR generation, and gets one duration.
+It can also have _detail lines_, the times of its own steps, which its caller
+measures and hands to `recordDetails`. A _module stage_ is one of three
+per-module steps (crawl, check, build), and gets a histogram over the modules it
+ran for: how many samples fell in each duration bucket, their count, sum,
+minimum and maximum, and the five slowest modules. One count is kept beside the
+times: how often a module compiled only against the whole interfaces of its
+imports, not against the parts it asks for (`countAskedFallback`). A phase or module stage is
+timed by the wall clock from the start of its task to its success, so the time
+includes any the task spent waiting, and a task that fails is not recorded.
 
-A `Handle` is either disabled, in which case every function here runs the given
-task unchanged and records nothing, or enabled, in which case the figures are
-kept in an `MVar` that each recording takes and puts back, so recordings made
-from concurrent threads do not overwrite one another. `prettyPrint` writes the
-report to stderr.
+A `Handle` says where the figures go. With a disabled one, tasks run untimed and
+nothing is recorded or printed. An enabled one keeps the figures in an `MVar`
+that each recording takes and puts back, so recordings made from concurrent
+threads do not overwrite one another.
+
+A run is timed from `init` to `finalize`, and `prettyPrint` then writes the
+report to stderr. The report also shows how much of that time no phase covers.
 
 @docs Handle
 @docs PhaseName, ModuleStage
-@docs init, finalize, disabled
-@docs withPhase, withPhaseLazy, withModuleStage
+@docs init, finalize, disabled, isEnabled
+@docs withPhase, withPhaseLazy, withModuleStage, recordDetails, countAskedFallback
 @docs prettyPrint
 
 -}
@@ -52,8 +57,7 @@ import Utils.Task.Extra as Task
 {-| Where the timing figures of one run go, if anywhere.
 
 `Disabled` records and prints nothing; the wrappers run their task without
-timing it.
-`Enabled` holds the figures recorded so far.
+timing it. `Enabled` holds the figures recorded so far.
 
 -}
 type Handle
@@ -68,14 +72,37 @@ disabled =
     Disabled
 
 
-{-| One of the six front-end phases that are each timed as a whole. A phase
-appears in the report under the label it is given here: dependency check,
-parse / check / build, monomorphization, inline + simplify, global optimization
-and MLIR codegen.
+{-| Tells whether the handle records figures, so that a caller can skip work that
+only a report needs.
+-}
+isEnabled : Handle -> Bool
+isEnabled handle =
+    case handle of
+        Disabled ->
+            False
+
+        Enabled _ ->
+            True
+
+
+{-| One of the front-end phases that are each timed as a whole. A phase can also
+carry detail lines, the times of its own steps (`recordDetails`).
+
+Each has a label in the report: `PhaseDeps` is the dependency check, `PhaseLocal`
+is parse / check / build, `PhaseLoad` is typed graph load, `PhaseIds` is id
+assignment, `PhasePreMono` is pre-mono passes, `PhaseMono` is monomorphization,
+`PhaseRepresentation` is representation, `PhaseInlineSimplify` is inline +
+simplify, `PhaseGlobalOpt` is global optimization, `PhaseCensus` is post-opt
+census and `PhaseMlir` is MLIR codegen.
+
 -}
 type PhaseName
     = PhaseDeps
     | PhaseLocal
+    | PhaseLoad
+    | PhaseIds
+    | PhasePreMono
+    | PhaseCensus
     | PhaseMono
     | PhaseRepresentation
     | PhaseInlineSimplify
@@ -84,10 +111,16 @@ type PhaseName
 
 
 {-| One of the three per-module steps, each of which gets its own per-module
-histogram. In `Builder.Build`, `Crawl` times finding and crawling a module's
-source file, `Check` times checking a module from its crawl status, and `Build`
-times compiling a module, which happens only for modules not reused from the
-cache.
+histogram.
+
+In `Builder.Build`, `Crawl` times finding a module and crawling its source file,
+if it has one, including the wait for the imports whose crawl it starts. `Check`
+times getting a module's result from its crawl status, including any wait for its
+imports' results and any compilation of the module. `Build` times that
+compilation alone, so a module reused from the cache has no sample in it. A file
+given to the build that lies outside the source directories is not timed by any
+of the three.
+
 -}
 type ModuleStage
     = Crawl
@@ -99,10 +132,11 @@ type ModuleStage
 -- ====== INTERNAL STATE ======
 
 
-{-| Everything an enabled handle has recorded: the run's start and end times, one
-duration per phase that has run, and one histogram per module stage that has
-had a sample. Times are milliseconds since the epoch. `phases` and `modules`
-are keyed by `phaseOrd` and `stageOrd`.
+{-| Everything an enabled handle has recorded: the run's start and end times, the
+start and end of each phase that has succeeded, one histogram per module stage
+that has had a sample, the detail lines given for a phase, each a label and a
+duration in milliseconds, and the count of `countAskedFallback`. `startMs` and `endMs` are milliseconds since the epoch.
+`phases` and `details` are keyed by `phaseOrd`, and `modules` by `stageOrd`.
 
 `endMs` equals `startMs` until `finalize` is called.
 
@@ -112,6 +146,8 @@ type alias State =
     , endMs : Int
     , phases : Dict Int PhaseStats
     , modules : Dict Int Histogram
+    , details : Dict Int (List ( String, Int ))
+    , askedFallbacks : Int
     }
 
 
@@ -224,6 +260,8 @@ init enabled =
                             , endMs = startMs
                             , phases = Dict.empty
                             , modules = Dict.empty
+                            , details = Dict.empty
+                            , askedFallbacks = 0
                             }
                     in
                     Utils.newMVar stateEncoder state
@@ -332,6 +370,35 @@ withPhaseLazy handle phase thunk =
                                             )
                                 )
                     )
+
+
+{-| Records the detail lines of `phase`: the times, in milliseconds, of the
+steps it is made of, in report order, replacing any earlier ones. Does
+nothing with a disabled handle.
+-}
+recordDetails : Handle -> PhaseName -> List ( String, Int ) -> Task Never ()
+recordDetails handle phase lines =
+    case handle of
+        Disabled ->
+            Task.succeed ()
+
+        Enabled mvar ->
+            modifyState mvar (\state -> { state | details = Dict.insert (phaseOrd phase) lines state.details })
+
+
+{-| Counts one module that did not compile against the parts of its imports'
+interfaces that it asks for, and did against the whole ones. That is a fault of
+`Compiler.Canonicalize.ImportUse` (CANON\_007), so the count is 0 in a correct
+compiler. The module itself is good. Does nothing with a disabled handle.
+-}
+countAskedFallback : Handle -> Task Never ()
+countAskedFallback handle =
+    case handle of
+        Disabled ->
+            Task.succeed ()
+
+        Enabled mvar ->
+            modifyState mvar (\state -> { state | askedFallbacks = state.askedFallbacks + 1 })
 
 
 {-| Records a phase as running from `startMs` to `endMs`, replacing any earlier
@@ -465,10 +532,15 @@ insertDescending (( _, ms ) as entry) list =
 -- ====== PRETTY-PRINT ======
 
 
-{-| Writes the report to stderr: each phase's duration, or `(not run)`, then a
-one-line summary of each module stage that has samples, the total from `init`
-to the last `finalize`, and then each stage's histogram in full with its
-slowest modules. Writes nothing with a disabled handle.
+{-| Writes the report to stderr, or nothing with a disabled handle.
+
+The report has a row for each phase, with its duration or `(not run)`, followed
+by the phase's detail lines. Then come a one-line summary of each module stage
+that has samples, the time no phase covers, and the total from `init` to the last
+`finalize`, which is 0 without a `finalize`. Then comes each of those stages'
+histogram in full with its slowest modules, and last the line
+`ASKED fallback=<n>` with the count of `countAskedFallback`, which scripts read.
+
 -}
 prettyPrint : Handle -> Task Never ()
 prettyPrint handle =
@@ -490,7 +562,10 @@ formatState state =
             max 0 (state.endMs - state.startMs)
 
         phaseLines =
-            List.map (formatPhaseRow state) allPhases
+            List.concatMap (\phase -> formatPhaseRow state phase :: formatDetailRows state phase) allPhases
+
+        phasesMs =
+            Dict.foldl (\_ ps acc -> acc + max 0 (ps.endMs - ps.startMs)) 0 state.phases
 
         moduleLines =
             List.concatMap (formatStageBlock state) allStages
@@ -505,11 +580,12 @@ formatState state =
          ]
             ++ phaseLines
             ++ moduleLines
-            ++ [ "  ---------------------------"
+            ++ [ "  " ++ padRight 22 "not in a phase" ++ formatMs (max 0 (totalMs - phasesMs))
+               , "  ---------------------------"
                , "  " ++ padRight 22 "Total (wall clock)" ++ formatMs totalMs
                ]
             ++ expandedLines
-            ++ [ "" ]
+            ++ [ "", "ASKED fallback=" ++ String.fromInt state.askedFallbacks, "" ]
         )
 
 
@@ -530,6 +606,19 @@ formatPhaseRow state phase =
                     formatMs (max 0 (ps.endMs - ps.startMs))
     in
     label ++ body
+
+
+{-| Returns the detail lines of `phase` (`recordDetails`), indented under its
+row, or nothing.
+-}
+formatDetailRows : State -> PhaseName -> List String
+formatDetailRows state phase =
+    case Dict.get (phaseOrd phase) state.details of
+        Nothing ->
+            []
+
+        Just lines ->
+            List.map (\( label, ms ) -> "      " ++ padRight 32 label ++ formatMs ms) lines
 
 
 {-| Returns the one-line summary of `stage`'s histogram, with the buckets as a
@@ -765,6 +854,18 @@ phaseLabel phase =
         PhaseLocal ->
             "parse / check / build"
 
+        PhaseLoad ->
+            "typed graph load"
+
+        PhaseIds ->
+            "id assignment"
+
+        PhasePreMono ->
+            "pre-mono passes"
+
+        PhaseCensus ->
+            "post-opt census"
+
         PhaseMono ->
             "monomorphization"
 
@@ -796,7 +897,8 @@ stageLabel stage =
             "build"
 
 
-{-| Returns the key `phase` is stored under, which is also its place in the report.
+{-| Returns the key `phase` is stored under. Its place in the report is its
+place in `allPhases`.
 -}
 phaseOrd : PhaseName -> Int
 phaseOrd phase =
@@ -822,6 +924,18 @@ phaseOrd phase =
         PhaseMlir ->
             6
 
+        PhaseLoad ->
+            7
+
+        PhaseIds ->
+            8
+
+        PhasePreMono ->
+            9
+
+        PhaseCensus ->
+            10
+
 
 {-| Returns the key `stage` is stored under.
 -}
@@ -842,7 +956,7 @@ stageOrd stage =
 -}
 allPhases : List PhaseName
 allPhases =
-    [ PhaseDeps, PhaseLocal, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseMlir ]
+    [ PhaseDeps, PhaseLocal, PhaseLoad, PhaseIds, PhasePreMono, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseCensus, PhaseMlir ]
 
 
 {-| Every module stage, in report order.
@@ -869,7 +983,7 @@ modifyState mvar f =
 -- ====== ENCODERS / DECODERS ======
 
 
-{-| Produces the encoder that writes `s` into the MVar.
+{-| Produces the encoder for `s` that the MVar functions of `Utils.Main` take.
 -}
 stateEncoder : State -> Bytes.Encode.Encoder
 stateEncoder s =
@@ -878,6 +992,8 @@ stateEncoder s =
         , BE.int s.endMs
         , BE.stdDict BE.int phaseStatsEncoder s.phases
         , BE.stdDict BE.int histogramEncoder s.modules
+        , BE.stdDict BE.int (BE.list (BE.jsonPair BE.string BE.int)) s.details
+        , BE.int s.askedFallbacks
         ]
 
 
@@ -889,6 +1005,8 @@ stateDecoder =
         |> bdApply BD.int
         |> bdApply (BD.stdDict BD.int phaseStatsDecoder)
         |> bdApply (BD.stdDict BD.int histogramDecoder)
+        |> bdApply (BD.stdDict BD.int (BD.list (BD.jsonPair BD.string BD.int)))
+        |> bdApply BD.int
 
 
 {-| Produces a decoder that applies the function `df` decodes to the value `da`

@@ -6,38 +6,38 @@ module Compiler.Nitpick.PatternMatches exposing
     )
 
 {-| A pattern match that misses a value would fail at run time, and a branch
-that can never be reached is almost always a mistake, so every pattern match in
-a canonical module is checked for both before it is compiled.
+that can never be reached is almost always a mistake, so this module looks for
+both faults in the pattern matches of a canonical module.
 
 `check` looks at three kinds of match: a function or lambda argument, the
 pattern of a `let` destructuring, and the branches of a `case`. A match that
 misses cases is reported as an `Incomplete` error, whose `Context` says which
 kind of match it was; a `Redundant` error does not say.
 
-The method is Luc Maranget's, from "Warnings for Pattern Matching". The patterns
-of one match are rows of a matrix, and each canonical pattern is first
-simplified to a `Pattern`, which keeps only what decides whether a value
+The patterns of one match are rows of a matrix, and each canonical pattern is
+first simplified to a `Pattern`, which keeps only what decides whether a value
 matches. Unit, tuples and lists become constructors of built-in unions, and
 `Bool` a constructor of its own union, so that every pattern is a wildcard, a
 literal or a constructor.
 
 Two questions are then asked of the matrix. A row is _useful_ when it matches
-some value that no earlier row matches; a row that is not useful is redundant.
-The match is _exhaustive_ when no value escapes every row; when it is not, the
-check produces example patterns of the values that escape. Both questions are
-answered by _specialising_ the matrix: keeping the rows that can match a given
-constructor, literal or wildcard in the first column, and replacing that column
-by what remains to be matched.
+some value that no earlier row matches, taking unequal `Literal`s to match
+different values; a row that is not useful is redundant. The match is
+_exhaustive_ when no value escapes every row; when it is not, the check produces
+example patterns of values that escape. Both questions are answered by
+_specialising_ the matrix: keeping the rows that can match a given constructor,
+literal or wildcard in the first column, and replacing that column by what
+remains to be matched.
 
 Redundancy is checked first. The first redundant branch of a match is the only
 error reported for it, and that match is not then checked for missing cases.
 
-A literal never covers its type, since `Int`, `Char` and `String` have no finite
-list of values, so a match on literals is exhaustive only with a wildcard.
+The check never takes literals to cover a type, however many there are, so a
+match on literals is exhaustive only with a wildcard.
 
-The functions that specialise rows crash on a row where a literal meets a
-constructor in the same column. They rely on the module having been type
-checked, which makes that impossible.
+The module must be type correct. Specialising by a constructor crashes on a row
+that has a literal in that column, and specialising by a literal crashes on a
+row that has a constructor there. Type checking rules both out.
 
 @docs Pattern, Literal
 @docs Error, Context
@@ -91,7 +91,9 @@ type Pattern
 
 {-| A literal value a pattern can match exactly.
 
-`Chr` carries the character as the `String` the canonical pattern holds.
+Each constructor carries the value as the canonical pattern holds it. For `Chr`
+and `Str` that is the literal's escaped text, so one character written in two
+ways, as `'A'` and `'\u{0041}'`, makes two different literals.
 
 -}
 type Literal
@@ -278,12 +280,14 @@ nilName =
 
 {-| A fault in one pattern match.
 
-`Incomplete` carries the region of the match, the kind of match, and one example
-pattern for each group of values that no pattern matches. The region is that of
-the whole `case` expression, or of the argument or destructuring pattern.
+`Incomplete` carries the region of the match, the kind of match, and example
+patterns, each matching some value that no pattern of the match covers. The
+examples need not account for all such values: a match on `Just 1` alone gives
+`Nothing` as its one example. The region is that of the whole `case` expression,
+or of the argument or destructuring pattern.
 
 `Redundant` carries the region of the whole match, the region of the first
-pattern that can never match, and that pattern's position among the match's
+pattern found to be redundant, and that pattern's position among the match's
 patterns, counting from 1.
 
 -}
@@ -312,14 +316,14 @@ type Context
 {-| Checks every pattern match in a module's declarations, and returns every
 `Error` found.
 
-For each match, the first branch that can never be reached is reported as
+For each match, the first branch found to be unreachable is reported as
 `Redundant`, and the match is then not checked for missing cases. A match with
 no redundant branch that misses some values is reported as `Incomplete`, with
 example patterns of what it misses. Matches on literals are exhaustive only with
 a wildcard or variable, since a literal never covers its type.
 
-The module must already be type checked: a pattern that mixes literals and
-constructors in one position crashes the check.
+The module must be type correct: a match that mixes literals and constructors in
+one position can crash the check.
 
 -}
 check : Can.Module -> Result (NE.Nonempty Error) ()
@@ -336,7 +340,10 @@ check (Can.Module canData) =
 -- ====== CHECK DECLS ======
 
 
-{-| Returns `errors` with the errors of every definition in `decls` added.
+{-| Adds to `errors` the errors of every definition in `decls`, and those that
+`cont` adds. `cont` holds the checks of declarations already walked past. It is
+applied to `errors` when the end of `decls` is reached, which lets a run of
+`Declare`s be walked by tail calls.
 -}
 checkDecls : Can.Decls -> List Error -> (List Error -> List Error) -> List Error
 checkDecls decls errors cont =
@@ -555,14 +562,16 @@ checkPatterns region context patterns errors =
 -- ====== EXHAUSTIVE PATTERNS ======
 
 
-{-| Returns example rows of `n` patterns that together cover the values no row of
-`matrix` matches, or `[]` when the matrix is exhaustive. Every row of `matrix`
-has `n` patterns.
+{-| Returns example rows of `n` patterns for values no row of `matrix` matches, or
+`[]` when the matrix is exhaustive. Every row of `matrix` has `n` patterns.
 
-When no row starts with a constructor, or not every constructor of the union
-appears in the first column, only the rows starting with `Anything` can cover
-what is left. Otherwise the matrix is specialised by each constructor in turn,
-and the missing rows found are rebuilt into that constructor.
+When no row starts with a constructor, only the rows starting with `Anything`
+can cover the type, and the examples start with `Anything`. When some
+constructors of the union are missing from the first column, only the rows
+starting with `Anything` can cover those. If they do not, the examples start
+with each missing constructor, and values under the constructors that are
+present get no example. When none is missing, the matrix is specialised by each
+constructor in turn, and the examples found are rebuilt into that constructor.
 
 -}
 isExhaustive : List (List Pattern) -> Int -> List (List Pattern)
@@ -612,7 +621,8 @@ isExhaustive matrix n =
                         List.concatMap isAltExhaustive altsData.alts
 
 
-{-| Returns a pattern for a constructor of `union` that is not a key of `ctors`, with `Anything` for each argument.
+{-| Returns a pattern for a constructor of `union`, with `Anything` for each
+argument, or `Nothing` when the constructor's name is a key of `ctors`.
 -}
 isMissing : Can.Union -> Dict Name.Name a -> Can.Ctor -> Maybe Pattern
 isMissing union ctors (Can.Ctor c) =
@@ -670,7 +680,8 @@ toSimplifiedUsefulRows overallRegion checkedRows uncheckedPatterns =
                 Err (Redundant overallRegion region (List.length checkedRows + 1))
 
 
-{-| Returns whether `vector` matches some value that no row of `matrix` matches.
+{-| Returns whether `vector` matches some value that no row of `matrix` matches,
+taking unequal `Literal`s to match different values.
 -}
 isUseful : List (List Pattern) -> List Pattern -> Bool
 isUseful matrix vector =
@@ -695,7 +706,7 @@ isUseful matrix vector =
                         Anything ->
                             case isComplete matrix of
                                 No ->
-                                    -- Some constructor is missing, so only rows starting with
+                                    -- Not every constructor is named, so only rows starting with
                                     -- Anything can cover what this Anything adds; the vector is
                                     -- useful unless those rows cover the rest of it.
                                     isUseful (List.filterMap specializeRowByAnything matrix) patterns

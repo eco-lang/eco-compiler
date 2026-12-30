@@ -10,33 +10,33 @@ The subject is the _typed local graph_, the `TOpt.LocalGraph` that
 from global to node, in which the nodes for its definitions hold
 `Compiler.IR.Typed.Optimized` expressions. Every such expression carries its
 type in its `Meta`, as a `Can.Type` rather than a `Maybe`, so a type cannot be
-missing; what can go wrong is its shape. The monomorphizer turns a named type
+missing; what can go wrong is its shape. The monomorphizer can turn a named type
 applied to the wrong number of arguments into a wrong layout rather than an
-error, so a malformed type would otherwise travel on unnoticed.
+error (a `List` with no argument becomes a list of `()`), so a malformed type
+could otherwise travel on unnoticed.
 
 `expectAllExprsHaveTypes` runs the program to typed optimization and walks
-every expression of every definition, port and recursive group (functions and
+every expression of every definition and recursive group (functions and
 values), including the branches a `case` holds inline in its decision tree and
 those it jumps to. For each expression it checks `TOpt.typeOf`, and it also
 checks the parameter types of functions and tail-recursive definitions, the
 declared type of each `let` definition, and the type a `Destruct` stores. A
 named type is known when it is declared by one of the modules in
-`Compiler.Elm.Interface.Basic.testIfaces` or by the program's own module, or
-is one of the types the compiler itself builds that no test interface
-declares: the built-in `List`; elm/json's `Json.Decode.Decoder`, which the
-typed optimizer builds port decoders with but the test interface of
-`Json.Decode` leaves out; and the types of a GLSL shader, which type checking
-builds from elm-explorations/webgl and linear-algebra whatever the program
-imports (`Compiler.Type.Constrain.Typed.Expression`, `Compiler.Type.Type`):
+`Compiler.Elm.Interface.Basic.testIfaces` or by the program's own module, or is
+one of a few types entered by hand: the built-in `List`; elm/json's
+`Json.Decode.Decoder`, which the test interface of `Json.Decode` leaves out;
+and the types of a GLSL shader, which type checking builds from
+elm-explorations/webgl and linear-algebra whatever the program imports
+(`Compiler.Type.Constrain.Typed.Expression`, `Compiler.Type.Type`):
 `WebGL.Shader` (three arguments) and `Vec2`, `Vec3`, `Vec4`, `Mat4` and
 `Texture` (none). Its expected argument count is the number of variables of
-that declaration. An alias's expected argument count comes from the same
-places.
+that declaration. An alias is known, and its expected argument count found, in
+the same way, with no alias entered by hand.
 
 Among what is not checked: that a type variable is bound by an enclosing
 annotation, the alias body an alias carries against its declaration, and the
-nodes that hold no expression (constructors, enums, boxes, links, kernels and
-effect managers).
+nodes that hold no expression, such as those of ports, constructors and effect
+managers.
 
 -}
 
@@ -58,7 +58,7 @@ import TestLogic.TestPipeline as Pipeline
 {-| Runs `srcModule` to typed optimization and passes when every type the walk
 reaches is well formed, as the module docstring describes. Fails with
 `TestLogic.TestPipeline.runToTypedOpt`'s message when it returns `Err`, and
-otherwise with one line per malformed type. The program must define
+otherwise with one line for each distinct problem. The program must define
 `testValue`, as `TestLogic.TestPipeline` describes.
 -}
 expectAllExprsHaveTypes : Src.Module -> Expect.Expectation
@@ -98,9 +98,8 @@ type alias Arities =
 
 
 {-| Returns the arities of `List`, of `Json.Decode.Decoder`, of the shader
-types, and of the custom
-types and aliases declared by the interfaces in `Basic.testIfaces` and by the
-program's own canonical module.
+types, and of the custom types and aliases declared by the interfaces in
+`Basic.testIfaces` and by the program's own canonical module.
 -}
 knownArities : Can.Module -> Arities
 knownArities (Can.Module moduleData) =
@@ -206,11 +205,10 @@ typeKey (ModuleName.Canonical ( author, project ) moduleName) name =
 -- ============================================================================
 
 
-{-| Returns a problem, prefixed with `context`, for every named type in
-`tipe` that is unknown or applied to the wrong number of arguments, and for
-every alias applied to the wrong number of arguments. It looks into function
-arguments and results, type arguments, record fields, tuple elements, alias
-arguments and alias bodies.
+{-| Returns a problem, prefixed with `context`, for every named type or alias
+in `tipe` that is unknown or applied to the wrong number of arguments. It looks
+into function arguments and results, type arguments, record fields, tuple
+elements, alias arguments and alias bodies.
 -}
 typeIssues : Arities -> String -> Can.Type Name -> List String
 typeIssues arities context tipe =
@@ -320,9 +318,9 @@ globalToString (TOpt.Global home name) =
             moduleName ++ "." ++ name
 
 
-{-| Returns the problems in one node: in the body of a `Define`,
-`TrackedDefine`, `PortIncoming` or `PortOutgoing` node, or in the values and
-definitions of a `Cycle`. Every other kind of node gives none.
+{-| Returns the problems in one node: in the body of a `Define` or
+`TrackedDefine` node, or in the values and definitions of a `Cycle`. Every other
+kind of node gives none.
 -}
 nodeIssues : Arities -> String -> TOpt.Node Name -> List String
 nodeIssues arities context node =
@@ -383,7 +381,7 @@ exprIssues arities context expr =
                     List.concatMap (\( c, t ) -> exprIssues arities context c ++ exprIssues arities context t) branches
                         ++ exprIssues arities context final
 
-                TOpt.Let def body _ ->
+                TOpt.Let _ def body _ ->
                     defIssues arities context def
                         ++ exprIssues arities context body
 

@@ -1,0 +1,14 @@
+--- a/src/ProbeB.elm
++++ b/src/ProbeB.elm
+@@ -153,8 +153,10 @@
+ 
+         back = (Dynamic.to (Dynamic.from v) == Ok v)
+ 
++        nt = { newfld2 = n, newtag2 = "t" }
++
+     in
+-    "ProbeB.fb5:" ++ Debug.toString v ++ Debug.toString xs ++ (if back then "+" else "-")
++    "ProbeB.fb5:" ++ Debug.toString v ++ Debug.toString xs ++ (if back then "+" else "-") ++ Debug.toString nt
+ 
+ 
+ fb6 : Int -> String

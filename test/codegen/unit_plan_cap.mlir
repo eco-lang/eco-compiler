@@ -1,13 +1,16 @@
 // RUN: env ECO_JIT_UNIT_MAX_OPS=0 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=ONE
 // RUN: env ECO_JIT_UNIT_MAX_OPS=1 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=ONE
 // RUN: env ECO_JIT_UNIT_MAX_OPS=10 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=SMALL
-// RUN: %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=DEFAULT
+// RUN: %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=ONE
+// RUN: env ECO_JIT_UNIT_MAX_OPS=1024 %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=BIG
 // RUN: not env ECO_JIT_UNIT_MAX_OPS=x %ecoc %s -emit=unit-plan 2>&1 | %FileCheck %s --check-prefix=BAD
 //
 // The unit size cap (plans/eco-run-jit-05-lazy-engine.md, Design 3 and 13, CGEN_106).
-// ECO_JIT_UNIT_MAX_OPS=0, and 1, put every function in a unit of its own. A cap smaller than the
+// Without ECO_JIT_UNIT_MAX_OPS, and with 0 and 1, every function is a unit of its own, so that no
+// edit moves a function from one unit to another (plans/spooky-relation-cures.md step 23): @f and @g
+// have one caller each now, and another module can give them a second. A cap smaller than the
 // head keeps the head alone (main has 12 ops, more than 10), while its callees, each within the cap,
-// still form units of their own and may take their own certain callees. The default cap keeps the
+// still form units of their own and may take their own certain callees. A cap of 1024 keeps the
 // certain callees with main. A value that is not a number fails, naming the variable.
 //
 // ONE: unit 0 ops {{[0-9]+}}: eco_main
@@ -19,8 +22,8 @@
 // SMALL-NEXT: unit 1 ops {{[0-9]+}}: f g
 // SMALL-NEXT: units: 2
 //
-// DEFAULT: unit 0 ops {{[0-9]+}}: eco_main f g
-// DEFAULT-NEXT: units: 1
+// BIG: unit 0 ops {{[0-9]+}}: eco_main f g
+// BIG-NEXT: units: 1
 //
 // BAD: ECO_JIT_UNIT_MAX_OPS must be a decimal number
 

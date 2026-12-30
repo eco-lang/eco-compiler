@@ -1,20 +1,18 @@
 module Compiler.Monomorphize.Solver.LssFlowEdgeLossTest exposing (suite)
 
 {-| Checks that when a curried function is passed by bare reference to a
-higher-order function, lambda-set specialization leaves known members on the
-inner arrow of its type where it is consumed, and no set variable there where
-it is defined.
+higher-order function, lambda-set specialization leaves the same known members
+on the inner arrow of its type where it is defined and where it is consumed.
 
 Lambda-set specialization annotates each arrow of a monomorphized function
 type with what is known about which functions a value on that arrow can be.
 An `LSet` lists those functions, its members; an `LVar` is a set variable,
-which names no members. A call through an arrow that names no members cannot
-be turned into a direct call. The arrow this test is about is an inner one:
-the type of what a two-stage function returns once it has its first argument.
-Without this test, such an inner arrow could be left as a variable with
-nothing failing.
+which names no members. An arrow that names no members gives the solver engine
+no function to call directly, yet the program still computes the right result.
+The arrow these tests are about is an inner one: the type of what a two-stage
+function returns once it has its first argument.
 
-The first fixture is the module `fixtureRef`:
+The first fixture, `fixtureRef`, is:
 
     mkAdder =
         \a -> \b -> a + b
@@ -40,10 +38,9 @@ What the tests establish, for each fixture:
   - The producer (`mkAdder`, or `mkAdderC` after its one parameter) has
     exactly one row, and the two arrows of the function it hands over carry
     non-empty `LSet`s.
-  - There is at least one `useStep` row, and every one carries exactly those
-    two annotations on the arrow of its function parameter and on the arrow
-    of that parameter's result, so the consumer and the producer were healed
-    consistently.
+  - At least one `useStep` row has a first parameter that is a function
+    returning a function, and every such row carries exactly those two
+    annotations on the arrow of that parameter and on the arrow of its result.
 
 Among what is not tested: which of the solver's passes fills the inner
 arrows, and which members they hold.
@@ -88,8 +85,8 @@ suite =
 
 
 {-| Compiles `fixture` and passes when the producer `producer` has exactly one
-registry row and every `useStep` row (at least one) carries on its function
-parameter's two arrows the same two annotations, both non-empty `LSet`s, as
+registry row and every row `useStepAnnos` reads (at least one) carries on its
+function parameter's two arrows the same two annotations, both non-empty `LSet`s, as
 the producer's row carries on the two arrows of the function it hands over:
 its own type's arrows after dropping `skip` leading ones, the parameters
 applied before the function is passed.
@@ -155,7 +152,7 @@ useStepDef =
     }
 
 
-{-| The module the test compiles, in which `useStep` is given the value
+{-| The module in which `useStep` is given the value
 `mkAdder = \a -> \b -> a + b` by bare reference: `testValue` is
 `useStep mkAdder 5`.
 -}

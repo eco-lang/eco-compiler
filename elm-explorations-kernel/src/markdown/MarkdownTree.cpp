@@ -1,21 +1,19 @@
 //===- MarkdownTree.cpp - Markdown to a plain C++ node tree (md4c) ----------===//
 //
-// md4c reports a document as nested enter/leave callbacks for blocks and spans, and text callbacks for
-// their contents. `Builder` keeps an explicit stack of open frames, one per open block or span; leaving a
-// block pops its frame, finishes the element (merging adjacent texts, applying smartypants) and appends it to
-// the frame below, followed by the newline text marked writes after that block. The table of
-// plans/eco-0.3.0-elm-explorations-07-markdown-kernel.md (M2) is the specification, and
-// eco.kernel.explorations.markdown.Markdown (the JVM twin, over commonmark-java) implements the same one.
+// md4c reports a document through callbacks: one when a block or span opens, one when it closes, and one for each
+// piece of text inside. `Builder` keeps a stack with a frame for each block or span that is open. When one closes,
+// its frame is popped. Usually its element is then finished (adjacent texts are merged and smartypants is applied)
+// and added to the frame below. A block is usually followed there by the newline that marked writes after it.
 //
-// md4c is called with MD_FLAG_STRIKETHROUGH under `githubFlavored` and MD_FLAG_TABLES under its `tables`,
-// and nothing else: no permissive autolinks (M4), raw HTML recognised (never MD_FLAG_NOHTML), so that it
-// recognises what commonmark-java recognises; raw HTML is printed as escaped text.
+// md4c is given plain CommonMark, plus strikethrough and tables if the options ask for them. It is never told to
+// link bare URLs or to ignore HTML, so that it recognises what commonmark-java recognises in the JVM twin. The
+// HTML it reports is kept as text.
 //
 //===----------------------------------------------------------------------===//
 
 #include "markdown/MarkdownTree.hpp"
 
-// entity.h declares entity_lookup without extern "C" (md4c.h has its own guard).
+// entity.h has no extern "C" of its own; md4c.h does.
 extern "C" {
 #include "entity.h"
 }
@@ -32,7 +30,7 @@ namespace {
 // UTF-8 helpers
 // ---------------------------------------------------------------------------------------------------
 
-/// Appends the UTF-8 form of `cp` to `out`.
+/// Appends the UTF-8 form of `cp`, which must be at most 0x10FFFF, to `out`.
 void putUtf8(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
         out += static_cast<char>(cp);
@@ -51,10 +49,11 @@ void putUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-constexpr const char* kReplacement = "\xEF\xBF\xBD"; // U+FFFD
+/// U+FFFD, the replacement character, in UTF-8.
+constexpr const char* kReplacement = "\xEF\xBF\xBD";
 
-/// The code point that ends just before byte `i` of `s` (i > 0), decoded leniently: a malformed
-/// sequence gives its last byte.
+/// Returns the code point that ends just before byte `i` of `s`; `i` must be greater than 0. If the bytes there do
+/// not have the form of a UTF-8 sequence, returns the last byte. Overlong forms and surrogates are not rejected.
 uint32_t prevCodePoint(std::string_view s, size_t i) {
     size_t j = i - 1;
     unsigned char last = static_cast<unsigned char>(s[j]);
@@ -72,13 +71,13 @@ uint32_t prevCodePoint(std::string_view s, size_t i) {
     return cp;
 }
 
-/// JavaScript's `\s`.
+/// Returns whether `\s` in a JavaScript regular expression matches `c`.
 bool isJsSpace(uint32_t c) {
     return c == ' ' || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
            c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
 }
 
-/// Replaces every non-overlapping `from` (left to right) by `to`.
+/// Returns `s` with each `from`, found from left to right without overlap, replaced by `to`. `from` must not be empty.
 std::string replaceAll(std::string_view s, std::string_view from, std::string_view to) {
     std::string out;
     out.reserve(s.size());
@@ -94,8 +93,8 @@ std::string replaceAll(std::string_view s, std::string_view from, std::string_vi
     return out;
 }
 
-/// Replaces each `q` that is opening (at the start, or after a code point `opens` accepts, both judged on
-/// `s` as given) by `to`.
+/// Returns `s` with each opening quote `q` replaced by `to`. A `q` is opening at the start of `s`, or when `opens`,
+/// called with the code point before it in `s`, returns true.
 template <class Opens>
 std::string replaceOpening(std::string_view s, char q, std::string_view to, Opens opens) {
     std::string out;
@@ -114,6 +113,7 @@ std::string replaceOpening(std::string_view s, char q, std::string_view to, Open
 // Tree helpers
 // ---------------------------------------------------------------------------------------------------
 
+/// Returns an element with no attributes and no children.
 MdNode element(std::string tag) {
     MdNode n;
     n.kind = MdNode::Element;
@@ -121,6 +121,7 @@ MdNode element(std::string tag) {
     return n;
 }
 
+/// Returns a text. `plain` says whether smartypants applies to it.
 MdNode textNode(std::string s, bool plain) {
     MdNode n;
     n.kind = MdNode::Text;
@@ -129,7 +130,7 @@ MdNode textNode(std::string s, bool plain) {
     return n;
 }
 
-/// `s` with every NUL replaced by U+FFFD.
+/// Returns `s` with every NUL replaced by U+FFFD.
 std::string withoutNul(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -140,9 +141,11 @@ std::string withoutNul(std::string_view s) {
     return out;
 }
 
-/// Removes the spaces and tabs at the end of `n`'s trailing texts (md4c's rule at a line's end, which
-/// commonmark-java applies to spaces only): before a line break, and at the end of a paragraph, heading or
-/// table cell.
+/// Removes the spaces and tabs at the end of `n`'s contents, along with any text this leaves empty. It stops at the
+/// first other character or element.
+///
+/// Among other places, this is done before a line break and at the end of a paragraph. The JVM twin strips the same
+/// characters, because commonmark-java itself can leave tabs before a line break.
 void stripTrailingBlanks(MdNode& n) {
     while (!n.kids.empty() && n.kids.back().kind == MdNode::Text) {
         std::string& t = n.kids.back().text;
@@ -152,12 +155,13 @@ void stripTrailingBlanks(MdNode& n) {
     }
 }
 
+/// Adds `s` to `parent` as a new text, or does nothing if `s` is empty.
 void addText(MdNode& parent, std::string s, bool plain) {
     if (s.empty()) return;
     parent.kids.push_back(textNode(std::move(s), plain));
 }
 
-/// Appends `s` to `parent`'s children, to its last child when that is a text.
+/// Adds `s` at the end of `parent`, joining it to the last child if that is a text.
 void appendTextMerged(MdNode& parent, const std::string& s) {
     if (s.empty()) return;
     if (!parent.kids.empty() && parent.kids.back().kind == MdNode::Text) {
@@ -167,7 +171,7 @@ void appendTextMerged(MdNode& parent, const std::string& s) {
     }
 }
 
-/// The texts of `n`'s subtree, concatenated in document order (iterative).
+/// Returns the texts under `n`, joined in document order. An explicit stack keeps deep nesting off the C++ stack.
 std::string collectText(const MdNode& n) {
     std::string out;
     std::vector<std::pair<const MdNode*, size_t>> stack{{&n, 0}};
@@ -188,7 +192,8 @@ std::string collectText(const MdNode& n) {
     return out;
 }
 
-/// Decodes one md4c entity (`&name;`, `&#123;` or `&#x7B;`) to UTF-8; an unknown name stays as written.
+/// Returns the characters that `e` stands for. `e` must be a whole entity as md4c reports it: `&name;`, `&#123;` or
+/// `&#x7B;`. An unknown name is returned as written, and a number that is 0, a surrogate or too large gives U+FFFD.
 std::string decodeEntity(std::string_view e) {
     std::string out;
     if (e.size() >= 3 && e[1] == '#') {
@@ -216,7 +221,8 @@ std::string decodeEntity(std::string_view e) {
     return out;
 }
 
-/// The text of an md4c attribute (href, title, src, the code block's lang), entities decoded.
+/// Returns the text of an md4c attribute, such as a link's address or title, with its entities decoded. An attribute
+/// that is not set gives an empty string.
 std::string attrText(const MD_ATTRIBUTE& a) {
     std::string out;
     if (a.size == 0 || a.substr_offsets == nullptr) return out;
@@ -235,38 +241,48 @@ std::string attrText(const MD_ATTRIBUTE& a) {
 // The builder
 // ---------------------------------------------------------------------------------------------------
 
+/// How the contents of an open block or span are treated.
 enum class FrameKind {
-    Doc,        // the document
-    Container,  // blockquote, ul, ol, li: blocks inside, trailing newlines of HTML paragraphs decided here
-    Block,      // p, h1-h6, hr, table and its parts
-    Code,       // a code block: the text is collected raw
-    Html,       // an HTML block: the text is collected raw
-    Span,       // em, strong, code, del
-    Link,       // a
-    Image,      // img: the children become the alt text
-    Splice,     // a construct no flag enables: its children go to its parent
+    Doc,        ///< The whole document.
+    Container,  ///< A block quote, list or list item, which can hold other blocks.
+    Block,      ///< A paragraph, heading, thematic break, table or part of a table.
+    Code,       ///< A code block. Its text is collected in `Frame::raw`.
+    Html,       ///< An HTML block. Its text is collected in `Frame::raw`.
+    Span,       ///< Emphasis, strong emphasis, a code span or strikethrough.
+    Link,
+    Image,      ///< The texts inside become the `alt` attribute.
+    Splice,     ///< A construct of an md4c extension that is not turned on. Its children go to its parent.
 };
 
+/// A block or span that md4c has opened and not yet closed.
 struct Frame {
     FrameKind kind;
-    MdNode node;
-    std::string raw;   // Code, Html: the collected text
-    std::string lang;  // Code: the first word of the info string
-    bool fenced = false;
-    bool drop = false; // Link: dropped by `sanitize`
-    std::string src, title; // Image
+    MdNode node;       ///< The element so far. Not used for Code and Html.
+    std::string raw;   ///< Code and Html: the text so far.
+    std::string lang;  ///< Code: the first word after the opening fence. Empty if there is none.
+    bool fenced = false; ///< Code: opened by a fence and not by indentation.
+    bool drop = false; ///< Link: left out, with its text, because of `sanitize`.
+    std::string src, title; ///< Image: its attributes, kept until `alt` is known.
 };
 
+/// The conversion of one document, driven by md4c's callbacks.
+///
+/// It refers to the options and the markdown it was made with, and must not outlive them. The frame at the top of
+/// `stack` is the innermost open block or span, and receives what is reported next.
 struct Builder {
-    const MdOptions& opt;
-    std::string_view input;
+    const MdOptions& opt;     ///< The caller's options.
+    std::string_view input;   ///< The markdown being parsed.
     std::vector<Frame> stack;
-    MdNode root;
+    MdNode root;              ///< The finished document. Empty until md4c closes the document.
 
+    /// Creates a builder for the markdown `in`. `o` and the characters `in` refers to must outlive the builder.
     Builder(const MdOptions& o, std::string_view in) : opt(o), input(in) {}
 
+    /// Returns the element of the innermost open frame. There must be one. The reference is valid until a frame is
+    /// pushed or popped.
     MdNode& top() { return stack.back().node; }
 
+    /// Opens a frame of kind `k` that builds `n`.
     void push(FrameKind k, MdNode n) {
         Frame f;
         f.kind = k;
@@ -274,16 +290,18 @@ struct Builder {
         stack.push_back(std::move(f));
     }
 
+    /// Closes the innermost open frame and returns it. There must be one.
     Frame pop() {
         Frame f = std::move(stack.back());
         stack.pop_back();
         return f;
     }
 
+    /// Returns `run` after smartypants if the options ask for it, and unchanged otherwise.
     std::string smarty(const std::string& run) const { return opt.smartypants ? smartypants(run) : run; }
 
-    /// Merges each sequence of adjacent texts of `n`'s children into one, applying smartypants to each run
-    /// of plain texts inside it, and drops empty texts.
+    /// Merges the adjacent texts among `n`'s children and drops the empty ones. Smartypants is applied first, to each
+    /// run of plain texts as a whole, so a sequence such as `--` is found even if md4c reported it in pieces.
     void finish(MdNode& n) const {
         std::vector<MdNode> out;
         out.reserve(n.kids.size());
@@ -310,9 +328,9 @@ struct Builder {
         n.kids = std::move(out);
     }
 
-    /// `finish`, then the trailing newlines of each paragraph made from an HTML block: `\n\n` when another
-    /// element follows it in the container (marked keeps the blank line that ends the block); else, at the
-    /// document's end, `\n` when the input ends with a newline; else none.
+    /// Does what `finish` does, then adds the trailing newlines of each paragraph in `n` that was made from an HTML
+    /// block. It gets two if another element follows it in `n`. If none follows, it gets one if `n` is the document
+    /// (`isDoc`) and the input ends with a newline, and otherwise none.
     void finishContainer(MdNode& n, bool isDoc) const {
         finish(n);
         for (size_t k = 0; k < n.kids.size(); ++k) {
@@ -331,7 +349,8 @@ struct Builder {
         }
     }
 
-    /// Appends `n` to the frame below, then `nl` (marked's newline after the block) when not empty.
+    /// Adds `n` to the innermost open frame, then the text `nl`, the newline marked writes after the element. `nl` may
+    /// be null or empty for none.
     void emit(MdNode n, const char* nl) {
         MdNode& parent = top();
         parent.kids.push_back(std::move(n));
@@ -340,9 +359,11 @@ struct Builder {
 
     // ---- blocks --------------------------------------------------------------------------------------
 
+    /// Opens a frame for a block. `detail` must point to the md4c structure for `type`, where `type` has one that is
+    /// read here. An ordered list's start number is not kept, as in marked.
     void enterBlock(MD_BLOCKTYPE type, void* detail) {
-        // In a tight list item md4c reports no paragraph: the item's inline text ends where its next block
-        // starts, and loses its trailing blanks there as a paragraph would.
+        // md4c reports no paragraph in a tight list item, so the item's text ends where its next block starts, and has
+        // to lose its trailing blanks here as a paragraph would.
         if (!stack.empty() && stack.back().kind == FrameKind::Container) stripTrailingBlanks(top());
         switch (type) {
             case MD_BLOCK_DOC: push(FrameKind::Doc, element("")); break;
@@ -385,12 +406,15 @@ struct Builder {
         }
     }
 
+    /// Opens a frame for an element `tag` whose contents start with a newline, as marked writes them.
     void openWithNewline(FrameKind k, const char* tag) {
         MdNode n = element(tag);
         n.kids.push_back(textNode("\n", false));
         push(k, std::move(n));
     }
 
+    /// Closes the innermost frame, which must be the block `type`, and adds the result to the frame below. Closing the
+    /// document sets `root` instead.
     void leaveBlock(MD_BLOCKTYPE type) {
         Frame f = pop();
         MdNode& n = f.node;
@@ -446,12 +470,14 @@ struct Builder {
         }
     }
 
+    /// Moves `n`'s children to the innermost open frame.
     void splice(MdNode& n) {
         for (MdNode& k : n.kids) top().kids.push_back(std::move(k));
     }
 
-    /// `pre [code [class = "lang-" ++ lang] [text]]`, then `\n` when there is a lang: marked's two shapes. The
-    /// text is the code with one final newline (CommonMark's literal already ends with one unless empty).
+    /// Adds the code block `f` as a `code` element inside a `pre`. If a language is named after the opening
+    /// fence, the `code` has the class `lang-<language>` and a newline follows the `pre`; otherwise there is neither,
+    /// as in marked. The text always ends with a newline.
     void leaveCode(Frame& f) {
         std::string text = std::move(f.raw);
         if (text.empty() || text.back() != '\n') text += '\n';
@@ -463,10 +489,12 @@ struct Builder {
         emit(std::move(pre), f.lang.empty() ? "" : "\n");
     }
 
-    /// An HTML block. Without `sanitize`: its text, escaped by the writer like any text (eco never emits raw
-    /// markup). With it, as marked lexes it: a paragraph of the block's text parsed as inline markdown. The
-    /// inline parse is a parse of the text with every `<` escaped (`\<`), so no HTML is recognised again; when
-    /// that gives one paragraph its children are used, else the text as it is.
+    /// Adds the HTML block `f`, without the newlines at its end. Without `sanitize` it becomes a text, followed by a
+    /// newline. With it, it becomes a paragraph in which the tags are text, as in marked.
+    ///
+    /// Inline markdown in the block is found by parsing it again with a backslash before each `<`. No line can then
+    /// start an HTML block, so this second parse never leads to a third. If it does not give exactly one paragraph,
+    /// the block's markdown is not rendered.
     void leaveHtml(Frame& f) {
         std::string literal = std::move(f.raw);
         while (!literal.empty() && literal.back() == '\n') literal.pop_back();
@@ -504,6 +532,8 @@ struct Builder {
 
     // ---- spans ---------------------------------------------------------------------------------------
 
+    /// Opens a frame for a span. `detail` must point to the md4c structure for a link or an image, and is not read for
+    /// other types.
     void enterSpan(MD_SPANTYPE type, void* detail) {
         switch (type) {
             case MD_SPAN_EM: push(FrameKind::Span, element("em")); break;
@@ -533,6 +563,8 @@ struct Builder {
         }
     }
 
+    /// Closes the innermost frame, which must be a span, and adds the result to the frame below. A link that
+    /// `sanitize` refuses adds nothing.
     void leaveSpan(MD_SPANTYPE) {
         Frame f = pop();
         MdNode& n = f.node;
@@ -557,9 +589,11 @@ struct Builder {
 
     // ---- text ----------------------------------------------------------------------------------------
 
-    /// md4c reports a NUL as MD_TEXT_NULLCHAR, but inside a code or HTML block the next chunk holds the NUL
-    /// again, and a code span's text holds it raw: so a NULLCHAR is used only outside those blocks, and every
-    /// raw NUL becomes U+FFFD (commonmark-java replaces NULs in its input).
+    /// Adds the piece of text `s` to the innermost open frame. There must be one.
+    ///
+    /// `renderMarkdown` replaces each NUL before md4c sees the input, so the handling of NUL here is a second line of
+    /// defence. For a NUL in a code or HTML block md4c would report a `MD_TEXT_NULLCHAR` and then the NUL itself in the
+    /// next piece, so there only the second is used.
     void text(MD_TEXTTYPE type, std::string_view s) {
         Frame& f = stack.back();
         if (f.kind == FrameKind::Code || f.kind == FrameKind::Html) {
@@ -580,15 +614,22 @@ struct Builder {
                 else addText(n, "\n", true);
                 break;
             case MD_TEXT_ENTITY: addText(n, decodeEntity(s), true); break;
-            default: addText(n, withoutNul(s), false); break; // code span text, inline HTML
+            default: addText(n, withoutNul(s), false); break; // Code span text and inline HTML.
         }
     }
 };
 
+// md4c's callbacks. The user data `u` is the `Builder`, and the result 0 tells md4c to go on.
+
+/// Passes the start of a block to the builder.
 int cbEnterBlock(MD_BLOCKTYPE t, void* d, void* u) { static_cast<Builder*>(u)->enterBlock(t, d); return 0; }
+/// Passes the end of a block to the builder.
 int cbLeaveBlock(MD_BLOCKTYPE t, void*, void* u) { static_cast<Builder*>(u)->leaveBlock(t); return 0; }
+/// Passes the start of a span to the builder.
 int cbEnterSpan(MD_SPANTYPE t, void* d, void* u) { static_cast<Builder*>(u)->enterSpan(t, d); return 0; }
+/// Passes the end of a span to the builder.
 int cbLeaveSpan(MD_SPANTYPE t, void*, void* u) { static_cast<Builder*>(u)->leaveSpan(t); return 0; }
+/// Passes the `n` bytes of text at `s` to the builder.
 int cbText(MD_TEXTTYPE t, const MD_CHAR* s, MD_SIZE n, void* u) {
     static_cast<Builder*>(u)->text(t, std::string_view(s, n));
     return 0;
@@ -597,8 +638,8 @@ int cbText(MD_TEXTTYPE t, const MD_CHAR* s, MD_SIZE n, void* u) {
 } // namespace
 
 MdNode renderMarkdown(std::string_view input, const MdOptions& options) {
-    // CommonMark replaces NUL by U+FFFD; done here, before md4c, whose marks treat a raw NUL as neither
-    // white space nor punctuation (commonmark-java replaces it in its input too).
+    // CommonMark reads a NUL as U+FFFD. md4c leaves that to its callbacks, which is too late: when it looks for
+    // emphasis, U+FFFD is punctuation and a raw NUL is not. commonmark-java replaces NULs in its input too.
     std::string replaced;
     std::string_view utf8 = input;
     if (input.find('\0') != std::string_view::npos) {
@@ -617,8 +658,8 @@ MdNode renderMarkdown(std::string_view input, const MdOptions& options) {
     parser.enter_span = cbEnterSpan;
     parser.leave_span = cbLeaveSpan;
     parser.text = cbText;
-    // md4c fails only when it cannot allocate; the document is then whatever was finished, which is
-    // nothing when the failure came before the document closed.
+    // The callbacks return 0, so a failure is md4c's own, such as memory running out. `root` is set only when the
+    // document closes, so there is no partial tree to return.
     if (md_parse(utf8.data(), static_cast<MD_SIZE>(utf8.size()), &parser, &b) != 0 || !b.stack.empty()) {
         return element("");
     }
@@ -652,7 +693,7 @@ std::string headingSlug(std::string_view plain) {
             out += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
             inRun = false;
         } else if ((c & 0xC0) == 0x80 && inRun) {
-            // a continuation byte of the code point that opened the run
+            // A continuation byte of a code point in the run, which already has its `-`.
         } else if (!inRun) {
             out += '-';
             inRun = true;
@@ -662,14 +703,14 @@ std::string headingSlug(std::string_view plain) {
 }
 
 bool sanitizeDropsLink(std::string_view href) {
+    // Returns the value of the hexadecimal digit `c`, or -1.
     auto hexVal = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
-    // decodeURIComponent: a malformed escape is a URIError, which makes marked drop the link. Decoded
-    // non-ASCII code points are not kept: the next step removes them anyway.
+    // Returns the byte that the percent escape at `i` stands for, or -1 if there is no well-formed escape there.
     auto escapeAt = [&](size_t i) -> int {
         if (i + 2 >= href.size() || href[i] != '%') return -1;
         int h = hexVal(href[i + 1]), l = hexVal(href[i + 2]);
@@ -698,6 +739,7 @@ bool sanitizeDropsLink(std::string_view href) {
             cp = (cp << 6) | static_cast<uint32_t>(c & 0x3F);
             i += 3;
         }
+        // The code point itself is not added to `decoded`: it is not ASCII, so the next step would remove it.
         const uint32_t minimum = n == 2 ? 0x80 : n == 3 ? 0x800 : 0x10000;
         if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return true;
     }
@@ -713,7 +755,7 @@ bool sanitizeDropsLink(std::string_view href) {
 
 std::string debugString(const MdNode& node) {
     std::string out;
-    // An explicit stack of (node, next child); a closing tag is written when a node's children are done.
+    // Each entry is a node and the index of its next child. The explicit stack keeps deep nesting off the C++ stack.
     std::vector<std::pair<const MdNode*, size_t>> stack{{&node, 0}};
     while (!stack.empty()) {
         auto& [n, next] = stack.back();

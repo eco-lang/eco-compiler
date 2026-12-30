@@ -10,6 +10,9 @@ import System
 import Task exposing (Task)
 
 
+{-| Returns `n` plus the number of lines read from `input` until a read fails, as it does at the
+end.
+-}
 countLines : Stream.Readable Bytes -> Int -> Task x Int
 countLines input n =
     Stream.readLine input

@@ -1,29 +1,46 @@
 //===- SpanToLLVM.cpp - eco.span ops to LLVM dialect lowering -------------===//
 //
-// The span ops of the eco dialect (EcoSpanOps.td, plus the eco.string.utf8_*
-// and eco.bytes.encoder_* ops of EcoStringOps.td and EcoBytesOps.td) describe
-// fused Bytes encoders and decoders as straight-line reads and writes through
-// a cursor, and this pass turns them into LLVM dialect so that those reads
-// and writes become plain loads and stores. It runs just before EcoToLLVM.
-// Design: design_docs/span-fusion.md.
+// Reading a decoder's bytes, a String's characters or an array's elements one
+// at a time should cost a load or a store, not a call into the runtime. The
+// span ops of the eco dialect describe such accesses, and this pass lowers them
+// to the LLVM dialect, mostly to inline code. It runs just before `EcoToLLVM`,
+// which lowers the rest of the dialect.
 //
-// A cursor (`!eco.span.cursor<u8>`) is a position in a ByteBuffer's body
-// together with the end of that body. It lowers to an LLVM struct of two raw
-// pointers, `{current, end}`. Most span ops lower to inline LLVM ops on that
-// struct: a load or store at `current`, then a new cursor with `current`
-// advanced. The rest call `elm_*` runtime helpers, which this pass declares in
-// the module. Only u8 cursors of the bytes family exist so far; a new element
-// width or family adds patterns here, not a pass.
+// A *span* is the run of elements in the body of one heap object. The object's
+// *family* is bytes, string, array or chunk; a chunk span is over a
+// `ListBacking`, the array that holds the elements of a chunked list. A *cursor*
+// (`!eco.span.cursor<family, elem>`) is a position in a span together with the
+// span's end. It becomes an LLVM struct of two fields, of one of two sorts:
 //
-// Raw pointers are what make the lowering fast, and they are also its one
-// hazard. A ByteBuffer below the large-object threshold lives in the nursery,
-// and a minor GC moves it, so a cursor that is live across an op that may run
-// a GC would point into memory the buffer has left. The buffer itself is an
-// `eco.value`, a ptr addrspace(1) that RS4GC relocates across a GC, so the fix
-// is to re-derive the cursor from its buffer. The largest single piece of this
-// file is that re-derivation (`SpanGCSafety`, invariant BFOPS_039), which
-// runs on the span ops before any of them is converted. The lowering patterns
-// that follow it are many, short and mostly alike.
+// - A *pointer cursor*, over bytes or a String, is two raw pointers,
+//   `{current, end}`. Its elements are bytes (u8) or UTF-16 units (u16).
+// - An *index cursor*, over an array or a chunk backing, is two integers,
+//   `{position, end}`. It holds no pointer, so each access also takes the object.
+//   Its elements are Ints, Floats, Chars or boxed values, in 8-byte slots.
+//
+// An access does not check that the cursor is before its end. That check is an op
+// of its own, `eco.span.require`, or the bound of a loop. `eco.span.read_char`
+// does look at the end, but only to see whether a second UTF-16 unit follows the
+// first. The pass also lowers the few ops that code around a span needs:
+// conversions between Strings and UTF-8 bytes, writes of whole
+// `Bytes.Encode.Encoder` trees, and ops that inspect or make Strings and list
+// nodes. `isSpanFamilyOp` gives the whole set.
+//
+// Raw pointers make pointer cursors fast, and they are also the main hazard. A
+// *GC point* is an op that may run a collection, and a collection can move a
+// buffer in the nursery, which leaves a cursor pointing at memory the buffer
+// has left. The buffer itself is an `eco.value`, lowered to a
+// `ptr addrspace(1)`, and LLVM's RS4GC pass has the collector update values of
+// that type. So a pointer cursor that is live across a GC point must be derived
+// again from its buffer after it. Before the ops of a function are converted,
+// `SpanGCSafety` does this where it can, for the ops that its `mayCollect`
+// counts as GC points, and otherwise reports an error. It is the largest single
+// piece of this file. The lowering patterns that follow it are many, short and
+// mostly alike.
+//
+// Some lowerings call a *marker*: a function named `__eco_*` that has no body,
+// whose calls the LLVM back end later replaces with inline code. A function is
+// *gc-leaf* when its declaration carries the `gc-leaf-function` attribute.
 //
 //===----------------------------------------------------------------------===//
 
@@ -49,9 +66,9 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/bit.h"
 
-// The fused reads and writes below swap bytes (`LLVM::ByteSwapOp`) only for a big-endian request, which is
-// right only when the code runs on a little-endian host, as the JIT and AOT outputs of this build do. This file
-// is built as C++17, so it uses LLVM's `llvm::endianness` in place of C++20's `std::endian`.
+// Multi-byte writes swap bytes (`LLVM::ByteSwapOp`) only for a big-endian request, which is right only when the
+// generated code runs on a little-endian machine. This tests the machine the compiler itself runs on. This file is
+// built as C++17, so it uses LLVM's `llvm::endianness` in place of C++20's `std::endian`.
 static_assert(llvm::endianness::native == llvm::endianness::little,
               "Eco assumes a little-endian host (Bytes swaps, HPointer layout)");
 
@@ -59,32 +76,30 @@ using namespace mlir;
 
 namespace {
 
-// The unit attribute SpanGCSafety sets on an eco.span.alloc whose buffer must be
-// a builder while it is filled; the alloc's lowering then calls
-// elm_bytebuffer_builder_begin (BFOPS_039, SPAN_002).
+/// The unit attribute `SpanGCSafety` sets on an `eco.span.alloc` of the bytes family when the alloc's own cursor, or
+/// one derived from it, is still used after a GC point, so that the buffer may still be written there. The lowering
+/// then makes the buffer a builder, an object still being filled that the collector keeps young, straight after
+/// allocating it.
 constexpr llvm::StringLiteral kBuilderAttr = "eco.builder";
 
-// Returns whether a cursor of type `type` is an index cursor, `{i64, i64}`
-// (position, end): the array and chunk families (SPAN_004). It holds no
-// pointer, so a GC does not invalidate it. A bytes or string cursor is a
-// pointer cursor, rebuilt across GC points (BFOPS_039; plans/eco-span-04 D1).
+/// Returns whether a cursor of type `type` is an index cursor, one of the array or chunk family.
 bool isIndexCursor(eco::SpanCursorType type) {
     return type.getFamily() == eco::SpanFamily::Array || type.getFamily() == eco::SpanFamily::Chunk;
 }
 
-// Returns whether `t` is a string cursor.
+/// Returns whether `t` is the type of a cursor over a String.
 bool isStringCursor(eco::SpanCursorType t) {
     return t.getFamily() == eco::SpanFamily::String;
 }
 
-// Returns whether `v` is an index cursor (`isIndexCursor`).
+/// Returns whether `v` is an index cursor. It is false for a value that is not a cursor.
 bool isIndexCursorValue(Value v) {
     auto t = dyn_cast<eco::SpanCursorType>(v.getType());
     return t && isIndexCursor(t);
 }
 
-// Returns the element kind the runtime gives an array of cursor type `type`'s
-// element: 0 boxed, 1 Int, 2 Float, 3 Char.
+/// Returns the slot kind of the elements of an array or chunk cursor of type `type`: 0 boxed, 1 Int, 2 Float,
+/// 3 Char. A u8 or u16 element also gives 0.
 int64_t arrayKindOf(eco::SpanCursorType type) {
     switch (type.getElem()) {
     case eco::SpanElem::Int: return 1;
@@ -94,8 +109,8 @@ int64_t arrayKindOf(eco::SpanCursorType type) {
     }
 }
 
-// Returns whether `op` is one of the ops this pass lowers: an eco.span op, one of
-// the eco.string.utf8_* and eco.bytes.encoder_* ops, or eco.string.width / shape / flat.
+/// Returns whether `op` is one of the ops this pass lowers: any op whose name starts with `eco.span.`, or one of the
+/// listed ops on Strings, encoders and list nodes.
 bool isSpanFamilyOp(Operation *op) {
     return op->getName().getStringRef().starts_with("eco.span.") ||
            isa<eco::StringUtf8WidthOp, eco::StringUtf8EncodeOp, eco::StringUtf8DecodeOp,
@@ -110,19 +125,14 @@ bool isSpanFamilyOp(Operation *op) {
 // Type Converter
 //===----------------------------------------------------------------------===//
 
-/**
- * The type converter for this pass: a `!eco.span.cursor<u8>` becomes the LLVM
- * struct `{ptr, ptr}` (current, end), a cursor over an array element (`int`,
- * `float`, `char`, `boxed`) the struct `{i64, i64}` (position, end), which
- * holds no pointer (plans/eco-span-03 D1), and an `eco.value` becomes ptr
- * addrspace(1). The other elements arrive with plans/eco-span-04..05; the op
- * verifiers reject them until then.
- *
- * The `eco.value` conversion must agree with the one EcoToLLVM uses, since
- * both passes convert the same values.
- */
+/// The type converter of this pass. A pointer cursor becomes the LLVM struct `{ptr, ptr}`, an index cursor
+/// `{i64, i64}`, and an `eco.value` a `ptr addrspace(1)`. Other types convert as in `LLVMTypeConverter`.
+///
+/// Its results for cursors and for `eco.value` must equal those of the converter in `EcoToLLVM`, which converts what
+/// this pass leaves, such as a loop that carries a cursor.
 class SpanTypeConverter : public LLVMTypeConverter {
 public:
+    /// Creates a converter for types of `ctx`, which must outlive it.
     explicit SpanTypeConverter(MLIRContext *ctx) : LLVMTypeConverter(ctx) {
         addConversion([](eco::SpanCursorType type) -> Type {
             if (isIndexCursor(type)) {
@@ -141,8 +151,8 @@ public:
             return LLVM::LLVMPointerType::get(type.getContext(), /*addressSpace=*/1);
         });
 
-        // Both materializations bridge any one-value type mismatch with an
-        // unrealized_conversion_cast, for later passes to resolve.
+        // Both materializations bridge a one-value type mismatch with an unrealized_conversion_cast, which later
+        // passes resolve.
         addSourceMaterialization([](OpBuilder &builder, Type resultType,
                                     ValueRange inputs, Location loc) -> Value {
             if (inputs.size() != 1)
@@ -165,51 +175,50 @@ public:
 // Runtime Function Declarations & Cache
 //===----------------------------------------------------------------------===//
 
-/**
- * The runtime helper declarations the lowering patterns call, found or
- * created once per module by `ensureRuntimeFunctions`.
- */
+/// The declarations of the runtime functions and markers that the lowering patterns call, as
+/// `ensureRuntimeFunctions` gives them. The module owns the functions.
+///
+/// "May collect" below means that a call can run a collection. The members marked gc-leaf have that attribute.
 struct SpanRuntimeFuncs {
-    LLVM::LLVMFuncOp allocBytebuffer;
-    LLVM::LLVMFuncOp bytebufferLen;
-    LLVM::LLVMFuncOp bytebufferData;
-    LLVM::LLVMFuncOp builderBegin;
-    LLVM::LLVMFuncOp builderEnd;
-    LLVM::LLVMFuncOp utf8Width;
-    LLVM::LLVMFuncOp utf8Copy;
-    LLVM::LLVMFuncOp utf8Decode;
-    LLVM::LLVMFuncOp encoderSize;
-    LLVM::LLVMFuncOp encoderWriteInto;
-    LLVM::LLVMFuncOp arrayBuilderAlloc;  // eco_array_builder_alloc (plans/eco-span-03)
-    LLVM::LLVMFuncOp arrayBuilderFinish; // eco_array_builder_finish, gc-leaf
-    LLVM::LLVMFuncOp arrayCheckKind;     // eco_array_check_kind, gc-leaf
-    LLVM::LLVMFuncOp arrayFill;          // eco_array_fill, gc-leaf
-    LLVM::LLVMFuncOp resolveFwd;         // the __eco_resolve_fwd marker (HEAP_030), gc-leaf
-    LLVM::LLVMFuncOp reresolveFwd;       // the __eco_reresolve_fwd marker (P3.7), gc-leaf
-    // String spans (plans/eco-span-04).
-    LLVM::LLVMFuncOp stringData;         // the __eco_string_data_inline marker, gc-leaf
-    LLVM::LLVMFuncOp stringShape;        // the __eco_string_shape_inline marker, gc-leaf
-    // List templates (plans/eco-span-05).
-    LLVM::LLVMFuncOp allocInline;        // the __eco_alloc_inline marker (constant size)
-    LLVM::LLVMFuncOp allocInlineDyn;     // the __eco_alloc_inline_dyn marker (run-time size); may collect
-    LLVM::LLVMFuncOp listNodeKind;       // the __eco_list_node_kind_inline marker, gc-leaf
-    LLVM::LLVMFuncOp stringLen;          // the __eco_string_len_inline marker, gc-leaf
-    LLVM::LLVMFuncOp stringFlat;         // eco_string_flat
-    LLVM::LLVMFuncOp stringExtract;      // eco_string_extract
-    LLVM::LLVMFuncOp stringView;         // eco_string_view
-    LLVM::LLVMFuncOp stringBuilderAlloc; // eco_string_builder_alloc
-    LLVM::LLVMFuncOp utf8Enabled;        // eco_utf8_strings_enabled, gc-leaf
-    LLVM::LLVMFuncOp asciiUnit;          // eco_ascii_unit_string, gc-leaf
-    LLVM::LLVMFuncOp stringCheckWidth;   // eco_string_check_width, gc-leaf (validating builds)
+    LLVM::LLVMFuncOp allocBytebuffer;    ///< `elm_alloc_bytebuffer`; may collect.
+    LLVM::LLVMFuncOp bytebufferLen;      ///< `elm_bytebuffer_len`, gc-leaf.
+    LLVM::LLVMFuncOp bytebufferData;     ///< `elm_bytebuffer_data`, gc-leaf.
+    LLVM::LLVMFuncOp builderBegin;       ///< `elm_bytebuffer_builder_begin`.
+    LLVM::LLVMFuncOp builderEnd;         ///< `elm_bytebuffer_builder_end`.
+    LLVM::LLVMFuncOp utf8Width;          ///< `elm_utf8_width`.
+    LLVM::LLVMFuncOp utf8Copy;           ///< `elm_utf8_copy`.
+    LLVM::LLVMFuncOp utf8Decode;         ///< `elm_utf8_decode`; may collect.
+    LLVM::LLVMFuncOp encoderSize;        ///< `elm_encoder_size`.
+    LLVM::LLVMFuncOp encoderWriteInto;   ///< `elm_encoder_write_into`.
+    LLVM::LLVMFuncOp arrayBuilderAlloc;  ///< `eco_array_builder_alloc`; may collect.
+    LLVM::LLVMFuncOp arrayBuilderFinish; ///< `eco_array_builder_finish`, gc-leaf.
+    LLVM::LLVMFuncOp arrayCheckKind;     ///< `eco_array_check_kind`, gc-leaf; called only by validating builds.
+    LLVM::LLVMFuncOp arrayFill;          ///< `eco_array_fill`, gc-leaf.
+    LLVM::LLVMFuncOp resolveFwd;         ///< The `__eco_resolve_fwd` marker, gc-leaf.
+    LLVM::LLVMFuncOp reresolveFwd;       ///< The `__eco_reresolve_fwd` marker, gc-leaf.
+    LLVM::LLVMFuncOp stringData;         ///< The `__eco_string_data_inline` marker, gc-leaf.
+    LLVM::LLVMFuncOp stringShape;        ///< The `__eco_string_shape_inline` marker, gc-leaf.
+    /// The `__eco_alloc_inline` marker, for a size known at compile time. It is gc-leaf, but its expansion may collect.
+    LLVM::LLVMFuncOp allocInline;
+    LLVM::LLVMFuncOp allocInlineDyn;     ///< The `__eco_alloc_inline_dyn` marker, for a run-time size; may collect.
+    LLVM::LLVMFuncOp listNodeKind;       ///< The `__eco_list_node_kind_inline` marker, gc-leaf.
+    LLVM::LLVMFuncOp stringLen;          ///< The `__eco_string_len_inline` marker, gc-leaf.
+    LLVM::LLVMFuncOp stringFlat;         ///< `eco_string_flat`; may collect.
+    LLVM::LLVMFuncOp stringExtract;      ///< `eco_string_extract`; may collect.
+    LLVM::LLVMFuncOp stringView;         ///< `eco_string_view`; may collect.
+    LLVM::LLVMFuncOp stringBuilderAlloc; ///< `eco_string_builder_alloc`; may collect.
+    LLVM::LLVMFuncOp utf8Enabled;        ///< `eco_utf8_strings_enabled`, gc-leaf.
+    LLVM::LLVMFuncOp asciiUnit;          ///< `eco_ascii_unit_string`, gc-leaf.
+    LLVM::LLVMFuncOp stringCheckWidth;   ///< `eco_string_check_width`, gc-leaf; called only by validating builds.
 };
 
-// Returns the runtime helpers the patterns call, declaring in `module` each
-// one that `symTable` does not already hold as an LLVM function.
-//
-// It also declares `elm_maybe_nothing` and `elm_maybe_just`, which the result
-// does not include. New declarations go at the start of the module body and
-// are added to `symTable`. When it declares anything, `builder`'s insertion
-// point is left at the start of the module body.
+/// Returns the functions the patterns call, declaring in `module` each one that `symTable` does not already hold as an
+/// LLVM function. `symTable` must be the symbol table of `module`.
+///
+/// It also declares the slot-cast barriers, which the patterns call by name, and `elm_maybe_nothing` and
+/// `elm_maybe_just`, which nothing in this file calls. A function that must be gc-leaf gets the attribute even if its
+/// declaration was already there. New declarations go at the start of the module body and are added to `symTable`.
+/// Declaring a function moves `builder`'s insertion point.
 static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &builder,
                                                mlir::SymbolTable &symTable) {
     auto loc = module.getLoc();
@@ -232,7 +241,7 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
 
     auto hptr = LLVM::LLVMPointerType::get(ctx, /*addressSpace=*/1);
 
-    // ByteBuffer operations
+    // Bytes.
     funcs.allocBytebuffer = declareFunc("elm_alloc_bytebuffer", hptr, {i32});
     funcs.bytebufferLen = declareFunc("elm_bytebuffer_len", i32, {hptr});
     funcs.bytebufferData = declareFunc("elm_bytebuffer_data", i8Ptr, {hptr});
@@ -240,28 +249,27 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     funcs.builderBegin = declareFunc("elm_bytebuffer_builder_begin", voidTy, {hptr});
     funcs.builderEnd = declareFunc("elm_bytebuffer_builder_end", voidTy, {hptr});
 
-    // UTF-8 operations
+    // UTF-8 conversions.
     funcs.utf8Width = declareFunc("elm_utf8_width", i32, {hptr});
     funcs.utf8Copy = declareFunc("elm_utf8_copy", i32, {hptr, i8Ptr});
     funcs.utf8Decode = declareFunc("elm_utf8_decode", hptr, {hptr, i32, i32});
 
-    // Encoder-tree operations (bytes-fusion escape hatch)
+    // Encoder trees, for the parts of an encoder that are not known at compile time.
     funcs.encoderSize = declareFunc("elm_encoder_size", i32, {hptr});
     funcs.encoderWriteInto = declareFunc("elm_encoder_write_into", i32, {hptr, i8Ptr});
 
-    // Maybe operations
+    // Maybe values.
     declareFunc("elm_maybe_nothing", hptr, {});
     declareFunc("elm_maybe_just", hptr, {hptr});
 
-    // Array spans (plans/eco-span-03). The gc-leaf ones carry the passthrough
-    // themselves: EcoToLLVM reuses a declaration it finds and adds nothing.
+    // Array spans. The gc-leaf attribute must be added here, because EcoToLLVM reuses a declaration that it finds
+    // and adds nothing to it.
     auto i64 = builder.getI64Type();
     auto gcLeaf = [&](LLVM::LLVMFuncOp fn) {
         eco::detail::attachGcLeafPassthrough(builder, fn);
         return fn;
     };
-    // The ByteBuffer accessors only read the buffer through resolveFast (ElmBytesRuntime.cpp, HeapHelpers.hpp):
-    // they never allocate, so they are not GC points (plans/native-perf-gaps-from-jvm-study.md P5.0).
+    // The two Bytes accessors only read the buffer, so they are not GC points.
     gcLeaf(funcs.bytebufferLen);
     gcLeaf(funcs.bytebufferData);
     funcs.arrayBuilderAlloc = declareFunc("eco_array_builder_alloc", hptr, {i64, i32});
@@ -270,17 +278,16 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     funcs.arrayFill = gcLeaf(declareFunc("eco_array_fill", voidTy, {hptr, i64, i64, i64}));
     funcs.resolveFwd = gcLeaf(declareFunc("__eco_resolve_fwd", hptr, {hptr}));
     funcs.reresolveFwd = gcLeaf(declareFunc("__eco_reresolve_fwd", hptr, {hptr, hptr}));
-    // The slot-cast barriers eco.span.load and eco.span.store use for a boxed slot.
+    // The slot-cast barriers, for the words of boxed slots.
     gcLeaf(declareFunc(eco::kSlotToHPtrSym, hptr, {i64}));
     gcLeaf(declareFunc(eco::kHPtrToSlotSym, i64, {hptr}));
 
-    // String spans (plans/eco-span-04).
-    // Markers that EcoBackend expands inline (plans/eco-span-04, inline follow-up).
+    // String spans.
     funcs.stringData = gcLeaf(declareFunc("__eco_string_data_inline", i8Ptr, {hptr}));
     funcs.stringShape = gcLeaf(declareFunc("__eco_string_shape_inline", i32, {hptr}));
-    // List templates (plans/eco-span-05): inline allocation, constant (gc-leaf as EcoToLLVM declares it; its
-    // expansion carries the collecting slow call) and run-time sized (not gc-leaf: the MLIR planners must see
-    // a call that may collect), and the node test.
+    // Inline allocation, and the list node test. `__eco_alloc_inline` is gc-leaf as EcoToLLVM declares it, although
+    // its expansion has a slow path that may collect. `__eco_alloc_inline_dyn` is not, so that the MLIR analyses of
+    // GC points see a call that may collect.
     funcs.allocInline = gcLeaf(declareFunc("__eco_alloc_inline", hptr, {i64}));
     funcs.allocInlineDyn = declareFunc("__eco_alloc_inline_dyn", hptr, {i64});
     funcs.listNodeKind = gcLeaf(declareFunc("__eco_list_node_kind_inline", i32, {hptr}));
@@ -296,9 +303,11 @@ static SpanRuntimeFuncs ensureRuntimeFunctions(ModuleOp module, OpBuilder &build
     return funcs;
 }
 
-// Returns the first byte of the body of `buffer`, the object a pointer cursor
-// of type `t` is over: elm_bytebuffer_data for bytes, the __eco_string_data_inline
-// marker for a string.
+/// Emits a call that returns a raw pointer to the first element of `buffer`, a Bytes value or a String according to
+/// `t`, the type of a pointer cursor over it.
+///
+/// The emitted pointer is null for the Empty constant, and for a String that is a rope. If it is into an object in the
+/// nursery, it is stale once a collection has moved the object.
 static Value bufferData(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt,
                         eco::SpanCursorType t, Value buffer) {
     return LLVM::CallOp::create(b, loc, isStringCursor(t) ? rt.stringData : rt.bytebufferData,
@@ -309,8 +318,8 @@ static Value bufferData(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt,
 // Helper Functions
 //===----------------------------------------------------------------------===//
 
-// Builds a cursor value of LLVM type `cursorLLVMType` from `ptr` (current)
-// and `end`.
+/// Emits a cursor of the struct type `cursorLLVMType`, which must be a pointer cursor's, from the pointers `ptr`
+/// (current) and `end`.
 static Value createCursor(OpBuilder &builder, Location loc, Value ptr,
                           Value end, Type cursorLLVMType) {
     Value cursor = LLVM::UndefOp::create(builder, loc, cursorLLVMType);
@@ -321,22 +330,22 @@ static Value createCursor(OpBuilder &builder, Location loc, Value ptr,
     return cursor;
 }
 
-// Returns the current pointer of a lowered `cursor`.
+/// Emits a read of the current pointer of the lowered pointer cursor `cursor`.
 static Value extractPtr(OpBuilder &builder, Location loc, Value cursor) {
     auto ptrType = LLVM::LLVMPointerType::get(builder.getContext());
     return LLVM::ExtractValueOp::create(builder, loc, ptrType, cursor,
                                                  ArrayRef<int64_t>{0});
 }
 
-// Returns the end pointer of a lowered `cursor`.
+/// Emits a read of the end pointer of the lowered pointer cursor `cursor`.
 static Value extractEnd(OpBuilder &builder, Location loc, Value cursor) {
     auto ptrType = LLVM::LLVMPointerType::get(builder.getContext());
     return LLVM::ExtractValueOp::create(builder, loc, ptrType, cursor,
                                                  ArrayRef<int64_t>{1});
 }
 
-// Returns a lowered cursor whose current pointer is `bytes` bytes past
-// `cursor`'s and whose end is the same. Nothing checks it against the end.
+/// Emits a pointer cursor whose current pointer is `bytes` bytes past `cursor`'s and whose end is the same. `bytes` is
+/// an i32, which the GEP takes as signed, or an i64. Nothing checks the new position against the end.
 static Value advanceCursor(OpBuilder &builder, Location loc, Value cursor,
                            Value bytes, Type cursorLLVMType) {
     Value ptr = extractPtr(builder, loc, cursor);
@@ -348,14 +357,14 @@ static Value advanceCursor(OpBuilder &builder, Location loc, Value cursor,
     return createCursor(builder, loc, newPtr, end, cursorLLVMType);
 }
 
-// Returns the bytes one element of a pointer cursor of type `t` takes: 2 for
-// u16 (a String's UTF-16 unit), 1 for u8.
+/// Returns the size in bytes of an element of a pointer cursor of type `t`: 2 for u16, a String's UTF-16 unit, and 1
+/// for u8.
 static int64_t unitBytes(eco::SpanCursorType t) {
     return t.getElem() == eco::SpanElem::U16 ? 2 : 1;
 }
 
-// Returns `n` (i32 or i64) elements of a pointer cursor of type `t` as an i64
-// byte count.
+/// Emits the size in bytes, as an i64, of `n` elements of a pointer cursor of type `t`. `n` is an i32, taken as
+/// unsigned, or an i64.
 static Value unitsToBytes(OpBuilder &b, Location loc, Value n, eco::SpanCursorType t) {
     auto i64 = b.getI64Type();
     if (n.getType() != i64)
@@ -367,61 +376,67 @@ static Value unitsToBytes(OpBuilder &b, Location loc, Value n, eco::SpanCursorTy
 }
 
 //===----------------------------------------------------------------------===//
-// Cursors across GC points (BFOPS_039)
+// Cursors across GC points
 //===----------------------------------------------------------------------===//
 //
-// A GC point here is an op that may run a GC, as `mayCollect` decides. Every
-// cursor that is live across a GC point is re-derived from its buffer:
-// eco.span.cursor_offsets before the op records the cursor's two offsets from the
-// start of the buffer's body, and eco.span.cursor_rebase after it builds a new
-// cursor at those offsets in the (possibly moved) body. A structural check
-// then rejects any cursor use still reachable from its definition through a
+// A pointer cursor that is live across a GC point (an op for which `mayCollect`
+// is true) must be derived again from its buffer. This is called a *rebase*:
+// `eco.span.cursor_offsets` before the op records the distances of the cursor's
+// two pointers from the start of the buffer's body, and `eco.span.cursor_rebase`
+// after it makes a new cursor at those distances in the body, which may have
+// moved. `insertRebases` says which cursors are rebased. A final check, `verify`,
+// then rejects a use of a cursor that is still separated from its definition by a
 // GC point.
 //
-// Index cursors (over array elements, plans/eco-span-03 D1) are exempt from
-// both: they hold a position and an end, not pointers, and every access
-// through one re-resolves the array value, which RS4GC relocates.
+// An index cursor needs neither step, since it holds no pointer. But a loop over
+// an array may resolve the array once, with `eco.span.resolve`, and use the
+// result for many accesses. Such a *resolved base* is tracked like a pointer
+// cursor, and its rebase is another `eco.span.resolve` after the GC point.
 //
-// To re-derive a cursor, its buffer must be known. Cursors are grouped into
-// classes with a union-find: a cursor made by eco.span.alloc starts a class
-// whose buffer is the alloc's other result, a cursor made by eco.span.cursor
-// one whose buffer is that op's operand, and a cursor that a span op, a loop,
-// a region result or a branch argument passes
-// along joins the class of the cursor it came from. A class reached from two
-// different buffers is ambiguous and has no known buffer.
+// To rebase a cursor, its buffer must be known. Cursors are grouped into classes
+// with a union-find. A cursor made by `eco.span.alloc` starts a class whose
+// buffer is that op's other result, and one made by `eco.span.cursor` a class
+// whose buffer is that op's operand. A cursor that a span op, a loop, a region
+// result or a branch argument passes along joins the class of the cursor it came
+// from. A class reached from two different buffers is ambiguous, and its buffer
+// counts as unknown.
 //
-// eco.span.extract and eco.string.utf8_decode are GC points themselves. Their
-// own lowerings re-derive the cursor (and, for extract, the source pointer)
-// from the buffer this analysis finds for their cursor, after the allocation;
-// elm_utf8_decode re-derives its own source pointer.
+// Some span ops that take a pointer cursor are GC points themselves:
+// `eco.span.extract`, `eco.span.view` and `eco.string.utf8_decode`. Their own
+// lowerings derive the resulting cursor again after the call that may collect.
+// The first two name their buffer as an operand. `eco.string.utf8_decode` does
+// not, so its lowering asks this analysis for it.
 
-/**
- * The analysis and rewrite described above, for the top-level ops of one
- * module.
- *
- * One object is run on each top-level op in turn. The cursor classes, their
- * buffers, the resolved bases and the `mayCollect` answers accumulate across
- * them, because after `run` the object answers `bufferOf` and `mayCollect` for
- * the lowering patterns and the pass, so it must outlive the conversion. The
- * list of cursors to consider is per top-level op: `run` clears it, so the
- * work on one op is proportional to that op's size, not the module's
- * (plans/span-gc-safety-linear.md).
- */
+/// The analysis and rewrite described above, for some of the top-level ops of one module.
+///
+/// `run` is called on each top-level op in turn. What it learns about buffers and GC points accumulates, so that after
+/// `run` the object answers `bufferOf` and `mayCollect` for those ops. A lowering pattern asks `bufferOf` during the
+/// conversion, so the object must outlive it. Each call considers only the cursors of the op it is given, so the work
+/// on one op does not grow with the number of cursors in the rest of the module.
+///
+/// An object must be used by one thread at a time. Several objects may work at once on different top-level ops and
+/// share one symbol table, which they only read.
 class SpanGCSafety {
 public:
-    // Creates an analysis that looks up callees in `symbols`, which it keeps
-    // a reference to and which must outlive it.
+    /// Creates an analysis that looks up callees in `symbols`. It keeps a reference to `symbols`, which must outlive
+    /// it.
     explicit SpanGCSafety(SymbolTable &symbols) : symbols(symbols) {}
 
-    // Rewrites `top` so that no cursor is live across a GC point, then checks
-    // that none is. Emits an error on the offending op and fails when a
-    // cursor that must be re-derived has no single buffer in scope, when an
-    // encoder cursor that crosses a GC point is used outside its eco.span.alloc's
-    // block or by a terminator, or when the
-    // check finds a cursor use reachable through a GC point. On failure `top`
-    // may already be partly rewritten.
+    /// Rebases the pointer cursors and resolved bases of `top` as `insertRebases` describes, then checks the result
+    /// with `verify`.
+    ///
+    /// It fails, with an error emitted on the op concerned, when:
+    /// - a cursor that must be rebased, or the cursor of an `eco.string.utf8_decode`, has no single known buffer, or
+    ///   its buffer is not an `eco.value` in scope there;
+    /// - a cursor of a String from `eco.span.alloc` is used after a GC point;
+    /// - a cursor over an allocated buffer, in a class that was rebased, is used outside the block of its
+    ///   `eco.span.alloc` or by a terminator of that block;
+    /// - an `eco.span.view` is of a buffer from an `eco.span.alloc` with no `eco.span.finish` that dominates the view;
+    /// - the final check finds a GC point between a cursor's definition and a use of it.
+    ///
+    /// On failure `top` may already be partly rewritten.
     LogicalResult run(Operation *top) {
-        // Scratch for this op only: no cursor of another top-level op is visible in it.
+        // These cover this op only: no cursor of another top-level op is visible in it.
         cursors.clear();
         rebasedCursors.clear();
         collectResolved(top);
@@ -431,27 +446,29 @@ public:
         return verify(top);
     }
 
-    // Returns the buffer `cursor` points into, or a null value when its class
-    // has no buffer or two different ones.
+    /// Returns the buffer that `cursor`, a cursor or resolved base of an op already given to `run`, is into. The result
+    /// is null when its class has no buffer or two different ones, and for a value that is neither a cursor nor a
+    /// resolved base.
     Value bufferOf(Value cursor) {
         Value rep = find(cursor);
         auto it = buffers.find(rep);
         return it == buffers.end() || ambiguous.contains(rep) ? Value() : it->second;
     }
 
-    // Returns whether `op`, or an op nested in it, may run a GC.
-    //
-    // The answer is conservative: an op not known to be GC-free counts as a GC
-    // point. A span-family op is one only if it is eco.span.alloc,
-    // eco.span.extract or eco.string.utf8_decode. An `eco.call` is not one if it carries
-    // `eco.callee_gc_leaf`, and neither is any `eco.call`, `func.call` or
-    // `llvm.call` whose callee is a scratch helper, a cursor marker (as
-    // `eco::markers` defines them) or an LLVM function declared with the
-    // `gc-leaf-function` passthrough. An scf op or `eco.case` is one only if
-    // something inside it is; any other op with regions is one. Other LLVM
-    // ops and terminators are not. A pure op is one only if it is an
-    // `eco.construct.*` (list, tuple, record, custom) or `eco.box`. Any other
-    // op is. Answers are memoized per op.
+    /// Returns whether `op`, or an op nested in it, may run a collection.
+    ///
+    /// An op that no rule below covers counts as a GC point.
+    /// - An scf op with regions, or an `eco.case`, is one if an op inside it is. Any other op with regions is one.
+    /// - Of the ops this pass lowers, `eco.span.alloc`, `eco.span.extract`, `eco.span.view`, `eco.string.flat`,
+    ///   `eco.string.utf8_decode`, `eco.string.rest_view` and `eco.list.make_chunk` are.
+    /// - An `eco.call`, `func.call` or `llvm.call` is one unless its callee is known not to collect, as `leafCallee`
+    ///   says. An `eco.call` with `eco.callee_gc_leaf` is not one.
+    /// - Terminators and other LLVM ops are not.
+    /// - A pure op is counted only if it is `eco.box`, or an `eco.construct` op for a list cell, tuple, record or
+    ///   custom value. `eco.project.list_tail` is pure and so is not counted, although on a chunked list its lowering
+    ///   may call a function that collects.
+    ///
+    /// The first answer for an op is kept, so later changes to the op or to its callee are not seen.
     bool mayCollect(Operation *op) {
         auto it = memo.find(op);
         if (it != memo.end())
@@ -462,40 +479,36 @@ public:
     }
 
 private:
-    // A block's ops numbered in order, with running counts of its GC points:
-    // `before[i]` is how many of its first `i` ops may collect.
+    /// The ops of one block numbered in order, with running counts of its GC points.
     struct GcPrefix {
-        DenseMap<Operation *, unsigned> pos;
-        SmallVector<unsigned> before;
+        DenseMap<Operation *, unsigned> pos; ///< Each op's position in the block, from 0.
+        SmallVector<unsigned> before;        ///< `before[i]` is how many of the first `i` ops may collect.
     };
 
-    SymbolTable &symbols; // The module's symbols, owned by the caller.
-    DenseMap<Operation *, bool> memo; // `mayCollect` answers so far.
-    // Union-find over cursor values: one class per set of cursors that point
-    // into the same buffer. A value absent from `parent` is its own class.
+    SymbolTable &symbols;             ///< The module's symbols, owned by the caller.
+    DenseMap<Operation *, bool> memo; ///< The `mayCollect` answers so far.
+    /// The union-find over cursors and resolved bases. A class holds the values that `buildClasses` and the rebases
+    /// have joined. Two classes may have the same buffer. A value absent from the map is its own class.
     DenseMap<Value, Value> parent;
-    DenseMap<Value, Value> buffers;       // Class representative -> buffer.
-    llvm::DenseSet<Value> ambiguous;      // Representatives with two buffers.
-    SmallVector<Value> cursors;           // Every cursor value of the current top-level op, including rebased ones.
-    SmallVector<Value> rebasedCursors;    // One member per rebase inserted in the current top-level op.
-    DenseMap<Value, size_t> cursorIndex;  // Each cursor's position in `cursors` (insertRebases).
-    DenseMap<Block *, std::unique_ptr<GcPrefix>> gcPrefix; // verify's per-block tables
-    DenseMap<Region *, bool> regionGc;                      // verify: whether a region may collect
+    DenseMap<Value, Value> buffers;       ///< The buffer of each class that has one, by representative.
+    llvm::DenseSet<Value> ambiguous;      ///< The representatives of classes with two different buffers.
+    /// Every cursor and resolved base of the current top-level op, including the new ones that rebasing made.
+    SmallVector<Value> cursors;
+    SmallVector<Value> rebasedCursors;    ///< The value that each rebase in the current top-level op replaced.
+    DenseMap<Value, size_t> cursorIndex;  ///< The position in `cursors` of each value there, for `insertRebases`.
+    DenseMap<Block *, std::unique_ptr<GcPrefix>> gcPrefix; ///< The tables `prefixOf` has built for `verify`.
+    DenseMap<Region *, bool> regionGc;                     ///< The answers of `regionCollects` during `verify`.
 
-    // Values that are, or flow from, an eco.span.resolve result (P3.7): array
-    // bases resolved once for many accesses. They are re-derived after a GC
-    // point like a u8 cursor, by a new eco.span.resolve of their buffer.
+    /// The resolved bases: results of `eco.span.resolve`, and values that carry one through an `scf.for`.
     llvm::DenseSet<Value> resolvedSet;
 
-    // Returns whether `v` is tracked like a cursor: a `!eco.span.cursor`, or a
-    // resolved array base.
+    /// Returns whether `v` is tracked by this analysis: a cursor of either sort, or a resolved base.
     bool isCursor(Value v) const {
         return isa<eco::SpanCursorType>(v.getType()) || resolvedSet.contains(v);
     }
 
-    // Collects into `resolvedSet` every eco.span.resolve result in `top` and,
-    // through `scf.for` iteration arguments, yields and results, every value
-    // that carries one.
+    /// Adds to `resolvedSet` every `eco.span.resolve` result in `top`, and every iteration argument and result of an
+    /// `scf.for` that carries one. No other loop or branch is followed.
     void collectResolved(Operation *top) {
         top->walk([&](eco::SpanResolveOp r) { resolvedSet.insert(r.getBase()); });
         bool changed = true;
@@ -515,14 +528,13 @@ private:
         }
     }
 
-    // Returns whether `op` belongs to the dialect with namespace `ns`.
+    /// Returns whether `op` belongs to the dialect with namespace `ns`.
     static bool inDialect(Operation *op, StringRef ns) {
         return op->getName().getDialectNamespace() == ns;
     }
 
-    // Returns whether a call to `name` cannot run a GC: it is a scratch
-    // helper, a cursor marker, or an LLVM function in `symbols` declared with
-    // the `gc-leaf-function` passthrough.
+    /// Returns whether a call to `name` is known not to collect: `name` is a scratch helper or a cursor marker, as
+    /// `eco::markers` defines them, or an LLVM function in `symbols` whose declaration is gc-leaf.
     bool leafCallee(StringRef name) {
         if (eco::markers::isScratchHelper(name) || eco::markers::isCursorMarker(name))
             return true;
@@ -535,12 +547,11 @@ private:
         return false;
     }
 
-    // Computes `mayCollect` for `op` without consulting the memo for `op`
-    // itself.
+    /// Computes `mayCollect` for `op`, without looking up or recording the answer for `op` itself.
     bool computeMayCollect(Operation *op) {
         if (op->getNumRegions() > 0) {
-            // Structured control flow collects iff something inside it does;
-            // any other region-holding op is assumed to collect.
+            // Structured control flow collects if and only if something inside it does. Any other op with regions is
+            // assumed to collect.
             if (!inDialect(op, "scf") && !isa<eco::CaseOp>(op))
                 return true;
             for (Region &region : op->getRegions())
@@ -568,16 +579,16 @@ private:
         if (op->hasTrait<OpTrait::IsTerminator>())
             return false;
         if (inDialect(op, "llvm"))
-            return false; // non-call LLVM ops
+            return false; // LLVM ops other than calls.
         if (isPure(op))
-            // Pure but allocating (EcoGCPrepare's may-alloc set).
+            // These are pure but allocate.
             return isa<eco::ListConstructOp, eco::Tuple2ConstructOp,
                        eco::Tuple3ConstructOp, eco::RecordConstructOp,
                        eco::CustomConstructOp, eco::BoxOp>(op);
         return true;
     }
 
-    // Returns the representative of `v`'s class, compressing the path.
+    /// Returns the representative of `v`'s class, and shortens the path to it for later calls.
     Value find(Value v) {
         auto it = parent.find(v);
         if (it == parent.end() || it->second == v)
@@ -587,9 +598,10 @@ private:
         return root;
     }
 
-    // Merges the classes of `a` and `b` when both are cursors, keeping `b`'s
-    // representative. A buffer `a`'s class had is recorded for the merged
-    // class, which becomes ambiguous if it differs from `b`'s.
+    /// Merges the classes of `a` and `b`, or does nothing if either is not tracked (`isCursor`).
+    ///
+    /// The representative of `b`'s class represents the merged one. The merged class has the buffer that either class
+    /// had, and is ambiguous if they had different ones or if either was ambiguous.
     void unite(Value a, Value b) {
         if (!isCursor(a) || !isCursor(b))
             return;
@@ -607,22 +619,22 @@ private:
             ambiguous.insert(rb);
     }
 
-    // Records `buffer` as the buffer of the class `rep` represents, marking
-    // the class ambiguous if it already had a different one.
+    /// Records `buffer` as the buffer of the class that `rep` represents. If the class already has a different one, it
+    /// keeps that one and becomes ambiguous.
     void setBuffer(Value rep, Value buffer) {
         auto [it, inserted] = buffers.try_emplace(rep, buffer);
         if (!inserted && it->second != buffer)
             ambiguous.insert(rep);
     }
 
-    // Unites `a` and `b` pairwise, up to the shorter of the two.
+    /// Unites the values of `a` and `b` pairwise, up to the length of the shorter.
     void uniteRange(ValueRange a, ValueRange b) {
         for (auto [x, y] : llvm::zip(a, b))
             unite(x, y);
     }
 
-    // Collects every cursor block argument and op result in `top`, and puts
-    // each cursor into the class of the cursor it is derived from.
+    /// Adds every tracked block argument and op result in `top` to `cursors`, and puts each into the class of the value
+    /// it is derived from.
     void buildClasses(Operation *top) {
         top->walk([&](Block *block) {
             for (BlockArgument arg : block->getArguments())
@@ -642,7 +654,7 @@ private:
                 parent.try_emplace(init.getCursor(), init.getCursor());
                 setBuffer(find(init.getCursor()), init.getBuffer());
             } else if (auto res = dyn_cast<eco::SpanResolveOp>(op)) {
-                // A resolved base's buffer is the value it resolves.
+                // The buffer of a resolved base is the value that was resolved.
                 parent.try_emplace(res.getBase(), res.getBase());
                 setBuffer(find(res.getBase()), res.getBuffer());
             } else if (auto copy = dyn_cast<eco::SpanCopyOp>(op)) {
@@ -650,9 +662,8 @@ private:
                 unite(copy.getDstResult(), copy.getDstCursor());
                 unite(copy.getSrcResult(), copy.getSrcCursor());
             } else if (isSpanFamilyOp(op)) {
-                // A cursor-threading op: its new cursor points into the
-                // same buffer as the cursor it consumed. Only cursors join a
-                // class: the `buffer` operand and an extracted object do not.
+                // The cursor that a span op returns is into the same buffer as the cursor it took. Only tracked values
+                // join a class, so the `buffer` operand and an extracted object do not.
                 for (Value in : op->getOperands())
                     if (isCursor(in))
                         for (Value out : op->getResults())
@@ -669,8 +680,8 @@ private:
                 uniteRange(f.getBody()->getTerminator()->getOperands(), f.getRegionIterArgs());
                 uniteRange(f.getInitArgs(), f.getResults());
             } else if (op->getNumRegions() > 0) {
-                // scf.if, scf.index_switch, eco.case: each region's
-                // terminator yields the op's results.
+                // An scf.if, scf.index_switch or eco.case, or any other op with regions: a terminator with as many
+                // operands as the op has results is taken to yield them.
                 for (Region &region : op->getRegions())
                     for (Block &block : region)
                         if (!block.empty() && block.back().hasTrait<OpTrait::IsTerminator>() &&
@@ -688,9 +699,11 @@ private:
         });
     }
 
-    // Returns whether `v` is defined in a block that contains `op`, or an
-    // ancestor of it, and before that ancestor. This is structural dominance:
-    // it looks only up the region nesting, not across blocks.
+    /// Returns whether `v` is defined in a block that contains `op` or an ancestor of `op`, and before that op. A block
+    /// argument of such a block counts as defined before all its ops.
+    ///
+    /// It looks only up the nesting of regions, so it is false for a value from another block of the same region, even
+    /// one that dominates `op`.
     static bool visibleAt(Value v, Operation *op) {
         Block *defBlock = v.getParentBlock();
         Operation *anc = defBlock->findAncestorOpInBlock(*op);
@@ -700,8 +713,7 @@ private:
         return !def || (def != anc && def->isBeforeInBlock(anc));
     }
 
-    // Returns whether `v` has a use, possibly nested, in an op after `op` in
-    // `op`'s block.
+    /// Returns whether `v` has a use in an op after `op` in `op`'s block, or in an op nested in one.
     static bool usedAfter(Value v, Operation *op) {
         Block *block = op->getBlock();
         for (Operation *user : v.getUsers()) {
@@ -712,9 +724,8 @@ private:
         return false;
     }
 
-    // Sets `buffer` to the buffer of `cursor` and succeeds when that buffer is
-    // known, is an `eco.value` and is visible at `at`. Otherwise emits an
-    // error on `at` and fails; `buffer` then holds whatever `bufferOf` gave.
+    /// Sets `buffer` to the buffer of `cursor`, and succeeds if it is known, is an `eco.value` and is visible at `at`
+    /// (`visibleAt`). Otherwise emits an error on `at` and fails, and `buffer` holds whatever `bufferOf` returned.
     LogicalResult bufferFor(Value cursor, Operation *at, Value &buffer) {
         buffer = bufferOf(cursor);
         if (!buffer) {
@@ -730,22 +741,17 @@ private:
         return success();
     }
 
-    // Whether `cursor` is one a GC point may need to rebase: a pointer cursor
-    // or a resolved base, not an index cursor (which holds no pointer, and
-    // whose accesses re-resolve the array value, which RS4GC relocates).
+    /// Returns whether `v` must be derived again after a GC point: it is a pointer cursor or a resolved base.
     bool rebaseable(Value v) const { return isCursor(v) && !isIndexCursorValue(v); }
 
-    // Inserts the rebases `insertRebases` describes for the GC points of
-    // `block`, in one sweep over its ops.
-    //
-    // A cursor is live at the op at position `k` when it is visible there and
-    // used after it: `from <= k < last`, where `from` is 0 for a block argument
-    // or a cursor of an enclosing block that is visible here, and one past the
-    // defining op for a cursor defined in the block; and `last` is the largest
-    // position of an op of the block that is, or contains, a use. At a GC
-    // point each live cursor, in `cursors` order, is rebased; its later uses
-    // then belong to the fresh cursor, which takes its place in the live set
-    // from `k + 1` until the old `last`.
+    /// Inserts the rebases that `insertRebases` describes for the GC points of `block` itself, not those of nested
+    /// blocks, in one sweep over its ops.
+    ///
+    /// Positions count the ops of `block` from 0. A cursor is live at position `k` when `from <= k < last`. Here `last`
+    /// is the largest position of an op that is, or contains, a use of it. `from` is one past the defining op for a
+    /// cursor defined in the block, and 0 for a block argument or for a cursor of an enclosing block that is visible
+    /// here. At a GC point, the live cursors are rebased in the order of `cursors`. The later uses of each then belong
+    /// to the new cursor, which is live from `k + 1` until the old one's `last`.
     LogicalResult rebaseBlock(Block *block) {
         SmallVector<Operation *> ops;
         DenseMap<Operation *, unsigned> pos;
@@ -759,7 +765,7 @@ private:
             return success();
         const unsigned n = ops.size();
 
-        // The largest position in `block` of an op that is, or holds, a use of `v`.
+        // Returns the largest position in `block` of an op that is, or contains, a use of `v`, or 0 if there is none.
         auto lastUse = [&](Value v) -> unsigned {
             unsigned last = 0;
             bool any = false;
@@ -770,10 +776,10 @@ private:
                         last = p;
                     any = true;
                 }
-            return any ? last : 0; // 0: never after any position, so never live
+            return any ? last : 0; // No position is below 0, so a value with no use is never live.
         };
 
-        // Candidates, each with the position it becomes visible at.
+        // The values to consider, each with the position from which it is visible.
         SmallVector<std::pair<unsigned, Value>> candidates;
         DenseSet<Value> seen;
         auto consider = [&](Value v, unsigned from) {
@@ -785,21 +791,21 @@ private:
         for (unsigned k = 0; k < n; ++k) {
             for (Value r : ops[k]->getResults())
                 consider(r, k + 1);
-            // Cursors of an enclosing block used in this op, or in an op nested in it.
+            // Cursors of an enclosing block that are used in this op, or in an op nested in it.
             ops[k]->walk([&](Operation *inner) {
                 for (Value v : inner->getOperands()) {
                     if (seen.contains(v) || !rebaseable(v))
                         continue;
                     Block *defBlock = v.getParentBlock();
                     if (defBlock == block || defBlock->findAncestorOpInBlock(*ops[k]) == nullptr)
-                        continue; // this block's own, or not from an enclosing block
+                        continue; // Defined in this block, or not in an enclosing one.
                     if (visibleAt(v, ops[k]))
                         consider(v, 0);
                 }
             });
         }
 
-        // Activations by position, and the live cursors keyed by their index in `cursors`.
+        // The values that become live at each position, and the live ones by their index in `cursors`.
         SmallVector<SmallVector<Value, 2>> startsAt(n + 1);
         DenseMap<Value, unsigned> lastOf;
         for (auto &[from, v] : candidates) {
@@ -823,7 +829,7 @@ private:
             for (auto &[index, cursor] : now) {
                 unsigned last = lastOf.lookup(cursor);
                 if (last <= k) {
-                    live.erase(index); // no use after this point
+                    live.erase(index); // It has no use after this point.
                     continue;
                 }
                 Value buffer;
@@ -849,7 +855,7 @@ private:
                 }
                 Operation *freshOp = fresh.getDefiningOp();
                 cursor.replaceUsesWithIf(fresh, [&](OpOperand &use) {
-                    // A re-resolve names the base it replaces (`prev`): keep that use.
+                    // The new resolve names the base it replaces, as `prev`. Keep that use.
                     if (use.getOwner() == freshOp)
                         return false;
                     Operation *anc = block->findAncestorOpInBlock(*use.getOwner());
@@ -860,8 +866,8 @@ private:
                 cursors.push_back(fresh);
                 rebasedCursors.push_back(cursor);
                 cursorIndex[fresh] = cursors.size() - 1;
-                // The old cursor has no use after this point now; the fresh one is
-                // live from the next op to the old cursor's last use.
+                // The old cursor now has no use after this point. The new one is live from the next op to the old
+                // one's last use.
                 live.erase(index);
                 lastOf[fresh] = last;
                 startsAt[k + 1].push_back(fresh);
@@ -870,20 +876,18 @@ private:
         return success();
     }
 
-    // Brackets each GC point in `top` with eco.span.cursor_offsets and
-    // eco.span.cursor_rebase for every cursor visible at it and used after it,
-    // and redirects those later uses to the rebased cursor. Also requires a
-    // known buffer for the cursor of every eco.string.utf8_decode. Fails,
-    // with an error emitted, as `bufferFor` does.
-    //
-    // A cursor used inside a nested op after the GC point is redirected too.
-    // A rebased cursor joins the class of the one it replaces and is itself
-    // considered at later GC points.
-    //
-    // Each block is swept once (`rebaseBlock`), so the work is linear in the
-    // op's size rather than GC points times cursors
-    // (plans/span-gc-safety-linear.md D2). The cursors rebased at one GC point
-    // are taken in their order in `cursors`, as a scan of that list would.
+    /// Derives again each pointer cursor and resolved base that a GC point in `top` separates from a later use in the
+    /// GC point's own block, or in an op nested there, and makes those later uses use the new value. A cursor that is
+    /// live across a GC point only through the back edge of an scf loop, or through a use in another block of the
+    /// region that defines it, is not derived again, and `verify` rejects it.
+    ///
+    /// A pointer cursor gets an `eco.span.cursor_offsets` before the GC point and an `eco.span.cursor_rebase` after it.
+    /// A resolved base gets a new `eco.span.resolve` after it. The new value joins the class of the one it replaces and
+    /// is itself considered at later GC points. The function also requires a known buffer for the cursor of every
+    /// `eco.string.utf8_decode`. It fails, with an error emitted, where `bufferFor` does.
+    ///
+    /// Each block is swept once, which avoids comparing every GC point with every cursor. The result does not depend on
+    /// the order of hash tables, because the cursors at one GC point are taken in their order in `cursors`.
     LogicalResult insertRebases(Operation *top) {
         SmallVector<Block *> blocks;
         top->walk([&](Block *b) { blocks.push_back(b); });
@@ -893,9 +897,8 @@ private:
         for (Block *block : blocks)
             if (failed(rebaseBlock(block)))
                 return failure();
-        // eco.string.utf8_decode allocates and needs its cursor's buffer whether
-        // or not a cursor is live across it: its lowering re-derives from it.
-        // eco.span.extract names its buffer as an operand.
+        // The lowering of eco.string.utf8_decode needs the buffer of its cursor whether or not a cursor is live across
+        // the op. eco.span.extract and eco.span.view name their buffer as an operand.
         WalkResult wr = top->walk([&](Operation *op) {
             if (!isa<eco::StringUtf8DecodeOp>(op))
                 return WalkResult::advance();
@@ -907,25 +910,22 @@ private:
         return failure(wr.wasInterrupted());
     }
 
-    // Marks as a builder each buffer that an encoder writes after a GC point,
-    // by setting the unit attribute `eco.builder` on its eco.span.alloc, whose
-    // lowering then calls elm_bytebuffer_builder_begin right after the
-    // allocation, and inserting eco.span.builder_end after the last op in the
-    // alloc's block that uses one of its rebased cursor classes. When the
-    // emitter emitted eco.span.finish, that op is the finish.
-    //
-    // A buffer written after a GC point has survived a GC. HEAP_SNAPSHOT_001
-    // forbids writing into an object that has survived a GC unless its
-    // builder bit is set, and a builder is kept young until the bit is
-    // cleared (HEAP_BUILDER_001). An encoder buffer is one whose cursor class
-    // is rooted at an eco.span.alloc, not an eco.span.cursor. Fails with an
-    // error when one of its cursors is used outside the eco.span.alloc's block
-    // or by a terminator.
+    /// Makes a builder of each buffer from an `eco.span.alloc` in `top` whose class of cursors was rebased, and so may
+    /// be written after a GC point.
+    ///
+    /// An object that has survived a collection may be written only while its builder bit is set, and a builder is kept
+    /// young until the bit is cleared. So the function sets `eco.builder` on the alloc, and inserts an
+    /// `eco.span.builder_end` after the last op of the alloc's block that uses a cursor of the class, or contains a
+    /// use. That is the `eco.span.finish` when there is one after the last write. A buffer that came from an
+    /// `eco.span.cursor` already existed and is left alone.
+    ///
+    /// It fails, with an error emitted, if the buffer is a String, or if a cursor of the class is used outside the
+    /// alloc's block or by a terminator of it.
     LogicalResult insertBuilders(Operation *top) {
         llvm::DenseSet<Value> rebasedReps;
         for (Value v : rebasedCursors)
             rebasedReps.insert(find(v));
-        // alloc -> classes
+        // The representatives of the rebased classes, by alloc.
         llvm::MapVector<Operation *, SmallVector<Value, 2>> writers;
         top->walk([&](eco::SpanAllocOp alloc) {
             Value rep = find(alloc.getCursor());
@@ -934,7 +934,7 @@ private:
         });
         if (writers.empty())
             return success();
-        // The members of each class, in `cursors` order (plans/span-gc-safety-linear.md D3).
+        // The members of each class, as ascending indices into `cursors`.
         DenseMap<Value, SmallVector<size_t, 4>> members;
         for (size_t i = 0; i < cursors.size(); ++i)
             members[find(cursors[i])].push_back(i);
@@ -942,8 +942,8 @@ private:
         for (auto &[allocOp, reps] : writers) {
             auto alloc = cast<eco::SpanAllocOp>(allocOp);
             if (isStringCursor(cast<eco::SpanCursorType>(alloc.getCursor().getType()))) {
-                // A String has no builder bit (HEAP_SNAPSHOT_001): one of unknown length is
-                // built in the unit scratch instead (plans/eco-span-04 D3).
+                // A String has no builder bit, so it must be filled with no GC point in between. One of unknown
+                // length is built in a scratch area outside the heap instead.
                 alloc->emitError("span: a String builder is written across an op that may run "
                                  "a GC; build it in the String unit scratch (plans/eco-span-04 D3)");
                 return failure();
@@ -976,13 +976,13 @@ private:
         return success();
     }
 
-    // Returns a GC point that lies on some path from `v`'s definition to
-    // `user`, or null if there is none.
-    //
-    // A loop containing `user` that may collect counts as one, because a
-    // later iteration reuses the cursor after the GC. When `user` is in a
-    // different block of the same region as the definition, any GC point
-    // anywhere in that region counts.
+    /// Returns a GC point that may run between the definition of `v` and `user`, or null if it finds none. `v` must be
+    /// defined in the block of `user` or of an ancestor of it, or in another block of a region that contains `user`.
+    ///
+    /// An `scf.while` or `scf.for` that contains `user` but not the definition counts if it may collect, because a
+    /// later iteration uses `v` after the collection. When `user` is under a different block of the same region as the
+    /// definition, any GC point in that region counts, and so does any before the op that owns the region, in that op's
+    /// block. The result is then not always an op that runs between the two.
     Operation *collectBetween(Value v, Operation *user) {
         Block *defBlock = v.getParentBlock();
         Operation *cur = user;
@@ -997,8 +997,8 @@ private:
             Operation *parentOp = b->getParentOp();
             if (!parentOp || !defBlock->getParentOp() ||
                 !defBlock->getParentOp()->isAncestor(parentOp)) {
-                // Different blocks of one region (unstructured control
-                // flow): only safe when nothing in the region collects.
+                // Different blocks of one region, which is unstructured control flow. Any op of the region that may
+                // collect counts.
                 for (Block &rb : *defBlock->getParent())
                     for (Operation &o : rb)
                         if (mayCollect(&o))
@@ -1017,8 +1017,8 @@ private:
         return nullptr;
     }
 
-    // Returns `b`'s table, building it on first use. The tables hold for one
-    // `verify` call, which changes no IR.
+    /// Returns the table of `b`, which it builds on first use. The reference stays valid until the next `verify`, which
+    /// clears the tables. A table is right only while the block does not change, and `verify` changes no IR.
     const GcPrefix &prefixOf(Block *b) {
         std::unique_ptr<GcPrefix> &slot = gcPrefix[b];
         if (!slot) {
@@ -1032,7 +1032,7 @@ private:
         return *slot;
     }
 
-    // Returns whether any op in `region`'s blocks may collect.
+    /// Returns whether any op in `region`'s blocks may collect. The answer is kept until the next `verify`.
     bool regionCollects(Region *region) {
         auto [it, inserted] = regionGc.try_emplace(region, false);
         if (inserted)
@@ -1044,9 +1044,8 @@ private:
         return it->second;
     }
 
-    // Returns whether `collectBetween(v, user)` finds a GC point, in time
-    // proportional to the nesting depth between them rather than to the ops
-    // it would scan (plans/span-gc-safety-linear.md D4).
+    /// Returns whether `collectBetween(v, user)` finds a GC point. Once the tables of the blocks are built, its cost
+    /// depends on the nesting depth between the two, not on the number of ops between them.
     bool collectsBetween(Value v, Operation *user) {
         Block *defBlock = v.getParentBlock();
         Operation *cur = user;
@@ -1067,20 +1066,21 @@ private:
         Operation *def = v.getDefiningOp();
         unsigned from = def ? p.pos.lookup(def) + 1 : 0;
         unsigned to = p.pos.lookup(cur);
-        // `collectBetween` scans from the op after the definition up to `cur`,
-        // or to the block's end when `cur` is not after the definition.
+        // `collectBetween` scans from the op after the definition up to `cur`, or to the end of the block when `cur`
+        // is not after the definition.
         unsigned end = to >= from ? to : p.before.size() - 1;
         return p.before[end] > p.before[from];
     }
 
-    // Checks that no cursor operand in `top` is reachable from its definition
-    // through a GC point, and emits an error on the first use that is.
+    /// Checks that `collectBetween` finds no GC point before any use in `top` of a pointer cursor or resolved base,
+    /// other than a use as the `prev` of an `eco.span.resolve`. Checks also that each `eco.span.view` in `top` of a
+    /// buffer from an `eco.span.alloc` is dominated by an `eco.span.finish` of it. Emits an error on the first failure
+    /// it finds and fails.
     LogicalResult verify(Operation *top) {
         gcPrefix.clear();
         regionGc.clear();
-        // A view shares its buffer's storage, so the buffer must be published: a view
-        // of an eco.span.alloc result needs that alloc's eco.span.finish before it
-        // (plans/eco-span-04 D5).
+        // A view shares its buffer's storage, so the buffer must be finished: a view of an eco.span.alloc result needs
+        // an eco.span.finish of it that dominates the view.
         DominanceInfo dom(top);
         WalkResult views = top->walk([&](eco::SpanViewOp view) {
             auto alloc = view.getBuffer().getDefiningOp<eco::SpanAllocOp>();
@@ -1100,14 +1100,13 @@ private:
                 Value v = operand.get();
                 if (!isCursor(v) || isIndexCursorValue(v))
                     continue;
-                // A re-resolve's `prev` names the base it replaces; the backend
-                // keeps it only when no GC can have run (expandReresolveMarkers),
-                // and RS4GC relocates it like any heap pointer.
+                // The `prev` operand of a second resolve may cross a GC point. The back end uses it only when it can
+                // show that no collection can have run, and RS4GC treats it like any other heap pointer.
                 if (auto res = dyn_cast<eco::SpanResolveOp>(user))
                     if (res.getPrev() && operand.getOperandNumber() == 1)
                         continue;
                 if (collectsBetween(v, user)) {
-                    Operation *gc = collectBetween(v, user); // the same answer, naming the op
+                    Operation *gc = collectBetween(v, user); // The same answer, but naming the op.
                     assert(gc && "collectsBetween and collectBetween agree");
                     user->emitError("span: a cursor is used after an op that may run a GC "
                                     "without being re-derived (BFOPS_039): ")
@@ -1122,44 +1121,44 @@ private:
 };
 
 //===----------------------------------------------------------------------===//
-// Array spans (plans/eco-span-03)
+// Array and chunk spans
 //===----------------------------------------------------------------------===//
 //
-// An array cursor is `{i64 pos, i64 end}`. Every slot access resolves the array
-// value through the `__eco_resolve_fwd` marker and addresses the slot with a GEP
-// in `ptr addrspace(1)`, as eco.array.get does (HEAP_030, REP_LLVM_001), so no
-// raw pointer outlives the access.
+// An `ElmArray` and a `ListBacking` both keep their elements in 8-byte slots from
+// byte 16, so the two families share the code below, and "array" there means
+// either unless a comment says otherwise. An access passes the object through the
+// `__eco_resolve_fwd` marker, unless it is already resolved, and then addresses
+// the slot with a GEP in `ptr addrspace(1)`, so it makes no raw pointer.
 
 namespace layout = eco::detail::layout;
 
-/**
- * The LLVM alias scopes of the array builders in the span ops (P3.7). Each
- * eco.span.alloc of the array family opens a scope, declared right after the
- * allocation with `llvm.experimental.noalias.scope.decl` so that it holds per
- * dynamic allocation. Stores into the new array are in its scope, and a load
- * from an array value that properly dominates the allocation is `noalias` with
- * it: that value existed before the array did, so it is another object. This
- * lets LLVM vectorize a template loop, whose input and output are
- * `ptr addrspace(1)` it cannot compare at run time.
- */
+/// The LLVM alias scopes that separate stores into a newly allocated array from loads of objects that existed before.
+///
+/// This is meant to let LLVM vectorize a loop that reads one array and writes another, whose `ptr addrspace(1)`
+/// pointers it cannot compare at run time. Each `eco.span.alloc` of the array or chunk family has a scope. An
+/// `eco.span.store` is in the scope if its buffer operand is the alloc's result, or a resolved base that
+/// `SpanGCSafety` traces to it. One that reaches the object another way, such as through an argument of an
+/// `scf.while`, has no scope. An `eco.span.load` is `noalias` with the scope if the loaded object's value properly
+/// dominates the alloc. Within one execution of the alloc that object existed first, and so is another one. In a loop
+/// it may be an object that an earlier execution made. For an array, the lowering of the alloc declares the scope
+/// right after the allocation, so that the scope stands for one execution. It declares none for a chunk, so there the
+/// `noalias` can be untrue.
 struct ArrayAliasScopes {
-    DenseMap<Operation *, LLVM::AliasScopeAttr> allocScope; // eco.span.alloc -> its scope
-    DenseMap<Operation *, ArrayAttr> storeScopes;           // eco.span.store -> [scope]
-    DenseMap<Operation *, ArrayAttr> loadNoalias;           // eco.span.load -> scopes it is noalias with
+    DenseMap<Operation *, LLVM::AliasScopeAttr> allocScope; ///< The scope of each `eco.span.alloc`.
+    DenseMap<Operation *, ArrayAttr> storeScopes;           ///< The scopes each `eco.span.store` is in.
+    DenseMap<Operation *, ArrayAttr> loadNoalias;           ///< The scopes each `eco.span.load` is noalias with.
 };
 
-// The unit attribute SpanToLLVM sets on an array eco.span.cursor whose end no
-// op reads: its lowering then reads no length, and so emits no forwarding check
-// for it (an unused `eco_follow_forward` call is not removed by LLVM).
+/// The unit attribute this pass sets on an `eco.span.cursor` of the array or chunk family whose end no op reads. The
+/// lowering then reads no length, and gives the cursor an end of 0.
 constexpr const char *kEndUnusedAttr = "eco.end_unused";
 
-// The unit attribute SpanToLLVM sets on an access (eco.span.store, write, copy)
-// whose buffer (copy: destination) is an array from an eco.span.alloc earlier in
-// the same block with no op that may collect in between: the builder cannot have
-// been forwarded, so the access addresses it with no forwarding check.
+/// The unit attribute this pass sets on an `eco.span.store`, `eco.span.write` or `eco.span.copy` into an array or chunk
+/// backing that an `eco.span.alloc` earlier in the same block made, with no GC point in between. The access then uses
+/// the object as it is, without the `__eco_resolve_fwd` marker.
 constexpr const char *kFreshBuilderAttr = "eco.fresh_builder";
 
-// Builds an index cursor of LLVM type `cursorType` from `pos` and `end` (i64).
+/// Emits an index cursor of the struct type `cursorType` from `pos` and `end`, both i64.
 static Value createIndexCursor(OpBuilder &b, Location loc, Value pos, Value end,
                                Type cursorType) {
     Value c = LLVM::UndefOp::create(b, loc, cursorType);
@@ -1167,15 +1166,16 @@ static Value createIndexCursor(OpBuilder &b, Location loc, Value pos, Value end,
     return LLVM::InsertValueOp::create(b, loc, c, end, ArrayRef<int64_t>{1});
 }
 
-// Returns field `index` (0 position, 1 end) of a lowered index cursor.
+/// Emits a read of field `index` of the lowered index cursor `cursor`: 0 is the position and 1 the end.
 static Value indexCursorField(OpBuilder &b, Location loc, Value cursor, int64_t index) {
     return LLVM::ExtractValueOp::create(b, loc, b.getI64Type(), cursor,
                                         ArrayRef<int64_t>{index});
 }
 
-// Returns a `ptr addrspace(1)` to byte `byteOffset` of the array `arr`, after the
-// forwarding check, or with none when `resolved` says `arr` is already the result
-// of eco.span.resolve (P3.7).
+/// Emits a `ptr addrspace(1)` to byte `byteOffset` (i64) of the heap object `arr`.
+///
+/// `arr` goes through the `__eco_resolve_fwd` marker first, unless `resolved` is true, which says that it is the result
+/// of an `eco.span.resolve` or a new object that no collection can have moved.
 static Value arrayFieldPtr(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr,
                            Value byteOffset, bool resolved = false) {
     auto hptrTy = LLVM::LLVMPointerType::get(b.getContext(), /*addressSpace=*/1);
@@ -1184,8 +1184,8 @@ static Value arrayFieldPtr(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     return LLVM::GEPOp::create(b, loc, hptrTy, b.getI8Type(), base, ValueRange{byteOffset});
 }
 
-// Returns a `ptr addrspace(1)` to slot `idx` (i64) of the array `arr` (`resolved`
-// as for `arrayFieldPtr`).
+/// Emits a `ptr addrspace(1)` to slot `idx` (i64) of the array `arr`. `resolved` is as for `arrayFieldPtr`. Nothing
+/// checks `idx`.
 static Value arraySlotPtr(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr,
                           Value idx, bool resolved = false) {
     auto i64 = b.getI64Type();
@@ -1197,14 +1197,14 @@ static Value arraySlotPtr(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt
     return arrayFieldPtr(b, loc, rt, arr, offset, resolved);
 }
 
-// Returns the capacity (`header.size`) of the ListBacking `lb` as an i32, read through the forwarding check
-// (plans/eco-span-05).
+/// Emits a read of the capacity of the `ListBacking` `lb` as an i32. It is `Header.size`, the upper half of the header
+/// word, at byte 4.
 static Value backingCapacity32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value lb) {
     Value ptr = arrayFieldPtr(b, loc, rt, lb, LLVM::ConstantOp::create(b, loc, b.getI64Type(), int64_t{4}));
     return LLVM::LoadOp::create(b, loc, b.getI32Type(), ptr, 4);
 }
 
-// Returns the length of the array `arr` as an i32, read through the forwarding check.
+/// Emits a read of the length of the `ElmArray` `arr` as an i32.
 static Value arrayLength32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr) {
     Value ptr = arrayFieldPtr(b, loc, rt, arr,
         LLVM::ConstantOp::create(b, loc, b.getI64Type(),
@@ -1212,10 +1212,11 @@ static Value arrayLength32(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     return LLVM::LoadOp::create(b, loc, b.getI32Type(), ptr, 4);
 }
 
-// Returns the element of SSA type `valueType` in slot `idx` (i64) of the array
-// `arr` (`resolved` as for `arraySlotPtr`), its load tagged `noalias` with
-// `noalias` when given. A boxed slot's word becomes a pointer through the
-// slot-cast barrier (heapLoadI64ToValue).
+/// Emits a load of slot `idx` (i64) of the array `arr` as an element whose type before conversion is `valueType`. `tc`
+/// converts that type.
+///
+/// `resolved` is as for `arrayFieldPtr`. The load is marked noalias with the scopes `noalias`, unless that is null. A
+/// boxed slot's word becomes a pointer through the slot-cast barrier.
 static Value loadArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr, Value idx,
                            Type valueType, const TypeConverter *tc, bool resolved, ArrayAttr noalias) {
     auto i64 = b.getI64Type();
@@ -1228,11 +1229,16 @@ static Value loadArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     return boxed ? eco::detail::heapLoadI64ToValue(b, loc, ld.getResult()) : ld.getResult();
 }
 
-// Stores `v`, of SSA type `valueType`, in slot `idx` (i64) of the array `arr`
-// being built, as an i64 word (a Float bitcast, a Char zero-extended, a boxed
-// value through the slot-cast barrier and tagged `eco.boxed_slot`), its stores
-// in the alias scopes `own` when given. For a boxed value the array's length
-// then becomes `idx + 1` (SPAN_005).
+/// Emits a store of `v`, whose type before conversion is `valueType`, in slot `idx` (i64) of the array `arr`, which is
+/// still being built.
+///
+/// The slot gets an i64 word: a Float's bits, a Char zero-extended, or a boxed value through the slot-cast barrier. The
+/// store of a boxed value is tagged `eco.boxed_slot`, which the pass that checks boxed stores looks for. `resolved` is
+/// as for `arrayFieldPtr`, and the stores are in the alias scopes `own`, unless that is null.
+///
+/// If `trackLength` is true and the value is boxed, the array's length becomes `idx + 1`. The collector traces a boxed
+/// array only up to its length, so elements must be stored in index order. `trackLength` must be false for a
+/// `ListBacking`.
 static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value arr, Value idx,
                            Value v, Type valueType, bool resolved, ArrayAttr own, bool trackLength = true) {
     auto i64 = b.getI64Type();
@@ -1252,8 +1258,8 @@ static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
         store.setAliasScopesAttr(own);
     if (boxed)
         store->setAttr("eco.boxed_slot", b.getUnitAttr());
-    // A ListBacking (the chunk family) has no length to track: its boxed slots are zeroed at allocation
-    // and offset 8 holds `hd` (plans/eco-span-05 D3).
+    // A ListBacking has no length to keep: its boxed slots are zeroed when it is allocated, and the word where an
+    // ElmArray has its length is another field, `hd`.
     if (boxed && trackLength) {
         Value next = LLVM::AddOp::create(b, loc, i64, idx, LLVM::ConstantOp::create(b, loc, i64, 1));
         Value next32 = LLVM::TruncOp::create(b, loc, b.getI32Type(), next);
@@ -1266,15 +1272,11 @@ static void storeArraySlot(OpBuilder &b, Location loc, const SpanRuntimeFuncs &r
     }
 }
 
-/**
- * Lowers eco.span.load: the slot at the cursor's position plus `index`, loaded as
- * the element's type. A boxed slot's word becomes a pointer through the slot-cast
- * barrier (heapLoadI64ToValue).
- */
+/// Lowers `eco.span.load` to a load of the slot at the cursor's position plus `index`.
 struct SpanLoadOpLowering : public OpConversionPattern<eco::SpanLoadOp> {
     const SpanRuntimeFuncs &rt;
     const ArrayAliasScopes &scopes;
-    // Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it.
     SpanLoadOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt,
                        const ArrayAliasScopes &scopes)
         : OpConversionPattern(tc, ctx), rt(rt), scopes(scopes) {}
@@ -1293,16 +1295,12 @@ struct SpanLoadOpLowering : public OpConversionPattern<eco::SpanLoadOp> {
     }
 };
 
-/**
- * Lowers eco.span.store: the value is stored in the slot at the cursor's position
- * plus `index` as an i64 word (a Float bitcast, a Char zero-extended, a boxed value
- * through the slot-cast barrier, tagged `eco.boxed_slot` for EcoBoxedStoreVerify).
- * For a boxed array the length then becomes that index plus one (D2).
- */
+/// Lowers `eco.span.store` to a store in the slot at the cursor's position plus `index`. For a boxed `ElmArray` the
+/// length then becomes that slot's index plus one.
 struct SpanStoreOpLowering : public OpConversionPattern<eco::SpanStoreOp> {
     const SpanRuntimeFuncs &rt;
     const ArrayAliasScopes &scopes;
-    // Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it.
     SpanStoreOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt,
                         const ArrayAliasScopes &scopes)
         : OpConversionPattern(tc, ctx), rt(rt), scopes(scopes) {}
@@ -1323,14 +1321,12 @@ struct SpanStoreOpLowering : public OpConversionPattern<eco::SpanStoreOp> {
     }
 };
 
-/**
- * Lowers eco.span.resolve to the `__eco_resolve_fwd` marker, which
- * ExpandInlineDeref expands into the forwarding check before RS4GC, or, with
- * `prev`, to the `__eco_reresolve_fwd` marker (`expandReresolveMarkers`).
- */
+/// Lowers `eco.span.resolve` to a call of the `__eco_resolve_fwd` marker or, when the op names the base it replaces as
+/// `prev`, of `__eco_reresolve_fwd`. The back end expands the second to `prev` itself where it can show that no
+/// collection can have run since `prev` was defined.
 struct SpanResolveOpLowering : public OpConversionPattern<eco::SpanResolveOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanResolveOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1351,20 +1347,24 @@ struct SpanResolveOpLowering : public OpConversionPattern<eco::SpanResolveOp> {
 // Lowering Patterns
 //===----------------------------------------------------------------------===//
 //
-// Every pattern that takes `rt` keeps a reference to it, which must outlive the
-// pattern.
+// The types below are rewrite patterns, one for each op or, for `WidthCallOpLowering`, for two. A pattern that takes
+// `rt` keeps a reference to it. Operand names in the comments are those of the op.
 
-/**
- * Lowers eco.span.alloc to a call of `elm_alloc_bytebuffer`, whose ptr
- * addrspace(1) result is the converted `eco.value` with no cast, and a cursor
- * from the buffer's data pointer to that pointer plus its length, both read
- * from the runtime. When SpanGCSafety marked the alloc `eco.builder`, a call of
- * `elm_bytebuffer_builder_begin` follows the allocation.
- */
+/// Lowers `eco.span.alloc` to the allocation of an object of the cursor's family and a cursor over its whole body.
+///
+/// - A chunk backing is allocated inline, as a builder. Its size must be at most 510 elements, which the code that
+///   emits the op guarantees.
+/// - An array comes from `eco_array_builder_alloc`, also as a builder. Its alias scope, if `scopes` has one, is
+///   declared after it.
+/// - A String with u8 units and the unit attribute `eco.small_u8` is a UTF-8 leaf, allocated inline.
+/// - Any other String comes from `eco_string_builder_alloc`. A String has no builder bit.
+/// - A Bytes value comes from `elm_alloc_bytebuffer`, and is made a builder if the op has `eco.builder`.
+///
+/// A String or Bytes value of size 0 is the Empty constant, and its cursor is empty.
 struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
     const SpanRuntimeFuncs &rt;
-    const ArrayAliasScopes *scopes; // The array builders' alias scopes, or null.
-    // Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it.
+    const ArrayAliasScopes *scopes; ///< The alias scopes of the new arrays, or null for none.
+    /// Creates the pattern over `rt`'s declarations and `scopes`, which must outlive it. `scopes` may be null.
     SpanAllocOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt,
                         const ArrayAliasScopes *scopes = nullptr)
         : OpConversionPattern(tc, ctx), rt(rt), scopes(scopes) {}
@@ -1376,9 +1376,9 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
 
         auto cursorEcoType = cast<eco::SpanCursorType>(op.getCursor().getType());
         if (cursorEcoType.getFamily() == eco::SpanFamily::Chunk) {
-            // A ListBacking builder of `size` elements (plans/eco-span-05 D3, D7), allocated inline: the
-            // header (tag, kind, builder bit, size), `hd` 0, and a boxed backing's slots zeroed, all stored
-            // before any GC point. `size` is at most 510 (4096 bytes), as the template guarantees.
+            // Everything the collector reads is stored before any GC point: the header (tag, kind, builder bit and
+            // size), `hd` as 0, and zeros in the slots of a boxed backing. The object takes 16 + 8 * size bytes, and
+            // the marker's limit of 4096 bytes is where the limit of 510 elements comes from.
             auto i64 = rewriter.getI64Type();
             namespace ve = eco::detail::value_enc;
             Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
@@ -1411,7 +1411,7 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
             return success();
         }
         if (isIndexCursor(cursorEcoType)) {
-            // An array builder (plans/eco-span-03): eco_array_builder_alloc makes it a builder.
+            // eco_array_builder_alloc returns an array that is already a builder.
             auto i64 = rewriter.getI64Type();
             Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
             Value kind = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
@@ -1431,13 +1431,13 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
         }
 
         if (isStringCursor(cursorEcoType) && op->hasAttr("eco.small_u8") && unitBytes(cursorEcoType) == 1) {
-            // A short UTF-8 leaf (1 to 31 bytes, UTF-8 Strings enabled: the emitter's guarantee), allocated
-            // inline: the full header word, and the last word zeroed (the padding after the bytes; under 32
-            // bytes a leaf has no hash slot, HEAP_088). Its bytes are the cursor's to write; nothing between
-            // here and them can collect (SpanGCSafety rejects a String builder written across a GC point).
-            // With `eco.hash_slot` (String.slice's short copies, plans/native-vs-js-gaps-2.md M5) the leaf
-            // ends in a hash slot as makeUtf8LeafFromBytes(slot = true) gives it: kHashSlotFlag in the header
-            // and 4 more bytes (flatStringByteSize(n, 1, true)), the slot empty in the zeroed last word.
+            // The code that emits the op guarantees 1 to 31 bytes and that UTF-8 Strings are enabled. The header is
+            // stored, and the last word is zeroed. Without a hash slot that clears all the padding after the bytes;
+            // with one, up to 3 bytes of padding before the last word may stay unwritten. The cursor writes the bytes,
+            // and nothing before that can collect, because SpanGCSafety rejects a String written across a GC point. A
+            // leaf this short has a hash slot only with `eco.hash_slot`: then the header has the hash-slot flag and the
+            // object is 4 bytes longer before rounding. The slot is the end of the zeroed word, which marks it as
+            // empty.
             const bool slotted = op->hasAttr("eco.hash_slot");
             auto i64 = rewriter.getI64Type();
             namespace ve = eco::detail::value_enc;
@@ -1463,8 +1463,7 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
             return success();
         }
         if (isStringCursor(cursorEcoType)) {
-            // A String of `size` blank units of the cursor's width, final from here
-            // (eco_string_builder_alloc); the cursor writes through its data pointer.
+            // A String of `size` units of the cursor's width, whose contents the cursor writes.
             auto i64 = rewriter.getI64Type();
             Value n = LLVM::ZExtOp::create(rewriter, loc, i64, adaptor.getSize());
             Value w = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
@@ -1504,16 +1503,11 @@ struct SpanAllocOpLowering : public OpConversionPattern<eco::SpanAllocOp> {
     }
 };
 
-/**
- * Lowers eco.span.cursor to a cursor from the buffer's data pointer to that
- * pointer plus its length, both read from the runtime.
- */
-
-
-// Returns whether no op reads the end of the index cursor `cursor`, following it
-// through the ops that thread it into a new cursor (read, write, advance,
-// extract, copy). Any other user, `require` and `finish` among them, reads it,
-// as does a use the walk does not know (a loop or a branch).
+/// Returns whether no op reads the end of the index cursor `cursor`.
+///
+/// It follows the cursor through the ops that pass it on as a new cursor: read, write, advance, extract and copy. Loads
+/// and stores do not read the end. Any other use counts as reading it, including a require, a finish, a loop and a
+/// branch.
 static bool indexCursorEndUnused(Value cursor) {
     SmallVector<Value, 8> work{cursor};
     while (!work.empty()) {
@@ -1539,9 +1533,14 @@ static bool indexCursorEndUnused(Value cursor) {
     return true;
 }
 
+/// Lowers `eco.span.cursor` to a cursor over the whole body of an existing object.
+///
+/// A chunk backing gives `{0, capacity}` and an array `{0, length}`, or an end of 0 if the op has `eco.end_unused`. A
+/// String or Bytes value gives its data pointer and that pointer plus its length in bytes. A build with
+/// `ECO_HEAP_VALIDATE` also emits a check that an array has the cursor's element kind, or a String its unit width.
 struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanCursorOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1552,7 +1551,7 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
 
         auto cursorEcoType = cast<eco::SpanCursorType>(op.getType());
         if (cursorEcoType.getFamily() == eco::SpanFamily::Chunk) {
-            // A ListBacking: {0, capacity}, the capacity being `header.size` (plans/eco-span-05).
+            // The end is the backing's capacity.
             auto i64 = rewriter.getI64Type();
             Value cap = op->hasAttr(kEndUnusedAttr)
                 ? LLVM::ConstantOp::create(rewriter, loc, i64, 0).getResult()
@@ -1570,7 +1569,7 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
                 : LLVM::ZExtOp::create(rewriter, loc, i64,
                       arrayLength32(rewriter, loc, rt, adaptor.getBuffer())).getResult();
 #if ECO_HEAP_VALIDATE
-            // HEAP_046: a non-empty array has the element kind its Elm type gives.
+            // Checks that a non-empty array has the element kind of the cursor.
             Value kind = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
                                                   arrayKindOf(cursorEcoType));
             LLVM::CallOp::create(rewriter, loc, rt.arrayCheckKind,
@@ -1585,13 +1584,13 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
         Value ptr = bufferData(rewriter, loc, rt, cursorEcoType, adaptor.getBuffer());
         Value len;
         if (isStringCursor(cursorEcoType)) {
-            // A String's length in units (0 for the Empty constant), as bytes.
+            // The length is in units, and 0 for the Empty constant.
             len = unitsToBytes(rewriter, loc,
                 LLVM::CallOp::create(rewriter, loc, rt.stringLen,
                                      ValueRange{adaptor.getBuffer()}).getResult(),
                 cursorEcoType);
 #if ECO_HEAP_VALIDATE
-            // The String's width must be the cursor's (an all-ASCII form is u8, HEAP_032).
+            // Checks that the String's units have the cursor's width. A String in a UTF-8 form is all ASCII, and u8.
             Value w = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
                                                unitBytes(cursorEcoType));
             LLVM::CallOp::create(rewriter, loc, rt.stringCheckWidth,
@@ -1613,12 +1612,12 @@ struct SpanCursorOpLowering : public OpConversionPattern<eco::SpanCursorOp> {
     }
 };
 
-/**
- * Lowers eco.span.length to a call of `elm_bytebuffer_len`.
- */
+/// Lowers `eco.span.length` to a read of the number of elements, as an i32 or an i64 according to the op's result: a
+/// String's length in units, a chunk backing's capacity, an array's length, or a Bytes value's length from
+/// `elm_bytebuffer_len`.
 struct SpanLengthOpLowering : public OpConversionPattern<eco::SpanLengthOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanLengthOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1626,7 +1625,7 @@ struct SpanLengthOpLowering : public OpConversionPattern<eco::SpanLengthOp> {
     matchAndRewrite(eco::SpanLengthOp op, OpAdaptor adaptor,
                     ConversionPatternRewriter &rewriter) const override {
         if (op.getFamily() == eco::SpanFamily::String) {
-            // `__eco_string_len_inline`: 0 for an embedded constant, else the header size.
+            // The marker gives 0 for the Empty constant, and otherwise the size in the header.
             Value len = LLVM::CallOp::create(rewriter, op.getLoc(), rt.stringLen,
                                              ValueRange{adaptor.getBuffer()}).getResult();
             if (!op.getLength().getType().isInteger(64))
@@ -1647,13 +1646,13 @@ struct SpanLengthOpLowering : public OpConversionPattern<eco::SpanLengthOp> {
     }
 };
 
-/**
- * Lowers eco.span.require to an i1 that is true when `count` is at most the
- * number of bytes between the cursor's current pointer and its end, compared
- * unsigned in 64 bits. An i32 count is zero-extended first; an i64 count, a
- * length read from the data, is compared as it is, so neither a negative Elm
- * Int nor one of 2^32 or more passes (BFOPS_013).
- */
+/// Lowers `eco.span.require` to an i1 that is true when `count` is at most the number of elements between the cursor's
+/// position and its end.
+///
+/// The comparison is unsigned and in 64 bits. An i32 count is zero-extended. An i64 count, such as a length read from
+/// the data, is compared as it is, so a negative Elm Int does not pass, and one of 2^32 or more is not cut short.
+///
+/// The cursor must not be past its end, which nothing checks: the number left would wrap to a huge one.
 struct SpanRequireOpLowering : public OpConversionPattern<eco::SpanRequireOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -1691,10 +1690,8 @@ struct SpanRequireOpLowering : public OpConversionPattern<eco::SpanRequireOp> {
     }
 };
 
-/**
- * Lowers eco.span.advance: an index cursor's position plus `count`, or a byte
- * cursor's pointer `count` bytes on.
- */
+/// Lowers `eco.span.advance` to the cursor `count` elements further on, with the same end. An i32 count is
+/// zero-extended. Nothing checks the new position.
 struct SpanAdvanceOpLowering : public OpConversionPattern<eco::SpanAdvanceOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -1721,13 +1718,13 @@ struct SpanAdvanceOpLowering : public OpConversionPattern<eco::SpanAdvanceOp> {
     }
 };
 
-/**
- * Lowers eco.span.write to a store of the value's low byte and a cursor one
- * byte further on.
- */
+/// Lowers `eco.span.write` to a store of one element at the cursor, and the cursor one element further on.
+///
+/// A pointer cursor stores the low byte (u8) or the low 16 bits (u16) of the value. An array cursor stores a slot, and
+/// for a boxed array the length then covers it.
 struct SpanWriteOpLowering : public OpConversionPattern<eco::SpanWriteOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanWriteOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1738,7 +1735,7 @@ struct SpanWriteOpLowering : public OpConversionPattern<eco::SpanWriteOp> {
         Type cursorType = getTypeConverter()->convertType(op.getType());
 
         if (isIndexCursorValue(op.getCursor())) {
-            // An array cursor: a store at the position, then the position one on.
+            // The verifier admits no chunk here, so the length can be kept.
             Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
             storeArraySlot(rewriter, loc, rt, adaptor.getBuffer(), pos, adaptor.getValue(),
                            op.getValue().getType(), op->hasAttr(kFreshBuilderAttr), ArrayAttr());
@@ -1767,15 +1764,12 @@ struct SpanWriteOpLowering : public OpConversionPattern<eco::SpanWriteOp> {
     }
 };
 
-/**
- * Lowers eco.span.write_scalar to an unaligned store of the value as the
- * scalar, and a cursor the scalar's width further on. An integer is truncated
- * to the width (a signed and an unsigned scalar of one width store the same
- * bits); an f32 is rounded from the f64.
- *
- * The bytes are swapped for big-endian and stored as they are otherwise, so
- * the result is right only on a little-endian target.
- */
+/// Lowers `eco.span.write_scalar` to an unaligned store of the value as the scalar, and the cursor the scalar's width
+/// further on. An integer is truncated to the width, so a signed and an unsigned scalar of one width store the same
+/// bits. An f32 is rounded from the f64.
+///
+/// The bytes are swapped for a big-endian write and stored as they are otherwise, which is right only on a
+/// little-endian target.
 struct SpanWriteScalarOpLowering : public OpConversionPattern<eco::SpanWriteScalarOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -1807,7 +1801,7 @@ struct SpanWriteScalarOpLowering : public OpConversionPattern<eco::SpanWriteScal
             width = 4;
             Value val32 = LLVM::FPTruncOp::create(rewriter,
                 loc, rewriter.getF32Type(), adaptor.getValue());
-            // Bitcast f32 to i32 for byte swapping
+            // Only an integer can be byte-swapped.
             Value asInt = LLVM::BitcastOp::create(rewriter,
                 loc, rewriter.getI32Type(), val32);
             if (bigEndian)
@@ -1817,7 +1811,7 @@ struct SpanWriteScalarOpLowering : public OpConversionPattern<eco::SpanWriteScal
         }
         case eco::SpanScalar::F64: {
             width = 8;
-            // Bitcast f64 to i64 for byte swapping
+            // Only an integer can be byte-swapped.
             Value asInt = LLVM::BitcastOp::create(rewriter,
                 loc, rewriter.getI64Type(), adaptor.getValue());
             if (bigEndian)
@@ -1841,15 +1835,11 @@ struct SpanWriteScalarOpLowering : public OpConversionPattern<eco::SpanWriteScal
     }
 };
 
-/**
- * Lowers eco.span.copy to one memcpy of `count` elements and both cursors that
- * many elements further on. For bytes, between the raw cursors; for an array,
- * between the slots at the cursors' positions, each base resolved once, after
- * which a boxed destination's length covers the copied slots (SPAN_005).
- */
+/// Lowers `eco.span.copy` to one memcpy of `count` elements, and both cursors that many elements further on. If the
+/// destination is a boxed array, its length is then raised to cover the copied slots.
 struct SpanCopyOpLowering : public OpConversionPattern<eco::SpanCopyOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanCopyOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1874,8 +1864,7 @@ struct SpanCopyOpLowering : public OpConversionPattern<eco::SpanCopyOp> {
             Value dnext = LLVM::AddOp::create(rewriter, loc, i64, dpos, n64);
             Value snext = LLVM::AddOp::create(rewriter, loc, i64, spos, n64);
             if (cast<eco::SpanCursorType>(op.getDstCursor().getType()).getElem() == eco::SpanElem::Boxed) {
-                // The length is raised only when something was copied: a zero copy into
-                // an empty builder leaves the length the builder has.
+                // The length only ever goes up, so a copy of no elements leaves the builder's length as it was.
                 Value lenPtr = arrayFieldPtr(rewriter, loc, rt, adaptor.getDst(),
                     LLVM::ConstantOp::create(rewriter, loc, i64,
                                              static_cast<int64_t>(layout::ArrayLengthOffset)),
@@ -1906,13 +1895,11 @@ struct SpanCopyOpLowering : public OpConversionPattern<eco::SpanCopyOp> {
     }
 };
 
-/**
- * Lowers eco.span.fill on an array builder to `eco_array_fill` with the value's
- * slot word, and the cursor `count` elements on.
- */
+/// Lowers `eco.span.fill`, which is on an array being built, to a call of `eco_array_fill` with the value as a slot
+/// word, and the cursor `count` elements further on.
 struct SpanFillOpLowering : public OpConversionPattern<eco::SpanFillOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanFillOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -1943,13 +1930,13 @@ struct SpanFillOpLowering : public OpConversionPattern<eco::SpanFillOp> {
     }
 };
 
-/**
- * Lowers eco.string.utf8_encode to a call of `elm_utf8_copy`, and a cursor
- * advanced by the byte count it returns.
- */
+/// Lowers `eco.string.utf8_encode` to a call of `elm_utf8_copy` at the cursor, and the cursor advanced by the number of
+/// bytes that the call returns.
+///
+/// `mayCollect` does not count this op as a GC point, so that function must not run a collection.
 struct StringUtf8EncodeOpLowering : public OpConversionPattern<eco::StringUtf8EncodeOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringUtf8EncodeOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                                const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
@@ -1974,16 +1961,14 @@ struct StringUtf8EncodeOpLowering : public OpConversionPattern<eco::StringUtf8En
     }
 };
 
-/**
- * Lowers an op whose only operand is a heap value and whose only result is an
- * i32, eco.string.utf8_width or eco.bytes.encoder_width (whichever `OpT` is),
- * to a call of `fn` on that value: `elm_utf8_width` or `elm_encoder_size`, the
- * runtime walker that measures an encoder tree's width in bytes.
- */
+/// Lowers `OpT`, which is `eco.string.utf8_width` or `eco.bytes.encoder_width`, to a call of a runtime function on the
+/// op's one operand, a heap value. The i32 that the call returns, a number of bytes, is the result.
+///
+/// `mayCollect` does not count these ops as GC points, so the function must not run a collection.
 template <typename OpT>
 struct WidthCallOpLowering : public OpConversionPattern<OpT> {
-    LLVM::LLVMFuncOp fn;
-    // Creates the pattern calling `fn`.
+    LLVM::LLVMFuncOp fn; ///< The function to call: `elm_utf8_width` or `elm_encoder_size`.
+    /// Creates the pattern that calls `fn`.
     WidthCallOpLowering(const TypeConverter &tc, MLIRContext *ctx, LLVM::LLVMFuncOp fn)
         : OpConversionPattern<OpT>(tc, ctx), fn(fn) {}
 
@@ -1997,17 +1982,13 @@ struct WidthCallOpLowering : public OpConversionPattern<OpT> {
     }
 };
 
-/**
- * Lowers eco.bytes.encoder_write to a call of `elm_encoder_write_into` at the
- * cursor's current pointer, and a cursor advanced by the byte count it
- * returns.
- *
- * `mayCollect` does not count this op as a GC point, so the walker must not
- * run a GC.
- */
+/// Lowers `eco.bytes.encoder_write` to a call of `elm_encoder_write_into` at the cursor, and the cursor advanced by the
+/// number of bytes that the call returns.
+///
+/// `mayCollect` does not count this op as a GC point, so that function must not run a collection.
 struct BytesEncoderWriteOpLowering : public OpConversionPattern<eco::BytesEncoderWriteOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     BytesEncoderWriteOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                                 const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
@@ -2033,21 +2014,18 @@ struct BytesEncoderWriteOpLowering : public OpConversionPattern<eco::BytesEncode
 };
 
 //===----------------------------------------------------------------------===//
-// Read Operations Lowering (Decoder)
+// Reads
 //===----------------------------------------------------------------------===//
 //
-// Each fixed-width read loads its bytes one at a time and assembles them in
-// the requested byte order, so it is independent of the target's endianness
-// and alignment. Integers are widened to i64 and floats to f64, and each read
-// yields the value and a cursor past it. No read checks the end; a preceding
-// eco.span.require is what checks the end.
+// `eco.span.read` and `eco.span.read_scalar` give the value and a cursor past it,
+// and do not check the end. The code that emits them must have checked, with an
+// `eco.span.require` or the bound of a loop.
 
-/**
- * Lowers eco.span.read to a byte load zero-extended to i64.
- */
+/// Lowers `eco.span.read` to a load of the element at the cursor, and the cursor one element further on. A u8 or u16
+/// unit is zero-extended to i64. An array element is loaded as its own type.
 struct SpanReadOpLowering : public OpConversionPattern<eco::SpanReadOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanReadOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2058,7 +2036,7 @@ struct SpanReadOpLowering : public OpConversionPattern<eco::SpanReadOp> {
         Type cursorType = getTypeConverter()->convertType(op.getResult().getType());
 
         if (isIndexCursorValue(op.getCursor())) {
-            // An array cursor: the slot at the position, then the position one on.
+            // An array cursor: load the slot at the position, then add one to the position.
             Value pos = indexCursorField(rewriter, loc, adaptor.getCursor(), 0);
             Value x = loadArraySlot(rewriter, loc, rt, adaptor.getBuffer(), pos, op.getValue().getType(),
                                     getTypeConverter(), /*resolved=*/false, ArrayAttr());
@@ -2085,9 +2063,8 @@ struct SpanReadOpLowering : public OpConversionPattern<eco::SpanReadOp> {
     }
 };
 
-// Returns the `n` bytes at `ptr` assembled into an integer of type `intType`
-// (n bits wide in all), the byte at `ptr` most significant when `bigEndian`.
-// Used by the 4- and 8-byte reads.
+/// Emits loads of the `n` bytes at `ptr`, one at a time, and returns them assembled into an integer of type `intType`,
+/// which must be `n` bytes wide. The byte at `ptr` is the most significant one if `bigEndian`, and otherwise the least.
 static Value loadBytesAsInt(OpBuilder &builder, Location loc, Value ptr, int n,
                             Type intType, bool bigEndian) {
     SmallVector<Value, 8> bytes;
@@ -2112,12 +2089,11 @@ static Value loadBytesAsInt(OpBuilder &builder, Location loc, Value ptr, int n,
     return val;
 }
 
-/**
- * Lowers eco.span.read_scalar to the scalar read at the cursor and a cursor
- * past it: i8 a byte load sign-extended to i64; u16 and i16 a 16-bit value
- * and u32 and i32 a 32-bit value, zero- or sign-extended to i64; f32 a 32-bit
- * pattern read as f32 and extended to f64; f64 a 64-bit pattern read as f64.
- */
+/// Lowers `eco.span.read_scalar` to a read of the scalar at the cursor, and a cursor past it.
+///
+/// The bytes are loaded one at a time and assembled in the byte order asked for, so the read does not depend on the
+/// alignment or the byte order of the target. An integer is extended to i64, with or without sign as the scalar says,
+/// and an f32 to f64.
 struct SpanReadScalarOpLowering : public OpConversionPattern<eco::SpanReadScalarOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -2154,11 +2130,11 @@ struct SpanReadScalarOpLowering : public OpConversionPattern<eco::SpanReadScalar
             Value eight = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI16Type(), 8);
             Value val16;
             if (bigEndian) {
-                // Big-endian: (b0 << 8) | b1
+                // (b0 << 8) | b1
                 Value shifted = LLVM::ShlOp::create(rewriter, loc, b0_16, eight);
                 val16 = LLVM::OrOp::create(rewriter, loc, shifted, b1_16);
             } else {
-                // Little-endian: (b1 << 8) | b0
+                // (b1 << 8) | b0
                 Value shifted = LLVM::ShlOp::create(rewriter, loc, b1_16, eight);
                 val16 = LLVM::OrOp::create(rewriter, loc, shifted, b0_16);
             }
@@ -2199,16 +2175,16 @@ struct SpanReadScalarOpLowering : public OpConversionPattern<eco::SpanReadScalar
     }
 };
 
-// Returns the converted form of the buffer `gc` found for `cursor`, or a null
-// value when it found none.
+/// Returns the converted value of the buffer that `gc` knows for `cursor`, or null if it knows none. `cursor` is a
+/// value from before the conversion.
 static Value convertedBufferOf(SpanGCSafety &gc, Value cursor,
                                ConversionPatternRewriter &rewriter) {
     Value buffer = gc.bufferOf(cursor);
     return buffer ? rewriter.getRemappedValue(buffer) : Value();
 }
 
-// Returns the i64 offsets of a lowered `cursor`'s current and end pointers
-// from `data`, the start of its buffer's body.
+/// Emits the distances in bytes, as i64s, of the current and the end pointer of the lowered pointer cursor `cursor`, in
+/// that order, from `data`, the start of its buffer's body.
 static std::pair<Value, Value> cursorOffsets(OpBuilder &builder, Location loc,
                                              Value cursor, Value data) {
     auto i64 = builder.getI64Type();
@@ -2219,13 +2195,11 @@ static std::pair<Value, Value> cursorOffsets(OpBuilder &builder, Location loc,
             LLVM::SubOp::create(builder, loc, end, base)};
 }
 
-/**
- * Lowers eco.span.cursor_offsets to the cursor's two offsets from the start of
- * its buffer's body.
- */
+/// Lowers `eco.span.cursor_offsets` to the distances in bytes of the cursor's two pointers from the start of its
+/// buffer's body.
 struct SpanCursorOffsetsOpLowering : public OpConversionPattern<eco::SpanCursorOffsetsOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanCursorOffsetsOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                                 const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
@@ -2242,13 +2216,11 @@ struct SpanCursorOffsetsOpLowering : public OpConversionPattern<eco::SpanCursorO
     }
 };
 
-/**
- * Lowers eco.span.cursor_rebase to a cursor at the given offsets from the
- * start of the buffer's body, as the body is at that point.
- */
+/// Lowers `eco.span.cursor_rebase` to a cursor at the given distances from the start of the buffer's body, wherever the
+/// body is when the op runs.
 struct SpanCursorRebaseOpLowering : public OpConversionPattern<eco::SpanCursorRebaseOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanCursorRebaseOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                                const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
@@ -2269,13 +2241,10 @@ struct SpanCursorRebaseOpLowering : public OpConversionPattern<eco::SpanCursorRe
     }
 };
 
-/**
- * Lowers eco.span.builder_end to a call of `elm_bytebuffer_builder_end` on the
- * buffer, which clears its builder bit.
- */
+/// Lowers `eco.span.builder_end` to a call of `elm_bytebuffer_builder_end`, which clears the buffer's builder bit.
 struct SpanBuilderEndOpLowering : public OpConversionPattern<eco::SpanBuilderEndOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanBuilderEndOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                              const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
@@ -2290,15 +2259,14 @@ struct SpanBuilderEndOpLowering : public OpConversionPattern<eco::SpanBuilderEnd
     }
 };
 
-/**
- * Lowers eco.span.finish. For the bytes family the publication point needs no
- * code; its use of the final cursor already placed any builder_end (SPAN_003).
- * For an array cursor it calls eco_array_builder_finish with the cursor's end,
- * which sets the length and clears the builder bit.
- */
+/// Lowers `eco.span.finish`, which marks the point where a filled object is published.
+///
+/// For an array it calls `eco_array_builder_finish`, which sets the length to the cursor's end and clears the builder
+/// bit. For a chunk backing it clears the bit inline. For Bytes and Strings it emits nothing: a Bytes builder is ended
+/// by its own `eco.span.builder_end`, and a String is never one.
 struct SpanFinishOpLowering : public OpConversionPattern<eco::SpanFinishOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanFinishOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2307,7 +2275,7 @@ struct SpanFinishOpLowering : public OpConversionPattern<eco::SpanFinishOp> {
                     ConversionPatternRewriter &rewriter) const override {
         auto ct = cast<eco::SpanCursorType>(op.getCursor().getType());
         if (ct.getFamily() == eco::SpanFamily::Chunk) {
-            // A ListBacking: clear the builder bit (HEAP_BUILDER_003); `hd` stays 0 (plans/eco-span-05).
+            // The builder bit is bit 31, the top bit of the lower half of the header word. `hd` stays 0.
             auto loc = op.getLoc();
             auto i32 = rewriter.getI32Type();
             Value base = LLVM::CallOp::create(rewriter, loc, rt.resolveFwd, ValueRange{adaptor.getBuffer()}).getResult();
@@ -2326,10 +2294,12 @@ struct SpanFinishOpLowering : public OpConversionPattern<eco::SpanFinishOp> {
     }
 };
 
-// Lowers a String eco.span.extract or eco.span.view: `helper` (eco_string_extract
-// or eco_string_view) on the cursor's unit offset in `buffer` and `count`, then the
-// cursor `count` units on, rebuilt from `buffer` after the call, which may collect
-// (RS4GC relocates `buffer`). Returns the new String and the new cursor.
+/// Lowers an `eco.span.extract` or `eco.span.view` of a String, and returns the resulting String and the new cursor, in
+/// that order.
+///
+/// It emits a call of `helper`, which must be `eco_string_extract` or `eco_string_view`, for the `count64` units at
+/// `cursor`, a cursor of type `ct` over `buffer`. The call may collect, so the new cursor, which has the struct type
+/// `cursorType` and is `count64` units further on, is made from `buffer` after it.
 static SmallVector<Value, 2> lowerStringSub(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt,
                                             LLVM::LLVMFuncOp helper, eco::SpanCursorType ct,
                                             Value buffer, Value cursor, Value count64,
@@ -2347,12 +2317,11 @@ static SmallVector<Value, 2> lowerStringSub(OpBuilder &b, Location loc, const Sp
     return {str, createCursor(b, loc, ptr, end, cursorType)};
 }
 
-/**
- * Lowers eco.span.view on a String cursor to `eco_string_view` (lowerStringSub).
- */
+/// Lowers `eco.span.view`, which is only on Strings, to a call of `eco_string_view`, and a cursor past the units that
+/// the view shares.
 struct SpanViewOpLowering : public OpConversionPattern<eco::SpanViewOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanViewOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2372,15 +2341,11 @@ struct SpanViewOpLowering : public OpConversionPattern<eco::SpanViewOp> {
     }
 };
 
-/**
- * Lowers eco.string.shape to the `__eco_string_shape_inline` marker (0 Empty, 1
- * UTF-8, 2 flat UTF-16, 3 rope), eco.string.width to `shape >= 2` (a rope reports
- * UTF-16, as SPAN_009 has it) and eco.string.flat to
- * `eco_string_flat(s)`.
- */
+/// Lowers `eco.string.width` to a test that the String's shape (see `StringShapeOpLowering`) is 2 or more. It is
+/// therefore true for a rope as well as for a flat UTF-16 String.
 struct StringWidthOpLowering : public OpConversionPattern<eco::StringWidthOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringWidthOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2396,9 +2361,11 @@ struct StringWidthOpLowering : public OpConversionPattern<eco::StringWidthOp> {
     }
 };
 
+/// Lowers `eco.string.shape` to a call of the `__eco_string_shape_inline` marker, which gives 0 for the Empty constant,
+/// 1 for a UTF-8 form, 2 for a flat UTF-16 form and 3 for a rope.
 struct StringShapeOpLowering : public OpConversionPattern<eco::StringShapeOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringShapeOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2411,9 +2378,10 @@ struct StringShapeOpLowering : public OpConversionPattern<eco::StringShapeOp> {
     }
 };
 
-// Lowers eco.string.utf8_enabled to a call of the gc-leaf eco_utf8_strings_enabled (an i8), tested against 0.
+/// Lowers `eco.string.utf8_enabled` to a call of `eco_utf8_strings_enabled`, whose i8 result is tested against 0.
 struct StringUtf8EnabledOpLowering : public OpConversionPattern<eco::StringUtf8EnabledOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringUtf8EnabledOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::StringUtf8EnabledOp op, OpAdaptor adaptor,
@@ -2426,10 +2394,11 @@ struct StringUtf8EnabledOpLowering : public OpConversionPattern<eco::StringUtf8E
     }
 };
 
-// Lowers eco.string.ascii_unit to a call of the gc-leaf eco_ascii_unit_string (P8.2), which EcoBackend turns into a
-// load of the table entry.
+/// Lowers `eco.string.ascii_unit` to a call of `eco_ascii_unit_string`. The back end normally replaces the call with a
+/// load from the runtime's table of one-unit Strings.
 struct StringAsciiUnitOpLowering : public OpConversionPattern<eco::StringAsciiUnitOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringAsciiUnitOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::StringAsciiUnitOp op, OpAdaptor adaptor,
@@ -2440,9 +2409,11 @@ struct StringAsciiUnitOpLowering : public OpConversionPattern<eco::StringAsciiUn
     }
 };
 
+/// Lowers `eco.string.flat` to a call of `eco_string_flat`, which returns a flat copy of a rope, and any other String
+/// itself.
 struct StringFlatOpLowering : public OpConversionPattern<eco::StringFlatOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringFlatOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2456,10 +2427,11 @@ struct StringFlatOpLowering : public OpConversionPattern<eco::StringFlatOp> {
 };
 
 //===----------------------------------------------------------------------===//
-// List nodes (plans/eco-span-05)
+// List nodes
 //===----------------------------------------------------------------------===//
 
-// Returns the i64 word at byte `off` of the heap object `obj`, read through the forwarding check.
+/// Emits a load of the word at byte `off` of the heap object `obj`, which goes through the `__eco_resolve_fwd` marker.
+/// The load has type `t`, an i32 or an i64, or i64 when `t` is null.
 static Value loadNodeWord(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt, Value obj, int64_t off,
                           Type t = Type()) {
     Value ptr = arrayFieldPtr(b, loc, rt, obj, LLVM::ConstantOp::create(b, loc, b.getI64Type(), off));
@@ -2467,8 +2439,9 @@ static Value loadNodeWord(OpBuilder &b, Location loc, const SpanRuntimeFuncs &rt
     return LLVM::LoadOp::create(b, loc, ty, ptr, ty.isInteger(32) ? 4 : 8);
 }
 
-// Converts the i64 word `w` of a slot to SSA type `valueType`: a boxed value through the slot-cast barrier, a
-// Float bitcast, a Char truncated.
+/// Emits the conversion of `w`, the i64 word of a slot, to an element whose type before conversion is `valueType`. A
+/// boxed value goes through the slot-cast barrier, a Float is bitcast, a Char truncated, and an Int is `w` itself. `tc`
+/// converts the type of a Char.
 static Value slotWordAs(OpBuilder &b, Location loc, Value w, Type valueType, const TypeConverter *tc) {
     if (isa<eco::ValueType>(valueType))
         return eco::detail::heapLoadI64ToValue(b, loc, w);
@@ -2479,9 +2452,11 @@ static Value slotWordAs(OpBuilder &b, Location loc, Value w, Type valueType, con
     return w;
 }
 
-/** Lowers eco.list.node_kind to the `__eco_list_node_kind_inline` marker (EcoBackend expands it). */
+/// Lowers `eco.list.node_kind` to a call of the `__eco_list_node_kind_inline` marker, which gives 0 for Nil, 1 for a
+/// cons cell and 2 for a chunk.
 struct ListNodeKindOpLowering : public OpConversionPattern<eco::ListNodeKindOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     ListNodeKindOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::ListNodeKindOp op, OpAdaptor adaptor,
@@ -2492,9 +2467,10 @@ struct ListNodeKindOpLowering : public OpConversionPattern<eco::ListNodeKindOp> 
     }
 };
 
-/** Lowers eco.list.cons_head: the word at 8 as the result's type. */
+/// Lowers `eco.list.cons_head` to a load of a cons cell's head as the type of the op's result.
 struct ListConsHeadOpLowering : public OpConversionPattern<eco::ListConsHeadOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     ListConsHeadOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::ListConsHeadOp op, OpAdaptor adaptor,
@@ -2505,9 +2481,10 @@ struct ListConsHeadOpLowering : public OpConversionPattern<eco::ListConsHeadOp> 
     }
 };
 
-/** Lowers eco.list.cons_tail: the word at 16, through the slot-cast barrier. */
+/// Lowers `eco.list.cons_tail` to a load of a cons cell's tail, through the slot-cast barrier.
 struct ListConsTailOpLowering : public OpConversionPattern<eco::ListConsTailOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     ListConsTailOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::ListConsTailOp op, OpAdaptor adaptor,
@@ -2518,9 +2495,12 @@ struct ListConsTailOpLowering : public OpConversionPattern<eco::ListConsTailOp> 
     }
 };
 
-/** Lowers eco.list.chunk: a ConsChunk's backing (8), offset (u32 at 16), len (u32 at 20) and next (24). */
+/// Lowers `eco.list.chunk` to loads of the fields of a `ConsChunk`: the backing at byte 8, the 32-bit offset at 16, the
+/// 32-bit length of the whole list from this node at 20, and the next node at 24. The offset and the length are
+/// zero-extended to i64.
 struct ListChunkOpLowering : public OpConversionPattern<eco::ListChunkOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     ListChunkOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::ListChunkOp op, OpAdaptor adaptor,
@@ -2537,13 +2517,11 @@ struct ListChunkOpLowering : public OpConversionPattern<eco::ListChunkOp> {
     }
 };
 
-/**
- * Lowers eco.list.make_chunk to an inline 32-byte allocation (`__eco_alloc_inline`) and the stores of every
- * field straight after it (HEAP_034(b)): the header (Tag_ConsChunk, the kind, size 0), the backing and next
- * through the slot-cast barrier, offset and len as u32.
- */
+/// Lowers `eco.list.make_chunk` to an inline allocation of a 32-byte `ConsChunk` and stores of all its fields. The
+/// offset and the length are truncated to 32 bits.
 struct ListMakeChunkOpLowering : public OpConversionPattern<eco::ListMakeChunkOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     ListMakeChunkOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::ListMakeChunkOp op, OpAdaptor adaptor,
@@ -2552,8 +2530,9 @@ struct ListMakeChunkOpLowering : public OpConversionPattern<eco::ListMakeChunkOp
         auto i64 = rewriter.getI64Type(), i32 = rewriter.getI32Type(), i8 = rewriter.getI8Type();
         auto hptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 1);
         namespace ve = eco::detail::value_enc;
-        // The pointer words after the allocation (a raw word must not be live across a GC point,
-        // REP_LLVM_001(a)); the slot-cast barriers between the bump and the stores are gc-leaf (HEAP_034(b)).
+        // The two pointers become raw words only after the allocation, because a raw word that is live across a GC
+        // point is not updated by the collector. The barriers that convert them are gc-leaf, so nothing between the
+        // allocation and the stores can collect.
         Value obj = LLVM::CallOp::create(rewriter, loc, rt.allocInline,
                                          ValueRange{LLVM::ConstantOp::create(rewriter, loc, i64, 32)}).getResult();
         Value bw = eco::detail::heapStoreValueToI64(rewriter, loc, adaptor.getBacking());
@@ -2576,16 +2555,21 @@ struct ListMakeChunkOpLowering : public OpConversionPattern<eco::ListMakeChunkOp
     }
 };
 
-// Lowers eco.string.rest_view (plans/native-vs-js-gaps.md N5) straight-line, as StringOps::unconsRest builds
-// the rest of a String: a StringSlice of a UTF-16 form or a UTF-8 view of a UTF-8 form, 24 bytes, allocated
-// inline (HEAP_034), sharing the units with the root base. The tag and the old offset are scalars read before
-// the bump; the base word is read after it from the String resolved again, since RS4GC relocates the String
-// across the bump's slow path and a raw word must not be live across it (REP_LLVM_001(a)). A slice's or view's
-// base is its own base, anything else's is itself (a large String's header, never its body, HEAP_026). The
-// offset load selects its address too: a 16-byte leaf has nothing at +16, and every String form is at least 16
-// bytes, so +8 is in bounds. Between the bump and the stores everything is gc-leaf (HEAP_034(b)).
+/// Lowers `eco.string.rest_view` to an inline allocation of a 24-byte object that shares the units of a flat String
+/// after its first code point: a `StringSlice` of a UTF-16 form, or a UTF-8 view of a UTF-8 form. It emits no branch.
+///
+/// The String must not be the Empty constant or a rope. `used` is the number of units in its first code point, and
+/// `length` the number after it. The emitted code checks none of this.
+///
+/// The new object refers to the root base, so slices and views never chain: the base of a String that is itself a slice
+/// or view, and otherwise the String, which for a large String is its header and not its body.
+///
+/// The allocation may collect. The tag and the old offset are plain numbers, so they are read before it. The word of
+/// the base is a raw pointer that the collector would not update, so it is read afterwards, from the String resolved
+/// again. Nothing between the allocation and the stores can collect.
 struct StringRestViewOpLowering : public OpConversionPattern<eco::StringRestViewOp> {
     const SpanRuntimeFuncs &rt;
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     StringRestViewOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
     LogicalResult matchAndRewrite(eco::StringRestViewOp op, OpAdaptor adaptor,
@@ -2607,6 +2591,9 @@ struct StringRestViewOpLowering : public OpConversionPattern<eco::StringRestView
         Value isView8 = isTag(ve::TagStringUtf8View);
         Value isView = LLVM::OrOp::create(rewriter, loc, isTag(ve::TagStringSlice), isView8);
         Value isU8 = LLVM::OrOp::create(rewriter, loc, isTag(ve::TagStringUtf8Leaf), isView8);
+        // Only a slice or view has an offset at byte 16, and a leaf may end there. For any other form the load reads
+        // the header instead, and its result is not used. The load of the base word at byte 8 below needs no such care,
+        // because every String object is at least 16 bytes.
         Value offRaw = LLVM::LoadOp::create(rewriter, loc, i32,
                                             LLVM::SelectOp::create(rewriter, loc, isView, at(b0, 16), b0), 4);
         Value off0 = LLVM::SelectOp::create(rewriter, loc, isView, offRaw, c32(0));
@@ -2623,7 +2610,7 @@ struct StringRestViewOpLowering : public OpConversionPattern<eco::StringRestView
         LLVM::StoreOp::create(rewriter, loc, hdrW, obj, 8);
         auto sb = LLVM::StoreOp::create(rewriter, loc, bw, at(obj, 8), 8);
         sb->setAttr("eco.boxed_slot", rewriter.getUnitAttr());
-        // The offset (u32) and a zero hash slot (u32) as one little-endian word.
+        // The 32-bit offset and an empty 32-bit hash slot, as one little-endian word.
         Value offNew = LLVM::AddOp::create(rewriter, loc, LLVM::ZExtOp::create(rewriter, loc, i64, off0), adaptor.getUsed());
         LLVM::StoreOp::create(rewriter, loc, LLVM::AndOp::create(rewriter, loc, offNew, c64(0xFFFFFFFFll)), at(obj, 16), 8);
         rewriter.replaceOp(op, obj);
@@ -2631,8 +2618,8 @@ struct StringRestViewOpLowering : public OpConversionPattern<eco::StringRestView
     }
 };
 
-// Returns `c & 0xFC00 == tag` for an i32 `c`: a high (0xD800) or low (0xDC00)
-// surrogate test.
+/// Emits a test that `c & 0xFC00` equals `tag`, for a UTF-16 unit `c` held as an i32. With 0xD800 it tests for a high
+/// surrogate, and with 0xDC00 for a low one.
 static Value surrogateIs(OpBuilder &b, Location loc, Value c, int64_t tag) {
     auto i32 = b.getI32Type();
     Value m = LLVM::AndOp::create(b, loc, c, LLVM::ConstantOp::create(b, loc, i32, 0xFC00));
@@ -2640,7 +2627,7 @@ static Value surrogateIs(OpBuilder &b, Location loc, Value c, int64_t tag) {
                                 LLVM::ConstantOp::create(b, loc, i32, tag));
 }
 
-// Returns the code point of the surrogate pair `hi`, `lo` (i32s).
+/// Emits the code point of the surrogate pair `hi`, `lo`, all i32s. The result means nothing for other units.
 static Value combinePair(OpBuilder &b, Location loc, Value hi, Value lo) {
     auto i32 = b.getI32Type();
     auto c = [&](int64_t v) { return LLVM::ConstantOp::create(b, loc, i32, v); };
@@ -2649,18 +2636,17 @@ static Value combinePair(OpBuilder &b, Location loc, Value hi, Value lo) {
     return LLVM::AddOp::create(b, loc, LLVM::AddOp::create(b, loc, h, l), c(0x10000));
 }
 
-// Loads the u16 unit at `p` as an i32.
+/// Emits a load of the UTF-16 unit at `p`, zero-extended to i32.
 static Value loadUnit16(OpBuilder &b, Location loc, Value p) {
     return LLVM::ZExtOp::create(b, loc, b.getI32Type(), LLVM::LoadOp::create(b, loc, b.getI16Type(), p));
 }
 
-/**
- * Lowers eco.span.read_char. On u8: the byte, one on. On u16, without a branch
- * (the op may sit in a single-block region): the unit `c0`, the unit after it
- * read from `ptr + 2` when that is before the end and from `ptr` otherwise, and
- * the pair's code point when `c0` is a high surrogate and the next a low one
- * inside the span (StringOps::nextCodePoint), else `c0`.
- */
+/// Lowers `eco.span.read_char` to a read of the code point at the cursor, and a cursor past it.
+///
+/// On u8 it is one byte. On u16 it is the two units of a surrogate pair, if a high surrogate is followed by a low one
+/// before the end, and otherwise the one unit as it is. No branch is emitted, because the op may be in a region that
+/// must have a single block. The second unit is therefore always loaded, from the first one's address when there is
+/// none before the end.
 struct SpanReadCharOpLowering : public OpConversionPattern<eco::SpanReadCharOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -2700,11 +2686,13 @@ struct SpanReadCharOpLowering : public OpConversionPattern<eco::SpanReadCharOp> 
     }
 };
 
-/**
- * Lowers eco.span.read_char_back: on u8 the byte before `pos`; on u16 the unit
- * before `pos`, combined with the one before it when that is a high surrogate
- * and it is a low one (StringOps::prevCodePoint), without a branch.
- */
+/// Lowers `eco.span.read_char_back` to a read of the code point that ends just before `pos`, and the position of its
+/// first unit.
+///
+/// On u8 it is the byte before `pos`. On u16 it is the unit before `pos`, combined with the one before that when the
+/// two are a surrogate pair. No branch is emitted: when `pos` is 1, the load of the earlier unit reads the later one
+/// again. `pos` counts units from the cursor's position, which must be the start of the String's units, and must be
+/// greater than 0. Nothing checks either.
 struct SpanReadCharBackOpLowering : public OpConversionPattern<eco::SpanReadCharBackOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -2744,13 +2732,11 @@ struct SpanReadCharBackOpLowering : public OpConversionPattern<eco::SpanReadChar
     }
 };
 
-/**
- * Lowers eco.span.write_char. On u8 the low byte, one on. On u16 without a branch:
- * for a code point above 0xFFFF the low surrogate is stored at `ptr + 2` and the
- * high one at `ptr`, four bytes on; otherwise the unit is stored at `ptr` twice
- * (the first store's address falls back to `ptr`), two on, so nothing is written
- * past a span that has room for one unit only.
- */
+/// Lowers `eco.span.write_char` to a store of the code point at the cursor, and a cursor past it.
+///
+/// On u8 it stores the low byte. On u16 it stores one unit, or a surrogate pair for a code point above 0xFFFF. No
+/// branch is emitted, so there are always two stores. For a single unit both go to the same address, so nothing is
+/// written past a span that has room for one unit only.
 struct SpanWriteCharOpLowering : public OpConversionPattern<eco::SpanWriteCharOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -2792,19 +2778,18 @@ struct SpanWriteCharOpLowering : public OpConversionPattern<eco::SpanWriteCharOp
     }
 };
 
-/**
- * Lowers eco.span.extract to a new object holding the next `count` elements
- * of `buffer` and a cursor past them.
- *
- * For bytes, the allocation may run a GC that moves the source buffer, so the
- * cursor's offsets are taken before it and the source pointer and new cursor
- * are rebuilt from the source buffer, an `!eco.value` RS4GC relocates, after
- * it. An array's index cursor needs nothing (SPAN_004). It keeps a reference
- * to `rt`, which must outlive it.
- */
+/// Lowers `eco.span.extract` to a value that holds the next `count` elements, and a cursor past them. With an index
+/// cursor the value is a new array. For Bytes it is a new object, or the Empty constant for no elements. For a String
+/// it comes from `eco_string_extract`, which copies the units unless it can return an existing String, such as the
+/// Empty constant for no units, the String itself for the whole of it, or a shared String of one ASCII unit.
+///
+/// The allocation may collect and move the source, a `ptr addrspace(1)` that RS4GC keeps up to date. For Bytes, the
+/// cursor's distances from the start of the source are therefore taken before the allocation, and the source pointer
+/// and the new cursor are made from them after it. For a String, `lowerStringSub` does the same around
+/// `eco_string_extract`. An array's index cursor needs nothing.
 struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
     const SpanRuntimeFuncs &rt;
-    // Creates the pattern over `rt`'s declarations, which must outlive it.
+    /// Creates the pattern over `rt`'s declarations, which must outlive it.
     SpanExtractOpLowering(const TypeConverter &tc, MLIRContext *ctx, const SpanRuntimeFuncs &rt)
         : OpConversionPattern(tc, ctx), rt(rt) {}
 
@@ -2819,9 +2804,8 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
                                                : LLVM::ZExtOp::create(rewriter, loc, i64, count).getResult();
 
         if (isIndexCursorValue(op.getCursor())) {
-            // A new array builder of `count` slots, one memcpy from the source's slots
-            // at the position, published. The source is a GC value across the
-            // allocation and the index cursor holds no pointer (SPAN_004).
+            // Fill a new array builder of `count` slots with one memcpy, then finish it. The source is a GC value
+            // across the allocation, and is resolved after it.
             auto ct = cast<eco::SpanCursorType>(op.getCursor().getType());
             Value kind = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(), arrayKindOf(ct));
             Value fresh = LLVM::CallOp::create(rewriter, loc, rt.arrayBuilderAlloc,
@@ -2850,7 +2834,7 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
 
         Value source = adaptor.getBuffer();
 
-        // Offsets of the cursor in the source, before the allocation.
+        // The cursor's distances from the start of the source, taken before the allocation.
         Value data0 = LLVM::CallOp::create(rewriter,
             loc, rt.bytebufferData, ValueRange{source}).getResult();
         auto [pos, endOff] = cursorOffsets(rewriter, loc, adaptor.getCursor(), data0);
@@ -2861,7 +2845,7 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
                 : count});
         Value newBuffer = allocCall.getResult();
 
-        // Re-derive the source pointer from the relocated buffer.
+        // The source may have moved, so find its bytes again.
         Value data1 = LLVM::CallOp::create(rewriter,
             loc, rt.bytebufferData, ValueRange{source}).getResult();
         Value srcPtr = LLVM::GEPOp::create(rewriter,
@@ -2884,21 +2868,16 @@ struct SpanExtractOpLowering : public OpConversionPattern<eco::SpanExtractOp> {
     }
 };
 
-/**
- * Lowers eco.string.utf8_decode to a call of `elm_utf8_decode` on the next
- * `count` bytes, a cursor past them, and an `ok` that is true when the result
- * is not null.
- *
- * `elm_utf8_decode` is given the buffer and an offset rather than a pointer,
- * because it allocates; its own comment says how it keeps the buffer safe.
- * The new cursor is rebuilt from the buffer after the call. The offset is
- * truncated to 32 bits. The pattern fails to match when `gc` knows no buffer
- * for the cursor. It keeps references to `rt` and `gc`, which must outlive it.
- */
+/// Lowers `eco.string.utf8_decode` to a call of `elm_utf8_decode` on the next `count` bytes, a cursor past them, and an
+/// `ok` that is true when the call's result is not null.
+///
+/// The call may collect, so it is given the buffer and an offset, truncated to 32 bits, rather than a pointer. The new
+/// cursor is made from the buffer after the call. The pattern fails to match when the analysis knows no buffer for the
+/// cursor.
 struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8DecodeOp> {
     const SpanRuntimeFuncs &rt;
-    SpanGCSafety &gc;
-    // Creates the pattern over `rt`'s declarations and `gc`'s buffers.
+    SpanGCSafety &gc; ///< The analysis that knows the buffer of each cursor.
+    /// Creates the pattern over `rt`'s declarations and `gc`'s buffers. Both must outlive it.
     StringUtf8DecodeOpLowering(const TypeConverter &tc, MLIRContext *ctx,
                                const SpanRuntimeFuncs &rt, SpanGCSafety &gc)
         : OpConversionPattern(tc, ctx), rt(rt), gc(gc) {}
@@ -2917,7 +2896,7 @@ struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8De
         auto [pos, endOff] = cursorOffsets(rewriter, loc, adaptor.getCursor(), data0);
         Value pos32 = LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), pos);
 
-        // elm_utf8_decode returns null for invalid UTF-8.
+        // elm_utf8_decode returns null for bytes that are not valid UTF-8.
         auto decodeCall = LLVM::CallOp::create(rewriter,
             loc, rt.utf8Decode, ValueRange{source, pos32, adaptor.getCount()});
         Value stringVal = decodeCall.getResult();
@@ -2927,7 +2906,7 @@ struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8De
         Value ok = LLVM::ICmpOp::create(rewriter,
             loc, LLVM::ICmpPredicate::ne, stringVal, nullPtr);
 
-        // Re-derive the cursor from the relocated buffer, advanced by count.
+        // The buffer may have moved, so make the cursor again from its bytes, advanced by `count`.
         Value data1 = LLVM::CallOp::create(rewriter,
             loc, rt.bytebufferData, ValueRange{source}).getResult();
         Value ptr = LLVM::GEPOp::create(rewriter,
@@ -2947,36 +2926,35 @@ struct StringUtf8DecodeOpLowering : public OpConversionPattern<eco::StringUtf8De
 // Pass Definition
 //===----------------------------------------------------------------------===//
 
-/**
- * The module pass `createSpanToLLVMPass` returns, registered as `span-to-llvm`.
- *
- * It converts only the top-level ops that contain a span-family op, and
- * converts no other op, though their operands may be bridged with
- * unrealized_conversion_cast. A module with no span-family op is left
- * unchanged.
- */
+/// The module pass that `createSpanToLLVMPass` returns. Its argument name is `span-to-llvm`.
+///
+/// It converts only the top-level ops that contain a span-family op (`isSpanFamilyOp`), in parallel. Inside them it
+/// converts only the span-family ops, though it may bridge the operands of others with unrealized_conversion_cast. A
+/// module with no span-family op is left unchanged.
 struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SpanToLLVMPass)
 
     StringRef getArgument() const override { return "span-to-llvm"; }
+    /// The text leaves out the String and list ops that are not `utf8_*`.
     StringRef getDescription() const override {
         return "Lower the eco.span, eco.string.utf8_* and eco.bytes.encoder_* ops to LLVM dialect";
     }
 
+    /// Adds the LLVM and eco dialects, whose ops the pass creates.
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<LLVM::LLVMDialect>();
         registry.insert<eco::EcoDialect>();
     }
 
+    /// Runs the pass on the module. It signals failure if the GC analysis or the conversion of any op fails, in which
+    /// case the module may be partly converted.
     void runOnOperation() override {
         ModuleOp module = getOperation();
         MLIRContext *ctx = &getContext();
 
-        // Find the top-level ops that hold a span-family op, scanning them in
-        // parallel chunks; each index's flag is written only by the chunk that
-        // holds it. Only those ops are analysed and converted, and a module
-        // with none gets no symbol table and none of the 12 runtime
-        // declarations.
+        // Find the top-level ops that hold a span-family op, scanning them in parallel chunks. A chunk writes only the
+        // flags of its own indices, and they are read after all chunks are done. A module with no such op gets no
+        // symbol table and none of the runtime declarations.
         SmallVector<Operation *> tops;
         for (Operation &op : *module.getBody())
             tops.push_back(&op);
@@ -2998,26 +2976,34 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
         if (spanTops.empty())
             return;
 
-        // One symbol table, shared by the declarations and the GC analysis.
+        // One symbol table, shared by the declarations and the GC analyses.
         OpBuilder builder(ctx);
         mlir::SymbolTable symTable(module);
         SpanRuntimeFuncs rtFuncs = ensureRuntimeFunctions(module, builder, symTable);
 
-        // Pre-create distinct alias scopes in deterministic module order so
-        // parallel chunks produce byte-identical IR and object files.
-        auto aliasDomain = LLVM::AliasScopeDomainAttr::get(ctx, StringAttr::get(ctx, "eco.span.array"));
+        // Make the alias scopes here, in module order. Most are distinct attributes, so making them in the parallel
+        // chunks would let the order in which threads run change the output. The domain has a fixed id, so that every run
+        // of this pass uses the same one. The scopes of an append helper have ids made from its name and their order in
+        // it, because each part of a program that is lowered alone has its own copy and the copies must be equal.
+        const StringAttr domainName = StringAttr::get(ctx, "eco.span.array");
+        auto aliasDomain = LLVM::AliasScopeDomainAttr::get(ctx, domainName, domainName);
         DenseMap<Operation *, LLVM::AliasScopeAttr> preAllocScopes;
         for (Operation *top : spanTops) {
+            auto name = top->getAttrOfType<StringAttr>(mlir::SymbolTable::getSymbolAttrName());
+            const bool copied = name && name.getValue().starts_with(eco::kListAppendHelper);
+            unsigned count = 0;
             top->walk([&](eco::SpanAllocOp a) {
-                if (isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
-                    preAllocScopes[a] = LLVM::AliasScopeAttr::get(aliasDomain);
+                if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
+                    return;
+                preAllocScopes[a] =
+                    copied ? LLVM::AliasScopeAttr::get(ctx, StringAttr::get(ctx, name.getValue() + "." + Twine(count++)),
+                                                       aliasDomain, StringAttr())
+                           : LLVM::AliasScopeAttr::get(aliasDomain);
             });
         }
 
-        // Analyze and convert each chunk of top-level span functions in
-        // parallel. `symTable` and `preAllocScopes` are read-only here; all
-        // analysis, alias-scope maps, and dialect-conversion state live per
-        // chunk.
+        // Analyse and convert chunks of `spanTops` in parallel. The chunks share `symTable`, `preAllocScopes` and
+        // `rtFuncs` and only read them. The analysis, the maps of alias scopes and the conversion belong to one chunk.
         std::atomic<bool> anyFailed{false};
         eco::forEachChunk(ctx, spanTops.size(), [&](size_t lo, size_t hi) {
             if (anyFailed.load(std::memory_order_relaxed))
@@ -3031,7 +3017,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                 }
             }
 
-            // Accesses to a builder allocated earlier in the block, no GC point between.
+            // Mark the accesses to a new array or chunk backing before the first GC point after its allocation.
             for (size_t i = lo; i < hi; ++i) {
                 spanTops[i]->walk([&](eco::SpanAllocOp a) {
                     if (!isIndexCursor(cast<eco::SpanCursorType>(a.getCursor().getType())))
@@ -3053,7 +3039,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                 });
             }
 
-            // Array cursors whose end nothing reads (an Array.get's) skip the length read.
+            // Mark the array and chunk cursors whose end nothing reads, as when a single element is read.
             for (size_t i = lo; i < hi; ++i) {
                 spanTops[i]->walk([&](eco::SpanCursorOp c) {
                     if (isIndexCursor(cast<eco::SpanCursorType>(c.getType())) &&
@@ -3062,7 +3048,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
                 });
             }
 
-            // The array builders' alias scopes (P3.7), read from the unconverted ops.
+            // Collect the alias scopes of the accesses while the ops are not yet converted.
             ArrayAliasScopes scopes;
             auto bufferOfAccess = [&](Value buffer) {
                 Value b = gcSafety.bufferOf(buffer);
@@ -3101,8 +3087,7 @@ struct SpanToLLVMPass : public PassWrapper<SpanToLLVMPass, OperationPass<ModuleO
 
             ConversionTarget target(*ctx);
             target.addLegalDialect<LLVM::LLVMDialect>();
-            // Every span-family op is converted; no other op is, as later passes
-            // lower them.
+            // Every span-family op must be converted. Any other op stays as it is, for later passes.
             target.markUnknownOpDynamicallyLegal([](Operation *op) { return !isSpanFamilyOp(op); });
 
             RewritePatternSet patterns(ctx);

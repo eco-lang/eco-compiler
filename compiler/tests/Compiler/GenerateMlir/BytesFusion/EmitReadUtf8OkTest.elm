@@ -1,18 +1,17 @@
 module Compiler.GenerateMlir.BytesFusion.EmitReadUtf8OkTest exposing (suite)
 
-{-| Checks that a fused decoder turns invalid UTF-8 into `Nothing` rather than
-`Just` a string.
+{-| Checks that the emitter of fused bytes decoders uses the validity result of a
+UTF-8 read, without which a decoder would give `Just` a string for invalid UTF-8.
 
-`eco.string.utf8_decode` has three results: the string, the advanced cursor and `ok`, an
-`i1` that is false when the bytes are not valid UTF-8. A separate `eco.span.require`
-only checks that enough bytes remain, so if the emitter dropped `ok` an invalid
-string would still decode to `Just` and nothing else would notice. Here
-`Emit.emitFusedDecoder` is driven directly with hand-built Loop IR (the
-decoder operations of `Compiler.GenerateMlir.BytesFusion.LoopIR`) and a stub
-expression compiler.
+`eco.string.utf8_decode` has three results: the string, the advanced cursor and `ok`,
+an `i1` that is false when the bytes are not valid UTF-8. The `eco.span.require`
+before it checks only that enough bytes remain, so it does not catch invalid ones.
+The tests call `Emit.emitFusedDecoder` directly, with hand-built decoder operations
+of `Compiler.GenerateMlir.BytesFusion.LoopIR` and a stub expression compiler.
 
-  - `ReadUtf8` with its length given by an expression: the emitted ops contain a
-    `eco.string.utf8_decode`, and the third result of each one is an operand of some op.
+  - `ReadUtf8` with its length given by an expression: the emitted ops contain an
+    `eco.string.utf8_decode`, and the third result of each one is an operand of some
+    op.
   - `ReadUtf8Var` with its length read earlier by `ReadU8`: the same assertion.
 
 Among what is not tested: which op consumes `ok`, or that it makes the decoder
@@ -71,7 +70,7 @@ stubCompile _ ctx =
     { ops = [ op ], resultVar = v, resultType = I64, ctx = ctx2 }
 
 
-{-| An empty development-mode code generation context.
+{-| A code generation context with empty tables and the default configuration.
 -}
 freshContext : Context
 freshContext =
@@ -79,15 +78,15 @@ freshContext =
 
 
 {-| Emits a fused decoder for `program` and passes if it contains at least one
-`eco.string.utf8_decode` and the third result of every one is an operand of some emitted
-op, at any nesting depth. Fails naming each unused result, or
+`eco.string.utf8_decode` and the third result of every one is an operand of some
+emitted op, at any nesting depth. Otherwise it fails, naming each unused result, or
 `<no ok result>` for a read with fewer than three results.
 -}
 expectOkUsed : IR.DecoderProgram -> Expectation
 expectOkUsed program =
     let
         ( ops, _, _ ) =
-            Emit.emitFusedDecoder stubCompile freshContext "%bytes" program
+            Emit.emitFusedDecoder Nothing stubCompile freshContext "%bytes" program
 
         all =
             List.concatMap flatten ops

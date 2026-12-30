@@ -1,6 +1,7 @@
 module Only exposing (main)
 
-{-| Test.only: only the marked test runs; the indexed suites are not queued.
+{-| A `Test.only` among the plain tests. The marked test must be the one test that runs: the plain
+test that would fail is left out, and the indexed suite is announced as not queued.
 -}
 
 import Eco.Test.Worker

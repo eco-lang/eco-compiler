@@ -229,9 +229,8 @@ runWith srcModule =
         defaults =
             Config.defaultLss
     in
-    -- NoPreMono (plans/staging-honesty-and-production-test-pipeline.md P1.4): this pins an LSS
-    -- analysis rule on a hand-written shape that pre-mono alias forwarding / eta-expansion
-    -- rewrite before the solver sees it.
+    -- Without the pre-monomorphization passes: the tests need the fixture's hand-written shape, and
+    -- alias forwarding or eta-expansion would rewrite it before the solver sees it.
     Pipeline.runSolverMonoWithLimitsNoPreMono Config.defaultLimits
         { defaults | enabled = True }
         srcModule
@@ -337,7 +336,7 @@ isPapSingleton name supplied (Mono.MonoGraph g) a =
     case a of
         Mono.LSet [ m ] ->
             case Dict.get m g.lssMemberOrigins of
-                Just (Mono.OriginPap _ n k) ->
+                Just (Mono.OriginPap _ n k _) ->
                     n == name && k == supplied
 
                 _ ->
@@ -355,7 +354,7 @@ papMembersOf name (Mono.MonoGraph g) =
     Dict.foldl
         (\m origin acc ->
             case origin of
-                Mono.OriginPap _ n _ ->
+                Mono.OriginPap _ n _ _ ->
                     if n == name then
                         m :: acc
 

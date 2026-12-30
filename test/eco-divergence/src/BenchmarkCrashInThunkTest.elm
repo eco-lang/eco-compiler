@@ -1,9 +1,11 @@
 module BenchmarkCrashInThunkTest exposing (main)
 
-{-| A crash inside the function `Benchmark.LowLevel.sample` measures ends the program natively and on
-the JVM (plans/eco-0.3.0-elm-explorations-06-benchmark-kernel.md, B3). Benchmark.js catches the
-exception and fails the Task with `UnknownError`; eco's kernels catch nothing, so `after` is never
-logged and the exit status is 1, with the crash's own message.
+{-| A crash inside the function that `Benchmark.LowLevel.sample` measures ends the program natively
+and on the JVM, where eco's `sample` does not catch it. Elm's `Benchmark.js` catches the exception
+of this program's `Debug.todo` and fails the task with `UnknownError`.
+
+The checks are that the crash's own message is printed, that `after`, which `update` logs when the
+task finishes or fails, is not, and that the exit status is 1.
 
 -}
 
@@ -17,6 +19,8 @@ import Benchmark.LowLevel as LowLevel
 import Task
 
 
+{-| The result of the measurement. It never arrives here, because the crash ends the program first.
+-}
 type Msg
     = Sampled (Result LowLevel.Error Float)
 

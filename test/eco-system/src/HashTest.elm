@@ -1,10 +1,17 @@
 module HashTest exposing (main)
 
-{-| eco's value hash gives equal values equal hashes, whatever their representation: Strings built in
-different ways (and, for lengths across the String hash's 32-unit rounds, flat copies, slices and
-ropes of many short UTF-8 and UTF-16 leaves), `0` and `-0`, records, tuples, custom types (an erased wrapper, a Maybe-shaped type,
-a tagged union), lists built by `::` and by `List.range`, Dicts and SeqDicts built in different
-orders. No hash number is pinned: they differ between backends and programs.
+{-| Checks that values which are equal by `==` have the same hash however they were built.
+Otherwise a `SeqDict` could miss a key it holds. No hash number is pinned here, since they differ
+between hosts and can differ between programs.
+
+  - `strings` compares Strings built in different ways, and `forms` does so for joined pieces, a
+    flat copy and a slice, with and without characters outside ASCII. The runtime hashes a String
+    in blocks of units, so the lengths run from one unit to past the size of a block. The joined
+    pieces are meant to be ropes of many short leaves.
+  - `numbers` includes `0.0` and `-0.0`.
+  - `structures` covers tuples, records, custom types of three shapes and lists.
+  - `containers` covers a Dict and SeqDicts built by different operations.
+  - `inRange` checks that three hashes lie from 0 to 2^32 - 1.
 
 -}
 
@@ -22,15 +29,21 @@ import Task
 import TestHash
 
 
+{-| A type with one constructor around an Int.
+-}
 type Id
     = Id Int
 
 
+{-| A type of the shape of `Maybe`.
+-}
 type Opt
     = None
     | Some ( Int, Int )
 
 
+{-| A type with a constant, a constructor with a Float field and one with a record field.
+-}
 type Shape
     = Dot
     | Circle Float
@@ -42,11 +55,15 @@ main =
     System.simpleProgram (\_ -> Task.succeed (report ()))
 
 
+{-| Returns whether `a` and `b` are equal and have the same hash.
+-}
 same : a -> a -> Bool
 same a b =
     a == b && TestHash.sameHash a b
 
 
+{-| Logs what the `CHECK` lines compare.
+-}
 report : () -> ()
 report () =
     let

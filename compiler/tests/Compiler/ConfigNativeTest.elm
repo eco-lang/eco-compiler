@@ -1,14 +1,13 @@
 module Compiler.ConfigNativeTest exposing (suite)
 
-{-| Checks the `native` settings of `eco-config.json` (`Compiler.Config.NativeConfig`,
-plans/native-options-tidy-up.md step 2.1) and the five settings the decoder
-used to ignore (step 3.1). Without these tests a file could set the backend
-settings and have them dropped, an out-of-range level could reach the driver,
-or a native setting could enter the cache key and rebuild every module when
-only the lowering changed.
+{-| Checks the `native` settings of `eco-config.json`
+(`Compiler.Config.NativeConfig`) and five report and validation settings.
+Without these tests a file could set them and have them dropped, an
+out-of-range level could reach the backend, or a native setting could enter the
+cache key and rebuild every module when only the lowering changed.
 
 The fixtures are short JSON documents written inline, decoded with
-`Config.decoder`.
+`Config.decoder`, and records where a document cannot give the value.
 
 What the tests establish:
 
@@ -16,8 +15,9 @@ What the tests establish:
     settings; an unknown `parallelOpt` word keeps the default.
   - `Config.clamp` brings `optLevel` 7 to 3 and `splitCodegen` -2 to 0 with a
     warning each, and leaves the default without one; a file's `optLevel` 7 is
-    clamped to 3 (a file cannot hold a negative number).
-  - `Config.hash` is the same whatever the native settings.
+    clamped to 3.
+  - `Config.hash` is the same for the default and for a configuration that
+    changes all three native settings.
   - `list.report`, `cse.report`, `mono.diffDump`, `mono.validate` and
     `mono.stagingReport` decode from the file.
 
@@ -29,7 +29,8 @@ import Expect
 import Test exposing (Test, describe, test)
 
 
-{-| The native-settings and newly decoded settings tests.
+{-| The tests of the native settings and of the five report and validation
+settings.
 -}
 suite : Test
 suite =
@@ -80,7 +81,8 @@ default =
     Config.default
 
 
-{-| Decodes the JSON text `src` with `Config.decoder`.
+{-| Returns what `Config.decoder` reads from the JSON text `src`, or an error
+message quoting `src`.
 -}
 decode : String -> Result String Config.EcoConfig
 decode src =

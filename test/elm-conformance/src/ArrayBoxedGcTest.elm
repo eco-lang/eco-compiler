@@ -1,11 +1,14 @@
 module ArrayBoxedGcTest exposing (main)
 
-{-| `Array.map` and `Array.indexedMap` over 100,000 Strings with callbacks that allocate a new String
-for every element, and `Array.initialize` of 100,000 records, so collections fall between the writes
-of the boxed results (plans/eco-span-03-jsarray.md, P0 and D2: the collector traces a boxed array
-only up to its length). A lost or stale element changes a checksum.
+{-| `Array.map`, `Array.indexedMap` and `Array.initialize` with boxed results, while the collector
+runs.
 
-Recorded from Elm on node.
+The callbacks allocate for each of 100,000 elements, so that collections fall between the writes of
+the results. The collector traces an array only up to its length, so a result written but not yet
+counted would be lost or left pointing at the old place. Each row prints the length, a checksum over
+all the elements and one element, and a lost or stale element changes the checksum.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -16,16 +19,25 @@ Recorded from Elm on node.
 import Array exposing (Array)
 
 
+{-| The number of elements in each array.
+-}
 size : Int
 size =
     100000
 
 
+{-| The decimal text of each index, the source of both maps.
+-}
 strings : Array String
 strings =
     Array.initialize size String.fromInt
 
 
+{-| Returns a checksum of the length and the leading digits of each String, in order.
+
+The digits are those of the first three characters, and count as 0 when these are not a number.
+
+-}
 checksum : Array String -> Int
 checksum =
     Array.foldl (\s acc -> modBy 1000000007 (acc * 31 + String.length s + Maybe.withDefault 0 (String.toInt (String.left 3 s)))) 0

@@ -28,6 +28,9 @@ The tests establish:
     records with field index 0 and 1, an empty closed record and one extending
     `r`, an alias with its argument named `a` and named `b`, a type whose home
     package differs only in its author, and tuples of two and three elements.
+  - Sharing: which types `sharedDecoder` marks as `Shared`, with a type for each
+    rule of `SharedType.share`, and that `SharedType.expand` of what it reads
+    is what `decoder` reads, for hand-written and fuzzed types.
   - Round trip: a string table, the type table and one reference per type are
     encoded together and decode back to the same list of types. This is checked
     for seven hand-written types, one of them repeated, for 300 distinct type
@@ -35,8 +38,8 @@ The tests establish:
     300 entries the table is past the 256 that one-byte references can number,
     so its references are two bytes wide; the test checks the round trip, not
     the width. The string table is built from `TypeTable.collectStrings` alone,
-    so a string it failed to register would come back as a different string and
-    fail these comparisons.
+    so if it failed to register a string of these types, the encoding would
+    crash.
   - Children-first decoding: a hand-written table whose single row is an arrow
     referring to row 0, itself, fails to decode.
   - `refMaybe` returns `Nothing` for `List Int` against a table holding only
@@ -66,6 +69,7 @@ import Compiler.Core.StringTable as StringTable exposing (StringTable)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeIntern as TypeIntern
 import Compiler.IR.Typed.TypeTable as TypeTable
 import Compiler.IR.Typed.TypeVars as Vars
@@ -127,7 +131,14 @@ empty builder; each reference is the id `TypeTable.intern` gave.
 
 -}
 roundTrip : List (Can.Type Name) -> Maybe (List (Can.Type Name))
-roundTrip ts =
+roundTrip =
+    roundTripWith TypeTable.decoder
+
+
+{-| `roundTrip` with the type table read by `tableDecoder`.
+-}
+roundTripWith : (StringTable -> BD.Decoder (TypeTable.Decoded id)) -> List (Can.Type Name) -> Maybe (List (Can.Type id))
+roundTripWith tableDecoder ts =
     let
         ( revIds, tb ) =
             List.foldl
@@ -158,12 +169,12 @@ roundTrip ts =
                     )
                 )
 
-        dec : BD.Decoder (List (Can.Type Name))
+        dec : BD.Decoder (List (Can.Type id))
         dec =
             StringTable.tableDecoder
                 |> BD.andThen
                     (\st2 ->
-                        TypeTable.decoder st2
+                        tableDecoder st2
                             |> BD.andThen (\tdt -> decodeN (List.length ts) (TypeTable.refDecoder tdt))
                     )
     in
@@ -383,17 +394,136 @@ suite =
                 Expect.equal [ Just 0, Just 1, Just 2, Just 3 ]
                     (List.map (TypeTable.refMaybe tt) [ int, Can.TVar "a", listOf (Can.TVar "a"), Can.TLambda TypeIds.NoArrow int (listOf (Can.TVar "a")) ])
         , stampedIdsTests
+        , sharingTests
         ]
 
 
-{-| The stamped type of variable 1, `Int -> List Int`, and the `TypeIds` the stamping would hand the
-encoder for it: the type interned, and variable 1's entry pointing at it.
+{-| Expects the decoded forms of `ts`, read by `TypeTable.sharedDecoder`, to be `Shared`
+or not as `expected` says.
+-}
+expectShared : List Bool -> List (Can.Type Name) -> Expect.Expectation
+expectShared expected ts =
+    Expect.equal (Just expected)
+        (roundTripWith TypeTable.sharedDecoder ts
+            |> Maybe.map
+                (List.map
+                    (\t ->
+                        case t of
+                            Can.TVar (SharedType.Shared _ _) ->
+                                True
+
+                            _ ->
+                                False
+                    )
+                )
+        )
+
+
+{-| Expects `SharedType.expand` of the types read by `TypeTable.sharedDecoder` to be the
+types `TypeTable.decoder` reads.
+-}
+expectExpands : List (Can.Type Name) -> Expect.Expectation
+expectExpands ts =
+    Expect.equal (roundTrip ts)
+        (Maybe.map (List.map SharedType.expand) (roundTripWith TypeTable.sharedDecoder ts))
+
+
+{-| `TypeTable.sharedDecoder`: which rows it marks as `Shared`, one test per rule of
+`SharedType.share`, and that `SharedType.expand` gives back what `TypeTable.decoder`
+reads.
+-}
+sharingTests : Test
+sharingTests =
+    let
+        var : Can.Type Name
+        var =
+            Can.TVar "a"
+
+        rooted : Can.Type Name -> Can.Type Name -> Can.Type Name
+        rooted =
+            Can.TLambda (TypeIds.SolverRoot 3)
+
+        record : Can.Type Name -> Maybe Name -> Can.Type Name
+        record t ext =
+            Can.TRecord (Dict.fromList [ ( "x", Can.FieldType 0 int ), ( "y", Can.FieldType 1 t ) ]) ext
+    in
+    Test.describe "shared rows (sharedDecoder, ECOT_004)"
+        [ Test.test "a type variable is not shared" <|
+            \_ -> expectShared [ False ] [ var ]
+        , Test.test "unit is not wrapped, but does not stop the type around it" <|
+            \_ -> expectShared [ False, True ] [ Can.TUnit, listOf Can.TUnit ]
+        , Test.test "an arrow with a solver root is shared when both sides are shareable" <|
+            \_ -> expectShared [ True, False, False ] [ rooted int int, rooted var int, rooted int var ]
+        , Test.test "an arrow without a solver root is not shared, nor is a type that holds one" <|
+            \_ ->
+                expectShared [ False, False, False ]
+                    [ Can.TLambda TypeIds.NoArrow int int
+                    , listOf (Can.TLambda TypeIds.NoArrow int int)
+                    , rooted int (Can.TLambda TypeIds.NoArrow int int)
+                    ]
+        , Test.test "a named type is shared when all its arguments are shareable" <|
+            \_ -> expectShared [ True, True, True, False ] [ int, listOf int, listOf (listOf int), listOf var ]
+        , Test.test "a tuple is shared when all its elements are shareable" <|
+            \_ ->
+                expectShared [ True, True, False, False ]
+                    [ Can.TTuple int int Nothing
+                    , Can.TTuple int int (Just int)
+                    , Can.TTuple int var Nothing
+                    , Can.TTuple int int (Just var)
+                    ]
+        , Test.test "a record is shared when it has no extension variable and all its fields are shareable" <|
+            \_ ->
+                expectShared [ True, True, False, False ]
+                    [ record int Nothing, Can.TRecord Dict.empty Nothing, record var Nothing, record int (Just "r") ]
+        , Test.test "an alias is shared when it has no arguments and its body is shareable" <|
+            \_ ->
+                expectShared [ True, True, False, False ]
+                    [ Can.TAlias home "A" [] (Can.Filled (record int Nothing))
+                    , Can.TAlias home "A" [] (Can.Holey int)
+                    , Can.TAlias home "A" [] (Can.Filled var)
+                    , Can.TAlias home "A" [ ( "a", int ) ] (Can.Filled (listOf int))
+                    ]
+        , Test.test "a shared type names its row, and the types inside it are shared too" <|
+            \_ ->
+                Expect.equal
+                    (Just
+                        [ Can.TVar
+                            (SharedType.Shared 1
+                                (Can.TType (ModuleName.Canonical ( "elm", "core" ) "List")
+                                    "List"
+                                    [ Can.TVar (SharedType.Shared 0 (Can.TType home "Int" [])) ]
+                                )
+                            )
+                        ]
+                    )
+                    (roundTripWith TypeTable.sharedDecoder [ listOf int ])
+        , Test.test "expand gives back the hand-written types" <|
+            \_ ->
+                expectExpands
+                    [ int
+                    , listOf int
+                    , rooted int (listOf var)
+                    , record int (Just "r")
+                    , Can.TAlias home "A" [ ( "a", int ) ] (Can.Holey var)
+                    , Can.TAlias home "B" [] (Can.Filled (record (listOf int) Nothing))
+                    , Can.TTuple Can.TUnit int (Just int)
+                    ]
+        , Test.fuzzWith { runs = 200, distribution = Test.noDistribution } (Fuzz.listOfLengthBetween 1 6 (typeFuzzer 3)) "expand gives back fuzzed types" <|
+            expectExpands
+        ]
+
+
+{-| The stamped type of variable 1 in `stampedIds`: `Int -> List Int`, with a
+solver root on its arrow.
 -}
 stamped : Can.Type Name
 stamped =
     Can.TLambda (TypeIds.SolverRoot 1) int (listOf int)
 
 
+{-| A `TypeIds` with `stamped` interned and listed for variable 1. Variable 0 has
+no stamped type, and there are no other variables.
+-}
 stampedIds : TypeIntern.TypeIds
 stampedIds =
     let

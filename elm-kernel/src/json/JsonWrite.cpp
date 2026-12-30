@@ -1,6 +1,11 @@
 //===- JsonWrite.cpp - JSON text of a Json.Value ---------------------------===//
 //
-// See JsonWrite.hpp.
+// Arrays and objects are written by two loops of the same shape. `write` reads the plain forms, those that are not JSON
+// views, directly by index. When it meets a view it calls `writeNodeTree`, which reads the view, and everything inside
+// it, through the cursors of JsonMapping.hpp. A plain array or object inside a view is written there too.
+//
+// Each loop writes one value, then goes to the innermost container that is still open: it closes every one that is
+// complete, and takes the next child of the first that is not.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,18 +28,25 @@ namespace Elm::Kernel::JsonWrite {
 
 namespace {
 
+/// The digits of a `\u` escape, by value. They are in lower case, as `JSON.stringify` writes them.
 constexpr char kHex[] = "0123456789abcdef";
 
-/// Escapes UTF-16 units into a JSON string body, joining surrogate pairs across segments.
+/// A writer of the inside of one JSON string literal, which is given the contents in pieces.
+///
+/// The pieces are passed in order to `units` and `bytes`, and `finish` must be called after the last. A surrogate pair
+/// may be split between two pieces: a high surrogate is held back until what follows it is known. The caller writes the
+/// quotes.
 struct Escaper {
-    std::string& out;
-    uint32_t high = 0;  // a high surrogate waiting for its low half
+    std::string& out;   ///< Where the text is appended. Must outlive the `Escaper`.
+    uint32_t high = 0;  ///< The high surrogate that is held back, or 0.
 
+    /// Appends the unit `u` as a `\u` escape of four digits.
     void escapeUnit(uint32_t u) {
         out += "\\u";
         for (int s = 12; s >= 0; s -= 4) out.push_back(kHex[(u >> s) & 0xF]);
     }
 
+    /// Appends the UTF-8 encoding of `cp`, which must be at least 0x80, because `ascii` writes the rest.
     void codePoint(uint32_t cp) {
         if (cp < 0x800) {
             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
@@ -51,6 +63,7 @@ struct Escaper {
         }
     }
 
+    /// Appends the ASCII character `c`, escaped if JSON requires it.
     void ascii(uint32_t c) {
         switch (c) {
         case '"': out += "\\\""; return;
@@ -66,6 +79,8 @@ struct Escaper {
         }
     }
 
+    /// Takes the next UTF-16 unit, `u`. It is appended at once, unless it is a high surrogate, which is held back. One
+    /// that was held back before is appended first, or together with `u` if the two are a pair.
     void unit(uint32_t u) {
         if (high != 0) {
             if (u >= 0xDC00 && u <= 0xDFFF) {
@@ -82,11 +97,12 @@ struct Escaper {
         else codePoint(u);
     }
 
+    /// Takes the next `n` UTF-16 units, at `p`.
     void units(const u16* p, size_t n) {
         for (size_t i = 0; i < n; ++i) unit(p[i]);
     }
 
-    // ASCII bytes: copied in runs, escaping only what needs it.
+    /// Takes the next `n` characters, the ASCII bytes at `p`. Runs that need no escape are copied whole.
     void bytes(const u8* p, size_t n) {
         if (high != 0) {
             escapeUnit(high);
@@ -103,12 +119,14 @@ struct Escaper {
         out.append(reinterpret_cast<const char*>(p + run), n - run);
     }
 
+    /// Appends a high surrogate that is still held back, as an escape.
     void finish() {
         if (high != 0) escapeUnit(high);
         high = 0;
     }
 };
 
+/// Appends `v` to `out` in decimal.
 void writeInt(i64 v, std::string& out) {
     char buf[24];
     auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), v);
@@ -116,6 +134,7 @@ void writeInt(i64 v, std::string& out) {
     out.append(buf, end);
 }
 
+/// Appends `d` to `out` as a JSON number, or `null` if it is an infinity or NaN, which JSON cannot write.
 void writeFloat(f64 d, std::string& out) {
     if (!std::isfinite(d)) {
         out += "null";
@@ -125,23 +144,33 @@ void writeFloat(f64 d, std::string& out) {
     out.append(buf, StringOps::formatFloatShortest(d, buf));
 }
 
+/// An array or object in plain form that `write` has opened and not yet closed.
+///
+/// The pointers are to array forms (JsonValue.hpp) in the Elm heap and are not rooted, so they are stale after the next
+/// GC point.
 struct Frame {
-    const Custom* keys;    // an object's keys array form, or null for an array
-    const Custom* values;  // the elements or the values array form
-    u32 i, n;
+    const Custom* keys;    ///< The keys of an object, or null for an array.
+    const Custom* values;  ///< The elements of an array or the values of an object. Not null.
+    u32 i, n;              ///< The position of the next child, and the number of children, which is not 0.
 };
 
+/// Appends `s` to `out` as a JSON string literal, escaped as `writeString` does.
 void writeStr(const json::Str& s, std::string& out);
 
-// Writes the node `root` (a JSON view's typed contents, or anything a view reaches) by walking it through the
-// Json.Auto mapping's cursors (JsonMapping.hpp), `depth0` levels deep in the enclosing text.
+/// Appends the JSON text of the node `root`, and of everything in it, to `out`.
+///
+/// `indent` is as for `write`, but must already be in the range 0 to 10. `depth0` is the number of arrays and objects
+/// already open around the node in the text, and counts only for the indentation.
 void writeNodeTree(const json::Node& root, int indent, size_t depth0, std::string& out) {
+    /// An array or object that has been opened and not yet closed, with its next child read ahead. Reading ahead shows
+    /// whether there is a first child, which decides between `[` and `[]`.
     struct Frame {
+        /// Starts before the first child of `n`, an array or object. Reads no child yet.
         explicit Frame(const json::Node& n) : cursor(n), obj(n.kind == json::NodeKind::Object) {}
         json::Cursor cursor;
-        bool obj;
-        bool first = true;
-        bool has = false;
+        bool obj;  ///< Whether it is an object, not an array.
+        bool first = true;  ///< Whether no child has been taken yet, so that no comma is due.
+        bool has = false;   ///< Whether there is a child in `next`, and for an object its key in `key`.
         json::Str key;
         json::Node next;
     };
@@ -276,7 +305,6 @@ void write(uint64_t bits, int indent, std::string& out) {
             out += "null";
             break;
         }
-        // The next value to write, closing every container that is complete.
         for (;;) {
             if (stack.empty()) return;
             Frame& f = stack.back();

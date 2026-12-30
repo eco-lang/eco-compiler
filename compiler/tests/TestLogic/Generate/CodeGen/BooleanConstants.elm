@@ -1,7 +1,6 @@
 module TestLogic.Generate.CodeGen.BooleanConstants exposing (expectBooleanConstants)
 
-{-| Checks how a Bool is represented in generated MLIR (CGEN\_009, REP\_ABI\_001,
-REP\_CLOSURE\_001, FORBID\_CLOSURE\_001), so that a Bool passed as a raw `i1` into
+{-| Checks how a Bool is represented in generated MLIR, so that a Bool passed as a raw `i1` into
 a heap object, a closure or a call boundary fails a test instead of going
 unnoticed.
 
@@ -9,25 +8,28 @@ A Bool has two representations in the MLIR the code generator emits. In SSA
 operand context it is `i1`, a one-bit integer, which is what an `eco.case`
 with `case_kind` `"bool"` branches on. In a heap object, in a closure capture
 and at a function boundary it is `!eco.value`, a boxed value (True and False
-are embedded constants, HEAP\_010). `Compiler.GenerateMlir.Types` decides which
-representation applies where.
+are embedded constants: words that hold the value itself, with no heap object).
+`Compiler.GenerateMlir.Types` decides which representation applies where.
 
 `expectBooleanConstants` compiles a program to MLIR and fails, with one line
 per violation, on either of two kinds:
 
   - A True or False `eco.constant`, recognised by its integer `kind` attribute
     (1 for True, 0 for False, the eco dialect's constant kinds), whose results
-    are not exactly one `!eco.value`.
+    are not exactly one `!eco.value`. The code generator makes no such op: its
+    Bool literals are `i1`, and `eco.box` turns one into an `!eco.value`. So
+    this check has nothing to look at unless the generator comes to emit one.
   - An operand of type `i1` given to an op that crosses a heap, closure or
     call boundary: `eco.construct.*`, `eco.papCreate`, `eco.papCreateGroup`,
-    `eco.papExtend`, `eco.call` and `eco.return`. The operand's type is its
-    defined type, the type of the op result or block argument that introduces
-    the SSA name within the enclosing top-level op, not the op's
-    `_operand_types` record (`eco.papCreateGroup` has none).
+    `eco.papExtend`, `eco.call`, `eco.return` and `eco.to_heap`. The
+    operand's type is its defined type, the type of the op result or block
+    argument that introduces the SSA name within the enclosing top-level op, not
+    the op's `_operand_types` record (`eco.papCreateGroup` has none).
 
 Among what is not checked: an `i1` stored inside an SSA aggregate that
-`eco.to_heap` moves to the heap; and `i1` operands of any other op, such as
-`eco.yield` or the arithmetic and comparison ops where `i1` is legitimate.
+`eco.to_heap` moves to the heap, since that op's operand is the aggregate; and
+`i1` operands of any other op, such as `eco.yield` or the arithmetic and
+comparison ops where `i1` is legitimate.
 
 @docs expectBooleanConstants
 

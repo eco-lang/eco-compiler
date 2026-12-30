@@ -1,14 +1,20 @@
 module ProcessRunDurationTest exposing (main)
 
-{-| `runDuration` (plans/eco-system-library.md Phase 5 step 5.4, E.4):
-`sleep 10` is killed with SIGTERM long before it would end and the run fails
-with ProgramError -1. The bound is 5 s, half the sleep, not something tight: the
-test runs beside others, and a loaded host can take a second or more to kill
-and reap the child. A run that finishes before its (two minute) limit cancels the
-timer (TimerService::cancel), so the program then exits promptly instead of
-waiting for it: if it did not, the harness would time the test out. The same
-holds for the default shell, which may leave `sleep` running behind a killed
-`sh`; a killed run does not wait for the pipes to close.
+{-| Checks the `runDuration` of `ChildProcess.run`: a limit that did not kill the child would let a
+run go on for ever, and a limit left armed after the child has ended would keep the program running.
+
+  - `killed`: `sleep 10` is stopped with SIGTERM after 200 ms, and the run fails with
+    `ProgramError -1` and the output so far.
+  - `killed-shell`: the same under the default shell, which may leave `sleep` running behind a
+    killed `sh`. A killed run does not wait for the pipes to close.
+  - `finished`: a run that ends before its limit of two minutes succeeds, and its timer is
+    cancelled. Otherwise the program would wait for the timer, and the harness would time the test
+    out.
+
+`fast` says that the run took less than 5 seconds. That is half of the sleep and not something
+tighter, because the test runs beside others, and a loaded host can take a second or more to kill
+and reap the child.
+
 -}
 
 -- CHECK: killed: ProgramError -1 stdout=before| stderr= fast: True
@@ -22,6 +28,9 @@ import Task exposing (Task)
 import Time
 
 
+{-| Runs `task`, and adds to its text whether it took less than `limitMs` milliseconds, with the
+time it took if not.
+-}
 timed : Int -> Task Never String -> Task Never String
 timed limitMs task =
     Time.now

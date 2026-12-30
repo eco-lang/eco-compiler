@@ -1,11 +1,11 @@
 //===- Tls.cpp - eco/system kernel module Tls: binding bodies -------------===//
 //
-// A connect's configuration job and its socket connect run under one resume token: the job's hand-off
-// (`SysWorkPool::HandoffFn`) starts the connect on the eco thread under the token the job was submitted with, so no
-// Task runs between the two steps and nothing waits in a table for one to run (TLS-10). The only table is the set of
-// tokens whose configuration job is in flight, which tells the kill handle which step to cancel and the hand-off
-// whether the Task was killed meanwhile. It holds no HPointers, each entry is erased when its job's result is drained
-// or its job cancelled, and it is emptied when the heap generation changes.
+// A kill handle knows only the token of its connect, and must find out which step the connect is in. The table of
+// in-flight jobs answers that: a token is in it from just before its configuration job is submitted until the hand-off
+// runs, the job is cancelled or submitting it fails. The entry also tells the hand-off whether the Task was killed.
+//
+// The table holds no `HPointer`, so it needs no rooting. It belongs to one heap generation, and is emptied at its first
+// use after the generation has changed.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,6 +16,7 @@
 #include "eco-system/Socket/SocketTables.hpp"
 #include "eco-system/Tls/TlsContext.hpp"
 #include "eco-system/Tls/TlsTransport.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -27,29 +28,31 @@ namespace Eco::System {
 namespace {
 
 #ifdef _WIN32
-// The FErr message of every Tls kernel on Windows.
+// The message of the ENOTSUP failure of every function here on Windows.
 constexpr const char* kWindows = "eco/system: TLS is not supported on Windows yet";
 #endif
 
-// --- Payload decoding (these three do not allocate) --------------------------------
+// --- Payload decoding (none of these is a GC point) --------------------------------
 
 // Returns whether `b` is the Elm `True` constant.
 bool isElmTrue(HPointer b) { return ::Elm::hpBits(b) == ::Elm::hpBits(alloc::elmTrue()); }
 
-// Returns the Int in slot `slot` of a tuple whose kind mask is `mask`, whether stored unboxed or boxed.
+// Returns the Int in `u`, which must be slot `slot` of a tuple whose `header.unboxed` is `mask`. The slot may hold the
+// Int itself or a heap word for a boxed Int.
 int64_t slotInt(const Unboxable& u, u32 mask, int slot) {
     if (Elm::tupleFieldKind(mask, slot) == 1) return u.i;
     return static_cast<ElmInt*>(Allocator::resolveFast(u.p))->value;
 }
 
-// Returns the value of the boxed Elm Int `captured`.
+// Returns the value of `captured`, which must be a boxed Elm Int.
 int64_t payloadInt(HPointer captured) {
     return static_cast<ElmInt*>(Allocator::resolveFast(captured))->value;
 }
 
 // --- Resuming at once -------------------------------------------------------------
 
-// Resumes the Task with `task`, which replaces it before any work starts, and returns `()` as the body's kill handle.
+// Completes an async body's Task at once by calling `resume` with `task`, and returns `()` for the body to return as
+// its kill handle. The caller must have rooted `resume`.
 HPointer resumeNow(HPointer& resume, HPointer task) {
     Elm::StackRootGuard g(&task);
     Scheduler::callClosure1(resume, task);
@@ -60,27 +63,28 @@ HPointer resumeNow(HPointer& resume, HPointer task) {
 
 // --- connect (pool, then the socket connect) ----------------------------------------
 
-// What a configuration job produces: the connect's inputs and its client configuration, or a failure.
+// The result of a connect's configuration job: what to connect to and the configuration to use, or a failure.
 struct ConnectPrep {
     ConnectSpec spec;
     std::shared_ptr<TlsClientConfig> cfg;
-    std::string code, message;   // failure (code non-empty)
+    std::string code, message;   // The FErr of a failed build; `code` is empty if it succeeded.
 };
 
-// The tokens of connects whose configuration job is in flight, each mapped to whether its Task was killed meanwhile,
-// for heap generation `gen`.
+// The connects whose configuration job is in flight. `killed` maps the token of each to whether its Task has been
+// killed since a worker started the job. The entries belong to heap generation `gen`, which means nothing until `init`
+// is set.
 struct InflightTable {
     std::unordered_map<uint64_t, bool> killed;
     uint64_t gen = 0;
     bool init = false;
 };
 
-// Returns the table of in-flight configuration jobs, first emptying it if the heap generation has changed. Eco thread
-// only.
+// Returns the table of in-flight configuration jobs, first emptying it if the heap generation has changed since the
+// last call. The table is never destroyed, but its entries last only until such a change. Eco thread only.
 InflightTable& inflightConnects() {
-    static auto* t = new InflightTable();   // never destroyed
+    static auto* t = new InflightTable();
     uint64_t g = currentHeapGeneration();
-    if (!t->init || t->gen != g) {   // a dead heap's tokens are meaningless
+    if (!t->init || t->gen != g) {   // the tokens of a dead heap name no Task
         t->init = true;
         t->gen = g;
         t->killed.clear();
@@ -88,9 +92,12 @@ InflightTable& inflightConnects() {
     return *t;
 }
 
-// The kill handle's cancel for a TLS connect under `token`, as `CancelFn` defines it: removes the configuration job if
-// no worker has started it; else, while the job is in flight, records the kill for the hand-off and returns false (the
-// drain releases the hold); else cancels the socket connect the hand-off started.
+// Cancels the TLS connect under `token`, whichever step it is in. It is the `CancelFn` of the connect's kill handle,
+// and its result says whether that must release the hold.
+//
+// If no worker has started the configuration job, removes the job and returns true. If the job is running or its result
+// waits for the hand-off, records the kill and returns false, because `poolDrain` releases the hold. Otherwise returns
+// what `cancelPendingConnect` does.
 bool cancelTlsConnect(uint64_t token) {
     auto& t = inflightConnects();
     auto it = t.killed.find(token);
@@ -105,13 +112,16 @@ bool cancelTlsConnect(uint64_t token) {
     return cancelPendingConnect(token);
 }
 
-// The configuration job's hand-off: unless the Task was killed or the job failed, starts the connect with the TLS
-// client factory under the job's token and returns true. Otherwise returns false, and the drain finishes the job with
-// `connectPrepared` (or releases only, for a killed Task).
+// Starts the socket connect under `token` with the configuration in `pr`, and returns true. It is the `HandoffFn` of
+// the configuration job.
+//
+// If the Task was killed or the job failed, starts nothing and returns false, so that `poolDrain` finishes the job: it
+// only releases the hold of a killed Task, and fails any other. Throws what `socketContinueConnect` throws, and the
+// drain then fails the Task. The table entry is erased in every case.
 bool connectHandoff(uint64_t token, PoolResult& pr) {
     auto& t = inflightConnects();
     auto it = t.killed.find(token);
-    bool killed = it == t.killed.end() || it->second;   // absent: a dead heap's job
+    bool killed = it == t.killed.end() || it->second;   // absent: the job is from a dead heap
     if (it != t.killed.end()) t.killed.erase(it);
     if (killed || !pr.holds<ConnectPrep>()) return false;
     auto& r = pr.as<ConnectPrep>();
@@ -120,25 +130,30 @@ bool connectHandoff(uint64_t token, PoolResult& pr) {
     return true;
 }
 
-// Completes a configuration job the hand-off did not take: returns the FErr Task of the failed build.
+// Returns the Task that fails with the FErr of the failed build in `pr`. It is the `CompleteFn` of the configuration
+// job, called only when the hand-off returned false.
 HPointer connectPrepared(PoolResult& pr) {
     auto& r = pr.as<ConnectPrep>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
-    // Not reached: a successful build is always handed off, unless the Task was killed, which never completes it.
+    // Not reached: the hand-off refuses a successful build only if the Task was killed, and a killed Task's job is not
+    // completed.
     return failFErr("ECANCELED", "connect ECANCELED");
 }
 
 // --- listen (pool) -------------------------------------------------------------------
 
-// What the listen job produces: the server configuration and the listen outcome, or a configuration failure.
+// The result of a listen's job: the configuration and the outcome of `tcpListenOn`, or the failure to build the
+// configuration, in which case `cfg` is null and `listen` holds nothing. Destroying it closes a socket that was not
+// taken.
 struct ListenPrep {
     std::shared_ptr<TlsServerConfig> cfg;
-    ListenResult listen;           // owns the socket until completeListen takes it
-    std::string code, message;     // context failure (code non-empty)
+    ListenResult listen;           // Owns the socket until `completeListen` takes it.
+    std::string code, message;     // The FErr of a failed build; `code` is empty if it succeeded.
 };
 
-// Completes the listen: the FErr Task of a failed build, or `completeListen` of the outcome, with the TLS server
-// factory when the socket was opened.
+// Returns the Task that finishes the listen whose result is `pr`: a failure with the FErr of a failed build, or else
+// what `completeListen` returns, given a factory for the TLS server transport if a socket was opened. It is the
+// `CompleteFn` of the listen's job.
 HPointer listenPrepared(PoolResult& pr) {
     auto& r = pr.as<ListenPrep>();
     if (!r.code.empty()) return failFErr(r.code, r.message);
@@ -174,7 +189,7 @@ HPointer tlsConnectBody(HPointer captured, HPointer resume) {
         std::string serverName, pem;
         int64_t mode = 0;
         std::vector<std::string> alpn;
-        {   // copy everything out; nothing in this scope allocates, so the raw pointers stay valid
+        {   // no GC point in this scope, so the raw pointers stay valid
             Tuple3* p = asTuple3(captured);
             HPointer target = p->a.p;
             HPointer settings = p->b.p;
@@ -206,7 +221,7 @@ HPointer tlsConnectBody(HPointer captured, HPointer resume) {
         auto& s = Scheduler::instance();
         token = s.parkResume(resume, HoldKind::Task, "Tls.connect");
         counted = true;
-        // The kill handle first: it allocates, and a throw must leave neither a queued job nor a table entry.
+        // The kill handle first: making it may throw, and that must leave neither a queued job nor a table entry.
         HPointer kill = makeKillHandle(token, &cancelTlsConnect);
         Elm::StackRootGuard g(&kill);
         auto& inflight = inflightConnects().killed;
@@ -248,7 +263,7 @@ HPointer tlsListenBody(HPointer captured, HPointer resume) {
         int64_t port = 0, backlog = 511;
         bool ipv6Only = false;
         std::vector<std::string> alpn;
-        {   // copy everything out, as in tlsConnectBody
+        {   // no GC point in this scope, so the raw pointers stay valid
             Tuple3* p = asTuple3(captured);
             HPointer target = p->a.p;
             HPointer settings = p->b.p;
@@ -289,7 +304,7 @@ HPointer tlsListenBody(HPointer captured, HPointer resume) {
                 return PoolResult::of(std::move(r));
             },
             &listenPrepared, ErrShape::FErr);
-        return alloc::unit();   // no kill handle; a result never completed closes its socket
+        return alloc::unit();
 #endif
     )
 }
@@ -304,17 +319,16 @@ HPointer tlsInfoBody(uint64_t captured) {
         ensureSocketTables();
         ConnEntry* e = findConn(id);
         if (!e || !e->isTls) return failFErr("EINVAL", "info EINVAL: not a TLS connection");
-        TlsInfo info = e->tls;   // copied, so nothing below reads through `e`
+        TlsInfo info = e->tls;   // copied, so `e` need not stay valid
         HPointer protocol = alloc::listNil();
         HPointer alpn = alloc::listNil();
         HPointer cipher = alloc::listNil();
         Elm::StackRootGuard g({&protocol, &alpn, &cipher});
         protocol = alloc::allocStringFromUTF8(info.protocol);
         if (info.alpn.empty()) {
-            alpn = alloc::nothing();
+            alpn = alloc::shortNothing();
         } else {
-            HPointer s = alloc::allocStringFromUTF8(info.alpn);
-            alpn = alloc::just(alloc::boxed(s), true);   // fresh: the helper roots it
+            alpn = alloc::shortJust(alloc::allocStringFromUTF8(info.alpn));
         }
         cipher = alloc::allocStringFromUTF8(info.cipher);
         return succeed(alloc::tuple3(alloc::boxed(protocol), alloc::boxed(alpn), alloc::boxed(cipher), 0));

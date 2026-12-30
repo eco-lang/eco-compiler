@@ -1,8 +1,11 @@
 module Bitmap exposing (index, popCount32)
 
-{-| Bit counts over 32-bit bitmaps, for SeqDict's hash trie. Both functions read only the low 32 bits
-of their bitmap argument, so they give the same results natively (64-bit `Int`) and in JavaScript.
-On the native backend both are intrinsics that compile to a hardware population count.
+{-| A table of 32 slots, most of them empty, can be stored without the empty ones: an array holds
+the occupied slots in order, and a bitmap, an `Int` with one bit for each slot, says which those
+are. The place of a slot in the array is then the number of occupied slots before it. This module
+counts the bits that give that number.
+
+A bitmap is the low 32 bits of an `Int`, with slot 0 at the lowest bit.
 
 @docs index, popCount32
 
@@ -11,15 +14,20 @@ On the native backend both are intrinsics that compile to a hardware population 
 import Eco.Kernel.Bitmap
 
 
-{-| `index bitmap i` is the number of set bits of `bitmap` below bit `i mod 32`: the position, in a
-compressed array, of the element whose bit is `i`. Bits 32 and up of `bitmap` are ignored.
+{-| Returns the number of set bits of `bitmap` below bit `i`: the position of slot `i` in the array
+of occupied slots, or the position to insert it at if its bit is not set.
+
+`i` is taken modulo 32, and the bits of `bitmap` above the low 32 are ignored.
+
+    index 13 3 == 2
+
 -}
 index : Int -> Int -> Int
 index =
     Eco.Kernel.Bitmap.index
 
 
-{-| The number of set bits among the low 32 bits of an `Int`.
+{-| Returns the number of set bits among the low 32 bits of an `Int` from -2^53 to 2^53.
 -}
 popCount32 : Int -> Int
 popCount32 =

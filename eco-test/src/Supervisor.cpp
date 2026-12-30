@@ -1,25 +1,37 @@
 //===- Supervisor.cpp - The eco-test supervisor --------------------------------===//
 //
-// plans/eco-0.3.0-elm-explorations-11-eco-test-supervisor-and-reporters.md, Design 1-7:
+// The supervisor is one loop on one thread. Each pass waits a short time for data on the workers' pipes, handles the
+// protocol lines among it (ResultFrames.hpp), looks for workers that have ended, and checks the time limit. It is over
+// when every worker has ended, or at an interrupt or a tool error.
 //
-//   1. Processes and the event loop. `workers` worker processes start at once, with their stdin, stdout and stderr
-//      as pipes. One thread runs a loop that waits up to 50 ms for pipe data (WorkerIo.hpp), reads protocol lines
-//      from stdout, drains stderr into a 64 KiB ring and the worker's `.stderr` file, polls the children, and times
-//      the tests in flight through their slots.
-//   2. Start-up and the queue. The first `ready` gives the count, kind and suite table (every other worker must
-//      announce the same). The queue is a list of half-open id intervals walked by a cursor; ranges are dealt in
-//      ascending order with guided self-scheduling, `max(1, min(4096, remaining / (4 × workers)))`.
-//   3. Reading results. On `done`, the frames up to its byte count are read from the worker's result file and
-//      counted, the bitmap updated, records written to records.jsonl and their text handed to the reporter.
-//   4. Crashes, timeouts and restarts. A worker that dies holding a command is read to its last complete frame; its
-//      slot names the test that killed it (blamed: a crash record, reported as a failure), or none (unblamed: three
-//      in a row end the run). The ids it did not finish go to a replacement worker's private queue, never back to
-//      the shared queue, so every worker still sees ascending ids. A test whose (testsStarted, phase) has not
-//      changed for `--timeout` seconds of the supervisor's own clock is killed and recorded as timed out.
-//   5. The results directory (Results.hpp).
-//   6. The reporters (Report.hpp).
-//   7. Exit codes: 2 for no result, a kind other than Plain, or any failure, todo, crash or timeout; 1 for tool
-//      errors, a runner that cannot start, and SIGINT/SIGTERM; else 0.
+// Dealing. The ids to run are in one shared queue, in ascending order. An id is the number of a test, and one id can
+// stand for several runnable tests, called its runners, which are run one after another. A worker holds one command at
+// a time. When it is ready for another it gets a range from the front of the queue. The ranges are long at first and
+// shorter towards the end, so that the workers finish at about the same time.
+//
+// Reading. A worker's `done` line says how much of its result file is complete. The frames up to there are read,
+// counted, and passed to the store and the reporter.
+//
+// Ends. When a worker dies holding a command, its complete frames are read first. Then its slot (Slot.hpp) is asked
+// which test it was on. If that is a test of the command without a result, the test is normally blamed: its result is a
+// crash or a timeout. A test that was being built again to run the rest of its runners is not blamed, however. When no
+// test is blamed, the end is unblamed, and several unblamed ends in a row stop the run, because the cause is then
+// probably not a test. The end of a worker that announced it with `retire` is not counted.
+//
+// What is left of the command goes to the worker's replacement, in a private queue that it works through before it
+// turns to the shared one. The runners of a blamed id that came before the blamed one are not run again, even if their
+// frames were lost with the worker. The private queue keeps the ids to run in ascending order for each process, which
+// workers need to find plain tests quickly. Some ids before the last result may have no frame either. Such a gap can be
+// an id that the filter removed, but the RangeDone frame that would have counted it is normally missing, so gaps are
+// run again.
+//
+// A blamed test's record needs its labels, which the slot does not hold. The replacement is asked for them first, and
+// the record waits for the answer. If the replacement dies over that command, or its answer has no labels, labels are
+// made up from the test's id. If the test was still being built, building it for its labels could crash again, so
+// labels are made up at once.
+//
+// Time. The slot holds no clock. The supervisor notes when it sees a change in a slot's count of started ids or in its
+// phase, and measures from there with a clock of its own.
 //
 //===----------------------------------------------------------------------===//
 
@@ -63,28 +75,46 @@ namespace {
 
 // ========== Constants ==========
 
-constexpr int kTickMs = 50;                         // The loop's poll timeout (and timeout precision).
-constexpr uint64_t kMaxRange = 4096;                // The largest range dealt at once.
-constexpr std::size_t kStderrRing = 64 * 1024;      // The stderr kept in memory per worker.
-constexpr uint64_t kStderrFileCap = 16ull << 20;    // The stderr kept on disk per worker generation.
-constexpr int kTailLines = 20;                      // The stderr lines a crash record quotes.
-constexpr int kMaxUnblamed = 3;                     // Unblamed crashes in a row that end the run.
-constexpr int kMaxStartupFailures = 3;              // Start-up failures in a row that end the run.
-constexpr std::size_t kMaxCrashLogBytes = 16u << 20;  // The most of a crashed test's log read back.
-constexpr int kEofGraceMs = 5000;                   // How long a worker may live after closing its stdout.
+/// The longest that one pass of the loop waits for pipe data, in milliseconds. Ended workers and the time limit are
+/// checked between waits, so this is also about how late they can be noticed.
+constexpr int kTickMs = 50;
+/// The largest number of ids dealt to a worker at once.
+constexpr uint64_t kMaxRange = 4096;
+/// The number of bytes of each worker's latest diagnostic output that are kept in memory.
+constexpr std::size_t kStderrRing = 64 * 1024;
+/// The largest number of bytes of diagnostic output written to one worker's `.stderr` file. The rest is dropped.
+constexpr uint64_t kStderrFileCap = 16ull << 20;
+/// The largest number of lines of diagnostic output that a crash record quotes.
+constexpr int kTailLines = 20;
+/// The number of unblamed ends in a row, over all workers, that stops the run. The end of a worker that sent `retire`
+/// is not counted.
+constexpr int kMaxUnblamed = 3;
+/// The number of workers in a row, all ending before they are ready, that stops the run. Fewer do so if no worker is
+/// left and none has ever been ready.
+constexpr int kMaxStartupFailures = 3;
+/// The largest part of a crashed test's log text, in bytes, that is read back for the report.
+constexpr std::size_t kMaxCrashLogBytes = 16u << 20;
+/// How long a worker may go on running after its stdout has ended, in milliseconds, before it is killed.
+constexpr int kEofGraceMs = 5000;
 
 // ========== Signals ==========
 
-volatile std::sig_atomic_t gInterrupted = 0;  // Set by SIGINT or SIGTERM during a run.
-bool gLastInterrupted = false;                // The last run ended by an interrupt.
+/// Set by the signal handler when SIGINT or SIGTERM arrives, and cleared when a `SignalGuard` is created.
+volatile std::sig_atomic_t gInterrupted = 0;
+/// Whether the last run ended because of an interrupt.
+bool gLastInterrupted = false;
 
+/// Records that the run is to end. It is the handler of SIGINT and SIGTERM.
 extern "C" void onInterruptSignal(int) { gInterrupted = 1; }
 
-/**
- * Installs the run's signal handlers and restores the previous ones when destroyed.
- */
+/// The signal handling of a run, in force from construction until destruction.
+///
+/// SIGINT and SIGTERM set `gInterrupted`, and on POSIX SIGPIPE is ignored. The destructor restores the handlers that
+/// were there before. A guard can be neither copied nor moved. Guards must be destroyed in the reverse order of their
+/// creation, or the wrong handlers are restored.
 class SignalGuard {
 public:
+    /// Clears `gInterrupted`, and installs the handlers if `install` is true. Otherwise the guard changes no handler.
     explicit SignalGuard(bool install) : installed_(install) {
         gInterrupted = 0;
         if (!installed_) {
@@ -97,7 +127,7 @@ public:
         struct sigaction sa {};
         sa.sa_handler = onInterruptSignal;
         sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;  // No SA_RESTART: poll() returns at once with EINTR.
+        sa.sa_flags = 0;  // No SA_RESTART: an interrupted system call fails with EINTR.
         sigaction(SIGINT, &sa, &oldInt_);
         sigaction(SIGTERM, &sa, &oldTerm_);
         struct sigaction ign {};
@@ -138,15 +168,13 @@ private:
 
 // ========== Commands and the queue ==========
 
-/**
- * A command to a worker (ResultFrames.hpp, "The protocol").
- */
+/// A command to a worker, one of those that `ResultFrames.hpp` describes except `stop`.
 struct Command {
     enum class Kind { Run, Resume, Labels } kind = Kind::Run;
-    int64_t a = 0;  // Run: the first id; Resume, Labels: the id.
-    int64_t b = 0;  // Run: the end id; Resume: the first sub.
+    int64_t a = 0;  ///< Run: the first id. Resume and Labels: the id.
+    int64_t b = 0;  ///< Run: the id after the last. Resume: the first sub to run. Labels: not used.
 
-    // The command line, without the newline.
+    /// Returns the line that sends the command, without its newline.
     std::string text() const {
         switch (kind) {
             case Kind::Run:
@@ -159,7 +187,7 @@ struct Command {
         return "";
     }
 
-    // The `done` end the worker answers with.
+    /// Returns the number that must come first in the worker's `done` line for this command.
     int64_t doneEnd() const {
         switch (kind) {
             case Kind::Run:
@@ -173,13 +201,14 @@ struct Command {
     }
 };
 
-/**
- * The shared queue: half-open id intervals in ascending order and a cursor. Its size is the number of intervals,
- * never the number of ids.
- */
+/// The ids of the run that have not yet been dealt to a worker.
+///
+/// They are dealt in ascending order, each once. The queue is empty until `reset`. Its memory use depends on the number
+/// of intervals it was given, not on the number of ids.
 class IdQueue {
 public:
-    // Sets the intervals (sorted, disjoint, non-empty).
+    /// Replaces the contents with the ids of `intervals`, which are half-open and must be sorted, disjoint and not
+    /// empty.
     void reset(std::vector<std::pair<uint64_t, uint64_t>> intervals) {
         intervals_ = std::move(intervals);
         at_ = 0;
@@ -190,7 +219,9 @@ public:
         }
     }
 
-    // The next range of at most `maxLen` ids (within one interval), or nothing when the queue is empty.
+    /// Removes the next ids and returns them as a half-open range, or returns nothing if the queue is empty.
+    ///
+    /// The range has at most `maxLen` ids, where 0 counts as 1. It is shorter if an interval ends first.
     std::optional<std::pair<uint64_t, uint64_t>> take(uint64_t maxLen) {
         while (at_ < intervals_.size() && pos_ >= intervals_[at_].second) {
             ++at_;
@@ -208,17 +239,18 @@ public:
         return std::make_pair(a, b);
     }
 
-    // The ids not yet dealt.
+    /// Returns the number of ids left.
     uint64_t remaining() const { return remaining_; }
 
 private:
-    std::vector<std::pair<uint64_t, uint64_t>> intervals_;  // The queued ids.
-    std::size_t at_ = 0;                                    // The interval of the cursor.
-    uint64_t pos_ = 0;                                      // The next id.
-    uint64_t remaining_ = 0;                                // Ids not yet dealt.
+    std::vector<std::pair<uint64_t, uint64_t>> intervals_;  ///< As given to `reset`.
+    std::size_t at_ = 0;                                    ///< The interval that holds `pos_`.
+    uint64_t pos_ = 0;                                      ///< The next id to deal, unless its interval is used up.
+    uint64_t remaining_ = 0;
 };
 
-// The intersection of two sorted lists of disjoint half-open intervals.
+/// Returns the ids that are in both `x` and `y`, which must each be sorted lists of disjoint half-open intervals. The
+/// result is such a list too.
 std::vector<std::pair<uint64_t, uint64_t>> intersect(const std::vector<std::pair<uint64_t, uint64_t>>& x,
                                                      const std::vector<std::pair<uint64_t, uint64_t>>& y) {
     std::vector<std::pair<uint64_t, uint64_t>> out;
@@ -241,29 +273,29 @@ std::vector<std::pair<uint64_t, uint64_t>> intersect(const std::vector<std::pair
 
 // ========== The announced table ==========
 
-/**
- * One indexed suite of the `ready` table.
- */
+/// An indexed suite as a `ready` line describes it. Its ids are `first` to `first + size - 1`.
 struct SuiteEntry {
     std::string name;
     uint64_t first = 0;
     uint64_t size = 0;
-    bool queued = true;
+    bool queued = true;  ///< False when the run is restricted to plain tests, so that this suite is not run.
 };
 
-/**
- * What a worker announced in `ready`.
- */
+/// The contents of a worker's `ready` line: which tests there are.
 struct Announcement {
-    uint64_t count = 0;
-    std::string raw;               // The table JSON as sent, compared across workers.
-    std::string kind;              // "Plain", "Only", "Skipping" or "Invalid".
-    std::string error;             // For "Invalid".
-    uint64_t plain = 0;            // Plain ids are [0, plain).
+    uint64_t count = 0;            ///< The number of ids.
+    std::string raw;               ///< The JSON as sent, with which other workers' are compared.
+    std::string kind;              ///< "Plain", "Only", "Skipping" or "Invalid".
+    std::string error;             ///< Why the tests are invalid. Empty for the other kinds.
+    uint64_t plain = 0;            ///< The number of plain tests. Their ids come first, from 0.
     std::vector<SuiteEntry> suites;
 };
 
-// Parses `ready <count> <json>`'s arguments. Returns false with `error` set when malformed.
+/// Reads into `out` what follows `ready` on a worker's line: the count and the JSON.
+///
+/// Returns false, with the reason in `error`, if the count is not a number, the rest is not a JSON object, or the kind
+/// is not one of the four. `out` may then be partly filled. Nothing else is checked. A missing text counts as empty, a
+/// missing number as 0, and a missing "queued" as true.
 bool parseReady(std::string_view rest, Announcement& out, std::string& error) {
     const std::size_t sp = rest.find(' ');
     if (sp == std::string_view::npos) {
@@ -323,15 +355,14 @@ bool parseReady(std::string_view rest, Announcement& out, std::string& error) {
 
 // ========== Crash classification ==========
 
-/**
- * How a worker's end is described in a crash record.
- */
+/// The cause of a worker's end, as a crash record gives it.
 struct Classification {
-    std::string kind;  // CrashFields::kind.
-    std::string text;  // The first line of the record's description.
+    std::string kind; ///< A value for `CrashFields::kind`.
+    std::string text; ///< The first line of the record's description.
 };
 
-// The name of a POSIX signal, as test/SpawnedChildren.hpp prints it.
+/// Returns a name for the signal `sig`: its usual name for the common ones, and otherwise `signal` and the number. On
+/// Windows `sig` is an exception code, which is given in hexadecimal.
 std::string signalName(int sig) {
 #if defined(_WIN32)
     char buf[64];
@@ -361,7 +392,11 @@ std::string signalName(int sig) {
 #endif
 }
 
-// Classifies a worker's end from its exit and stderr (Design §4 step 4).
+/// Returns the likely cause of a worker's end, judged from `e` and from phrases found in `stderrTail`, the last of its
+/// diagnostic output.
+///
+/// `timedOut` says that it was killed at the time limit, which is `timeoutSeconds`, and then decides alone.
+/// `killedBySupervisor` says that the supervisor killed it for another reason.
 Classification classify(const Elm::platform::ChildExit& e, std::string_view stderrTail, bool timedOut,
                         double timeoutSeconds, bool killedBySupervisor) {
     if (timedOut) {
@@ -405,7 +440,7 @@ Classification classify(const Elm::platform::ChildExit& e, std::string_view stde
     return {"exit", "ended in an unknown way"};
 }
 
-// Describes how a process ended, for messages.
+/// Returns a phrase for how a process ended, for messages.
 std::string describeExit(const Elm::platform::ChildExit& e) {
     if (e.exited) {
         return "exit code " + std::to_string(e.code);
@@ -416,16 +451,19 @@ std::string describeExit(const Elm::platform::ChildExit& e) {
     return "an unknown end";
 }
 
-// The last `lines` lines of `text` (trailing line breaks dropped).
-// A worker's stderr without the report a runtime built with statistics prints as it exits: everything from the
-// first line that starts with "[gc-stats] " (the native runtime's GC statistics and the summaries after them),
-// which would otherwise fill the tail shown for a crash. The full stderr stays in worker-<w>.<gen>.stderr.
+/// Returns `text`, a worker's diagnostic output, without the statistics that some runtimes print as they exit, which
+/// would otherwise crowd out the lines that explain a crash.
+///
+/// Everything is cut from the first line that starts with `[gc-stats] `. The result refers to the memory of `text`. The
+/// worker's `.stderr` file still has the statistics, unless they were over its size limit.
 std::string_view withoutRuntimeReport(std::string_view text) {
     constexpr std::string_view kMarker = "[gc-stats] ";
     std::size_t at = text.compare(0, kMarker.size(), kMarker) == 0 ? 0 : text.find("\n[gc-stats] ");
     return at == std::string_view::npos ? text : text.substr(0, at);
 }
 
+/// Returns the last `lines` lines of `text`, or all of it if it has fewer. Line breaks at its end are dropped first.
+/// `lines` must be at least 1.
 std::string lastLines(std::string_view text, int lines) {
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
         text.remove_suffix(1);
@@ -441,7 +479,7 @@ std::string lastLines(std::string_view text, int lines) {
     return std::string(text.substr(at + 1));
 }
 
-// The protocol name of a report.
+/// Returns the name that the protocol's config line has for `report`. The text is static.
 const char* reportName(RunConfig::Report report) {
     switch (report) {
         case RunConfig::Report::ConsoleColor:
@@ -460,7 +498,7 @@ const char* reportName(RunConfig::Report report) {
     return "consoleNoColor";
 }
 
-// The supervisor's peak RSS in KiB (0 where unknown).
+/// Returns the peak resident set size of this process in KiB, or 0 if it is not known, as on Windows.
 uint64_t peakRssKb() {
 #if defined(_WIN32)
     return 0;
@@ -479,94 +517,109 @@ uint64_t peakRssKb() {
 
 // ========== Workers ==========
 
-/**
- * A test that crashed or timed out, waiting for its labels (or ready to report).
- */
+/// The result of a test blamed for a crash or a timeout, which may still lack the test's labels.
 struct PendingCrash {
     int64_t id = 0;
-    int32_t sub = -1;
+    int32_t sub = -1;  ///< -1 if the test was still being built.
     SlotNs::Phase phase = SlotNs::Phase::Building;
     bool timedOut = false;
     std::string description;
     CrashFields fields;
     std::vector<std::string> logs;
-    std::optional<LogRef> log;
-    double durationMs = 0;
-    std::vector<std::string> fallbackLabels;  // Used when no labels can be asked for.
+    std::optional<LogRef> log;  ///< No value if there is no log text. `logs` can hold less than this refers to.
+    double durationMs = 0;      ///< An estimate. 0 if the supervisor had not seen the worker start on the id.
+    std::vector<std::string> fallbackLabels;  ///< Used if the worker cannot supply the labels.
 };
 
+/// What a worker is doing, as far as the supervisor knows.
 enum class WorkerState {
-    Starting,  // Config sent, waiting for `ready`.
-    Idle,      // Ready, holding no command.
-    Busy,      // Holding `current`.
-    Stopping,  // `stop` sent.
-    Dead,      // Reaped and its pipes closed.
+    Starting,  ///< It has been sent its config and has not answered `ready`.
+    Idle,      ///< It is ready and holds no command.
+    Busy,      ///< It holds the command `Worker::current`. A worker that sent `retire` stays in this state.
+    Stopping,  ///< It has been sent `stop`.
+    Dead,      ///< The process has ended and its end is being, or has been, dealt with. Final.
 };
 
-/**
- * One worker process (one generation of worker slot `index`).
- */
+/// One worker process and what the supervisor knows about it.
+///
+/// Workers are numbered from 0, and a replacement takes over the number of the process it replaces, with the next
+/// generation. The number and the generation together name the process's files.
+///
+/// Destroying a `Worker` closes neither its pipes nor its `.stderr` file, and does not end the process. The supervisor
+/// has to do so first.
 struct Worker {
-    int index = 0;                       // Its slot.
-    int generation = 0;                  // Replacements of the slot get the next one.
-    Elm::platform::SpawnedChild child;   // The process.
-    int outKey = -1;                     // WorkerIo key of its stdout.
-    int errKey = -1;                     // WorkerIo key of its stderr.
-    bool outOpen = false;                // Its stdout is watched.
-    bool errOpen = false;                // Its stderr is watched.
+    int index = 0;                       ///< The worker's number, which is also that of its slot file.
+    int generation = 0;                  ///< 0 for the first process with this number.
+    Elm::platform::SpawnedChild child;
+    int outKey = -1;                     ///< The `WorkerIo` key of its stdout.
+    int errKey = -1;                     ///< The `WorkerIo` key of its stderr.
+    bool outOpen = false;                ///< Its stdout is being watched.
+    bool errOpen = false;                ///< Its stderr is being watched.
     fs::path resultsPath;
     fs::path logPath;
     fs::path stderrPath;
-    std::string logName;                 // The log file's name in the results directory.
-    std::FILE* stderrFile = nullptr;     // Its `.stderr` file.
-    uint64_t stderrBytes = 0;            // Bytes written to it.
-    uint64_t stderrDropped = 0;          // Bytes over the cap.
-    std::string ring;                    // The last kStderrRing bytes of stderr (and stdout noise).
-    std::string lineBuffer;              // A partial stdout line.
-    bool reaped = false;                 // Its exit status is known.
-    Elm::platform::ChildExit exit;       // How it ended.
-    Clock::time_point outEofAt{};        // When its stdout ended while it still ran.
+    std::string logName;                 ///< The name of `logPath` within the results directory.
+    /// Its `.stderr` file, owned. Null if it could not be opened or has been closed.
+    std::FILE* stderrFile = nullptr;
+    uint64_t stderrBytes = 0;            ///< Bytes written to `stderrFile`.
+    uint64_t stderrDropped = 0;          ///< Bytes left out of `stderrFile` because of `kStderrFileCap`.
+    /// The last `kStderrRing` bytes of its stderr and of stdout text outside the protocol.
+    std::string ring;
+    std::string lineBuffer;              ///< The start of a stdout line whose end has not arrived.
+    bool reaped = false;                 ///< There is no process left to wait for or kill.
+    Elm::platform::ChildExit exit;       ///< How it ended, if `reaped`. Both flags are false if that is not known.
+    Clock::time_point outEofAt{};        ///< When its stdout ended, if that was before it was reaped.
     WorkerState state = WorkerState::Starting;
-    std::optional<Command> current;      // The command it holds.
-    std::deque<Command> privateQueue;    // Requeued work, before the shared queue.
-    std::optional<PendingCrash> pendingCrash;  // A crash record waiting for this worker's `labels` answer.
-    std::string labelsPayload;           // The last Labels frame's JSON.
-    FrameReader frames;                  // Its result file.
-    // Progress of the current command, for the requeue after a crash.
-    int64_t cmdExpected = 0;             // The id after the last result frame.
-    std::optional<std::pair<int64_t, int32_t>> cmdLast;  // The last result (id, sub) of the command.
-    std::vector<std::pair<int64_t, int64_t>> cmdGaps;   // Ids of the command skipped by the frames.
-    std::optional<std::pair<int64_t, int32_t>> lastCounted;  // The last result counted from this generation.
-    // Timing through the slot.
-    uint64_t seenStarted = 0;
+    std::optional<Command> current;      ///< The command it holds, if it is `Busy`.
+    std::deque<Command> privateQueue;    ///< Work left by earlier generations, done before the shared queue's.
+    /// An earlier generation's crash, waiting for the labels from this worker.
+    std::optional<PendingCrash> pendingCrash;
+    std::string labelsPayload;           ///< The JSON of the current command's Labels frame.
+    FrameReader frames;                  ///< The reader of its result file.
+
+    // The progress of the current command, from which the work left after a crash is worked out
+    int64_t cmdExpected = 0;             ///< The id after the last one with a result, or the command's first id.
+    /// The id and sub of the command's last result. No value before the first.
+    std::optional<std::pair<int64_t, int32_t>> cmdLast;
+    std::vector<std::pair<int64_t, int64_t>> cmdGaps;   ///< Half-open ranges of ids that the results have passed over.
+    std::optional<std::pair<int64_t, int32_t>> lastCounted;  ///< As `cmdLast`, but over all of this process's commands.
+
+    // The state of the slot as last seen, by which the time limit and the duration of a crash are measured
+    uint64_t seenStarted = 0;            ///< `Snapshot::testsStarted`.
     SlotNs::Phase seenPhase = SlotNs::Phase::Idle;
-    Clock::time_point seenSince{};
-    bool timedOutKill = false;           // Killed at the timeout.
-    bool supervisorKill = false;         // Killed by the supervisor (timeout, interrupt, protocol error).
-    bool retired = false;                // Sent `retire` (JVM, after a caught stack overflow).
+    Clock::time_point seenSince{};       ///< When that state was first seen.
+
+    // Why it ended
+    bool timedOutKill = false;           ///< The supervisor killed it at the time limit.
+    bool supervisorKill = false;         ///< The supervisor killed it, for whatever reason.
+    bool retired = false;                ///< It sent `retire`, so its end is expected and no test is to blame.
 };
 
-/**
- * One supervisor run.
- */
+/// One run of the tests, from the empty results directory to the exit code.
 class Supervisor {
 public:
+    /// Prepares a run. `config` and `options` are not copied and must outlive the object.
     Supervisor(const RunConfig& config, const SupervisorOptions& options)
         : config_(config), options_(options), out_(options.outFd), err_(options.errFd) {}
 
+    /// Makes the run and returns its exit code. It may be called only once. No worker is left running when it returns.
     int run();
 
 private:
+    // Several of these functions return false when the run must end with a tool error. The reason is then in
+    // `pendingErrorText_`, unless the function has an `error` parameter for it.
+
     // ========== Messages ==========
 
-    // Prints `text` to the diagnostics descriptor at once.
+    /// Writes `text` to the diagnostics descriptor at once, after what has been written of the report.
     void say(const std::string& text) {
         out_.flush();
         err_.write(text);
         err_.flush();
     }
 
-    // Ends the run as a tool error: kills every worker, prints `message`, returns 1.
+    /// Ends the run as an error of eco-test's own: prints `message`, kills the workers, finishes the files, and returns
+    /// the exit code 1. The report stays unfinished.
     int toolError(const std::string& message) {
         say("eco-test: " + message + "\n");
         killAll();
@@ -576,80 +629,160 @@ private:
 
     // ========== Setup ==========
 
+    /// Creates `config_.resultsDir` if it does not exist, and deletes what it holds if it has an entry `slot-0` or
+    /// `summary.json`. Returns false, with the reason in `error`, if it cannot be created, or if it is something other
+    /// than an empty directory and has neither entry. It is then left alone. A failure to delete is ignored.
     bool prepareResultsDir(std::string& error);
+    /// Starts process `generation` of the worker `index`, which is to do the work in `privateQueue` first. If there is
+    /// a `pendingCrash`, the first command in `privateQueue` must be the `labels` command for its test, whose answer
+    /// completes the record.
+    ///
+    /// Returns false, with the reason in `error`, if the process cannot be started. On success the `Worker` of the
+    /// earlier generation is destroyed, so references to it become invalid.
     bool startWorker(int index, int generation, std::deque<Command> privateQueue,
                      std::optional<PendingCrash> pendingCrash, std::string& error);
+    /// Returns the config line for `w`, without its newline.
     std::string configLine(const Worker& w) const;
 
     // ========== The loop ==========
 
+    /// Returns whether `key` belongs to the stderr of a current worker.
     bool isErrKey(int key) const;
+    /// Takes in data from a worker's pipe, or its end. An event from a pipe of an earlier generation is ignored. A tool
+    /// error is reported in `pendingError_`.
     void handleEvent(const WorkerIo::Event& e);
+    /// Adds `data` to the diagnostic output of `w`, in memory and in its file, within the limits of both.
     void appendStderr(Worker& w, std::string_view data);
+    /// Handles `line`, a whole line from the stdout of `w` without its newline. A line that is not part of the protocol
+    /// is added to the diagnostic output. Returns false for a tool error, and also sets `pendingError_`. For a
+    /// bad record in the result file it sets `pendingError_` but can return true.
     bool handleLine(Worker& w, std::string_view line);
+    /// Handles a `ready` line, of which `rest` is what follows the word. Returns false for a tool error.
+    ///
+    /// The first one of the run decides which ids are queued and, if there are tests, begins the report. The others
+    /// must announce the same.
     bool onReady(Worker& w, std::string_view rest);
+    /// Handles a `done` line, of which `rest` is what follows the word: reads the results and gives `w` its next
+    /// command. Returns false for a tool error, except that a bad record is only reported in `pendingError_`.
     bool onDone(Worker& w, std::string_view rest);
+    /// Handles a `retire` line, of which `rest` is what follows the word: reads the results of a worker that is about
+    /// to exit with its command unfinished. Returns false for a tool error, except that a bad record is only reported
+    /// in `pendingError_`.
     bool onRetire(Worker& w, std::string_view rest);
+    /// Gives `w`, which must be ready and hold no command, its next one: from its private queue, or else a range from
+    /// the shared queue. With nothing left, or in a run without tests, it is told to stop. Always returns true.
     bool dispatch(Worker& w);
+    /// Sends `c` to `w` and makes it the current command. Always returns true: if the worker has died, that is found
+    /// when it is next polled.
     bool sendCommand(Worker& w, const Command& c);
+    /// Tells `w` to finish, and closes its stdin.
     void sendStop(Worker& w);
+    /// Takes in the results of `w` up to byte `limit` of its result file, opening the file if necessary. `limit` and
+    /// `exact` are as for `FrameReader::read`.
+    ///
+    /// Returns false, with the reason in `error`, if that fails. Without `exact`, a file that cannot be opened counts
+    /// as empty. A bad record is reported in `pendingError_` instead.
     bool readFrames(Worker& w, uint64_t limit, bool exact, std::string& error);
+    /// Takes in one frame from `w`: adds it to the counts, the store and the report. A result that does not come after
+    /// the last one from this process is only counted in `ignoredFrames_`. A PassRun or RangeDone frame that is too
+    /// short is ignored. The payload of a Labels frame is only kept, in `Worker::labelsPayload`. Sets `pendingError_`
+    /// for a record that cannot be parsed.
     void onFrame(Worker& w, const Frames::Frame& f);
+    /// Records that `w` has reported results for the `n` ids from `id` on. `sub` is that of the result if `n` is 1. For
+    /// more ids it is taken to be 0.
     void noteProgress(Worker& w, int64_t id, uint64_t n, int32_t sub);
+    /// Finds the workers that have ended, takes in what can still be read from their pipes, and deals with each end.
+    /// Also kills a worker that has outlived its stdout by `kEofGraceMs`. Returns false for a tool error.
+    ///
+    /// After an interrupt it returns early, so that ends caused by the interrupt are not taken for crashes.
     bool pollWorkers();
+    /// Deals with the end of `w`, which must have been reaped and its output read: closes its files, and starts a
+    /// replacement if there is work for one. Returns false for a tool error, and the files of a worker that held a
+    /// command may then still be open. `w` may have been destroyed on return.
     bool finishWorkerEnd(Worker& w);
+    /// Deals with the end of `w` while it held a command: finds the test to blame, if any, makes its record, and gives
+    /// the ids without a result, and the runners after the last one known, to a replacement. Runners of a blamed id
+    /// before the blamed one are not run again, even if they have no frame. Returns false for a tool error. `w` may
+    /// have been destroyed on return.
     bool handleCrash(Worker& w);
+    /// Kills each busy worker for which no change in the slot's count of started ids or in its phase has been seen for
+    /// longer than the time limit, if there is one. A worker is exempt while its slot is `Idle` or cannot be read
+    /// consistently. The runners of one id can share one such period. The end is dealt with when the worker is next
+    /// polled.
     void checkTimeouts();
+    /// Counts, stores and reports `pc` as a failed test with the given labels, innermost first.
     void emitCrash(PendingCrash& pc, const std::vector<std::string>& labels);
+    /// Returns the labels, innermost first, that `payload`, the JSON of a Labels frame, gives for the runner `sub`. For
+    /// a negative or unknown `sub` they are those of the first runner. Returns none if there are none or `payload` is
+    /// not in the expected form.
     std::vector<std::string> labelsFromPayload(const std::string& payload, int32_t sub) const;
+    /// Returns one label for the test `id`, made without asking a worker: the suite's name and the index for a test of
+    /// an indexed suite, and otherwise the id.
     std::vector<std::string> fallbackLabels(int64_t id) const;
+    /// Returns whether `id` belongs to an indexed suite, so that it can have several runners.
     bool isIndexed(int64_t id) const { return id >= 0 && static_cast<uint64_t>(id) >= ann_.plain; }
+    /// Closes the stdin pipe of `w`, its result file and its `.stderr` file, after noting there how much was dropped.
+    /// Closing them again does nothing.
     void closeWorkerFiles(Worker& w);
+    /// Kills the workers that are still running, waits for them to end, and closes their pipes and files.
     void killAll();
+    /// Returns whether every worker started so far is `Dead`.
     bool allDead() const;
+    /// Not defined, and not used.
     bool anyBusyWithWork() const;
 
     // ========== The end ==========
 
+    /// Ends a run in which every worker is `Dead` and there was no interrupt or tool error: completes the report and
+    /// the files, and returns the exit code. Ids that were lost are a tool error, as far as their number shows it.
     int finishRun();
+    /// Closes the files of the run and writes `summary.json`, with `exitCode` in it. Then deletes the results directory
+    /// if `deleteDir`, and otherwise prints where it is. Failures to write the summary or to delete are ignored.
     void finishFiles(int exitCode, bool deleteDir);
+    /// Returns the counts so far in the form a reporter takes.
     RunTotals totals() const;
 
-    const RunConfig& config_;
-    const SupervisorOptions& options_;
-    OutputSink out_;                                 // The report.
-    OutputSink err_;                                 // Diagnostics.
+    const RunConfig& config_;                        ///< Not owned. Must outlive this object.
+    const SupervisorOptions& options_;               ///< Not owned. Must outlive this object.
+    OutputSink out_;                                 ///< The report.
+    OutputSink err_;                                 ///< The supervisor's own messages.
     std::unique_ptr<WorkerIo> io_;
-    std::vector<std::unique_ptr<Worker>> workers_;   // The current generation of each slot.
-    std::vector<MappedFile> slots_;                  // slot-<w>.
-    std::vector<int> keyOwner_;                      // WorkerIo key -> slot index.
+    std::vector<std::unique_ptr<Worker>> workers_;   ///< The latest process of each worker, by its number.
+    std::vector<MappedFile> slots_;                  ///< The file `slot-<w>` of each worker.
+    std::vector<int> keyOwner_;                      ///< The worker's number for each `WorkerIo` key ever used.
     int nextKey_ = 0;
-    // The run.
-    bool announced_ = false;                         // The first `ready` was handled.
-    bool noTests_ = false;                           // Invalid or empty: every worker is stopped.
+
+    // The run
+    bool announced_ = false;                         ///< A `ready` line has been accepted, and `ann_` holds it.
+    /// The tests are invalid or there are none, so workers are only stopped.
+    bool noTests_ = false;
     Announcement ann_;
     IdQueue queue_;
-    std::vector<std::pair<uint64_t, uint64_t>> queuedIntervals_;
+    std::vector<std::pair<uint64_t, uint64_t>> queuedIntervals_;  ///< What `queue_` held at first.
     uint64_t idsQueued_ = 0;
     ResultStore store_;
     bool storeOpen_ = false;
     Counters counters_;
     RunKind kind_ = RunKind::Plain;
+    /// Why the tests are invalid. No value if they are valid or not yet announced.
     std::optional<std::string> invalid_;
-    bool recordPasses_ = false;                       // Passing records go to records.jsonl too.
-    bool workerRecordAll_ = false;                    // The workers' recordAll.
-    std::unique_ptr<Reporter> reporter_;
+    bool recordPasses_ = false;                       ///< Passing records go to records.jsonl too.
+    /// The "recordAll" of the config line: workers send a record for every pass.
+    bool workerRecordAll_ = false;
+    std::unique_ptr<Reporter> reporter_;              ///< Null until the first `ready`.
     RunInfo info_;
     int unblamedInARow_ = 0;
     int startupFailuresInARow_ = 0;
     bool firstStartupFailureSaved_ = false;
     std::string firstStartupFailure_;
-    uint64_t ignoredFrames_ = 0;                      // Result frames counted twice by a worker (should be 0).
+    /// Frames whose result did not come after the last one from the same process. A correct worker writes none.
+    uint64_t ignoredFrames_ = 0;
     uint64_t replacements_ = 0;
-    // The largest peak RSS of any single reaped worker (its own `wait4` rusage, not RUSAGE_CHILDREN, which would
-    // also count the `eco make` runs of the build), and whether any worker's was known.
+    /// The largest `ChildUsage::peakRssKb` of the workers reaped so far, which can be more than any worker's own peak.
+    /// Unlike the figure for all children of this process, it leaves out children that are not workers.
     uint64_t workersPeakRssKb_ = 0;
-    bool workersPeakKnown_ = false;
+    bool workersPeakKnown_ = false;                   ///< At least one worker's figure was known.
+    /// Takes the usage of a reaped worker into account.
     void noteWorkerUsage(const Elm::platform::ChildUsage& usage) {
         if (usage.known) {
             workersPeakKnown_ = true;
@@ -657,7 +790,8 @@ private:
         }
     }
     Clock::time_point started_ = Clock::now();
-    bool pendingError_ = false;                       // A tool error is to end the loop.
+    /// A tool error is to end the loop. `pendingErrorText_` says which.
+    bool pendingError_ = false;
     std::string pendingErrorText_;
 };
 
@@ -667,8 +801,8 @@ bool Supervisor::prepareResultsDir(std::string& error) {
     std::error_code ec;
     const fs::path& dir = config_.resultsDir;
     if (fs::exists(dir, ec)) {
-        // A directory of an earlier run (--results-dir reused, --watch) is replaced; any other non-empty directory is
-        // refused, so that a mistyped --results-dir never deletes the user's files.
+        // The two names are taken as the sign of an earlier run's directory. This protects most other directories from
+        // a mistyped path, but not one that happens to have a `summary.json`.
         const bool empty = fs::is_directory(dir, ec) && fs::directory_iterator(dir, ec) == fs::directory_iterator();
         if (!empty) {
             if (!fs::exists(dir / "slot-0", ec) && !fs::exists(dir / "summary.json", ec)) {
@@ -725,7 +859,7 @@ bool Supervisor::startWorker(int index, int generation, std::deque<Command> priv
     w->pendingCrash = std::move(pendingCrash);
     w->stderrFile = std::fopen(w->stderrPath.string().c_str(), "wb");
 
-    // A fresh slot: zero, then the header (the dead generation's slot has been read).
+    // This erases what an earlier generation wrote. If it died holding a command, `handleCrash` has read it by now.
     MappedFile& slot = slots_[static_cast<std::size_t>(index)];
     std::memset(slot.data(), 0, SlotNs::kUsedBytes);
     SlotNs::SlotView(slot.data()).initHeader();
@@ -750,7 +884,7 @@ bool Supervisor::startWorker(int index, int generation, std::deque<Command> priv
     w->state = WorkerState::Starting;
     w->seenSince = Clock::now();
     const std::string line = configLine(*w) + "\n";
-    writeAll(w->child.stdinFd, line);  // A worker that died at once is found by the poll.
+    writeAll(w->child.stdinFd, line);  // A failure is ignored. If the worker has died, polling finds that.
     workers_[static_cast<std::size_t>(index)] = std::move(w);
     return true;
 }
@@ -791,7 +925,7 @@ void Supervisor::handleEvent(const WorkerIo::Event& e) {
     }
     Worker* wp = workers_[static_cast<std::size_t>(keyOwner_[static_cast<std::size_t>(e.key)])].get();
     if (!wp || (e.key != wp->outKey && e.key != wp->errKey)) {
-        return;  // An earlier generation's pipe.
+        return;
     }
     Worker& w = *wp;
     if (e.key == w.errKey) {
@@ -811,14 +945,14 @@ void Supervisor::handleEvent(const WorkerIo::Event& e) {
         }
         const std::string_view line(w.lineBuffer.data() + start, nl - start);
         if (!handleLine(w, line)) {
-            return;  // A tool error; the loop ends.
+            return;
         }
         start = nl + 1;
     }
     w.lineBuffer.erase(0, start);
     if (e.eof) {
         if (!w.lineBuffer.empty()) {
-            appendStderr(w, w.lineBuffer + "\n");  // A last line without a newline is never a protocol line.
+            appendStderr(w, w.lineBuffer + "\n");  // A protocol line ends in a newline, so this is not one.
             w.lineBuffer.clear();
         }
         w.outOpen = false;
@@ -831,7 +965,7 @@ void Supervisor::handleEvent(const WorkerIo::Event& e) {
 
 bool Supervisor::handleLine(Worker& w, std::string_view line) {
     if (line.substr(0, Frames::kLineMarker.size()) != Frames::kLineMarker) {
-        appendStderr(w, std::string(line) + "\n");  // Noise: GC statistics, warnings.
+        appendStderr(w, std::string(line) + "\n");  // For example statistics or warnings of the runtime.
         return true;
     }
     line.remove_prefix(Frames::kLineMarker.size());
@@ -883,9 +1017,10 @@ bool Supervisor::onReady(Worker& w, std::string_view rest) {
         return dispatch(w);
     }
 
-    // The first ready: the setup logs, the kind, the queue, the reporter's beginning.
     announced_ = true;
     ann_ = std::move(a);
+    // What the worker has written to stderr so far holds the `Debug.log` output of setting up the tests. Every worker
+    // sets them up, and only the first one's output is shown.
     std::vector<WorkerIo::Event> events;
     io_->drainNow(w.errKey, events);
     for (const WorkerIo::Event& e : events) {
@@ -911,7 +1046,7 @@ bool Supervisor::onReady(Worker& w, std::string_view rest) {
     reporter_ = makeReporter(info_, out_);
 
     if (ann_.kind == "Invalid" || ann_.count == 0) {
-        // elm-test-rs reports such a run as 0 tests, then restarts the reporter with its kind.
+        // The report is not begun: `finishRun` only ends it. The message below is given for invalid tests too.
         noTests_ = true;
         if (ann_.kind == "Invalid") {
             invalid_ = ann_.error.empty() ? std::string("invalid tests") : ann_.error;
@@ -994,8 +1129,9 @@ bool Supervisor::onDone(Worker& w, std::string_view rest) {
 }
 
 bool Supervisor::onRetire(Worker& w, std::string_view rest) {
-    // JVM after a caught StackOverflowError: the result is written, the worker exits 0. Read its frames; the end of
-    // the process is then handled as an unblamed end that does not count towards the crash-loop guard.
+    // A JVM worker retires after a test has overflowed its stack: that result is written, and the process then exits.
+    // The worker stays `Busy`, so that `handleCrash` passes on the rest of the command when the process has ended. With
+    // `retired` set, that end does not count towards `kMaxUnblamed`.
     unsigned long long rb = 0, lb = 0;
     if (w.state != WorkerState::Busy || std::sscanf(std::string(rest).c_str(), "%llu %llu", &rb, &lb) != 2) {
         pendingErrorText_ = "worker " + std::to_string(w.index) + " sent a bad retire line";
@@ -1019,7 +1155,7 @@ bool Supervisor::sendCommand(Worker& w, const Command& c) {
     w.cmdLast.reset();
     w.cmdGaps.clear();
     w.labelsPayload.clear();
-    writeAll(w.child.stdinFd, c.text() + "\n");  // EPIPE: the death is found by the poll.
+    writeAll(w.child.stdinFd, c.text() + "\n");
     return true;
 }
 
@@ -1060,7 +1196,7 @@ bool Supervisor::readFrames(Worker& w, uint64_t limit, bool exact, std::string& 
         std::string openError;
         if (!w.frames.open(w.resultsPath, openError)) {
             if (!exact) {
-                return true;  // A worker that died before creating its file has no frame.
+                return true;  // It may have died before it created the file.
             }
             error = openError;
             return false;
@@ -1135,6 +1271,7 @@ void Supervisor::onFrame(Worker& w, const Frames::Frame& f) {
             if (rec.todo) {
                 counters_.todo += 1;
             }
+            // A record with neither flag is counted by its status.
             if (!rec.failed && !rec.todo) {
                 if (rec.status == "pass") {
                     counters_.passed += 1;
@@ -1203,7 +1340,7 @@ std::vector<std::string> Supervisor::labelsFromPayload(const std::string& payloa
 std::vector<std::string> Supervisor::fallbackLabels(int64_t id) const {
     for (const SuiteEntry& s : ann_.suites) {
         if (id >= 0 && static_cast<uint64_t>(id) >= s.first && static_cast<uint64_t>(id) < s.first + s.size) {
-            // Test.Indexed.label: String.trim (name ++ " #" ++ String.fromInt i).
+            // This must give the same text as `label` in the Elm module `Test.Indexed`, which trims the whole label.
             std::string label = s.name + " #" + std::to_string(static_cast<uint64_t>(id) - s.first);
             const std::size_t a = label.find_first_not_of(" \t\n\r");
             label = a == std::string::npos ? std::string() : label.substr(a);
@@ -1265,9 +1402,8 @@ bool Supervisor::pollWorkers() {
                 w.exit = e;
                 noteWorkerUsage(usage);
             } else if (st == Elm::platform::ChildState::Error) {
-                w.reaped = true;  // Already reaped or never there; its exit is unknown.
+                w.reaped = true;  // It cannot be waited for, so how it ended is not known.
             } else if (!w.outOpen && Clock::now() - w.outEofAt > std::chrono::milliseconds(kEofGraceMs)) {
-                // It closed its protocol channel but lives on: end it.
                 w.supervisorKill = true;
                 Elm::platform::killChild(w.child);
             }
@@ -1275,7 +1411,8 @@ bool Supervisor::pollWorkers() {
         if (!w.reaped) {
             continue;
         }
-        // The process is gone: read what is left in its pipes (a last `done` may be among it), then handle its end.
+        // A last `done` line may still be in the pipe. The number of rounds is limited because a process that the
+        // worker started can hold the pipe open and go on writing.
         for (int round = 0; round < 64 && (w.outOpen || w.errOpen); ++round) {
             std::vector<WorkerIo::Event> events;
             if (w.outOpen) {
@@ -1305,7 +1442,7 @@ bool Supervisor::pollWorkers() {
             closeFd(w.child.stderrFd);
         }
         if (gInterrupted) {
-            return true;  // Never classify an end the interrupt caused.
+            return true;
         }
         if (!finishWorkerEnd(w)) {
             return false;
@@ -1389,7 +1526,6 @@ bool Supervisor::finishWorkerEnd(Worker& w) {
 
 bool Supervisor::handleCrash(Worker& w) {
     const Command cmd = *w.current;
-    // 1. Every complete frame past the last `done`.
     std::string error;
     if (!readFrames(w, UINT64_MAX, false, error)) {
         pendingErrorText_ = "worker " + std::to_string(w.index) + ": " + error;
@@ -1398,23 +1534,23 @@ bool Supervisor::handleCrash(Worker& w) {
     if (pendingError_) {
         return false;
     }
-    // 2. The slot: which test, in which phase.
     const SlotNs::Snapshot snap = SlotNs::SlotView(slots_[static_cast<std::size_t>(w.index)].data()).read(1000);
     const bool inTest = !snap.torn && snap.phase != SlotNs::Phase::Idle && snap.id >= 0;
     bool blamed = inTest && !w.retired;
     std::deque<Command> requeue;
-    std::optional<PendingCrash> pending = std::move(w.pendingCrash);  // An earlier crash still waiting for labels.
+    std::optional<PendingCrash> pending = std::move(w.pendingCrash);  // An earlier crash, still without labels.
     w.pendingCrash.reset();
 
     if (cmd.kind == Command::Kind::Labels) {
-        // The labels request itself crashed: the waiting record takes its fallback labels; nothing is blamed.
+        // The worker ended while it held the `labels` command. That is not a result of the test, which already has one.
         if (pending) {
             emitCrash(*pending, pending->fallbackLabels);
             pending.reset();
         }
         blamed = false;
     } else if (blamed) {
-        // The slot must name a test of this command that has no result yet; otherwise it is stale.
+        // A test outside the command, or one that has its result, is not what ended the worker. A `resume` that was
+        // still building its test has sub -1 in the slot, and so blames nothing either.
         const auto crashed = std::make_pair(snap.id, snap.sub);
         const bool inCommand = cmd.kind == Command::Kind::Run ? snap.id >= cmd.a && snap.id < cmd.b
                                                               : snap.id == cmd.a && snap.sub >= cmd.b;
@@ -1425,8 +1561,8 @@ bool Supervisor::handleCrash(Worker& w) {
 
     const bool timedOut = w.timedOutKill;
     if (blamed) {
-        // 3. Requeue: the ids of the command with no frame before the crashed one, the rest of its runners, the rest
-        // of the command.
+        // Queue again, in ascending order: the ids before the crashed one that have no frame, the runners after the
+        // crashed one, and the ids after it.
         const int64_t c = snap.id;
         if (cmd.kind == Command::Kind::Run) {
             for (const auto& [ga, gb] : w.cmdGaps) {
@@ -1443,7 +1579,6 @@ bool Supervisor::handleCrash(Worker& w) {
             requeue.push_back(Command{Command::Kind::Run, c + 1, cmd.b});
         }
 
-        // 4. Classify, and make the record.
         const std::string tail = lastLines(withoutRuntimeReport(w.ring), kTailLines);
         const Classification cl =
             classify(w.exit, w.ring, timedOut, config_.timeoutSeconds, w.supervisorKill && !timedOut);
@@ -1467,8 +1602,7 @@ bool Supervisor::handleCrash(Worker& w) {
                 std::chrono::duration<double, std::milli>(Clock::now() - w.seenSince).count();
         }
         if (snap.phase != SlotNs::Phase::Building) {
-            // The logs the test wrote before it crashed (natively the atexit flush wrote them; after a signal they
-            // are lost).
+            // A worker writes the log text of an unfinished test as it exits, so there may be none after a signal.
             std::error_code ec;
             const uint64_t size = fs::file_size(w.logPath, ec);
             if (!ec && size > snap.logStart) {
@@ -1482,8 +1616,7 @@ bool Supervisor::handleCrash(Worker& w) {
                 pc.log = LogRef{w.logName, snap.logStart, size - snap.logStart};
             }
         }
-        // 5. The replacement asks for the labels first, except after a crash while building (building would crash
-        // again): then the fallback labels are used at once.
+        // A worker builds the test to find its labels, which could crash again if building is what crashed.
         if (snap.phase == SlotNs::Phase::Building) {
             emitCrash(pc, pc.fallbackLabels);
         } else {
@@ -1492,8 +1625,7 @@ bool Supervisor::handleCrash(Worker& w) {
         }
         unblamedInARow_ = 0;
     } else {
-        // Unblamed: the worker died between tests (or retired). Every id of the command without a frame is re-run,
-        // with the rest of the last id's runners first.
+        // Queue again what has no result. The last id with a result may have more runners, so it is resumed.
         if (!w.retired && ++unblamedInARow_ >= kMaxUnblamed) {
             pendingErrorText_ = "worker " + std::to_string(w.index) + " ended with " + describeExit(w.exit) +
                                 " between tests; " + std::to_string(kMaxUnblamed) +
@@ -1514,13 +1646,13 @@ bool Supervisor::handleCrash(Worker& w) {
             requeue.push_back(Command{Command::Kind::Resume, cmd.a, w.cmdLast ? w.cmdLast->second + 1 : cmd.b});
         }
     }
-    // The dead worker's own private queue follows (it was after the command).
+    // The rest of the private queue comes after the command that was taken from it.
     for (Command& c : w.privateQueue) {
         requeue.push_back(c);
     }
     closeWorkerFiles(w);
     if (requeue.empty() && !pending && queue_.remaining() == 0) {
-        return true;  // Nothing left for a replacement.
+        return true;
     }
     ++replacements_;
     if (!startWorker(w.index, w.generation + 1, std::move(requeue), std::move(pending), error)) {
@@ -1547,6 +1679,7 @@ void Supervisor::checkTimeouts() {
             w.seenSince = now;
             continue;
         }
+        // Without a time limit the changes above are still noted, because a crash's duration is measured from them.
         if (config_.timeoutSeconds <= 0 || snap.phase == SlotNs::Phase::Idle || w.timedOutKill) {
             continue;
         }
@@ -1652,7 +1785,7 @@ void Supervisor::finishFiles(int exitCode, bool deleteDir) {
     }
     j.end();
     j.key("supervisorPeakRssKb").unsignedInteger(peakRssKb());
-    // Absent where the system gives no per-child usage (Windows).
+    // Left out where the system does not give the usage of a child, as on Windows.
     if (workersPeakKnown_) {
         j.key("workersPeakRssKb").unsignedInteger(workersPeakRssKb_);
     }
@@ -1680,7 +1813,8 @@ int Supervisor::finishRun() {
     if (queue_.remaining() != 0) {
         return toolError("the workers ended with " + std::to_string(queue_.remaining()) + " ids never dealt");
     }
-    // Every result counted: each queued id has a result or was filtered out.
+    // The ids with a result and the ids filtered out must add up to the ids queued. A lost runner of an id that has
+    // another result is not noticed.
     const uint64_t known = store_.popcount();
     if (known + counters_.filtered != idsQueued_) {
         std::string detail;
@@ -1753,8 +1887,8 @@ int Supervisor::run() {
         }
         events.clear();
         io_->wait(kTickMs, events);
-        // A batch may hold a worker's `ready` and the setup logs it wrote to stderr before it: handle stderr
-        // first, so that onReady sees them (each stream keeps its own order).
+        // One batch may hold a worker's `ready` and what it wrote to stderr before that. Stderr is handled first, so
+        // that `onReady` finds that output. The order within each stream is kept.
         std::stable_partition(events.begin(), events.end(), [this](const WorkerIo::Event& e) { return isErrKey(e.key); });
         for (const WorkerIo::Event& e : events) {
             handleEvent(e);
@@ -1814,10 +1948,9 @@ Elm::platform::SpawnSpec workerCommand(const RunConfig& config) {
             spec.program = config.runner.string();
             break;
         case RunConfig::Target::Js: {
-            // `node -e <launcher> <runner.js>`: the launcher starts the worker module (plan 12 may move it into a
-            // generated bin/runner.run.js). A dev-mode build warns "Compiled in DEV mode" on stderr as it loads,
-            // which would show as a setup log; elm-test-rs does not show it, so the launcher drops that one
-            // warning and passes every other through.
+            // The program given to `-e` loads the runner, whose path is its argument, and starts it. A build that is
+            // not optimized warns "Compiled in DEV mode" as it loads. That would be shown as a log of setting up the
+            // tests, so this one warning is dropped while the runner loads.
             const std::string node = env("ECO_TEST_NODE");
             spec.program = node.empty() ? "node" : node;
             spec.args = {"-e",
@@ -1839,7 +1972,8 @@ Elm::platform::SpawnSpec workerCommand(const RunConfig& config) {
             }
 #endif
             spec.program = java.empty() ? "java" : java;
-            // A 256 MiB Elm stack instead of the 1 GiB default (EcoMain): a test that overflows it is caught sooner.
+            // The Elm stack is 256 MiB, where the runtime's default is 1 GiB, so that a test that recurses without end
+            // is caught sooner.
             spec.args = {"-XX:+UseSerialGC", "-Deco.stack.mb=256"};
             std::string runtimeJar = env("ECO_TEST_RUNTIME_JAR");
 #if defined(ECO_TEST_DEV_RUNTIME_JAR)

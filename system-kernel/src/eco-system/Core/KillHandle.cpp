@@ -1,17 +1,9 @@
 //===- KillHandle.cpp - Kill handle for cancellable async bindings --------===//
 //
-// A killed task must never resume, and the hold registered under the token must be released exactly once. The
-// handle and the job's drain split that release between them by the result of `cancel(token)`:
+// Implements `makeKillHandle`. Its contract, and that of `CancelFn`, are in Core.hpp.
 //
-//   * true: the job was removed before it produced a result, so no drain will see the token; the handle
-//     releases the hold.
-//   * false: the result is, or will be, queued; the drain finds `takePendingResume(token)` returning nil,
-//     releases the hold, and skips the resume.
-//
-// The handle always takes the pending resume first, which is what makes the drain's lookup come back nil.
-//
-// The token and the cancel function pointer are captured as unboxed Ints, so they reach the evaluator as
-// raw bits in `args[0]` and `args[1]`.
+// A kill handle relies on the code that completes an operation to look for the resume closure with
+// `Scheduler::takePendingResume`. If that code looks after the kill, it finds none, and so does not resume the task.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,8 +17,11 @@ namespace Eco::System {
 
 namespace {
 
-// Evaluates the kill handle: `args[0]` is the token, `args[1]` the `CancelFn` bits and `args[2]` the `()` the
-// handle is applied to. Implements the split described in the file comment.
+/// Runs a kill handle, as `makeKillHandle` describes, and returns the word for `()`. Must be called on the eco thread,
+/// as `Scheduler::takePendingResume` requires.
+///
+/// `args[0]` is the token and `args[1]` the address of the `CancelFn`, which may be null, both as raw bits.
+/// `args[2]` is the value the handle is applied to, which is ignored.
 void* killEval(void* args[]) {
     uint64_t token = reinterpret_cast<uint64_t>(args[0]);
     auto cancel = reinterpret_cast<CancelFn>(reinterpret_cast<uintptr_t>(args[1]));
@@ -37,7 +32,8 @@ void* killEval(void* args[]) {
 }
 
 #if ECO_TEST_HOOKS
-// Armed by killHandleFailNextForTest; the next makeKillHandle clears it and throws.
+/// Whether the next `makeKillHandle` is to throw. Set by `killHandleFailNextForTest`, and cleared by the
+/// `makeKillHandle` that throws.
 std::atomic<bool> gFailNextKillHandle{false};
 #endif
 
@@ -52,7 +48,8 @@ HPointer makeKillHandle(uint64_t token, CancelFn cancel) {
     if (gFailNextKillHandle.exchange(false, std::memory_order_relaxed)) throw std::bad_alloc();
 #endif
     HPointer cl = alloc::allocClosureK(&killEval, /*max_values=*/3, PK_Boxed);
-    // `p` stays valid only while nothing allocates; closureCapture does not.
+    // `p` and `cl` are not rooted, so they are good only until something allocates, which `closureCapture` does not.
+    // The token and the function's address are captured as Ints so that the collector does not read them as references.
     void* p = Allocator::resolveFast(cl);
     alloc::closureCapture(p, alloc::unboxedInt(static_cast<int64_t>(token)), PK_Int);
     alloc::closureCapture(

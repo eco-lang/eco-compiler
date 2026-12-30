@@ -1,8 +1,10 @@
 module Compiler.MonoOpt.NullableMaybeRunTest exposing (suite)
 
-{-| Tests for the pass of `Compiler.MonoOpt.NullableMaybe` (plans/constructor-representation-levels.md
-§7, N1a and N1b), on a program monomorphized with the representation passes
-off:
+{-| `Compiler.MonoOpt.NullableMaybe` picks types such as `Maybe Rec` to be _nullable_: `Just r` is
+held as `r` itself, and `Nothing` as a constant word. A test for `Just` cannot work on such a
+value, so the pass must turn each one into a test for `Nothing`.
+
+The tests run the pass on a program monomorphized with the representation passes off:
 
     type alias Rec = { n : Int }
     type Opt = None | Some Rec
@@ -10,23 +12,21 @@ off:
     get m = case m of Just r -> r.n ; Nothing -> 0          -- m : Maybe Rec
     both p = case p of ( Just a, Just b ) -> a.n + b.n ; _ -> 0
     opt o = case o of Some r -> r.n ; None -> -1
-    pairOr p = case p of ( Just a, Just b ) -> a.n + b.n ; _ -> List.foldl (\x acc -> x + acc) 0 [ 1 ]
+    pairOr p = case p of
+        ( Just a, Just b ) -> a.n + b.n
+        _ -> List.foldl (\x acc -> x + acc) 0 [ 1 ]
 
 The tests establish:
 
-  - `Maybe Rec` is made nullable, and every decision-tree test of `Just` on a
-    nullable value is rewritten: afterwards the graph tests `Nothing` on it and
-    never `Just` (including inside the pair's chain of tests);
-  - with `userTypes`, the Maybe-shaped `Opt`, whose field is a record, is made
-    nullable with the constant-bit test, and its `Some` tests are gone too;
-  - without `userTypes` it is left alone;
-  - the exclusion by views: a meet of `Maybe Rec` with any other view (here a
-    `Maybe` of a type variable) excludes it, and then nothing is rewritten;
-  - rewriting a chain of two tests into nested chains duplicates no lambda: the
-    fallback of `pairOr`, reached from both nested chains, holds a closure, and
-    after the pass no lambda id occurs more often than before (two copies of
-    one lambda id are two lambdas once later passes transform them apart,
-    which MONO_019 forbids).
+  - Without `userTypes`, a type with `Just` is nullable and `Opt` is not. The decision trees tested
+    `Just` before the pass; afterwards they test `Nothing` and not `Just`, also where one `case`
+    tests both parts of a pair.
+  - With `userTypes`, `Opt` is nullable too, with a spare word as its null word, and no test for
+    `Some` is left.
+  - No lambda id occurs more often after the pass than before. The pass splits the two tests of
+    `pairOr` into nested ones, which both lead to the fallback, and the fallback holds a closure.
+    Two copies of it would be two closures with one lambda id, which later passes could transform
+    differently.
 
 -}
 
@@ -64,9 +64,9 @@ import Compiler.IR.DecisionTree.Test as DTest
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source as Src
+import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
-import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Data.NonEmptyList as NE
 import Dict
 import Expect
@@ -74,16 +74,23 @@ import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| The source type `Int`.
+-}
 tInt : Src.Type
 tInt =
     tType "Int" []
 
 
+{-| The source type `{ n : Int }`, called `Rec` in the module docstring.
+-}
 tRec : Src.Type
 tRec =
     tRecord [ ( "n", tInt ) ]
 
 
+{-| The program shown in the module docstring, with a `testValue` that calls each of the
+four functions.
+-}
 program : Src.Module
 program =
     let
@@ -162,12 +169,15 @@ program =
     makeModuleWithTypedDefsUnionsAliases "TestMod" [ get, both, opt, pairOr, testValue ] [ optUnion ] []
 
 
+{-| The type `Maybe Rec` as the monomorphized graph has it.
+-}
 maybeRec : Mono.MonoType
 maybeRec =
     Mono.mCustom ModuleName.maybe "Maybe" [ Mono.mRecord (Dict.fromList [ ( "n", Mono.MInt ) ]) ]
 
 
-{-| The constructor names tested in every decision tree of the graph.
+{-| Returns the constructor names tested by the decision trees in the bodies of the `MonoDefine`
+nodes, one entry per test.
 -}
 testedCtors : Mono.MonoGraph -> List String
 testedCtors (Mono.MonoGraph g) =
@@ -228,8 +238,11 @@ testedCtors (Mono.MonoGraph g) =
             )
 
 
-run : { userTypes : Bool } -> List RepresentationMeets.Meet -> (Mono.MonoGraph -> Mono.MonoGraph -> Expect.Expectation) -> () -> Expect.Expectation
-run opts meets check _ =
+{-| Runs the pass on the program's graph with the options `opts`, and passes the
+graphs before and after it to `check`.
+-}
+run : { userTypes : Bool } -> (Mono.MonoGraph -> Mono.MonoGraph -> Expect.Expectation) -> () -> Expect.Expectation
+run opts check _ =
     case Pipeline.runToMonoWith (Pipeline.withoutReprPasses Pipeline.productionConfig) program of
         Err msg ->
             Expect.fail ("Compilation failed: " ++ msg)
@@ -237,12 +250,20 @@ run opts meets check _ =
         Ok { globalTypeEnv, monoGraph } ->
             let
                 ( g1, _ ) =
-                    NullableMaybe.run opts (KernelVisible.compute globalTypeEnv monoGraph) meets monoGraph
+                    NullableMaybe.run opts (visibleTypes globalTypeEnv monoGraph) monoGraph
             in
             check monoGraph g1
 
 
-{-| The lambda ids of every closure in the graph, one entry per closure.
+{-| Returns the kernel-visible types of a graph.
+-}
+visibleTypes : TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> KernelVisible.KvSet
+visibleTypes typeEnv (Mono.MonoGraph g) =
+    KernelVisible.ofShapes typeEnv g.ctorShapes
+
+
+{-| Returns the lambda ids of the closures in the bodies of the graph's nodes, one entry per
+closure.
 -}
 closureIds : Mono.MonoGraph -> List Mono.LambdaId
 closureIds (Mono.MonoGraph g) =
@@ -278,7 +299,7 @@ closureIds (Mono.MonoGraph g) =
         |> List.concatMap (Traverse.foldExpr inExpr [])
 
 
-{-| The lambda ids that occur more often in `after` than in `before`.
+{-| Returns the lambda ids that occur more often in `after` than in `before`.
 -}
 duplicatedLambdas : Mono.MonoGraph -> Mono.MonoGraph -> List Mono.LambdaId
 duplicatedLambdas before after =
@@ -295,17 +316,21 @@ duplicatedLambdas before after =
     List.filter (\id -> count id a > count id b) a
 
 
+{-| Returns, for each nullable type of the graph, the name of its constructor with a field: `Just`
+for a `Maybe`, `Some` for `Opt`.
+-}
 nullableNames : Mono.MonoGraph -> List String
 nullableNames (Mono.MonoGraph g) =
     Mono.layoutMapValues g.repr.nullable |> List.map .valueCtor
 
 
+{-| The tests of the pass as a whole.
+-}
 suite : Test
 suite =
     describe "Compiler.MonoOpt.NullableMaybe (the pass)"
         [ test "Maybe Rec is nullable and its Just tests become Nothing tests" <|
             run { userTypes = False }
-                []
                 (\before after ->
                     Expect.all
                         [ \_ -> Expect.equal (List.member "Just" (testedCtors before)) True
@@ -316,47 +341,21 @@ suite =
                         ]
                         ()
                 )
-        , test "with userTypes the Maybe-shaped Opt is nullable with a null-cons null word" <|
+        , test "with userTypes the Maybe-shaped Opt is nullable with a spare null word" <|
             run { userTypes = True }
-                []
                 (\_ (Mono.MonoGraph g) ->
                     let
                         opts =
                             Mono.layoutMapValues g.repr.nullable |> List.filter (\i -> i.valueCtor == "Some")
                     in
                     Expect.all
-                        [ \_ -> Expect.equal (List.map (.nullWord >> .nullCons) opts) [ True ]
+                        [ \_ -> Expect.equal (List.map .nullWord opts) [ { nullCons = False, index = Mono.nullWordMaxIndex } ]
                         , \_ -> Expect.equal (List.member "Some" (testedCtors (Mono.MonoGraph g))) False
                         ]
                         ()
                 )
-        , test "a meet with another view excludes the type, and nothing is rewritten" <|
-            run { userTypes = False }
-                [ { a = maybeRec, b = Mono.mCustom ModuleName.maybe "Maybe" [ Mono.MVar TypeIds.firstMVarId Mono.CEcoValue ], root = True, spec = 0, site = "test", via = RepresentationMeets.ViaOther } ]
-                (\before after ->
-                    Expect.all
-                        [ \_ -> Expect.equal (nullableNames after) []
-                        , \_ -> Expect.equal (testedCtors after) (testedCtors before)
-                        ]
-                        ()
-                )
-        , test "Maybe Rec only moved through a listed kernel alias's type variable stays nullable (F4)" <|
-            run { userTypes = False }
-                -- The meets `splitAt` builds for `List (Maybe Rec)` used as the alias's `List a`, as the
-                -- pipeline gives them (`collect`/`translate`, which drop the move-only one).
-                (RepresentationMeets.translate identity
-                    [ { a = Mono.mList maybeRec, b = Mono.mList (Mono.MVar TypeIds.firstMVarId Mono.CEcoValue), root = True, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "List" "append" }
-                    , { a = maybeRec, b = Mono.MVar TypeIds.firstMVarId Mono.CEcoValue, root = False, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "List" "append" }
-                    ]
-                )
-                (\_ after -> Expect.equal (List.member "Just" (nullableNames after)) True)
-        , test "Maybe Rec met as Maybe a through a listed kernel alias is excluded" <|
-            run { userTypes = False }
-                [ { a = maybeRec, b = Mono.mCustom ModuleName.maybe "Maybe" [ Mono.MVar TypeIds.firstMVarId Mono.CEcoValue ], root = True, spec = 0, site = "global->1", via = RepresentationMeets.ViaKernelAlias "List" "append" } ]
-                (\_ after -> Expect.equal (nullableNames after) [])
         , test "splitting a chain of tests duplicates no lambda (MONO_019)" <|
             run { userTypes = False }
-                []
                 (\before after ->
                     Expect.all
                         [ \_ -> Expect.equal (List.member "Just" (nullableNames after)) True

@@ -1,7 +1,9 @@
 module TensorCrashMatmulTest exposing (main)
 
-{-| `matmul` with inner dimensions that differ (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md, Design 5): the program ends with
-status 1 and a message naming the operation and both operands.
+{-| A misuse of tensor arithmetic must end the program with a message that says what was wrong,
+not go on with a meaningless result. Here `Tensor.matmul` is given two `[2,3]` matrices, whose
+inner dimensions differ. The assertions check the message, the exit status 1, and that the line
+with the result is not printed.
 -}
 
 -- CHECK: before
@@ -15,6 +17,9 @@ import Task
 import Tensor exposing (DType(..), Tensor)
 
 
+{-| Returns the tensor `Tensor.fromList` makes, or an empty `F64` tensor when it refuses the
+arguments.
+-}
 t : DType -> List Int -> List Float -> Tensor
 t d s xs =
     Maybe.withDefault (Tensor.fromFloatList []) (Tensor.fromList d s xs)

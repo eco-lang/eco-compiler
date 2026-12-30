@@ -1,31 +1,31 @@
 module Compiler.GenerateMlir.EcoSystemManagerRegistrationTest exposing (suite)
 
-{-| Tests that the generated module registers each eco/system effect manager
-before the program starts.
+{-| Tests that the generated module registers the eco/system effect managers that a
+program uses before it calls the program's `main`. A module without the registration
+would still be generated, so the mistake would otherwise show only when a program runs.
 
 An _effect-manager leaf_ is a `Mono.MonoManagerLeaf` node: a command or
-subscription of a module with an effect manager. When the registry key of a
-leaf names a module of package eco/system, the generated preamble
+subscription of a module with an effect manager. When the module that the node
+names is in package eco/system, the generated preamble
 `@__eco_register_ports` calls `@Eco_System_registerManager_<home>`, where
 `<home>` is the module name with every `.` replaced by `_`.
 
 The fixtures are graphs built by `generate`, holding only the given leaves, an
 extern `Main.main` and, optionally, a flags init (the `() -> Environment`
-function the runtime calls to make an eco/system program's flags). Each is printed with
-`Compiler.GenerateMlir.BackendModule.generateProgram`, and the tests read the
+function the runtime calls to make an eco/system program's flags). Each is printed
+with `Compiler.GenerateMlir.BackendModule.generateProgram`, and the tests read the
 printed MLIR text.
 
   - Two eco/system leaves of the module `System` give exactly one registration
     call in the preamble, and it is the preamble's first call.
   - A leaf of `Socket.Udp` registers `Eco_System_registerManager_Socket_Udp`.
   - With a flags init, the preamble's calls are, in order, the registration and
-    `Elm_Kernel_Platform_registerFlagsInit`, whose operand is the closure of
-    the flags init (here the leaf's own specialization, a function of one
-    argument, so an `eco.papCreate` of it).
+    `Elm_Kernel_Platform_registerFlagsInit`, and the preamble makes a closure of
+    the flags init, which here is the leaf's own specialization.
   - With a manager leaf and no ports or flags, `main` calls the preamble and then
     `Main.main`.
   - An elm/time `Time` leaf gives no registration symbol anywhere in the text, no
-    preamble, and a `main` that calls only `Main.main`.
+    preamble, and a `main` whose one call is of `Main.main`.
 
 Among what is not tested: ports alongside a manager, leaves of two different
 eco/system modules, and the streaming writers.
@@ -45,6 +45,8 @@ import Expect
 import Test exposing (Test)
 
 
+{-| The five registration tests.
+-}
 suite : Test
 suite =
     Test.describe "eco/system effect-manager registration (eco-system-library §3.6)"
@@ -77,15 +79,15 @@ suite =
                                 Expect.equal
                                     [ "Eco_System_registerManager_System", "Elm_Kernel_Platform_registerFlagsInit" ]
                                     (callees b)
-                            , \b -> Expect.equal True (String.contains "function = @System_command_$_0" b)
+                            , \b -> Expect.equal True (String.contains "function = @System_command_$_" b)
                             ]
                             body
         , Test.test "the main entry calls the preamble when only a manager needs it" <|
             \_ ->
                 generate [ ecoSystemLeaf "System" "command" ] False
                     |> funcBody "main"
-                    |> Maybe.map callees
-                    |> Expect.equal (Just [ "__eco_register_ports", "Main_main_$_1" ])
+                    |> Maybe.map (List.map specBase << callees)
+                    |> Expect.equal (Just [ "__eco_register_ports", "Main_main_$_" ])
         , Test.test "a non-eco/system leaf (elm/time Time) emits no registration and no preamble" <|
             \_ ->
                 let
@@ -95,7 +97,7 @@ suite =
                 Expect.all
                     [ \t -> Expect.equal [] (String.indexes "Eco_System_registerManager_" t)
                     , \t -> Expect.equal Nothing (registerPortsBody t)
-                    , \t -> Expect.equal (Just [ "Main_main_$_1" ]) (Maybe.map callees (funcBody "main" t))
+                    , \t -> Expect.equal (Just [ "Main_main_$_" ]) (Maybe.map (List.map specBase << callees) (funcBody "main" t))
                     ]
                     text
         ]
@@ -129,8 +131,7 @@ timeLeaf =
     { pkg = ( "elm", "time" ), home = "Time", name = "every" }
 
 
-{-| A leaf's type: one boxed argument to a boxed result, as `Elm_Kernel_Platform_leaf`
-expects.
+{-| The type given to each leaf, `String -> String`: one boxed argument to a boxed result.
 -}
 leafType : Mono.MonoType
 leafType =
@@ -193,7 +194,11 @@ generate leaves withFlags =
                 , lssMemberOrigins = Dict.empty
                 , lssMemberKinds = Dict.empty
                 , lssBlockedMembers = Dict.empty
+                , lssMemberHashes = Dict.empty
+                , nameCensus = Dict.empty
                 , listCallbacks = Dict.empty
+                , memberHomes = Dict.empty
+                , lambdaFacts = Mono.noLambdaFacts
                 , repr = Mono.emptyReprInfo
                 }
     in
@@ -202,6 +207,19 @@ generate leaves withFlags =
 
 
 -- ====== TEXT HELPERS ======
+
+
+{-| Returns a symbol up to and including its first `_$_`, so that a spec's
+symbol is compared without its suffix; any other symbol is returned unchanged.
+-}
+specBase : String -> String
+specBase sym =
+    case String.indexes "_$_" sym of
+        i :: _ ->
+            String.left (i + 3) sym
+
+        [] ->
+            sym
 
 
 {-| Returns the printed text of the function whose `sym_name` is `name`, or

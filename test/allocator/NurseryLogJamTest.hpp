@@ -2,8 +2,8 @@
 
 #include "../TestSuite.hpp"
 
-// plans/jsonlargearray-nursery-oom-under-pressure.md, HEAP_087: a minor that leaves survivors near the
-// nursery's threshold must not leave eden too small for the largest object the nursery accepts.
+// Tests that a minor collection whose survivors nearly fill the nursery still leaves room for the largest object below
+// the large-object threshold, and that a nursery too small to promise this is rejected.
 extern Testing::TestCase testNurseryLogJamRegion;
 extern Testing::TestCase testNurseryLogJamLegacy;
 extern Testing::TestCase testNurseryReserveRule;

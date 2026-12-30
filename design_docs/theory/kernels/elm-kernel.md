@@ -90,7 +90,7 @@ The primitive decoders of elm/bytes throw a C++ exception on failure, and only t
 
 ## Effects and the eco thread
 
-A kernel that returns a `Task` does its IO inside a task binding, a heap object holding a callback that the scheduler runs when it steps the task ([kernels.md](kernels.md) gives the reasons). Time, Http and Task are also effect managers, written in C++ over the runtime's platform services and registered with the runtime by name.
+A kernel that returns a `Task` does its IO inside a task binding, a heap object holding a callback that the scheduler runs when it steps the task ([kernels.md](kernels.md) gives the reasons). Time, Http, Task and Random are also effect managers, written in C++ over the runtime's platform services and registered with the runtime by name. Random has no kernel functions: its manager replaces the one elm/random writes in Elm, for which the compiler generates no code, and starts from a seed made from the clock with elm/random's own arithmetic.
 
 Only the eco thread, the one thread that runs Elm code and the scheduler, touches the heap. HTTP requests run on one worker thread built on libcurl, which receives plain C++ structs and a token, an integer that matches each result to the request that asked for it. The continuation that will receive the result stays rooted in the scheduler's registry of pending resumes until the result comes back. The timer thread works the same way and sees only pairs of a deadline and a token. Keeping heap work on one thread is what lets every kernel ignore concurrent mutation of the heap.
 
@@ -148,7 +148,7 @@ Code:
 - `compiler/src/Compiler/GenerateMlir/KernelAbi.elm` (`deriveKernelInstanceAbi`), `compiler/src/Compiler/IR/Kernel/Facts.elm`, `compiler/src/Compiler/Monomorphize/Solver/KernelSetFacts.elm`: the compiler's half of the contract.
 - `compiler/src/Compiler/MonoSolver/kernel-license-manifest.txt`, `test/scripts/check-kernel-license-manifest.sh`: the hash manifest.
 - `test/scripts/check-kernel-homes.sh`: keeps `eco/system` kernel homes from colliding with Elm's.
-- Tests: `test/kernel/` (C++ unit); `test/elm-core`, `test/elm-json`, `test/elm-bytes`, `test/elm-parser`, `test/elm-regex`, `test/elm-time`, `test/elm-url`, `test/elm-http`, `test/elm-html` (end to end, one per package).
+- Tests: `test/kernel/` (C++ unit); `test/elm-core`, `test/elm-json`, `test/elm-bytes`, `test/elm-parser`, `test/elm-random`, `test/elm-regex`, `test/elm-time`, `test/elm-url`, `test/elm-http`, `test/elm-html` (end to end, one per package).
 
 Documents:
 

@@ -1,16 +1,12 @@
-/**
- * Unit tests of elm-explorations/linear-algebra's MJS kernel
- * (elm-explorations-kernel/src/linear-algebra/MJSExports.cpp,
- * plans/eco-0.3.0-elm-explorations-03-linear-algebra-on-tensor.md step 6): every export against the bits
- * MJS.js computes on node, the FMA canary, record slot orders, PermanentSpace operands, and collections
- * between operand read and result write.
- */
+// The entry point of the tests of the native kernel of elm-explorations/linear-algebra. One of them compares the result
+// of each kernel function with the result recorded from the package's JavaScript kernel.
 
 #ifndef MJS_KERNEL_TEST_HPP
 #define MJS_KERNEL_TEST_HPP
 
 #include "../TestSuite.hpp"
 
+/// Adds the cases of `MJSKernelTest.cpp` to `suite`.
 void registerMJSKernelTests(Testing::TestSuite& suite);
 
 #endif // MJS_KERNEL_TEST_HPP

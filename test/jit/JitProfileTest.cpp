@@ -1,16 +1,58 @@
-// The tier-0 target profile and the guarded arms it feeds, of
-// plans/jit-runtime-opt-01-branch-hints-and-guarded-inlining.md (P2, P4; CGEN_112, CGEN_113):
-// JitProfile/*. On by default in eco-run's tiered runs since user ruling U20 (the driver sets the
-// form; these cases set `LoadOptions::tierProfile` themselves). The cases cover the profiling form
-// of a tier-0 request (refusals, the object, no call and no safepoint), the numbering and hash of
-// the generic call sites on the translated IR (equal for both tiers, changed by a changed
-// function), the site tables of a run, the arm rule and its canonical text, the arena and its
-// sink, the small-slab rule, the refusal of a foreign block, the snapshot at the verdict and the
-// tier job's read, the cache, and the arms at tier 1. The branch profile of P3 and its cases
-// (spanning tree, flow solve, classes, weights) were removed by U20. Every case that loads a
-// program runs in a forked child, since an engine reserves process-wide state.
+// Tier 0 is the first, unoptimised compile of a unit, the piece of a program that the lazy JIT compiles at a time, and
+// tier 1 the optimised recompile of a unit that proves hot. Tier-0 code can count which functions the unit's closure
+// calls reach, and tier 1 can turn the likely ones into arms: a test for one target, and a direct call of it. A wrong
+// count would not change what a program computes, but can make tier 1 guess badly, and so would be easy to miss. A
+// fault in the arms could call the wrong function. These tests check both, and the handling of the profile between.
 //
-// No case asserts how long anything took.
+// The fixture is the program of `siteFixture`, in MLIR. It has four functions with one generic call site each, a
+// closure call whose target is known only when it runs. How often each site meets each of its targets is fixed, and
+// `siteResult` computes the program's result in C++. Most cases load it with one function per unit and with a hot
+// threshold that is not reached, so that nothing tiers until the test itself runs a tier job (`tierJob`). Of the cases
+// without a program, all but `testArena` use a layout made by hand (`siteLayout`), and `testSiteArmsRule` and
+// `testQuantiseSiteJitter` also use snapshots made by hand (`siteSnapshot`).
+//
+// Each load of a program is done in a forked child, because an engine reserves process-wide state. The cases that also
+// run the program need a heap, and are registered apart for the reason given at `registerJitProfileRunTests`.
+//
+// What the tests establish, on the counting:
+//
+// - `testArena`: the size of the arena that holds the counts, and what it hands out.
+// - `testRefusedRequests`: requests for a profile at tier 1 or of the data unit, and requests with feedback at tier 0,
+//   are refused.
+// - `testObjectNamesItsBlock`, `testNoCallNoSafepoint`: a profiled object refers to one outside symbol that an
+//   unprofiled one does not, the block of words it counts in, and has as many bytes of stack maps.
+// - `testForeignProfileRefused`: three objects whose profile block does not fit their unit are not linked.
+// - `testAllLostNamesNoBlock`: what the layout says after sites have lost their counting code.
+// - `testSiteFeedbackExact`, `testGenericCountedSeparately`: the exact counts of the four sites after a run.
+// - `testSmallSlab`, `testNotProfiledWhenOff`: when there is no profile.
+//
+// On the way from the counts to tier 1:
+//
+// - `testHashesEqualAcrossTiers`, `testHashChanges`: the hash that matches a function between the tiers.
+// - `testSiteArmsRule`, `testQuantiseSiteJitter`: which targets become arms, and that some differences in the counts do
+//   not change the choice.
+// - `testTierJobReadsProfile`, `testSnapshotAtVerdict`: that a tier job reads the profile and what the unit log then
+//   holds, and that the monitor of hot units reads it without the tier job.
+// - `testSiteFactsRoundTrip`, `testCacheHitKeepsLayout`: the layout survives the encoding for the object cache, and a
+//   run with a filled cache has the layouts of the run that filled it.
+// - `testFeedbackFallback`: a tier-1 object made from an earlier run's feedback is found again.
+//
+// On the arms:
+//
+// - `testArmsInObservedOrder`, `testArmsRunEqual`: the arms of the four sites, and the program's result with them.
+// - `testArmImportCopies`, `testArmDeclFromExtraction`: what the tier-1 module holds for the arms.
+// - `testArmsAddNoInstruction`: attaching arms keeps the number of lines of the function's LLVM IR.
+// - `testHashMismatchNoArms`, `testUnprofiledObjectUnchanged`: feedback that does not fit changes no byte of the
+//   object.
+//
+// Tiering exists only on Linux x86-64. Elsewhere no case is registered.
+//
+// No case compares durations, but `testSnapshotAtVerdict` fails if the monitor has not acted within its bounded wait,
+// which is at least 2 seconds.
+//
+// Among what is not tested: compiled functions with more than one generic call site, calls with more than one new
+// argument or with a kind other than Int, a unit that has to use the arena's shared sink, feedback in a loop entry, and
+// a tier-1 object with arms that the scheduler's own threads lower and publish.
 
 #include "JitTests.hpp"
 
@@ -57,6 +99,8 @@
 
 namespace {
 
+/// Ends the enclosing function with 1 if `cond` is false, after printing its text and line on stderr. The function must
+/// return an `int`. For code that runs in a forked child, whose stderr is shown if it fails.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -75,16 +119,22 @@ using eco::jit::LoadOptions;
 using eco::jit::TierDetect;
 using eco::jit::TierPolicy;
 
+/// Runs `scenario` in a forked child, and fails the test, with the child's stderr in the message, unless the child
+/// exits with status 0. `scenario` returns that status.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
         TEST_FAIL("child failed (status " + std::to_string(r.status) + "): " + r.stderrText);
 }
 
+/// A hot threshold that no unit of these programs reaches, so that the engine queues no tier work of its own.
 constexpr uint64_t kNever = eco::jit::kTierHotCallsMax;
 
-// Tiering on at -O0 under the counting detector, nothing reaching the threshold, profiling `p`,
-// one function per unit, no speculation, the environment's tiering variables cleared.
+/// Returns options that load a program with tiering on from optimisation level 0, with `p` as the kind of profile.
+/// Units are found hot by counting, at `hotCalls`, and nothing is speculated.
+///
+/// It changes the environment of the process: it sets `ECO_JIT_UNIT_MAX_OPS` to 0, which gives each function a unit of
+/// its own, and removes the four variables in its loop.
 LoadOptions profileOptions(UnitProfiling p, uint64_t hotCalls = kNever) {
     setenv("ECO_JIT_UNIT_MAX_OPS", "0", 1);
     for (const char *v : {"ECO_RUN_TIER", "ECO_RUN_TIER_HOT_MS", "ECO_CALL_CENSUS", "ECO_RUN_UNIT_LOG"})
@@ -100,10 +150,13 @@ LoadOptions profileOptions(UnitProfiling p, uint64_t hotCalls = kNever) {
     return o;
 }
 
+/// Loads the MLIR program `text` with the options `o`.
 llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const LoadOptions &o) {
     return eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(text, "profile"), o);
 }
 
+/// Declares `p`, the result of `load(text, o)`. If the load failed, prints the error and makes the enclosing function,
+/// which must return an `int`, return 1. It is a macro because it declares a name and can return from its caller.
 #define LOAD_OR_FAIL(p, text, o)                                                       \
     auto p = load(text, o);                                                            \
     if (!p) {                                                                          \
@@ -111,10 +164,14 @@ llvm::Expected<eco::jit::LinkedProgram> load(const std::string &text, const Load
         return 1;                                                                      \
     }
 
+/// Returns the id of the unit that holds the function `name`. The program must have that function: for an unknown name
+/// the result is the unit of function 0.
 uint32_t unitOf(const LazyEngine &e, const std::string &name) {
     return e.plan().index.functions[e.plan().index.byName.lookup(name)].unit;
 }
 
+/// Adds to `undefined` the names of the symbols that `object` refers to and does not define. Returns false if the
+/// object cannot be parsed; `undefined` may then hold some of the names.
 bool undefinedSymbols(llvm::MemoryBufferRef object, std::set<std::string> &undefined) {
     auto obj = llvm::object::ObjectFile::createObjectFile(object);
     if (!obj) {
@@ -135,6 +192,8 @@ bool undefinedSymbols(llvm::MemoryBufferRef object, std::set<std::string> &undef
     return true;
 }
 
+/// Lowers unit `u` at tier 0 with the engine's own request, but with `p` as the kind of profile. The object is not
+/// linked.
 llvm::Expected<eco::LoweredUnit> lowerWith(LazyEngine &e, uint32_t u, UnitProfiling p) {
     auto m = e.buildUnitModule(u);
     if (!m) return m.takeError();
@@ -143,12 +202,15 @@ llvm::Expected<eco::LoweredUnit> lowerWith(LazyEngine &e, uint32_t u, UnitProfil
     return eco::lowerUnitModule(**m, r);
 }
 
-// Arena: the size rule, the sink, blocks in order, and exhaustion.
+/// Checks the size rule for three slabs: the upper limit, a sixteenth of the slab, and none for a slab of 1 MiB. Then
+/// checks, in an arena of the sink and two pages, that the sink comes first, that two blocks follow each other after
+/// it, that the first and the last word of the first block start as 0, that a snapshot shows a word that was written,
+/// and that a block that does not fit and one of no words are refused.
 void testArena() {
     const uint64_t page = 4096;
     TEST_ASSERT(eco::jit::profileArenaBytes(1536ull << 20, page) == eco::jit::kTierProfileArenaBytes);
     TEST_ASSERT(eco::jit::profileArenaBytes(256ull << 20, page) == 16ull << 20);
-    TEST_ASSERT(eco::jit::profileArenaBytes(1ull << 20, page) == 0);   // 64 KiB < sink + page
+    TEST_ASSERT(eco::jit::profileArenaBytes(1ull << 20, page) == 0);   // 64 KiB, which only the sink would fill
     auto slab = eco::jit::CodeSlab::create(8ull << 20);
     TEST_ASSERT(!!slab);
     std::string error;
@@ -160,14 +222,18 @@ void testArena() {
     TEST_ASSERT(a == arena->start() + 8ull * eco::kTierProfileUnitWordsMax && b == a + 24);
     auto *w = reinterpret_cast<uint64_t *>(a);
     TEST_ASSERT(w[0] == 0 && w[2] == 0);
-    w[1] = 7;   // readable and writable
+    w[1] = 7;
     TEST_ASSERT(eco::jit::snapshotProfile(a, 3) == (std::vector<uint64_t>{0, 7, 0}));
-    TEST_ASSERT(arena->allocate(1024) == 0);   // 2 pages - 515 words: no room for 1024 more
+    TEST_ASSERT(arena->allocate(1024) == 0);   // two pages have 1024 words, and 515 are taken
     TEST_ASSERT(arena->allocate(0) == 0);
 }
 
-// Runs the tier job for `name` on a thread that is not the mutator (as a tier thread would),
-// after main returned: the job reads the block once, so its counts are exact.
+/// Gets the tier-1 object of the unit of `name`, from the load's cache if it is found there and otherwise by lowering
+/// the unit, and keeps it for `publishHotUnit`. Returns 0 if that worked.
+///
+/// The work is done on a new thread, as the scheduler does it away from the thread that runs the program, and is over
+/// at the return. The job reads the unit's profile if it was not read before, so after `main` has returned the counts
+/// it sees are exact.
 int tierJob(LazyEngine &e, const char *name) {
     std::atomic<bool> cancel{false};
     eco::jit::TierLowerResult result = eco::jit::TierLowerResult::Abandoned;
@@ -181,7 +247,10 @@ int tierJob(LazyEngine &e, const char *name) {
     return 0;
 }
 
-// The text of function `fn` in a module's text (from its `define` line to its closing brace).
+/// Returns the text of the function `fn` in `module`, a module's LLVM IR as text, from the line break before `define`
+/// to the closing brace. Returns an empty string if it is not found.
+///
+/// It starts from the first `@fn(` in the text, so no call of `fn` may stand before its definition.
 std::string functionText(const std::string &module, const std::string &fn) {
     size_t at = module.find("@" + fn + "(");
     if (at == std::string::npos)
@@ -195,12 +264,17 @@ std::string functionText(const std::string &module, const std::string &fn) {
     return module.substr(start, end - start + 3);
 }
 
-// A synchronous in-memory unit cache: every object linked after a miss is kept and found again.
+/// A cache of compiled objects in memory. What it is given is stored before `linked` returns, so a later load in the
+/// same process finds it.
+///
+/// Its key covers the content digest, the kind, the head and the request, and nothing about the build or the processor.
+/// It has no record of earlier runs to offer.
 class MapCache final : public eco::jit::UnitObjectCache {
 public:
-    std::mutex m;
-    std::map<std::string, std::pair<std::string, std::string>> entries;   // key -> object, facts
-    uint64_t hits = 0, misses = 0;
+    std::mutex m;   ///< Guards the other members while an engine uses the cache.
+    std::map<std::string, std::pair<std::string, std::string>> entries;   ///< Object and facts, by `hexOf(digest)`.
+    uint64_t hits = 0, misses = 0;   ///< Calls of `lookup` that found an entry, and those that did not.
+    /// Returns `d` as hexadecimal digits.
     static std::string hexOf(const eco::jit::Digest &d) {
         std::string out;
         char b[3];
@@ -249,15 +323,25 @@ public:
     std::vector<std::string> lastRunHeads(eco::jit::CachedKind) override { return {}; }
 };
 
-// ---- P4: target feedback and guarded inlining (CGEN_113) ---------------------------------------
+// Running the fixture, and the arms
 
-// Runs `body` as main on a program thread with a heap (the fixture allocates closures), with
-// the program's globals initialised; its result, or 1 when the run failed.
+/// Registers the GC roots of the kernels. It is declared weak, so it is null in a program that does not link its
+/// definition.
 extern "C" __attribute__((weak)) void Eco_Kernel_register_all_gc_roots();
+/// Registers the GC roots of the ordering kernel. Null if it is not linked, as above.
 extern "C" __attribute__((weak)) void Eco_Kernel_Order_register_gc_roots();
+/// Registers the effect managers, as `ProgramHooks::registerEffectManagers` asks.
 extern "C" void eco_register_all_effect_managers();
+/// The program of the current `onHeap` call, for its hooks. Not owned, and to be used only during that call.
 eco::jit::LinkedProgram *gHeapProgram = nullptr;
+/// The body that the current `onHeap` call runs in place of `main`.
 std::function<int()> gHeapBody;
+/// Runs `body` in place of the program's `main`, by the start sequence of `eco::runProgram`, and waits for it. Returns
+/// the result of `body`, or 1 if the sequence failed.
+///
+/// The fixture allocates closures, so it needs the heap that this gives the thread. That is a new thread, or the
+/// calling one if none can be made. The heap is gone at the return, but `p` can still be used to lower units. Calls
+/// must not overlap.
 int onHeap(eco::jit::LinkedProgram &p, std::function<int()> body) {
     gHeapProgram = &p;
     gHeapBody = std::move(body);
@@ -279,15 +363,24 @@ int onHeap(eco::jit::LinkedProgram &p, std::function<int()> body) {
     return r.status == eco::ProgramStatus::Ran ? (int)r.mainValue : 1;
 }
 
-
-// The P4 fixture (eco dialect, so the closure lowering makes the fast edges and the evaluator
-// descriptors). Five targets T0..T4 of two Int parameters, each closed over one Int (k + 1 for
-// Tk), and W of 17 parameters closed over 16 (stage arity 17: no saturated entry, so its fast
-// edge always falls to the generic sequence). Four one-site functions apply a closure to one Int:
-// apply1 always T0's closure; apply2 T1's when i % 4 == 0 (the first call) and T0's otherwise
-// (250 : 750); apply5 Tk's for k = i % 5 (200 each: four pairs fill up, T4's go to `other`);
-// applyw W's, 100 times. main runs i over 0..999 and j over 0..99. T4's body has 80 volatile loads
-// (it is too large for an arm's import copy, kArmImportMaxOps).
+/// Returns the program that most cases load, as MLIR text in the `eco` dialect, so that the lowering makes the generic
+/// call sites and the evaluator descriptors, the records that describe a closure's function.
+///
+/// The functions that closures are made of:
+///
+/// - `T0` to `T4` have two Int parameters, and the closure of `Tk` holds the first, `k` + 1. `T4` has 80 volatile
+///   loads, which makes it cost more than `kArmImportMaxOps`, the limit for a copy in a tier-1 module.
+/// - `W` has 17 Int parameters, and its closure holds 16. That passes the checks of a call site, which admit 20, but a
+///   function of more than 16 parameters gets no entry for a direct call, so a call of it runs the slower sequence.
+///
+/// Four functions each apply a closure to one Int, at their only generic call site. `main` calls the first three for
+/// `i` from 0 to 999, and the last for `j` from 0 to 99:
+///
+/// - `apply1` gets the closure of `T0` each time.
+/// - `apply2` gets that of `T1` if `i` is a multiple of 4, so on the first call and 250 times, and otherwise that of
+///   `T0`.
+/// - `apply5` gets those of `T0` to `T4` in turn, 200 times each: one target more than a site can count separately.
+/// - `applyw` gets that of `W`.
 std::string siteFixture() {
     std::string t4;
     for (int k = 0; k < 80; ++k)
@@ -423,6 +516,7 @@ std::string siteFixture() {
     return m;
 }
 
+/// Returns the result of `main` in `siteFixture`, computed here.
 int64_t siteResult() {
     int64_t r = 0;
     for (int64_t i = 0; i < 1000; ++i) {
@@ -441,12 +535,18 @@ int64_t siteResult() {
     return r;
 }
 
-// The descriptor of target `t` (its typed wrapper's, Int result).
+/// Returns the symbol of the evaluator descriptor of `t`, a function of the fixture. The end of the name stands for the
+/// Int result.
 std::string descOf(const char *t) {
     return std::string("__eco_evaldesc___closure_wrapper_typed_") + t + "_ri";
 }
 
-// The 11 words of `fn`'s one site after a run, and the names of its four pairs' descriptors.
+/// Copies the words of the one call site of `fn` into `w`, and into `names` the descriptor symbol of each of its pairs:
+/// empty for a pair that is not used, and "?" for a descriptor that the engine does not know. `kProfileSiteWords`
+/// describes the words.
+///
+/// The unit of `fn` must be linked. Returns 0, or 1 with a message if the unit has no block or not exactly one site
+/// with counting code.
 int siteWords(LazyEngine &e, const char *fn, std::vector<uint64_t> &w, std::vector<std::string> &names) {
     const uint32_t u = unitOf(e, fn);
     const ProfileLayout layout = e.profileLayout(u);
@@ -465,12 +565,13 @@ int siteWords(LazyEngine &e, const char *fn, std::vector<uint64_t> &w, std::vect
     return 0;
 }
 
-// SiteFeedbackExact: after one run with `targets`, each site's table holds its exact counts:
-// one code (apply1: T0 1,000), two (apply2: T1 250 first, then T0 750) and five (apply5: T0..T3
-// 200 each in order of appearance, T4's 200 in `other`); `reached` counts every call that passed
-// the fast edge's checks; no generic call at these sites.
+/// Checks the words of three sites after one run. `apply1` has counted `T0` 1000 times, `apply2` `T1` 250 times and
+/// then `T0` 750 times, and `apply5` `T0` to `T3` 200 times each, in the order in which they came, and 200 others.
+/// At all three 1000 closures passed the site's checks and none took the slower sequence.
+///
+/// If `ECO_TEST_PROFILE_DUMP` names a directory, the fixture is also written there, as `site.mlir`.
 void testSiteFeedbackExact() {
-    if (const char *dir = std::getenv("ECO_TEST_PROFILE_DUMP")) {   // the fixture, for eco-run
+    if (const char *dir = std::getenv("ECO_TEST_PROFILE_DUMP")) {
         std::ofstream(std::string(dir) + "/site.mlir") << siteFixture();
     }
     inChild([] {
@@ -498,9 +599,9 @@ void testSiteFeedbackExact() {
     });
 }
 
-// GenericCountedSeparately: W's closure passes the fast edge's checks (stage arity 17 is within
-// the guard's 20) but its descriptor has no sat[1] (entries stop at 16), so each of its 100 calls
-// is `reached` (and in the table) and `generic` too; the other sites have no generic call.
+/// Checks that a closure can be counted both as passing the checks of its site and as taking the slower sequence: at
+/// `applyw`, all 100 calls of `W` are counted as both, and under its descriptor. At `apply1` no call took the slower
+/// sequence.
 void testGenericCountedSeparately() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -520,7 +621,7 @@ void testGenericCountedSeparately() {
     });
 }
 
-// The site lines (`s ...`) of a feedback text.
+/// Returns the lines of a feedback text that describe a call site, which start with `s `.
 std::vector<std::string> siteLines(const std::string &text) {
     std::vector<std::string> out;
     std::stringstream ss(text);
@@ -530,8 +631,7 @@ std::vector<std::string> siteLines(const std::string &text) {
     return out;
 }
 
-// A layout of one function with one site at word 0, and its words: the pairs (desc address,
-// count) and `other`.
+/// Returns the layout of a block with one function that has one site, at word 0.
 ProfileLayout siteLayout() {
     ProfileLayout l;
     l.words = eco::kProfileSiteWords;
@@ -547,6 +647,9 @@ ProfileLayout siteLayout() {
     l.functions.push_back(f);
     return l;
 }
+/// Returns the words of a block with the layout of `siteLayout`, for a site that counted `pairs`, each a descriptor's
+/// address and its count, and `other` calls of further targets. There may be at most `kProfileSiteEntries` pairs. The
+/// word for the closures that passed the checks is the sum of all counts, and that for the slower sequence is 0.
 std::vector<uint64_t> siteSnapshot(std::vector<std::pair<uint64_t, uint64_t>> pairs, uint64_t other) {
     std::vector<uint64_t> w(eco::kProfileSiteWords, 0);
     uint64_t total = other;
@@ -560,10 +663,15 @@ std::vector<uint64_t> siteSnapshot(std::vector<std::pair<uint64_t, uint64_t>> pa
     return w;
 }
 
-// SiteArmsRule (Design 5, 5a for sites): one share edge (above 5 % of the table, `other`
-// included), at most two arms, a target above half the table first and the rest by name; a
-// descriptor the table does not name (a kernel's) is no arm but counts in the total; fewer than
-// the minimum samples, no arms; minimum 0, every named target with a count.
+/// Checks which targets `quantiseProfile` makes arms of, and in what order, on snapshots made by hand.
+///
+/// With a minimum of 64 calls: a target above half of the total comes first; otherwise the order is by name, and a
+/// third target is left out; a target with 4 % or exactly 5 % is no arm; a descriptor without a name is no arm; a
+/// target with 10 % is one if the other calls went to further targets; and 50 calls are too few. With a minimum of 0,
+/// small counts and a share below 5 % are enough. Without a table of names, or for a lost site, there is no feedback.
+///
+/// That the calls of unnamed descriptors and of further targets are part of the total is not shown: both cases would
+/// pass without them.
 void testSiteArmsRule() {
     eco::jit::DescriptorNames names;
     names.add(0x1000, "dB");
@@ -577,13 +685,13 @@ void testSiteArmsRule() {
     };
     using V = std::vector<std::string>;
     TEST_ASSERT(text(siteSnapshot({{0x1000, 900}, {0x2000, 100}}, 0)) == V{"s 0 dB dA"});   // dominant first
-    TEST_ASSERT(text(siteSnapshot({{0x1000, 400}, {0x2000, 400}, {0x3000, 200}}, 0)) == V{"s 0 dA dB"});   // by name, two
+    TEST_ASSERT(text(siteSnapshot({{0x1000, 400}, {0x2000, 400}, {0x3000, 200}}, 0)) == V{"s 0 dA dB"});
     TEST_ASSERT(text(siteSnapshot({{0x1000, 960}, {0x2000, 40}}, 0)) == V{"s 0 dB"});   // 4 % is no arm
-    TEST_ASSERT(text(siteSnapshot({{0x1000, 50}, {0x9000, 950}}, 0)).empty());   // 5 % exactly: no arm; unnamed
+    TEST_ASSERT(text(siteSnapshot({{0x1000, 50}, {0x9000, 950}}, 0)).empty());   // exactly 5 %; 0x9000 has no name
     TEST_ASSERT(text(siteSnapshot({{0x1000, 30}, {0x2000, 20}}, 0)).empty());   // below the minimum
     TEST_ASSERT(text(siteSnapshot({{0x1000, 30}, {0x2000, 1}}, 0), 0) == V{"s 0 dB dA"});
     TEST_ASSERT(text(siteSnapshot({{0x1000, 3}, {0x2000, 3}}, 0), 0) == V{"s 0 dA dB"});
-    TEST_ASSERT(text(siteSnapshot({{0x1000, 100}}, 900)) == V{"s 0 dB"});   // `other` in the total
+    TEST_ASSERT(text(siteSnapshot({{0x1000, 100}}, 900)) == V{"s 0 dB"});   // 10 % with `other`, 100 % without
     // Without names (no descriptor table yet), no arms.
     TEST_ASSERT(eco::jit::quantiseProfile(l, siteSnapshot({{0x1000, 900}}, 0), 64, nullptr, nullptr) == nullptr);
     // The layout's lost site gives nothing.
@@ -592,8 +700,9 @@ void testSiteArmsRule() {
     TEST_ASSERT(eco::jit::quantiseProfile(lost, siteSnapshot({{0x1000, 900}}, 0), 64, nullptr, &names) == nullptr);
 }
 
-// SiteFactsRoundTrip: the facts section keeps a layout's sites (word, lost), also of a second
-// function; a site whose words overlap another's is refused.
+/// Checks that a profile layout is equal after its unit facts were encoded and decoded, for two functions of which the
+/// second also has a lost site without words. A layout in which the words of two sites overlap can be encoded, but its
+/// decoding fails.
 void testSiteFactsRoundTrip() {
     ProfileLayout l = siteLayout();
     l.words = 2 * eco::kProfileSiteWords;
@@ -615,12 +724,17 @@ void testSiteFactsRoundTrip() {
     TEST_ASSERT(llvm::errorToBool(eco::jit::decodeUnitFacts(eco::jit::encodeUnitFacts(bad), back2)));
 }
 
-// QuantiseSiteJitter (P3.5's QuantiseJitter, for sites): two snapshots of one site at different
-// counts and shares give one text and digest: three targets below half swapping which is ahead
-// (40/35/25 against 33/42/25; two arms by name either way), the dominant one's share moving
-// (70 % against 92 %, a third target at 1 % against 3 % below the edge), and a snapshot whose
-// `reached` word lags its table (not atomic across words). A swap across the 50 % edge does change
-// the order (one edge per decision).
+/// Checks that snapshots of one site with different counts can give the same feedback text, which keeps the key of a
+/// cached tier-1 object the same from run to run. Three pairs of snapshots are compared:
+///
+/// - three targets, none above half, of which two change places as the most frequent (the digests are compared too);
+/// - one target above half, with 70 % and then 91 % of the calls, where the second snapshot also has a third target of
+///   about 1 %, which is no arm;
+/// - the same counts, but in one snapshot the word for the closures that passed the checks is lower than their sum, as
+///   it can be when the words are copied while the program counts.
+///
+/// A target that crosses half of the total can change the text, because it then comes first whatever its name. That is
+/// not checked here.
 void testQuantiseSiteJitter() {
     eco::jit::DescriptorNames names;
     names.add(0x1000, "dB");
@@ -636,29 +750,33 @@ void testQuantiseSiteJitter() {
     auto d = fb(siteSnapshot({{0x1000, 9200}, {0x2000, 800}, {0x3000, 100}}, 0));
     TEST_ASSERT(c && d && c->text == d->text && siteLines(c->text) == std::vector<std::string>{"s 0 dB dA"});
     std::vector<uint64_t> lag = siteSnapshot({{0x1000, 700}, {0x2000, 300}}, 0);
-    lag[0] = 990;   // reached written before the last counts
+    lag[0] = 990;   // as if it had been read before the last ten calls
     auto e = fb(lag);
     TEST_ASSERT(e && e->text == c->text);
 }
 
-// Runs main once with `form`, then the tier job of each of `fns` on another thread and publishes
-// it (as the tier threads would), then main again: tier-1 code with the feedback's arms runs.
+/// Runs `main` at tier 0, gets the tier-1 objects of the units of `fns` with `tierJob`, publishes them, and runs `main`
+/// again, now with their tier-1 code. Returns 0 if each step worked and both runs gave `siteResult`.
+///
+/// Call it once for an engine, in `onHeap`. It tells the engine that `main` starts. It publishes on the calling thread,
+/// the program's own, which runs none of the program's code at that moment.
 int tierSites(LazyEngine &e, eco::jit::LinkedProgram &p, std::initializer_list<const char *> fns) {
     e.markMainStarted();
     CHILD_CHECK(p.entry() == siteResult());
     for (const char *fn : fns)
         CHILD_CHECK(tierJob(e, fn) == 0);
     for (const char *fn : fns) {
-        CHILD_CHECK(e.publishHotUnit(unitOf(e, fn)));   // its slots now hold the tier-1 bodies
+        CHILD_CHECK(e.publishHotUnit(unitOf(e, fn)));   // its slot now holds the tier-1 body
     }
     CHILD_CHECK(p.entry() == siteResult());
     return 0;
 }
 
-// ArmsInObservedOrder: the tier jobs' feedback names each site's arms by the rule: apply1 T0;
-// apply2 T0 (75 %, above half) before T1; apply5 the first two by name of T0..T3 (none above
-// half; T4 only in `other`); applyw W (it has a descriptor, though no sat[1]: the lowering drops
-// that arm). The tier-1 lowerings emit and inline arms (summary).
+/// Checks the arms that the tier jobs choose for the four sites from the counts of a run, and what the lowering did.
+///
+/// `apply1` gets `T0`. `apply2` gets `T0`, which has 75 % of the calls, before `T1`. `apply5` gets `T0` and `T1`, the
+/// first two by name of four equal ones. `applyw` gets `W`. Of these six arms five are built, because `W` has no entry
+/// for a direct call, and at least one is inlined.
 void testArmsInObservedOrder() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -682,7 +800,7 @@ void testArmsInObservedOrder() {
                          (unsigned long long)ps.sitesArmed, (unsigned long long)ps.arms,
                          (unsigned long long)ps.armsEmitted, (unsigned long long)ps.armsInlined);
             CHILD_CHECK(ps.sitesArmed == 4 && ps.arms == 6);
-            CHILD_CHECK(ps.armsEmitted == 5);   // W's arm has no entry
+            CHILD_CHECK(ps.armsEmitted == 5);   // all but W's, which has no entry to call
             CHILD_CHECK(ps.armsInlined >= 1);
             return 0;
         }) == 0);
@@ -691,11 +809,12 @@ void testArmsInObservedOrder() {
     });
 }
 
-// MissTakesFastEdge and ArmFromAnotherUnit: with the arms published, main's output is unchanged:
-// T2..T4's closures at apply5 match no arm and take the fast edge, W's the generic sequence; the
-// arms' entries are other units' functions (one function per unit), imported and inlined. Also
-// under ECO_SAT_ARMS=0 (no arm emitted) the output is the same. (pick5 stays at tier 0: its
-// tier-1 object has a switch table in .data.rel.ro, which CGEN_107 refuses; known, not P4's.)
+/// Checks that the program's result is the same when the four sites run at tier 1, in one child with five arms and in
+/// another with none, which `ECO_SAT_ARMS=0` asks for.
+///
+/// With the arms, `apply5` also meets `T2` to `T4`, which match none of its two. Which path a call takes is not
+/// observed, only the result. `pick2` and `pick5` stay at tier 0. A tier-1 object may not have writable data, and the
+/// choice that `pick5` makes could become a jump table in such a section.
 void testArmsRunEqual() {
     for (const char *arms : {"1", "0"})
         inChild([arms] {
@@ -716,10 +835,14 @@ void testArmsRunEqual() {
         });
 }
 
-// ArmImportCopies: apply2's tier-1 unit module with its resolved feedback holds both arms'
-// saturated entries as `available_externally` copies and their descriptors as declarations;
-// the lowering emits both arms, inlines them, and no import copy reaches RS4GC (it would fail);
-// its object no longer calls the entries.
+/// Checks what the tier-1 module of `apply2` holds for its two arms, and the object made from it.
+///
+/// Resolving the feedback names the direct entries of `T0` and `T1` and keeps the digest. The module then has the two
+/// entries as `available_externally` copies, and the two descriptors as declarations. The lowering builds and inlines
+/// both arms, and the object refers to neither entry, nor to its slot. The lowering would fail if a copy were left when
+/// the GC safepoints are inserted, unless it was marked as free of collection.
+///
+/// With the feedback as it was before it was resolved, a lowering builds no arm.
 void testArmImportCopies() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -734,7 +857,7 @@ void testArmImportCopies() {
             auto mod = e.sourceModule();
             CHILD_CHECK(!!mod);
             const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
             CHILD_CHECK(!!facts);
             auto resolved = eco::resolveFeedbackArms(**facts, fb);
             CHILD_CHECK(resolved && resolved->digest == fb->digest && resolved->functions.size() == 1 &&
@@ -766,7 +889,7 @@ void testArmImportCopies() {
             CHILD_CHECK(undefinedSymbols(lowered->object->getMemBufferRef(), undef));
             for (const std::string &entry : site.entries)
                 CHILD_CHECK(undef.count(entry) == 0 && undef.count("__eco_slot." + entry) == 0);
-            // Unresolved feedback (the key's form) gives no arm: the entries are not known.
+            // The unresolved feedback names no entry to call.
             eco::UnitRequest bare = hot;
             bare.feedback = fb;
             auto m2 = e.buildUnitModule(u);
@@ -780,10 +903,9 @@ void testArmImportCopies() {
     });
 }
 
-// ArmDeclFromExtraction: an arm symbol too large to copy (T4, above kArmImportMaxOps) and a
-// descriptor come into the tier-1 unit module as extraction's declarations (hidden program
-// symbols, no body, no initializer), and the split's fact check passes; a small function (T0)
-// comes as an import copy.
+/// Checks how a function and a descriptor that no member of a unit refers to come into its module when they are asked
+/// for, as those of an arm are. `T4` is too large to copy, and becomes a hidden declaration, as does its descriptor.
+/// `T0` is small and becomes an `available_externally` copy. A name that the program does not have is ignored.
 void testArmDeclFromExtraction() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -791,7 +913,7 @@ void testArmDeclFromExtraction() {
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!facts);
         const uint32_t u = unitOf(e, "apply1");
         auto m = eco::buildUnitModuleFor(*mod, **facts, e.plan(), u, {"T4", "T0", descOf("T4")});
@@ -810,9 +932,8 @@ void testArmDeclFromExtraction() {
     });
 }
 
-// ArmsAddNoInstruction (SiteDigestsUnchanged's premise for arms, Design 12): the census of
-// apply2's tier-1 module with its resolved feedback has the same instructions as without it;
-// only the call-site attribute `eco-sat-arms` differs.
+/// Checks that attaching the arms to `apply2` changes the text of its LLVM IR but not the number of its lines. The
+/// lines themselves are not compared, so this shows only that no instruction was added or removed on balance.
 void testArmsAddNoInstruction() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -825,7 +946,7 @@ void testArmsAddNoInstruction() {
             auto mod = e.sourceModule();
             CHILD_CHECK(!!mod);
             const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+            auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
             CHILD_CHECK(!!facts);
             auto resolved = eco::resolveFeedbackArms(**facts, e.profileFeedback(u));
             CHILD_CHECK(resolved != nullptr);
@@ -854,23 +975,25 @@ void testArmsAddNoInstruction() {
     });
 }
 
-// ---- the profile's infrastructure (P2), on the site fixture ------------------------------------
+// The engine around the profile, on the same fixture
 
-// The function index of `name`.
+/// Returns the index of the function `name` in the program, which must have it: for an unknown name the result is 0.
 uint32_t fnOf(const LazyEngine &e, const std::string &name) { return e.plan().index.byName.lookup(name); }
 
-// Links `name`'s unit without running anything (the resolver lowers and publishes it, as a first
-// call would), so its tier-0 object's block and layout exist. No heap is needed.
+/// Has the unit of `name` published, as a first call would, but calls nothing, so no heap is needed.
+/// Returns 0 if that worked. Its profile block and layout exist afterwards, if it has them.
 int linkUnit(LazyEngine &e, const char *name) {
     CHILD_CHECK(e.resolve(fnOf(e, name)) != nullptr);
     return 0;
 }
 
-// The units of the site fixture with a generic call site (one each).
+/// The functions of `siteFixture` that have a generic call site, one each. In a load with one function per unit they
+/// are also the heads, or first functions, of four units.
 constexpr const char *kSiteUnits[] = {"apply1", "apply2", "apply5", "applyw"};
 
-// RefusedRequests: no profiling form at tier 1 or for the data unit, no feedback at tier 0; a
-// unit with a site gets its layout, one without none.
+/// Checks that the lowering refuses a profile at tier 1, a profile of the data unit, and feedback at tier 0, each with
+/// a message of its own, and that the engine's own request for the data unit asks for no profile. A tier-0 lowering
+/// with a profile gives `apply1` a layout with one site and `T0`, which has none, an empty one.
 void testRefusedRequests() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -910,10 +1033,10 @@ void testRefusedRequests() {
     });
 }
 
-// ObjectNamesItsBlock: a profiled object leaves exactly one more symbol undefined than the
-// unprofiled one, its unit's block; its GC report and bodies are the same (no call, no
-// safepoint: CGEN_108's argument); a unit without a generic call site gets no layout and names
-// no block.
+/// Checks, for each unit with a call site, that its profiled object refers to exactly one outside symbol that the
+/// unprofiled one does not refer to: the unit's profile block. The names of the bodies and the lists of the GC report
+/// compared here are the same for both objects. For three units without a call site, the layout is empty and the object
+/// names no profile block.
 void testObjectNamesItsBlock() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -951,9 +1074,10 @@ void testObjectNamesItsBlock() {
     });
 }
 
-// NoCallNoSafepoint: a profiled tier-0 object of each unit with a site has the unprofiled one's
-// stack-map section size (the probes add no safepoint) and only its block as a new undefined
-// symbol (they call nothing).
+/// Checks, for each unit with a call site, that the stack map sections of its profiled object have as many bytes as
+/// those of the unprofiled one. The counting code is added after the pass that makes safepoints, so a call in it would
+/// not show here. `testObjectNamesItsBlock` shows that the profiled object refers to no outside function that the
+/// unprofiled one does not refer to.
 void testNoCallNoSafepoint() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -987,19 +1111,19 @@ void testNoCallNoSafepoint() {
     });
 }
 
-// HashesEqualAcrossTiers: for every unit of the fixture, the numbering of the unit module
-// extracted with the base facts and of the tier-1 unit module (the tier level's facts over the
-// same frozen module) is the same: hashes, sites, words.
+/// Checks, for each unit that may tier, that the profile layout computed from its tier-0 module equals the one computed
+/// from its tier-1 module, which is cloned from the same program with the split facts of the tier-1 level. That covers
+/// the hashes, the sites and their words. At least four functions with a site must have been compared.
 void testHashesEqualAcrossTiers() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
-        unsetenv("ECO_JIT_UNIT_MAX_OPS");   // the default unit size: units of several members too
+        setenv("ECO_JIT_UNIT_MAX_OPS", "1024", 1);   // so a unit can have several members
         LOAD_OR_FAIL(p, siteFixture(), o);
         LazyEngine &e = *p->engine;
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto tierFacts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto tierFacts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!tierFacts);
         uint32_t compared = 0;
         for (uint32_t u = 0; u < e.plan().units.size(); ++u) {
@@ -1020,8 +1144,8 @@ void testHashesEqualAcrossTiers() {
     });
 }
 
-// HashChanges: in a variant of apply1 that scales the call's result, a changed constant keeps the
-// hash; a changed opcode changes it.
+/// Checks what changes the hash of a function. In three variants of the fixture `apply1` also combines the call's
+/// result with a constant. Another constant gives the same hash, and another operation a different one.
 void testHashChanges() {
     auto census = [](const std::string &text, std::string &hash) {
         ForkedChild::ChildResult r = ForkedChild::runInChild([&] {
@@ -1069,7 +1193,8 @@ void testHashChanges() {
     TEST_ASSERT(hOp != h0);
 }
 
-// SmallSlab: in a 1 MiB slab the arena does not fit; profiling is off for the run, the run is not.
+/// Checks that in a code slab of 1 MiB, too small for the arena, the profile is turned off with a reason, `apply1` is
+/// not profiled, and the program still gives the right result.
 void testSmallSlab() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -1089,9 +1214,10 @@ void testSmallSlab() {
     });
 }
 
-// ForeignProfileRefused: a tier-0 object that names another unit's block, or a block when its unit
-// does not profile, or whose facts say words without naming its block, fails its link with no
-// trace; the units then link and profile as usual.
+/// Checks that the engine does not link a tier-0 object whose profile block does not fit its unit: one that names the
+/// block of another unit too, one that names a block although it was lowered without a profile, and one whose layout
+/// has words although it names no block. Each error says that nothing stayed linked, and `apply1` and `apply2` have
+/// no block. Both can then still be linked, and get blocks of their own.
 void testForeignProfileRefused() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -1129,10 +1255,12 @@ void testForeignProfileRefused() {
     });
 }
 
-// TierJobReadsProfile: after a run, a unit's tier job reads its block once and keeps the
-// feedback of its table (apply2: T0 at 75 % first, then T1); the unit log names the form, has the
-// arena row, one profile.csv row per unit whose tier-0 object linked with a layout (apply2 read
-// `tier` with its arms, the others at `exit`), and feedback.txt.
+/// Checks that the feedback of `apply2` does not exist after a run and does after its tier job, with the expected text,
+/// and what the unit log holds at the exit: the kind of profile in its header, one row for the arena, one row of
+/// `profile.csv` for each of the four units with a layout, and the first line of `feedback.txt`. The row of `apply2`
+/// shows its two arms and that its profile was read for tier 1. Those of the others show that it was read at the exit.
+///
+/// The directory it makes under `/tmp` is left behind.
 void testTierJobReadsProfile() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets);
@@ -1189,8 +1317,10 @@ void testTierJobReadsProfile() {
     });
 }
 
-// NotProfiledWhenOff: with the form None (the default of every LoadOptions) no unit profiles, no
-// arena exists and no block is defined; at a base level above 0 the form changes nothing (Design 2).
+/// Checks that there is no profile unless it is asked for in a run that starts at level 0. With `None`, the default of
+/// `LoadOptions`, there is no arena, no unit is profiled, the block of `apply1` has no address even after its unit is
+/// linked, and the engine keeps no names of descriptors. With `Targets` at base level 1, there is no arena and `apply1`
+/// is not profiled.
 void testNotProfiledWhenOff() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::None);
@@ -1220,9 +1350,12 @@ void testNotProfiledWhenOff() {
     });
 }
 
-// SnapshotAtVerdict (P3.5, Design 5a (e), kept for the sites by U20): a profiled unit's block is
-// read in the monitor poll that finds it hot, not by its tier job: with every tier job held until
-// the exit, apply2's feedback exists while its job has not run, read for tier-up, with its arms.
+/// Checks that the monitor, which looks for hot units, reads the profile itself when it finds one, so that the feedback
+/// does not depend on how long the tier job is queued.
+///
+/// `tierHoldLower` makes a tier job wait before it reads the profile, until the exit cancels it. The feedback of
+/// `apply2` must appear all the same, with its two arms, within a wait of 2000 sleeps of a millisecond. At the end no
+/// tier work may be in flight. That the job had not gone on by then is not checked.
 void testSnapshotAtVerdict() {
     inChild([] {
         LoadOptions o = profileOptions(UnitProfiling::Targets, /*hotCalls=*/256);
@@ -1248,10 +1381,10 @@ void testSnapshotAtVerdict() {
     });
 }
 
-// UnprofiledObjectUnchanged: what profiling does not concern is byte-identical. A unit without a
-// generic call site lowers to the same object with and without the form; a tier-1 lowering
-// without feedback, or with a feedback for no member it has, is the same object; and with
-// profiling off the request is the one an unprofiled engine makes.
+/// Checks that the profile leaves alone what it does not concern. `T0`, which has no call site, gives the same object
+/// with and without a profile. A tier-1 lowering of `apply1` gives the same object without feedback and with feedback
+/// for a member that the unit does not have, which is counted as a mismatch. In a load without a profile, the requests
+/// of four units have neither a profile nor feedback, and neither do the lines they add to a cache key.
 void testUnprofiledObjectUnchanged() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -1297,9 +1430,10 @@ void testUnprofiledObjectUnchanged() {
     });
 }
 
-// HashMismatchNoArms: a resolved feedback whose hash is not the tier-1 function's gives no arm:
-// the lowering counts a mismatch and its object is the plain one's byte for byte; the right hash
-// matches and sets the arms.
+/// Checks that feedback with a wrong hash is not used: the lowering counts a mismatch, attaches no arm, and its object
+/// is that of a lowering without feedback, byte for byte. With the right hash the function matches and its site is
+/// given two arms. Whether those are built is not checked: the module here lacks the copies that `armImportNames` asks
+/// for.
 void testHashMismatchNoArms() {
     inChild([] {
         LOAD_OR_FAIL(p, siteFixture(), profileOptions(UnitProfiling::Targets));
@@ -1314,7 +1448,7 @@ void testHashMismatchNoArms() {
         auto mod = e.sourceModule();
         CHILD_CHECK(!!mod);
         const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(eco::jit::kTierUpLevel);
-        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+        auto facts = eco::buildSplitFacts(*mod, tp.imports, tp.leafMaxOps);
         CHILD_CHECK(!!facts);
         auto good = eco::resolveFeedbackArms(**facts, e.profileFeedback(u));
         CHILD_CHECK(good != nullptr && good->functions.size() == 1);
@@ -1341,8 +1475,9 @@ void testHashMismatchNoArms() {
     });
 }
 
-// CacheHitKeepsLayout: a profiled tier-0 object taken from the cache brings its layout in its
-// facts, so its unit gets its block and the layout a fresh lowering gives.
+/// Checks that a second load with the same cache gives the four units with a call site the layouts of the first load,
+/// and a profile block. In it the cache must have been hit at least four times. The hits are counted over all objects,
+/// so that these four units were among them is not checked.
 void testCacheHitKeepsLayout() {
     inChild([] {
         static MapCache cache;
@@ -1371,14 +1506,19 @@ void testCacheHitKeepsLayout() {
     });
 }
 
-// FeedbackFallback (U21, JITC_001's lookup fallback): a tier-1 object stays keyed by the feedback
-// that built it, and a later run whose feedback differs finds it through the program manifest,
-// which recorded the feedback of the request it keyed. Run 1 (the default minimum) tiers apply2
-// with arms T0 T1 and stores it. Run 2's feedback has no arms (a minimum no site reaches): its own
-// lookup misses, the fallback with run 1's feedback hits, and the published object (with run 1's
-// arms) gives the right result. Run 3, the fallback off: a miss, lowered afresh, and the manifest
-// now records run 3's request (no feedback). Run 4 has arms again: the fallback finds run 3's
-// object with no feedback. A fallback hit records nothing in the manifest.
+/// Checks that a tier-1 object made with one run's feedback is found by a later run that has other feedback. The
+/// program's manifest makes that possible, which records for a unit the feedback of the last request whose key was
+/// computed.
+///
+/// Four loads share the caches. Each brings `apply2` to tier 1, from a cached object or a new one, and checks the
+/// program's result before and after:
+///
+/// 1. With the usual minimum of calls, there is feedback, and no tier-1 object is found.
+/// 2. With a minimum that no site reaches, there is none. The second lookup, with the feedback that the manifest
+///    recorded, finds the object of load 1.
+/// 3. As load 2, but with the second lookup turned off. Nothing is looked up that way.
+/// 4. As load 1. There is feedback again, but the manifest now has the request of load 3, which had none, so the first
+///    lookup finds nothing and the second finds the object of load 3.
 void testFeedbackFallback() {
     inChild([] {
         static MapCache cache;
@@ -1422,7 +1562,7 @@ void testFeedbackFallback() {
         CHILD_CHECK(prog.items.count(eco::jit::ProgramItem::Manifest) == 1);
         CHILD_CHECK(runOnce(never, true, r2) == 0);
         CHILD_CHECK(!r2.withFeedback && r2.ps.fallbackLookups == 1 && r2.ps.fallbackHits == 1);
-        CHILD_CHECK(r2.ps.armsEmitted == 0);   // nothing lowered at tier 1: the object came from run 1
+        CHILD_CHECK(r2.ps.armsEmitted == 0);   // always 0 for a unit without feedback
         CHILD_CHECK(runOnce(never, false, r3) == 0);
         CHILD_CHECK(!r3.withFeedback && r3.ps.fallbackLookups == 0 && r3.ps.fallbackHits == 0);
         CHILD_CHECK(runOnce(-1, true, r4) == 0);
@@ -1431,10 +1571,10 @@ void testFeedbackFallback() {
     });
 }
 
-// AllLostNamesNoBlock (found by the P3 self-compile with branches, kept for sites): the layout a
-// lowering reports follows the object. With every site lost the object names no block, so the
-// layout has no words, every function and site lost; with some sites placed it keeps its words
-// and marks the lost sites only.
+/// Checks how `settleProfileLayout` corrects a layout for sites that have lost their counting code. If the only site is
+/// lost and the object names no block, the layout has no words and its function and site are marked as lost. If one of
+/// two is lost, only that one is marked, and the words stay. The layout without words is also equal after its facts
+/// were encoded and decoded.
 void testAllLostNamesNoBlock() {
     ProfileLayout l = siteLayout();
     eco::ProfilePoints all;
@@ -1450,16 +1590,13 @@ void testAllLostNamesNoBlock() {
     some.sites.resize(2);
     some.sites[1].function = 1;
     some.siteLost = {1, 0};
-    // All lost: the object names no block.
     eco::settleProfileLayout(l, all, /*namesBlock=*/false);
     TEST_ASSERT(l.words == 0 && l.functions.size() == 1 && l.functions[0].lost && !l.empty());
     TEST_ASSERT(l.functions[0].sites[0].lost && l.functions[0].sites[0].word < 0);
-    // Some placed: the block is named, the words stay, only the lost site is marked.
     eco::settleProfileLayout(partial, some, /*namesBlock=*/true);
     TEST_ASSERT(partial.words == 2 * eco::kProfileSiteWords && partial.functions[0].sites[0].lost &&
                 !partial.functions[1].sites[0].lost && !partial.functions[0].lost);
     TEST_ASSERT(partial.functions[1].sites[0].word == (int32_t)eco::kProfileSiteWords);
-    // The facts round trip of the cleared layout (a cache hit of such an object).
     eco::LoweredUnit u;
     u.profile = l;
     eco::LoweredUnit back;
@@ -1471,6 +1608,7 @@ void testAllLostNamesNoBlock() {
 
 }  // namespace
 
+// These cases do not run the program, so a fork of the test process is enough for those that load it.
 void registerJitProfileTests(Testing::TestSuite &suite) {
 #if defined(__linux__) && defined(__x86_64__)
     suite.add(Testing::TestCase("JitProfile/RefusedRequests", testRefusedRequests));
@@ -1493,10 +1631,9 @@ void registerJitProfileTests(Testing::TestSuite &suite) {
 #endif
 }
 
-// The cases that run a program on a heap (onHeap: a new mutator thread). Each runs in a spawned
-// process of its own: in the whole suite an earlier case leaves the test binary's main thread
-// with a live heap, which a forked child inherits, and the program's thread would then be a
-// second mutator (HEAP_007).
+// These cases run the program on a thread with a heap (`onHeap`), so each gets a spawned process. Unless a test
+// allows more, a process may have only one live heap. In the process of the whole suite an earlier case can have left
+// one on the main thread, and a forked child would keep it, so the program's thread could not have its own.
 void registerJitProfileRunTests(IsolatedTestRunner::IsolatedTestCaseSuite &suite) {
 #if defined(__linux__) && defined(__x86_64__)
     suite.add(Testing::TestCase("JitProfile/SmallSlab", testSmallSlab));

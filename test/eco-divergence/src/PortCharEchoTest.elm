@@ -1,12 +1,12 @@
 port module PortCharEchoTest exposing (main)
 
-{-| A `Char` goes out through a port and comes back unchanged, including one
-outside the Basic Multilingual Plane.
+{-| A `Char` goes out through a port and comes back unchanged. The three sent are an ASCII one,
+one outside ASCII and one outside the Basic Multilingual Plane, which does not fit in one 16-bit
+unit.
 
-Native ports pass values in the heap's own layout (plans/native-port-values.md),
-so they carry `Char`; Elm 0.19.1 and eco's JS target reject it (the
-elm-compile-errors test PortProblemCharPayloadTest pins that). The harness echo
-feeds every `echoOut` payload back into `echoIn`.
+On the typed path (native and JVM output) a port carries the Elm value itself, so a payload may be
+a `Char`; ports compiled to JavaScript reject it. The test harness sends each `echoOut` payload
+back into `echoIn`.
 
 -}
 
@@ -18,12 +18,18 @@ feeds every `echoOut` payload back into `echoIn`.
 import Platform
 
 
+{-| Sends a `Char` to the harness, which sends it back on `echoIn`.
+-}
 port echoOut : Char -> Cmd msg
 
 
+{-| Receives the characters sent on `echoOut`.
+-}
 port echoIn : (Char -> msg) -> Sub msg
 
 
+{-| A character that has come back.
+-}
 type Msg
     = Got Char
 

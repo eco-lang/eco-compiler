@@ -1,8 +1,8 @@
 module Compiler.Monomorphize.Solver.Zonk exposing (canTypeToMono, canTypeToMonoI, canTypeToMonoWithI)
 
-{-| Some types reach the solver engine already closed, needing no demand from
-the union-find store, and this module turns those into monomorphized types
-without consulting the store.
+{-| Some types that the solver engine converts need nothing from its union-find
+store, and this module turns those into monomorphized types without consulting
+the store.
 
 The input is a canonical type whose variables are MVarIds, and the output is a
 `Mono.MonoType`. The conversion is a structural walk:
@@ -17,23 +17,21 @@ The input is a canonical type whose variables are MVarIds, and the output is a
     about which lambdas the function may be.
   - A type variable is replaced by its binding in a substitution if it has one.
     Otherwise it stays a _residual_, an `MVar ... CEcoValue` left in the result.
-    Every caller passes either a type with no unbound number variable (a ground
-    type, or a union field type whose parameters the substitution binds) or a
-    seed annotation, whose only unbound variable is a `Program`'s open `msg`.
+    The result does not show that a `number` variable was one, so a type with an
+    unbound `number` variable should not be given.
   - A `Filled` alias is replaced by its body. A `Holey` alias binds each of its
     parameter ids to the converted argument before converting its body.
   - A record's extension variable contributes the fields of the record it is
     bound to in the substitution; bound to anything else, or unbound, it is
     dropped and the record is closed.
 
-The substitution is keyed by `Id.toComparable` of an MVarId. It is empty
-except where a caller of `canTypeToMonoWithI` supplies one or a `Holey` alias
-extends it.
+The substitution is keyed by `Id.toComparable` of an MVarId. `canTypeToMonoWithI`
+takes one, the other two functions start with an empty one, and a `Holey` alias
+extends it for its body.
 
-The forms ending in `I` thread an `Intern` table, so each composite is
-hash-consed as it is built; `canTypeToMono` uses `Intern.disabled`. What a
-table shares, and why sharing never affects correctness, is stated in
-`Compiler.IR.Mono.Intern`.
+The forms ending in `I` thread an `Intern` table and offer it each composite as
+it is built; `canTypeToMono` uses `Intern.disabled`. What a table shares is
+stated in `Compiler.IR.Mono.Intern`.
 
 -}
 

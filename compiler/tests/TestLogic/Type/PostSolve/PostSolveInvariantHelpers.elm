@@ -22,7 +22,7 @@ Most of the file is one recursive walk over the canonical AST, behind
 `walkExprs`, which lists every expression node of a module as an `ExprNode`
 tagged with the definitions it sits in. The rest are small helpers:
 `collectKernelExprIds` picks out the kernel references, `groupBLiteralType`
-gives the type of a literal PostSolve types structurally, `freeTypeVars` reads
+gives the fixed type PostSolve writes for a literal, `freeTypeVars` reads
 the type variable names out of a type, `enclosingAnnotationVars` reads the
 type variables in scope at a node from the annotations around it, and
 `orphanPlaceholderVars` finds placeholder variables nothing constrained.
@@ -81,9 +81,9 @@ type alias Scope =
 {-| Lists every expression node in the module's declarations, each with the name
 of the definition it sits in.
 
-Patterns produce no entries. The list is built by
-prepending, so a node comes before the nodes inside it, and a later
-declaration's nodes come before an earlier one's.
+Patterns produce no entries. The list is built by prepending, so a node comes
+before the nodes inside it, and a later declaration's nodes come before an
+earlier one's.
 
 -}
 walkExprs : Can.Module -> List ExprNode
@@ -139,7 +139,7 @@ defDeclaredVars def =
             Dict.keys freeVars |> EverySet.fromList identity
 
 
-{-| The scope of the body of the top-level definition `def`.
+{-| Returns the scope of the body of the top-level definition `def`.
 -}
 topLevelScope : Can.Def -> Scope
 topLevelScope def =
@@ -149,7 +149,7 @@ topLevelScope def =
     }
 
 
-{-| The scope of the body of the let-bound definition `def`, inside `scope`.
+{-| Returns the scope of the body of the let-bound definition `def`, inside `scope`.
 -}
 letScope : Scope -> Can.Def -> Scope
 letScope scope def =
@@ -316,9 +316,10 @@ walkBranch scope (Can.CaseBranch _ body) acc =
     walkExpr scope body acc
 
 
-{-| Returns the type of a string, character or float literal or of unit, the
-Group B forms that `Compiler.Type.PostSolve` types structurally, and `Nothing`
-for every other form.
+{-| Returns the type of a string, character or float literal or of unit, and
+`Nothing` for every other form. These are the forms that
+`Compiler.Type.PostSolve` gives a fixed type, whatever the solver recorded. They
+are among its Group B, the forms that have no solver variable of their own.
 -}
 groupBLiteralType : Can.Expr_ -> Maybe (Can.Type Name)
 groupBLiteralType node =
@@ -464,20 +465,22 @@ type of a node typed through a synthetic placeholder (an id in
 `syntheticExprIds`) and that occur in no other node's pre-PostSolve type.
 
 Constraint generation ties every placeholder to the type its context expects,
-and that expected type is also the type, or part of the type, of the node
-around it. The solver names one variable the same wherever it occurs in the
-node types, so a placeholder variable seen at its own node alone is one that
-no constraint reached: the leftover the placeholder invariants forbid.
+and that expected type is normally also the type, or part of the type, of
+another node, such as the function an argument is passed to. The solver names
+one variable the same wherever it occurs in the node types, so a placeholder
+variable seen at its own node alone is taken to be one that no constraint
+reached.
 
 The body of a definition, top-level or let-bound, is the exception and is
 skipped: its expected type is the definition's own type, which no node
 records, so in `y = x` the reference to `x` can rightly be the only node with
 its variable.
 
-The check can miss an orphan whose name another, unrelated variable also has
-in the node types. The solver's naming does not always keep names unique
-(variables first named for a top-level annotation are not counted as taken
-when the node types are named), and such a collision hides the orphan.
+Variables are compared by name, so an orphan whose name another, unrelated
+variable also had in the node types would be missed. The check relies on
+`Compiler.Type.Type.toCanTypeBatch` for that not to happen: a name it generates
+for an unnamed variable is not given to a second one, nor is it a name that a
+top-level annotation uses.
 
 -}
 orphanPlaceholderVars :

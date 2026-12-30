@@ -1,14 +1,47 @@
-// Start-up of the lazy JIT (plans/eco-run-tiering-12-lazy-cached-startup.md): see JitTests.hpp.
+// A program that eco runs through its lazy JIT should start quickly. Three things help: the module of a part of the
+// global data is built without cloning the rest, what was worked out about a program is stored and read back by a
+// later run, and symbols are defined only when something needs them. A mistake in any of them could give a program
+// other code or data than the slower way gives, or let a damaged file be taken for a good one. These tests look for
+// such mistakes.
 //
-// B1: the data unit's slices built directly (`cloneDataSliceModule`) equal, printed, today's slices
-// (`buildDataUnitModuleFor`, the oracle), and the slice count from the facts equals the oracle's.
-// The same check runs over real programs with `eco-native-lower-check --data-slices-check`.
+// Some terms. A *unit* is a group of functions that the JIT lowers together (EcoUnitPlan.h), and the *unit plan*
+// lists them. The *split facts* are what is known about the whole program when a piece is cut out of it (EcoSplit.h).
+// A *data slice* is a share of the program's global definitions, picked by a hash of the name.
+// `buildDataUnitModuleFor` builds the module of a slice by cloning all the global data and then reducing it. It is
+// the *oracle* that the quicker `cloneDataSliceModule` is compared with. The *program items* tested here are the
+// program's module after the whole-program passes and `prepareSplitSource`, the unit plan, the split facts and the list
+// of external names, each stored as bytes.
 //
-// A2 (JitProgramItems): the program-cache items round-trip (the plan, the split facts against the
-// module read back from its bytecode, the external names), every unit module built from the
-// loaded set prints as the fresh one's, and hostile bytes (truncated, counts and indices out of
-// range, another module) fail cleanly. The same check runs over real programs with
-// `eco-native-lower-check --program-items-check`.
+// The programs are MLIR text in the LLVM dialect. `globalsProgram` makes a ring of globals that refer to each other,
+// to functions and to external symbols. `JitTestSupport::syntheticProgram` makes functions that call each other, and
+// up to seven internal globals. Modules are compared as printed text with source locations. Nothing here runs Elm
+// code or links an object, and all of it runs in the test process. `test/main.cpp` leaves this suite out on macOS.
+//
+// What the tests establish:
+//
+// - `testDataSliceModulesEqualGlobals` and `testDataSliceModulesEqualSynthetic`: for the slice sizes tried, each
+//   slice built directly verifies, prints as the oracle's does, holds only definitions whose names hash to it, and
+//   exports the names that the facts give. The facts alone give the same number of slices as the plan and the oracle.
+// - `testProgramItemsRoundTrip`: the items of one program, read back into a new MLIR context, equal what was stored,
+//   and each unit module and data slice built from them prints as the one built from the originals.
+// - `testProgramItemsHostile`: decoding fails for each truncation of a plan, of split facts and of a list of names,
+//   for a number of plans, facts and lists that are wrong in one way, for the facts of another program, and for four
+//   bad module items.
+// - `testAbsoluteGenerator`: lookups from eight threads at once find each name that a symbol source knows at the
+//   address the source gives, and names defined beforehand keep theirs.
+//
+// Among what is not tested:
+//
+// - Units of more than one function. The plans are built with a cap of 4 operations. A defined function counts for at
+//   least 3, so no two share a unit.
+// - The round trip of a list of external names from a program that has some: `syntheticProgram` declares no external
+//   symbol.
+// - The module item cut at lengths other than the two tried, or with bytes changed.
+// - The exported names of the synthetic program's slices, beyond there being none: its globals are internal.
+// - Whether a symbol from a source is marked as code.
+//
+// The tool `eco-native-lower-check` makes the comparisons of slices and of program items on a program given to it,
+// with `--data-slices-check` and `--program-items-check`.
 
 #include "JitTests.hpp"
 #include "JitTestSupport.hpp"
@@ -39,10 +72,15 @@
 
 namespace {
 
-// A module of `n` globals in the LLVM dialect: constants, initializers that take the address of
-// the next global, of program functions, of an external function and of an external global, with
-// external and internal linkage, so that slices name definitions of other slices (demoted
-// clones), function declarations and global declarations, some only from a demoted definition.
+/// Returns a module, as text in the LLVM dialect, that defines `n` globals, `@g0` to `@g<n-1>`, and three functions.
+///
+/// Every fourth global is an integer constant. Each of the others is initialized with an address: of the next global,
+/// where the last is followed by `@g0`, of one of the functions, of the external global `@ext_g`, or of the external
+/// function `@ext_fn`. Every third global has external linkage and the others internal. So a slice can need
+/// declarations of functions, of external globals and of globals in other slices, and must leave out what only the
+/// initializer of another slice's global names.
+///
+/// With `n` of 40, as used here, each of these kinds of target occurs.
 std::string globalsProgram(int n) {
     std::string s = "module {\n";
     s += "  llvm.func @ext_fn(i64) -> i64\n";
@@ -72,6 +110,8 @@ std::string globalsProgram(int n) {
     return s;
 }
 
+/// Returns `m` printed in generic form with source locations and with no attribute shortened, so that comparing two
+/// texts compares the modules in full. `m` must be valid, because the printer is told not to check.
 std::string generic(mlir::ModuleOp m) {
     std::string text;
     llvm::raw_string_ostream os(text);
@@ -85,14 +125,16 @@ std::string generic(mlir::ModuleOp m) {
     return text;
 }
 
-/**
- * A module parsed into its own context, with the split facts of `level`.
- */
+/// A program prepared as the JIT prepares one to build units from: its module, in an MLIR context of its own, and the
+/// split facts of one optimization level. The facts refer to the module.
 struct Source {
     mlir::MLIRContext ctx;
     mlir::OwningOpRef<mlir::ModuleOp> module;
     std::unique_ptr<eco::SplitFacts> facts;
 
+    /// Parses `text`, runs the closed-world pipeline to the LLVM dialect on it if `pipeline` is set, prepares it with
+    /// `prepareSplitSource`, and computes the facts with the settings for optimization level `level`. Fails the test
+    /// if a step fails. Without `pipeline`, `text` must already be in the LLVM dialect.
     Source(const std::string &text, unsigned level, bool pipeline) {
         mlir::DialectRegistry registry;
         eco::registerRequiredDialects(registry);
@@ -105,39 +147,48 @@ struct Source {
             TEST_FAIL("the closed-world pipeline failed");
         eco::prepareSplitSource(*module);
         eco::SplitFactsParams fp = eco::splitFactsParamsForLevel(level);
-        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps, fp.soloThreshold);
+        auto f = eco::buildSplitFacts(*module, fp.imports, fp.leafMaxOps);
         if (!f) TEST_FAIL("buildSplitFacts: " + llvm::toString(f.takeError()));
         facts = std::move(*f);
     }
 
-    // Compares every slice of at most `per` definitions both ways; returns the slice count.
+    /// Divides the global definitions into slices of at most `per` on average, checks each slice, and returns the
+    /// number of slices. Fails the test at the first difference.
+    ///
+    /// The number of definitions in the facts must be that of the plan. The number of slices must be the same from
+    /// the facts alone, from the plan, and from the definitions counted in the oracle's clone. Each slice built by
+    /// `cloneDataSliceModule` must hold only definitions whose names hash to it, must verify, and must print as the
+    /// oracle's does. The names of its definitions that are not private, internal or `available_externally` must be
+    /// those that `dataSliceExportedNames` gives from the facts.
     unsigned compareSlices(unsigned per) {
         auto plan = eco::planDataSlices(*module, *facts, per);
         if (!plan) TEST_FAIL("planDataSlices: " + llvm::toString(plan.takeError()));
         const unsigned slices = plan->slices();
-        // Tiering 12, A5: the count from the facts alone (no operation read).
-        TEST_ASSERT(eco::dataSliceCount(*facts, per) == slices);
+        TEST_ASSERT(eco::dataSliceCount(eco::splitFactsGlobalDefinitions(*facts), per) == slices);
         TEST_ASSERT(eco::splitFactsGlobalDefinitions(*facts) == plan->defs.size());
         for (unsigned part = 0; part < slices; ++part) {
             uint64_t defined = 0;
             auto want = eco::buildDataUnitModuleFor(*module, *facts, per, part, part == 0 ? &defined : nullptr);
             if (!want) TEST_FAIL("the oracle: " + llvm::toString(want.takeError()));
             if (part == 0) {
-                // DataSliceCountFromFacts: the count the serial path finds in slice 0's clone.
-                const unsigned oracle = (unsigned)std::max<uint64_t>(1, (defined + per - 1) / per);
+                const unsigned oracle = eco::dataSliceCount(defined, per);
                 if (oracle != slices)
                     TEST_FAIL("slices: " + std::to_string(slices) + " from the facts, " +
                               std::to_string(oracle) + " from the clone");
             }
             auto got = eco::cloneDataSliceModule(*module, *facts, *plan, part);
             if (!got) TEST_FAIL("cloneDataSliceModule: " + llvm::toString(got.takeError()));
+            for (auto g : (*got)->getOps<mlir::LLVM::GlobalOp>())
+                if ((g.getValue() || !g.getInitializerRegion().empty()) &&
+                    eco::dataSliceOf(g.getSymName(), slices) != part)
+                    TEST_FAIL(g.getSymName().str() + " is in slice " + std::to_string(part) +
+                              ", not the one its name hashes to");
             if (mlir::failed(mlir::verify(**got))) TEST_FAIL("a direct slice does not verify");
             const std::string a = generic(**want), b = generic(**got);
             if (a != b)
                 TEST_FAIL("slice " + std::to_string(part) + " of " + std::to_string(per) +
                           " differs from the oracle:\n--- oracle\n" + a + "--- direct\n" + b);
-            // Tiering 12, A4: the names a manifest hit's pre-link check expects, from the facts,
-            // are the slice module's exported definitions (the check's rule on the module).
+            // A slice object read from the cache is checked against the names from the facts, with no module at hand.
             std::vector<std::string> fromModule;
             for (auto g : (*got)->getOps<mlir::LLVM::GlobalOp>()) {
                 if (!g.getValue() && g.getInitializerRegion().empty())
@@ -160,20 +211,22 @@ struct Source {
     }
 };
 
-// The slice count from the facts equals the clone's, and every slice of the globals program
-// prints as the oracle's, at the base levels of a tiered (0) and an untiered optimized run (2),
-// for slices of 1, 2, 3, 7 and 2000 definitions.
+/// Makes the checks of `Source::compareSlices` on `globalsProgram(40)`, without the pipeline, for slices of at most 1,
+/// 2, 3, 7 and 2000 definitions on average. It does so with the split facts of levels 0 and 2. Also checks that there
+/// are 64 slices for a size of 1.
 void testDataSliceModulesEqualGlobals() {
     for (unsigned level : {0u, 2u}) {
         Source s(globalsProgram(40), level, /*pipeline=*/false);
-        TEST_ASSERT(s.compareSlices(1) == 40);   // every one of the 40 globals is a definition
+        TEST_ASSERT(s.compareSlices(1) == 64);   // The least power of two with room for 40 definitions.
         for (unsigned per : {2u, 3u, 7u, 2000u})
             (void)s.compareSlices(per);
     }
 }
 
-// The same on the synthetic program after the closed-world pipeline (its own globals and module
-// flags), and on a module with no global definition (one empty slice).
+/// Makes the checks of `Source::compareSlices` on two more programs, with the split facts of level 0.
+///
+/// The first is `syntheticProgram(60)` after the closed-world pipeline, which adds module flags that a slice holds as
+/// well. The sizes are 1, 5 and 2000. The second defines no global, and must give exactly one slice.
 void testDataSliceModulesEqualSynthetic() {
     Source s(JitTestSupport::syntheticProgram(60), 0, /*pipeline=*/true);
     for (unsigned per : {1u, 5u, 2000u})
@@ -183,10 +236,12 @@ void testDataSliceModulesEqualSynthetic() {
     TEST_ASSERT(empty.compareSlices(4) == 1);
 }
 
-// A fresh loader-like context holding `bytes` read back as a module, with the split translations.
+/// A stored module read back into an MLIR context of its own. The context allows unregistered operations, which a
+/// module can hold after `prepareSplitSource`, and has the translations for lowering its units.
 struct Loaded {
     mlir::MLIRContext ctx;
     mlir::OwningOpRef<mlir::ModuleOp> module;
+    /// Reads the module from `bytes`, which `writeProgramModule` wrote. Fails the test if they cannot be read.
     explicit Loaded(const std::string &bytes) {
         mlir::DialectRegistry registry;
         eco::registerRequiredDialects(registry);
@@ -200,6 +255,7 @@ struct Loaded {
     }
 };
 
+/// Returns `m` as `writeProgramModule` writes it, in bytecode. Fails the test if it cannot be written.
 std::string moduleBytes(mlir::ModuleOp m) {
     std::string bytes;
     llvm::raw_string_ostream os(bytes);
@@ -207,20 +263,27 @@ std::string moduleBytes(mlir::ModuleOp m) {
     return bytes;
 }
 
-// Every item of the synthetic program round-trips, and every unit module (base and tier facts)
-// and data slice built from the loaded set prints as the fresh one's.
+/// Checks that the program items of `syntheticProgram(40)`, after the closed-world pipeline, survive being stored and
+/// read back into another MLIR context.
+///
+/// Writing the module twice must give the same bytes. The decoded unit plan must agree with the original in every
+/// field and encode to the same bytes. The split facts of level 0 and of level 2, which is the level of tier-1 units,
+/// bound to the module that was read back, must equal the originals, and those of level 0 must encode to the same
+/// bytes. The list of external names must be the same after decoding, and when it is made again from the module that
+/// was read back. Then each unit module, with the facts of both levels, and each data slice, of at most 3 definitions
+/// on average, must print the same whether it is built from the originals or from what was read back.
 void testProgramItemsRoundTrip() {
     Source s(JitTestSupport::syntheticProgram(40), 0, /*pipeline=*/true);
     auto plan = eco::buildUnitPlan(*s.module, 4);
     if (!plan) TEST_FAIL(llvm::toString(plan.takeError()));
     TEST_ASSERT(plan->units.size() > 3);
     const eco::SplitFactsParams tp = eco::splitFactsParamsForLevel(2);
-    auto tier = eco::buildSplitFacts(*s.module, tp.imports, tp.leafMaxOps, tp.soloThreshold);
+    auto tier = eco::buildSplitFacts(*s.module, tp.imports, tp.leafMaxOps);
     if (!tier) TEST_FAIL(llvm::toString(tier.takeError()));
     const std::vector<std::string> externs = eco::externalDeclarationNames(*s.module);
 
     const std::string bytes = moduleBytes(*s.module);
-    TEST_ASSERT(bytes == moduleBytes(*s.module));   // deterministic
+    TEST_ASSERT(bytes == moduleBytes(*s.module));
     Loaded l(bytes);
     auto plan2 = eco::decodeUnitPlan(eco::encodeUnitPlan(*plan));
     if (!plan2) TEST_FAIL(llvm::toString(plan2.takeError()));
@@ -265,8 +328,16 @@ void testProgramItemsRoundTrip() {
     }
 }
 
-// Hostile bytes fail cleanly: every truncation of every item, counts and indices out of range,
-// facts of another module, names out of order.
+/// Checks that damaged program items of `syntheticProgram(12)` are refused with an error.
+///
+/// - Every proper prefix of a unit plan, of split facts and of a list of two names must fail to decode.
+/// - A plan and facts with one thing wrong, encoded again, must fail to decode. The calls of `expectPlanFails` and
+///   `expectFactsFails` name what is wrong. So must a plan with a function count of 2^32 - 1.
+/// - Facts must not decode against the module of another program.
+/// - Lists of names that are out of order, hold a name twice or hold an empty name must fail to decode.
+/// - Two texts that are not modules, and the module's bytecode cut to half and to 12 bytes, must fail to read.
+///
+/// Only the failure is checked, not the message, so a case may be refused for another reason than the one it names.
 void testProgramItemsHostile() {
     Source s(JitTestSupport::syntheticProgram(12), 0, /*pipeline=*/true);
     auto plan = eco::buildUnitPlan(*s.module, 4);
@@ -302,38 +373,38 @@ void testProgramItemsHostile() {
     expectPlanFails("a member twice", [](eco::UnitPlan &p) { p.units[0].members.push_back(p.units[0].members[0]); });
     expectPlanFails("wrong unit ops", [](eco::UnitPlan &p) { p.units[0].ops += 1; });
     expectPlanFails("a renamed function", [](eco::UnitPlan &p) { p.index.functions[0].name += "x"; });
+    // The cap leaves one function in each unit, so this empties the last unit.
     expectPlanFails("a function in no unit", [](eco::UnitPlan &p) {
         p.units.back().members.pop_back();
         p.units.back().ops = 0;
         for (uint32_t m : p.units.back().members) p.units.back().ops += p.index.functions[m].ops;
     });
-    // A huge count is refused before anything is allocated.
     {
         std::string b = planBytes;
-        const size_t at = std::string("eco-unit-plan=1\n").size() + 4;   // the function count
+        const size_t at = std::string("eco-unit-plan=1\n").size() + 4;   // Past the cap, to the function count.
         b[at] = b[at + 1] = b[at + 2] = b[at + 3] = (char)0xff;
         auto p = eco::decodeUnitPlan(b);
         if (p) TEST_FAIL("a plan with a huge count decoded");
         llvm::consumeError(p.takeError());
     }
-    // The facts' bytes, field by field (encodeSplitFacts's layout, version 2: the node bits
-    // gained the local-global bit, tiering 12 S7), to edit.
+    // The fields that `encodeSplitFacts` writes, so that one can be changed and the rest written back as they were.
+    // `read` and `write` below take them in the order of the encoding. `SplitFacts` itself cannot be edited here,
+    // because it is complete only in EcoSplit.cpp. Each node is a name and a byte of flags.
     struct Mirror {
         uint8_t imports = 0, listChunks = 0;
-        uint32_t leafMaxOps = 0, soloThreshold = 0, nonSymbol = 0;
+        uint32_t leafMaxOps = 0, nonSymbol = 0;
         std::vector<std::pair<std::string, uint8_t>> nodes;
         std::vector<uint32_t> outBegin, outTarget, extraRoots, extraTakes, defFns;
-        std::vector<uint8_t> outKind, solo, capTooBig, addressTaken;
+        std::vector<uint8_t> outKind, capTooBig, addressTaken;
         std::vector<uint64_t> cost;
     };
-    const std::string magic = "eco-split-facts=2\n";
+    const std::string magic = "eco-split-facts=3\n";
     auto read = [&](const std::string &b) {
         eco::bytes::Reader r(b);
         r.expect(magic);
         Mirror f;
         f.imports = r.u8();
         f.leafMaxOps = r.u32();
-        f.soloThreshold = r.u32();
         f.listChunks = r.u8();
         const uint32_t n = r.u32();
         for (uint32_t i = 0; i < n; ++i) {
@@ -347,7 +418,6 @@ void testProgramItemsHostile() {
         f.extraTakes = r.u32s();
         f.defFns = r.u32s();
         f.cost = r.u64s();
-        f.solo = r.u8s();
         f.capTooBig = r.u8s();
         f.addressTaken = r.u8s();
         f.nonSymbol = r.u32();
@@ -359,7 +429,6 @@ void testProgramItemsHostile() {
         w.raw(magic);
         w.u8(f.imports);
         w.u32(f.leafMaxOps);
-        w.u32(f.soloThreshold);
         w.u8(f.listChunks);
         w.u32((uint32_t)f.nodes.size());
         for (const auto &[name, bits] : f.nodes) {
@@ -373,7 +442,6 @@ void testProgramItemsHostile() {
         w.u32s(f.extraTakes);
         w.u32s(f.defFns);
         w.u64s(f.cost);
-        w.u8s(f.solo);
         w.u8s(f.capTooBig);
         w.u8s(f.addressTaken);
         w.u32(f.nonSymbol);
@@ -400,12 +468,12 @@ void testProgramItemsHostile() {
     expectFactsFails("a short cost array", [](Mirror &f) { f.cost.pop_back(); }, m);
     expectFactsFails("a defined function out of range", [&](Mirror &f) { f.defFns.push_back(n); }, m);
     expectFactsFails("an extra root out of range", [&](Mirror &f) { f.extraRoots.push_back(n); }, m);
-    expectFactsFails("a flag of 2", [](Mirror &f) { f.solo[0] = 2; }, m);
+    expectFactsFails("a flag of 2", [](Mirror &f) { f.capTooBig[0] = 2; }, m);
+    // The flag with value 4 says that the symbol is defined.
     expectFactsFails("a node of another kind", [](Mirror &f) { f.nodes[0].second ^= 4; }, m);
     expectFactsFails("a renamed node", [](Mirror &f) { f.nodes[0].first += "x"; }, m);
     expectFactsFails("another non-symbol count", [](Mirror &f) { f.nonSymbol += 1; }, m);
     expectFactsFails("no nodes", [](Mirror &f) { f.nodes.resize(0); f.outBegin = {0}; }, m);
-    // The facts of one module never bind to another.
     Source other(JitTestSupport::syntheticProgram(13), 0, /*pipeline=*/true);
     expectFactsFails("another module", [](Mirror &) {}, *other.module);
     for (const std::vector<std::string> &bad : {std::vector<std::string>{"b", "a"},
@@ -415,8 +483,7 @@ void testProgramItemsHostile() {
         if (e) TEST_FAIL("externs out of order or empty decoded");
         llvm::consumeError(e.takeError());
     }
-    // A module item: text that is not a module, and truncated bytecode, fail without a module.
-    // (`readProgramModule` also reads the tool's text form, so a text module is not bad bytes.)
+    // `readProgramModule` reads MLIR text as well as bytecode, so the bad texts are ones that do not parse.
     const std::string bytes = moduleBytes(*s.module);
     mlir::MLIRContext ctx;
     ctx.allowUnregisteredDialects();
@@ -435,11 +502,19 @@ void testProgramItemsHostile() {
     }
 }
 
-// Tiering 12, B2: the generator behind the lazy stub, slot and counter symbols. Eight threads look
-// up the same 2,000 generated names at once, each in its own order: every lookup succeeds with the
-// source's address and flags, so no name was defined twice (that fails a lookup with a duplicate
-// definition), whatever the interleaving. A name the source does not know still fails the lookup;
-// the eagerly defined names stay as they were and are the ones `firstEagerlyDefined` reports.
+/// Checks the symbols that `EcoJIT::addAbsoluteGenerator` defines on demand, beside two defined beforehand with
+/// `registerSymbols` and `defineAbsolute`.
+///
+/// `firstEagerlyDefined` must report the first of the names it is given that was defined beforehand, and must not
+/// report one that only the symbol source knows. That is asked before any lookup has made the source's symbols.
+///
+/// Then eight threads look up names out of 2,000 that the source knows, each in an order of its own. Every lookup
+/// must succeed with the address the source gives, and the source must have been asked for each name at least once.
+/// Defining a name twice would make a lookup fail, so this also guards against that when two lookups need a name at
+/// once. Whether they do depends on timing.
+///
+/// Afterwards the two names defined beforehand must still have their addresses, and a lookup that includes a name
+/// nobody knows must fail with a message that contains it.
 void testAbsoluteGenerator() {
     JitTestSupport::initNativeTarget();
     Elm::StackMap map;
@@ -481,7 +556,7 @@ void testAbsoluteGenerator() {
         callable = i % 2 == 0;
         return true;
     });
-    TEST_ASSERT(first({"g1"}).empty());   // a generated name is not an eager one
+    TEST_ASSERT(first({"g1"}).empty());
 
     constexpr unsigned kThreads = 8;
     std::vector<std::string> failures(kThreads);
@@ -491,11 +566,13 @@ void testAbsoluteGenerator() {
             std::vector<std::string> names;
             std::vector<uint32_t> order;
             for (uint32_t k = 0; k < kNames; ++k) {
-                const uint32_t i = (k * (2 * t + 1) + 97 * t) % kNames;   // a permutation per thread
+                // This visits every name, except in threads 2 and 7. There the step has the factor 5 in common with
+                // 2000, and the thread looks up 400 names five times each.
+                const uint32_t i = (k * (2 * t + 1) + 97 * t) % kNames;
                 order.push_back(i);
                 names.push_back("g" + std::to_string(i));
             }
-            // In batches, so the threads' lookups overlap in the generator many times.
+            // Many small lookups give the threads more chances to need the same names at once than one big one would.
             for (uint32_t b = 0; b < kNames; b += 50) {
                 std::vector<std::string> batch(names.begin() + b, names.begin() + b + 50);
                 auto got = e.lookupAll(batch);

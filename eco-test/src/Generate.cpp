@@ -12,7 +12,8 @@ namespace Elm::EcoTest {
 
 namespace {
 
-// Replaces every occurrence of `from` in `text` by `to`.
+/// Replaces every occurrence of `from` in `text` by `to`. The text put in is not searched again. `from` must not be
+/// empty.
 void replaceAll(std::string& text, const std::string& from, const std::string& to) {
     size_t pos = 0;
     while ((pos = text.find(from, pos)) != std::string::npos) {
@@ -21,8 +22,8 @@ void replaceAll(std::string& text, const std::string& from, const std::string& t
     }
 }
 
-// Fills the list placeholder `name`: `[ {{ name }} ]` becomes `[]` when `entries` is empty, and otherwise
-// `{{ name }}` becomes the entries joined by "\n    , ".
+/// Replaces the placeholder `{{ name }}` in `text` by `entries`, in the order given and joined by "\n    , ". If there
+/// are no entries, `[ {{ name }} ]` becomes `[]`, and any other `{{ name }}` is removed.
 void fillList(std::string& text, const std::string& name, const std::vector<std::string>& entries) {
     const std::string placeholder = "{{ " + name + " }}";
     if (entries.empty()) {

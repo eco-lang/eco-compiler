@@ -1,0 +1,12 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KnownCtorCase.elm src/Compiler/MonoOpt/KnownCtorCase.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KnownCtorCase.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/KnownCtorCase.elm	2026-12-27 16:50:51.497526828 +0000
+@@ -139,7 +139,7 @@
+                 ( Array.empty, emptyStats )
+                 g.nodes
+     in
+-    if opts.fold && stats.folded > 0 then
++    if opts.fold then
+         ( Mono.MonoGraph { g | nodes = nodes1, callEdges = Traverse.collectSpecEdges nodes1 }, stats )
+ 
+     else

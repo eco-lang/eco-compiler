@@ -1,17 +1,14 @@
 module TestHtmlEventMixedMsgTest exposing (main)
 
-{-| `Test.Html.Event` in a program whose events carry both an Int message and a
-custom-type message under `Html.map`, as a real test suite can mix them
-(plans/eco-0.3.0-elm-explorations-05-test-kernels.md, Implementation notes).
-In `Test.Html.Internal.Inert.taggedEventDecoder` the tagger's argument type is
-free (`taggerFunction : Tagger -> (a -> msg)` fabricates it). Until
-plans/eco-0.3.0-elm-exp-issue-fixes.md F4 the solver engine gave the
-custom-message site the tagger lambda specialised with an Int parameter (the
-Int use made `taggerFunction`'s `a` a `number` for the whole run): the JVM cast
-the `Click` constant to Long, native code asserted in
-spliceArgsForSaturatedCall. After F4 the JVM and JS passed, and natively the Int
-message was still boxed across `taggerFunction`; F5 made `taggerFunction` a
-coercion kernel (MONO_037's exception), and the test passes natively too.
+{-| `Test.Html.Event` in a program whose events carry both an Int message and a custom-type
+message under `Html.map`, as a real test suite can mix them.
+
+The package gets the mapping function out of an `Html.map` node with
+`taggerFunction : Tagger -> (a -> msg)`, whose `a` nothing determines. The Int use must not settle
+`a` for the whole program: the custom-type message would then be handled as an Int, which is a
+failed cast on the JVM and a failed assertion natively. Nor may the Int be boxed on its way through
+`taggerFunction`.
+
 -}
 
 -- CHECK: mixed message / custom message: ["pass"]
@@ -26,16 +23,22 @@ import Test.Html.Selector as Selector
 import TestRunnerHelp
 
 
+{-| The custom-type message. `Wrap` is the function given to `Html.map`.
+-}
 type Msg
     = Click
     | Wrap Msg
 
 
+{-| Finds the one button in `html`, which the tests then click.
+-}
 single : Html msg -> Query.Single msg
 single html =
     Query.fromHtml (div [] [ html ]) |> Query.find [ Selector.tag "button" ]
 
 
+{-| One test for each kind of message.
+-}
 suite : Test
 suite =
     describe "mixed message"

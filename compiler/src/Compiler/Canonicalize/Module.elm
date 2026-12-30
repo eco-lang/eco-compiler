@@ -3,40 +3,39 @@ module Compiler.Canonicalize.Module exposing
     , canonicalize, canonicalizeWith
     )
 
-{-| Canonicalization is the step that turns a parsed module into one in which
-every name is resolved, and this module is where that step starts for a whole
-module.
+{-| Canonicalization is the step that works out what the names in a parsed module
+refer to, and this module is where that step starts for a whole module.
 
 Given the package the module belongs to and the interfaces of the modules it
 can import, `canonicalize` builds the name environment (imports first, then the
-module's own types and values), canonicalizes every top-level value, then the
-module's effects (ports or an effect manager), then its export list. Each step
-runs only if the one before it succeeded. Infix declarations are collected as
-they are.
+module's own types, values and constructors), canonicalizes the top-level
+values, then the module's effects (ports or an effect manager), then its export
+list. Each step runs only if the one before it succeeded. Infix declarations
+are copied without a check.
 
-Every expression and pattern node gets an id from one counter that starts fresh
-for the module and runs through the top-level values in source order, so ids
-are unique within the module. How each node takes its id is owned by
+Expression and pattern nodes take ids from one counter, which starts afresh for
+the module and runs through the top-level values in the order of the parsed
+module, the reverse of source order. How each node takes its id is owned by
 `Compiler.Canonicalize.Expression` and `Compiler.Canonicalize.Pattern`.
 
-Most of the file is the ordering of the top-level values into `Can.Decls`,
-which rests on two kinds of reference. A _direct_ use of a name is evaluated as
-soon as the definition is; a _delayed_ use sits inside a lambda or a local
-function and is evaluated only when that is called. Ordering then takes two
-phases.
+Much of the file orders the top-level values into `Can.Decls`, which rests on
+two kinds of reference. A _delayed_ use of a name sits inside a lambda or a
+local function and is evaluated only when that is called. Any other use is
+_direct_. Ordering takes two phases.
 
-Phase one groups the values by every name each body uses, direct or delayed,
-into strongly connected components (as `Data.Graph` defines them). A value
-in no cycle becomes `Can.Declare`, and a cyclic group becomes `Can.DeclareRec`,
-which type inference checks together. The result is in dependency order, not
+Phase one groups the values by the top-level names each body uses, direct or
+delayed, into strongly connected components (as `Data.Graph` defines them). A
+value in no cycle becomes `Can.Declare`, and a cyclic group becomes
+`Can.DeclareRec`. Each group comes after the groups it refers to, whatever the
 source order.
 
-Phase two looks inside each cyclic group for a cycle that can never finish
-evaluating. A definition with parameters contributes no edges here, because
-its body runs only when it is called. A definition without parameters
-contributes the names its body uses directly. Any cycle left is reported as
-`RecursiveDecl`, so only a cycle of zero-argument values referring to one
-another directly is an error.
+Phase two looks inside a cyclic group for values that need one another, or
+themselves, to be evaluated. A definition with parameters contributes no edges
+here, because its body runs only when it is called. A definition without
+parameters contributes the names its body uses directly. A cycle that is left is
+a `RecursiveDecl` error. A cycle that passes through a definition with
+parameters is accepted, even where evaluating it would not end, as with `x = f 1`
+and `f y = x`.
 
 
 # Results
@@ -102,10 +101,11 @@ its imports against `ifaces`, which is keyed by raw module name. Its ports'
 payloads are checked for `target` (`Effects.checkPayload`).
 
 The steps run in order: the environment from the imports, the module's own
-types and values, the top-level values, the effects, and the export list. The
-first step that fails ends the computation, so errors from later steps are not
-reported. The top-level values are in dependency order, as the module
-documentation describes.
+types, values and constructors, the top-level values, the effects, and the
+export list. The first step that fails ends the computation, so errors from
+later steps are not reported. When several top-level values fail to
+canonicalize, the errors of only one of them are reported. In the result the
+values are in dependency order, as the module documentation describes.
 
 -}
 canonicalizeWith : Effects.PortTarget -> Pkg.Name -> Dict ModuleName.Raw I.Interface -> Src.Module -> MResult i w Can.Module
@@ -180,8 +180,8 @@ canonicalizeBinop (A.At _ (Src.Infix data)) =
 {-| Returns the top-level `values` canonicalized in `env` and ordered into
 `Can.Decls` by the two phases the module documentation describes.
 
-Node ids are numbered from `Ids.initialIdState`, through the values in source
-order.
+Node ids are numbered from `Ids.initialIdState`, through `values` in the order
+given.
 
 -}
 canonicalizeValues : Env.Env -> List (A.Located Src.Value) -> MResult i w Can.Decls
@@ -190,9 +190,10 @@ canonicalizeValues env values =
         |> ReportingResult.andThen (\( nodes, _ ) -> detectCycles (Graph.stronglyConnComp nodes))
 
 
-{-| Returns the phase-one node of each of `values`, in source order, and the id
+{-| Returns the phase-one node of each of `values`, in the order given, and the id
 state after the last of them, numbering each value's nodes from where the
-previous value stopped.
+previous value stopped. The first value that fails ends it, so no later value's
+errors are reported.
 -}
 traverseValuesWithState :
     Env.Env
@@ -247,8 +248,8 @@ detectCycles sccs =
 {-| Returns the definition of a phase-two component that has no cycle, and
 throws `RecursiveDecl` naming every definition of one that has.
 
-A phase-two edge is a direct use by a zero-argument definition, so a cycle here
-is a set of values whose evaluation would need one another's values first.
+A phase-two edge is a direct use by a definition without parameters, so a cycle
+here is made of direct uses only.
 
 -}
 detectBadCycles : Graph.SCC Can.Def -> MResult i w Can.Def
@@ -286,9 +287,10 @@ extractDefName def =
 
 
 {-| A node of the phase-one graph: the definition's phase-two node, its name,
-and every name its body uses, directly or delayed.
+and the top-level names of the module that its body uses, directly or delayed.
 
-The names are the ones the body mentions, not their transitive closure.
+The names are the ones the body mentions, not their transitive closure. Imported
+names are not among them.
 
 -}
 type alias NodeOne =
@@ -307,8 +309,7 @@ type alias NodeTwo =
 with the id state after it, numbering its nodes from `idState`.
 
 It throws `TooLarge` when the definition has more parameters than
-`Compiler.IR.Runtime.HeapLimits.maxStageArity`. A top-level definition captures
-nothing, so its parameters alone decide this.
+`Compiler.IR.Runtime.HeapLimits.maxStageArity`.
 
 -}
 toNodeOne : Env.Env -> Ids.IdState -> A.Located Src.Value -> MResult i w ( NodeOne, Ids.IdState )
@@ -484,8 +485,9 @@ valueToName (A.At _ (Src.Value v)) =
 that rejects it.
 
 A lower-case name must be a value or a port, and the error for one that is
-neither suggests both. An operator must be declared infix in the module. A type
-name must be a union or an alias, and `Alias(..)` is `ExportOpenAlias`.
+neither carries the names of both as possible suggestions. An operator must be
+declared infix in the module. A type name must be a union or an alias, and
+`Alias(..)` is `ExportOpenAlias`.
 
 -}
 checkExposed :
@@ -539,8 +541,8 @@ checkExposed values unions aliases binops effects exposed =
 
 
 {-| Returns `Nothing` when `name` is a port of `effects`, and otherwise `Just`
-the module's port names, as suggestions for an error. The sense is inverted on
-purpose: `Nothing` is the success.
+the names of the ports there are, as suggestions for an error. So `Nothing` is
+the success.
 -}
 checkPorts : Can.Effects -> Name -> Maybe (List Name)
 checkPorts effects name =

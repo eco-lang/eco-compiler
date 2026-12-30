@@ -5,8 +5,12 @@ module TlsGet exposing (main)
     eco make src/TlsGet.elm --output=tls-get && ./tls-get example.com
     or: eco run src/TlsGet.elm -- example.com
 
-The host is the first argument, the port the optional second (default 443). The server's
-certificate is checked against the system's certificate store.
+The host is the first argument, the port the optional second (default 443). Without a host the
+program prints a usage line and its exit status is 2; when the fetch fails the status is 1.
+
+It shows the steps of a TLS client: look the host up, connect, write to the connection and read
+from it as streams. The server's certificate is checked against the host name and the system's
+certificate authorities, as `Socket.Tls.SystemCertificates` describes.
 
 -}
 
@@ -19,6 +23,8 @@ import System
 import Task exposing (Task)
 
 
+{-| The program: one task that fetches from the given host and prints the status line or the error.
+-}
 main : Platform.Program System.Environment () ()
 main =
     System.simpleProgram
@@ -43,6 +49,11 @@ main =
         )
 
 
+{-| Connects to `host` and gives the status line of its answer, or a description of what went wrong.
+
+Only the first address found for the host is tried.
+
+-}
 fetch : String -> Int -> Task String String
 fetch host port_ =
     Socket.lookup host
@@ -61,6 +72,12 @@ fetch host port_ =
         |> Task.andThen (request host)
 
 
+{-| Sends `GET /` on the connection and gives the first line of the answer.
+
+The answer is read until the server ends the connection, which is why the request asks for that
+with `Connection: close`.
+
+-}
 request : String -> Socket.Connection -> Task String String
 request host conn =
     Socket.writable conn

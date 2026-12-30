@@ -5,25 +5,27 @@ each one accepts, and which command module runs it.
 
 A subcommand is described as a `Terminal.Terminal.Internal.Command`: its name,
 help text, the argument and flag shapes shown in help, and a `run` function.
-Those shapes only describe; they parse nothing. Parsing is done inside each
-`run` by a chain of `Terminal.Terminal.Chomp` chompers, which reads the
-positional arguments and flags, rejects any flag the command does not declare,
-and hands the result to the command module's own `run`. So each flag appears
-twice in this file, once in the declared flags for help and once in the
-chomper chain, and the two lists are kept in step by hand. The exception is
-`make`'s compiler-setting flags, which `Terminal.Make.addSettingFlags` and
-`Terminal.Make.settingsChomper` both build from the one list
-`Builder.Eco.Config.subset`.
+The shapes describe and parse nothing. Parsing is done in `run`, by a chain of
+`Terminal.Terminal.Chomp` chompers, which reads the positional arguments and
+flags, rejects flags the command does not declare, and hands the result to the
+command module's own `run`. So a flag is written twice, once in the declared
+flags and once in the chomper chain, and the two lists are kept in step by hand.
+The exception is the compiler-setting flags of `make` and `run`, which
+`Terminal.Make.addSettingFlags` and `Terminal.Make.settingsChomper` both build
+from the one list `Builder.Eco.Config.subset`.
 
-The available commands are `init`, `make`, `run`, `install`, `uninstall`,
-`bump` and `diff`. `test` is listed with them but is not run here: `main` hands
-a command line that starts with `test` over to `eco-test` before
-`Terminal.Terminal.app` sees it (`Terminal.Test`). `run` parses its own command
-line in `Terminal.Run`, which splits it at the first `--` so that the program's
-arguments are never taken for eco's, and checks with
-`Eco.NativeDriver.runSupported` that this build may run programs before
-anything is read or built. One further slot in the command list is
-`Terminal.Terminal.disabled`, so it is neither listed nor runnable.
+Two of the commands are different:
+
+  - `run` declares and parses its flags in `Terminal.Run`, which splits the
+    command line at the first `--`, so that what follows it is the program's.
+    Before anything is built, it checks with `Eco.NativeDriver.runSupported` that
+    `eco run` is not turned off in this build of eco.
+  - `test` is listed in the help but not run here. `main` hands a command line
+    that starts with `test` over to eco-test before `Terminal.Terminal.app` sees
+    it (`Terminal.Test`).
+
+One slot in the command list is `Terminal.Terminal.disabled`, so it is neither
+listed nor runnable.
 
 Some help text is worded as for the Elm compiler: the closing message points
 to the Elm Slack.
@@ -189,9 +191,10 @@ init =
 -- ====== TEST ======
 
 
-{-| The `test` command, as `eco --help` lists it. Its `run` is reached only
-when `main`'s dispatch did not hand the command line over, which it always does
-for a first argument `test`; it then says so and exits with failure.
+{-| The `test` command, as `eco --help` lists it. `main` hands a command line that
+starts with `test` over to eco-test, so this `run` is not meant to be reached. It
+ignores its arguments, says on stderr that the hand-over did not happen, and exits
+with failure.
 -}
 test : Terminal.Command
 test =
@@ -236,10 +239,9 @@ test =
 {-| The `make` command, which takes zero or more `.elm` files and runs
 `Terminal.Make.run`.
 
-The help for `--output` lists `.o`, `.so` and `.node` endings, but
-`Terminal.Make.parseOutput` tells apart only `.html`, `.js`, `.mlir` and a null
-device; any other non-empty name, those three included, is taken as a native
-executable target. `--local-package` may be given more than once.
+The help for `--output` lists the endings `.o`, `.so` and `.node`.
+`Terminal.Make.parseOutput` does not tell these from the name of an executable;
+the native driver does (`Eco.NativeDriver.lowerAndLink`).
 
 -}
 make : Terminal.Command
@@ -354,7 +356,7 @@ make =
                     )
                 |> Terminal.more
                     (Terminal.onOff "no-cache"
-                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one."
+                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one. For native, MLIR and jar output this is --incremental=off, and it wins over --incremental=on."
                     )
                 |> Make.addSettingFlags
     in
@@ -406,9 +408,8 @@ make =
 
 {-| The `run` command, which takes one `.elm` file, the flags of
 `Terminal.Run.flags` and, after `--`, the program's arguments, and runs
-`Terminal.Make.run` with the output `Make.Run` (plans/eco-run-jit-09-cli.md).
-A bad command line is reported with a note about `--` where one helps
-(`Terminal.Run.errorNote`).
+`Terminal.Make.run` with the output `Make.Run`. A bad command line is reported
+with a note about `--` where one helps (`Terminal.Run.errorNote`).
 -}
 run : Terminal.Command
 run =
@@ -453,9 +454,9 @@ run =
         }
 
 
-{-| Runs `eco run` on `path`, or, where `eco run` is not supported (Windows,
-when built with ECO_RUN_WINDOWS=OFF), writes the reason to stderr and exits 1
-before anything is read or built.
+{-| Runs `eco run` on `path`. Where `Eco.NativeDriver.runSupported` fails, it writes
+the reason to stderr and exits with failure instead, before anything is read or
+built.
 -}
 refuseOrRun : String -> Make.Flags -> Task Never ()
 refuseOrRun path flags =

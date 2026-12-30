@@ -1,14 +1,14 @@
 //===- SocketTables.cpp - Eco-thread socket tables and delivery -----------===//
 //
-// Which hold each event dispatcher releases:
-//   * Connected: the connect's, whether the task is resumed or has been killed. A successful connect whose task is
-//     gone is aborted.
+// Each dispatch function releases the holds of what its event completes:
+//   * Connected: the connect's, also when the task has been killed. A successful connect whose task is gone is aborted.
 //   * OpDone: the operation's.
-//   * ListenerClosed: the subscription hold, if taken, the hold of every parked accept it fails, and that of every
-//     close token it completes.
-//   * Accepted: none directly. Serving the held FIFO releases the hold of each parked accept a connection is handed
-//     to; a connection handed to the subscribers, or left held, involves no hold.
-// Each `HoldRelease` lives to the end of its scope, so a hold is released after its task has been resumed.
+//   * ListenerClosed: the subscription hold, if taken, and those of the parked accepts it fails and of the close tokens
+//     it completes.
+//   * Accepted: that of each parked accept that is given a connection. Delivery to subscribers releases none.
+// A `HoldRelease` declared before the resume does this at the end of its scope, so that the hold does not go before the
+// resumed process has been queued. Resuming a task only queues its process; Elm code runs when the Scheduler is drained
+// or a connection is sent to the subscribers.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,20 +26,21 @@ namespace Eco::System {
 
 namespace {
 
-// Returns the process-wide reactor that runs the socket objects.
+/// Returns the process-wide reactor that runs the socket objects.
 IoReactor& reactor() { return IoReactor::instance(); }
 
-// Asks the reactor to abort connection `c` without a TCP reset. Does nothing for null.
+/// Asks the reactor to abort connection `c`, without forcing a TCP reset. Does nothing for null.
 void abortConn(const std::shared_ptr<Conn>& c) {
     if (!c) return;
     std::shared_ptr<Conn> cc = c;
     reactor().submit([cc] { cc->abort(false); });
 }
 
-// Empties `t`, which belongs to a heap that no longer exists: aborts every held, materialized and pending
-// connection and closes every listener. The scheduler voided every hold of the old heap at the reset (D21 of
-// plans/kernel-lib-bug-fixes.md), so the releases below do nothing; they are kept so that each hold the tables
-// own still has one release.
+/// Empties `t`, which belongs to a heap that no longer exists: closes every listener, aborts every held and
+/// materialized connection, and calls `Conn::cancelConnect` on every pending one.
+///
+/// The Scheduler voids the holds of the old heap and drops its parked resumes. Releasing the subscription holds and the
+/// parked accepts here therefore does nothing, and the close tokens and pending connects need no release either.
 void resetTables(SocketTables& t) {
     auto& sched = Scheduler::instance();
     for (auto& kv : t.listeners) {
@@ -52,7 +53,7 @@ void resetTables(SocketTables& t) {
         for (auto& ev : e.held) abortConn(ev.conn);
         if (e.handler) {
             auto h = e.handler;
-            reactor().submit([h] { h->close(); });   // its ListenerClosed is not dispatched
+            reactor().submit([h] { h->close(); });   // its ListenerClosed is of the old heap: not dispatched
         }
     }
     for (auto& kv : t.conns) abortConn(kv.second.conn);
@@ -62,7 +63,8 @@ void resetTables(SocketTables& t) {
     t.pendingConnects.clear();
 }
 
-// Resumes the task parked under `token` with success and unit. Returns false if the task is gone. Releases no hold.
+/// Resumes the task parked under `token` with success and unit. Returns whether a resume was parked under `token`.
+/// Releases no hold.
 bool resumeOk(uint64_t token) {
     HPointer task = alloc::listNil();
     Elm::StackRootGuard g(&task);
@@ -74,8 +76,8 @@ bool resumeOk(uint64_t token) {
     return true;
 }
 
-// Resumes the task parked under `token` with failure `( code, message )`. Returns false if the task is gone.
-// Releases no hold.
+/// Resumes the task parked under `token` with the failure `( code, message )`. Returns whether a resume was parked
+/// under `token`. Releases no hold.
 bool resumeFail(uint64_t token, const std::string& code, const std::string& message) {
     HPointer task = alloc::listNil();
     Elm::StackRootGuard g(&task);
@@ -87,9 +89,11 @@ bool resumeFail(uint64_t token, const std::string& code, const std::string& mess
     return true;
 }
 
-// Delivers the held connections of listener `id`, oldest first, while it has a consumer: the oldest parked accept,
-// whose hold is released, or else the subscribers. Stops at an unknown or closing listener. Drains the Scheduler
-// after each delivery. A parked accept whose task is gone is dropped from the queue.
+/// Delivers the held connections of listener `id`, oldest first, each to the oldest parked accept or else to the
+/// subscribers, until none is held or nobody wants one. Delivers nothing for an unknown or closing listener.
+///
+/// Drains the Scheduler after each delivery. The Elm code that runs then can change the tables, so the listener is
+/// looked up again for each connection.
 void serveHeld(int64_t id) {
     auto& sched = Scheduler::instance();
     for (;;) {
@@ -99,13 +103,13 @@ void serveHeld(int64_t id) {
             uint64_t token = e->parkedAccepts.front();
             e->parkedAccepts.pop_front();
             HPointer resume = sched.takePendingResume(token);
-            if (alloc::isNil(resume)) continue;   // the task is gone; its hold is not released here
+            if (alloc::isNil(resume)) continue;   // not expected: a kill also takes the token out of the queue
             HoldRelease release(token);
             SocketEvent ev = std::move(e->held.front());
             e->held.pop_front();
             HPointer task = alloc::listNil();
             Elm::StackRootGuard g(&resume, &task);
-            int64_t connId = materializeConnection(ev);   // no allocation
+            int64_t connId = materializeConnection(ev);   // allocates nothing on the Elm heap
             task = buildConnT(connId, ev);
             task = succeed(task);
             Scheduler::callClosure1(resume, task);
@@ -123,8 +127,8 @@ void serveHeld(int64_t id) {
     }
 }
 
-// Serves the held FIFO of every listener that has one, in listener id order. Requested as socket work by
-// `socketTablesSyncSubscriptions`.
+/// Delivers held connections, as `serveHeld` does, for every listener that has any, in the order of their ids.
+/// `socketTablesSyncSubscriptions` has the socket event drain call it.
 void serveAllHeld() {
     std::vector<int64_t> ids;
     for (auto& kv : socketTables().listeners) {
@@ -136,8 +140,8 @@ void serveAllHeld() {
 
 // --- Event dispatchers -------------------------------------------------------
 
-// Completes a connect: resumes its task with the connection, materialized, or with the failure. Returns whether a
-// task was resumed.
+/// Completes a connect: resumes its task with the connection, materialized, or with the failure. If the task is gone, a
+/// connection that was made is aborted. Returns whether a task was resumed.
 bool onConnected(SocketEvent& ev) {
     HoldRelease release(ev.token);
     socketTables().pendingConnects.erase(ev.token);
@@ -159,8 +163,9 @@ bool onConnected(SocketEvent& ev) {
     return true;
 }
 
-// Appends the accepted connection to its listener's held FIFO and serves the FIFO, or aborts the connection if
-// the listener is unknown or closing. Returns false: serving drains after each delivery itself.
+/// Adds the accepted connection to its listener's held FIFO and serves the FIFO, or aborts the connection if the
+/// listener is unknown or closing. Returns false whatever was delivered, because `serveHeld` has already drained the
+/// Scheduler.
 bool onAccepted(SocketEvent& ev) {
     ListenerEntry* e = findListener(ev.ownerId);
     if (!e || e->closing) {
@@ -173,25 +178,25 @@ bool onAccepted(SocketEvent& ev) {
     return false;
 }
 
-// Completes an operation's task with success or its failure. Returns whether the task was resumed.
+/// Resumes the task of a finished operation with unit or with the operation's failure. Returns whether a resume was
+/// parked for it.
 bool onOpDone(SocketEvent& ev) {
     HoldRelease release(ev.token);
     if (ev.failed) return resumeFail(ev.token, ev.code, ev.message);
     return resumeOk(ev.token);
 }
 
-// Erases the closed listener, aborts its held connections, fails its parked accepts with ECANCELED and completes
-// its close tokens. Returns whether any task was resumed.
+/// Erases the closed listener, aborts its held connections, fails its parked accepts with ECANCELED and completes its
+/// close tokens. Does nothing for an unknown listener. Returns whether a resume was parked under any of those tokens.
 bool onListenerClosed(SocketEvent& ev) {
     ListenerEntry* e = findListener(ev.ownerId);
     if (!e) return false;
-    // Moved out before any task resumes, since Elm code can change the table.
     ListenerEntry entry = std::move(*e);
     socketTables().listeners.erase(ev.ownerId);
     HoldRelease subHold(entry.subHold);
     for (auto& h : entry.held) abortConn(h.conn);
     bool resumed = false;
-    // Parked accepts remain only when the listener closed without `closeListener`, which fails them itself.
+    // There are parked accepts only if the reactor closed the listener itself, because `closeListener` fails them.
     for (uint64_t token : entry.parkedAccepts) {
         HoldRelease acceptHold(token);
         resumed |= resumeFail(token, "ECANCELED", "accept ECANCELED");
@@ -244,7 +249,7 @@ void ensureSocketTables() {
 }
 
 int64_t materializeConnection(SocketEvent& ev) {
-    (void)streamTable();   // installs the channel result dispatch before the channels exist
+    (void)streamTable();   // its first call installs the dispatch for results of the channels made below
     auto& t = socketTables();
     int64_t connId = t.nextConnId++;
     ConnEntry ce;
@@ -272,7 +277,7 @@ HPointer buildEndpoint(const SockEndpoint& ep) {
                          SocketManager::EP_T_MASK);
 }
 
-// The masks are the ConnT layout constants of SocketManager.hpp, which the Socket effect manager's taggers share.
+// The masks belong to the connection layout that SocketManager.hpp describes.
 HPointer buildConnT(int64_t connId, const SocketEvent& ev) {
     int64_t rid = 0, wid = 0;
     if (ConnEntry* e = findConn(connId)) {
@@ -309,7 +314,7 @@ void socketTablesSyncSubscriptions() {
     bool heldWaiting = false;
     for (auto& kv : socketTables().listeners) {
         ListenerEntry& e = kv.second;
-        // A closing listener's close tokens hold until ListenerClosed, so it needs no subscription hold.
+        // A closing listener delivers nothing more, and its close tokens hold until ListenerClosed.
         bool wantHold = !e.closing && e.handler && socketManagerHasSubscribers(kv.first);
         if (wantHold && !e.subHold) e.subHold = sched.acquireHold(HoldKind::Subscription, "Socket.onConnection");
         if (!wantHold && e.subHold) {
@@ -331,7 +336,7 @@ void socketTablesSyncSubscriptions() {
 bool cancelPendingConnect(uint64_t token) {
     auto& m = socketTables().pendingConnects;
     auto it = m.find(token);
-    if (it == m.end()) return false;   // already handled by onConnected, which released the hold
+    if (it == m.end()) return false;   // normally because onConnected has handled it and released the hold
     std::shared_ptr<Conn> c = it->second;
     m.erase(it);
     return c->cancelConnect();

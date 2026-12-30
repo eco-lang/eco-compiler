@@ -1,13 +1,12 @@
 module FlagsNativeTypesTest exposing (main)
 
-{-| A program's flags may hold the types only native ports carry: a `Char`, a
-`Dict`, a `Set` and a custom type.
+{-| A native program's flags may hold types that Elm's flags and ports reject: a `Char`, a `Dict`, a
+`Set` and a custom type. The host builds native flags as a value of the flags type.
 
-Native flags are a value of the flags type built by the host
-(plans/native-port-values.md, "Flags"). The `FLAGS` directive's JSON is turned
-into that value by the test harness's JSON driver, by the conventions of decision
-10: a Char a one-character string, a Dict an array of `[key, value]` pairs, a Set
-an array, a custom value `{"$": "Ctor", "a": [arguments]}`.
+The test harness builds that value from the JSON of the `FLAGS` line. There a `Char` is a string of
+one character, a `Dict` an array of `[key, value]` pairs, a `Set` an array, and a custom value
+`{"$": "Ctor", "a": [arguments]}`. The `Dict` keys are given out of order and the `Set` has a
+duplicate, so the printed values also show that both were built properly.
 
 -}
 
@@ -25,11 +24,15 @@ import Platform
 import Set exposing (Set)
 
 
+{-| A custom type with one constructor that has an argument and one that has none.
+-}
 type Shape
     = Circle Float
     | Empty
 
 
+{-| The program's flags. `shape` and `none` hold one constructor of `Shape` each.
+-}
 type alias Flags =
     { c : Char
     , d : Dict String Int

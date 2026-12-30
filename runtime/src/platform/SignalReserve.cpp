@@ -1,7 +1,6 @@
-// The reserved-signal table (SYS_013); the header says who reserves a signal and why.
-//
-// The table is two words of bits, one bit per signal number below 128, set once and never cleared,
-// so a reader needs one atomic load and no lock.
+// The reserved signals are kept as two words of bits, one bit for each signal number below 128. A bit is
+// set by one atomic operation and never cleared. A reader therefore needs only an atomic load, which is
+// what allows `eco_signal_reserved` to be called from a signal handler.
 
 #include "SignalReserve.hpp"
 
@@ -17,9 +16,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
 // Bit `signo % 64` of word `signo / 64` is set when `signo` is reserved.
 std::atomic<uint64_t> gReserved[2];
 
-// Whether `signo` has a bit in the table.
+// Returns whether `signo` has a bit in `gReserved`. Bit 0 of the first word is unused, as 0 is no signal.
 bool inTable(int signo) { return signo > 0 && signo < 128; }
 
+// Returns whether `signo` is reserved. A number without a bit is not.
 bool isReserved(int signo) {
     return inTable(signo) &&
            (gReserved[signo / 64].load(std::memory_order_acquire) >> (signo % 64)) & 1u;
@@ -29,6 +29,7 @@ bool isReserved(int signo) {
 
 extern "C" int eco_signal_reserved(int signo) { return isReserved(signo) ? 1 : 0; }
 
+// Without real-time signals every reservation is refused, so the other functions have no signal to act on.
 #if defined(_WIN32) || !defined(SIGRTMIN) || !defined(SIGRTMAX)
 
 extern "C" int eco_signal_reserve(int) { return ENOSYS; }
@@ -44,13 +45,13 @@ void restoreReservedSignalsAfterFailedExec(const ReservedExecState &) {}
 #else
 
 extern "C" int eco_signal_reserve(int signo) {
-    // SIGRTMIN and SIGRTMAX are function calls in glibc and musl: the range is known at run time only.
+    // `SIGRTMIN` and `SIGRTMAX` can be function calls, so the range is known only at run time.
     if (!inTable(signo) || signo < SIGRTMIN || signo > SIGRTMAX) return EINVAL;
     if (isReserved(signo)) return 0;
     struct sigaction cur {};
     if (::sigaction(signo, nullptr, &cur) != 0) return EINVAL;
-    // With SA_SIGINFO the handler is read through sa_sigaction; SIG_DFL and SIG_IGN are stored in
-    // the same word, so one comparison through sa_handler covers both forms.
+    // `sa_handler` and `sa_sigaction` share their storage, so this also finds a handler that was
+    // installed with `SA_SIGINFO`.
     if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) return EBUSY;
     gReserved[signo / 64].fetch_or(uint64_t{1} << (signo % 64), std::memory_order_release);
     return 0;

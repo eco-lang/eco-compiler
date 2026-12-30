@@ -1,16 +1,20 @@
-// `eco_caf_promote` copies a value graph in two phases, so that giving up never leaves anything
-// reachable half-done.
+// `eco_caf_promote` copies the objects in the heap range that a value reaches, and it can find out partway that it
+// must give up: one of them may be an object that cannot be copied, or `allocate` may return null. The copy is made
+// in two phases. Refusing an object in the first costs no permanent memory, and because the second writes only to the
+// copies, giving up at any point leaves the original value as it was and no reachable object pointing at an
+// unfinished copy.
 //
-// Phase 1 walks the graph from the root with `visitHeapChildren`, following every child slot that holds
-// a heap pointer, and records each object once. It allocates nothing. Any object it cannot copy (a large
-// String or Bytes header, whose body is not a heap object, or a tag the walk declines) refuses the whole
-// value, which then stays on the heap and is rooted.
+// Phase 1 only reads. It walks the graph from the root with `visitHeapChildren` and lists each object in the heap range
+// once. A child slot that holds null, an embedded constant or an address outside the heap is passed over. The value is
+// refused if the walk meets a tag that `visitHeapChildren` declines, or the header of a large String or Bytes.
 //
-// Phase 2a allocates a permanent block for each recorded object, copies the object into it, and records
-// the original-to-copy map. Phase 2b walks each copy with the same filter as phase 1 and rewrites each
-// heap pointer to the copy of its target. Because the filters agree, every target is in the map; a miss,
-// or running out of permanent space in phase 2a, abandons the copies already made. They are unreachable,
-// so they are only counted.
+// Phase 2 writes only to the copies. Phase 2a copies each listed object into permanent space, byte for byte, and
+// records which copy belongs to which original. The copies still point at the originals, so phase 2b walks each copy,
+// passes over the same slots as phase 1, and points the rest at the copies of their targets. A target with no copy
+// would mean that the two walks disagree, and the promotion is then given up.
+//
+// Permanent space takes no memory back, so the copies of a promotion given up in phase 2 stay allocated and are counted
+// as abandoned.
 
 #include "PermanentSpace.hpp"
 #include "HeapChildWalk.hpp"
@@ -29,9 +33,9 @@
 
 namespace Elm {
 
-// The size of the permanent space's address reservation: 8 GiB, the most it can ever hold.
+/// The size in bytes of permanent space's address reservation, and so the most it can ever hold.
 static constexpr std::size_t kPermanentReserve = 8ull << 30;
-// How much of the reservation `allocate` commits at a time when it needs more: 16 MiB.
+/// The number of bytes `allocate` commits at a time when the committed part of the reservation is too small.
 static constexpr std::size_t kPermanentCommitStep = 16ull << 20;
 
 PermanentSpace &PermanentSpace::instance() {
@@ -42,8 +46,8 @@ PermanentSpace &PermanentSpace::instance() {
 bool PermanentSpace::ensureReservedLocked() {
     if (base_.load(std::memory_order_relaxed) != nullptr)
         return true;
-    // Below the HPointer address limit, so a permanent address fits an HPointer word. The reservation is
-    // not at a fixed address, so it cannot overlap the heap's mapping, which keeps isInHeap false for it.
+    // An address below the limit fits an HPointer word. The heap's range is a reservation of its own, so the two do
+    // not overlap, and `isInHeap` is false for every address in this one.
     void *p = Elm::platform::reserveAddressSpaceBelow(kPermanentReserve,
                                                       HPOINTER_ADDRESS_LIMIT);
     if (p == nullptr)
@@ -91,13 +95,13 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
     Allocator &alloc = Allocator::instance();
     PermanentSpace &perm = PermanentSpace::instance();
 
-    // Roots the slot, for a value that stays on the heap.
+    // Roots `slot`, for a value that is not promoted and may be on the heap.
     const auto rootSlot = [&] {
         alloc.getRootSet().addJitRoot(slot);
         perm.stats.slots_rooted++;
     };
 
-    // Embedded constants are never rooted, in either mode.
+    // Tested before `enabled`, so that an embedded constant is not rooted even when promotion is disabled.
     if (isConstantBits(bits)) {
         perm.stats.values_constant++;
         return bits;
@@ -114,7 +118,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         return bits;
     }
 
-    // Phase 1: record the graph, allocating nothing.
+    // Phase 1: list the objects to copy, allocating no permanent memory.
     std::vector<void *> order;
     std::unordered_set<void *> visited;
     std::vector<void *> work;
@@ -125,7 +129,8 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         void *o = work.back();
         work.pop_back();
         order.push_back(o);
-        // A large String or Bytes body has no header and is not a heap object, so it cannot be copied.
+        // Refused before the walk, which would pass the body on as a child. A body has no `Header`, so it must not
+        // be resolved or walked as an object.
         {
             const u32 t = static_cast<Header *>(o)->tag;
             if (t == Tag_LargeStringHeader || t == Tag_LargeByteHeader) {
@@ -135,7 +140,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         }
         supported = visitHeapChildren(o, [&](HPointer &hp) {
             if (hp.ptr_ind != 0 || hp.ptr == 0)
-                return; // constant or null
+                return; // An embedded constant or null.
             void *c = Allocator::resolveFast(hp);
             if (!alloc.isInHeap(c))
                 return;
@@ -149,7 +154,7 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         return bits;
     }
 
-    // Phase 2a: copy each object and map original to copy.
+    // Phase 2a: copy each object. `map` takes an original to its copy.
     std::unordered_map<void *, void *> map;
     map.reserve(order.size() * 2);
     std::size_t total = 0;
@@ -173,16 +178,16 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
         void *c = map[o];
         bool r = visitHeapChildren(c, [&](HPointer &hp) {
             if (!fixed || hp.ptr_ind != 0 || hp.ptr == 0)
-                return; // constant or null, kept as copied
+                return; // An embedded constant or null, or an earlier slot's target had no copy.
             void *t = Allocator::resolveFast(hp);
             if (!alloc.isInHeap(t))
                 return;
             auto it = map.find(t);
             if (it == map.end()) {
-                fixed = false; // the filter differs from phase 1's
+                fixed = false; // Phase 1 did not list this target.
                 return;
             }
-            hp = retarget(hp, it->second);   // keeps a tagged word's bits 43-52 (HEAP_086)
+            hp = retarget(hp, it->second);   // Keeps the word's constructor index and view bit.
         });
         if (!r || !fixed) {
             fixed = false;
@@ -199,5 +204,5 @@ extern "C" std::uint64_t eco_caf_promote(std::uint64_t bits,
     perm.stats.values_promoted++;
     perm.stats.objects_copied += order.size();
     perm.stats.bytes_copied += total;
-    return hpBits(retarget(hpFromBits(bits), map[root]));   // the root word keeps its tag (HEAP_086)
+    return hpBits(retarget(hpFromBits(bits), map[root]));   // Keeps the root word's index and view bit.
 }

@@ -1,12 +1,11 @@
 module TimeZoneNamePathTzTest exposing (main)
 
-{-| TIME-06 (plans/kernel-lib-bug-fixes.md): `Time.getZoneName` with a path-form `TZ`
-(`:/usr/share/zoneinfo/Europe/Paris`). `getTimezoneName` (elm-kernel/src/time/TimeExports.cpp)
-stripped the `:` and returned the rest, so eco answered `Name "/usr/share/zoneinfo/Europe/Paris"` before the fix.
-Decision D30: `TZ` is a `Name` only when it is IANA-shaped or names a file under the zoneinfo
-directory; for a path into that directory the name is the part after `zoneinfo/`, as the
-`/etc/localtime` branch already does. Node gives `Name undefined` here, a documented divergence;
-the JS runner does not run this suite.
+{-| `TZ` may hold the path of a zone file, written `:/usr/share/zoneinfo/Europe/Paris`. The name
+of the zone is then the part after `zoneinfo/`, and a program that asked for its zone would get a
+file path if the value were passed on as it is.
+
+The program runs with that `TZ` and logs what `Time.getZoneName` gives, which must be
+`Name "Europe/Paris"`. The rule is `zoneNameFromTz` in elm-kernel/src/time/TimeExports.cpp.
 
 -}
 
@@ -20,10 +19,14 @@ import Task
 import Time
 
 
+{-| The one message, which carries the answer of `Time.getZoneName`.
+-}
 type Msg
     = Got Time.ZoneName
 
 
+{-| Returns a zone name as text, with its constructor's name first.
+-}
 show : Time.ZoneName -> String
 show z =
     case z of

@@ -4,9 +4,9 @@ module WebSocket.Internal exposing
     , handshakeError, handshakeErrorPrefix
     )
 
-{-| The WebSocket handle types, defined here so that `Http.Server`, as well as `WebSocket`, can
-make an `Upgrade`, while users see both types only through `WebSocket`'s aliases, which hide the
-constructors. Internal; not exposed.
+{-| `Http.Server`, as well as `WebSocket`, has to make an `Upgrade`, whose constructor users must
+not reach. So the WebSocket handle types are defined here, in a module the package does not expose,
+and users see them only through `WebSocket`'s aliases, which hide the constructors.
 
 A WebSocket connection begins with an opening request, an HTTP request asking to switch the
 connection, or over HTTP/2 one stream of it, over to the WebSocket protocol
@@ -106,9 +106,9 @@ type Upgrade
 `Eco.Kernel.WebSocket.readUpgrade` and `Eco.Kernel.HttpServer.takeUpgrade`:
 `( id, ( method, target, version ), ( headers, isH2, remote ) )`, where `remote` is an EpT.
 
-Each header is a name with a list of values. Both kernels send one value per entry, a repeated
-header as several entries, but the type allows any number. `readUpgrade` always sends `isH2` as
-`False`.
+Each header is a name with a list of values. The C++, Java and JavaScript kernels send one value per
+entry, a repeated header as several entries, but the type allows any number. `readUpgrade` always
+sends `isH2` as `False`.
 
 -}
 type alias UpgradeArg =

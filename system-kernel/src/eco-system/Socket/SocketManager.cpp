@@ -1,16 +1,13 @@
 //===- SocketManager.cpp - The C++ effect manager of Socket ---------------===//
 //
-// The manager's state is one `Registry` entry holding the router and, for each listener id, its taggers, all as
-// encoded words, so the registry's scanner keeps them alive and updates them when the collector moves them. A heap
-// reset makes the registry drop its entries on its next use, so `state()` then creates a fresh, empty entry.
+// The router and the taggers are kept between calls as encoded heap words in a `Registry`, whose scanner keeps them
+// alive and up to date. The registry empties itself at its first use after a heap reset, and `state` then creates a
+// new, empty state.
 //
-// `onEffects` copies the subscriptions into the state and then calls `socketTablesSyncSubscriptions`; it calls no
-// Elm code itself. Elm code runs only during delivery, where each tagger is called and its message sent to the
-// application, with the Scheduler drained after each one. Draining can run `onEffects` again, which replaces the
-// tagger lists, so delivery works from a rooted copy of them taken before the first call.
-//
-// On Windows, `onEffects` ends the process through `Eco::Kernel::reportFatal` as soon as any `OnConnection`
-// subscription exists.
+// `onEffects` runs no Elm code. It stores the subscriptions and leaves any connection already waiting for a subscriber
+// to be delivered later, by the socket event drain. Elm code runs only in `socketManagerDeliver`: there each message
+// runs the program's `update`, after which the platform may call `onEffects` again, so the subscriptions can change
+// before the delivery is over.
 //
 //===----------------------------------------------------------------------===//
 
@@ -30,14 +27,13 @@ namespace {
 
 using namespace SocketManager;
 
-// The manager's state: the router of the last `onEffects`, and the taggers of the current subscriptions grouped by
-// listener id, in subscription order. All are encoded HPointer words; a zero `routerEnc` means `onEffects` has not
-// run since the state was created.
+/// Everything the manager keeps between calls.
 struct ManagerState {
-    uint64_t routerEnc = 0;
-    std::map<int64_t, std::vector<uint64_t>> taggers;   // listener id → encoded taggers
+    uint64_t routerEnc = 0;   ///< The encoded router, for sending to the program. 0 until the first `onEffects`.
+    /// The encoded taggers of the current subscriptions, by listener id, in the order of the subscription list.
+    std::map<int64_t, std::vector<uint64_t>> taggers;
 
-    // Calls `f` on the router word and on every tagger word, as `Registry` requires.
+    /// Calls `f` on every encoded heap word the state holds, as `Registry` requires of an entry.
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
@@ -46,14 +42,14 @@ struct ManagerState {
     }
 };
 
-// Returns the registry holding the manager's state. It is allocated once and never deleted, as `Registry` requires.
+/// Returns the registry that holds the manager's state. The reference is valid for the life of the process.
 Registry<ManagerState>& registry() {
-    static auto* r = new Registry<ManagerState>("eco-system-socket-manager");   // leaky
+    static auto* r = new Registry<ManagerState>("eco-system-socket-manager");   // never deleted
     return *r;
 }
 
-// Returns the manager's single state entry, creating an empty one on first use and after a heap reset. The reference
-// is valid until the next heap reset; nothing else in this file inserts or erases entries.
+/// Returns the manager's state, which is empty on the first call and on the first after a heap reset. The reference is
+/// valid until the registry is first used after the next heap reset.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -64,22 +60,24 @@ ManagerState& state() {
 
 // --- Manager closures ------------------------------------------------------------
 
-// Returns the manager's initial task, `Task.succeed ()`. It is the body of a closure of arity 0.
-// init : Task Never ()
+/// Evaluates `init`, of Elm type `Task Never ()`: returns a Task that succeeds with `()`. The manager's state is kept
+/// in C++, so the state the platform keeps for it is only `()`.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Replaces the manager's state with the router `args[0]` and the taggers of the subscriptions `args[2]`, brings the
-// socket tables in line with them, and returns `Task.succeed ()`. The commands `args[1]` and the state `args[3]` are
-// ignored; a subscription whose constructor is not `OnConnection` is skipped.
-// onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()
+/// Evaluates `onEffects : Router -> List (MyCmd msg) -> List (MySub msg) -> () -> Task Never ()`.
+///
+/// Makes the taggers of the given subscriptions the manager's current ones, in place of all it held, keeps the router
+/// for sending messages, and brings the listeners in line through `socketTablesSyncSubscriptions`. The commands and the
+/// state are not read, since the manager has no commands. On Windows the process ends if there is any `OnConnection`.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer subs = dec(args[2]);
     Elm::StackRootGuard g(&router, &subs);
 
-    // The walk allocates nothing, so the resolved pointers stay valid while the fields are copied out.
+    // Nothing allocates on the Elm heap from here until `wanted` is in the registry, so the cursor stays valid and the
+    // unrooted words in `wanted` stay current.
     std::map<int64_t, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
         void* obj = Allocator::resolveFast(c.current().p);
@@ -90,12 +88,10 @@ void* onEffectsEval(void* args[]) {
     }
 
 #if defined(_WIN32)
-    // A Sub cannot fail, so the unsupported case ends the process instead.
     if (!wanted.empty())
         ::Eco::Kernel::reportFatal("eco/system: Socket.onConnection is not supported on Windows yet");
 #endif
 
-    // Registry update: POD only, no heap allocation while `st` is live.
     {
         ManagerState& st = state();
         st.routerEnc = enc(router);
@@ -107,16 +103,16 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Returns `Task.succeed` of the state `args[2]`. The manager sends itself no messages.
-// onSelfMsg : Router -> Never -> () -> Task Never ()
+/// Evaluates `onSelfMsg : Router -> Never -> () -> Task Never ()`: returns a Task that succeeds with the given state.
+/// The manager sends itself no messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
 
-// Returns an `OnConnection` for the same listener id as `args[1]` whose tagger applies `args[0]` to the result of the
-// old one. Anything other than an `OnConnection` is returned unchanged.
-// subMap : (a -> b) -> MySub a -> MySub b
+/// Evaluates `subMap : (a -> b) -> MySub a -> MySub b`: returns a subscription to the same listener whose tagger
+/// applies the given function to the message of the old one. A value that is not an `OnConnection` is returned as it
+/// is.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -125,12 +121,12 @@ void* subMapEval(void* args[]) {
     int64_t listenerId = 0;
     Elm::StackRootGuard g({&f, &sub, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // stale once `composeTaggers` allocates
         if (s->ctor != CTOR_ON_CONNECTION) return reinterpret_cast<void*>(enc(sub));
         listenerId = s->values[ON_CONNECTION_LISTENER_FIELD].i;
         old = s->values[ON_CONNECTION_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, old);
     std::vector<Unboxable> fields{alloc::unboxedInt(listenerId), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_ON_CONNECTION, fields, ON_CONNECTION_MASK)));
 }
@@ -148,8 +144,10 @@ void socketManagerDeliver(int64_t listenerId, HPointer& connT) {
     if (!socketManagerHasSubscribers(listenerId)) return;
     HPointer router = alloc::listNil();
     Elm::StackRootGuard g(&router);
-    // Snapshot the taggers: draining after a message can run onEffects, which replaces st.taggers. Nothing may
-    // allocate between the decodes and the range push, or the decoded words would be unrooted across a collection.
+    // The loop works from a rooted copy, because a message can make the program change its subscriptions, and
+    // `onEffects` then replaces `st.taggers`. The taggers copied here are all still called in that case. Nothing may
+    // allocate on the Elm heap between decoding the words and pushing the range, since a collection would leave the
+    // copy stale.
     ManagerState& st = state();
     const std::vector<uint64_t>& words = st.taggers[listenerId];
     std::vector<HPointer> taggers;
@@ -161,7 +159,8 @@ void socketManagerDeliver(int64_t listenerId, HPointer& connT) {
     rs.pushStackRootRange(taggers.data(), taggers.size(), ~0ULL);
     for (size_t i = 0; i < taggers.size(); ++i) {
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message type may be Int, Float or Char, and such a message must stay raw, so it is passed on as a
+            // `KSlot` and never held as an `HPointer`.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(connT);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -177,8 +176,8 @@ using namespace Eco::System;
 
 namespace {
 
-// Allocates the manager's closures, rooted until they are encoded, and registers them under "Socket". The cmdMap
-// slot is the empty list, since the manager has no commands.
+/// Registers the manager's closures under the home "Socket". May collect. There is no `cmdMap` closure, since the
+/// manager has no commands.
 void registerSocketManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();
@@ -192,7 +191,7 @@ void registerSocketManager() {
     subMapCl = alloc::allocClosure(&subMapEval, 2);
     PlatformRuntime::ManagerInfo info{enc(initCl), enc(effCl), enc(selfCl),
                                       enc(cmdMapCl), enc(subMapCl)};
-    PlatformRuntime::instance().registerManager("Socket", info);   // no allocation after encode
+    PlatformRuntime::instance().registerManager("Socket", info);   // nothing allocates after the words are encoded
 }
 
 } // namespace

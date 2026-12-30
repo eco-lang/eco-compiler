@@ -1,8 +1,9 @@
 module TensorTestHelp exposing (floats, ints, maybeT, run, show)
 
-{-| Shared printing for the Tensor tests (plans/eco-0.3.0-elm-explorations-04-tensor-experimental-api.md):
-a tensor through the API (`dtype`, `shape`, `toList`), not through `Debug.toString`, so that a
-printer difference cannot hide an element difference. Floats print with `String.fromFloat`.
+{-| The Tensor test programs that import this module print lines of text to have them checked, and
+it does the printing. `show` reads a tensor through `Tensor.dtype`, `Tensor.shape` and
+`Tensor.toList` and not through `Debug.toString`, so that a fault in how `Debug.toString` writes a
+tensor cannot hide a wrong element. Elements are printed as `String.fromFloat` gives them.
 -}
 
 import Platform
@@ -11,21 +12,29 @@ import System
 import Tensor exposing (DType(..), Tensor)
 
 
+{-| Creates a program that prints the lines to stdout and ends.
+-}
 run : List String -> Platform.Program System.Environment () ()
 run lines =
     System.simpleProgram (\env -> Stream.logLine (String.join "\n" lines) env.stdout)
 
 
+{-| Returns the integers in brackets, separated by commas without spaces.
+-}
 ints : List Int -> String
 ints xs =
     "[" ++ String.join "," (List.map String.fromInt xs) ++ "]"
 
 
+{-| Returns the numbers in brackets, separated by commas without spaces.
+-}
 floats : List Float -> String
 floats xs =
     "[" ++ String.join "," (List.map String.fromFloat xs) ++ "]"
 
 
+{-| Returns the name of the element type's constructor.
+-}
 dtypeName : DType -> String
 dtypeName t =
     case t of
@@ -48,11 +57,15 @@ dtypeName t =
             "Boolean"
 
 
+{-| Returns the element type, shape and elements of a tensor, such as `F64 [2] [1,2.5]`.
+-}
 show : Tensor -> String
 show t =
     dtypeName (Tensor.dtype t) ++ " " ++ ints (Tensor.shape t) ++ " " ++ floats (Tensor.toList t)
 
 
+{-| Returns the tensor as `show` prints it after `Just`, or `Nothing`.
+-}
 maybeT : Maybe Tensor -> String
 maybeT m =
     case m of

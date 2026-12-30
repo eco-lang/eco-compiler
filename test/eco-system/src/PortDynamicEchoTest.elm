@@ -1,10 +1,13 @@
 port module PortDynamicEchoTest exposing (main)
 
-{-| `Dynamic` values go out through a port and come back holding the same
-values of the same types (plans/native-port-values.md: a Dynamic carries its
-type id, which the host reads with `eco_value_dynamic` and builds with
-`eco_begin_dynamic`). The harness echo feeds every `echoOut` payload back into
-`echoIn`.
+{-| Checks that `Dynamic` values sent out through a port come back holding the same values of the
+same types. On a port a Dynamic carries the id of its type, which a native host reads with
+`eco_value_dynamic` and writes with `eco_begin_dynamic`. If the id were lost, a value could not be
+read back, or could be read at the wrong type.
+
+The test harness feeds every payload of `echoOut` back into `echoIn`. The program sends an Int, a
+String and a record, reads each back at its own type, and checks that reading the String as an Int
+fails.
 
 -}
 
@@ -18,26 +21,38 @@ import Dynamic exposing (Dynamic)
 import Platform
 
 
+{-| Sends the values to the harness.
+-}
 port echoOut : List Dynamic -> Cmd msg
 
 
+{-| Receives the values the harness sends back.
+-}
 port echoIn : (List Dynamic -> msg) -> Sub msg
 
 
+{-| The values that came back.
+-}
 type Msg
     = Got (List Dynamic)
 
 
+{-| Reads a Dynamic as an Int.
+-}
 asInt : Dynamic -> Result String Int
 asInt d =
     Dynamic.to d |> Result.mapError (\_ -> "wrong type")
 
 
+{-| Reads a Dynamic as a String.
+-}
 asString : Dynamic -> Result String String
 asString d =
     Dynamic.to d |> Result.mapError (\_ -> "wrong type")
 
 
+{-| Reads a Dynamic as a record with a Float field.
+-}
 asRecord : Dynamic -> Result String { x : Float }
 asRecord d =
     Dynamic.to d |> Result.mapError (\_ -> "wrong type")

@@ -13,7 +13,7 @@ its first load in the same store (the `groundLoads` map), and classification
 caches its result for the whole run (the `aliasMemo` map). Both maps are keyed
 by the _alias key_ that `Store.aliasKeyOf` builds from the alias's home, name
 and argument types, leaving out the parameter ids paired with the arguments;
-`Engine.AliasKey` says why the key must be structural. A predicate that admits
+`Engine.AliasKey` says why these identify an instantiation. A predicate that admits
 a type whose expansion can differ between occurrences, or a key that merges two
 instantiations, would give wrong types with no error.
 

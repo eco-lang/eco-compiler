@@ -7,30 +7,28 @@ module Compiler.Canonicalize.Error exposing
     , invalidPayloadEncoder, invalidPayloadDecoder
     )
 
-{-| Every problem the canonicalizer finds is a value of `Error`, and this module
-defines those errors and the message a person reads for each.
+{-| When a module cannot be canonicalized, its author needs to be told what is
+wrong and where. `Error` has a constructor for each way that can happen, and
+this module holds those errors and the message a person reads for each.
 
 Canonicalization is the compiler phase that turns the parsed source AST into the
-canonical AST. It resolves each name to the module that defines it, and checks
-what can be checked before types are known: duplicate definitions, the exposing
-lists of the module and its imports, the types of ports, values defined in terms
-of themselves, and the type variables of type declarations. Each way this can
-fail is one constructor of `Error`. The other types here are details that some
-constructors carry.
+canonical AST. It works out what the names in the module refer to, and checks
+things that do not depend on inferred types, among them duplicate definitions,
+the exposing lists of the module and its imports, the types of ports, values
+defined in terms of themselves, the type variables of type declarations, and the
+size limits of the runtime. The other types here are details that some
+constructors of `Error` carry.
 
 Most of the module is `toReport`, which turns one error into a
 `Compiler.Reporting.Report.Report`: a title naming the kind of problem, the
-region it concerns, and a message built around a snippet of the source. Where a
-name could not be found, the message offers the nearest names that do exist,
-ordered by `Compiler.Core.Suggest.sort` and cut to the first four (two for
-an operator).
+region it concerns, and a message, which in most reports is built around a
+snippet of the source. Some reports of a name that was not found suggest names
+that do exist: the first few in the order that `Compiler.Core.Suggest.sort` gives.
 
-The rest is a binary codec for `Error`. An error is written as a one-byte tag,
-its constructor's position in the declaration of `Error` (0 to 37), followed by
-its fields, and an unknown tag fails to decode. `TooLarge`, added later, is
-declared beside `Shadowing` but takes the next free tag, 38, so the older tags
-keep their values. The tags are written as literals, so reordering or inserting
-a constructor changes the format.
+The rest is a binary codec for `Error`. An error is written as a one-byte tag, 0
+to 36, followed by its fields, and an unknown tag fails to decode. The tags are
+literals in the encoder and the decoder, which must agree. They follow the order
+of the constructors, except that `TooLarge` has the last tag, 36.
 
 
 # Errors
@@ -130,10 +128,9 @@ are.
 
 `PatternHasRecordCtor` is the constructor of a record alias used in a pattern.
 
-`PortPayloadInvalid` is a port whose payload contains a type that cannot cross
-to JavaScript. It carries that part of the type, which the report does not
-show, and the reason. `PortTypeInvalid` is a port whose type has the wrong
-shape.
+`PortPayloadInvalid` is a port whose payload contains a type that a port cannot
+carry. It carries that part of the type, which the report does not show, and the
+reason. `PortTypeInvalid` is a port whose type has the wrong shape.
 
 `RecursiveAlias` is a type alias defined in terms of itself. It carries the
 alias's parameters and body, from which the report builds a suggested `type`
@@ -142,11 +139,9 @@ itself directly. `RecursiveDecl` and `RecursiveLet` are a value, at the top
 level or in a `let`, defined in terms of itself, with the other definitions on
 the cycle, empty when it refers to itself directly.
 
-`TooLarge` is a function, lambda or local function over one of Eco's heap
-limits (HEAP\_078), a constructor, record type or record literal with more
-fields than a heap object holds (HEAP\_019), or a constructor without fields
-at a position its constant word cannot hold (HEAP\_044). It carries the region
-to underline, what is too large, the actual count and the limit.
+`TooLarge` is a function, variant or record over one of the limits in
+`Compiler.IR.Runtime.HeapLimits`. It carries the region to underline, what is too
+large, the actual count and the limit.
 
 `TupleLargerThanThree` is a tuple of more than three elements.
 
@@ -198,20 +193,25 @@ type Error
     | TypeVarsMessedUpInAlias A.Region Name (List Name) (List ( Name, A.Region )) (List ( Name, A.Region ))
 
 
-{-| What a `TooLarge` error is about. `TooManyParams` is a top-level or
-let-defined function with too many parameters, named; `TooManyLambdaParams` an
-anonymous function with too many parameters; and `TooManyClosureSlots` a local
-function (named) or anonymous function (`Nothing`) whose parameters plus
-captured variables exceed the closure stage arity. `TooManyCtorFields` is a
-custom type variant with more fields than a Custom object holds, and
-`TooManyRecordFields` a record type alias (named) or a record literal or record
-type annotation (`Nothing`) with more fields than a Record object holds.
-`NullaryCtorTooLate` is a variant without fields declared too far down its
-type for its position to fit the constant word that represents it; its counts
-are that position and the last one allowed, both counted from one.
-`CtorIndexTooLarge` is any variant declared so far down its type that its
-position would reach the constructor tags the runtime reserves; its counts are
-that position and the last one allowed, both counted from one.
+{-| What a `TooLarge` error is about.
+
+`TooManyParams` is a top-level or `let` function with too many parameters, and
+`TooManyLambdaParams` an anonymous function with too many.
+
+`TooManyClosureSlots` is a function whose parameters and captured variables
+together are too many. The name is that of a `let` function, and `Nothing`
+stands for an anonymous one.
+
+`TooManyCtorFields` is a variant with too many fields. `TooManyRecordFields` is a
+record with too many: the name is that of the type alias whose body it is, and
+`Nothing` stands for a record literal or a record type elsewhere.
+
+`NullaryCtorTooLate` is a variant without fields declared too far down its type
+for its position to fit the constant word that represents it.
+`CtorIndexTooLarge` is a variant declared so far down its type that its position
+would reach the constructor tags the runtime reserves. For both, the counts of
+the error are the variant's position and the last one allowed, counted from one.
+
 -}
 type TooLargeWhat
     = TooManyParams Name
@@ -223,8 +223,8 @@ type TooLargeWhat
     | CtorIndexTooLarge Name
 
 
-{-| What was given the wrong number of arguments in a `BadArity` error: a type,
-or a variant in a pattern.
+{-| What was given the wrong number of arguments in a `BadArity` error: a type
+for `TypeArity`, and a variant in a pattern for `PatternArity`.
 -}
 type BadArityContext
     = TypeArity
@@ -248,12 +248,13 @@ type DuplicatePatternContext
     | DPDestruct
 
 
-{-| Why a type cannot cross between Elm and JavaScript.
+{-| Why a type cannot be carried by a port, or be a program's flags, as
+`Compiler.Canonicalize.Effects.checkPayload` decides it.
 
 `ExtendedRecord` is a record type with a type variable standing for its other
-fields. `TypeVariable` carries the name of the variable. `UnsupportedType`
-carries the name of a type that is not allowed, or that is applied to arguments
-it may not have.
+fields. `Function` is a function type. `TypeVariable` carries the name of the
+variable. `UnsupportedType` carries the name of a named type that JavaScript
+ports do not carry; native ports are not refused for this reason.
 
 -}
 type InvalidPayload
@@ -301,6 +302,10 @@ type alias PossibleNames =
 
 {-| The kind of name an `ExportNotFound` error is about, which decides how the
 report describes and writes it.
+
+`BadOp` is an operator, `BadVar` a value or a port, and `BadType` a custom type
+or a type alias.
+
 -}
 type VarKind
     = BadOp
@@ -344,10 +349,11 @@ toKindInfo kind name =
 -- ====== TO REPORT ======
 
 
-{-| Builds the report for `err`, quoting the lines of `source` it concerns.
+{-| Builds the report for `err`. Most reports quote the lines of `source` they
+concern.
 
-The report is located at the error's region, or at the second region for an
-error that carries two.
+An error that carries the regions of two places where one name is defined or
+exposed is located at the second.
 
 -}
 toReport : Code.Source -> Error -> Report.Report
@@ -1636,8 +1642,8 @@ aliasRecursionReport source region name args tipe others =
 {-| Builds a `type` declaration named `name` with one variant, also named `name`,
 whose argument is the alias body `tipe`.
 
-The header declares the parameters `args` in order before the `=`, so that
-parameters `a b` print as `type Name a b =`, as upstream Elm prints it.
+The header lists the parameters `args` in order before the `=`, so that
+parameters `a b` print as `type Name a b =`.
 
 -}
 aliasToUnionDoc : Name -> List Name -> Src.Type -> D.Doc
@@ -1657,8 +1663,7 @@ aliasToUnionDoc name args tipe =
 -- ====== ENCODERS and DECODERS ======
 
 
-{-| Encodes `error` as its tag, its position in the declaration of `Error`,
-followed by its fields.
+{-| Encodes `error` as a one-byte tag followed by its fields.
 -}
 errorEncoder : Error -> Bytes.Encode.Encoder
 errorEncoder error =
@@ -1978,8 +1983,7 @@ errorEncoder error =
                 ]
 
 
-{-| A decoder for an `Error` as `errorEncoder` writes it. A tag outside 0 to 37
-fails.
+{-| A decoder for an `Error` as `errorEncoder` writes it. An unknown tag fails.
 -}
 errorDecoder : Bytes.Decode.Decoder Error
 errorDecoder =
@@ -2261,7 +2265,8 @@ tooLargeWhatEncoder what =
             Bytes.Encode.sequence [ Bytes.Encode.unsignedInt8 6, BE.string name ]
 
 
-{-| Decodes a `TooLargeWhat` written by `tooLargeWhatEncoder`.
+{-| A decoder for a `TooLargeWhat` as `tooLargeWhatEncoder` writes it. An unknown
+tag fails.
 -}
 tooLargeWhatDecoder : Bytes.Decode.Decoder TooLargeWhat
 tooLargeWhatDecoder =

@@ -1,32 +1,34 @@
-/**
- * RUNTIME_CLOSURE_004: over-saturated generic apply chains per-stage
- * evaluators.
- *
- * `eco_apply_closure_eval` with num_args > remaining (max_values - n_values)
- * saturates the current stage through `eco_closure_call_saturated`, then
- * applies the trailing args to the intermediate closure that stage returned,
- * with a sub-layout built from the trailing kinds. The GC-safety story the
- * rule relies on:
- *
- *   - the trailing args sit in the caller's typed-args buffer, which the
- *     outer frame roots IN PLACE with `pushRootsByKinds` over ALL num_args
- *     slots, so a GC inside stage 1 updates them before stage 2 reads them;
- *   - the intermediate lives only in a C local up to the recursive call (no
- *     GC point in between), and the recursive call roots it with
- *     `ecoRoot1Push` before any allocation.
- *
- * Each stage's evaluator forces collections (minor, then major) while it
- * runs, so every boxed value the chain still needs -- trailing args, boxed
- * captures carried from stage to stage, the intermediate closures -- must
- * survive a moving GC. The arguments are mixed kinds (Int, Float, Char,
- * boxed), so a sub-layout that drops or shifts kinds would hand the next
- * stage raw primitive bits where it expects an HPointer (or vice versa).
- *
- * Each scenario runs under the region nursery (production default) and the
- * legacy semi-space nursery. The legacy nursery always evacuates, so there
- * the test also asserts that the trailing boxed arg actually MOVED (the
- * check is not vacuous); under the region nursery the move is reported only.
- */
+// A closure may be applied to more arguments than it still needs. The runtime then calls its evaluator with as many as
+// it needs, and applies the rest, the trailing arguments, to the closure that the evaluator returns. Each such call is
+// a stage. An evaluator may collect, so between two stages the trailing arguments can move, and each must also keep its
+// kind: whether its word is a raw Int, Float or Char, or a boxed value, normally a reference into the heap. These tests
+// exist because a runtime that lost track of either could hand the next stage a stale reference, or a number where it
+// expects a reference.
+//
+// When the caller passes a layout, which gives the kind of each argument, the runtime keeps the trailing arguments
+// current by rooting the caller's argument buffer in place, so a collection updates the buffer itself. For each later
+// stage it builds a layout from the kinds of the arguments that are left.
+//
+// The fixture is two chains of hand-written evaluators, which record what they receive in the globals `g2` and `g3`.
+// Every stage but the last runs a minor collection, and also a major one in the "minor+major" cases, and then returns a
+// new closure that has captured that stage's arguments. The boxed arguments are boxed Ints, which compiled Elm code
+// does not make; the test binary permits them. Each chain runs on the region nursery, which is the default, and on the
+// legacy semi-space nursery, where a minor collection moves small objects, such as these, that survive it.
+//
+// What the tests establish:
+//   - The two-stage cases call `eco_apply_closure_eval` for an Int result. They check that each evaluator runs once,
+//     the value of every argument and capture it receives, and the result. They also check that the last stage received
+//     the very word that the caller's buffer holds afterwards for the trailing boxed argument.
+//   - The three-stage cases call `eco_apply_closure_typed`, whose last stage returns a Float. They check that each
+//     evaluator runs once, the arguments and captures that the second and third stages receive, and that the result is
+//     a boxed Float with the right value.
+//   - On the legacy nursery, both fail if the trailing boxed argument did not move, since the run would then not show
+//     that a moved argument is followed. On the region nursery the two-stage cases only print whether it moved,
+//     and the three-stage cases do not look.
+//
+// Among what is not tested: whether the closure passed from one stage to the next is kept current, because no
+// evaluator collects between that closure's creation and the runtime's last use of it; a null argument layout; and
+// applications with too few arguments, or exactly enough, as the caller's own request.
 
 #include "EcoApplyClosureEvalChainTest.hpp"
 #include "../../runtime/src/allocator/RuntimeExports.h"
@@ -44,6 +46,10 @@ using namespace Elm::TestHelpers;
 
 namespace {
 
+/// Returns the address of the object that the HPointer word `hptr` refers to, or null if the word is 0 or has a
+/// non-zero `constant` field. The address is valid until the next collection.
+///
+/// `False` has a `constant` field of 0, so it is not recognized and must not be passed.
 void* hptrToRaw(uint64_t hptr) {
     if (hptr == 0) return nullptr;
     HPointer hp;
@@ -52,8 +58,11 @@ void* hptrToRaw(uint64_t hptr) {
     return Allocator::instance().resolve(hp);
 }
 
-// Reads a boxed ElmInt; returns `bad` (and flags it) when the word does not
-// resolve to a Tag_Int object, e.g. a stale pointer into evacuated space.
+/// Returns the value of the boxed Int that the word `raw` refers to. If `raw` resolves to nothing or to another kind of
+/// object, returns `bad` and sets `ok` to false; otherwise `ok` is unchanged.
+///
+/// A stale word is not always reported this way: its old memory may still hold the boxed Int, or a forward header that
+/// leads to the moved one, and `Allocator::resolve` may stop the program instead.
 int64_t boxedIntOr(uint64_t raw, int64_t bad, bool& ok) {
     void* p = hptrToRaw(raw);
     if (!p || getHeader(p)->tag != Tag_Int) {
@@ -63,12 +72,15 @@ int64_t boxedIntOr(uint64_t raw, int64_t bad, bool& ok) {
     return static_cast<ElmInt*>(p)->value;
 }
 
+/// Sets the parameter kinds of `closure` to `bitmap`, which holds 2 bits for each parameter, the first in the lowest
+/// bits, with the values of `ParamKind`. `closure` must have at most 20 parameters, as many as this field covers.
 void setSlotKinds(HPtr closure, uint64_t bitmap) {
     Closure* c = static_cast<Closure*>(hptrToRaw(closure.toBits()));
     TEST_ASSERT(c != nullptr);
     c->unboxed = bitmap;
 }
 
+/// Returns the Float whose bits are held in the argument word `slot`.
 double asDouble(void* slot) {
     double d;
     uint64_t bits = reinterpret_cast<uint64_t>(slot);
@@ -76,41 +88,40 @@ double asDouble(void* slot) {
     return d;
 }
 
+/// Runs a minor collection, followed by a major one if `major` is true.
 void forceCollections(bool major) {
     Allocator& a = Allocator::instance();
     a.minorGC();
     if (major) a.majorGC();
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 1: two stages, primitive (Int) final result.
+// The two-stage chain. It is applied to [42, boxed 77, 2.5, 'Q', boxed 1000], and an Int result is asked for.
 //
-//   A : arity 3, kinds [Int, Boxed, Float], K = Boxed  -> returns B'
-//   B : arity 5, kinds [Int, Boxed, Float, Char, Boxed], K = Int
-//   B' = B with A's three args captured (2 trailing params remain)
-//
-// Called with 5 args [42, box 77, 2.5, 'Q', box 1000] and desired_kind = Int.
-// A forces a minor + major GC before building B'.
-// ---------------------------------------------------------------------------
+//   A: takes [Int, boxed, Float], collects, and returns B with those three arguments captured.
+//   B: takes [Int, boxed, Float, Char, boxed], and returns an Int.
 
+/// What the two evaluators of the two-stage chain received in one run, and whether A is to run a major collection.
 struct TwoStageRecord {
     int a_calls = 0;
     int b_calls = 0;
-    bool a_ok = true;
-    bool b_ok = true;
+    bool a_ok = true;  ///< False if A's boxed argument did not resolve to a boxed Int.
+    bool b_ok = true;  ///< False if either boxed argument of B did not resolve to a boxed Int.
     int64_t a_int = 0;
     double a_float = 0;
     int64_t a_boxed_val = 0;
-    uint64_t b_args[5] = {};
+    uint64_t b_args[5] = {};  ///< The words B received, as they were.
     int64_t b_int = 0;
     int64_t b_cap_boxed_val = 0;
     double b_float = 0;
     uint32_t b_char = 0;
     int64_t b_trail_boxed_val = 0;
-    bool major = false;
+    bool major = false;  ///< Set by the test: whether A also runs a major collection.
 };
+/// The record of the current two-stage run. `runTwoStage` resets it.
 TwoStageRecord g2;
 
+/// Evaluates stage B: records its five arguments, and returns the sum of their values, with the Float doubled. It does
+/// not allocate, so the words it records are still current when the application returns.
 int64_t evalB_int(void* args[]) {
     g2.b_calls++;
     for (int i = 0; i < 5; ++i) g2.b_args[i] = reinterpret_cast<uint64_t>(args[i]);
@@ -123,33 +134,40 @@ int64_t evalB_int(void* args[]) {
            static_cast<int64_t>(g2.b_char) + g2.b_trail_boxed_val;
 }
 
+/// Evaluates stage A: records its arguments, collects, and returns the word of a new B closure that has captured them.
+///
+/// It reads its boxed argument only after collecting. That is valid because the runtime roots the array `args`.
 void* evalA_returnsB(void* args[]) {
     g2.a_calls++;
     g2.a_int = reinterpret_cast<int64_t>(args[0]);
     g2.a_float = asDouble(args[2]);
-    // The GC point between the stages: the trailing args (still in the
-    // caller's buffer) and this stage's boxed arg must all survive.
     forceCollections(g2.major);
-    // args[] is the runtime's combined-args buffer, rooted in place.
     g2.a_boxed_val = boxedIntOr(reinterpret_cast<uint64_t>(args[1]), -1, g2.a_ok);
 
     HPtr b = eco_alloc_closure_fn(reinterpret_cast<void*>(&evalB_int), 5, /*K=*/PK_Int);
-    // slot0 Int 01, slot1 Boxed 00, slot2 Float 10, slot3 Char 11, slot4 Boxed 00
+    // Int, boxed, Float, Char, boxed.
     setSlotKinds(b, 0x1ULL | (0x2ULL << 4) | (0x3ULL << 6));
+    // The kinds of the three arguments that B captures.
     static constexpr auto kCap = makeEvalParamLayout<3>(0, {PK_Int, PK_Boxed, PK_Float});
     HPtr bp = eco_pap_extend_l(b, reinterpret_cast<uint64_t*>(args), 3, asLayout(&kCap));
     return reinterpret_cast<void*>(bp.toBits());
 }
 
+/// Runs the two-stage chain on a fresh heap, with the legacy nursery if `legacy` is true and the region nursery
+/// otherwise, and checks what the stages received and the result. Stage A also runs a major collection if `major` is
+/// true.
+///
+/// After the call it reads the argument buffer again, which `eco_apply_closure_eval` tells its callers not to do. The
+/// test does so to see that the runtime updated the buffer in place.
 void runTwoStage(bool legacy, bool major) {
     if (legacy) initLegacyAllocator(); else initAllocator();
     g2 = TwoStageRecord{};
     g2.major = major;
 
     HPtr a = eco_alloc_closure_fn(reinterpret_cast<void*>(&evalA_returnsB), 3, /*K=*/PK_Boxed);
-    // slot0 Int 01, slot1 Boxed 00, slot2 Float 10
+    // Int, boxed, Float.
     setSlotKinds(a, 0x1ULL | (0x2ULL << 4));
-    // Root the closure across the two boxed-arg allocations below.
+    // Rooted because allocating the boxed arguments below may collect.
     uint64_t a_bits = a.toBits();
     EcoRootMark mark = ecoRootMark();
     ecoRoot1Push(reinterpret_cast<HPointer*>(&a_bits));
@@ -165,7 +183,7 @@ void runTwoStage(bool legacy, bool major) {
     ecoRoot1Push(reinterpret_cast<HPointer*>(&typed[1]));
     typed[4] = static_cast<int64_t>(eco_alloc_int(1000).toBits());
     ecoRootRelease(mark);
-    // No allocation from here to the call: the words are current.
+    // Nothing allocates from here to the call, so the words are current without roots.
     const uint64_t trail_before = static_cast<uint64_t>(typed[4]);
 
     auto layout = makeEvalParamLayout<5>(PK_Boxed, {PK_Int, PK_Boxed, PK_Float, PK_Char, PK_Boxed});
@@ -177,17 +195,16 @@ void runTwoStage(bool legacy, bool major) {
     TEST_ASSERT(g2.b_calls == 1);
     TEST_ASSERT(g2.a_int == 42);
     TEST_ASSERT(g2.a_float == 2.5);
-    TEST_ASSERT(g2.a_ok && g2.a_boxed_val == 77);   // stage-1 boxed arg survived its own GC
-    TEST_ASSERT(g2.b_ok);                           // every boxed word stage 2 saw resolves to an Int
-    TEST_ASSERT(g2.b_int == 42);                    // unboxed Int capture carried into stage 2
-    TEST_ASSERT(g2.b_cap_boxed_val == 77);          // boxed capture carried into stage 2
-    TEST_ASSERT(g2.b_float == 2.5);                 // unboxed Float capture
-    TEST_ASSERT(g2.b_char == 'Q');                  // trailing Char kept its kind
-    TEST_ASSERT(g2.b_trail_boxed_val == 1000);      // trailing boxed arg survived the GC
+    TEST_ASSERT(g2.a_ok && g2.a_boxed_val == 77);
+    TEST_ASSERT(g2.b_ok);
+    TEST_ASSERT(g2.b_int == 42);
+    TEST_ASSERT(g2.b_cap_boxed_val == 77);
+    TEST_ASSERT(g2.b_float == 2.5);
+    TEST_ASSERT(g2.b_char == 'Q');
+    TEST_ASSERT(g2.b_trail_boxed_val == 1000);
     TEST_ASSERT(result == 42 + 77 + 5 + 'Q' + 1000);
 
-    // The outer frame rooted the caller's buffer in place: stage 2 received
-    // exactly the (possibly forwarded) word now in typed[4].
+    // B must have been given the word from the caller's buffer as the collection left it.
     TEST_ASSERT(g2.b_args[4] == static_cast<uint64_t>(typed[4]));
     const bool moved = trail_before != static_cast<uint64_t>(typed[4]);
     if (legacy) {
@@ -201,20 +218,16 @@ void runTwoStage(bool legacy, bool major) {
     TEST_ASSERT(boxedIntOr(static_cast<uint64_t>(typed[4]), -1, ok) == 1000 && ok);
 }
 
-// ---------------------------------------------------------------------------
-// Scenario 2: three stages, boxed final result (eco_apply_closure_typed), a
-// GC in each of the first two stages, and a Float-returning last stage so
-// the final delivery boxes.
+// The three-stage chain. It is applied to [7, 0.5, 'z', boxed 5], and a boxed result is asked for.
 //
-//   A : arity 1, [Int],                      K = Boxed -> returns B'
-//   B : arity 2, [Int, Float],               K = Boxed -> returns C'
-//   C : arity 4, [Int, Float, Char, Boxed],  K = Float
+//   A: takes [Int], collects, and returns B with that argument captured.
+//   B: takes [Int, Float], collects, and returns C with both arguments captured.
+//   C: takes [Int, Float, Char, boxed], and returns a Float, which the runtime boxes.
 //
-// Called with 4 args [7, 0.5, 'z', box 5]. Stage B runs while ITS closure
-// (the stage-1 intermediate) is rooted only by the recursive call's
-// ecoRoot1Push, and the GC inside B moves it.
-// ---------------------------------------------------------------------------
+// The boxed argument is a trailing one in both of the first two stages, so it must survive the collections of both.
 
+/// What the evaluators of the three-stage chain received in one run, and whether A and B are to run major collections.
+/// A's own argument is not recorded; it is seen as B's capture.
 struct ThreeStageRecord {
     int a_calls = 0, b_calls = 0, c_calls = 0;
     int64_t b_cap_int = 0;
@@ -223,11 +236,13 @@ struct ThreeStageRecord {
     double c_float = 0;
     uint32_t c_char = 0;
     int64_t c_boxed_val = 0;
-    bool c_ok = true;
-    bool major = false;
+    bool c_ok = true;  ///< False if C's boxed argument did not resolve to a boxed Int.
+    bool major = false;  ///< Set by the test: whether A and B also run a major collection.
 };
+/// The record of the current three-stage run. `runThreeStage` resets it.
 ThreeStageRecord g3;
 
+/// Evaluates stage C: records its four arguments, and returns the sum of their values.
 double evalC_float(void* args[]) {
     g3.c_calls++;
     g3.c_int = reinterpret_cast<int64_t>(args[0]);
@@ -238,37 +253,45 @@ double evalC_float(void* args[]) {
            static_cast<double>(g3.c_boxed_val);
 }
 
+/// Evaluates stage B: records its arguments, collects, and returns the word of a new C closure that has captured them.
 void* evalB_returnsC(void* args[]) {
     g3.b_calls++;
     g3.b_cap_int = reinterpret_cast<int64_t>(args[0]);
     g3.b_float = asDouble(args[1]);
     forceCollections(g3.major);
     HPtr c = eco_alloc_closure_fn(reinterpret_cast<void*>(&evalC_float), 4, /*K=*/PK_Float);
-    // slot0 Int 01, slot1 Float 10, slot2 Char 11, slot3 Boxed 00
+    // Int, Float, Char, boxed.
     setSlotKinds(c, 0x1ULL | (0x2ULL << 2) | (0x3ULL << 4));
+    // The kinds of the two arguments that C captures.
     static constexpr auto kCap = makeEvalParamLayout<2>(0, {PK_Int, PK_Float});
     return reinterpret_cast<void*>(
         eco_pap_extend_l(c, reinterpret_cast<uint64_t*>(args), 2, asLayout(&kCap)).toBits());
 }
 
+/// Evaluates stage A: counts the call, collects, and returns the word of a new B closure that has captured its
+/// argument.
 void* evalA_returnsBC(void* args[]) {
     g3.a_calls++;
     forceCollections(g3.major);
     HPtr b = eco_alloc_closure_fn(reinterpret_cast<void*>(&evalB_returnsC), 2, /*K=*/PK_Boxed);
-    // slot0 Int 01, slot1 Float 10
+    // Int, Float.
     setSlotKinds(b, 0x1ULL | (0x2ULL << 2));
+    // The kind of the argument that B captures.
     static constexpr auto kCap = makeEvalParamLayout<1>(0, {PK_Int});
     return reinterpret_cast<void*>(
         eco_pap_extend_l(b, reinterpret_cast<uint64_t*>(args), 1, asLayout(&kCap)).toBits());
 }
 
+/// Runs the three-stage chain on a fresh heap, with the legacy nursery if `legacy` is true and the region nursery
+/// otherwise, and checks what the second and third stages received and the result. Stages A and B also run a major
+/// collection if `major` is true.
 void runThreeStage(bool legacy, bool major) {
     if (legacy) initLegacyAllocator(); else initAllocator();
     g3 = ThreeStageRecord{};
     g3.major = major;
 
     HPtr a = eco_alloc_closure_fn(reinterpret_cast<void*>(&evalA_returnsBC), 1, /*K=*/PK_Boxed);
-    setSlotKinds(a, 0x1ULL);   // slot0 Int
+    setSlotKinds(a, 0x1ULL);   // Int.
     uint64_t a_bits = a.toBits();
 
     int64_t typed[4];
@@ -296,7 +319,6 @@ void runThreeStage(bool legacy, bool major) {
     TEST_ASSERT(g3.c_char == 'z');
     TEST_ASSERT(g3.c_ok && g3.c_boxed_val == 5);
 
-    // K = Float with desired_kind = Boxed: the runtime boxes the final double.
     void* rp = hptrToRaw(result.toBits());
     TEST_ASSERT(rp != nullptr);
     TEST_ASSERT(getHeader(rp)->tag == Tag_Float);
@@ -309,13 +331,25 @@ void runThreeStage(bool legacy, bool major) {
     }
 }
 
+// Each test opens a `G1SyntheticHeapScope`, in which `validateListSlotKind` and `validateCanonicalKinds` check nothing.
+// Neither looks inside a closure or a boxed primitive, so the scope makes no difference to the objects that these tests
+// make.
+
+/// Runs the two-stage chain on the region nursery, with a minor collection in stage A.
 void test_two_stage_region_minor()       { G1SyntheticHeapScope g1Synthetic; runTwoStage(false, false); }
+/// Runs the two-stage chain on the region nursery, with a minor and a major collection in stage A.
 void test_two_stage_region_minor_major() { G1SyntheticHeapScope g1Synthetic; runTwoStage(false, true); }
+/// Runs the two-stage chain on the legacy nursery, with a minor collection in stage A.
 void test_two_stage_legacy_minor()       { G1SyntheticHeapScope g1Synthetic; runTwoStage(true, false); }
+/// Runs the two-stage chain on the legacy nursery, with a minor and a major collection in stage A.
 void test_two_stage_legacy_minor_major() { G1SyntheticHeapScope g1Synthetic; runTwoStage(true, true); }
+/// Runs the three-stage chain on the region nursery, with a minor collection in each of stages A and B.
 void test_three_stage_region_minor()       { G1SyntheticHeapScope g1Synthetic; runThreeStage(false, false); }
+/// Runs the three-stage chain on the region nursery, with a minor and a major collection in each of stages A and B.
 void test_three_stage_region_minor_major() { G1SyntheticHeapScope g1Synthetic; runThreeStage(false, true); }
+/// Runs the three-stage chain on the legacy nursery, with a minor collection in each of stages A and B.
 void test_three_stage_legacy_minor()       { G1SyntheticHeapScope g1Synthetic; runThreeStage(true, false); }
+/// Runs the three-stage chain on the legacy nursery, with a minor and a major collection in each of stages A and B.
 void test_three_stage_legacy_minor_major() { G1SyntheticHeapScope g1Synthetic; runThreeStage(true, true); }
 
 } // namespace

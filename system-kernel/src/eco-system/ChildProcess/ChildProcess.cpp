@@ -1,21 +1,24 @@
 //===- ChildProcess.cpp - eco/system kernel module ChildProcess -----------===//
 //
-// How a run job reaches completion. A run completes only when two things are in: the child's exit, which the
-// WaitService reports, and its output, which a collector posts. They arrive in either order, through two drains,
-// and each drain records its event in the job and calls `advanceJob`, which decides what the job does next.
+// How a run job reaches completion. A run completes only when its job has both `exited` and `outputDone` set. The
+// WaitService reports the exit, or a failed wait for it, and a collector posts the output; if no collector could
+// start, `outputDone` is set at once. The two reports arrive in either order, through two drains, and each drain
+// records its event in the job and calls `advanceJob`, which decides what the job does next. A spawn job has no output
+// to wait for and completes once `exited` is set.
 //
-// The *collector* is a detached thread, one per run, that reads the child's stdout and stderr pipes into
-// `std::string`s and posts them as one `RunOutput`. It touches no Elm value. It stops when both pipes have reached
-// end of file, when either stream passes `maxBytes`, or when the eco thread writes to its wake pipe, which it does
-// for a killed job whose child has exited, so that a process holding the pipes open cannot delay the result. Once
-// it has started, only the collector closes the two output pipes, and the wake pipe is closed when both the job
-// and the collector have dropped their `RunCollector`. `run` does not read through an `FdChannel`, because channel
-// results are delivered through the one channel dispatch the stream table owns. On Windows, where pipes cannot be
-// polled, the collector reads the two pipes with blocking reads, stderr on a second thread, and has no wake pipe.
+// The *collector* is a detached thread, at most one per run, that reads the child's stdout and stderr pipes into
+// `std::string`s and posts them as one `RunOutput`. It touches no Elm value. It stops when both pipes have reached end
+// of file, when either stream passes `maxBytes`, or when the eco thread writes to its wake pipe. The eco thread does
+// that for a killed job whose `exited` is set, so that a process holding the pipes open cannot delay the result, and
+// for an abandoned job. Once it has started, only the collector closes the two output pipes, and the wake pipe is
+// closed when both the job and the collector have dropped their `RunCollector`. `run` does not read through an
+// `FdChannel`, because channel results are delivered through the one channel dispatch the stream table owns. On Windows
+// the collector reads the two pipes with blocking reads, stderr on a second thread, and has no wake pipe.
 //
 // The runDuration timer is a closure parked with `Scheduler::parkResume`, whose token is scheduled on the
-// `TimerService`; when the timer fires the Scheduler calls the closure with the job id it captured. Both
-// completions erase the job before withdrawing the timer, so a timer that fires afterwards finds no job.
+// `TimerService`. When the timer fires, the Scheduler calls the closure with the job id it captured. A job that ends
+// first withdraws the timer, which discards the closure, so it is not called even if the timer has already fired and
+// is waiting to be delivered.
 //
 //===----------------------------------------------------------------------===//
 
@@ -118,8 +121,8 @@ Registry<ChildJob>& childJobs() {
 struct RunCollector {
     int outFd = -1;
     int errFd = -1;
-    int wake[2] = {-1, -1};   // A byte written to wake[1] tells the collector to stop.
-    size_t maxBytes = 0;      // The output limit of each stream, in bytes; 0 means none.
+    int wake[2] = {-1, -1};   ///< A byte written to `wake[1]` tells the collector to stop.
+    size_t maxBytes = 0;      ///< The output limit of each stream, in bytes; 0 means none.
     int64_t jobId = 0;
 
     ~RunCollector() {
@@ -141,10 +144,10 @@ struct RunOutput {
 
 /// The queue through which collector threads hand `RunOutput`s to the eco thread.
 struct RunOutputQueue {
-    std::mutex m;                    // Guards `q`.
+    std::mutex m;                    ///< Guards `q`.
     std::deque<RunOutput> q;
-    std::atomic<size_t> count{0};    // The size of `q`, changed under `m` and read without it.
-    Scheduler* sched;                // The Scheduler to wake; never null.
+    std::atomic<size_t> count{0};    ///< The size of `q`, changed under `m` and read without it.
+    Scheduler* sched;                ///< The Scheduler to wake. Not owned and never null; it is never destroyed.
     /// Creates the queue and binds the Scheduler, which must happen on the eco thread.
     RunOutputQueue() : sched(&Scheduler::instance()) {}
 };
@@ -165,7 +168,7 @@ void postRunOutput(RunOutput r) {
         q.q.push_back(std::move(r));
         q.count.fetch_add(1, std::memory_order_acq_rel);
     }
-    q.sched->notifyWorkAvailableFromAsync();   // Outside q.m, as AsyncSources requires.
+    q.sched->notifyWorkAvailableFromAsync();   // Takes the Scheduler's lock, so `q.m` is released first.
 }
 
 /// Moves the oldest queued output into `out` and returns true, or returns false, leaving `out` unchanged, if there
@@ -180,7 +183,7 @@ bool tryPopRunOutput(RunOutput& out) {
     return true;
 }
 
-/// Returns whether any run output is queued. It takes no lock.
+/// Returns whether any run output is queued. It takes no lock; the Scheduler calls it with its own lock held.
 bool runOutputReady() { return runOutputs().count.load(std::memory_order_acquire) > 0; }
 
 #ifndef _WIN32
@@ -247,10 +250,10 @@ void drainRunPipe(int fd, std::string& dst, size_t maxBytes, std::atomic<bool>& 
     ::_close(fd);
 }
 
-/// Runs one collector on Windows, where the pipes cannot be polled: reads stderr on a second thread and stdout on
-/// this one with blocking reads, each to end of file or until a stream passes `c->maxBytes`; then cuts each stream
-/// to `c->maxBytes` and posts what it read. If the second thread cannot be started, stderr is read after stdout.
-/// It cannot be told to stop: a killed run waits for its pipes to close. Runs on its own thread.
+/// Runs one collector on Windows: reads stderr on a second thread and stdout on this one with blocking reads, each to
+/// end of file, a read error, or until a stream passes `c->maxBytes`; then cuts each stream to `c->maxBytes` and posts
+/// what it read. If the second thread cannot be started, stderr is read after stdout. The eco thread cannot tell it to
+/// stop, so killing a run does not end its reading. Runs on its own thread.
 void collectRunOutput(std::shared_ptr<RunCollector> c) {
     RunOutput r;
     r.jobId = c->jobId;
@@ -280,8 +283,8 @@ void collectRunOutput(std::shared_ptr<RunCollector> c) {
 // Timer (runDuration)
 // ---------------------------------------------------------------------------
 
-/// Withdraws the runDuration timer `timerToken`, if it is not 0, as `Elm::Platform::withdrawParkedTimer` does:
-/// its closure is discarded and its hold is released once, whether or not it has already fired.
+/// Withdraws the runDuration timer `timerToken`, as `Elm::Platform::withdrawParkedTimer` describes, or does nothing if
+/// `timerToken` is 0.
 void cancelTimer(uint64_t timerToken) {
     if (timerToken == 0) return;
     ::Elm::Platform::withdrawParkedTimer(timerToken);
@@ -289,11 +292,11 @@ void cancelTimer(uint64_t timerToken) {
 
 void advanceJob(int64_t jobId);
 
-/// Kills job `jobId` for a runDuration expiry or a killed run Task. If its child has not exited it kills the job,
-/// as `killJob` does. If the child has exited but a run's output is still open, as when a process the child started
-/// keeps the pipes open, it marks the run killed and advances it, so the collector is told to stop and the output
-/// stops being waited for; `advanceJob` may then complete and erase the job. Does nothing if there is no job
-/// `jobId`, or for a job whose exit and output are both in.
+/// Kills job `jobId` for a runDuration expiry or a killed run Task. If the job's `exited` is not set it kills the job,
+/// as `killJob` does. If it is set but a run's output is still open, as when a process the child started keeps the
+/// pipes open, it marks the run killed and advances it, which tells the collector to stop. The job is not completed
+/// here: that happens when the collector's output arrives. On Windows the collector is not told, and the output arrives
+/// when it stops by itself. Does nothing if there is no job `jobId`.
 void killRun(int64_t jobId) {
     ChildJob* j = childJobs().find(jobId);
     if (!j) return;
@@ -311,7 +314,7 @@ void killRun(int64_t jobId) {
 void* runDurationEval(void* args[]) {
     int64_t jobId = static_cast<int64_t>(reinterpret_cast<uint64_t>(args[0]));
     if (ChildJob* j = childJobs().find(jobId)) {
-        j->timerToken = 0;   // Fired: the Scheduler releases its hold, so cancelTimer must not.
+        j->timerToken = 0;   // Delivered: the Scheduler releases its hold, and nothing is left to withdraw.
         killRun(jobId);
     }
     return reinterpret_cast<void*>(enc(alloc::unit()));
@@ -330,7 +333,7 @@ HPointer makeTimerClosure(int64_t jobId) {
 // Completion
 // ---------------------------------------------------------------------------
 
-/// Allocates an Elm Bytes value holding a copy of `b`.
+/// Returns an Elm Bytes value holding a copy of `b`. A GC point unless `b` is empty.
 HPointer makeBytes(const std::string& b) {
     if (b.empty()) return alloc::emptyBytes();
     alloc::BlankByteBuffer bb = alloc::allocByteBufferBlank(b.size());
@@ -338,9 +341,10 @@ HPointer makeBytes(const std::string& b) {
     return bb.hp;
 }
 
-/// Completes run job `jobId`, whose exit and output must both be in, with the result `childProcessRunBody`
-/// describes, and erases the job. The resume is called only if it is still parked, since killing the Task takes
-/// it; the job's hold is released afterwards either way. Does nothing if there is no job `jobId`.
+/// Completes run job `jobId`, whose `exited` and `outputDone` must both be set, with the result `childProcessRunBody`
+/// describes, and erases the job. The resume is called only if it is still parked: killing the Task takes it, and so
+/// does an exception that failed the Task after the watch had started. The job's hold is released afterwards either
+/// way. Does nothing if there is no job `jobId`.
 void completeRun(int64_t jobId) {
     ChildJob* j = childJobs().find(jobId);
     if (!j) return;
@@ -362,7 +366,7 @@ void completeRun(int64_t jobId) {
         success = code == 0;
     }
 #else
-    // Windows has no exit/signal split: the exit code, never negative, is the outcome.
+    // Windows has no exit/signal split: the exit code alone is the outcome.
     if (!killed && !waitFailed) {
         code = WaitService::exitCodeFromStatus(raw);
         success = code == 0;
@@ -371,7 +375,7 @@ void completeRun(int64_t jobId) {
 
     auto& s = Scheduler::instance();
     HPointer resume = s.takePendingResume(token);
-    if (!alloc::isNil(resume)) {   // Nil: the Task was killed.
+    if (!alloc::isNil(resume)) {   // Nil: the Task was killed or has already failed.
         HPointer outHP = alloc::listNil();
         HPointer errHP = alloc::listNil();
         HPointer task = alloc::listNil();
@@ -388,14 +392,15 @@ void completeRun(int64_t jobId) {
     if (hold != kNoHold) s.releaseHold(hold);
 }
 
-/// Completes spawn job `jobId`, whose exit must be in, and erases the job. Does nothing if there is no such job.
+/// Completes spawn job `jobId`, whose `exited` must be set, and erases the job. Does nothing if there is no such job.
 ///
 /// It ends the Elm process standing for the child by resuming it with `Task.succeed ()`, if that process has parked
 /// and `Process.kill` has not taken its resume. It then sends the program `onExit ( exitCode, signal )` through the
-/// router and drains the Scheduler, provided both are set and the tagger is not a constant. `exitCode` is the
-/// WaitService's exit code: the exit status, 128 plus the signal for a signal death, or
-/// `WaitService::kWaitFailedExitCode` for a failed wait. `signal` is the signal number for a signal death,
-/// otherwise 0, and always 0 on Windows. The hold, if any, is released last, so it covers the delivery.
+/// router and drains the Scheduler, unless the tagger is an embedded constant or the router is the Empty constant. Both
+/// words must have been set: a word left at 0 is not detected. `exitCode` is the WaitService's exit code: the exit
+/// status, 128 plus the signal for a signal death, or `WaitService::kWaitFailedExitCode` for a failed wait. `signal` is
+/// the signal number for a signal death, otherwise 0, and always 0 on Windows. The hold, if any, is released last, so
+/// it covers the delivery.
 void completeSpawn(int64_t jobId) {
     ChildJob* j = childJobs().find(jobId);
     if (!j) return;
@@ -428,7 +433,7 @@ void completeSpawn(int64_t jobId) {
     }
     if (!alloc::isNil(tagger) && !alloc::isConstant(tagger) && !alloc::isNil(router)) {
         arg = alloc::tuple2(alloc::unboxedInt(code), alloc::unboxedInt(sig), 0x5);
-        // The tagger's message, in its own kind (PLAT_MSG_001).
+        // The message keeps its own slot kind, so an Int, Float or Char message is passed raw.
         const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
         const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(tagger, &taggerArg, 1);
         PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -438,9 +443,9 @@ void completeSpawn(int64_t jobId) {
 }
 
 /// Moves job `jobId` forward after an event has been recorded in it, and completes it when it can. A spawn job
-/// completes once its exit is in. For a run job, an overflow kills the job if its child has not exited; a killed
-/// job whose child has exited tells its collector to stop, once; and the job completes once its exit and output
-/// are both in. Does nothing if there is no such job.
+/// completes once `exited` is set. For a run job, an overflow kills the job if `exited` is not set; a killed job with
+/// `exited` set whose output is not in tells its collector to stop, once, except on Windows; and the job completes once
+/// `exited` is set and its output is in. Does nothing if there is no such job.
 void advanceJob(int64_t jobId) {
     ChildJob* j = childJobs().find(jobId);
     if (!j) return;
@@ -464,10 +469,11 @@ void advanceJob(int64_t jobId) {
 
 // --- Drains, called by the eco/system async source ---------------------------
 
-/// Returns whether the WaitService has an exit queued on the EcoSystem lane.
+/// Returns whether the WaitService has a result queued on the EcoSystem lane.
 bool waitReady() { return WaitService::instance().hasReady(WaitLane::EcoSystem); }
 
-/// Records every queued exit in its job and advances the job, then drains the Scheduler if any job was found.
+/// Records every queued exit or failed wait in its job and advances the job, then drains the Scheduler if any job was
+/// found.
 void waitDrain() {
     bool any = false;
     WaitService::Ready r;
@@ -529,11 +535,11 @@ bool startCollector(const std::shared_ptr<RunCollector>& col) {
 
 /// Kills, as `killRun` does, the run job whose resume token is `token`, if there is one, and returns false. It is
 /// the `CancelFn` of a run's kill handle; returning false leaves the hold to the job, which releases it when it
-/// completes (at once, if the child has exited and only its output was still awaited).
+/// completes. The search is linear in the number of jobs.
 bool cancelRunByToken(uint64_t token) {
     for (auto& [id, job] : childJobs().map()) {
         if (job.kind == JobKind::Run && job.resumeToken == token) {
-            killRun(id);   // may erase the job: the iterator is not used again
+            killRun(id);
             return false;
         }
     }
@@ -575,9 +581,9 @@ void ensureChildDrains() {
 
 #if ECO_TEST_HOOKS
 namespace {
-// The run fault hook; null unless a test installed one. Eco thread only.
+/// The run fault hook; null unless a test installed one. Eco thread only.
 RunFaultHook gRunFaultHook = nullptr;
-// Calls the run fault hook, if any, for `site`.
+/// Calls the run fault hook, if any, with `site`. It lets through whatever the hook throws.
 inline void runFaultPoint(RunFaultSite site) {
     if (gRunFaultHook) gRunFaultHook(site);
 }
@@ -592,10 +598,10 @@ RunFaultHook setRunFaultHookForTest(RunFaultHook hook) {
 
 void startJobWatch(int64_t jobId, int64_t runDurationMs) {
     ensureChildDrains();
-    if (runDurationMs > kMaxRunDurationMs) runDurationMs = 0;   // beyond any timer: no limit
+    if (runDurationMs > kMaxRunDurationMs) runDurationMs = 0;   // Beyond the range of a timer: no limit.
     HPointer timer = alloc::listNil();
     Elm::StackRootGuard g(&timer);
-    if (runDurationMs > 0) timer = makeTimerClosure(jobId);   // Allocates, so before the job is looked up.
+    if (runDurationMs > 0) timer = makeTimerClosure(jobId);   // May collect; `timer` is rooted above.
     ChildJob* j = childJobs().find(jobId);
     if (!j) return;
     int64_t pid = j->pid;
@@ -634,6 +640,8 @@ void killJob(int64_t jobId) {
     if (!j || j->exited) return;
     j->killed = true;
 #ifndef _WIN32
+    // The child may have ended with its exit still queued. The WaitService does not reap it until `waitDrain` takes
+    // that exit, so, unless other code reaped it, the pid has not passed to another process.
     if (j->pid > 0) ::kill(static_cast<pid_t>(j->pid), SIGTERM);
 #endif
 }
@@ -717,9 +725,9 @@ HPointer childProcessRunBody(HPointer captured, HPointer resume) {
         col->jobId = jobId;
 
         // Park and hold before starting the collector and the wait. The job owns the hold, so `counted` stays
-        // false once the wait is submitted: on a later exception the guard only takes the resume, and the job,
-        // which still completes, releases the hold. Until then nothing would complete the job, so an exception
-        // abandons it and hands its hold to the guard, which releases it once, after failing the Task (LIVE_003).
+        // false once the wait is submitted: on a later exception the guard fails the Task without releasing the
+        // hold, and the job, which still completes, releases it. Until then nothing would complete the job, so an
+        // exception abandons it and hands its hold to the guard, which releases it once, after failing the Task.
         token = s.parkResume(resume, HoldKind::Task, "ChildProcess.run");
         {
             ChildJob* j = childJobs().find(jobId);

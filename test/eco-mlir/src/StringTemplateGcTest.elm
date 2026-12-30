@@ -1,12 +1,12 @@
 module StringTemplateGcTest exposing (main)
 
-{-| A String template whose callback allocates on every call (plans/eco-span-04 P4): `String.map`,
-`String.filter`, `String.foldl` and `String.foldr` over a 100,000-unit String with non-ASCII and
-astral Chars, each callback building a list and a String, so minor collections run inside the
-loops. The cursor over the String is rebuilt after each call (BFOPS_039) and `map` / `filter`
-build their results in the unit scratch, outside the heap. Each result is compared with the same
-computation over the String's `List Char` (`String.toList` / `String.fromList`, no template).
-
+{-| `String.map`, `String.filter`, `String.foldl` and `String.foldr` compile to loops that hold a
+position in the String while they call the callback. If the callback allocates, a garbage collection
+can move the String, and a loop that kept its old position could read the wrong memory. The
+callbacks here build lists and Strings, over a String of 105,000 units with non-ASCII and astral
+Chars, to make minor collections run inside the loops. Each line checks that the result equals the
+same computation over the String's `List Char`, taken with `String.toList`, which in elm/core is
+itself a `String.foldr`.
 -}
 
 -- CHECK: map: True
@@ -15,18 +15,22 @@ computation over the String's `List Char` (`String.toList` / `String.fromList`, 
 -- CHECK: foldr: True
 
 
+{-| 21 units: ASCII, a non-ASCII Char and an astral Char.
+-}
 chunk : String
 chunk =
     String.repeat 4 "ab\u{00E9}d" ++ "xyz\u{1F600}"
 
 
+{-| The String under test, `chunk` 5,000 times over.
+-}
 big : String
 big =
     String.repeat 5000 chunk
 
 
-{-| 0, after allocating a 40-cell list and a String: enough to run minor collections inside
-every template's loop.
+{-| Returns 0 for a Char of one UTF-16 unit and 1 for an astral Char. It gets there through lists of
+40 elements and a String, so that the callbacks allocate.
 -}
 churn : Char -> Int
 churn c =

@@ -1,11 +1,16 @@
 //===- EcoToLLVMClosures.cpp - Closure operation lowering patterns --------===//
 //
-// An Elm function value is a heap Closure: an evaluator together with the
-// arguments applied to it so far. This file lowers the eco operations that
-// build, read, extend and call closures (`eco.allocate_closure`,
-// `eco.papCreate`, `eco.papCreateGroup`, `eco.project.closure`,
-// `eco.papExtend` and `eco.call` through a closure) to the LLVM dialect, and
-// creates the static functions and data that closures point at.
+// In native code an Elm function value is a heap Closure: an evaluator together
+// with the arguments applied to it so far. The runtime and the collector read closures
+// too, so generated code must give them exactly the object layout, the calling
+// conventions and the static descriptors that those expect. This file does
+// that: it lowers the eco operations that build, read, extend and call
+// closures (`eco.allocate_closure`, `eco.papCreate`, `eco.papCreateGroup`,
+// `eco.project.closure`, `eco.papExtend`, and `eco.call`, which also covers
+// calls of named functions) to the LLVM dialect, and creates the static
+// functions and data that closures point at. Two forms are lowered in
+// EcoToLLVMValueAgg.cpp instead: `eco.project.closure` on a closure environment
+// (`!eco.closure_env`), and `eco.make.closure`, whose descriptor is made here.
 //
 // A Closure has a packed word at +8 (`n_values`, `max_values`, `result_kind`
 // and the slot kinds of parameters 0 to 19, see `packClosureWord`), an
@@ -18,43 +23,53 @@
 // (see `closureKindsFor` for the args-array exception).
 //
 // `evaluator` holds the address of an evaluator descriptor (`EvaluatorDesc` in
-// Heap.hpp), a constant global `__eco_evaldesc_<generic entry>`, never a code
-// address. For `eco.allocate_closure` and `eco.make_closure` the descriptor's
-// `generic` entry is the named function itself, which is called with the
-// argument array as it is, as it is for an args-array target that is not in
-// `origFuncTypes`. Otherwise it is a closure wrapper, an internal
-// function `__closure_wrapper_typed_<target>` (suffixed `_ri`, `_rf` or `_rc`
-// when the result kind is Int, Float or Char). A wrapper takes a pointer to an
-// array of 64-bit argument slots in which a primitive is stored raw and
-// anything else as an HPointer (the typed-newargs convention), converts each
-// slot to the target's parameter type, and calls the target. It returns an
-// HPointer for a boxed result kind and the primitive itself otherwise. The
-// descriptor's `sat[N]` entries are saturated-call entries
-// (`__closure_sat_<target>_n<N>`): each takes the closure base and the last N
-// arguments directly, loads the other arguments from the closure, and calls the
-// target. One is made only for an (N, argument kinds, result kind) signature
-// that some call site in the module presents (`SatSiteSig`).
+// Heap.hpp), never a code address. For a closure made by
+// `eco.allocate_closure`, `eco.papCreate`, `eco.papCreateGroup` or
+// `eco.make.closure` the descriptor is a constant global
+// `__eco_evaldesc_<generic entry>`; C++ code may make others at run time, and
+// `eco.papExtend` keeps the descriptor of the closure it extends. The
+// descriptor's `generic` entry is a function that takes a pointer to an array
+// of 64-bit argument slots:
+// - For `eco.allocate_closure` and `eco.make.closure`, and for a target that
+//   already takes such an array (`usesArgsArrayConvention`), it is the named
+//   function itself.
+// - Otherwise it is a closure wrapper (`getOrCreateWrapper`), which converts
+//   each slot to the target's parameter type and calls the target. Its slots
+//   follow the typed convention: a primitive raw, anything else an HPointer.
+//   It returns an HPointer for a boxed result kind and the primitive itself
+//   otherwise.
 //
-// A call through a closure takes one of these shapes:
+// The descriptor's `sat[N]` entries are saturated-call entries
+// (`getOrCreateSatEntry`): each takes the closure base and the last N arguments
+// directly, loads the other arguments from the closure, and calls the target.
+// They are made for each N from 1 to 8 that a closure of the target can still
+// lack (`kMaxSatArgs`).
+//
+// Applying a closure takes one of two shapes:
 // - A saturated `eco.papExtend` with `_fast_evaluator` and `_capture_abi` loads
 //   the captures itself and calls the named function (`emitFastClosureCall`).
-// - Any other call stores its new arguments into a stack array, registers the
-//   boxed slots as a GC root range, describes the slot kinds with an eval
-//   layout global (`EvalParamLayout` in Heap.hpp), and calls the runtime:
-//   `eco_apply_closure_eval`, `eco_closure_call_saturated(_eval)` or
-//   `eco_pap_extend_l`.
-// - Where a site is eligible (`emitSatBegin`), a `__eco_sat_begin` marker is
-//   emitted before that array sequence, and on most paths a `__eco_sat_end`
-//   after it; the backend may expand a bracketed sequence into a guarded
-//   direct call to `sat[N]`, keeping the array sequence as the fallback.
+// - Any other application stores its new arguments into a stack array,
+//   registers the boxed slots as a GC root range, describes the slot kinds with
+//   an eval layout global (`EvalParamLayout` in Heap.hpp), and calls the
+//   runtime. The registration is needed because RS4GC, LLVM's
+//   RewriteStatepointsForGC pass, which lets the collector update the heap
+//   pointers a function holds, does not see pointers in that array.
+//   `eco_apply_closure_eval` and `eco_closure_call_saturated(_eval)` call the
+//   evaluator when there are enough arguments; `eco_pap_extend_l` only returns
+//   a new closure that holds the arguments as well.
+// Except for `eco_pap_extend_l`, the array sequence of the second shape is
+// bracketed, where the site is eligible (`emitSatBegin`), by a
+// `__eco_sat_begin` marker and a `__eco_sat_end` marker. The backend may expand
+// the bracket into a guarded direct call of `sat[N]`, keeping the array sequence
+// as the fallback.
 //
-// The patterns run on parallel Stage-2 workers, which must not create
-// symbols. Every wrapper, saturated-call entry, descriptor and eval layout they
-// refer to is made beforehand by `preMaterializeClosureArtifacts`, in the
+// The patterns run in Stage 2 of EcoToLLVM.cpp, which converts function bodies
+// and may do so on several threads at once, so they must not create symbols.
+// Every wrapper, saturated-call entry, descriptor and eval layout they refer to
+// is made beforehand by `preMaterializeClosureArtifacts`, in the
 // serial pre-pass, through the same functions that build the names the
 // patterns look up; the patterns assert that the descriptors and layouts
-// exist. Much of the file is that symbol-making machinery. (`eco.make_closure`
-// itself is lowered in EcoToLLVMValueAgg.cpp.)
+// exist. Much of the file is that symbol-making machinery.
 //
 //===----------------------------------------------------------------------===//
 
@@ -111,12 +126,12 @@ static bool wrapperWillBeTypedNewargs(const EcoRuntime &runtime,
 // GC root range helpers for args-array call sites
 //===----------------------------------------------------------------------===//
 
-// Emits code that zeroes the `numSlots` 64-bit slots of `argsArray` and
-// registers slot i as a GC root when `boxed[i]` is true, and returns the
-// root-range point saved before the registration. Pass that point to
-// `emitRestoreArgsRootRange` once the array is no longer needed.
-//
-// `boxed` must have `numSlots` entries; this is asserted.
+/// Emits code that zeroes the `numSlots` 64-bit slots of `argsArray` and
+/// registers slot i as a GC root when `boxed[i]` is true, and returns the
+/// root-range point saved before the registration. Pass that point to
+/// `emitRestoreArgsRootRange` once the array is no longer needed.
+///
+/// `boxed` must have `numSlots` entries; this is asserted.
 static Value emitPushArgsRootRange(
     ConversionPatternRewriter &rewriter, Location loc,
     const EcoRuntime &runtime,
@@ -125,8 +140,8 @@ static Value emitPushArgsRootRange(
     auto i8Ty = IntegerType::get(ctx, 8);
     auto i64Ty = IntegerType::get(ctx, 64);
 
-    // Zeroed first: a collection may scan the boxed slots before they are
-    // filled.
+    // Zeroed first, because the slots are registered before the caller fills
+    // them, and a collection in between would read them.
     auto zeroVal = LLVM::ConstantOp::create(rewriter, loc, i8Ty, 0);
     auto bytesLen = LLVM::ConstantOp::create(rewriter, loc, i64Ty, numSlots * 8);
     LLVM::MemsetOp::create(rewriter, loc, argsArray, zeroVal, bytesLen, /*isVolatile=*/false);
@@ -140,9 +155,9 @@ static Value emitPushArgsRootRange(
     return saved.getResult();
 }
 
-// Emits a call that restores the GC root-range stack to `savedRangeDepth`, a
-// point returned by `eco_gc_stack_range_point`, unregistering every range
-// pushed since.
+/// Emits a call that restores the GC root-range stack to `savedRangeDepth`, a
+/// restore point returned by `eco_gc_stack_range_point`, which unregisters
+/// every range pushed since.
 static void emitRestoreArgsRootRange(
     ConversionPatternRewriter &rewriter, Location loc,
     const EcoRuntime &runtime,
@@ -155,19 +170,19 @@ static void emitRestoreArgsRootRange(
 // eco.project.closure -> load capture from closure values array
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.project.closure`, which reads value slot `index` of a
- * closure.
- *
- * A boxed slot read as `ptr addrspace(1)` is loaded at that type. An unboxed
- * slot is loaded as i64 and bitcast to f64, truncated to a narrower integer,
- * or converted with `inttoptr` to the result type. A boxed slot whose result
- * type is not `ptr addrspace(1)` is returned as the raw i64.
- */
+/// The lowering of `eco.project.closure` on a heap closure, which reads value
+/// slot `index` of the closure. The form on a closure environment is lowered in
+/// EcoToLLVMValueAgg.cpp.
+///
+/// A boxed slot read as `ptr addrspace(1)` is loaded at that type. An unboxed
+/// slot is loaded as i64, which is the result for an Int; for any other result
+/// type it is then bitcast to f64, truncated to a narrower integer, or
+/// converted with `inttoptr`. A boxed slot whose result type is not
+/// `ptr addrspace(1)` is returned as the raw i64.
 struct ProjectClosureOpLowering : public OpConversionPattern<ProjectClosureOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     ProjectClosureOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime) :
         OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
@@ -239,15 +254,13 @@ struct ProjectClosureOpLowering : public OpConversionPattern<ProjectClosureOp> {
 // eco.allocate_closure -> call eco_alloc_closure
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.allocate_closure` to a call to `eco_alloc_closure`
- * with the descriptor of the bare function symbol (not of a wrapper) and the
- * arity. The call may collect.
- */
+/// The lowering of `eco.allocate_closure` to a call to `eco_alloc_closure`
+/// with the descriptor of the bare function symbol (not of a wrapper) and the
+/// arity. The call may collect.
 struct AllocateClosureOpLowering : public OpConversionPattern<AllocateClosureOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     AllocateClosureOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime) :
         OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
@@ -277,12 +290,12 @@ struct AllocateClosureOpLowering : public OpConversionPattern<AllocateClosureOp>
 // Closure wrappers, and eco.papCreate
 //===----------------------------------------------------------------------===//
 
-// Returns whether `func` has the shape of a function that already takes an
-// argument array: one pointer parameter, returning i64 or a pointer.
-//
-// The shape alone does not decide it, because a converted eco function can
-// have it too. Callers apply it only to functions absent from
-// `runtime.origFuncTypes`.
+/// Returns whether `func` has the shape of a function that already takes an
+/// argument array: one pointer parameter, returning i64 or a pointer.
+///
+/// The shape alone does not decide it, because a converted eco function can
+/// have it too. Callers apply it only to functions absent from
+/// `runtime.origFuncTypes`.
 static bool usesArgsArrayConvention(LLVM::LLVMFuncOp func) {
     auto funcType = func.getFunctionType();
     if (funcType.getNumParams() != 1) {
@@ -298,41 +311,48 @@ static bool usesArgsArrayConvention(LLVM::LLVMFuncOp func) {
     return isa<LLVM::LLVMPointerType>(retType);
 }
 
-// Returns the closure wrapper for the function `funcName` of `arity`
-// parameters and result kind `resultKind`, creating it if it does not exist,
-// and writes its name to `outName` when that is not null.
-//
-// The wrapper is an internal function of type `R (ptr)` that reads `arity`
-// 64-bit slots from the array its argument points to, converts slot i to the
-// type of the target's parameter i, and calls the target. Slot conventions:
-// - With `typedNewargs`, an Int, Float or Char slot holds the raw value (Char
-//   zero-extended) and any other slot an HPointer.
-// - Without it, every slot holds an HPointer, and an Int, Float or Char is
-//   read from offset 8 of the boxed object. Nothing in this file asks for
-//   this convention.
-//
-// `resultKind` (0 boxed, 1 Int, 2 Float, 3 Char) sets `R`. For a boxed
-// result `R` is `ptr` and a primitive returned by the target is boxed with
-// `eco_alloc_int`, `eco_alloc_float` or `eco_alloc_char`. Otherwise `R` is
-// i64, f64 or i32, and the target's own return type must already be that
-// type (asserted for Int and Float; a Char result is widened or narrowed to
-// i32). The name is `__closure_wrapper_typed_<funcName>` (without `_typed_`
-// when `typedNewargs` is false), with `_ri`, `_rf` or `_rc` appended for a
-// primitive result kind.
-//
-// The target's parameter types come from `runtime.origFuncTypes`, then from a
-// `func.func`, then from an `llvm.func`. When the target appears only in
-// `origFuncTypes`, an external declaration of it is created. A function with
-// no known signature is fatal if its name starts with `Elm_Kernel_`, and is
-// otherwise declared external with `arity` i64 parameters. A function absent
-// from `origFuncTypes` that already takes an argument array
-// (`usesArgsArrayConvention`) is returned as its own wrapper.
-//
-// When `runtime.topLog` is set the wrapper is logged to be built later
-// (`emitTopLevel`) and a null function is returned, as it is for a wrapper
-// already logged but not yet built; `outName` is set in both cases. The
-// function only creates operations, so it takes a plain `OpBuilder` and can
-// run in the pre-pass as well as from a pattern.
+/// Returns the closure wrapper for the function `funcName` of `arity`
+/// parameters and result kind `resultKind`, creating it if the module has none
+/// of its name, and writes its name to `outName` when that is not null.
+///
+/// The wrapper is an internal function of type `R (ptr)` that reads `arity`
+/// 64-bit slots from the array its argument points to, converts slot i to the
+/// type of the target's parameter i, and calls the target. Slot conventions:
+/// - With `typedNewargs`, an Int, Float or Char slot holds the raw value (Char
+///   zero-extended) and any other slot an HPointer.
+/// - Without it, every slot holds an HPointer, and an Int, Float or Char is
+///   read from offset 8 of the boxed object. Nothing in this file asks for
+///   this convention.
+///
+/// `resultKind` (0 boxed, 1 Int, 2 Float, 3 Char) sets `R`. For a boxed
+/// result `R` is `ptr`, and the target should return a boxed value. If it
+/// returns a primitive, the wrapper calls `eco_alloc_int`, `eco_alloc_float` or
+/// `eco_alloc_char`, which abort the program unless primitive boxes are
+/// permitted (BoxPolicy.hpp); but an i64 whose eco type is unknown is taken to
+/// be an HPointer. For the other kinds `R` is i64, f64 or i32, and the target's
+/// own return type must already be that type (asserted for Int and Float; a
+/// Char result is widened or narrowed to i32). The name is
+/// `__closure_wrapper_typed_<funcName>` (without `typed_` when `typedNewargs`
+/// is false), with `_ri`, `_rf` or `_rc` appended for a primitive result kind.
+/// The arity is not in the name, so a second request
+/// with another arity gets the first wrapper.
+///
+/// The target's parameter types come from `runtime.origFuncTypes`, then from a
+/// `func.func`, then from an `llvm.func`. When the target appears only in
+/// `origFuncTypes`, an external declaration of it is created. A function with
+/// no known signature is fatal if its name starts with `Elm_Kernel_`, and is
+/// otherwise declared external with `arity` i64 parameters. A function absent
+/// from `origFuncTypes` that already takes an argument array
+/// (`usesArgsArrayConvention`) is returned as its own wrapper.
+///
+/// When `runtime.topLog` is set the wrapper is logged to be built later
+/// (`emitTopLevel`) and a null function is returned, as it is for a wrapper
+/// already logged but not yet built; `outName` is set in both cases. The
+/// function only creates operations, so it takes a plain `OpBuilder` and can
+/// run in the pre-pass as well as from a pattern. A pattern may only look up a
+/// wrapper that exists. The logged job keeps a reference to `runtime`, which
+/// must stay valid until the job has run. `typeConverter` may be null, and the
+/// target's types are then used unconverted.
 static LLVM::LLVMFuncOp getOrCreateWrapper(OpBuilder &rewriter, ModuleOp module, StringRef funcName,
                                            int64_t arity, Location loc, const TypeConverter *typeConverter,
                                            const EcoRuntime &runtime,
@@ -392,8 +412,9 @@ static LLVM::LLVMFuncOp getOrCreateWrapper(OpBuilder &rewriter, ModuleOp module,
         }
     }
 
-    // Both the original eco types and the converted types are kept: only the
-    // original types tell a `!eco.value` parameter from an Int one.
+    // The converted types make up the signature the target is called with. The
+    // original eco types are kept as well, to choose how a slot is converted
+    // where they are known.
     SmallVector<Type> targetParamTypes;
     SmallVector<Type> origParamTypes;   // Empty when unknown.
     Type targetResultType = i64Ty;
@@ -441,7 +462,7 @@ static LLVM::LLVMFuncOp getOrCreateWrapper(OpBuilder &rewriter, ModuleOp module,
         }
         targetResultType = funcType.getReturnType();
     } else {
-        // CGEN_057: the compiler declares every kernel function it uses as a
+        // The compiler declares every kernel function it uses as a
         // `func.func`, so a kernel function with no signature is a compiler
         // bug.
         if (funcName.starts_with("Elm_Kernel_")) {
@@ -657,24 +678,23 @@ static LLVM::LLVMFuncOp getOrCreateWrapper(OpBuilder &rewriter, ModuleOp module,
         });
 }
 
-/**
- * The lowering of `eco.papCreate`, which makes a closure over `function` with
- * stage arity `arity` and `num_captured` arguments applied.
- *
- * The evaluator is the descriptor of `function`'s closure wrapper (see
- * `getOrCreateWrapper`) with the op's `_result_kind`, and the closure's kinds
- * cover all `arity` parameters (`closureKindsFor`). A closure with no captures, no
- * `self_capture_indices` and an arity of at most 20 is interned by
- * `eco_intern_closure0`, which keeps one object per descriptor and returns it
- * each time. Any other closure is allocated, inline when that is enabled and
- * the object is at most 4096 bytes, otherwise by `eco_alloc_closure_k`. Its packed word, captures, extension kind words and
- * any self-references (`self_capture_indices`, slots that hold the closure
- * itself) are then stored straight through the new pointer.
- */
+/// The lowering of `eco.papCreate`, which makes a closure over `function` with
+/// stage arity `arity` and `num_captured` arguments applied.
+///
+/// The evaluator is the descriptor of `function`'s closure wrapper (see
+/// `getOrCreateWrapper`) with the op's `_result_kind`, and the closure's kinds
+/// cover all `arity` parameters (`closureKindsFor`). A closure with no
+/// captures, no `self_capture_indices` and an arity of at most 20 is interned
+/// by `eco_intern_closure0`, which keeps one object per descriptor and returns
+/// it each time. Any other closure is allocated, inline when that is enabled
+/// and the object is at most 4096 bytes, otherwise by `eco_alloc_closure_k`.
+/// Its packed word, captures, extension kind words and any self-references
+/// (`self_capture_indices`, slots that hold the closure itself) are then stored
+/// into it.
 struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     PapCreateOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime) :
         OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
@@ -693,10 +713,10 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
 
         auto resolveFunc = runtime.getOrCreateResolveHPtr(rewriter);
 
-        // `function` takes the captures and then the remaining parameters as
-        // direct arguments. Anything that calls the wrapper through an
-        // argument array must store the arguments in the typed convention
-        // (REP_ABI_001).
+        // `function` normally takes the captures and then the remaining
+        // parameters as direct arguments, and its wrapper reads typed slots.
+        // The exception is a function that `getOrCreateWrapper` returns as its
+        // own wrapper: it takes an array of boxed slots (see `isTyped` below).
         auto module = op->getParentOfType<ModuleOp>();
         StringRef funcSymbol = op.getFunction();
         // One `_result_kind` sets both the wrapper's return type and the
@@ -711,11 +731,11 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
         // identifies the wrapper as well as the wrapper address would.
         Value funcPtr = emitEvalDescAddr(rewriter, loc, runtime, wrapperFunc);
 
-        // HEAP_033: a closure with nothing captured is never written after
-        // construction (`eco_pap_extend_l` copies), so one shared object per
-        // wrapper can stand for all of them. Its packed word depends only on
-        // the wrapper, so every site interning the same wrapper passes the
-        // same word.
+        // A closure with nothing captured is never written after construction
+        // (`eco_pap_extend_l` copies), so one shared object per wrapper can
+        // stand for all of them. The object keeps the packed word of the first
+        // site that makes it, so every site with this wrapper must pass the
+        // same word: the same arity, result kind and kinds.
         bool isTyped = wrapperWillBeTypedNewargs(runtime, funcSymbol);
         auto realCapturedOrig =
             op.getCaptured().take_front(static_cast<size_t>(numCaptured));
@@ -748,14 +768,15 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
         uint64_t cloByteSize = layout::ClosureBaseSize +
             static_cast<uint64_t>(arity + numExt) * layout::PtrSize;
         if (inlineAllocEnabled() && cloByteSize <= 4096) {
-            // HEAP_034. Only the header and the evaluator are written here;
-            // the packed word is stored below on both paths, and on the call
-            // path it replaces the one `eco_alloc_closure_k` wrote. The
-            // closure statistics kept inside `eco_alloc_closure_k` do not
-            // count this allocation.
+            // Only the header and the evaluator are written here; the packed
+            // word is stored below on both paths, and on the call path it
+            // replaces the one `eco_alloc_closure_k` wrote. Every word the
+            // collector reads must be stored before the next call that can
+            // collect. The closure statistics kept inside
+            // `eco_alloc_closure_k` do not count this allocation.
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagClosure, 0, static_cast<uint64_t>(arity + numExt));
-            closureHPtr = emitInlineAllocWithHeader(
+            closureHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, cloByteSize, header);
             // The evaluator is the address of static data, not a heap
             // pointer, so it is stored plainly, with no slot barrier.
@@ -778,8 +799,9 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
 
         // No safepoint lies between the allocation and the stores below,
         // which are plain stores and gc-leaf barrier calls, so the object
-        // cannot have moved and is stored to through the allocation result
-        // without a resolve (HEAP_031).
+        // cannot move before they are done. They go through the allocation
+        // result when `inlineDerefExtEnabled`, and otherwise through its
+        // address, resolved once here.
         Value closurePtr;
         Type papGepTy;
         if (inlineDerefExtEnabled()) {
@@ -793,8 +815,7 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
 
         auto f64Ty = Float64Type::get(ctx);
 
-        // The whole packed word (HEAP_078) is one constant, written in one
-        // store.
+        // The whole packed word is one constant, written in one store.
         uint64_t packedValue = packClosureWord(
             static_cast<uint32_t>(numCaptured), static_cast<uint32_t>(arity),
             closureResultKind, pk.hdrBits);
@@ -806,9 +827,10 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
         auto packedPtr = LLVM::GEPOp::create(rewriter, loc, papGepTy, i8Ty, closurePtr, ValueRange{offset8});
         LLVM::StoreOp::create(rewriter, loc, packedConst, packedPtr);
 
-        // A Char is zero-extended, a Float stored as its bits, an Int as it
-        // is, and a pointer through `closureStoreValueToI64`. The slot kinds
-        // in the packed word tell the collector which slots are raw.
+        // A Char is zero-extended, a Float stored as its bits, an Int as it is,
+        // and a pointer through `closureStoreValueToI64`. The slot kinds, in
+        // the packed word and the extension kind words, tell the collector
+        // which slots are raw.
         for (size_t i = 0; i < captured.size(); ++i) {
             int64_t valueOffset = layout::ClosureValuesOffset + i * layout::PtrSize;
             auto offsetConst = LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(valueOffset));
@@ -825,6 +847,15 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
             }
             LLVM::StoreOp::create(rewriter, loc, capturedValue, valuePtr);
         }
+
+        // Every word of an object on the object stack is written, because the
+        // stack's scan recognises new objects by it (ObjectStack.cpp).
+        if (op->hasAttr("eco.on_stack"))
+            for (int64_t i = captured.size(); i < arity; ++i) {
+                auto off = LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(layout::ClosureValuesOffset + i * layout::PtrSize));
+                auto slot = LLVM::GEPOp::create(rewriter, loc, papGepTy, i8Ty, closurePtr, ValueRange{off});
+                LLVM::StoreOp::create(rewriter, loc, LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(0)), slot);
+            }
 
         emitClosureExtStores(rewriter, loc, closurePtr, papGepTy, arity, pk.ext);
 
@@ -851,22 +882,22 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
 // eco.papCreateGroup -> one eco_alloc_closure_group_l call
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.papCreateGroup`, which makes several closures at once,
- * to one call to `eco_alloc_closure_group_l`.
- *
- * Each sibling's evaluator is the descriptor of the typed-newargs wrapper of
- * its `fast_evaluators` entry, and its kinds come from that function's
- * signature (`deriveAllParamKinds`), padded with boxed to its arity. The
- * per-sibling data, the captures in one flat array, and `cross_edges` (flat
- * i64 triples, passed on as they are) go to the runtime in stack arrays. The
- * runtime writes every closure, including the kinds, and returns the closures
- * in a stack array that becomes the op's results.
- */
+/// The lowering of `eco.papCreateGroup`, which makes several closures at once,
+/// to one call to `eco_alloc_closure_group_l`.
+///
+/// Each sibling's evaluator is the descriptor of the closure wrapper of its
+/// `fast_evaluators` entry, and its kinds come from that function's signature
+/// (`deriveAllParamKinds`), padded with boxed to its arity. The per-sibling
+/// data, the captures in one flat array, and `cross_edges` go to the runtime in
+/// stack arrays. `cross_edges` is a flat list of i64 triples (producer,
+/// consumer, slot), each saying that the producer sibling's closure goes into
+/// that value slot of the consumer's. The runtime writes every closure,
+/// including the kinds, and returns the closures in a stack array that becomes
+/// the op's results.
 struct PapCreateGroupOpLowering : public OpConversionPattern<PapCreateGroupOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     PapCreateGroupOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx,
                              const EcoRuntime &runtime)
         : OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
@@ -925,6 +956,9 @@ struct PapCreateGroupOpLowering : public OpConversionPattern<PapCreateGroupOp> {
         auto numSiblingsPlus1Const = LLVM::ConstantOp::create(rewriter, loc, i64Ty,
             rewriter.getI64IntegerAttr(numSiblings + 1));
 
+        // These arrays, and the others made below, are allocated at the op and
+        // not in the function's entry block, so an op in a loop may take new
+        // stack space on each iteration.
         Value evaluatorsArr = LLVM::AllocaOp::create(rewriter,
             loc, ptrTy, ptrTy, numSiblingsConst);
         Value aritiesArr = LLVM::AllocaOp::create(rewriter,
@@ -1150,8 +1184,8 @@ struct PapCreateGroupOpLowering : public OpConversionPattern<PapCreateGroupOp> {
             auto slotPtr = LLVM::GEPOp::create(rewriter, loc, ptrTy, i64Ty,
                 outClosuresArr, ValueRange{idxConst});
             Value loadedI64 = LLVM::LoadOp::create(rewriter, loc, i64Ty, slotPtr);
-            // REP_LLVM_002: decoded through the slot barrier, not a bare
-            // `inttoptr`.
+            // Decoded through the slot barrier, not a bare `inttoptr`, which
+            // could leave a heap pointer as an integer RS4GC does not track.
             Value asHPtr = argsSlotLoadI64ToValue(rewriter, loc, loadedI64);
             results.push_back(asHPtr);
         }
@@ -1165,20 +1199,21 @@ struct PapCreateGroupOpLowering : public OpConversionPattern<PapCreateGroupOp> {
 // Direct call when the captures' types are known
 //===----------------------------------------------------------------------===//
 
-// Emits a call of `fastEvaluator` with the closure's captures followed by
-// `newArgs`, and returns its result, of type `resultType`.
-//
-// Capture i is loaded from value slot i at the type `captureAbiTypes[i]`
-// gives (i64 when the entry is not a type): a pointer type is loaded as that
-// pointer, f64 as its bits, anything else as i64. The call is indirect,
-// through the function's address, with a type built from these arguments,
-// because that type may differ from the callee's converted signature, which
-// a direct call would have to match. The backend's `runCapInlinePrepass` may
-// inline a call whose type matches the callee's; any other stays indirect.
-//
-// When `ECO_LSS_DISPATCH_SITE_COUNTERS` is set (read once per process), a
-// call to `eco_dispatch_stats_fast` with the closure's evaluator is emitted
-// first.
+/// Emits a call of `fastEvaluator` with the closure's captures followed by
+/// `newArgs`, and returns its result, of type `resultType`.
+///
+/// There is one capture per entry of `captureAbiTypes`. Capture i is loaded
+/// from value slot i as entry i says: an LLVM pointer type is loaded as that
+/// pointer, f64 as its bits, and anything else, `!eco.value` and i32 included,
+/// as i64. The call is indirect, through the function's address, with a type
+/// built from these arguments, because that type may differ from the callee's
+/// converted signature, which a direct call would have to match. The backend's
+/// `runCapInlinePrepass` may inline a call whose type matches the callee's; any
+/// other stays indirect.
+///
+/// When `ECO_LSS_DISPATCH_SITE_COUNTERS` is set (read once per process), a
+/// call to `eco_dispatch_stats_fast` with the closure's evaluator is emitted
+/// first.
 static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location loc, const EcoRuntime &runtime,
                                  Value closureI64, ValueRange newArgs, SymbolRefAttr fastEvaluator,
                                  ArrayAttr captureAbiTypes, Type resultType) {
@@ -1222,11 +1257,16 @@ static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location l
         auto offsetConst = LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(valueOffset));
         auto valuePtr = LLVM::GEPOp::create(rewriter, loc, fcGepTy, i8Ty, closurePtr, ValueRange{offsetConst});
 
+        // Each capture gets the type that the evaluator's parameter has. A call
+        // of another type is one that EcoSymbolGraph cannot read, and it keeps
+        // the evaluator out of the capacity-hoisting plan for all its callers.
         auto typeAttr = mlir::dyn_cast<TypeAttr>(captureAbiTypes[i]);
         Type captureType = typeAttr ? typeAttr.getValue() : i64Ty;
+        if (isa<eco::ValueType>(captureType))
+            captureType = getHPtrLLVMType(*ctx);
 
-        // Pointers are loaded at their pointer type so RS4GC tracks them
-        // (see ProjectClosureOpLowering).
+        // A pointer is loaded as it is, so that RS4GC tracks the value (see
+        // ProjectClosureOpLowering).
         Value captureVal;
         if (isa<LLVM::LLVMPointerType>(captureType)) {
             captureVal = LLVM::LoadOp::create(rewriter, loc, captureType, valuePtr);
@@ -1235,6 +1275,10 @@ static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location l
             Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
             captureVal = LLVM::BitcastOp::create(rewriter, loc, f64Ty, loadedValue);
             paramTypes.push_back(f64Ty);
+        } else if (eco::isEcoCharType(captureType)) {
+            Value loadedValue = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
+            captureVal = LLVM::TruncOp::create(rewriter, loc, captureType, loadedValue);
+            paramTypes.push_back(captureType);
         } else {
             captureVal = LLVM::LoadOp::create(rewriter, loc, i64Ty, valuePtr);
             paramTypes.push_back(i64Ty);
@@ -1264,9 +1308,9 @@ static Value emitFastClosureCall(ConversionPatternRewriter &rewriter, Location l
 // Slot kinds
 //===----------------------------------------------------------------------===//
 
-// Returns the slot kind (ParamKind) of a value of type `ty`: 1 (Int) for i64,
-// 2 (Float) for f64, 3 (Char) for i32, and 0 (boxed) for anything else,
-// including other integer widths.
+/// Returns the slot kind (ParamKind) of a value of type `ty`: 1 (Int) for i64,
+/// 2 (Float) for f64, 3 (Char) for i32, and 0 (boxed) for anything else,
+/// including other integer widths.
 static uint8_t mlirTypeToParamKind(Type ty) {
     if (ty.isInteger(64)) return 1;  // PK_Int
     if (ty.isF64()) return 2;        // PK_Float
@@ -1274,15 +1318,14 @@ static uint8_t mlirTypeToParamKind(Type ty) {
     return 0;                        // PK_Boxed
 }
 
-// Returns the slot kind of each of the first `arity` parameters of
-// `funcSymbol` (fewer when the function has fewer parameters), by
-// `mlirTypeToParamKind`.
-//
-// The signature is looked up in the same order as `getOrCreateWrapper` does
-// (`origFuncTypes`, `func.func`, `llvm.func`), so that the kinds a closure
-// records agree with how its wrapper reads the slots. A function with no
-// signature is a fatal error, rather than a silent all-boxed answer that the
-// wrapper would contradict.
+/// Returns the slot kind of each of the first `arity` parameters of
+/// `funcSymbol` (fewer when the function has fewer parameters), by
+/// `mlirTypeToParamKind`.
+///
+/// The signature is looked up in the same order as `getOrCreateWrapper` does
+/// (`origFuncTypes`, `func.func`, `llvm.func`), so that the kinds a closure
+/// records agree with how its wrapper reads the slots. It is a fatal error if
+/// none of the three has `funcSymbol`.
 static SmallVector<uint8_t> deriveAllParamKinds(const EcoRuntime &runtime,
                                                 StringRef funcSymbol,
                                                 int64_t arity) {
@@ -1317,10 +1360,10 @@ static SmallVector<uint8_t> deriveAllParamKinds(const EcoRuntime &runtime,
     return kinds;
 }
 
-// Returns the `arity` slot kinds a closure over `funcSymbol` records (HEAP_078,
-// CGEN_049). When `isTyped` (the wrapper reads typed slots), they are the
-// target's parameter kinds; otherwise they are the kinds of `captureTypes` by
-// `slotKindOf`. Either list is padded with boxed to `arity`.
+/// Returns the `arity` slot kinds a closure over `funcSymbol` records. When
+/// `isTyped` (the wrapper reads typed slots), they are the target's parameter
+/// kinds; otherwise they are the kinds of `captureTypes` by `slotKindOf`.
+/// Either list is padded with boxed to `arity`.
 static SmallVector<uint8_t> closureKindsFor(const EcoRuntime &runtime,
                                             StringRef funcSymbol, int64_t arity,
                                             bool isTyped, TypeRange captureTypes) {
@@ -1334,10 +1377,11 @@ static SmallVector<uint8_t> closureKindsFor(const EcoRuntime &runtime,
     return kinds;
 }
 
-// Emits stores of the extension kind words `ext`, zero words included
-// (HEAP_077), into the closure at `closurePtr`, starting at value slot
-// `valueSlots`, so that they are its last words. `gepTy` is the type of the
-// slot addresses computed from `closurePtr`.
+/// Emits stores of the extension kind words `ext` into the closure at
+/// `closurePtr`, starting at value slot `valueSlots`, so that they are its last
+/// words. `gepTy` is the type of the slot addresses computed from `closurePtr`.
+///
+/// Zero words are stored too, since by default an inline allocation does not zero its payload.
 static void emitClosureExtStores(ConversionPatternRewriter &rewriter, Location loc,
                                  Value closurePtr, Type gepTy, int64_t valueSlots,
                                  ArrayRef<uint64_t> ext) {
@@ -1359,64 +1403,26 @@ static void emitClosureExtStores(ConversionPatternRewriter &rewriter, Location l
 // Evaluator descriptors and saturated-call entries
 //===----------------------------------------------------------------------===//
 
-/**
- * The signature a call site presents to a saturated-call entry: the number
- * of new arguments `n`, their slot kinds `kc` (2 bits each, argument 0 in the
- * lowest bits), and the result kind `rc`.
- *
- * The backend guards a call of `sat[n]` on a closure with stage arity P by
- * checking, in the closure's packed word, that P minus `n_values` is `n`,
- * that P is at most `SAT_MAX_ARITY`, that the result kind is `rc` and that
- * the kinds of the last `n` parameters are `kc`, and then that the entry is
- * not null. So `sat[n]` of a target can only be reached from a site whose
- * `kc` equals the target's kinds for its last `n` parameters and whose `rc`
- * equals its result kind, and an entry is needed only for such a signature.
- * If the set of recorded signatures and the sites disagree, a missing entry is
- * null and its guard fails, so the site takes the array path; a spare entry is
- * unused.
- */
-struct SatSiteSig {
-    unsigned n;
-    uint64_t kc;
-    uint8_t rc;
-    // Returns whether all three fields are equal.
-    bool operator==(const SatSiteSig &o) const {
-        return n == o.n && kc == o.kc && rc == o.rc;
-    }
-};
-// Every distinct signature the module's closure call sites present, without
-// duplicates. Filled by `preMaterializeClosureArtifacts`, which clears it
-// first, and only read afterwards, including by parallel Stage-2 workers.
-static llvm::SmallVector<SatSiteSig, 16> g_satSigs;
-// For each target named by an `eco.papCreate` or `eco.papCreateGroup` (by its
-// `fast_evaluators` entry), the smallest number of captures any of them
-// gives it. A closure's `n_values` starts there and `eco.papExtend` only
-// adds to it, so no call can reach `sat[N]` for an N above the stage arity
-// minus this. Filled and read only by the pre-pass.
-static llvm::StringMap<unsigned> g_minCaptured;
-
-// Returns whether `g_satSigs` holds the signature (`n`, `kc`, `rc`). The
-// search is linear.
-static bool satSigPresent(unsigned n, uint64_t kc, uint8_t rc) {
-    for (const SatSiteSig &s : g_satSigs)
-        if (s.n == n && s.kc == kc && s.rc == rc)
-            return true;
-    return false;
+/// Returns whether `symbol` is the code of a lambda, which the compiler names after
+/// the function it is written in. Such a function's name could itself contain the
+/// word; that costs only entries.
+static bool isLambdaSymbol(StringRef symbol) {
+    return symbol.contains("_lambda_");
 }
 
-// Counts of the (descriptor, N) pairs `getOrCreateEvalDesc` considered for a
-// saturated-call entry: all of them, those it made, and those it rejected,
-// because N is above the reachable bound, because no site has the
-// signature, or because the target's shape is unsupported. Updated with
-// relaxed atomics, and printed only by `ecoDumpPapHistogram`.
+/// Counts of the (descriptor, N) pairs `getOrCreateEvalDesc` considered for a
+/// saturated-call entry: all of them, those it made, and those it rejected,
+/// because N is above the reachable bound or because the entry could not be
+/// made. Updated with relaxed
+/// atomics, and printed only by `ecoDumpPapHistogram`.
 namespace satFilter {
-static std::atomic<uint64_t> considered{0}, byArity{0}, bySignature{0},
-    byShape{0}, generated{0};
+static std::atomic<uint64_t> considered{0}, byArity{0}, byShape{0},
+    generated{0};
 }
 
-// Returns whether saturated-call entries and their call-site markers are
-// made. True unless `ECO_SAT_FAST` is exactly `0`; read once and kept for
-// the life of the process.
+/// Returns whether saturated-call entries and their call-site markers are
+/// made. True unless `ECO_SAT_FAST` is exactly `0`; read once and kept for
+/// the life of the process.
 static bool satFastEnabled() {
     static const bool on = [] {
         const char *e = ::getenv("ECO_SAT_FAST");
@@ -1425,33 +1431,31 @@ static bool satFastEnabled() {
     return on;
 }
 
-// Counters of what this file emitted, kept when `ECO_PAP_HISTO` is set and
-// printed by `ecoDumpPapHistogram`. They change nothing that is emitted.
-// Only `descN`, `satEntriesN` and `satDiamondN` are incremented anywhere;
-// the other counters and the per-arity rows stay zero.
+/// Counters of what this file emitted, kept when `ECO_PAP_HISTO` is set and
+/// printed by `ecoDumpPapHistogram`. They change nothing that is emitted.
+/// Only `descN`, `satEntriesN` and `satDiamondN` are incremented anywhere;
+/// the other counters and the per-arity rows stay zero.
 namespace papHisto {
 static std::atomic<uint64_t> fastN{0}, inlineN{0}, segunknownN{0}, genericN{0},
     papextendN{0}, satDiamondN{0}, satEntriesN{0}, descN{0};
 static std::atomic<uint64_t> arityInline[9] = {};
 static std::atomic<uint64_t> arityUnknown[9] = {};
 static std::atomic<uint64_t> arityGeneric[9] = {};
-// Returns whether `ECO_PAP_HISTO` is set, to any value; read once and kept
-// for the life of the process.
+/// Returns whether `ECO_PAP_HISTO` is set, to any value; read once and kept
+/// for the life of the process.
 static bool enabled() {
     static const bool on = (::getenv("ECO_PAP_HISTO") != nullptr);
     return on;
 }
-// Adds one to `bucket[n]`, with every `n` from 8 up counted in `bucket[8]`,
-// when the counters are enabled. Nothing calls it.
+/// Adds one to `bucket[n]`, with every `n` from 8 up counted in `bucket[8]`,
+/// when the counters are enabled. Nothing calls it.
 static void bump(std::atomic<uint64_t> *bucket, unsigned n) {
     if (!enabled()) return;
     bucket[n <= 8 ? n : 8].fetch_add(1, std::memory_order_relaxed);
 }
 }  // namespace papHisto
 
-// Prints the `papHisto` and `satFilter` counters and the recorded call-site
-// signatures to standard error, when `ECO_PAP_HISTO` is set. This function
-// has external linkage, but no file in the runtime declares or calls it.
+/// Prints the `papHisto` and `satFilter` counters to standard error, when `ECO_PAP_HISTO` is set. Nothing calls it.
 void ecoDumpPapHistogram() {
     if (!papHisto::enabled()) return;
     llvm::errs() << "[pap-histo] fast=" << papHisto::fastN
@@ -1475,23 +1479,18 @@ void ecoDumpPapHistogram() {
     llvm::errs() << "[sat-filter] considered=" << satFilter::considered
                  << " generated=" << satFilter::generated
                  << " rejected: arity=" << satFilter::byArity
-                 << " signature=" << satFilter::bySignature
                  << " shape=" << satFilter::byShape << "\n";
-    llvm::errs() << "[pap-histo] satSigs(n,kc,rc) =";
-    for (const SatSiteSig &s : g_satSigs)
-        llvm::errs() << " (" << s.n << "," << s.kc << "," << (unsigned)s.rc << ")";
-    llvm::errs() << "\n";
 }
 
-// Appends to `out` the name of the evaluator descriptor whose generic entry is
-// `wrapperName`: `__eco_evaldesc_<wrapperName>`.
+/// Appends to `out` the name of the evaluator descriptor whose generic entry is
+/// `wrapperName`: `__eco_evaldesc_<wrapperName>`.
 static void evalDescName(StringRef wrapperName, llvm::SmallVectorImpl<char> &out) {
     ("__eco_evaldesc_" + wrapperName).toVector(out);
 }
 
-// Appends to `out` the name of the saturated-call entry of `targetName` for
-// `n` new arguments: `__closure_sat_<targetName>_n<n>`, with `_ri`, `_rf` or
-// `_rc` appended for a `resultKind` of Int, Float or Char.
+/// Appends to `out` the name of the saturated-call entry of `targetName` for
+/// `n` new arguments: `__closure_sat_<targetName>_n<n>`, with `_ri`, `_rf` or
+/// `_rc` appended for a `resultKind` of Int, Float or Char.
 static void satEntryName(StringRef targetName, unsigned n, uint8_t resultKind,
                          llvm::SmallVectorImpl<char> &out) {
     const char *k = "";
@@ -1504,9 +1503,9 @@ static void satEntryName(StringRef targetName, unsigned n, uint8_t resultKind,
     (kClosureSatEntryPrefix + targetName + "_n" + llvm::Twine(n) + k).toVector(out);
 }
 
-// Returns the LLVM type a converted function uses for a value of slot kind
-// `kind` (REP_ABI_001): i64, f64 or i32 for Int, Float or Char, and
-// `ptr addrspace(1)` for anything else.
+/// Returns the LLVM type a converted function uses for a value of slot kind
+/// `kind`: i64, f64 or i32 for Int, Float or Char, and `ptr addrspace(1)` for
+/// anything else.
 static Type paramKindToLLVMType(MLIRContext *ctx, uint8_t kind) {
     switch (kind) {
         case 1: return IntegerType::get(ctx, 64);
@@ -1516,24 +1515,24 @@ static Type paramKindToLLVMType(MLIRContext *ctx, uint8_t kind) {
     }
 }
 
-// Makes the saturated-call entry of `targetSymbol` for `n` new arguments
-// (unless the symbol cache already holds one of its name), writes its name to
-// `outName`, and returns whether the entry exists.
-//
-// The entry is an internal function taking a resolved closure base (`ptr`)
-// and the target's last `n` parameters. It loads the first C = `stageArity` -
-// `n` arguments from the closure's value slots at the target's parameter
-// types and calls the target with all of them. A call site knows its own `n`
-// but not C, so it cannot call the target directly; the entry's type depends
-// only on the new arguments and the result.
-//
-// No entry is made, and false is returned, when the target is not a defined
-// non-variadic function with exactly `stageArity` parameters, when `n` is 0
-// or above `stageArity`, when `stageArity` is above 16, when the target does
-// not return the type `paramKindToLLVMType(resultKind)`, or when one of the
-// first C parameters is not a pointer, f64, i32 or i64. `kindsBitmap` is not
-// used to build the entry. With `runtime.topLog` set, the entry's body is
-// logged to be built later; the entry is not added to the symbol cache.
+/// Makes the saturated-call entry of `targetSymbol` for `n` new arguments
+/// (unless the symbol cache already holds one of its name), writes its name to
+/// `outName`, and returns whether the entry exists.
+///
+/// The entry is an internal function taking a resolved closure base (`ptr`)
+/// and the target's last `n` parameters. It loads the first C = `stageArity` -
+/// `n` arguments from the closure's value slots at the target's parameter
+/// types and calls the target with all of them. A call site knows its own `n`
+/// but not C, so it cannot call the target directly; the entry's type depends
+/// only on the new arguments and the result.
+///
+/// No entry is made, and false is returned, when the target is not a defined
+/// non-variadic function with exactly `stageArity` parameters, when `n` is 0
+/// or above `stageArity`, when `stageArity` is above 16, when the target does
+/// not return the type `paramKindToLLVMType(resultKind)`, or when one of the
+/// first C parameters is not a pointer, f64, i32 or i64. `kindsBitmap` is not
+/// used to build the entry. With `runtime.topLog` set, the entry's body is
+/// logged to be built later; the entry is not added to the symbol cache.
 static bool getOrCreateSatEntry(OpBuilder &builder, ModuleOp module,
                                 const EcoRuntime &runtime, StringRef targetSymbol,
                                 unsigned n, int64_t stageArity,
@@ -1547,7 +1546,7 @@ static bool getOrCreateSatEntry(OpBuilder &builder, ModuleOp module,
         return true;
 
     auto target = runtime.lookupSymbol<LLVM::LLVMFuncOp>(targetSymbol);
-    if (!target || target.isExternal())
+    if (!target || !runtime.hasBody(target))
         return false;
     auto targetTy = target.getFunctionType();
     if (targetTy.isVarArg())
@@ -1635,7 +1634,8 @@ static bool getOrCreateSatEntry(OpBuilder &builder, ModuleOp module,
             LLVM::ReturnOp::create(builder, loc, call.getResult());
 
     };
-    // Not cached: nothing looks an entry up by name except the check above.
+    // Not cached: in this file only the check above looks an entry up in the
+    // symbol cache.
     emitTopLevel<LLVM::LLVMFuncOp>(
         runtime, nameStr, /*cache=*/false,
         [=, buildBody = std::move(buildBody)]() mutable -> Operation * {
@@ -1650,21 +1650,21 @@ static bool getOrCreateSatEntry(OpBuilder &builder, ModuleOp module,
     return true;
 }
 
-// Makes, unless it exists or is pending, the evaluator descriptor whose
-// generic entry is `wrapperSym`, and writes its name to `outName`.
-//
-// The descriptor is a constant internal global matching `EvaluatorDesc`:
-// `generic` = `wrapperSym`, `kinds` = `kindsBitmap`, `result_kind`, and
-// `stage_arity` = `stageArity`. It has `stageArity` + 1 `sat` entries when
-// `stageArity` is at most `SAT_MAX_ARITY`, and none otherwise. `sat[N]` is
-// the saturated-call entry of `targetSymbol` for N when entries are enabled
-// (`satFastEnabled`), `targetSymbol` is not empty, `stageArity` is at most
-// 16, N is not above the reachable bound (`g_minCaptured`), some call site
-// presents the matching signature (`SatSiteSig`), and the entry can be made
-// (`getOrCreateSatEntry`); every other `sat[N]` is null.
-//
-// It creates module-level symbols, so it must be called only from the
-// serial pre-pass, after `g_satSigs` and `g_minCaptured` are filled.
+/// Makes, unless it exists or is pending, the evaluator descriptor whose
+/// generic entry is `wrapperSym`, and writes its name to `outName`.
+///
+/// The descriptor is a constant internal global matching `EvaluatorDesc`:
+/// `generic` = `wrapperSym`, `kinds` = `kindsBitmap`, `result_kind`, and
+/// `stage_arity` = `stageArity`. It has `stageArity` + 1 `sat` entries when
+/// `stageArity` is at most `SAT_MAX_ARITY`, and none otherwise. `sat[N]` is
+/// the saturated-call entry of `targetSymbol` for N when entries are enabled
+/// (`satFastEnabled`), `targetSymbol` is not empty, `stageArity` is at most
+/// 16, N is neither above `kMaxSatArgs` nor above the reachable bound, the stage
+/// arity less what a lambda always holds (`EcoRuntime::minCaptured`), and the
+/// entry can be made (`getOrCreateSatEntry`); every other `sat[N]` is null.
+///
+/// It creates module-level symbols, so it must be called only from the
+/// serial pre-pass, after `EcoRuntime::minCaptured` is filled.
 static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
                                 const EcoRuntime &runtime,
                                 StringRef wrapperSym, StringRef targetSymbol,
@@ -1695,16 +1695,23 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
     SmallVector<llvm::SmallString<64>> satNameStorage(satCount);
     // `getOrCreateSatEntry` refuses a stage arity above 16; testing it first
     // also keeps the kind shifts below within one word.
-    if (satFastEnabled() && !targetSymbol.empty() && satCount > 0 &&
-        stageArity <= 16) {
-        // A target no `eco.papCreate` names has a bound of the full arity.
+    const bool mayHaveEntries = satFastEnabled() && !targetSymbol.empty() &&
+                                satCount > 0 && stageArity <= 16;
+    if (mayHaveEntries && runtime.part) {
+        // The target may be in another part.
+        runtime.part->descriptors.push_back(
+            {name.str(), wrapperSym.str(), targetSymbol.str(), stageArity,
+             kindsBitmap, resultKind});
+    } else if (mayHaveEntries) {
+        // A target absent from `EcoRuntime::minCaptured`, as any global is, has a bound of the full arity.
         unsigned minC0 = 0;
-        if (auto it = g_minCaptured.find(targetSymbol); it != g_minCaptured.end())
+        if (auto it = runtime.minCaptured.find(targetSymbol);
+            it != runtime.minCaptured.end())
             minC0 = it->second;
-        const unsigned maxReachableN =
-            static_cast<unsigned>(stageArity) > minC0
-                ? static_cast<unsigned>(stageArity) - minC0
-                : 0;
+        const unsigned maxReachableN = std::min(
+            kMaxSatArgs, static_cast<unsigned>(stageArity) > minC0
+                             ? static_cast<unsigned>(stageArity) - minC0
+                             : 0);
 
         for (unsigned n = 1; n < satCount; ++n) {
             satFilter::considered.fetch_add(1, std::memory_order_relaxed);
@@ -1715,15 +1722,6 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
             // Never true here, given the test above.
             if (stageArity > 16) {
                 satFilter::byShape.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            // The kinds of the target's last n parameters (see SatSiteSig).
-            const unsigned shift = 2u * (static_cast<unsigned>(stageArity) - n);
-            const uint64_t mask =
-                n >= 32 ? ~uint64_t{0} : ((uint64_t{1} << (2 * n)) - 1);
-            const uint64_t requiredKc = (kindsBitmap >> shift) & mask;
-            if (!satSigPresent(n, requiredKc, resultKind)) {
-                satFilter::bySignature.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             if (getOrCreateSatEntry(builder, module, runtime, targetSymbol, n,
@@ -1765,9 +1763,9 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
                                                       ArrayRef<int64_t>{idx});
         };
         put(1, i64Ty, static_cast<int64_t>(kindsBitmap));
-        put(2, i8Ty, 0);                                       // _pad_sa
+        put(2, i8Ty, 0);                                       // Padding.
         put(3, i8Ty, static_cast<int64_t>(resultKind & 0x3));
-        put(4, u16Ty, static_cast<int64_t>(stageArity));       // stage_arity:u16 @+18
+        put(4, u16Ty, static_cast<int64_t>(stageArity));       // `stage_arity`
         put(5, i32Ty, 0);
         Value nullPtr = LLVM::ZeroOp::create(builder, loc, ptrTy);
         for (unsigned i = 0; i < satCount; ++i) {
@@ -1794,24 +1792,24 @@ static void getOrCreateEvalDesc(OpBuilder &builder, ModuleOp module,
         papHisto::descN.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Returns the context of `b`.
+/// Returns the context of `b`.
 static inline MLIRContext *ctx0(OpBuilder &b) { return b.getContext(); }
 
-// Emits a `__eco_sat_begin` marker for a call of the closure `closureHPtr`
-// with `newArgs`, to be placed before the call's argument-array sequence, and
-// returns its token, or a null value when the site is not eligible. The
-// sequence is closed with `emitSatEnd`. The backend's `expandSatMarkers` may
-// turn the bracket into a guarded direct call of `sat[N]` (see `SatSiteSig`)
-// with the bracketed sequence as the fallback.
-//
-// `kinds` are the slot kinds of the N new arguments as the site knows them
-// statically, and `resultKind` and `resultType` the result's. The site is
-// eligible when entries are enabled, N is 1 to 8, `kinds` has N entries, the
-// result type is `paramKindToLLVMType(resultKind)`, each new argument already
-// has the type `paramKindToLLVMType` gives its kind, the pre-pass recorded
-// the signature, and inline dereferencing is enabled. The marker takes the
-// resolved closure base, N, the packed kinds, the result kind, the offset of
-// `sat[N]` in a descriptor, and the new arguments.
+/// Emits a `__eco_sat_begin` marker for a call of the closure `closureHPtr`
+/// with `newArgs`, to be placed before the call's argument-array sequence, and
+/// returns its token, or a null value when the site is not eligible. The
+/// sequence is closed with `emitSatEnd`. The backend's `expandSatMarkers` may
+/// turn the bracket into a guarded direct call of `sat[N]` (see `kMaxSatArgs`)
+/// with the bracketed sequence as the fallback.
+///
+/// `kinds` are the slot kinds of the N new arguments as the site knows them
+/// statically, and `resultKind` and `resultType` the result's. The site is
+/// eligible when entries are enabled, N is 1 to `kMaxSatArgs`, `kinds` has N
+/// entries, the result type is `paramKindToLLVMType(resultKind)`, each new argument
+/// already has the type `paramKindToLLVMType` gives its kind, and inline
+/// dereferencing is enabled. The marker takes the
+/// resolved closure base, N, the packed kinds, the result kind, the offset of
+/// `sat[N]` in a descriptor, and the new arguments.
 static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
                           const EcoRuntime &runtime, Value closureHPtr,
                           ValueRange newArgs, ArrayRef<uint8_t> kinds,
@@ -1819,7 +1817,7 @@ static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
     if (!satFastEnabled())
         return Value();
     const size_t n = newArgs.size();
-    if (n == 0 || n > 8 || kinds.size() != n)
+    if (n == 0 || n > kMaxSatArgs || kinds.size() != n)
         return Value();
     if (!resultType || isa<LLVM::LLVMVoidType>(resultType))
         return Value();
@@ -1838,20 +1836,6 @@ static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
         if (newArgs[i].getType() != want)
             return Value();
         kc |= (static_cast<uint64_t>(kinds[i]) & 0x3) << (2 * i);
-    }
-    // No entry exists for a signature the pre-pass did not record, so a
-    // marker would only add a guard that always fails. The pre-pass computes
-    // the same signature from the same site, so a miss means the two
-    // disagree; the first 25 are reported when `ECO_PAP_HISTO` is set.
-    if (!satSigPresent(static_cast<unsigned>(n), kc, resultKind & 0x3)) {
-        if (papHisto::enabled()) {
-            static std::atomic<unsigned> shown{0};
-            if (shown.fetch_add(1, std::memory_order_relaxed) < 25)
-                llvm::errs() << "[sat-miss] site sig (n=" << n << ",kc=" << kc
-                             << ",rc=" << unsigned(resultKind & 3)
-                             << ") not recorded by the pre-pass\n";
-        }
-        return Value();
     }
 
     // A closure is never an embedded constant (see ProjectClosureOpLowering).
@@ -1880,11 +1864,11 @@ static Value emitSatBegin(ConversionPatternRewriter &rewriter, Location loc,
     return call.getResult();
 }
 
-// Emits the `__eco_sat_end` marker that closes the bracket opened by the
-// `emitSatBegin` that returned `tok`, or nothing when `tok` is null.
-// `slowResult` is the result of the bracketed sequence; when the backend
-// expands the bracket, the later uses of `slowResult` take the merged result
-// instead.
+/// Emits the `__eco_sat_end` marker that closes the bracket opened by the
+/// `emitSatBegin` that returned `tok`, or nothing when `tok` is null.
+/// `slowResult` is the result of the bracketed sequence; when the backend
+/// expands the bracket, the later uses of `slowResult` take the merged result
+/// instead.
 static void emitSatEnd(ConversionPatternRewriter &rewriter, Location loc,
                        const EcoRuntime &runtime, Value tok, Value slowResult) {
     if (!tok)
@@ -1893,15 +1877,17 @@ static void emitSatEnd(ConversionPatternRewriter &rewriter, Location loc,
     LLVM::CallOp::create(rewriter, loc, marker, ValueRange{tok, slowResult});
 }
 
-// Makes, unless it exists or is pending, the evaluator descriptor whose
-// generic entry is the function `funcSymbol` itself, and writes its name,
-// `__eco_evaldesc_<funcSymbol>`, to `outName`.
-//
-// This is the descriptor for `eco.allocate_closure` and `eco.make_closure`,
-// which name a function that is called through an argument array as it is,
-// with no wrapper. It is laid out as `getOrCreateEvalDesc` lays out its
-// descriptors, with the same number of `sat` entries, all null. It must be
-// called only from the serial pre-pass.
+/// Makes, unless it exists or is pending, the evaluator descriptor whose
+/// generic entry is the function `funcSymbol` itself, and writes its name,
+/// `__eco_evaldesc_<funcSymbol>`, to `outName`.
+///
+/// This is the descriptor for `eco.allocate_closure` and `eco.make.closure`,
+/// which name a function that is called through an argument array as it is,
+/// with no wrapper. It is laid out as `getOrCreateEvalDesc` lays out its
+/// descriptors, with the same number of `sat` entries, all null. The arity is
+/// not in the name, so a second request for `funcSymbol` with another arity
+/// leaves the first descriptor. It must be called only from the serial
+/// pre-pass.
 static void getOrCreateEvalDescForFunc(OpBuilder &builder, ModuleOp module,
                                        const EcoRuntime &runtime,
                                        StringRef funcSymbol, int64_t arity,
@@ -1942,9 +1928,9 @@ static void getOrCreateEvalDescForFunc(OpBuilder &builder, ModuleOp module,
                                                       ArrayRef<int64_t>{idx});
         };
         put(1, i64Ty, static_cast<int64_t>(kindsBitmap));
-        put(2, i8Ty, 0);                                       // _pad_sa
+        put(2, i8Ty, 0);                                       // Padding.
         put(3, i8Ty, static_cast<int64_t>(resultKind & 0x3));
-        put(4, u16Ty, static_cast<int64_t>(arity));            // stage_arity:u16 @+18
+        put(4, u16Ty, static_cast<int64_t>(arity));            // `stage_arity`
         put(5, i32Ty, 0);
         Value nullPtr = LLVM::ZeroOp::create(builder, loc, ptrTy);
         for (unsigned i = 0; i < satCount; ++i)
@@ -1966,9 +1952,9 @@ static void getOrCreateEvalDescForFunc(OpBuilder &builder, ModuleOp module,
         papHisto::descN.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Emits and returns the address of the descriptor made by
-// `getOrCreateEvalDescForFunc` for `funcSymbol`, which must already be in the
-// symbol cache; this is asserted.
+/// Emits and returns the address of the descriptor made by
+/// `getOrCreateEvalDescForFunc` for `funcSymbol`, which must already be in the
+/// symbol cache; this is asserted.
 static Value emitEvalDescAddrForFunc(OpBuilder &b, Location loc,
                                      const EcoRuntime &runtime,
                                      StringRef funcSymbol) {
@@ -1976,16 +1962,15 @@ static Value emitEvalDescAddrForFunc(OpBuilder &b, Location loc,
     llvm::SmallString<96> nameBuf;
     evalDescName(funcSymbol, nameBuf);
     // The symbol cache, not `module.lookupSymbol`: asserts are on except in
-    // release builds, and this runs for every closure site on the parallel
-    // workers, where a module scan would be slow.
+    // release builds, and a module scan for every closure site would be slow.
     assert(runtime.lookupSymbol<LLVM::GlobalOp>(StringRef(nameBuf)) &&
            "bare-function EvaluatorDesc not pre-materialized");
     return LLVM::AddressOfOp::create(b, loc, ptrTy, StringRef(nameBuf));
 }
 
-// Emits and returns the address of the evaluator descriptor of `wrapper`,
-// which is what a closure's `evaluator` holds. The descriptor must already
-// be in the symbol cache; this is asserted. `wrapper` must not be null.
+/// Emits and returns the address of the evaluator descriptor of `wrapper`,
+/// which is what a closure's `evaluator` holds. The descriptor must already
+/// be in the symbol cache; this is asserted. `wrapper` must not be null.
 static Value emitEvalDescAddr(OpBuilder &b, Location loc,
                               const EcoRuntime &runtime,
                               LLVM::LLVMFuncOp wrapper) {
@@ -1998,11 +1983,11 @@ static Value emitEvalDescAddr(OpBuilder &b, Location loc,
     return LLVM::AddressOfOp::create(b, loc, ptrTy, StringRef(nameBuf));
 }
 
-// Returns whether `getOrCreateWrapper` with `typedNewargs` makes a typed
-// wrapper for `funcSymbol`, rather than returning the function itself because
-// it already takes an argument array. The latter is true of a function absent
-// from `origFuncTypes` whose shape `usesArgsArrayConvention` accepts; its
-// slots are boxed, and a closure over it must record them so.
+/// Returns whether `getOrCreateWrapper` with `typedNewargs` makes a typed
+/// wrapper for `funcSymbol`, rather than returning the function itself because
+/// it already takes an argument array. The latter is true of a function absent
+/// from `origFuncTypes` whose shape `usesArgsArrayConvention` accepts; its
+/// slots are boxed, and a closure over it must record them so.
 static bool wrapperWillBeTypedNewargs(const EcoRuntime &runtime,
                                        StringRef funcSymbol) {
     // The same test as in getOrCreateWrapper.
@@ -2014,11 +1999,11 @@ static bool wrapperWillBeTypedNewargs(const EcoRuntime &runtime,
     return true;
 }
 
-// Appends to `out` the name of the eval layout for `kinds` and `resultKind`:
-// `__eco_eval_layout_r<resultKind>_<k0>_..._<n>` for n <= 64 kinds, and
-// `__eco_eval_layout_r<resultKind>_h<hash>_<n>` above, where the hash is the
-// 64-bit FNV-1a of the kinds in hexadecimal. Two kind lists of more than 64
-// entries with the same length and hash get the same name.
+/// Appends to `out` the name of the eval layout for `kinds` and `resultKind`:
+/// `__eco_eval_layout_r<resultKind>_<k0>_..._<n>` for n <= 64 kinds, and
+/// `__eco_eval_layout_r<resultKind>_h<hash>_<n>` above, where the hash is the
+/// 64-bit FNV-1a of the kinds in hexadecimal. Two kind lists of more than 64
+/// entries with the same length and hash get the same name.
 static void evalLayoutName(ArrayRef<uint8_t> kinds, uint8_t resultKind,
                            llvm::SmallVectorImpl<char> &out) {
     llvm::raw_svector_ostream os(out);
@@ -2035,13 +2020,13 @@ static void evalLayoutName(ArrayRef<uint8_t> kinds, uint8_t resultKind,
     os << unsigned(kinds.size());
 }
 
-// Makes, unless one of its name was already made, the eval layout for `kinds`
-// and `resultKind`: a private constant global matching `EvalParamLayout`
-// (`{ i16 num_params, i8 result_kind, i8 pad, [n x i8] kinds }`), named by
-// `evalLayoutName`. The name is recorded in `runtime.evalLayoutNames`.
-//
-// It must be called only before `runtime` is frozen, which is asserted:
-// nothing guards `evalLayoutNames` against the parallel workers.
+/// Makes, unless one of its name was already made, the eval layout for `kinds`
+/// and `resultKind`: a private constant global matching `EvalParamLayout`
+/// (`{ i16 num_params, i8 result_kind, i8 pad, [n x i8] kinds }`), named by
+/// `evalLayoutName`. The name is recorded in `runtime.evalLayoutNames`.
+///
+/// It must be called only before `runtime` is frozen, which is asserted:
+/// nothing guards `evalLayoutNames` against patterns on several threads.
 static void ensureEvalLayoutGlobal(OpBuilder &builder, Location loc,
                                    const EcoRuntime &runtime,
                                    ArrayRef<uint8_t> kinds, uint8_t resultKind) {
@@ -2099,9 +2084,9 @@ static void ensureEvalLayoutGlobal(OpBuilder &builder, Location loc,
         });
 }
 
-// Emits and returns the address of the eval layout for `kinds` and
-// `resultKind`. Despite the name, it makes nothing: the layout must already
-// have been made by `ensureEvalLayoutGlobal`, which is asserted.
+/// Emits and returns the address of the eval layout for `kinds` and
+/// `resultKind`. Despite the name, it makes nothing: the layout must already
+/// have been made by `ensureEvalLayoutGlobal`, which is asserted.
 static Value getOrCreateEvalLayout(ConversionPatternRewriter &rewriter, Location loc,
                                    const EcoRuntime &runtime, ArrayRef<uint8_t> kinds,
                                    uint8_t resultKind = 0) {
@@ -2109,8 +2094,8 @@ static Value getOrCreateEvalLayout(ConversionPatternRewriter &rewriter, Location
     auto ptrTy = LLVM::LLVMPointerType::get(ctx);
     llvm::SmallString<48> nameBuf;
     evalLayoutName(kinds, resultKind, nameBuf);
-    // Without assertions a missing layout is still caught, later, by the
-    // verifier, which rejects an `llvm.mlir.addressof` of an unknown symbol.
+    // Without this assertion a missing layout would leave an
+    // `llvm.mlir.addressof` of a symbol that does not exist.
     assert(runtime.evalLayoutNames.contains(StringRef(nameBuf)) &&
            "eval-layout not pre-materialized (plan §13.1)");
     return LLVM::AddressOfOp::create(rewriter, loc, ptrTy, StringRef(nameBuf));
@@ -2120,17 +2105,20 @@ static Value getOrCreateEvalLayout(ConversionPatternRewriter &rewriter, Location
 // Calls through the runtime
 //===----------------------------------------------------------------------===//
 
-// Emits a call of `eco_apply_closure_eval` that applies the closure
-// `closureHPtr` to the `numArgsI32` typed slots at `typedArgsArray`, described
-// by the eval layout `layoutPtr`, and returns the result, of type
-// `resultLLVMType`.
-//
-// The runtime writes the result into a stack slot in the form `desiredKind`
-// asks for (0 boxed, 1 Int, 2 Float, 3 Char), boxing or unboxing what the
-// evaluator returned as needed; the slot is then loaded. The slot is
-// allocated in the entry block of the function containing `safeOp` (at the
-// current point when `safeOp` is null or not inside an `llvm.func`), and is
-// zeroed before the call.
+/// Emits a call of `eco_apply_closure_eval` that applies the closure
+/// `closureHPtr` to the `numArgsI32` typed slots at `typedArgsArray`, described
+/// by the eval layout `layoutPtr`, and returns the result, of type
+/// `resultLLVMType`.
+///
+/// The runtime writes the result into a stack slot in the form `desiredKind`
+/// asks for (0 boxed, 1 Int, 2 Float, 3 Char), and the slot is then loaded.
+/// `desiredKind` must be 0 when the application's result is a closure, and
+/// should otherwise be the result kind of the last closure called. A boxed
+/// result wanted as a primitive aborts the program. So does a primitive wanted
+/// boxed, unless primitive boxes are permitted (BoxPolicy.hpp). The slot is
+/// allocated in the entry block of the function containing `safeOp` (at the
+/// current point when `safeOp` is null or not inside an `llvm.func`), and is
+/// zeroed before the call.
 static Value emitClosureEvalCall(ConversionPatternRewriter &rewriter,
                                  Location loc,
                                  const EcoRuntime &runtime,
@@ -2185,27 +2173,28 @@ static Value emitClosureEvalCall(ConversionPatternRewriter &rewriter,
     return result;
 }
 
-//===----------------------------------------------------------------------===//
-// Emits a call that applies the closure `closureI64`, known to be saturated by
-// `newArgs`, to `newArgs`, and returns the result as `resultType`.
-//
-// The new arguments go into a stack array in the typed convention (a
-// primitive raw, a pointer through `closureStoreValueToI64`) with the boxed
-// slots registered as GC roots for the call. Their kinds come from
-// `origNewArgTypes`, the arguments' eco types, where given, and from their
-// converted types otherwise. The eval layout passed is `layoutPtr` if given;
-// otherwise the layout of those kinds with the result kind of `safeOp`'s
-// `_result_kind` (boxed if absent), or a null pointer when there are no new
-// arguments.
-//
-// When the result is an Int, Float or Char (by `origResultType`, or by
-// `resultType` if that is null), `eco_closure_call_saturated_eval` writes it
-// unboxed into a stack slot. Otherwise `eco_closure_call_saturated` returns
-// it. Both forms are bracketed by saturated-call markers (`emitSatBegin` /
-// `emitSatEnd`) when the new arguments' eco types are known.
-//
-// `safeOp` is the operation being lowered. It must not be null, and the
-// stack arrays are allocated in the entry block of its `llvm.func`.
+/// Emits a call that applies the closure `closureI64`, known to be saturated by
+/// `newArgs`, to `newArgs`, and returns the result as `resultType`.
+///
+/// The new arguments go into a stack array in the typed convention (a
+/// primitive raw, a pointer through `closureStoreValueToI64`) with the boxed
+/// slots registered as GC roots for the call. Their kinds come from
+/// `origNewArgTypes`, the arguments' eco types, where given, and from their
+/// converted types otherwise. The eval layout passed is `layoutPtr` if given;
+/// otherwise the layout of those kinds with the result kind of `safeOp`'s
+/// `_result_kind` (boxed if absent), or a null pointer when there are no new
+/// arguments.
+///
+/// When the result type (`origResultType`, or `resultType` if that is null) is
+/// i64, f64 or a narrower integer, which is taken to be a Char,
+/// `eco_closure_call_saturated_eval` writes the result unboxed into a stack
+/// slot. Otherwise `eco_closure_call_saturated` returns it. Both forms
+/// are bracketed by saturated-call markers when the new arguments' eco types
+/// are known and `emitSatBegin` finds the site eligible.
+///
+/// `safeOp` is the operation being lowered. It must not be null, although that
+/// is its default, and the stack arrays are allocated in the entry block of its
+/// `llvm.func`.
 static Value emitInlineClosureCall(ConversionPatternRewriter &rewriter, Location loc, const EcoRuntime &runtime,
                                    Value closureI64, ValueRange newArgs, Type resultType,
                                    ArrayRef<Type> origNewArgTypes = {},
@@ -2270,8 +2259,8 @@ static Value emitInlineClosureCall(ConversionPatternRewriter &rewriter, Location
         LLVM::StoreOp::create(rewriter, loc, arg, argDstPtr);
     }
 
-    // The layout lets the runtime convert a slot whose kind differs from the
-    // kind the closure records for that parameter.
+    // The layout gives the kind each new argument is held in, which should be
+    // the kind the closure records for that parameter.
     auto numNewArgsI32 = LLVM::ConstantOp::create(rewriter, loc, i32Ty, static_cast<int64_t>(numNewArgs));
 
     Value layoutArg;
@@ -2303,8 +2292,8 @@ static Value emitInlineClosureCall(ConversionPatternRewriter &rewriter, Location
         layoutArg = LLVM::ZeroOp::create(rewriter, loc, ptrTy).getResult();
     }
 
-    // A primitive result goes through the `_eval` entry, which delivers it
-    // unboxed, rather than being boxed by the runtime and unboxed again here.
+    // A primitive result must go through the `_eval` entry, which delivers it
+    // raw. The other entry is only for a boxed result.
     auto charTy = eco::getEcoCharType(ctx);
     uint8_t desiredKind = 0;
     Type slotTy = ptrTy;
@@ -2350,10 +2339,9 @@ static Value emitInlineClosureCall(ConversionPatternRewriter &rewriter, Location
         emitRestoreArgsRootRange(rewriter, loc, runtime, savedRange);
 
         Value result = LLVM::LoadOp::create(rewriter, loc, slotTy, resultSlot);
-        // Closes the bracket for a primitive result too: the backend's `$sat` diamond takes its fast
-        // entry's return type from this value and checks the closure's result kind against the begin
-        // marker's. Without the end the begin was dropped and the call stayed generic
-        // (cpp-review-bugs.md "Primitive-result closure calls emit an unmatched __eco_sat_begin").
+        // The bracket must be closed for a primitive result too: the backend
+        // drops a begin marker that has no end, and takes the direct call's
+        // return type from this value.
         emitSatEnd(rewriter, loc, runtime, satTok, result);
         // Only a Char narrower than i32 is adapted; any other mismatch
         // between `slotTy` and `resultType` is returned as `slotTy`.
@@ -2390,39 +2378,38 @@ static Value emitInlineClosureCall(ConversionPatternRewriter &rewriter, Location
 // eco.papExtend -> extend closure or call if saturated
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.papExtend`, which applies a closure to `newargs`.
- *
- * Without `remaining_arity` whether the call saturates the closure is decided
- * at run time (`lowerSegmentationUnknown`, `lowerGenericApply`). With it, a
- * call whose `newargs` count equals `remaining_arity` is saturated: it calls
- * `_fast_evaluator` directly when the op has that and `_capture_abi`
- * (`emitFastClosureCall`), and otherwise goes through the runtime
- * (`emitInlineClosureCall`). Any other count is a partial application, which
- * `eco_pap_extend_l` turns into a new closure.
- *
- * When `ECO_GENCALL_COUNTERS` is set (read once per process), each op without
- * `remaining_arity` is preceded by a call to `eco_gencall_stats` with its
- * `_gencall_reason`, or 15 when it has none.
- */
+/// The lowering of `eco.papExtend`, which applies a closure to `newargs`.
+///
+/// Without `remaining_arity` whether the call saturates the closure is decided
+/// at run time (`lowerSegmentationUnknown`, `lowerGenericApply`). With it, a
+/// call whose `newargs` count equals `remaining_arity` is saturated: it calls
+/// `_fast_evaluator` when the op has that and `_capture_abi`
+/// (`emitFastClosureCall`), and otherwise goes through the runtime
+/// (`emitInlineClosureCall`). Any other count is lowered as a partial
+/// application, which `eco_pap_extend_l` turns into a new closure; it aborts the
+/// program if there are more arguments than the closure still needs.
+///
+/// When `ECO_GENCALL_COUNTERS` is set (read once per process), each op without
+/// `remaining_arity` is preceded by a call to `eco_gencall_stats` with its
+/// `_gencall_reason`, or 15 when it has none.
 struct PapExtendOpLowering : public OpConversionPattern<PapExtendOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     PapExtendOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime) :
         OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
-    // Replaces `op`, whose `_call_kind` is `segmentation_unknown`, with a call
-    // of `eco_apply_closure_eval` that applies `closureI64` to `newargs`
-    // whatever the closure's remaining arity, and returns success.
-    //
-    // The new arguments go into a stack array in the typed convention, with
-    // their boxed slots registered as GC roots for the call, and are
-    // described by the eval layout of their kinds with the op's
-    // `_result_kind`. The result is delivered in the kind of the op's
-    // converted result type. The sequence is bracketed by saturated-call
-    // markers where eligible (`emitSatBegin`). It emits the same code as
-    // `lowerGenericApply`.
+    /// Replaces `op`, whose `_call_kind` is `segmentation_unknown`, with a call
+    /// of `eco_apply_closure_eval` that applies `closureI64` to `newargs`
+    /// whatever the closure's remaining arity, and returns success.
+    ///
+    /// The new arguments go into a stack array in the typed convention, with
+    /// their boxed slots registered as GC roots for the call, and are
+    /// described by the eval layout of their kinds with the op's
+    /// `_result_kind`. The kind of the op's converted result type is the
+    /// `desiredKind` of `emitClosureEvalCall`. The sequence is
+    /// bracketed by saturated-call markers where eligible (`emitSatBegin`). It
+    /// emits the same code as `lowerGenericApply`.
     LogicalResult lowerSegmentationUnknown(PapExtendOp op, OpAdaptor adaptor,
                                            ConversionPatternRewriter &rewriter,
                                            Location loc, Value closureI64,
@@ -2525,11 +2512,11 @@ struct PapExtendOpLowering : public OpConversionPattern<PapExtendOp> {
         return success();
     }
 
-    // Replaces `op`, which has no `remaining_arity`, with a call of
-    // `eco_apply_closure_eval` (CGEN_058), which applies `closureI64` to
-    // `newargs` whether that leaves the closure short of, at, or past its
-    // arity, and returns success. The arguments, layout, result and markers
-    // are as `lowerSegmentationUnknown` describes.
+    /// Replaces `op`, which has no `remaining_arity`, with a call of
+    /// `eco_apply_closure_eval`, which applies `closureI64` to `newargs`
+    /// whether that leaves the closure short of, at, or past its arity, and
+    /// returns success. The arguments, layout, result and markers are as
+    /// `lowerSegmentationUnknown` describes.
     LogicalResult lowerGenericApply(PapExtendOp op, OpAdaptor adaptor,
                                     ConversionPatternRewriter &rewriter,
                                     Location loc, Value closureI64,
@@ -2680,12 +2667,8 @@ struct PapExtendOpLowering : public OpConversionPattern<PapExtendOp> {
             if (fastEval && captureAbi) {
                 result = emitFastClosureCall(rewriter, loc, runtime, closureI64, newargs, fastEval, captureAbi, convertedResultTy);
             } else {
-                // The layout is built by `emitInlineClosureCall` from the new arguments' own types: the
-                // runtime (eco_closure_call_saturated_eval / spliceArgsForSaturatedCall) reads kinds
-                // [0, num_newargs) as the NEW arguments' kinds and takes the captures' kinds from the
-                // closure. `_capture_abi` without `_fast_evaluator` used to pass
-                // [capture kinds..., 0 x new args] here, so a raw Int new argument was read with a
-                // capture's (boxed) kind (cpp-review-bugs.md, fixed 2026-10-30).
+                // The eval layout must describe the new arguments alone: the runtime reads
+                // its first kinds as theirs, and takes the captures' kinds from the closure.
                 result = emitInlineClosureCall(rewriter, loc, runtime, closureI64, newargs, convertedResultTy,
                                                origNewArgTypes, origResultType, op, /*layoutPtr=*/Value());
             }
@@ -2728,7 +2711,7 @@ struct PapExtendOpLowering : public OpConversionPattern<PapExtendOp> {
                 auto slotPtr = LLVM::GEPOp::create(rewriter, loc, ptrTy, i64Ty, argsArray, ValueRange{idxConst});
                 Value arg = newargs[i];
                 if (isHPtrLLVMType(arg.getType())) {
-                    // REP_LLVM_002: through the slot barrier.
+                    // Through the slot barrier, not a bare `ptrtoint`.
                     arg = argsSlotStoreValueToI64(rewriter, loc, arg);
                 } else if (arg.getType() != i64Ty && isa<LLVM::LLVMPointerType>(arg.getType())) {
                     // A `ptr` in address space 0 is not a heap pointer, and
@@ -2766,22 +2749,20 @@ struct PapExtendOpLowering : public OpConversionPattern<PapExtendOp> {
 // eco.call -> func.call, or a call through a closure
 //===----------------------------------------------------------------------===//
 
-/**
- * The lowering of `eco.call`.
- *
- * A call with a callee becomes a `func.call`. When the callee returns more
- * than one value it is an sret function (`SretFuncOpLowering`): the call
- * passes a stack slot, allocated in the caller's entry block, as a first
- * argument, and the results are loaded from it right after the call. A call
- * with no callee calls the closure that is its first operand, and must
- * saturate it: `remaining_arity` must be present and equal the number of
- * other operands, or the pattern fails with an error. It goes through
- * `emitInlineClosureCall`.
- */
+/// The lowering of `eco.call`.
+///
+/// A call with a callee becomes a `func.call`. When the callee returns more
+/// than one value it is an sret function (`SretFuncOpLowering`): the call
+/// passes a stack slot, allocated in the caller's entry block, as a first
+/// argument, and the results are loaded from it right after the call. A call
+/// with no callee calls the closure that is its first operand, and must
+/// saturate it: `remaining_arity` must be present and equal the number of
+/// other operands, or the pattern fails with an error. It goes through
+/// `emitInlineClosureCall`.
 struct CallOpLowering : public OpConversionPattern<CallOp> {
-    const EcoRuntime &runtime; // Must outlive the pattern.
+    const EcoRuntime &runtime; ///< Must outlive the pattern.
 
-    // Creates the pattern, which keeps a reference to `runtime`.
+    /// Creates the pattern, which keeps references to `typeConverter` and `runtime`. Both must outlive it.
     CallOpLowering(EcoTypeConverter &typeConverter, MLIRContext *ctx, const EcoRuntime &runtime) :
         OpConversionPattern(typeConverter, ctx), runtime(runtime) {}
 
@@ -2802,7 +2783,7 @@ struct CallOpLowering : public OpConversionPattern<CallOp> {
                 // one slot. It is ordinary memory that RS4GC does not track,
                 // which is sound only because it holds heap pointers just
                 // between the callee's stores before returning and the loads
-                // here, with no safepoint between (CGEN_067).
+                // here, with no safepoint between.
                 auto *ctx = rewriter.getContext();
                 auto structTy = LLVM::LLVMStructType::getLiteral(ctx, resultTypes);
                 auto ptrTy = LLVM::LLVMPointerType::get(ctx);
@@ -2865,10 +2846,9 @@ struct CallOpLowering : public OpConversionPattern<CallOp> {
     }
 };
 
-// Makes the eval layouts a closure call site `op` with new arguments
-// `origNewargs` may refer to: the layout of their kinds with `resultKind`, and
-// the same kinds with result kind 0. More is made than a site uses; an
-// unreferenced layout is a private global that LLVM can discard.
+/// Makes the eval layouts a closure call site `op` with new arguments
+/// `origNewargs` may refer to: the layout of their kinds with `resultKind`, and
+/// the same kinds with result kind 0. A site may use only one of them.
 static void preMaterializeApplyLayouts(OpBuilder &builder,
                                        const EcoRuntime &runtime, Operation *op,
                                        ValueRange origNewargs, uint8_t resultKind) {
@@ -2905,95 +2885,62 @@ mlir::Value eco::detail::emitEvalDescAddrForFuncSymbol(
     return emitEvalDescAddrForFunc(b, loc, runtime, funcSymbol);
 }
 
+void eco::detail::remakeEvalDescs(
+    OpBuilder &builder, const EcoRuntime &runtime,
+    llvm::ArrayRef<const eco::PartProducts::Descriptor *> descriptors) {
+    for (const eco::PartProducts::Descriptor *d : descriptors) {
+        auto old = runtime.lookupSymbol<LLVM::GlobalOp>(d->name);
+        assert(old && "remakeEvalDescs: no such descriptor");
+        Location loc = old.getLoc();
+        runtime.symCache.erase(old.getSymNameAttr());
+        old.erase();
+        llvm::SmallString<96> name;
+        getOrCreateEvalDesc(builder, runtime.module, runtime, d->generic,
+                            d->target, d->arity, d->kinds, d->resultKind, loc,
+                            name);
+    }
+}
+
 void eco::detail::preMaterializeClosureArtifacts(
     OpBuilder &builder, const EcoRuntime &runtime,
     const TypeConverter *typeConverter,
     llvm::ArrayRef<PreMatDemand> demand) {
-    // Two walks over the closure operations in `demand`, whose operands still
-    // have their eco types here. The first records every call site's
-    // signature (`g_satSigs`) and every target's smallest capture count
-    // (`g_minCaptured`), which the descriptors made by the second walk need
-    // complete. The second calls the same creators the patterns call, so that
-    // in Stage 2 every lookup the patterns make finds its symbol.
+    // Two walks over the closure operations in `demand`, whose operands still have their eco types here. The first
+    // records the smallest capture count of each lambda that is the target of an `eco.papCreate` or
+    // `eco.papCreateGroup` (`EcoRuntime::minCaptured`), which the descriptors made by the second walk need complete. The
+    // second makes the wrappers, descriptors and eval layouts that the patterns refer to in Stage 2, under names built by
+    // the same functions.
     ModuleOp module = runtime.module;
 
-    g_satSigs.clear();
-    g_minCaptured.clear();
+    runtime.minCaptured.clear();
     {
-        // The signature must be computed as `emitSatBegin` computes it. A
-        // mismatch is safe either way (see SatSiteSig) but wasted.
-        unsigned seenPe = 0, seenCall = 0;
-        unsigned nHist[20] = {};
-        auto note = [&](ValueRange newargs, Type resultTy) {
-            size_t n = newargs.size();
-            nHist[n < 20 ? n : 19]++;
-            if (n == 0 || n > 8) return;
-            uint64_t kc = 0;
-            for (size_t i = 0; i < n; ++i)
-                kc |= (static_cast<uint64_t>(
-                           mlirTypeToParamKind(newargs[i].getType())) &
-                       0x3)
-                      << (2 * i);
-            uint8_t rc = resultTy ? mlirTypeToParamKind(resultTy) : 0;
-            SatSiteSig sig{static_cast<unsigned>(n), kc,
-                           static_cast<uint8_t>(rc & 0x3)};
-            if (!llvm::is_contained(g_satSigs, sig))
-                g_satSigs.push_back(sig);
-        };
         auto noteCaptures = [&](StringRef sym, unsigned captured) {
-            auto it = g_minCaptured.find(sym);
-            if (it == g_minCaptured.end())
-                g_minCaptured[sym] = captured;
-            else if (captured < it->second)
-                it->second = captured;
-        };
-
-        auto noteSite = [&](Operation *op) {
-            if (auto pe = dyn_cast<PapExtendOp>(op)) {
-                ++seenPe;
-                note(pe.getNewargs(),
-                     typeConverter->convertType(pe.getResult().getType()));
-            } else if (auto call = dyn_cast<CallOp>(op)) {
-                if (call.getCallee()) return;
-                ++seenCall;
-                auto operands = call.getOperands();
-                if (operands.empty()) return;
-                Type rty = call.getNumResults() > 0
-                               ? typeConverter->convertType(
-                                     call.getResult(0).getType())
-                               : Type();
-                note(operands.drop_front(1), rty);
-            } else if (auto pc = dyn_cast<PapCreateOp>(op)) {
-                noteCaptures(pc.getFunction(),
-                             static_cast<unsigned>(pc.getNumCaptured()));
-            } else if (auto pg = dyn_cast<PapCreateGroupOp>(op)) {
-                auto fes = pg.getFastEvaluators();
-                auto ncs = pg.getNumCaptured();
-                for (unsigned i = 0; i < fes.size(); ++i) {
-                    unsigned nc = 0;
-                    if (i < ncs.size())
-                        nc = static_cast<unsigned>(
-                            cast<IntegerAttr>(ncs[i]).getInt());
-                    noteCaptures(cast<FlatSymbolRefAttr>(fes[i]).getValue(),
-                                 nc);
-                }
-            }
+            if (!isLambdaSymbol(sym))
+                return;
+            auto [it, inserted] = runtime.minCaptured.try_emplace(sym, captured);
+            if (!inserted)
+                it->second = std::min(it->second, captured);
         };
         for (const PreMatDemand &d : demand)
-            for (Operation *op : d.closure)
-                noteSite(op);
-        if (papHisto::enabled()) {
-            llvm::errs() << "[sat-walk] papExtend=" << seenPe
-                         << " indirectCall=" << seenCall << " nHist:";
-            for (unsigned i = 0; i < 12; ++i)
-                llvm::errs() << " " << i << "=" << nHist[i];
-            llvm::errs() << "\n";
-            llvm::errs() << "[sat-sigs] recorded";
-            for (const SatSiteSig &g : g_satSigs)
-                llvm::errs() << " (" << g.n << "," << g.kc << "," << unsigned(g.rc)
-                             << ")";
-            llvm::errs() << "\n";
-        }
+            for (Operation *op : d.closure) {
+                if (auto pc = dyn_cast<PapCreateOp>(op)) {
+                    noteCaptures(pc.getFunction(),
+                                 static_cast<unsigned>(pc.getNumCaptured()));
+                } else if (auto pg = dyn_cast<PapCreateGroupOp>(op)) {
+                    auto fes = pg.getFastEvaluators();
+                    auto ncs = pg.getNumCaptured();
+                    for (unsigned i = 0; i < fes.size(); ++i) {
+                        unsigned nc = 0;
+                        if (i < ncs.size())
+                            nc = static_cast<unsigned>(
+                                cast<IntegerAttr>(ncs[i]).getInt());
+                        noteCaptures(cast<FlatSymbolRefAttr>(fes[i]).getValue(),
+                                     nc);
+                    }
+                }
+            }
+        if (runtime.part)
+            runtime.part->leastCaptured = runtime.minCaptured;
     }
 
     // Makes a wrapper, its descriptor and the descriptor's saturated-call

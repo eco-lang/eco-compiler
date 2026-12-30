@@ -1,12 +1,16 @@
 module ArrayTemplateKindsTest exposing (main)
 
-{-| `Array.map`, `indexedMap`, `initialize`, `foldl` and `foldr` over arrays of `Int`, `Float`,
-`Char`, `String` and `Maybe Int` elements, with results of each kind, including maps that change the
-kind (`Int -> Float`, `Int -> String`, `String -> Int`, `Char -> Int`), at sizes 0, 1, 32, 33 and
-1000 (plans/eco-span-03-jsarray.md, P0). Each line prints a size and a checksum or a few elements,
-so an element read or written in the wrong kind, or a lost element, changes it.
+{-| `Array.map`, `indexedMap`, `initialize`, `foldl` and `foldr` over each way an array holds its
+elements.
 
-Recorded from Elm on node.
+An array holds Int, Float and Char elements raw and other elements boxed, so code that reads or
+writes an element in the wrong kind gives a wrong value. The elements here are Int, Float, Char,
+String and `Maybe Int`, and some of the maps change the kind (`Int -> Float`, `Int -> String`,
+`String -> Int`, `Char -> Int`). The sizes are 0, 1, a full leaf of 32, one more than that, and a
+thousand. Each `kinds` line prints a size and, for each case, a checksum, a short text or the first
+and last elements, so a wrong kind or a lost element changes it.
+
+The expected values are recorded from Elm on node.
 
 -}
 
@@ -19,31 +23,43 @@ Recorded from Elm on node.
 import Array exposing (Array)
 
 
+{-| The array sizes, on both sides of the 32 elements a leaf holds.
+-}
 sizes : List Int
 sizes =
     [ 0, 1, 32, 33, 1000 ]
 
 
+{-| Returns `n` Ints, the first of them negative.
+-}
 ints : Int -> Array Int
 ints n =
     Array.initialize n (\i -> i * 7 - 3)
 
 
+{-| Returns `n` Floats, the multiples of a quarter from 0.
+-}
 floats : Int -> Array Float
 floats n =
     Array.initialize n (\i -> toFloat i * 0.25)
 
 
+{-| Returns `n` Chars, `a` to `z` over and over.
+-}
 chars : Int -> Array Char
 chars n =
     Array.initialize n (\i -> Char.fromCode (97 + modBy 26 i))
 
 
+{-| Returns the decimal texts of the first `n` indexes.
+-}
 strings : Int -> Array String
 strings n =
     Array.initialize n String.fromInt
 
 
+{-| Returns `n` elements, `Nothing` at every third index from 0 and `Just` the index elsewhere.
+-}
 maybes : Int -> Array (Maybe Int)
 maybes n =
     Array.initialize n
@@ -56,21 +72,30 @@ maybes n =
         )
 
 
+{-| Returns the sum of the elements.
+-}
 sumInts : Array Int -> Int
 sumInts =
     Array.foldl (+) 0
 
 
+{-| Returns the sum of the elements.
+-}
 sumFloats : Array Float -> Float
 sumFloats =
     Array.foldl (+) 0
 
 
+{-| Returns the first and the last element: the same one twice for one element, none for an empty
+array.
+-}
 ends : Array a -> List a
 ends arr =
     List.filterMap identity [ Array.get 0 arr, Array.get (Array.length arr - 1) arr ]
 
 
+{-| Returns the report for arrays of `n` elements, each case labelled and separated by `|`.
+-}
 line : Int -> String
 line n =
     String.join " | "

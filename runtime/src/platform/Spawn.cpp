@@ -41,7 +41,7 @@ namespace Elm::platform {
 
 namespace {
 
-// Returns `s`, read as UTF-8, converted to UTF-16.
+/// Returns `s`, read as UTF-8, converted to UTF-16.
 std::wstring widen(const std::string& s) {
     if (s.empty()) return std::wstring();
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -50,12 +50,13 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
-// Appends `arg` to `out`, quoted where needed so that `CommandLineToArgvW` (the MSVC C runtime's rules)
-// reads it back unchanged.
-//
-// Under those rules backslashes are literal except before a double quote, where 2n backslashes and a
-// quote mean n backslashes and the end of quoting, and 2n+1 backslashes and a quote mean n backslashes
-// and a literal quote. An argument that is non-empty and has no blank or quote is appended as it is.
+/// Appends `arg` to `out`, quoted where needed so that `CommandLineToArgvW` (the MSVC C runtime's rules)
+/// reads it back unchanged when it is not the first on the line. The first, the program name, is read by other
+/// rules, under which backslashes are not escapes.
+///
+/// Under the rules for the rest, backslashes are literal except before a double quote, where 2n backslashes and
+/// a quote mean n backslashes and a quote that begins or ends quoting, and 2n+1 backslashes and a quote mean n
+/// backslashes and a literal quote. An argument that is non-empty and has no blank or quote is appended as it is.
 void appendQuoted(std::wstring& out, const std::wstring& arg) {
     if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
         out += arg;
@@ -80,7 +81,7 @@ void appendQuoted(std::wstring& out, const std::wstring& arg) {
     out += L'"';
 }
 
-// Returns the command line for `argv`: each argument quoted by `appendQuoted`, separated by spaces.
+/// Returns the command line for `argv`: each argument quoted by `appendQuoted`, separated by spaces.
 std::wstring commandLine(const std::vector<std::wstring>& argv) {
     std::wstring line;
     for (size_t i = 0; i < argv.size(); ++i) {
@@ -90,22 +91,23 @@ std::wstring commandLine(const std::vector<std::wstring>& argv) {
     return line;
 }
 
-// Returns whether environment names `a` and `b` are equal, ignoring case.
+/// Returns whether environment names `a` and `b` are equal, ignoring case.
 bool keyEquals(const std::wstring& a, const std::wstring& b) {
     return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
                                 static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
-// Returns the name part of the environment entry `kv`, which is everything before the first `=` after the
-// first character, so that an entry such as `=C:=C:\dir` keeps its leading `=` in the name. An entry with
-// no such `=` is all name.
+/// Returns the name part of the environment entry `kv`, which is everything before the first `=` after the
+/// first character, so that an entry such as `=C:=C:\dir` keeps its leading `=` in the name. An entry with
+/// no such `=` is all name.
 std::wstring keyOf(const std::wstring& kv) {
     const size_t eq = kv.find(L'=', 1);
     return eq == std::wstring::npos ? kv : kv.substr(0, eq);
 }
 
-// Builds the child's environment block for `CreateProcessW`: `K=V` entries, each ended by a null
-// character, sorted by name ignoring case, with one more null character at the end.
+/// Returns the child's environment for `spec` in the form `CreateProcessW` takes: `K=V` entries, each ended by
+/// a null character, sorted by name ignoring case, with one more null character at the end. With no entries it
+/// is two null characters.
 std::wstring environmentBlock(const SpawnSpec& spec) {
     std::vector<std::wstring> entries;
     if (spec.envMode != kEnvReplace) {
@@ -137,9 +139,10 @@ std::wstring environmentBlock(const SpawnSpec& spec) {
     return block;
 }
 
-// Returns the file to execute for `kShellNone`: `program` itself when it contains a `\`, `/` or `:`,
-// otherwise the match `SearchPathW` finds, trying `.exe` when the name has no extension. Returns an empty
-// string when there is no match, and `CreateProcessW` is then left to find the program itself.
+/// Returns the file to execute for `kShellNone`: `program` itself when it contains a `\`, `/` or `:`, otherwise
+/// the match `SearchPathW` finds, trying `.exe` when the name has no extension. Returns an empty string when
+/// there is no match or its path is too long for the buffer, and `CreateProcessW` is then left to find the
+/// program itself.
 std::wstring resolveProgram(const std::wstring& program) {
     if (program.find_first_of(L"\\/:") != std::wstring::npos) return program;
     wchar_t buf[MAX_PATH * 4];
@@ -148,7 +151,7 @@ std::wstring resolveProgram(const std::wstring& program) {
     return std::wstring();
 }
 
-// Returns the `errno` value closest to the Windows error `e`, or `EIO` for any error not listed.
+/// Returns an `errno` value for the Windows error `e`, which is `EIO` for any error not listed.
 int errnoFromWin32(DWORD e) {
     switch (e) {
         case ERROR_FILE_NOT_FOUND:
@@ -163,15 +166,15 @@ int errnoFromWin32(DWORD e) {
     }
 }
 
-// Closes `h` unless it is null or `INVALID_HANDLE_VALUE`, and sets it to null.
+/// Closes `h` unless it is null or `INVALID_HANDLE_VALUE`, and sets it to null.
 void closeH(HANDLE& h) {
     if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
     h = nullptr;
 }
 
-// Returns an inheritable duplicate of the standard handle `which`, or null if the parent has none or it
-// cannot be duplicated. A duplicate is needed because the inherited-handle list may name only inheritable
-// handles.
+/// Returns an inheritable duplicate of the standard handle `which`, or null if the parent has none or it cannot
+/// be duplicated. The caller must close it. A duplicate is needed because the list of handles to inherit may
+/// name only inheritable ones.
 HANDLE inheritableCopy(DWORD which) {
     HANDLE src = GetStdHandle(which), dup = nullptr;
     if (!src || src == INVALID_HANDLE_VALUE) return nullptr;
@@ -180,9 +183,9 @@ HANDLE inheritableCopy(DWORD which) {
     return dup;
 }
 
-// The guard of `g_handles`.
+/// The lock that guards `g_handles`.
 std::mutex g_handlesMu;
-// The process handles registered by `registerProcessHandle` and not yet taken, by pid.
+/// The process handles registered by `registerProcessHandle` and not yet taken, by pid.
 std::unordered_map<int64_t, HANDLE> g_handles;
 
 } // namespace
@@ -231,8 +234,7 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
     if (spec.shellKind != kShellNone) {
         // `cmd /s /c` strips the first and the last quote of the rest of its command line and runs what is left
         // as it is, so the line goes inside one pair of quotes with nothing escaped. `appendQuoted`'s `\"`
-        // escapes are for CommandLineToArgvW, which cmd does not use: `echo "a b"` would print `\"a b\"`
-        // (cpp-review-bugs.md "Spawn: Windows shell quoting ...").
+        // escapes are for CommandLineToArgvW, which cmd does not use: `echo "a b"` would print `\"a b\"`.
         std::string line = spec.program;
         for (const auto& a : spec.args) { line += ' '; line += a; }
         cmd += L" \"";
@@ -304,9 +306,7 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
             break;
     }
 
-    // Exactly these handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST):
-    // a plain bInheritHandles would hand every inheritable handle of the
-    // parent to the child.
+    // Listed because `bInheritHandles` alone would hand every inheritable handle of the parent to the child.
     std::vector<HANDLE> inherit;
     for (HANDLE h : {in, out, err}) {
         if (h && h != INVALID_HANDLE_VALUE && std::find(inherit.begin(), inherit.end(), h) == inherit.end())
@@ -333,8 +333,7 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
     si.StartupInfo.hStdError = err;
     si.lpAttributeList = attrs;
 
-    // Suspended until it is in its Job, so it cannot start a grandchild
-    // outside the Job first.
+    // Suspended until it is in its Job, if it gets one, so that it cannot first start a process outside the Job.
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     if (newSession) flags |= CREATE_NEW_PROCESS_GROUP;
     PROCESS_INFORMATION pi{};
@@ -371,13 +370,13 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
 }
 
 namespace {
-// Returns how the ended process `process` exited, read from its exit code.
+/// Returns how `process` exited, judged by its exit code. A code that cannot be read counts as 0.
 ChildExit exitOf(HANDLE process) {
     ChildExit e;
     DWORD code = 0;
     GetExitCodeProcess(process, &code);
-    // An NTSTATUS error code (0xC0000005 access violation, 0xC0000409 stack
-    // buffer overrun, ...) is a crash, so it is reported as a POSIX signal death is.
+    // An NTSTATUS error code (0xC0000005 access violation, 0xC0000409 stack buffer overrun, ...) is taken for
+    // a crash, so it is reported as a POSIX signal death is.
     if ((code & 0xF0000000u) == 0xC0000000u) {
         e.signaled = true;
         e.signal = static_cast<int>(code);
@@ -425,9 +424,8 @@ void releaseChild(SpawnedChild& child) {
 
 namespace {
 
-// Returns the child's environment for `spec`, as `K=V` strings. A pair in `spec.env` replaces the entry
-// with the same name, compared case-sensitively, and a later pair with a repeated name replaces an
-// earlier one.
+/// Returns the child's environment for `spec`, as `K=V` strings. Unless `spec.envMode` is `kEnvInherit`, each
+/// pair in `spec.env` replaces the first entry of the same name, compared case-sensitively, or is added.
 std::vector<std::string> buildEnv(const SpawnSpec& spec) {
     std::vector<std::string> out;
     if (spec.envMode != kEnvReplace) {
@@ -452,8 +450,8 @@ std::vector<std::string> buildEnv(const SpawnSpec& spec) {
     return out;
 }
 
-// Returns pointers to the characters of each string in `v`, followed by a null pointer. The pointers are
-// valid while `v` and its strings are unchanged.
+/// Returns pointers to the characters of each string in `v`, followed by a null pointer. The pointers are
+/// valid while `v` and its strings are unchanged.
 std::vector<char*> cstrs(std::vector<std::string>& v) {
     std::vector<char*> out;
     out.reserve(v.size() + 1);
@@ -462,7 +460,7 @@ std::vector<char*> cstrs(std::vector<std::string>& v) {
     return out;
 }
 
-// Closes `fd` if it is open, and sets it to -1.
+/// Closes `fd` if it is open, and sets it to -1.
 void closeIf(int& fd) {
     if (fd >= 0) {
         ::close(fd);
@@ -470,9 +468,9 @@ void closeIf(int& fd) {
     }
 }
 
-// Creates a pipe whose two ends are blocking and close-on-exec, writing them to `fds`. Returns zero, or
-// the `errno` value of the failure. Outside Linux, close-on-exec is set after the pipe is made, and on
-// failure both ends are closed and set to -1.
+/// Creates a pipe whose two ends are blocking and close-on-exec, and writes them to `fds`, the read end first.
+/// Returns zero, or the `errno` value of the failure, after which no pipe is left open. Outside Linux,
+/// close-on-exec is set only after the pipe is made.
 int cloexecPipe(int fds[2]) {
 #if defined(__linux__)
     if (::pipe2(fds, O_CLOEXEC) != 0) return errno;
@@ -492,10 +490,10 @@ int cloexecPipe(int fds[2]) {
 #endif
 }
 
-/**
- * The file-action and attribute objects of one `posix_spawn` call, each destroyed on scope exit if it was
- * initialised.
- */
+/// The file actions and attributes of one `posix_spawn` call.
+///
+/// Whoever initialises `fa` or `attr` must set its flag, and the destructor destroys those whose flag is set. A
+/// copy would destroy them a second time, so an object must not be copied, which the compiler does not check.
 struct SpawnObjects {
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
@@ -506,8 +504,8 @@ struct SpawnObjects {
     }
 };
 
-// Returns how a child exited, from its `waitpid` status `status`. Both flags are false for a status that
-// is neither an exit nor a signal death.
+/// Returns how a child exited, from its `waitpid` status `status`. Both flags are false for a status that
+/// is neither an exit nor a signal death.
 ChildExit exitOf(int status) {
     ChildExit e;
     if (WIFEXITED(status)) {
@@ -656,10 +654,9 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
 #if defined(__APPLE__)
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
-    // Reset to the default disposition: exec resets a caught signal, but an
-    // ignored one, such as an ignored SIGPIPE, would stay ignored in the child.
-    // The reserved signals are among them (SYS_013): the process `eco run`
-    // execs starts with them ignored (replaceProcess).
+    // Reset to the default action: exec resets a caught signal, but an ignored one, such as an ignored SIGPIPE,
+    // would stay ignored in the child. The reserved signals are included because a process started through
+    // `eco::platform::replaceProcess` begins with them ignored.
     sigset_t defaults;
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGPIPE);
@@ -705,12 +702,12 @@ SpawnedChild spawnChild(const SpawnSpec& spec, StdioMode mode, bool newSession) 
 }
 
 namespace {
-// The usage `wait4` reported for one child, into `usage` when given.
+/// Writes the usage that `wait4` reported for one child to `usage`, which may be null.
 void storeUsage(const struct rusage& ru, ChildUsage* usage) {
     if (!usage) return;
     usage->known = true;
 #if defined(__APPLE__)
-    usage->peakRssKb = static_cast<uint64_t>(ru.ru_maxrss) / 1024;  // Bytes on macOS.
+    usage->peakRssKb = static_cast<uint64_t>(ru.ru_maxrss) / 1024;  // `ru_maxrss` is in bytes on macOS.
 #else
     usage->peakRssKb = static_cast<uint64_t>(ru.ru_maxrss);
 #endif

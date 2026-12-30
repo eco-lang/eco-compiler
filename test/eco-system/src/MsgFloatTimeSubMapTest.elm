@@ -1,9 +1,13 @@
 module MsgFloatTimeSubMapTest exposing (main)
 
-{-| A `Time.every` subscription whose message is a raw Float, under `Sub.map` (plans/primitive-boxing-zero.md
-§3): the Time manager composes the map over the tagger (`composeTaggers`), each in its own kind, and the
-tick's message reaches `update` raw. After the first tick the subscription is dropped and the program ends.
-Nothing is boxed.
+{-| Checks a `Time.every` subscription whose message is a Float, under `Sub.map`. The Time manager
+composes the mapped function with the subscription's own, and each must be called with, and return,
+its value in its own raw or boxed form: the tick's message must reach `update` as a raw Float, with
+nothing boxed on the way, which the `BOXES` line asserts.
+
+The function under the map gives seconds and the map makes them milliseconds, so a message that had
+missed only the map would be below `1.0e12`. After the first tick the subscription is dropped and
+the program ends.
 
 -}
 

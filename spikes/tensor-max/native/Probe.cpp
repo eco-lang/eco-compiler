@@ -1,19 +1,31 @@
-//===- Probe.cpp - step 1 of sub-plan 13: what MAX 26.7's CPU path accepts ---===//
+// Asks an installed Modular MAX how it treats small tensor graphs, by running some and printing what happened.
 //
-//   tensor-max-probe            (built by spikes/tensor-max/build.sh; needs MAX)
+// MAX is an engine that compiles and runs tensor graphs. MaxRun.hpp and MoGraph.hpp are the parts of the bridge from
+// eco's `Tensor` to MAX that do not touch the eco heap, and the bridge rests on assumptions about MAX. This program
+// tests some of them on the machine it runs on. It uses the bridge's own code to write the graphs and to run them, but
+// no eco heap and no Elm program, and it needs an installed MAX. It takes no arguments. spikes/tensor-max/build.sh
+// builds it, as `tensor-max-probe`.
 //
-// Answers, on the machine it runs on, with the pinned MAX:
-//   Q2  which of 04's dtypes compile and run `add` (broadcast), `matmul` and `sum`, with the numbers checked
-//       against a reference computed here (small integer data: exact in every dtype);
-//   Q4  whether MAX writes into a borrowed input (inputs borrowed directly, never a copy: their bytes compared
-//       before and after, and the output pointer compared with the inputs' ranges), for in-place-friendly
-//       graphs of several sizes; and whether MAX accepts inputs that are only 8- (and 4-) byte aligned;
-//   Q7  compile times: the first compile of a graph, the same text compiled again in the same process with
-//       eco's process cache off (MAX's own cache), and a cached run. Run it twice to see MAX's on-disk cache.
+// There are three questions. Each finding begins with the question's label, and takes one line unless an error message
+// in it has line breaks:
 //
-// Prints one line per finding. Exits 1 if a check that the bridge relies on fails (f32 add/matmul/sum).
+//   Q2  Which element types (dtypes) does MAX take? A broadcasting `add`, a `matmul` and a `sum` are run in each eco
+//       dtype. Except for Boolean, the results are compared with ones computed here. The data are small whole numbers,
+//       for which every step is exact in each of the dtypes compared.
+//   Q4  Does MAX write into memory that it borrows, and which alignment does it accept? MAX borrows its inputs. The
+//       graphs add inputs of one shape or return an input as it is, so that MAX could reuse an input's memory for the
+//       output, and they are run with 4, 4096 and 1048576 elements. The bridge normally lends MAX copies, but here it
+//       lends the memory made by this program. The input bytes are compared before and after the run, and the address
+//       of the output is compared with those of the inputs. Some inputs are aligned to only 8 or 4 bytes.
+//   Q7  How long does compiling take? The bridge has a process cache, which keeps compiled graphs until the process
+//       exits. One graph is compiled twice with that cache off, so that a faster second time may point to a cache of
+//       MAX's own, and is then run with it on. To see whether MAX keeps anything between processes, run the program
+//       twice.
 //
-//===----------------------------------------------------------------------===//
+// If the program reaches its end, the exit code is 1 if an F32 graph of Q2 did not run or gave a wrong result, which
+// includes the case that MAX could not be loaded, and 0 otherwise. An exception, such as the one for a missing
+// directory for temporary files, is not caught and ends the program before that. All other findings are only printed, a
+// wrong result in Q4 included.
 #include "MaxRun.hpp"
 #include "MoGraph.hpp"
 
@@ -24,9 +36,12 @@
 #include <string>
 #include <vector>
 
+/// The MAX package to use if the environment variable of the same name is unset or empty: the `modular` directory of an
+/// installed `max` wheel. The build may define it. If it is empty and the variable gives no path, MAX is unavailable.
 #ifndef ECO_MAX_PACKAGE_ROOT
 #define ECO_MAX_PACKAGE_ROOT ""
 #endif
+/// The version that the MAX library must report. The build may define it. Empty accepts any version.
 #ifndef ECO_MAX_VERSION
 #define ECO_MAX_VERSION ""
 #endif
@@ -35,11 +50,16 @@ using namespace eco::tensormax;
 
 namespace {
 
+/// The number of F32 graphs of Q2 that did not run or gave a wrong result. It decides the exit code.
 int failures = 0;
 
+/// Returns the MAX package to use, from the environment or else from the build. It is empty if neither names one.
 std::filesystem::path root() { return packageRoot(ECO_MAX_PACKAGE_ROOT); }
 
-/// Elements as doubles, written in `dtype`'s storage.
+/// Returns the numbers `xs` as the elements of a tensor of dtype `dtype`, in the machine's byte order.
+///
+/// Each number must be in the range of the dtype. The integer dtypes drop its fraction. Boolean is stored as U8 is, so
+/// its numbers should be 0 or 1.
 std::vector<uint8_t> encode(uint8_t dtype, const std::vector<double> &xs) {
     std::vector<uint8_t> out(xs.size() * elemWidth(dtype));
     for (size_t i = 0; i < xs.size(); i++) {
@@ -54,6 +74,9 @@ std::vector<uint8_t> encode(uint8_t dtype, const std::vector<double> &xs) {
     return out;
 }
 
+/// Returns the elements in `bytes`, a tensor of dtype `dtype` in the machine's byte order, as doubles.
+///
+/// Bytes after the last whole element are ignored. An I64 that a double cannot hold is rounded.
 std::vector<double> decode(uint8_t dtype, const std::vector<uint8_t> &bytes) {
     const size_t n = bytes.size() / elemWidth(dtype);
     std::vector<double> out(n);
@@ -69,6 +92,7 @@ std::vector<double> decode(uint8_t dtype, const std::vector<uint8_t> &bytes) {
     return out;
 }
 
+/// Returns `xs` as text for the output, such as `[1,2.5]`, with at most six significant digits for each number.
 std::string list(const std::vector<double> &xs) {
     std::string s = "[";
     for (size_t i = 0; i < xs.size(); i++) {
@@ -79,6 +103,7 @@ std::string list(const std::vector<double> &xs) {
     return s + "]";
 }
 
+/// Returns the word for `s` in the output. The string is static.
 const char *statusName(RunStatus s) {
     switch (s) {
     case RunStatus::Ok: return "ok";
@@ -88,7 +113,14 @@ const char *statusName(RunStatus s) {
     }
 }
 
-/// Builds the graph `ops` over the given inputs (any dtype), runs it on copies, compares with `want`.
+/// Runs one graph for Q2 and prints whether it ran, its result or the reason for failure, and the compile time.
+///
+/// `ops` is an op list as MoGraph.hpp describes it. Input k has dtype `dtype`, shape `shapes[k]` and elements
+/// `data[k]`, and `ops` must use every input. Boolean is allowed too, although the bridge refuses it elsewhere. `what`
+/// names the graph in the output, and must not be null.
+///
+/// `want` holds the expected elements of the result. If it is null, the result is printed and not checked. A result
+/// that differs is printed as "NO", as a failure to run is. For F32, either one adds to `failures`.
 void probeOp(const char *what, uint8_t dtype, const std::string &ops, const std::vector<Shape> &shapes,
              const std::vector<std::vector<double>> &data, const std::vector<double> *want) {
     Graph g = parseOps(ops);
@@ -118,8 +150,12 @@ void probeOp(const char *what, uint8_t dtype, const std::string &ops, const std:
     if (!ok && dtype == F32) failures++;
 }
 
+/// Answers Q2: runs `add`, `matmul` and `sum` in each eco dtype, and prints the finding for each.
+///
+/// The Boolean results are printed but not checked, because eco's `Tensor` has no arithmetic on Booleans to compare
+/// them with.
 void probeDtypes() {
-    // a : [4,3] = 0..11 mod 6, b : [3] = 1,2,3 (broadcast add), c : [3,2] = 1..6 (matmul).
+    // `a`, of shape [4,3], is added to `b`, of shape [3], and multiplied by `c`, of shape [3,2].
     std::vector<double> a, b{1, 2, 3}, c{1, 2, 3, 4, 5, 6};
     for (int i = 0; i < 12; i++) a.push_back(i % 6);
     std::vector<double> addWant, mmWant, sumWant{0};
@@ -137,7 +173,7 @@ void probeDtypes() {
         probeOp("matmul [4,3] x [3,2]", dt, "input 0\ninput 1\nmatmul 0 1\n", {{4, 3}, {3, 2}}, {a, c}, &mmWant);
         probeOp("sum [4,3] -> [1]", dt, "input 0\nsum 0\n", {{4, 3}}, {a}, &sumWant);
     }
-    // Boolean: no reference (04 gives Boolean no arithmetic); only whether MAX takes it, and what it gives.
+    // The same shapes for Boolean, with elements of 0 and 1.
     std::vector<double> ba, bb{1, 0, 1}, bc{1, 0, 0, 1, 1, 1};
     for (int i = 0; i < 12; i++) ba.push_back(i % 2);
     probeOp("add [4,3] + [3] (broadcast)", Boolean, "input 0\ninput 1\nadd 0 1\n", {{4, 3}, {3}}, {ba, bb}, nullptr);
@@ -145,8 +181,19 @@ void probeDtypes() {
     probeOp("sum [4,3] -> [1]", Boolean, "input 0\nsum 0\n", {{4, 3}}, {ba}, nullptr);
 }
 
-/// Q4: inputs borrowed directly (the callers' memory), the bytes compared before and after.
-/// `form`: the reference, 0 for in0 + in0, 1 for in0 + in1, 2 for (in0 + in0) + in0, 3 for in0 itself.
+/// Runs one F32 graph for Q4 on inputs that MAX borrows directly, and prints what became of them.
+///
+/// The line says whether the graph ran, whether the bytes of any input differ after the run, whether the output's
+/// address lay inside an input's memory, and whether the result is right. A write that left the same bytes behind is
+/// not noticed. If the graph did not run, the result is printed as wrong, and "unchanged" and "is not in" then show
+/// nothing about MAX. Nothing here adds to `failures`.
+///
+/// `ops` is an op list that uses input 0, or inputs 0 and 1, each of shape [`n`]. `form` says what it computes, so that
+/// the result can be checked: 0 for in0 + in0, 1 for in0 + in1, 2 for (in0 + in0) + in0, and 3 for in0 itself. `what`
+/// names the graph in the output, and must not be null.
+///
+/// The inputs start `misalign` bytes after an address that is a multiple of 64. `misalign` must be 0, 8 or 4, which
+/// makes them aligned to 64, 8 or 4 bytes.
 void probeInPlace(const char *what, const std::string &ops, int form, int64_t n, size_t misalign) {
     Graph g = parseOps(ops);
     std::vector<InputInfo> infos{{F32, {n}}, {F32, {n}}};
@@ -173,7 +220,7 @@ void probeInPlace(const char *what, const std::string &ops, int form, int64_t n,
         changed = changed || std::memcmp(p, before[j].data(), bytes) != 0;
         aliased = aliased || (outPtr >= p && outPtr < p + bytes);
     }
-    // The result, against the same graph computed here on the saved bytes.
+    // The expected result is computed from the saved bytes, because MAX may have changed the inputs.
     bool right = r.status == RunStatus::Ok;
     if (right) {
         std::vector<double> want(static_cast<size_t>(n));
@@ -193,8 +240,15 @@ void probeInPlace(const char *what, const std::string &ops, int form, int64_t n,
     for (uint8_t *b : bases) std::free(b);
 }
 
+/// Answers Q7: runs one F32 graph, the sum of a matrix product, five times and prints how long compiling and executing
+/// took, and for the last three runs also the copying.
+///
+/// The first two runs have the bridge's process cache off, and the other three have it on. Each of the first three
+/// compiles the graph, unless it fails before it gets that far. If the third compiles it successfully, the last two use
+/// the model it left in the cache. The results are not checked, and only those of the first two runs are printed.
+///
+/// The cache is switched through the environment variable `ECO_TENSOR_MAX_NO_PROCESS_CACHE`, which is left set to `0`.
 void probeCompileTimes() {
-    // The acceptance graph's shape: sum (matmul a[64,32] b[32,16]), F32.
     Graph g = parseOps("input 0\ninput 1\nmatmul 0 1\nsum 2\n");
     std::vector<InputInfo> infos{{F32, {64, 32}}, {F32, {32, 16}}};
     infer(g, infos);
@@ -222,6 +276,8 @@ void probeCompileTimes() {
 
 } // namespace
 
+/// Prints the path configured for the MAX package, which may be empty, the findings for Q2, Q4 and Q7, and the number
+/// of F32 graphs of Q2 that failed, and returns the exit code described at the top of this file.
 int main() {
     std::printf("MAX package root: %s\n", root().string().c_str());
     probeDtypes();

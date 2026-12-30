@@ -1,8 +1,12 @@
 //===- ChildProcessExports.cpp - C exports of Eco.Kernel.ChildProcess -----===//
 //
-// The C export of the `ChildProcess.run` kernel. It only turns its arguments into one payload and binds
-// `childProcessRunBody` to it; the child is started each time the Task runs. The `ChildProcess` effect manager is
-// registered by ChildProcessManager.cpp.
+// Natively compiled Elm code calls a kernel function by its C symbol, and this file defines the one behind
+// `ChildProcess.run`, which runs a child process and collects its output. The function makes a Task and does no more:
+// the work is `childProcessRunBody`, which the Task calls each time it runs. So a Task that is never run starts no
+// child, and one that is run twice asks for two.
+//
+// Spawned children do not come through here: the `ChildProcess` effect manager, in ChildProcessManager.cpp, starts
+// them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -12,15 +16,17 @@ using namespace Eco::System;
 
 extern "C" {
 
-/// Returns a Task that, each time it runs, runs one child as `childProcessRunBody` describes, for the Elm kernel
+/// Returns a new Task that, each time it runs, runs one child process as `childProcessRunBody` describes. Its Elm type
+/// is
 ///
 ///     run : String -> List String -> ( Int, String ) -> ( Bool, String )
 ///           -> ( Int, List ( String, String ) ) -> ( Int, Int )
 ///           -> Task ( Int, String, ( Int, Bytes, Bytes ) ) ( Bytes, Bytes )
 ///
-/// A binding captures a single value, so the six arguments are packed as
-/// `( ( program, args ), ( shell, cwd ), ( env, limits ) )`, where `limits` is `( maxBytes, runDurationMs )`. A C++
-/// exception while building the Task is fatal, as `ECO_KERNEL_GUARD` makes it.
+/// The arguments and the result are encoded words, and the arguments must have the shapes above, which nothing checks.
+/// `limits` is `( maxBytes, runDurationMs )`, where a value that is not positive means no limit. A binding captures a
+/// single payload, so the six are packed as `( ( program, args ), ( shell, cwd ), ( env, limits ) )`, the shape the
+/// body takes. A C++ exception while the Task is being built ends the process, as `ECO_KERNEL_GUARD` describes.
 uint64_t Eco_Kernel_ChildProcess_run(uint64_t program, uint64_t args, uint64_t shell,
                                      uint64_t cwd, uint64_t env, uint64_t limits) {
     ECO_KERNEL_GUARD(

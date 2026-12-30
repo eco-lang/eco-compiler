@@ -7,13 +7,13 @@
 // function's markers keep a slow call or an ensure; a non-covered caller of
 // a covered callee holds an ensure. The cap plan here is forged.
 //
-// CHECK: "eco-gcfree-plan", "v1;veq=0;cov=1"
+// CHECK: "eco-gcfree-plan", "v1;veq=1;cov=1"
 // CHECK: llvm.func internal @c() {{.*}}"gc-leaf-function"
 // CHECK-NOT: @n() {{.*}}gc-leaf-function
 // CHECK-NOT: @k() {{.*}}gc-leaf-function
 
 module {
-  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=512;m2=1;cw=0;veq=0">]
+  llvm.module_flags [#llvm.mlir.module_flag<warning, "eco-cap-plan", "v1;K=512;m2=1;cw=0;veq=1">]
   llvm.func @__eco_alloc_inline(i64) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"]}
   llvm.func internal @c() -> !llvm.ptr<1> attributes {passthrough = [["eco-cap-budget", "16"], "eco-cap-covered"]} {
     %c16 = llvm.mlir.constant(16 : i64) : i64

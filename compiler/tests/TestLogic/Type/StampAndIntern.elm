@@ -1,21 +1,25 @@
 module TestLogic.Type.StampAndIntern exposing (expectStampAndIntern, problems)
 
-{-| A check of `Compiler.Type.SolverRoots.stampAndInternNodes`, which stamps a module's node types and
-interns each stamped type for the typed-graph encoder.
+{-| Checks `Compiler.Type.SolverRoots.stampAndInternNodes`, which _stamps_ a module's node types
+(writes solver roots into their function arrows, as `stampArrowRoots` does for one type) and interns
+each stamped type for the typed-graph encoder.
 
-The encoder writes a type's row from its interned id, so three things must hold or a cached artifact
-changes or decodes to the wrong types:
+The encoder finds a type's row in its type table from the type's interned id, so with a wrong stamp
+or a wrong id a cached artifact could change, or decode to the wrong types. Three things are
+checked:
 
-  - the stamped node types are exactly those `stampArrowRoots` gives node by node (the stamping memo
-    hands back a stamped type only for an input equal to the one it was made from);
-  - every stamped type is already in the interner, with the id its variable's entry gives it, so
-    interning it structurally adds nothing and gives that id;
-  - filing the node types with `TypeTable.internMeta` into `TypeTable.fromIds` gives the ids and the
+  - The stamped node types are those `stampArrowRoots` gives node by node, and a node without a
+    solver variable keeps its type. The stamping remembers the types it has stamped, and must hand
+    one back only for a type equal to the one it was made from.
+  - The stamped type of each node with a variable is already in the interner, with the id that its
+    variable's entry in `TypeIds` gives it, so interning it part by part adds nothing and gives that
+    id.
+  - Entering those types with `TypeTable.internMeta` into `TypeTable.fromIds` gives the ids and the
     entry count that `TypeTable.intern` gives into an empty builder.
 
-`expectStampAndIntern` runs a module through `TestLogic.TestPipeline.runToPostSolve` and checks the
-three on its post-PostSolve node types. `problems` takes the stamping function, so that a test can hand
-it a broken one and see the check fail.
+`expectStampAndIntern` checks a module's node types after PostSolve, from
+`TestLogic.TestPipeline.runToPostSolve`. `problems` takes the stamping function as an argument, so
+that a test can hand it a broken one and see the check fail.
 
 -}
 
@@ -32,7 +36,8 @@ import Expect
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| Fails with every problem `problems` finds in `srcModule` under the production stamping.
+{-| Passes when `problems` finds nothing wrong with the production stamping of `srcModule`, and
+otherwise fails with at most ten of the problems, or the pipeline's message.
 -}
 expectStampAndIntern : Src.Module -> Expect.Expectation
 expectStampAndIntern srcModule =
@@ -47,8 +52,8 @@ expectStampAndIntern srcModule =
             Expect.fail (String.join "\n" (List.take 10 found))
 
 
-{-| The problems the three checks find in `srcModule` with `stamp` as the stamping, one line each, or
-the pipeline's message when the module does not get through PostSolve.
+{-| Returns the problems the three checks find in `srcModule` with `stamp` as the stamping, one line
+each, or the pipeline's message when the module does not get through PostSolve.
 -}
 problems :
     (SolverState -> Array (Maybe (Can.Type Name)) -> Array (Maybe Vars.Variable) -> ( Array (Maybe (Can.Type Name)), TypeIntern.TypeIds ))

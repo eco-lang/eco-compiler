@@ -1,19 +1,27 @@
 //===- EcoReachability.cpp - Closed-world reachability on the MLIR side ---===//
 //
-// When the output is closed-world, every symbol that matters is reachable from
-// a known set of roots, so anything else can go and anything reached that is
-// not a root can stop being visible outside the module. This pass does that on
-// the llvm-dialect module, before translation to LLVM IR; the contract is on
-// `eco::createEcoReachabilityPass` in Passes.h.
+// In closed-world output nothing outside the module refers to a symbol that is
+// not one of a known set of roots. So a symbol that cannot be reached from the
+// roots, or from a top-level operation without a symbol name, is dead, and a
+// definition that is not a root need not be visible outside the module. This
+// pass acts on both facts in the llvm-dialect module, before it is translated
+// to LLVM IR. `eco::createEcoReachabilityPass` in Passes.h states what it does.
 //
 // Reachability is a breadth-first search over `eco::symgraph::Graph`, whose
-// edges model the module as LLVM will see it (an `llvm.mlir.addressof` with no
-// uses is no edge). The search starts from the named roots that exist, plus the
-// targets of references held by top-level operations that are not symbols.
+// edges model the module as LLVM will see it: an `llvm.mlir.addressof` with no
+// uses is no edge, for example. The search starts from the named roots that
+// exist and from the symbols that top-level operations without a symbol name
+// refer to.
+//
+// When the environment variable `ECO_REACH_STATS` is set, to anything but the
+// empty string or "0", a run that completes the search and the changes writes
+// one line of counts and its time to standard error.
 //
 //===----------------------------------------------------------------------===//
 #include "../Passes.h"
 #include "EcoSymbolGraph.h"
+#include "EcoSymbolScan.h"
+#include "EcoDeferredBodies.h"
 #include "EcoParallel.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -31,26 +39,25 @@ using namespace mlir;
 
 namespace {
 
-// Returns whether the environment variable `n` is set to a value other than
-// the empty string and "0".
+/// Returns whether the environment variable `n` is set to a value other than
+/// the empty string and "0". `n` must not be null.
 bool envOn(const char *n) {
     const char *e = ::getenv(n);
     return e && *e && !(e[0] == '0' && e[1] == '\0');
 }
 
-/**
- * The closed-world reachability pass, holding the names of its roots.
- */
+/// The closed-world reachability pass, together with the names of its roots.
 struct EcoReachabilityPass
     : public PassWrapper<EcoReachabilityPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoReachabilityPass)
 
-    // Creates a pass with no roots, which changes nothing.
+    /// Creates a pass with no roots, which changes nothing.
     EcoReachabilityPass() = default;
-    // Creates a pass whose roots are the symbols named in `roots`.
-    explicit EcoReachabilityPass(std::vector<std::string> roots)
-        : roots(std::move(roots)) {}
-    // Creates a copy with the same roots, as MLIR does when it clones a pass.
+    /// Creates a pass whose roots are the symbols named in `roots`.
+    EcoReachabilityPass(std::vector<std::string> roots,
+                        std::shared_ptr<eco::symscan::ProgramScan> scan)
+        : roots(std::move(roots)), scan(std::move(scan)) {}
+    /// Creates a pass with the same roots as `o`. MLIR copies a pass to clone it.
     EcoReachabilityPass(const EcoReachabilityPass &o)
         : PassWrapper(o), roots(o.roots) {}
 
@@ -59,13 +66,12 @@ struct EcoReachabilityPass
         return "Closed-world reachability + internalization (CGEN_081)";
     }
 
-    // Names of the root symbols, by their MLIR names. A name with no
-    // top-level symbol is ignored.
+    /// The roots' symbol names in the MLIR module, which can differ from their
+    /// names in the output.
     std::vector<std::string> roots;
+    /// The scan shared with other passes, or null.
+    std::shared_ptr<eco::symscan::ProgramScan> scan;
 
-    // Fails, after emitting an error, if a reached LLVM function or global
-    // definition has a linkage other than External, Internal or Private, or a
-    // non-default visibility; nothing has been changed at that point.
     void runOnOperation() override;
 };
 
@@ -76,9 +82,11 @@ void EcoReachabilityPass::runOnOperation() {
     if (roots.empty())
         return;
 
-    eco::symgraph::Graph g = eco::symgraph::build(module);
+    eco::symscan::ProgramScan own;
+    const eco::symscan::ProgramScan &scans =
+        eco::symscan::scanOnce(module, scan.get(), own);
+    eco::symgraph::Graph g = eco::symgraph::build(module, scans);
 
-    // If none of the named roots exists, the module is left unchanged.
     std::vector<char> isRoot(g.nodes.size(), 0), reached(g.nodes.size(), 0);
     std::vector<uint32_t> q;
     for (const std::string &r : roots) {
@@ -89,6 +97,8 @@ void EcoReachabilityPass::runOnOperation() {
             q.push_back((uint32_t)i);
         }
     }
+    // Without a named root the search would start from `extraRoots` alone, and
+    // nearly the whole module could be erased.
     if (q.empty())
         return;
     for (uint32_t i : g.extraRoots)
@@ -108,8 +118,9 @@ void EcoReachabilityPass::runOnOperation() {
         }
     }
 
-    // Reject linkages and visibilities the internalization below does not
-    // handle, before anything has been changed.
+    // Linkages and visibilities that the internalization below does not handle
+    // are rejected here, on roots too although it leaves them alone, so that a
+    // run that fails has changed nothing.
     for (size_t i = 0; i < g.nodes.size(); ++i) {
         if (!reached[i] || !g.nodes[i].isDef)
             continue;
@@ -138,9 +149,10 @@ void EcoReachabilityPass::runOnOperation() {
         }
     }
 
-    // Bodies are dropped in parallel, which is safe because each symbol op's
-    // regions are isolated and no SSA value crosses between them. Unlinking
-    // from the module is serial, in module order.
+    // Bodies are dropped in parallel: a worker touches only the regions of its
+    // own ops, and no SSA value crosses from one function or global to another.
+    // Erasing the emptied ops is serial, because it unlinks them from the one
+    // operation list of the module's body.
     std::vector<Operation *> dead;
     for (size_t i = 0; i < g.nodes.size(); ++i)
         if (!reached[i])
@@ -152,8 +164,11 @@ void EcoReachabilityPass::runOnOperation() {
                 r.getBlocks().clear();
             }
     });
-    for (Operation *op : dead)
+    for (Operation *op : dead) {
+        if (scans.bodies)
+            scans.bodies->forget(op);
         op->erase();
+    }
 
     unsigned nInternalized = 0;
     for (size_t i = 0; i < g.nodes.size(); ++i) {
@@ -173,7 +188,7 @@ void EcoReachabilityPass::runOnOperation() {
         }
     }
 
-    // Appended to the last existing module-flags op, or to a new one.
+    // The flag tells later stages that the module has been through this pass.
     auto flag = LLVM::ModuleFlagAttr::get(
         ctx, LLVM::ModFlagBehavior::Warning, StringAttr::get(ctx, "eco-reach"),
         StringAttr::get(ctx, "v1"));
@@ -206,7 +221,9 @@ void EcoReachabilityPass::runOnOperation() {
 
 namespace eco {
 std::unique_ptr<mlir::Pass>
-createEcoReachabilityPass(std::vector<std::string> roots) {
-    return std::make_unique<EcoReachabilityPass>(std::move(roots));
+createEcoReachabilityPass(std::vector<std::string> roots,
+                          std::shared_ptr<symscan::ProgramScan> scan) {
+    return std::make_unique<EcoReachabilityPass>(std::move(roots),
+                                                 std::move(scan));
 }
 } // namespace eco

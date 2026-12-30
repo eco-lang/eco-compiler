@@ -4,30 +4,33 @@ module Compiler.GenerateMlir.Names exposing (canonicalToMLIRName, sanitizeName)
 for that place: dots in module names become underscores, and fourteen
 punctuation characters are spelled out as words.
 
-An MLIR symbol is the name of a function or global, written after `@` where it
-is referred to. This compiler prints those references without quoting, so a
-symbol name has to be a bare MLIR identifier, which cannot hold punctuation such
-as `+` or `<`.
+An MLIR symbol is the name of a function or global. In MLIR text a reference to
+one is an `@` followed by the name, and this compiler writes the name without
+quotes. It therefore has to be a bare MLIR identifier, which cannot hold
+punctuation such as `+` or `<`.
 
-The two functions here rewrite the two Elm parts that go into such a name: the
-module it belongs to, and the name within it. Neither mapping is one to one.
-Underscores already in a name are kept, so `a+b` and `a_plus_b` give the same
-string, and the package a module belongs to is dropped.
+`canonicalToMLIRName` rewrites the name of a module, and `sanitizeName` a name
+within one. Neither mapping is one to one. Underscores already in a name are
+kept, so `a+b` and `a_plus_b` give the same string, and the package a module
+belongs to is dropped.
+
+Both are defined in `Compiler.IR.Mono.StableNames`, which uses them to name
+specializations and must not import `Compiler.GenerateMlir`.
 
 @docs canonicalToMLIRName, sanitizeName
 
 -}
 
 import Compiler.Elm.ModuleName as ModuleName
+import Compiler.IR.Mono.StableNames as StableNames
 
 
 {-| Returns the module's raw name with every `.` replaced by `_`, so
 `Html.Attributes` becomes `Html_Attributes`. The package is ignored.
 -}
 canonicalToMLIRName : ModuleName.Canonical -> String
-canonicalToMLIRName (ModuleName.Canonical _ moduleName) =
-    moduleName
-        |> String.replace "." "_"
+canonicalToMLIRName =
+    StableNames.canonicalToMLIRName
 
 
 {-| Returns `name` with each of `+ - * / < > = & | ! ? : . $` spelled out as a
@@ -39,23 +42,5 @@ above.
 
 -}
 sanitizeName : String -> String
-sanitizeName name =
-    if String.all (\c -> Char.isAlphaNum c || c == '_') name then
-        name
-
-    else
-        name
-            |> String.replace "+" "_plus_"
-            |> String.replace "-" "_minus_"
-            |> String.replace "*" "_star_"
-            |> String.replace "/" "_slash_"
-            |> String.replace "<" "_lt_"
-            |> String.replace ">" "_gt_"
-            |> String.replace "=" "_eq_"
-            |> String.replace "&" "_amp_"
-            |> String.replace "|" "_pipe_"
-            |> String.replace "!" "_bang_"
-            |> String.replace "?" "_question_"
-            |> String.replace ":" "_colon_"
-            |> String.replace "." "_dot_"
-            |> String.replace "$" "_dollar_"
+sanitizeName =
+    StableNames.sanitizeName

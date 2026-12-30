@@ -4,25 +4,25 @@ module TestLogic.Monomorphize.LambdaSetJoinHonesty exposing (expectHonestJoins)
 the lambda set the join claims is not smaller than what its branches bring:
 no join is a _false singleton_, and more generally no join is a complete set
 that leaves out a member a branch is known to carry, or that claims
-completeness while a branch's members are unknown. The failure messages name
-this check `LSS_026`.
+completeness while a branch's members are unknown.
 
 A _lambda set_ is the annotation on an arrow of a `MonoType`
 (`Compiler.IR.Mono.LambdaSetAnno`) naming the function values, its _members_,
 that can reach that arrow. `LSet ms` claims that `ms` is complete, `LPartial ms`
 that at least `ms` arrive, and `LTop` and `LVar` name none (consumers treat an
-`LVar` as ⊤). A complete one-member set is what later passes devirtualize: a
+`LVar` as ⊤). A complete one-member set is what later passes can devirtualize: a
 call through it becomes a direct call to the member, so a set that leaves out
 a function which really arrives makes a wrong program, not a slow one.
 
-LSS\_026 (honest empty-as-source) is the rule that a resolution which reaches a
-source slot nothing wrote, while it carries members, resolves to ⊤ and never to
-a set: a dangling inflow is unknown, not empty. Its pipeline witness,
-`Compiler.Monomorphize.Solver.LssHonestSourcesPipelineTest`, pins it on
-`pickG c f = if c then f else incr`: the join of the parameter `f` with the
-global `incr` must not read back as `{incr}`. That test checks the one result
-of the one caller it knows about; this module states the property at every
-join of every program.
+The solver engine finds a set by following the arrow's inflows back to their
+sources. The rule these joins depend on is that a resolution which collects
+members and also reaches a source nothing has written gives ⊤ and never a set:
+such an inflow is unknown, not empty.
+`Compiler.Monomorphize.Solver.LssHonestSourcesPipelineTest` tests that rule on
+functions such as `pickG c f = if c then f else incr`, where the join of the
+parameter `f` with the global `incr` must not read back as `{incr}`. It looks at
+the results of the callers in its own fixtures; this module checks the `if` and
+`case` joins of whatever program it is given.
 
 The _head annotation_ of an expression is the one on the outermost arrow of its
 type (`Mono.headAnno`), and an expression whose type is not a function has
@@ -34,7 +34,7 @@ branch's head annotation:
 
   - `LSet ms` or `LPartial ms` passes when every member of `ms` is in `js`;
   - `LTop` or `LVar` fails: the branch's members are unknown, so `js` claims a
-    completeness it does not have, which is the case LSS\_026 forbids.
+    completeness it does not have.
 
 A join whose own head annotation is `LTop`, `LVar` or `LPartial` claims no
 completeness and always passes.
@@ -49,8 +49,7 @@ dishonest join the solver makes is told apart from one the later passes make.
 Among what is not checked:
 
   - joins that are not an `if` or a `case`, such as two call sites of one
-    function, which share a specialization through the registry's join of
-    demands (LSS\_010);
+    function that share a specialization, whose demands the registry joins;
   - annotations other than the head of the join's type, such as the arrows of
     a function value's result or of a function inside a record;
   - whether a member in `js` can really arrive (an over-large set is sound).
@@ -69,7 +68,7 @@ import TestLogic.TestPipeline as Pipeline
 {-| Compiles `srcModule` with `runToGlobalOpt` and passes when no join in the
 solver engine's graph or the optimized graph claims a complete set its branches
 do not support. It fails with the pipeline's message when compilation fails,
-and otherwise with one line per dishonest branch.
+and otherwise with one line per dishonest branch, for the first 20 at most.
 -}
 expectHonestJoins : Src.Module -> Expectation
 expectHonestJoins srcModule =

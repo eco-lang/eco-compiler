@@ -1,7 +1,13 @@
 module CrashRun exposing (main)
 
-{-| The third plain test crashes while running, after logging: the worker dies with the slot naming id 2,
-running, and the partial log flushed.
+{-| A crash while a test is running. The third plain test, id 2, writes a `Debug.log` and then calls
+`Debug.todo`.
+
+A native worker dies. The slot, the small file in which a worker notes what it is doing, must then
+name id 2 and the phase `running`, and the earlier results and the crashing test's partial log must
+have been written out. On JavaScript and the JVM elm-explorations/test catches the crash, so it is
+that test's failure, with its log, and the fourth test runs too.
+
 -}
 
 import Eco.Test.Worker

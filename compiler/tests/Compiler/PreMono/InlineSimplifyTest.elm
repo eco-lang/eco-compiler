@@ -4,20 +4,19 @@ module Compiler.PreMono.InlineSimplifyTest exposing (suite)
 typed global graph before monomorphization.
 
 The pass is off by default in a build, and none of the `TestPipeline` stages
-runs it, so without these tests a change that stopped it finding anything to
-inline, made it inline the self-recursive fixture, or made it ignore its size
-threshold would go unnoticed. What a candidate is, and which globals are refused, is
-described in `Compiler.PreMono.InlineSimplify`. In brief, a _candidate_ is a
-top-level function the pass is willing to inline, and the pass reports what it
-did as a `Metrics` record of counters.
+runs it, so little else would show that it had begun to take a self-recursive
+function or to ignore its size threshold. What a candidate is, and which globals
+are refused, is described in `Compiler.PreMono.InlineSimplify`. In brief, a
+_candidate_ is a top-level function the pass is willing to inline, and the pass
+reports what it did as a `Metrics` record of counters.
 
 Every test builds a one-module program, runs `TestPipeline.runToAssigned` on it
 to get the global graph with its type ids assigned, and calls
 `InlineSimplify.optimize` on that graph directly. A pipeline failure fails the
-test. The graph is not quite the one a build hands to the pass: a build with
-alias forwarding and eta-expansion switched on, as they are by default, first
-applies them to it, and a build assigns ids with the flags of the engine it
-uses.
+test. The graph is not quite the one a build hands to the pass: the build first
+runs the other pre-monomorphization passes on it, as
+`Compiler.Pipeline.Steps.preMono` lists them, and assigns ids with the flags of
+the engine it uses.
 
 There are two fixtures. `addOneModule` has a one-parameter `addOne` and a
 `testValue` that calls it with one argument. `countDownModule` has a

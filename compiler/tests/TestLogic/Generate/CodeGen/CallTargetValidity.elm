@@ -2,8 +2,8 @@ module TestLogic.Generate.CodeGen.CallTargetValidity exposing (expectCallTargetV
 
 {-| A call in the generated MLIR that names a function the module does not
 define, or that reaches an extern placeholder while a real definition of the
-same function exists, is a code generation error (CGEN\_044). This module checks
-the MLIR generated for one test program for both.
+same function exists, is a code generation error. This module checks the MLIR
+generated for one test program for both.
 
 The program is compiled to MLIR with `TestLogic.TestPipeline.runToMlir`. Every
 `eco.call` op, at any depth, is then looked up by its `callee` among the
@@ -15,18 +15,22 @@ definition.
 
 An _extern placeholder_ is the `func.func` that
 `Compiler.GenerateMlir.Functions.generateExtern` emits for a `MonoExtern` node
-of the monomorphized graph: a body that only returns a default value, standing
-in for an implementation the linker provides. It is recognised through the
+of the monomorphized graph, a global whose code is not in the graph. Its body
+only returns a default value, so a call that reaches it by mistake gets that
+value instead of a result. It is recognised through the
 graph, not by the shape of its body, so a real function whose body happens to
 fold to a constant is not mistaken for one. A function is matched to its node
-by the `_$_<SpecId>` suffix of its symbol; one that is not, such as a kernel
-declaration, is never a placeholder.
+by its symbol: the placeholders are the symbols the registry gives the
+`MonoExtern` specs (`StableNames.symbolOf`), so a symbol's suffix is never
+parsed to find one. A function whose symbol is not among them, such as a kernel
+declaration, is not a placeholder.
 
 The _base name_ of a symbol is the part before its last `_$_`, or the whole
-symbol when it has none. `Compiler.GenerateMlir.Functions` names a
-specialized function with its module-qualified name, then `_$_`, then a
-specialization id, so functions that share a base name are specializations of
-one source function.
+symbol when it has none. In the symbol of a specialization, `_$_` separates the
+name of the source function from the stable hash of the specialization's key (or,
+with `names.stable` off, its id), as `Compiler.IR.Mono.StableNames` describes.
+Specializations of one source function therefore share a base name,
+and so do the closures named after them.
 
 An `eco.call` with no `callee` attribute is not checked.
 
@@ -36,6 +40,7 @@ An `eco.call` with no `callee` attribute is not checked.
 
 import Array
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Source as Src
 import Dict exposing (Dict)
 import Expect exposing (Expectation)
@@ -68,19 +73,19 @@ expectCallTargetValidity srcModule =
             Expect.fail ("Compilation failed: " ++ err)
 
         Ok { mlirModule, monoGraph } ->
-            violationsToExpectation (checkCallTargetValidity (externSpecIds monoGraph) mlirModule)
+            violationsToExpectation (checkCallTargetValidity (externSymbols monoGraph) mlirModule)
 
 
-{-| The SpecIds of the `MonoExtern` nodes of `monoGraph`.
+{-| Returns the symbols of the `MonoExtern` nodes of `monoGraph`.
 -}
-externSpecIds : Mono.MonoGraph -> Set Int
-externSpecIds (Mono.MonoGraph data) =
+externSymbols : Mono.MonoGraph -> Set String
+externSymbols (Mono.MonoGraph data) =
     Array.toIndexedList data.nodes
         |> List.filterMap
             (\( specId, maybeNode ) ->
                 case maybeNode of
                     Just (Mono.MonoExtern _) ->
-                        Just specId
+                        Just (StableNames.symbolOf data.registry specId)
 
                     _ ->
                         Nothing
@@ -89,11 +94,11 @@ externSpecIds (Mono.MonoGraph data) =
 
 
 {-| Returns one violation for each `eco.call` in `mlirModule` whose callee is
-undefined, or is an extern placeholder (its SpecId is in `externs`) while a
+undefined, or is an extern placeholder (its symbol is in `externs`) while a
 function with its base name is a real definition, in the order the calls are
 found.
 -}
-checkCallTargetValidity : Set Int -> MlirModule -> List Violation
+checkCallTargetValidity : Set String -> MlirModule -> List Violation
 checkCallTargetValidity externs mlirModule =
     let
         funcDefs =
@@ -133,7 +138,7 @@ A leading `@` is dropped from the callee before it is looked up. An op with no
 `callee` attribute gives `Nothing`.
 
 -}
-checkCallOp : Set Int -> Dict String MlirOp -> MlirOp -> Maybe Violation
+checkCallOp : Set String -> Dict String MlirOp -> MlirOp -> Maybe Violation
 checkCallOp externs funcDefs op =
     case getStringAttr "callee" op of
         Nothing ->
@@ -178,36 +183,19 @@ checkCallOp externs funcDefs op =
                         Nothing
 
 
-{-| Returns `True` when the symbol `name` ends in `_$_<SpecId>` for a SpecId in
+{-| Returns `True` when the symbol `name` is one of the extern placeholders
 `externs`.
 -}
-isExternPlaceholder : Set Int -> String -> Bool
+isExternPlaceholder : Set String -> String -> Bool
 isExternPlaceholder externs name =
-    case specIdOf name of
-        Just specId ->
-            Set.member specId externs
-
-        Nothing ->
-            False
-
-
-{-| The SpecId after the last `_$_` of `name`, if it is a number.
--}
-specIdOf : String -> Maybe Int
-specIdOf name =
-    case List.reverse (String.split "_$_" name) of
-        last :: _ :: _ ->
-            String.toInt last
-
-        _ ->
-            Nothing
+    Set.member name externs
 
 
 {-| Returns the name of a function in `funcDefs`, other than `stubName`, that
 has the same base name as `stubName` and is not an extern placeholder. Of
 several, the first in name order is returned.
 -}
-findRealDefinition : Set Int -> String -> Dict String MlirOp -> Maybe String
+findRealDefinition : Set String -> String -> Dict String MlirOp -> Maybe String
 findRealDefinition externs stubName funcDefs =
     let
         baseName =

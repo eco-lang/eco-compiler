@@ -19,7 +19,7 @@ A name is checked only by `parser`, and by `decoder` and `keyDecoder`, which
 use it; the binary decoders check nothing. The author starts with an ASCII
 letter or digit and continues with letters and digits; the project starts with
 a lowercase letter and continues with lowercase letters and digits. Either part
-may also contain dashes, but not two in a row nor one that ends the input, and
+may also contain dashes, but not two in a row nor one that ends the part, and
 each part is shorter than 256 characters.
 
 `toString`, `toChars`, `toUrl` and `toJsonString` give the same text,
@@ -30,9 +30,9 @@ A _kernel package_ is one whose author is `elm`, `elm-explorations` or `eco`,
 which is what `isKernel` tests. What a kernel package may do that others may
 not is decided by the modules that ask.
 
-`suggestions` maps a few commonly imported module names to the package that
-provides each, and `nearbyNames` picks, from a list of names, the few closest
-to a given one.
+`suggestions` maps some module names to the package that provides each, and
+`nearbyNames` picks, from a list of names, up to four that are closest to a
+given one.
 
 The binary codecs write the author and then the project as two strings. The `S`
 variants write them through a `StringTable`, as `Compiler.Core.StringTable`
@@ -358,7 +358,7 @@ eco =
 
 
 {-| A table from module name to the package that provides the module, for
-fourteen commonly imported modules of `elm/browser`, `elm/file`, `elm/html`,
+fourteen modules of `elm/browser`, `elm/file`, `elm/html`,
 `elm/http`, `elm/json`, `elm/random`, `elm/time` and `elm/url`.
 
 A module that is not listed has no entry, even when it belongs to one of those
@@ -491,10 +491,9 @@ column at which it failed.
 
 The author starts with an ASCII letter or digit and continues with letters and
 digits. The project starts with a lowercase letter and continues with lowercase
-letters and digits. Either part may contain dashes, and fails on two in a row
-or on a dash that ends the input. A dash just before some other character that
-cannot continue the part is kept as its last character, so `elm-/core` reads
-with the author `elm-`. Each part must be shorter than 256 characters.
+letters and digits. Either part may contain dashes, but fails on two in a row
+or on a dash that ends the part, so `elm-/core` is not a name. Each part must be
+shorter than 256 characters.
 
 The parser stops at the first character that cannot continue the project and
 leaves the rest of the input unread.
@@ -648,8 +647,8 @@ nameDecoderS st =
     Bytes.Decode.map2 Tuple.pair (StringTable.stringDec st) (StringTable.stringDec st)
 
 
-{-| Returns the collector `acc` after giving it the author and then the project
-of a name. It keeps each as its own rule decides.
+{-| Returns the collector `acc` with the author and the project of a name added,
+the two strings that `nameEncoderS` writes.
 -}
 collectStringsFromName : Name -> StringTable.Collector -> StringTable.Collector
 collectStringsFromName ( author, project ) acc =

@@ -1,11 +1,19 @@
 module BytesFormsInlineTest exposing (main)
 
-{-| A Bytes decoder reads its buffer's length and first byte inline (plans/native-perf-gaps-from-jvm-study.md
-P5.1): `header.size` for every form, the bytes in the object for a plain buffer, the runtime call for a large
-buffer or a slice. Each form is decoded here: the empty Bytes (an embedded constant), a small buffer, a large one
-(over the 8 KiB large-object threshold), a slice of each (`Bytes.Decode.bytes` of 32 bytes or more), and a slice
-of a slice. Each line is the width, the sum of the bytes (a count loop of unsignedInt8), and the first four bytes
-as a big-endian unsignedInt32.
+{-| The native runtime stores a `Bytes` value in several forms, and compiled code that decodes one
+finds its first byte by a rule that depends on the form (`expandByteBufferAccessors` in
+runtime/src/codegen/EcoBackend.cpp). A wrong rule for one form could give wrong numbers for that
+form and leave the others right.
+
+The forms decoded here are the empty `Bytes`, which is a constant; a small buffer; a large one, of
+more than the 8 KiB above which an object is stored apart; a slice of each buffer, which refers to
+the buffer's bytes instead of copying them; and a slice of a slice. `Bytes.Decode.bytes` makes a
+slice when it takes 32 bytes or more.
+
+Each line gives the width, the sum of the bytes, and the first four bytes as a big-endian integer.
+The empty `Bytes` has no first four, so there the last is `Nothing`. In the program eco compiles,
+the first four bytes are read by compiled code, and the sum by the runtime's own decoder, so it is
+the first four that test the rule.
 
 -}
 
@@ -23,6 +31,8 @@ import Html
 -- CHECK: sliceSlice: (3000,Just 386604,Just 1802268014)
 
 
+{-| Returns the sum of the bytes, read one at a time by a decoder loop.
+-}
 sumBytes : Bytes -> Maybe Int
 sumBytes bs =
     D.decode
@@ -38,16 +48,23 @@ sumBytes bs =
         bs
 
 
+{-| Returns the width, the sum of the bytes and the first four bytes as a big-endian integer.
+-}
 describe : Bytes -> ( Int, Maybe Int, Maybe Int )
 describe bs =
     ( Bytes.width bs, sumBytes bs, D.decode (D.unsignedInt32 BE) bs )
 
 
+{-| Creates `n` bytes that count up from 0 and start again after 255.
+-}
 bytesOf : Int -> Bytes
 bytesOf n =
     E.encode (E.sequence (List.map (\i -> E.unsignedInt8 (modBy 256 i)) (List.range 0 (n - 1))))
 
 
+{-| Returns the `len` bytes that follow the first `skip`, or the empty `Bytes` if there are too
+few.
+-}
 sliceOf : Int -> Int -> Bytes -> Bytes
 sliceOf skip len bs =
     D.decode (D.map2 (\_ b -> b) (D.bytes skip) (D.bytes len)) bs

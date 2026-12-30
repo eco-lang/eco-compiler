@@ -1,16 +1,20 @@
 // The parallel copier of the semi-space minor collection. `NurserySpace::minorGC` calls `minorGCParallel` in place of
 // the serial copier when `chooseMinorWorkers` returns a nonzero thread count, and keeps its own work before and after.
 //
-// A run has fixed phases: worker 0 evacuates every root alone; its grey entries are dealt round-robin into the
-// workers' deques; the workers drain the grey work together under `markwork::runMarkerLoop`, which owns stealing
-// and termination; the LABs are closed; and worker 0 merges the workers' counts and applies the large-body
-// operations they deferred. Two workers that reach the same from-space object agree on which copies it through the
-// claim protocol of `MinorWork.hpp`.
+// A run has fixed phases. Worker 0, which is the calling thread, evacuates every root alone. The grey entries on its
+// private stack are dealt round-robin into the workers' deques. The workers then drain the grey work together under
+// `markwork::runMarkerLoop`, which owns stealing and termination. Once they have stopped, worker 0 closes the LABs,
+// adds up the workers' counts, and applies the large-body operations that they deferred. Two workers that reach the
+// same from-space object agree on which copies it through the claim protocol of `MinorWork.hpp`. A young large object
+// is not copied, and `ylos_mu_` decides which worker reaches it first.
 //
-// A grey entry (`markwork::objEntry`, `markwork::chunkEntry`) names a copied or reached object still to be scanned,
-// or a later chunk of a large boxed array. Each worker keeps new entries on a private stack. Every 32nd push and every
-// 64th take, if it holds at least 64 and its deque looks empty, it moves half of them to the deque, where others can
-// steal them; it moves all of them there before it goes idle.
+// A grey entry names an object still to be scanned (`markwork::objEntry`), or a later chunk of a large array or list
+// backing (`markwork::chunkEntry`). The field of an object entry is 1 for a young large object that stays young, and
+// otherwise 0. That is how a scan tells such a parent, which lies outside the nursery, from a promoted one.
+//
+// Each worker keeps new entries on a private stack. It considers sharing them after a push that leaves a multiple of
+// 32 there, and after every 64th entry it takes from there: if at least 64 are left and its deque looks empty, half of
+// them move to the deque, where others can steal them. It moves all of them there before it goes idle.
 
 #include "NurserySpace.hpp"
 
@@ -28,7 +32,8 @@
 #include "StackMapRoots.hpp"
 
 #if ECO_HEAP_VALIDATE
-// NurserySpace.cpp's per-thread scan-parent diagnostics (thread_local).
+// The object that `scanEntryP` or `scanObject` last began to scan on this thread, with its tag and size.
+// NurserySpace.cpp defines them and prints them in its reports.
 extern thread_local void* g_scan_parent;
 extern thread_local int g_scan_tag;
 extern thread_local Elm::u32 g_scan_size;
@@ -44,8 +49,9 @@ static_assert(mw::kTagForward == static_cast<uint64_t>(Tag_Forward),
 
 namespace {
 
-// Returns whether an object with tag `tag` can hold references that `scanEntryP` must follow, so that its copy needs a
-// grey entry. Large string and byte headers are not among them: their body is dealt with when they are copied.
+/// Returns whether an object with tag `tag` can hold references that `scanEntryP` must follow, so that its copy needs
+/// a grey entry. False for the header of a large String or Bytes: its one reference is to its body, which does not
+/// move, and `copyClaimed` records that body for `minorGCParallel` to report.
 inline bool tagHasChildren(uint32_t tag) {
     switch (tag) {
         case Tag_Tuple2: case Tag_Tuple3: case Tag_Custom: case Tag_Record:
@@ -59,13 +65,13 @@ inline bool tagHasChildren(uint32_t tag) {
     }
 }
 
-// Returns the header whose bits are the word `w`.
+/// Returns the header whose bits are the word `w`.
 inline Header headerOf(uint64_t w) {
     Header h;
     std::memcpy(&h, &w, sizeof(h));
     return h;
 }
-// Returns the word whose bits are the header `h`.
+/// Returns the word whose bits are the header `h`.
 inline uint64_t wordOf(const Header& h) {
     uint64_t w;
     std::memcpy(&w, &h, sizeof(w));
@@ -73,7 +79,8 @@ inline uint64_t wordOf(const Header& h) {
 }
 
 #if ECO_HEAP_VALIDATE
-// Prints a failed parallel-minor check, `what`, with two addresses and two numbers for context, and aborts.
+/// Prints the failed check `what` on standard error, with two addresses and two numbers for context, and aborts. The
+/// addresses are only printed, and may be null.
 [[noreturn]] void pmFail(const char* what, const void* a, const void* b = nullptr,
                          uint64_t x = 0, uint64_t y = 0) {
     std::fprintf(stderr, "[heap-validate] %s: %p %p (%llu, %llu)\n", what, a, b,
@@ -124,7 +131,7 @@ void NurserySpace::pushGreyP(MinorWorker& w, uint64_t e) {
     if ((n & 31) == 0) publishHalfP(w);
 }
 
-// Each order keeps the half its owner takes next: LIFO takes from the back, FIFO from `head`.
+// The owner takes from `head` in FIFO order and from the back otherwise, so the half to give away is at the other end.
 void NurserySpace::publishHalfP(MinorWorker& w) {
     const size_t n = w.stack.size() - w.head;
     if (n < 64 || !w.deque.emptyApprox()) return;
@@ -150,15 +157,22 @@ void NurserySpace::publishAllP(MinorWorker& w) {
 }
 
 // TLA-REGION(NP.MinorEnv) begin
-// The environment `markwork::runMarkerLoop` drives in a parallel minor: participant `i` is `minor_workers_[i]`, an
-// entry is scanned by `scanEntryP`, and a worker's private stack is published to its deque by `publishAllP`.
+/// The environment that `markwork::runMarkerLoop` drives in a parallel minor. Participant `i` is `minor_workers_[i]`.
+///
+/// It refers to the nursery, which must outlive it, and holds no state of its own, so each thread makes one for itself.
 struct NurserySpace::MinorEnv {
+    /// Selects the parallel form of the loop, with stealing and the termination protocol. A run with one worker uses
+    /// it too, and then has no one to steal from.
     static constexpr bool kParallel = true;
     NurserySpace& ns;
+    /// Returns the counters of worker `i`, which last as long as the nursery.
     mk::MarkerCounters& counters(unsigned i) { return ns.minor_workers_[i]->ctr; }
-    // Returns an entry of worker `i`'s private stack in its order, or else one taken from its deque. Every 64th take
-    // may publish half of what remains, and a FIFO stack's consumed prefix is erased once it is at least 4096
-    // entries and half the stack.
+    /// Returns an entry from worker `i`'s private stack, or from its deque if the stack is empty, or `kEmpty` if both
+    /// are. Worker `i`'s thread only. `fifo_order_` sets the order of the stack but not of the deque.
+    ///
+    /// Every 64th entry taken from the stack is followed by `publishHalfP`. In FIFO order the consumed front of the
+    /// stack is erased only once nothing follows it, or it is at least 4096 entries and half the stack, so that few
+    /// takes move entries.
     uint64_t takeOwn(unsigned i) {
         MinorWorker& w = *ns.minor_workers_[i];
         if (w.stack.size() != w.head) {
@@ -182,20 +196,26 @@ struct NurserySpace::MinorEnv {
         }
         return w.deque.take();
     }
-    // Returns an entry stolen from worker `v`'s deque.
+    /// Returns an entry stolen from worker `v`'s deque, `kEmpty` if that looked empty, or `kAbort` if another thread
+    /// won the race for the entry.
     uint64_t stealFrom(unsigned v) { return ns.minor_workers_[v]->deque.steal(); }
-    // Returns whether any deque looks non-empty. Private stacks are not counted, though the marker loop's contract
-    // allows it: no other worker can take private entries, and an owner publishes them all before it goes idle.
-    // Counting them would wake idle workers only to fail to steal while one worker walks a long chain.
+    /// Returns whether any worker's deque looks non-empty.
+    ///
+    /// Private entries are not counted. No other worker can take them, so waking for them would only lead to failed
+    /// steals, for as long as one worker follows a long chain. The run cannot end while there are any, because a worker
+    /// moves all of its own to its deque before it goes idle.
     bool anyWork() {
         for (unsigned i = 0; i < ns.par_n_; ++i) {
             if (!ns.minor_workers_[i]->deque.emptyApprox()) return true;
         }
         return false;
     }
-    // Prefetches the from-space objects that the entry's first few boxed fields refer to, for list cells, pairs and
-    // custom values, when `prefetch_children_` is set. The entry itself is a recent copy; its children are the
-    // likely cache misses of its scan.
+    /// Prefetches the from-space objects that the object of entry `e` refers to, if `prefetch_children_` is set and
+    /// the object is a list cell, a pair or a custom value, of which only the first four fields are considered. Does
+    /// nothing for a chunk entry.
+    ///
+    /// The object itself was copied or reached earlier in this minor, so the objects it refers to are the likelier
+    /// cache misses of its scan.
     void prefetch(uint64_t e) {
         if (!ns.prefetch_children_ || mk::isChunk(e)) return;
         void* obj = mk::entryAddr(e);
@@ -228,16 +248,16 @@ struct NurserySpace::MinorEnv {
                 break;
         }
     }
-    // Scans `e` for worker `self`.
+    /// Scans `e` for worker `self`.
     void scan(unsigned self, uint64_t e) { ns.scanEntryP(*ns.minor_workers_[self], e); }
-    // Moves worker `self`'s private entries to its deque.
+    /// Moves worker `self`'s private entries to its deque.
     void publishAll(unsigned self) { ns.publishAllP(*ns.minor_workers_[self]); }
 };
 // TLA-REGION(NP.MinorEnv) end
 
 namespace {
-// The arguments `minorWorkerEntry` receives through the gang: the nursery and the run's slice control, neither owned
-// and neither null. Both must outlive the `gang->run` call.
+/// What `minorWorkerEntry` receives through the gang: the nursery and the run's slice control. Neither is owned or
+/// may be null, and both must outlive the gang's run.
 struct MinorRunArgs {
     NurserySpace* ns;
     mk::SliceControl* ctl;
@@ -288,7 +308,8 @@ void* NurserySpace::copyClaimed(MinorWorker& w, void* obj, uint64_t hw, bool par
 #endif
     } else {
 #if ECO_HEAP_VALIDATE
-        // PM5: a child of a promoted parent is expected to be old enough to promote too; if not, abort.
+        // A promoted parent would now hold a reference to a young object, and no later minor would find that
+        // reference to update it.
         if (parent_old) {
             pmFail(hd.builder ? "PM5: builder reached as child of a promoted parent (HEAP_BUILDER_003)"
                               : "PM5: child of a promoted object has age < promotion_age",
@@ -307,17 +328,21 @@ void* NurserySpace::copyClaimed(MinorWorker& w, void* obj, uint64_t hw, bool par
 #endif
     }
     if (hd.tag == Tag_LargeStringHeader || hd.tag == Tag_LargeByteHeader) {
-        // The body is promoted or marked seen by worker 0 after the workers join (`minorGCParallel`).
+        // `minorGCParallel` reports the body to the old generation once the workers have stopped, because
+        // `promoteLargeHeader` and `markLargeBodySeen` take no lock. Both kinds of header have `body` at the same
+        // offset.
         const HPointer body = static_cast<LargeStringHeader*>(obj)->body;
         (promote ? w.lb_promoted : w.lb_seen).push_back(body);
     }
+    // The header is written from `hd`, because the one in `obj` reads BUSY.
     std::memcpy(static_cast<char*>(dst) + sizeof(Header), static_cast<char*>(obj) + sizeof(Header),
                 size - sizeof(Header));
     const uint64_t nw = wordOf(hd);
     std::memcpy(dst, &nw, sizeof(nw));
     if (__builtin_expect(test_minor_double_copy_every_ != 0, 0) && !promote &&
         (++w.claims_won % test_minor_double_copy_every_) == 0) {
-        // Negative control: an uncounted second copy (PM1 must fire).
+        // A deliberate fault for tests: a second copy, not counted, which the check at the end of the minor must find
+        // in a validate build.
         void* d2 = mw::labAllocate(tospace_, w.lab, w.lc, size, &NurserySpace::writeFiller);
         std::memcpy(d2, dst, size);
     }
@@ -339,7 +364,7 @@ void NurserySpace::evacuateP(MinorWorker& w, HPointer& slot, bool parent_old) {
     void* obj = Allocator::fromPointerRaw(slot);
     if (obj == nullptr) return;
     char* p = static_cast<char*>(obj);
-    if (p < heap_base_ || p >= heap_base_ + heap_reserved_) return;   // permanent space
+    if (p < heap_base_ || p >= heap_base_ + heap_reserved_) return;   // not in the heap, such as permanent space
     if (__builtin_expect(!isInFromSpace(obj), 1)) {
         if (__builtin_expect(par_oldgen_->mayBeYoungLarge(obj), 0)) reachYoungLargeP(w, obj, parent_old);
         return;
@@ -348,21 +373,22 @@ void NurserySpace::evacuateP(MinorWorker& w, HPointer& slot, bool parent_old) {
     for (;;) {
         if (mw::isForwardWord(hw)) {
             if (hw == mw::kBusy) { hw = waitPublishedP(w, obj); continue; }
-            slot = retarget(slot, mw::fwdAddr(hw));   // keeps a tagged word's bits 43-52 (HEAP_086)
+            slot = retarget(slot, mw::fwdAddr(hw));
             return;
         }
         if (mw::claim(obj, hw)) break;
         ++w.claim_races;
     }
     void* dst = copyClaimed(w, obj, hw, parent_old);
-    slot = retarget(slot, dst);   // keeps a tagged word's bits 43-52 (HEAP_086)
+    slot = retarget(slot, dst);
     if (tagHasChildren(headerOf(hw).tag)) pushGreyP(w, mk::objEntry(dst, 0));
 }
 // TLA-REGION(NP.evacuateP) end
 
 void NurserySpace::evacuateRawP(MinorWorker& w, uint64_t& raw) {
     if (isConstantBits(raw)) return;
-    // A tagged word (HEAP_086) is decoded to its address for the range test, and keeps its tag.
+    // The word may carry a constructor index above its address. The range test needs the address alone, and `evacuateP`
+    // keeps the index.
     void* obj = hpToAddr(hpFromBits(raw));
     if (obj == nullptr) return;
     char* p = static_cast<char*>(obj);
@@ -378,14 +404,13 @@ void NurserySpace::reachYoungLargeP(MinorWorker& w, void* obj, bool parent_old) 
     {
         std::lock_guard<std::mutex> g(ylos_mu_);
         OldGenSpace::LargeBodyMeta* m = par_oldgen_->youngLargeMeta(obj);
-        if (m == nullptr) return;   // an old object inside the bounding box
+        if (m == nullptr) return;   // an old object, perhaps one promoted by this minor
         ++w.ylos_reach_calls;
         if (m->color == minor_color_) return;   // already reached this minor
         m->color = minor_color_;
-        // A sweep slice may read this header word concurrently, so it is loaded and stored as one relaxed atomic word.
         Header hv = loadHeaderRelaxed(obj);
         if (!hv.builder && hv.age >= promotion_age_) {
-            par_oldgen_->promoteYoungLarge(obj);   // invalidates m
+            par_oldgen_->promoteYoungLarge(obj);   // `m` is now an old object's entry
             promoted = true;
         } else {
 #if ECO_HEAP_VALIDATE
@@ -402,7 +427,7 @@ void NurserySpace::reachYoungLargeP(MinorWorker& w, void* obj, bool parent_old) 
 #if ECO_HEAP_VALIDATE || P1_CENSUS_COMPILED
         w.promoted_log.push_back(obj);
 #endif
-        pushGreyP(w, mk::objEntry(obj, 0));   // scanned as a promoted (old) parent
+        pushGreyP(w, mk::objEntry(obj, 0));   // scanned as a promoted parent
     } else {
         pushGreyP(w, mk::objEntry(obj, 1));   // scanned in place as a young parent
     }
@@ -433,7 +458,7 @@ void NurserySpace::spineRunP(MinorWorker& w, Cons* prev) {
         }
         if (headerOf(hw).tag != Tag_Cons) { evacuateP(w, prev->tail, prev_old); break; }
         if (k == MINOR_SPINE_RUN) {
-            // Bounded run: the last copy is pushed; its scan continues the spine.
+            // The scan of the last copy continues the spine. Any worker may do it, once the entry is shared.
             pushGreyP(w, mk::objEntry(prev, 0));
             ++w.spine_splits;
             truncated = true;
@@ -449,9 +474,9 @@ void NurserySpace::spineRunP(MinorWorker& w, Cons* prev) {
         ++k;
     }
     if (needs_heads && k > 0) {
-        // The heads pass COUNTS cells (never "still in to-space": the next
-        // cell may be another worker's copy). A truncated run's last cell is
-        // not in it: that cell was pushed and its scan does its head.
+        // The cells copied above are found again by counting along their tails, because nothing about a cell shows who
+        // copied it, and the one after the last may be another worker's copy. The last cell of a truncated run is left
+        // out: the scan of its entry evacuates its head.
         const size_t m = truncated ? k - 1 : k;
         Cons* c = first;
         for (size_t i = 0; i < m; ++i) {
@@ -472,8 +497,10 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
     g_scan_size = hdr->size;
 #endif
     if (mk::isChunk(e)) {
-        // Chunk k >= 1 of a boxed Array / ListBacking. A young YLOS array is
-        // treated as young (the PM5 check is conservative for chunks).
+        // Chunk k >= 1 of an array or list backing of boxed elements. The entry holds the chunk number and does not
+        // say whether a large object is still young, so one in the young large objects' bounding box is taken to be.
+        // A wrong guess matters only in validate builds, where `evacuateP` then does not abort at a child too young
+        // for a promoted parent.
         const bool parent_old = !contains(obj) && !par_oldgen_->mayBeYoungLarge(obj);
         const uint64_t k = mk::entryField(e);
         if (hdr->tag == Tag_Array) {
@@ -507,7 +534,7 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
             break;
         }
         case Tag_Custom: {
-            Custom* c = static_cast<Custom*>(obj);   // header slots, then the tail (ext kind words)
+            Custom* c = static_cast<Custom*>(obj);   // the kinds of the first slots are all in `unboxed`
             const u32 n = hdr->size, h = n < Elm::CUSTOM_HDR_SLOTS ? n : Elm::CUSTOM_HDR_SLOTS;
             for (u32 i = 0; i < h; i++) unbox(c->values[i], Elm::kindInWord(c->unboxed, i) == 0);
             for (u32 i = h; i < n; i++) unbox(c->values[i], Elm::customSlotKind(c, i) == 0);
@@ -527,7 +554,7 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
             break;
         }
         case Tag_Closure: {
-            Closure* cl = static_cast<Closure*>(obj);   // APPLIED slots only (n_values)
+            Closure* cl = static_cast<Closure*>(obj);   // only the first `n_values` slots hold arguments
             for (u32 i = 0; i < cl->n_values; i++) unbox(cl->values[i], Elm::closureSlotKind(cl, i) == 0);
             break;
         }
@@ -548,6 +575,7 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
             if ((hdr->unboxed & 0x3) != 0) break;
             ListBacking* lb = static_cast<ListBacking*>(obj);
             u32 hi = hdr->size;
+            // The slots before `hd` are not in use. Chunk 0 is scanned here, and any others become entries.
             if (hdr->size - lb->hd > MINOR_CHUNK_ELEMS) {
                 for (uint64_t k = 1; lb->hd + k * MINOR_CHUNK_ELEMS < hdr->size; ++k) {
                     pushGreyP(w, mk::chunkEntry(obj, static_cast<uint32_t>(k)));
@@ -575,7 +603,7 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
         }
         case Tag_Array: {
             ElmArray* arr = static_cast<ElmArray*>(obj);
-            if ((arr->header.unboxed & 0x3) != 0) break;   // unboxed elements: no children
+            if ((arr->header.unboxed & 0x3) != 0) break;   // raw elements
             u32 hi = arr->length;
             if (arr->length > MINOR_CHUNK_ELEMS) {
                 for (uint64_t k = 1; k * MINOR_CHUNK_ELEMS < arr->length; ++k) {
@@ -597,7 +625,7 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
             evacuateP(w, static_cast<ElmByteBufferSlice*>(obj)->base, parent_old);
             break;
         case Tag_Hashed: {
-            // A raw Int, Float or Char value (kind 1 to 3, HEAP_089) is not a pointer.
+            // A value of another kind is a raw Int, Float or Char.
             ElmHashed* hd = static_cast<ElmHashed*>(obj);
             if (hashedValueKind(hd) == 0) evacuateP(w, hd->value.p, parent_old);
             break;
@@ -610,8 +638,8 @@ void NurserySpace::scanEntryP(MinorWorker& w, uint64_t e) {
         }
         case Tag_LargeStringHeader:
         case Tag_LargeByteHeader:
-            // Only a YLOS object can be an entry of such a tag; none exist
-            // (large headers are fixed 16-byte nursery objects).
+            // Not expected: `evacuateP` makes no entry for the copy of such a header, whose one reference is to its
+            // body, and `copyClaimed` has recorded that.
             break;
         default:
             break;
@@ -634,10 +662,10 @@ unsigned NurserySpace::chooseMinorWorkers(OldGenSpace& oldgen) {
 #endif
         return 0;
     }
-    // The to-space bound: survivors take at most `s` bytes. A LAB is retired only with at most lab/64 bytes left,
-    // so retirements number at most s / (lab - lab/64) + n (the + n covers a short last LAB per worker), each
-    // wasting at most lab/64; each worker also leaves one open LAB at the end. Within this bound to-space cannot
-    // overflow.
+    // The most to-space the copies can need. Survivors take at most `s` bytes. A LAB is retired only with at most
+    // lab/64 bytes left, so at most s / (lab - lab/64) full-sized LABs are retired, plus one for each worker, which
+    // allows for a last LAB cut short by the end of to-space. Each wastes at most lab/64. Each worker also leaves one
+    // LAB open at the end. If all that fits, to-space cannot overflow, unless a test has asked for second copies.
     const size_t lab = config_->minor_lab_bytes;
     const size_t rmax = lab / 64;
     const size_t waste = (s / (lab - rmax) + n) * rmax + static_cast<size_t>(n) * lab;
@@ -675,8 +703,9 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
     }
 
     fifo_order_ = config_->minor_fifo_order;
-    // A sweep slice before the copy, if the old generation is sweeping: the serial copier's per-promotion budget
-    // times the number of objects the previous minor promoted.
+    // The serial copier sweeps in small slices as it allocates room for promotions. Here a single slice is swept
+    // before the copying starts. Its budget is that of one small slice times the number of objects the last minor
+    // promoted.
     if (oldgen.gc_phase_ == GCPhase::Sweeping) {
         const size_t d = oldgen.config_->minor_sweep_divisor;
         const size_t per = (d == 0) ? 0 : oldgen.config_->sweep_work_budget / d;
@@ -698,7 +727,7 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
     oldgen.beginParallelPromotion(ctx, n);
     par_ctx_ = &ctx;
 
-    // Roots, on worker 0 alone, in the serial copier's order.
+    // The roots, on this thread alone, in the serial copier's order.
     MinorWorker& w0 = *minor_workers_[0];
     for (HPointer* root : root_set.getRoots()) evacuateP(w0, *root, false);
 #if ENABLE_GC_PHASE_TIMERS
@@ -756,7 +785,10 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
 #endif
     }
 
-    // Deal worker 0's grey entries round-robin. No member runs yet, and starting the gang publishes the pushes.
+    // Deals worker 0's private entries round-robin; any it has already shared stay in its deque. This thread may push
+    // to the other workers' deques because no other thread uses them until the run below starts. With more than one
+    // worker, `GCMarkGang::run` posts the run under the gang's lock, and that makes the pushes visible to the gang's
+    // threads.
     {
         std::vector<uint64_t> greys;
         greys.swap(w0.stack);
@@ -789,7 +821,7 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
             std::fflush(stderr);
             std::abort();
         }
-        w.deque.reset();   // retires grown arrays: nothing runs any more
+        w.deque.reset();   // frees outgrown buffers, as no other thread uses the deque now
     }
 
     uint64_t filler = 0;
@@ -798,7 +830,7 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
         for (unsigned i = 0; i < n; ++i) labs[i] = minor_workers_[i]->lab;
         bool skip_once = test_minor_skip_filler_;
         filler = mw::closeLabs(tospace_, labs, n, [&](char* p, size_t bytes) {
-            if (skip_once) { skip_once = false; return; }   // negative control (PM3)
+            if (skip_once) { skip_once = false; return; }   // a deliberate fault for tests
             writeFiller(p, bytes);
         });
         for (unsigned i = 0; i < n; ++i) filler += minor_workers_[i]->lc.filler_bytes;
@@ -807,7 +839,6 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
     scan_ptr_ = copy_ptr_;
     filler_bytes_to_ = filler;
 
-    // Merge, in worker order.
     uint64_t n_prom = 0, n_surv = 0, b_surv = 0;
     uint64_t min_units = UINT64_MAX, max_units = 0;
     young_large_scan_.clear();
@@ -842,7 +873,8 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
 #endif
     }
     last_minor_promoted_ = n_prom;
-    // Deferred large-body operations: every promotion before any sighting.
+    // The large-body operations that the workers deferred, promotions first. Marking a body as seen does nothing if
+    // it has been promoted.
     for (unsigned i = 0; i < n; ++i)
         for (const HPointer& b : minor_workers_[i]->lb_promoted) oldgen.promoteLargeHeader(b);
     for (unsigned i = 0; i < n; ++i)
@@ -871,7 +903,10 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
 #endif
 
 #if ECO_HEAP_VALIDATE
-    // PM1 (copies counted), PM2 (no slot left pointing into from-space), PM3 (to-space parses, fillers counted).
+    // Walks the copies in to-space. The messages name three checks. PM1: the objects and bytes found are those the
+    // workers counted, and as many promotions were logged as counted. PM2: no object found refers to from-space,
+    // except that the references of a Process are not checked, because `visitHeapChildren` declines it. PM3: to-space
+    // parses from object to object, and the filler bytes found are those counted.
     {
         uint64_t objs = 0, bytes = 0, fill = 0;
         for (char* p = toBase(); p < copy_ptr_;) {
@@ -885,8 +920,8 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
             } else {
                 ++objs;
                 bytes += sz;
-                validateCanonicalKinds(p, "parallel minor (to-space copy)");   // G1
-                visitHeapChildren(p, [&](HPointer& hp) {   // PM2: every slot updated
+                validateCanonicalKinds(p, "parallel minor (to-space copy)");
+                visitHeapChildren(p, [&](HPointer& hp) {
                     if (hp.ptr_ind != 0 || hp.ptr == 0) return;
                     void* c = Allocator::fromPointerRaw(hp);
                     if (c != nullptr && isInFromSpace(c))
@@ -913,7 +948,7 @@ void NurserySpace::minorGCParallel(OldGenSpace& oldgen, const StackMapRoots& sta
     }
 #endif
 #if ENABLE_GC_STATS
-    stats.pmin.drain_ns_sum += 0;   // no-op: drain time is added in NurserySpace.cpp
+    stats.pmin.drain_ns_sum += 0;   // adds nothing: `minorGC` adds the time of this whole call
 #endif
     par_oldgen_ = nullptr;
 }

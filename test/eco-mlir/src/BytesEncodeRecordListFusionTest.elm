@@ -1,6 +1,8 @@
 module BytesEncodeRecordListFusionTest exposing (main)
 
-{-| A length-prefixed list of records, encoded as `Bytes.Encode.sequence (count :: List.map encodeRecord records)` with each record's fields at mixed widths, encodes to the right bytes.
+{-| A length-prefixed list of records, encoded as
+`Bytes.Encode.sequence (count :: List.map encodeRecord records)` with each record's fields at mixed
+widths, encodes to the right bytes.
 
 Each record is written as an unsigned 32-bit big-endian `id`, a little-endian
 64-bit `value`, a signed 16-bit big-endian `delta` and an unsigned 8-bit `flag`,
@@ -11,16 +13,14 @@ records, including the extreme values `4294967295`, `32767` and `255`.
 
 ## eco
 
-Exercises bytes fusion of a length-prefixed list encoder whose list element is a record. The
-fused loop's item is the list element, and the body projects the record's fields and writes
-them at mixed widths. The loop once projected every head as `i64` (or `f64` when all writes were
-floats), because the body's writes are always primitive; for a record element that made
-`eco.project.record` take an `i64` operand and the module failed to parse. The head must be
-projected at the element's SSA type, `!eco.value` for a record (REP_BOUNDARY_003 in
-design_docs/invariants.csv).
+The encoder is fused into one loop over the list that writes each record's fields directly. The
+fields written are numbers but the list's elements are not, so the loop must read each element as a
+boxed value. Reading it as a raw number, from the type of the writes, gives `eco.project.record` an
+operand that is not a record. The CHECK-MLIR line asserts that the encoder was fused, by the `f64`
+write of `value`.
 
-The CHECK-MLIR line asserts the encoder was fused (a `eco.span.write_scalar f64` for `value`). The read-back
-is deliberately field by field, so it is not fused.
+The read-back is field by field on purpose, and is meant not to be fused. No line asserts that it is
+not.
 
 -}
 
@@ -35,6 +35,8 @@ import Bytes.Encode as E
 import Html exposing (text)
 
 
+{-| One element of the encoded list. The fields are encoded at four different widths.
+-}
 type alias Record =
     { id : Int
     , value : Float
@@ -43,6 +45,8 @@ type alias Record =
     }
 
 
+{-| Encodes a record in 15 bytes, its fields in order.
+-}
 encodeRecord : Record -> E.Encoder
 encodeRecord r =
     E.sequence
@@ -53,16 +57,22 @@ encodeRecord r =
         ]
 
 
+{-| Encodes the number of records in four bytes, followed by the records.
+-}
 encode : List Record -> Bytes
 encode records =
     E.encode (E.sequence (E.unsignedInt32 BE (List.length records) :: List.map encodeRecord records))
 
 
+{-| A decoder for what `encodeRecord` writes.
+-}
 recordDecoder : D.Decoder Record
 recordDecoder =
     D.map4 Record (D.unsignedInt32 BE) (D.float64 LE) (D.signedInt16 BE) D.unsignedInt8
 
 
+{-| Returns the four fields in order, separated by spaces.
+-}
 show : Record -> String
 show r =
     String.fromInt r.id ++ " " ++ String.fromFloat r.value ++ " " ++ String.fromInt r.delta ++ " " ++ String.fromInt r.flag

@@ -1,6 +1,9 @@
 module CrashBuild exposing (main)
 
-{-| Building test 3 of the suite crashes (Debug.todo): the worker dies with the slot naming id 3, building.
+{-| A crash while a test is being built, before it runs. The function that makes the tests of the
+indexed suite calls `Debug.todo` for index 3, and the worker dies. The slot, the small file in which
+a worker notes what it is doing, must then name test 3 and the phase `building`, and the results of
+the three tests before it must have been written out.
 -}
 
 import Eco.Test.Worker

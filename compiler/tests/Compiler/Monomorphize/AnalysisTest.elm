@@ -1,22 +1,26 @@
 module Compiler.Monomorphize.AnalysisTest exposing (suite)
 
-{-| Tests that `Compiler.Monomorphize.Analysis.computeCtorShapesForGraph` gives
+{-| Tests that `Compiler.Monomorphize.Analysis.computeCtorShapes` gives
 constructor shapes to the custom types a program reaches only through another
 type's constructor fields.
 
-The runtime reads and builds a port's payload, a program's flags and a Dynamic
-witness's type by its type-table entry, which lists every constructor of every
-custom type in it; a type registered with no shapes has an entry with no
-constructors, which nothing can build, and a check for a function inside the
-type (`Compiler.Monomorphize.PortTypes`, `DynamicTypes`) would miss one in its
-fields. The fixture declares `type Shape = Circle Point` and
+The runtime handles a port's payload, a host's flags and a value of a Dynamic
+witness's type by a description of the type, which is made from these shapes. If
+`Point` had none, its description would have no constructors, so that nothing could
+build a `Point` from it, and the search for a function inside a type
+(`Compiler.Monomorphize.DynamicTypes.findFunction`) would miss one in a field of
+`Point`. The fixture declares `type Shape = Circle Point` and
 `type Point = Point Int`, so `Point` is reached only through `Shape`.
 
-  - With `Shape` as a root (a port payload or host flags type) and no nodes,
-    the table has the shapes of `Shape` and of `Point`, and without the root it
-    has neither.
+  - From `Shape` alone (a port payload or host flags type), the table has the shapes of
+    `Shape` and of `Point`, and from no type it has neither.
   - A call whose `printType` is `Shape` (a Dynamic witness), in a node whose
-    own types do not mention it, gives the shapes of both.
+    own types do not mention it, gives the shapes of both. The type is among the
+    `printed` types of the node's part, and not among its `customs`.
+  - A constructor field that is a type parameter has the type of its argument, also
+    when the argument is the type variable with the first id. If the parameters
+    were numbered from that id, the argument would be replaced by the type of the
+    first parameter.
   - Through the whole pipeline, an incoming port of `Shape` whose tagger never
     takes the value apart registers `Shape` as its payload type, and the
     graph's table has the shapes of `Point`.
@@ -26,14 +30,16 @@ field type whose declaration is missing (it is left out).
 
 -}
 
-import Array
 import Compiler.Core.Annotation as A
+import Compiler.Core.Id as Id
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Interface.Basic as Basic
+import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.Monomorphize.Analysis as Analysis
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Parse.Module as Parse
 import Dict
 import Expect
@@ -41,27 +47,45 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| Returns the shapes for the custom types found in `types`.
+-}
+shapesOf : TypeEnv.GlobalTypeEnv -> List Mono.MonoType -> Mono.LayoutMap (List Mono.CtorShape)
+shapesOf env types =
+    Analysis.computeCtorShapes env (List.foldl Analysis.collectCustomTypesFromMonoType Analysis.noCustomTypes types)
+
+
+{-| The tests that the module docstring lists.
+-}
 suite : Test
 suite =
-    Test.describe "Analysis.computeCtorShapesForGraph: types reached only through constructor fields"
-        [ Test.test "a root's field types get their shapes too" <|
+    Test.describe "Analysis.computeCtorShapes: types reached only through constructor fields"
+        [ Test.test "a parameter's argument is not substituted into" <|
+            \_ ->
+                -- `type Step state a = Loop state | Done a`, at an argument that is the first type variable.
+                Analysis.instantiateCtorField [ "state", "a" ] [ Mono.mList Mono.MInt, Mono.MVar Id.first Mono.CEcoValue ] (Can.TVar "a")
+                    |> Expect.equal (Mono.MVar Id.first Mono.CEcoValue)
+        , Test.test "a root's field types get their shapes too" <|
             withTypeEnv declarations <|
                 \env ->
-                    Analysis.computeCtorShapesForGraph env [ shape ] Array.empty
+                    shapesOf env [ shape ]
                         |> ctorNames
                         |> Expect.equal [ "Circle", "Point" ]
         , Test.test "without the root, neither type has shapes" <|
             withTypeEnv declarations <|
                 \env ->
-                    Analysis.computeCtorShapesForGraph env [] Array.empty
+                    shapesOf env []
                         |> ctorNames
                         |> Expect.equal []
         , Test.test "a call's printType is a root" <|
             withTypeEnv declarations <|
                 \env ->
-                    Analysis.computeCtorShapesForGraph env [] (Array.fromList [ Just witnessNode ])
+                    shapesOf env (Contribution.ofNode witnessNode).printed
                         |> ctorNames
                         |> Expect.equal [ "Circle", "Point" ]
+        , Test.test "a printType is kept apart from the types of the node" <|
+            \_ ->
+                (Contribution.ofNode witnessNode).customs
+                    |> Expect.equal []
         , Test.test "a port payload's nested-only type gets its shapes through the pipeline" <|
             \_ ->
                 case parse portProgram of
@@ -124,16 +148,23 @@ testValue =
 """
 
 
+{-| The module `Test` of the fixture programs, in `eco/example`, the package that the
+test pipeline gives them.
+-}
 home : ModuleName.Canonical
 home =
     ModuleName.Canonical ( "eco", "example" ) "Test"
 
 
+{-| The type `Shape` of `declarations`.
+-}
 shape : Mono.MonoType
 shape =
     Mono.mCustom home "Shape" []
 
 
+{-| The type `Point` of `declarations`, which only a field of `Shape` mentions.
+-}
 point : Mono.MonoType
 point =
     Mono.mCustom home "Point" []

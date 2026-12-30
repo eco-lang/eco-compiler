@@ -1,0 +1,12 @@
+diff -ru a3/Compiler/IR/Typed/Optimized.elm b3/Compiler/IR/Typed/Optimized.elm
+--- a3/Compiler/IR/Typed/Optimized.elm	2026-12-27 10:17:13.313123334 +0000
++++ b3/Compiler/IR/Typed/Optimized.elm	2026-12-27 10:17:13.313123334 +0000
+@@ -269,7 +269,7 @@
+ metaOf expr =
+     case expr of
+         Bool _ _ meta ->
+-            meta
++            { meta | tipe = typeOf expr }
+ 
+         Chr _ _ meta ->
+             meta

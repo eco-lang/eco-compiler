@@ -1,8 +1,14 @@
 module CharCaseTest exposing (main)
 
-{-| `Char.toUpper` and `Char.toLower`, inline for ASCII since plans/eco-span-06-eta-expand.md E3: every one
-of the 128 ASCII code points both ways (the number that change and a checksum of all of them), non-ASCII letters whose simple and full case mappings agree (the kernel's), and `String.map`.
-Recorded from Elm on node.
+{-| `Char.toUpper` and `Char.toLower`, which compiled native code does inline for ASCII and leaves
+to the kernel for any other character.
+
+The 128 ASCII code points are mapped both ways, and the number that change and the sum of the
+results are printed: a mapping that also changed a neighbour of the letters, or missed one, would
+show there. `nonAscii` maps letters whose simple and full case mappings agree, and `mapped` uses
+both functions through `String.map`.
+
+The expected values are recorded from Elm on node.
 
 -}
 

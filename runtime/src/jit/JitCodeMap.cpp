@@ -1,13 +1,15 @@
 //===- JitCodeMap.cpp - The JIT code map a crash handler can read ---------===//
 //
-// A two-level table of segments, one per linked or announced object, that
-// grows without moving anything (plans/eco-run-jit-15-tooling-and-release.md,
-// D2). A fixed array of chunk pointers in BSS; chunks of segment pointers
-// allocated by the writer when the first segment of a chunk is published;
-// segments, their range arrays and names never freed. The writer stores the
-// chunk pointer and the segment pointer (release) before it raises the count
-// (release), so a reader that loads the count (acquire) sees everything below
-// it.
+// The map is a table of pointers to segments, in the order they were published,
+// that grows without moving anything. A fixed array in static storage points to
+// chunks, and a chunk is an array of segment pointers that the writer allocates
+// when it publishes the first segment that belongs there. Chunks and segments
+// are never freed.
+//
+// A reader learns from the segment count how much of the table it may look at.
+// The writer stores the chunk pointer and the segment pointer before it raises
+// the count with a release store, so a reader that loads the count with acquire
+// sees every entry below it complete.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,25 +21,37 @@
 namespace eco::run {
 namespace {
 
-/**
- * The ranges of one object, sorted by start.
- */
+/// The ranges published by one call of `publishCodeSegment`. Only `live` changes
+/// after construction.
 struct Segment {
+    /// Creates a live segment of the `count` ranges at `ranges`, which is kept,
+    /// not copied, and must never be freed. All of them must lie in [`lo`, `hi`).
     Segment(uint64_t lo, uint64_t hi, uint64_t key, const JitCodeRange *ranges, size_t count)
         : lo(lo), hi(hi), key(key), ranges(ranges), count(count) {}
 
     const uint64_t lo, hi, key;
-    const JitCodeRange *const ranges;
+    const JitCodeRange *const ranges;       ///< Sorted by start. Not owned; never null or freed.
     const size_t count;
-    mutable std::atomic<bool> live{true};   // cleared by retireCodeSegment
+    /// False once the segment is retired. Mutable because the table holds
+    /// pointers to const segments, and this is the one member that changes.
+    mutable std::atomic<bool> live{true};
 };
 
+/// An entry of a chunk: null until a segment is stored there, and not changed
+/// after that.
 using SegmentPtr = std::atomic<const Segment *>;
-constexpr size_t kChunkSize = 4096;   // segment pointers per chunk (32 KiB)
-constexpr size_t kMaxChunks = 1024;   // 4,194,304 segments in all
-std::atomic<SegmentPtr *> gChunks[kMaxChunks];   // a chunk is allocated once, never freed
+/// The number of segment pointers in one chunk, which makes a chunk 32 KiB.
+constexpr size_t kChunkSize = 4096;
+/// The number of chunks the table can have. With `kChunkSize` it limits the map
+/// to 4,194,304 segments, retired ones included.
+constexpr size_t kMaxChunks = 1024;
+/// The chunks, each null until it is allocated. A chunk is an array of
+/// `kChunkSize` entries, allocated once and never freed.
+std::atomic<SegmentPtr *> gChunks[kMaxChunks];
+/// The number of segments published so far, retired ones included.
 std::atomic<size_t> gSegmentCount{0};
 
+// A signal handler may use these atomics only because they take no lock.
 static_assert(std::atomic<SegmentPtr *>::is_always_lock_free);
 static_assert(SegmentPtr::is_always_lock_free);
 static_assert(std::atomic<size_t>::is_always_lock_free);
@@ -48,12 +62,12 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 bool publishCodeSegment(uint64_t key, const JitCodeRange *ranges, size_t count) {
     if (count == 0)
         return true;
-    const size_t n = gSegmentCount.load(std::memory_order_relaxed);   // writers only
+    const size_t n = gSegmentCount.load(std::memory_order_relaxed);   // Only the writer changes it.
     if (n >= kChunkSize * kMaxChunks)
         return false;
     SegmentPtr *chunk = gChunks[n / kChunkSize].load(std::memory_order_relaxed);
     if (!chunk) {
-        chunk = new SegmentPtr[kChunkSize]();   // value-initialised: all null
+        chunk = new SegmentPtr[kChunkSize]();   // The () makes every entry null.
         gChunks[n / kChunkSize].store(chunk, std::memory_order_release);
     }
     uint64_t hi = 0;
@@ -61,12 +75,13 @@ bool publishCodeSegment(uint64_t key, const JitCodeRange *ranges, size_t count) 
         hi = std::max(hi, ranges[i].end);
     const auto *seg = new Segment(ranges[0].start, hi, key, ranges, count);
     chunk[n % kChunkSize].store(seg, std::memory_order_release);
-    gSegmentCount.store(n + 1, std::memory_order_release);   // publish last
+    gSegmentCount.store(n + 1, std::memory_order_release);   // Last: this is what publishes the segment.
     return true;
 }
 
 const JitCodeRange *findJitCode(uint64_t pc) {
-    // Newest first: the latest object is the likeliest place of a crash.
+    // Newest first, because the segment published last must win.
+    // The null tests, here and in `retireCodeSegment`, are only a precaution: no entry below the count is null.
     for (size_t i = gSegmentCount.load(std::memory_order_acquire); i-- > 0;) {
         SegmentPtr *chunk = gChunks[i / kChunkSize].load(std::memory_order_acquire);
         if (!chunk)
@@ -74,7 +89,8 @@ const JitCodeRange *findJitCode(uint64_t pc) {
         const Segment *s = chunk[i % kChunkSize].load(std::memory_order_acquire);
         if (!s || pc < s->lo || pc >= s->hi || !s->live.load(std::memory_order_acquire))
             continue;
-        size_t a = 0, b = s->count;   // the first range with start > pc
+        // The search ends with `a` at the first range whose start is above pc, or at `count` if there is none.
+        size_t a = 0, b = s->count;
         while (a < b) {
             const size_t m = a + (b - a) / 2;
             if (s->ranges[m].start <= pc)

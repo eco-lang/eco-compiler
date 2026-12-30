@@ -1,24 +1,29 @@
 //===- Tls.hpp - eco/system kernel module Tls (internal) ------------------===//
 //
 // `Socket.Tls` opens TLS client connections and TLS listeners, and reports what a TLS handshake negotiated. This
-// component holds the three binding bodies behind it, which `TlsExports.cpp` binds to the kernel exports.
+// component holds the C++ functions that do so when the Task runs, one for each of the three kernel functions that
+// `TlsExports.cpp` exports. JavaScript output does not use them: it has a kernel of its own.
 //
-// A TLS connection is a TCP connection whose bytes pass through a TLS transport, so the bodies reuse the plain
-// socket machinery (`socketStartConnect`, `tcpListenOn`, `completeListen`) and add only two things: an OpenSSL
-// configuration, built by `TlsContext`, and a transport factory over it, made by `TlsTransport`. Building a
-// configuration may read certificate files and so may block, which the eco thread (the thread that runs the Elm
-// scheduler) must not do. It is therefore built on a `SysWorkPool` worker, and the socket work starts only once it
-// is ready.
+// A TLS connection is a TCP connection whose bytes pass through a TLS transport. The functions therefore reuse the
+// plain socket code (`socketContinueConnect`, `tcpListenOn`, `completeListen`) and add two things: a TLS configuration,
+// built by `TlsContext`, and a transport factory over it, made by `TlsTransport`. Building a configuration can block,
+// for example on reading certificate files, and the eco thread (the thread that runs the Elm scheduler) must not. It is
+// therefore built by a `SysWorkPool` job on a worker thread, and the socket work starts only if that succeeds.
 //
-// A connect therefore runs in two steps under one resume token. A pool job builds the client configuration; its
-// hand-off, on the eco thread, starts the connect with the TLS client factory under the same token
-// (`socketContinueConnect`), so the Task is not resumed in between. Killing the Task while the job is queued cancels it
-// (`SysWorkPool::cancel`); while it runs, the kill is recorded and the hand-off starts nothing; once the connect has
-// started, it cancels the connect (`cancelPendingConnect`). A listen needs one step: a single pool job builds the server configuration and then
-// opens the listening socket, and its completion records the listener in the shared listener table with the TLS
-// server factory, so accepting and closing work as they do for a plain listener.
+// A connect has two steps, the job and then the socket connect, but one resume token, the key under which the Task
+// waits. When the job has finished, its *hand-off* (`HandoffFn`), on the eco thread, starts the connect under the same
+// token, so no Elm code of this Task runs between the steps. What killing the Task does depends on how far it has got:
 //
-// On Windows there is no OpenSSL, and all three fail with the FErr code `ENOTSUP`.
+//   * Before a worker has started the job, the job is removed.
+//   * From then until the hand-off, the kill is recorded, and the hand-off starts no connect.
+//   * After the hand-off, `cancelPendingConnect` cancels the connect.
+//
+// A listen is one job, which builds the configuration and then opens the listening socket. A listener that its
+// completion opens is recorded in the table that plain listeners use, with a factory that gives each accepted
+// connection a TLS transport. A listen cannot be cancelled: if the Task is killed, the job still runs, and a listener
+// it opens stays open.
+//
+// On Windows there is no OpenSSL, and all three functions fail their Task with the FErr code `ENOTSUP`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,36 +34,50 @@
 
 namespace Eco::System {
 
-/// Connects over TLS to the address in `captured` and completes the Task with the connection, as
-/// `socketStartConnect` describes, or with an FErr. `resume` is the Task's resume closure; the kill handle is
-/// returned, or `()` on Windows, where the Task is resumed with an ENOTSUP failure before any work starts, and when
-/// socket IO is unavailable (`socketIoAvailable`), where it is resumed with that failure.
+/// Connects over TLS to the address in `captured` and completes the Task with the connection once the handshake has
+/// succeeded, or with an FErr. It is a `makeAsyncBinding` body: `resume` is the Task's resume closure, and it returns
+/// the kill handle, which does what the file comment describes. When it completes the Task at once, as it does on
+/// Windows and when socket IO is unavailable (`socketIoAvailable`), it returns `()` instead.
 ///
-/// `captured` is `tuple3( target, settings, tls )`, all boxed: `target` is `( String address, Int port, Int
-/// timeoutMs )`, `settings` is `( Bool noDelay, Int keepAliveSec )`, and `tls` is `( String serverName, ( Int mode,
-/// String pem ), List String alpn )`, with `mode` and `pem` as `buildTlsClientConfig` takes them. A negative timeout
-/// is treated as 0, no limit; it covers the TCP connect and the handshake together. A configuration that cannot be
-/// built fails the Task with its `TlsError` code, or `ERR_SSL_UNKNOWN` when that is empty.
+/// `captured` is the 3-tuple `( target, settings, tls )`, where:
+///
+/// - `target` is `( String address, Int port, Int timeoutMs )`. `address` is an IP address, not a host name.
+///   The timeout covers the TCP connect and the handshake together, but not building the configuration. Zero or less
+///   means no limit.
+/// - `settings` is `( Bool noDelay, Int keepAliveSec )`, as in `ConnectSpec`.
+/// - `tls` is `( String serverName, ( Int mode, String pem ), List String alpn )`, the arguments of
+///   `buildTlsClientConfig`, which says what they mean and what a `serverName` must not contain. Nothing here
+///   checks that.
+///
+/// If the configuration cannot be built, the Task fails with the code and message of the `TlsError`, with
+/// `ERR_SSL_UNKNOWN` for an empty code, and nothing is connected.
 HPointer tlsConnectBody(HPointer captured, HPointer resume);
-/// Opens a TLS listener on the address in `captured` and completes the Task with it as `completeListen` describes,
-/// or with an FErr. `resume` is the Task's resume closure; `()` is returned, as there is no kill handle.
+/// Opens a TLS listener on the address in `captured` and completes the Task with it as `completeListen` describes, or
+/// with an FErr. It is a `makeAsyncBinding` body: `resume` is the Task's resume closure. It returns `()`, because there
+/// is no kill handle.
 ///
-/// `captured` is `tuple3( target, settings, tls )`, all boxed: `target` is `( String address, Int port )`,
-/// `settings` is `( Int backlog, Bool ipv6Only )`, and `tls` is `( String certificateChain, String privateKey, List
-/// String alpn )`, passed to `buildTlsServerConfig` and `tcpListenOn`. A configuration that cannot be built fails
-/// the Task with its `TlsError` code, or `ERR_SSL_UNKNOWN` when that is empty, and no socket is opened. A socket
-/// opened by a job whose result is never completed is closed when that result is destroyed.
+/// `captured` is the 3-tuple `( target, settings, tls )`, where:
+///
+/// - `target` is `( String address, Int port )` and `settings` is `( Int backlog, Bool ipv6Only )`, the arguments of
+///   `tcpListenOn`.
+/// - `tls` is `( String certificateChain, String privateKey, List String alpn )`, the arguments of
+///   `buildTlsServerConfig`.
+///
+/// If the configuration cannot be built, the Task fails with the code and message of the `TlsError`, with
+/// `ERR_SSL_UNKNOWN` for an empty code, and no socket is opened.
 HPointer tlsListenBody(HPointer captured, HPointer resume);
-/// Returns a Task that succeeds with `( protocol, alpn, cipher )` of the TLS connection whose boxed Int id is
-/// `captured`: the text of what its handshake negotiated, with `alpn` `Nothing` when no ALPN protocol was agreed.
-/// It fails with `EINVAL` for an unknown id or a connection that is not TLS.
+/// Returns a Task that succeeds with `( protocol, alpn, cipher )`, what the handshake of the TLS connection with id
+/// `captured` negotiated. `protocol` and `cipher` are Strings, and `alpn` is a `Maybe String`, `Nothing` if no ALPN
+/// protocol was agreed. `captured` is the Int itself, not a heap word.
+///
+/// The Task fails with `EINVAL` if the connection is not TLS or `findConn` does not know the id.
 HPointer tlsInfoBody(uint64_t captured);
 
 #if ECO_TEST_HOOKS && !defined(_WIN32)
-/// Test-only access to the connect's table of in-flight configuration jobs (TLS-10). Eco thread only.
+/// Test-only access to the record of connects whose configuration job is in flight. Eco thread only.
 namespace TlsTesting {
-/// Returns the number of connects whose configuration job has not been drained or cancelled yet, for the current heap
-/// generation.
+/// Returns the number of connects of the current heap generation whose configuration job has been submitted and has
+/// neither reached its hand-off nor been cancelled before it started.
 size_t inflightConnectCount();
 } // namespace TlsTesting
 #endif

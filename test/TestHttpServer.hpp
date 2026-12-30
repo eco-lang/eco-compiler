@@ -1,49 +1,49 @@
 #pragma once
-//===- TestHttpServer.hpp - in-process HTTP server for elm/http E2E --------===//
+//===- TestHttpServer.hpp - in-process HTTP server for network tests -------===//
 //
-// A tiny HTTP/1.1 reflector used by the elm-http E2E suite. It runs in the
-// PARENT test process (started before the suite forks per-test children); the
-// forked children issue real requests to 127.0.0.1:<port> and the parent
-// serves them. Per-connection detached threads so a /slow request never blocks
-// others. POD-only, no Eco heap interaction.
+// Tests of HTTP clients need a server whose answers are known, and they should not depend on the internet. This header
+// is that server: a small HTTP/1.1 server that listens on loopback ports inside the process that includes it.
 //
-// Routes:
-//   /anything        -> 200 JSON reflecting {method, contentType, body, headers}
-//   /status/{code}   -> responds with HTTP status {code}
-//   /echo-headers    -> 200 JSON of request headers; sets X-Test-Server: eco
-//                       (?dup=1 also sends `X-Dup: one` and `X-Dup: two`)
-//   /bytes/{n}       -> 200 application/octet-stream, n bytes (i & 0xff)
-//   /slow            -> sleeps ~3s then 200 (drives Timeout)
-//   /redirect        -> 302 Location: /anything
-//   /drip, /drip-chunked -> a body written in 8 chunks over ~ms (see below)
-//   /truncate        -> 200 with Content-Length: 1000, then 10 bytes and close
+// It has three ports, each chosen by the operating system:
+//   - `port()` serves the routes below over plain HTTP;
+//   - `httpsPort()` serves the same routes over TLS, with a self-signed certificate made at start-up;
+//   - `proxyPort()` is an HTTP proxy that supports only CONNECT, the method that asks a proxy for a tunnel, which is a
+//     connection it relays without looking inside. `handleProxyConnection` gives its rules.
 //
-// Request bodies with `Transfer-Encoding: chunked` (Http.Stream stream
-// bodies) are de-chunked before routing.
-//   /package.zip     -> 200 application/zip, a canned 2-entry STORED zip
-//                       (once for eco/kernel's removed Eco.Http.getArchive test)
-//   /package-short.zip -> the same zip, but the first central-directory
-//                       entry's uncompressed size is 16 instead of 34, so it
-//                       disagrees with the local header and the stored data
-//   /status-zip/{code} -> the valid /package.zip body with HTTP status {code}
-//                       (e.g. /status-zip/404)
-//   /redirect-empty-location -> 302 with an empty `Location:` header
-//   /redirect-vt-location -> 302 "moved" whose `Location:` value is one vertical
-//                       tab: blank to curl, not blank to OWS trimming
-//   /redirect-spaced-location -> 302 "moved" with `Location : /` (a space before
-//                       the colon), a field curl does not take as Location
-//   /proxy-connects  -> 200 text/plain: how many CONNECT tunnels the proxy
-//                       port has opened so far (a test can check its request
-//                       really went through the proxy)
+// The clients are normally other processes, so they have to be told the ports. The server itself puts the proxy's URL
+// in this process's environment, as `ECO_TEST_PROXY_URL`, for processes started afterwards to inherit. It leaves the
+// other two ports, and the certificate a client must trust, to its accessors.
 //
-// A third port, proxyPort(), is an HTTP proxy that only does CONNECT: it
-// answers `CONNECT 127.0.0.1:<port>` (or localhost) with `200 Connection
-// established` and relays bytes both ways, so `https_proxy=<proxy URL>` routes
-// a TLS request to httpsPort() through it. Other hosts get 403, other methods
-// 405, an unreachable port 502. Its URL, http://127.0.0.1:<proxyPort>, is
-// published as ECO_TEST_PROXY_URL in this process's environment when the
-// server starts (so test children inherit it, like the TestServerConfig.hpp
-// URLs).
+// Each connection has a detached thread of its own, so a slow answer does not delay other connections, and carries one
+// request. The threads do not touch the Elm heap.
+//
+// The routes. The request method is not looked at, and an unlisted path gets a 404. `{code}` and `{n}` are decimal
+// numbers in the path, and a `{code}` of 0 or less, or that is not a number, counts as 200.
+//   /anything        -> 200, JSON object with the request's `method`, `contentType`, `body` and `headers`
+//   /status/{code}   -> status {code}, with the text "status {code}"
+//   /echo-headers    -> 200, JSON object of the request's headers, with the response header `X-Test-Server: eco`;
+//                       ?dup=1 adds the two headers `X-Dup: one` and `X-Dup: two`
+//   /bytes/{n}       -> 200, {n} bytes, where byte i is the low 8 bits of i
+//   /slow            -> 200, the text "slow", after a wait of ?ms= milliseconds (3000 by default)
+//   /drip            -> 200, ?bytes= bytes (1024 by default) sent in up to 8 pieces, with a wait of an eighth of ?ms=
+//                       milliseconds (500 by default) between pieces; `Content-Length` gives the size in advance
+//   /drip-chunked    -> the same as /drip, but with `Transfer-Encoding: chunked`, so the size is not given in advance
+//   /truncate        -> 200 with `Content-Length: 1000`, but only 10 bytes before the connection closes
+//   /redirect        -> 302 to /anything
+//   /redirect-empty-location  -> 302 whose `Location` header is empty
+//   /redirect-vt-location     -> 302 with the body "moved" and `X-Test: kept`, whose `Location` value is one vertical
+//                       tab: blank to a client that trims all C white space, as the tests assume of curl, but not to
+//                       one that trims only spaces and tabs
+//   /redirect-spaced-location -> 302 with the body "moved" and `X-Test: kept`, and a line `Location : /`. The space
+//                       before the colon decides whether a client takes the line as a `Location` header; the tests
+//                       assume that curl does not
+//   /package.zip     -> 200, the archive `kDummyPackageZip`
+//   /package-short.zip -> 200, the damaged archive that `shortPackageZip` makes
+//   /status-zip/{code} -> status {code}, with the same body as /package.zip
+//   /proxy-connects  -> 200, the number of tunnels the proxy port has opened, as text, so that a test can check that
+//                       its request went through the proxy
+//
+// The header needs POSIX sockets and OpenSSL, so it cannot be included on Windows.
 //===----------------------------------------------------------------------===//
 
 #include <arpa/inet.h>
@@ -71,11 +71,10 @@
 
 namespace ElmHttpTestServer {
 
-// A minimal STORED (uncompressed) ZIP with two entries:
-//   pkg-1.0.0/elm.json     -> {"name":"dummy","version":"1.0.0"}
-//   pkg-1.0.0/src/Main.elm -> module Main exposing (..)
-// Served at /package.zip (written for eco/kernel's removed Eco.Http.getArchive test, whose
-// getArchive stripped the leading directory, so entries appeared as elm.json / src/Main.elm).
+/// A ZIP archive with two entries, stored without compression:
+///   pkg-1.0.0/elm.json     -> {"name":"dummy","version":"1.0.0"}
+///   pkg-1.0.0/src/Main.elm -> module Main exposing (..), and a newline
+/// Both are in one top-level directory, as in an archive of a package's source.
 static const unsigned char kDummyPackageZip[] = {
     0x50,0x4b,0x03,0x04,0x14,0x00,0x00,0x00,0x00,0x00,0x4e,0x73,0xbc,0x5c,0xe1,0x9f,
     0x7c,0x15,0x22,0x00,0x00,0x00,0x22,0x00,0x00,0x00,0x12,0x00,0x00,0x00,0x70,0x6b,
@@ -99,12 +98,15 @@ static const unsigned char kDummyPackageZip[] = {
     0x84,0x00,0x00,0x00,0xa0,0x00,0x00,0x00,0x00,0x00,
 };
 
-// /package.zip with the first central-directory entry's uncompressed-size
-// field (offset 24 of the "PK\1\2" header) changed from 34 to 64, more than the entry
-// stores, so a reader that trusts it comes up short (HTTP-10).
+/// Returns a copy of `kDummyPackageZip` whose directory gives a wrong size for the first entry.
+///
+/// A ZIP archive records an entry's size twice: in the header before its data, and in the central directory at the end.
+/// Here the uncompressed size in the central directory is 64, while the entry's own header still says 34, which is what
+/// the archive stores. A reader that trusts the directory must notice that the data is shorter.
 inline std::string shortPackageZip() {
     std::string zip(reinterpret_cast<const char*>(kDummyPackageZip), sizeof(kDummyPackageZip));
     const size_t cd = zip.find(std::string("PK\x01\x02", 4));
+    // The four bytes from offset 24 of a central directory header are the uncompressed size, little-endian.
     if (cd != std::string::npos && cd + 28 <= zip.size()) {
         zip[cd + 24] = 0x40;
         zip[cd + 25] = zip[cd + 26] = zip[cd + 27] = 0;
@@ -112,10 +114,13 @@ inline std::string shortPackageZip() {
     return zip;
 }
 
-// CONNECT tunnels opened by the proxy port (/proxy-connects).
+/// The number of tunnels the proxy port has opened since the process started.
 inline std::atomic<long> g_proxyConnects{0};
 
-// Extract a long-valued query parameter (e.g. "bytes=2048"), or `def` if absent.
+/// Returns the number after the first `key=` in the query string `query`, or `def` if there is none.
+///
+/// The search is for text, not for a whole parameter name, so `ms` is also found in `items=5`. A value that is not a
+/// number gives 0.
 inline long queryLong(const std::string& query, const std::string& key, long def) {
     std::string pat = key + "=";
     size_t pos = query.find(pat);
@@ -123,6 +128,9 @@ inline long queryLong(const std::string& query, const std::string& key, long def
     return std::atol(query.c_str() + pos + pat.size());
 }
 
+/// Returns `s` with quotes, backslashes, newlines and carriage returns escaped for use inside a JSON string.
+///
+/// Other control characters, such as a tab, are copied unchanged, so text that contains one does not give valid JSON.
 inline std::string jsonEscape(const std::string& s) {
     std::string out;
     for (char c : s) {
@@ -134,43 +142,63 @@ inline std::string jsonEscape(const std::string& s) {
     return out;
 }
 
+/// One HTTP request, as `readRequest` parsed it.
 struct ParsedRequest {
     std::string method;
-    std::string path;
-    std::map<std::string, std::string> headers;  // lowercased keys
-    std::string body;
+    std::string path;  ///< The request target as sent, with any query string.
+    std::map<std::string, std::string> headers;  ///< Names are in lower case. A repeated header keeps its last value.
+    std::string body;  ///< Without the chunk framing, if the request was sent in chunks.
 };
 
-// A connection that is either plaintext (ssl == nullptr) or TLS.
+/// A handle on an accepted connection, which is either plain TCP or TLS.
+///
+/// Copies refer to the same connection, and destroying one does not close it. Someone must call `close` once, on one
+/// copy, and after that no copy may be used.
 struct Conn {
     int fd = -1;
-    SSL* ssl = nullptr;
+    SSL* ssl = nullptr;  ///< Null for plain TCP. Otherwise a session on `fd`, past its handshake, that `close` frees.
+
+    /// Reads up to `n` bytes into `buf`, waiting until some arrive, and returns how many it read. A result of 0 or less
+    /// means that the connection has ended or failed.
     ssize_t read(void* buf, size_t n) {
         return ssl ? SSL_read(ssl, buf, static_cast<int>(n)) : ::read(fd, buf, n);
     }
+
+    /// Sends up to `n` bytes from `buf` and returns how many were accepted. A result of 0 or less means failure.
+    ///
+    /// On plain TCP, writing to a client that has gone away is such a failure and does not raise SIGPIPE. Nothing here
+    /// prevents the signal on a TLS connection.
     ssize_t write(const void* buf, size_t n) {
-        // MSG_NOSIGNAL: a client that hangs up mid-body (Http.Stream tests
-        // cancel and kill transfers) must not SIGPIPE the test runner.
+        // Clients may hang up in the middle of a body, for example when a test cancels a transfer, and SIGPIPE by
+        // default ends the whole process.
         return ssl ? SSL_write(ssl, buf, static_cast<int>(n))
                    : ::send(fd, buf, n, MSG_NOSIGNAL);
     }
+
+    /// Closes the connection and frees the TLS session, if there is one.
     void close() {
         if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
         ::close(fd);
     }
 };
 
+/// Reads one request from `conn` into `req`, which must be empty, and returns whether there is one to answer.
+///
+/// The result is false if the connection ends before the blank line that ends the headers, if more than 1 MiB has
+/// arrived by the time that line is found, or if the request line is blank. A body sent with
+/// `Transfer-Encoding: chunked` is joined into one piece. If the connection ends inside the body, `req.body` holds what
+/// arrived, less any incomplete chunk, and the result is still true. The function waits for the client without a time
+/// limit.
 inline bool readRequest(Conn& conn, ParsedRequest& req) {
     std::string buf;
     char tmp[4096];
-    // Read until end of headers.
     size_t headerEnd = std::string::npos;
     while (headerEnd == std::string::npos) {
         ssize_t n = conn.read(tmp, sizeof(tmp));
         if (n <= 0) return false;
         buf.append(tmp, static_cast<size_t>(n));
         headerEnd = buf.find("\r\n\r\n");
-        if (buf.size() > (1u << 20)) return false;  // 1MB header cap
+        if (buf.size() > (1u << 20)) return false;
     }
     std::string head = buf.substr(0, headerEnd);
     std::string rest = buf.substr(headerEnd + 4);
@@ -198,7 +226,7 @@ inline bool readRequest(Conn& conn, ParsedRequest& req) {
 
     auto te = req.headers.find("transfer-encoding");
     if (te != req.headers.end() && te->second.find("chunked") != std::string::npos) {
-        // De-chunk: "<hex size>[;ext]\r\n<data>\r\n" ... "0\r\n<trailers>\r\n".
+        // The body's form: "<hex size>[;ext]\r\n<data>\r\n" ... "0\r\n<trailers>\r\n".
         std::string in = rest;
         size_t pos = 0;
         auto fill = [&](size_t need) {
@@ -217,7 +245,8 @@ inline bool readRequest(Conn& conn, ParsedRequest& req) {
             size_t size = std::strtoul(in.c_str() + pos, nullptr, 16);
             pos = eol + 2;
             if (size == 0) {
-                // Trailers end with an empty line.
+                // Waits for one more line end, which is the blank line when there are no trailers. Trailers are neither
+                // read to their end nor kept.
                 while (in.find("\r\n", pos) == std::string::npos) {
                     if (!fill(in.size() + 1)) break;
                 }
@@ -243,6 +272,7 @@ inline bool readRequest(Conn& conn, ParsedRequest& req) {
     return !req.method.empty();
 }
 
+/// Sends the whole of `s` on `conn`, or as much as it can before a write fails. A failure is not reported.
 inline void writeAll(Conn& conn, const std::string& s) {
     size_t off = 0;
     while (off < s.size()) {
@@ -252,6 +282,10 @@ inline void writeAll(Conn& conn, const std::string& s) {
     }
 }
 
+/// Sends a complete response with the given status, reason phrase, content type and body.
+///
+/// `extraHeaders` is inserted as it is, so each header in it must end with CRLF. The body is sent whatever the request
+/// method or the status, including those for which HTTP allows none. A failure to send is not reported.
 inline void sendResponse(Conn& conn, int status, const std::string& reason,
                          const std::string& contentType, const std::string& body,
                          const std::string& extraHeaders = "") {
@@ -266,10 +300,13 @@ inline void sendResponse(Conn& conn, int status, const std::string& reason,
     writeAll(conn, os.str());
 }
 
+/// Reads one request from `conn`, answers it by the route table in the file comment, and closes `conn`.
+///
+/// If `readRequest` finds no request to answer, the connection is closed without a response. The function returns when
+/// the answer has been sent, so it blocks for as long as a slow route takes.
 inline void handleConnection(Conn conn) {
     ParsedRequest req;
     if (readRequest(conn, req)) {
-        // Strip query string for routing.
         std::string route = req.path;
         size_t q = route.find('?');
         std::string query = (q == std::string::npos) ? "" : route.substr(q + 1);
@@ -326,9 +363,7 @@ inline void handleConnection(Conn conn) {
             std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             sendResponse(conn, 200, "OK", "text/plain", "slow");
         } else if (route == "/drip") {
-            // Known-length streamed body: Content-Length set, then `bytes` bytes
-            // written over ~`ms` ms in small chunks with per-chunk sleeps, so
-            // curl reports incremental Receiving progress with size = Just bytes.
+            // The pauses let a client report progress several times, against a total it knows from the start.
             long bytes = queryLong(query, "bytes", 1024);
             long ms = queryLong(query, "ms", 500);
             if (bytes < 0) bytes = 0;
@@ -353,9 +388,7 @@ inline void handleConnection(Conn conn) {
                 }
             }
         } else if (route == "/drip-chunked") {
-            // Unknown-length streamed body: Transfer-Encoding: chunked (no
-            // Content-Length), so curl reports Receiving progress with
-            // size = Nothing. `bytes` total payload spread over ~`ms` ms.
+            // As for /drip, but a client that reports progress has no total to report it against.
             long bytes = queryLong(query, "bytes", 1024);
             long ms = queryLong(query, "ms", 500);
             if (bytes < 0) bytes = 0;
@@ -382,10 +415,9 @@ inline void handleConnection(Conn conn) {
                         std::chrono::milliseconds(ms / kChunks));
                 }
             }
-            writeAll(conn, "0\r\n\r\n");  // terminating chunk
+            writeAll(conn, "0\r\n\r\n");  // The empty chunk that ends the body.
         } else if (route == "/truncate") {
-            // Promises 1000 bytes, sends 10, closes: the client sees a
-            // truncated body (curl: CURLE_PARTIAL_FILE).
+            // The missing 990 bytes are deliberate: a client should report the body as cut short.
             writeAll(conn, "HTTP/1.1 200 OK\r\n"
                            "Content-Type: application/octet-stream\r\n"
                            "Content-Length: 1000\r\n"
@@ -422,9 +454,17 @@ inline void handleConnection(Conn conn) {
     conn.close();
 }
 
-// One connection to the proxy port: read the CONNECT request head, open the
-// tunnel to the loopback target, then copy bytes both ways until both sides
-// have closed.
+/// Serves one connection to the proxy port, whose socket is `fd`, and closes it.
+///
+/// The request must be `CONNECT 127.0.0.1:<port>` or `CONNECT localhost:<port>`. The function then connects to that
+/// port on the loopback address, counts the tunnel in `g_proxyConnects`, answers 200, and copies bytes both ways. When
+/// one side stops sending, or cannot be written to, only the direction concerned ends. The tunnel closes when both
+/// directions have ended, or when `poll` fails or reports nothing on either socket for 30 seconds. A socket that its
+/// peer has reset is reported each time, so the limit does not apply after a reset.
+///
+/// Any other method is answered 405, any other host, or a port that is missing or that `atoi` does not read as 1 to
+/// 65535, 403, and a port that cannot be connected to 502. If the connection ends before the headers do, or they grow
+/// past about 64 KiB, it is closed without an answer.
 inline void handleProxyConnection(int fd) {
     auto reply = [&](const std::string& status) {
         std::string r = "HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -469,13 +509,13 @@ inline void handleProxyConnection(int fd) {
         }
         return true;
     };
-    const std::string early = buf.substr(headerEnd + 4);   // client bytes sent with the head
+    const std::string early = buf.substr(headerEnd + 4);   // What the client sent after its headers, already read.
     bool clientOpen = sendAll(up, early.data(), early.size());
     bool upOpen = true;
     while (clientOpen || upOpen) {
         pollfd pf[2] = {{fd, static_cast<short>(clientOpen ? POLLIN : 0), 0},
                         {up, static_cast<short>(upOpen ? POLLIN : 0), 0}};
-        if (::poll(pf, 2, 30000) <= 0) break;   // idle 30 s or error: drop the tunnel
+        if (::poll(pf, 2, 30000) <= 0) break;   // Nothing was reported in time, or `poll` failed.
         if (clientOpen && (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = ::read(fd, tmp, sizeof(tmp));
             if (n <= 0 || !sendAll(up, tmp, static_cast<size_t>(n))) {
@@ -495,7 +535,10 @@ inline void handleProxyConnection(int fd) {
     ::close(fd);
 }
 
-// Open a loopback listening socket on an ephemeral port; returns {fd, port}.
+/// Opens a TCP socket that listens on 127.0.0.1, on a port the operating system chooses, and returns its descriptor and
+/// the port. The caller owns the descriptor.
+///
+/// Errors are not checked. If no socket can be made, the result is -1 and port 0.
 inline std::pair<int, int> openLoopbackListener() {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
@@ -511,23 +554,40 @@ inline std::pair<int, int> openLoopbackListener() {
     return {fd, ntohs(addr.sin_port)};
 }
 
-// Leaky singleton server: started once, runs for the test process lifetime.
-// Serves both plaintext HTTP (port()) and TLS HTTPS (httpsPort()) with a
-// throwaway self-signed cert (CN/SAN 127.0.0.1) written to certPath() so curl
-// can verify it via CURL_CA_BUNDLE.
+/// The process's one test server: its listening ports and the certificate for the TLS one.
+///
+/// `instance` starts it, and it runs until the process ends, because it is never destroyed. The file comment says what
+/// each port serves.
 class TestHttpServer {
 public:
+    /// Returns the server, starting it on the first call. The reference is valid until the process ends.
+    ///
+    /// The first call also sets `ECO_TEST_PROXY_URL` in this process's environment, so it must come before the start of
+    /// any child process that needs the URL, and no other thread may be using the environment during it.
     static TestHttpServer& instance() {
         static TestHttpServer* inst = new TestHttpServer();
         return *inst;
     }
 
+    /// Returns the port that serves plain HTTP on 127.0.0.1.
     int port() const { return port_; }
+
+    /// Returns the port that serves HTTPS on 127.0.0.1, or 0 if TLS could not be set up or no socket could be made for
+    /// the port.
     int httpsPort() const { return httpsPort_; }
+
+    /// Returns the port of the CONNECT proxy on 127.0.0.1.
     int proxyPort() const { return proxyPort_; }
+
+    /// Returns the path of a PEM file holding the HTTPS port's certificate, or an empty string if TLS could not be set
+    /// up. A client that verifies the server must be given this file as a trusted root. The file is not deleted when
+    /// the process ends. The reference is valid until the process ends.
     const std::string& certPath() const { return certPath_; }
 
 private:
+    /// Opens the listening ports, starts one accepting thread for each, and publishes the proxy's URL.
+    ///
+    /// If the TLS set-up fails, the server runs without an HTTPS port.
     TestHttpServer() {
         auto [pfd, pport] = openLoopbackListener();
         listenFd_ = pfd;
@@ -554,6 +614,8 @@ private:
         setenv("ECO_TEST_PROXY_URL", ("http://127.0.0.1:" + std::to_string(proxyPort_)).c_str(), 1);
     }
 
+    /// Accepts plain HTTP connections, each served on a detached thread. Never returns: a failed `accept` is retried at
+    /// once.
     void acceptLoop() {
         while (true) {
             int fd = accept(listenFd_, nullptr, nullptr);
@@ -562,6 +624,11 @@ private:
         }
     }
 
+    /// Accepts HTTPS connections, each served on a detached thread. Never returns: a failed `accept` is retried at
+    /// once.
+    ///
+    /// The TLS handshake runs on the connection's own thread, so a client that stalls in it does not hold up others. A
+    /// connection whose handshake fails is closed.
     void tlsAcceptLoop() {
         while (true) {
             int fd = accept(tlsFd_, nullptr, nullptr);
@@ -579,8 +646,11 @@ private:
         }
     }
 
-    // Generate a self-signed RSA cert (CN + SAN IP:127.0.0.1), install it on a
-    // server SSL_CTX, and write the cert PEM to a temp file for curl's CA.
+    /// Makes a new RSA key and a self-signed certificate for 127.0.0.1, valid for 365 days, sets `sslCtx_` up to use
+    /// them, and writes the certificate to a new file under /tmp whose path goes to `certPath_`.
+    ///
+    /// Returns false if the key or the file cannot be made, or the TLS context cannot be made or refuses the key or the
+    /// certificate. `certPath_` is then still empty. Other OpenSSL and file errors are not checked.
     bool setupTls() {
         SSL_library_init();
         SSL_load_error_strings();
@@ -593,17 +663,16 @@ private:
         X509_gmtime_adj(X509_getm_notBefore(x509), 0);
         X509_gmtime_adj(X509_getm_notAfter(x509), 60L * 60L * 24L * 365L);
         X509_set_pubkey(x509, pkey);
-        // Build the name and set it (both calls copy it): OpenSSL 4 returns the
-        // certificate's own subject name as const.
+        // Both calls below copy the name. It is built separately, not by editing the certificate's own subject name, so
+        // that the code compiles whether or not OpenSSL returns that name as const.
         X509_NAME* name = X509_NAME_new();
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
             reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
         X509_set_subject_name(x509, name);
         X509_set_issuer_name(x509, name);
         X509_NAME_free(name);
-        // SubjectAltName (iPAddress) so curl's host verification accepts the IP
-        // literal — modern curl/OpenSSL will not match an IP against the CN.
-        // Mark CA:TRUE so the self-signed cert is usable as its own trust anchor.
+        // The address is also given as a subject alternative name, because clients are assumed not to match an IP
+        // address against the common name. CA:TRUE lets a client use the certificate as its own trusted root.
         {
             X509V3_CTX ctx;
             X509V3_set_ctx_nodb(&ctx);
@@ -629,7 +698,6 @@ private:
             return false;
         }
 
-        // Write the cert to a temp file for curl's CURL_CA_BUNDLE.
         char tmpl[] = "/tmp/eco-test-ca-XXXXXX";
         int tfd = mkstemp(tmpl);
         if (tfd < 0) return false;
@@ -649,7 +717,7 @@ private:
     int httpsPort_ = 0;
     int proxyFd_ = -1;
     int proxyPort_ = 0;
-    SSL_CTX* sslCtx_ = nullptr;
+    SSL_CTX* sslCtx_ = nullptr;  ///< Owned and never freed. Null until `setupTls` makes it.
     std::string certPath_;
 };
 

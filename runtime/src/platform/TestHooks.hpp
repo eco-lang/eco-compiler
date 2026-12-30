@@ -1,29 +1,37 @@
-//===- TestHooks.hpp - Whether test-only fault hooks are compiled ---------===//
+//===- TestHooks.hpp - Whether test-only hooks are compiled ---------------===//
 //
-// A few runtime and kernel services carry test-only hooks: a fault a unit test arms to make the next
-// call fail, or an accessor exposing state no Elm program can observe. Each hook is declared and
-// defined only when `ECO_TEST_HOOKS` is 1, so a build without them has neither the code nor the
-// branch.
+// Some failures and some internal state cannot be reached from an Elm program, so a test needs help from inside
+// the runtime and kernel services to get at them. A release build should not carry that help. This header decides,
+// in one place, whether it is compiled, and gives the answer as the macro `ECO_TEST_HOOKS`.
 //
-// `ECO_TEST_HOOKS` is 1 in builds without `NDEBUG` or with a non-zero `ECO_HEAP_VALIDATE`, which are
-// the `dev` and `build` presets and the test binaries, and 0 in the `release` presets, which define
-// `NDEBUG`. (`ECO_HEAP_VALIDATE` is tested by value: allocator/AllocatorCommon.hpp defines it as 0
-// when it is off.) A translation unit may define it on the command line
-// to override that. A test that calls a hook guards the call with `#if ECO_TEST_HOOKS`.
+// A hook is test-only code placed under `#if ECO_TEST_HOOKS`. Some hooks change what a service does: they make its
+// next call fail, for example, replace a function it calls, or give it a made-up event. Others only let a test read
+// state.
 //
-// No hook changes behaviour until a test arms it: an unarmed hook is a load and a branch on the
-// path it sits on.
+// Some hooks are armed by an environment variable, which also reaches a program that runs in a process of its own.
+// Among those variables are `ECO_IOR_FAIL_INIT_FOR_TEST`, described in `IoReactor.cpp`,
+// `ECO_WS_CLOSE_TIMEOUT_MS_FOR_TEST`, in `WebSocket.cpp`, and `ECO_TEST_SIGNAL_STORM_HZ`, in `ProgramStart.hpp`.
 //
-// Most hooks are armed by a call from the test. Two are armed from the environment, because the
-// process they act on is started by a harness: `ECO_IOR_FAIL_INIT_FOR_TEST` (Core/IoReactor.cpp)
-// and the signal storm, `ECO_TEST_SIGNAL_STORM_HZ` with `ECO_TEST_SIGNAL_STORM_REPORT`
-// (ProgramStart.hpp, Linux only), which signals the program thread of every run at the given rate.
+// Not everything made for tests is a hook in this sense. Some members with names ending in `ForTest`, and some
+// `ECO_TEST_...` environment variables, do not depend on the macro and are in every build.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef ECO_PLATFORM_TEST_HOOKS_HPP
 #define ECO_PLATFORM_TEST_HOOKS_HPP
 
+/// Whether test hooks are compiled into this translation unit: 1 if they are, 0 if not.
+///
+/// A value defined before this header is included, such as one from the command line, is kept. Otherwise the value
+/// is 1 when `NDEBUG` is not defined, or when `ECO_HEAP_VALIDATE` is defined as non-zero. As the CMake presets
+/// stand, `dev` and `build` are among those that give the runtime and kernel libraries the hooks, and the release
+/// presets do not.
+///
+/// Code that tests the macro must first include this header, directly or through another, because `#if` silently
+/// reads an undefined name as 0. With the value 0 a hook is not even declared, so a test must put its uses of one
+/// under `#if ECO_TEST_HOOKS` too. Where the declaration has a further condition, such as the platform, the uses
+/// must be under that condition as well. The test and the library that defines the hook must be compiled with the same
+/// value.
 #if !defined(ECO_TEST_HOOKS)
 #if !defined(NDEBUG) || (defined(ECO_HEAP_VALIDATE) && ECO_HEAP_VALIDATE)
 #define ECO_TEST_HOOKS 1

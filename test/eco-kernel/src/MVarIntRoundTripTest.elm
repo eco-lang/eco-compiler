@@ -1,10 +1,13 @@
 module MVarIntRoundTripTest exposing (main)
 
-{-| Put, read and take of Int, Float and Char values in MVars
-(plans/primitive-boxing-elimination.md step 6b): `MVar.put_Int` and its kin
-keep the value raw in the MVar, and read and take hand it back raw. A take
-parked before the put, and allocation between, exercise the wake path and the
-scanner (a raw value is not a pointer). Nothing is boxed.
+{-| Int, Float and Char values put into an MVar and taken out again. The native kernel keeps such a
+value raw, together with its kind, so it must hand back the same bits and the garbage collector must
+not follow them as a pointer.
+
+An Int is put, read and then taken; a Float and a Char are put and taken. For `parked`, the put
+comes from a spawned process that first sleeps and sums a list, so that the take is already waiting
+when the value arrives. The CHECK lines give each value, and the `BOXES` line allows no boxed Int,
+Float or Char.
 
 -}
 
@@ -24,10 +27,14 @@ import Process
 import Task
 
 
+{-| The message sent when `run` ends, whether it succeeded or failed.
+-}
 type Msg
     = Done
 
 
+{-| The four round trips, one after another, each logging what it got back.
+-}
 run : Task.Task String ()
 run =
     MVar.new

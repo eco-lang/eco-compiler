@@ -26,23 +26,24 @@ describes ([`System`](System) describes when a program ends).
 
 Three facts hold for both.
 
-The program and its arguments reach the child unchanged only with the `NoShell`
-[`Shell`](#Shell). The default shell, which both [`defaultRunOptions`](#defaultRunOptions) and
-[`defaultSpawnOptions`](#defaultSpawnOptions) use, joins them with single spaces and no quoting
-into one command line for `/bin/sh` (`%ComSpec%` on the native backend under Windows), so
-spaces, quotes, globs and other shell syntax in an argument are interpreted by the shell. Under a
-shell, a program that cannot be found is reported by the shell's exit code, not as a failure to
-start.
+Every [`Shell`](#Shell) but `NoShell` starts a shell and gives it the program as a command line.
+The default shell, which both [`defaultRunOptions`](#defaultRunOptions) and
+[`defaultSpawnOptions`](#defaultSpawnOptions) use, joins the program and its arguments with single
+spaces and no quoting into one command line for `/bin/sh` (under Windows, `%ComSpec%` on the native
+and JVM backends), so spaces, quotes, globs and other shell syntax in an argument are interpreted by
+the shell. Under a shell, a program that cannot be found is reported by the shell's exit code, not
+as a failure to start.
 
-The only signal this module sends is `SIGTERM`. It is sent, to a child that has not yet exited,
+A child is stopped early by sending it `SIGTERM`. It is sent, to a child that has not yet exited,
 when a [`RunDuration`](#RunDuration) expires, when a `run` child writes more than its output limit,
 and when `Process.kill` is called on a `run` task or on a spawned child's `Process.Id`. It goes to
-the process that was started, which under a shell may be the shell rather than the program.
+the process that was started, which under a shell may be the shell rather than the program. On the
+native backend under Windows it is not sent, as [`run`](#run) describes.
 
-The two report exit codes differently. `run` reports a child that died from a signal, or that
-reached one of its limits, as exit code `-1`. `spawn`'s `onExit` reports a death from signal
-number `n` as `128 + n`, and a child that could not be started at all as a negative number
-(`-2` for `ENOENT` on Linux and macOS).
+The two report exit codes differently. `run` reports a child that reached one of its limits as exit
+code `-1`, and one that died from a signal in the same way, except on the JVM backend, where a death
+from signal number `n` is `128 + n`. `spawn`'s `onExit` reports such a death as `128 + n`, and a
+child that could not be started at all as a negative number (`-2` for `ENOENT` on Linux and macOS).
 
 
 ## Running processes
@@ -104,7 +105,7 @@ defaultRunOptions =
 
 {-| How the program and its arguments are turned into the process that is started.
 
-`NoShell` starts the program itself, and passes it each argument exactly as given.
+`NoShell` passes the program each argument separately.
 
 `DefaultShell` joins the program and its arguments into one command line, separated by single
 spaces and with no quoting, and starts `/bin/sh -c` with that line. The shell splits the line
@@ -115,8 +116,8 @@ is reported by the shell's exit code.
 `CustomShell` does the same with the named shell in place of `/bin/sh`. An empty name means the
 same shell as `DefaultShell`.
 
-On the native backend under Windows, the default shell is `%ComSpec%` (usually `cmd.exe`), and
-both shells are given `/d /s /c` in place of `-c`.
+Under Windows, on the native and JVM backends, the default shell is `%ComSpec%` (usually
+`cmd.exe`), and both shells are given `/d /s /c` in place of `-c`.
 
 -}
 type Shell
@@ -143,7 +144,8 @@ type WorkingDirectory
 `MergeWithEnvironmentVariables` gives it the running program's variables together with those in
 the `Dict`; a variable in both takes the `Dict`'s value.
 
-`ReplaceEnvironmentVariables` gives it the variables in the `Dict` and no others.
+`ReplaceEnvironmentVariables` gives it the variables in the `Dict` in place of the running
+program's.
 
 -}
 type EnvironmentVariables
@@ -178,12 +180,12 @@ did not succeed.
 Under a shell, the shell is what is started, so a program the shell cannot find is a `ProgramError`
 with the shell's exit code, not an `InitError`.
 
-`ProgramError` means that the child ran. `exitCode` is `-1` when the child died from a signal,
-and when it reached `runDuration` or `maximumBytesWrittenToStreams`, whatever exit code it then
-ended with. Otherwise it is the child's non-zero exit code. `stdout` and `stderr` hold the output
-collected from the child, each cut at `maximumBytesWrittenToStreams`. Once a limit has stopped the
-run, output not yet read when the child exited is dropped. On the native backend under Windows,
-`exitCode` is always `-1` and no output is collected, as [`run`](#run) says.
+`ProgramError` means that the child ran. `exitCode` is `-1` when the child reached `runDuration` or
+`maximumBytesWrittenToStreams`, whatever exit code it then ended with, and when it died from a
+signal (on the JVM backend, a death from signal number `n` gives `128 + n` instead). Otherwise it is
+the child's non-zero exit code. `stdout` and `stderr` hold the output collected from the child, each
+cut at `maximumBytesWrittenToStreams`. Once a limit has stopped the run, output not yet read when
+the child exited can be dropped.
 
 -}
 type FailedRun
@@ -202,11 +204,11 @@ type FailedRun
 {-| Why a [`run`](#run) could not start its child, as reported by the operating system when it
 tried to start the program. The system error each case stands for is given in parentheses.
 
-`ProgramNotFound` means that no program exists at the given name or path, or that it could not
-be found on the search path (`ENOENT`).
+`ProgramNotFound` means that something needed for the start does not exist (`ENOENT`): usually the
+program, at the given path or on the search path, but it can also be the working directory.
 
-`PermissionDenied` means that the program exists but may not be run: it is not executable, or a
-directory on the way to it cannot be searched (`EACCES`).
+`PermissionDenied` means that access was refused (`EACCES`), for example because the program is
+not executable or a directory on the way to it cannot be searched.
 
 `NotExecutable` means that the file is not in a format the operating system can run (`ENOEXEC`).
 
@@ -220,8 +222,8 @@ needs: too many processes, too little memory, or too many open files (`EAGAIN`, 
 `OtherStartError` holds the name of any other system error, as the operating system or backend
 reported it, for example `"ENOTDIR"`.
 
-Under a shell, the shell is what is started, so these describe the shell; a program the shell
-cannot start is a `ProgramError` with the shell's exit code instead.
+Under a shell, the shell is what is started, so these describe the start of the shell; a program
+the shell cannot start is a `ProgramError` with the shell's exit code instead.
 
 -}
 type StartError
@@ -233,7 +235,7 @@ type StartError
     | OtherStartError String
 
 
-{-| The `StartError` for the errno name a kernel reports when it could not start a child.
+{-| Returns the `StartError` for the errno name a kernel reports when it could not start a child.
 -}
 toStartError : String -> StartError
 toStartError code =
@@ -286,15 +288,18 @@ child's standard input is the null device, so it reads the end of input at once.
 
 The task ends only once the child has exited and, unless one of the limits of `options` has
 stopped the run, its standard output and standard error have both reached their end. A process the
-child started that keeps them open therefore delays the result until `runDuration` expires; the run
-then fails with `exitCode` `-1` and the output collected so far.
+child started that keeps them open can therefore delay the result until `runDuration` expires; the
+run then fails with `exitCode` `-1` and the output collected so far. On the JVM backend, when the
+child exits within milliseconds of its start, the result may not wait for such a process, and what
+it writes later is lost.
 
 Killing the task with `Process.kill` sends the child `SIGTERM` if it is still running; if it has
 already exited, the run stops waiting for output that a process it started keeps open. The task
 then never completes.
 
-On the native backend under Windows, every run that starts a child fails with `exitCode` `-1`,
-and a killed run still waits for its output to end.
+On the native backend under Windows, a limit or `Process.kill` does not send the child a signal.
+The task still fails or never completes as described, but a run that reached a limit can fail long
+after it.
 
 -}
 run : String -> List String -> RunOptions -> Task FailedRun SuccessfulRun
@@ -318,8 +323,8 @@ program, and the message that reports its end.
 
 `onExit` makes the message from the child's exit code. That is the child's own code when it
 exits, `128 + n` when it dies from signal number `n`, and a negative number when it could not
-be started: on Linux and macOS, minus the system error number (`-2` for `ENOENT`), and `-1` for a
-failure that has no error number.
+be started: on Linux and macOS, minus the system error number (`-2` for `ENOENT`) where there is
+one.
 
 -}
 type alias SpawnOptions msg =
@@ -362,10 +367,11 @@ message still arrives, and its streams are connected to no program.
 `Ignored` connects the child's standard input, output and error to the null device: it reads the
 end of input at once, and what it writes is discarded.
 
-`Detached` is `Ignored` with the child in a new session. Unlike the others, a detached child does
-not keep the program running, so the program can end while the child still runs. A detached
-child with a `runDuration` does keep the program running, until the limit expires or the child
-exits.
+`Detached` is `Ignored` with the child in a new session, except on the JVM backend, where the child
+stays in the program's session, so that Ctrl+C in a terminal reaches it too. Unlike the others, a
+detached child does not keep the program running, so the program can end while the child still runs.
+A detached child with a `runDuration` does keep the program running, until the limit expires or the
+child exits.
 
 -}
 type Connection msg
@@ -500,8 +506,8 @@ decodeFailedRun program arguments ( kind, errorCode, ( exitCode, stdout, stderr 
 
 
 {-| Returns the kernels' number for a connection's kind: 0 `Integrated`, 1 `External`, 2
-`Ignored`, 3 `Detached`. The native manager's `CONN_*` constants in `ChildProcessManager.hpp`
-use the same numbers.
+`Ignored`, 3 `Detached`. The `CONN_*` constants of the native and JVM managers, in
+`ChildProcessManager.hpp` and `ChildProcessManager.java`, use the same numbers.
 -}
 connectionKind : Connection msg -> Int
 connectionKind connection =
@@ -519,9 +525,9 @@ connectionKind connection =
             3
 
 
-{-| Builds the `connection` message from what the kernel reports once a child has started: the
-`Process.Id` standing for it and, for `External`, the stream ids of its standard input, output
-and error. Stream ids the report lacks become 0, which names no stream.
+{-| Builds the `connection` message from what the kernel reports about a child's start: the
+`Process.Id` standing for the child and, for `External`, the stream ids of its standard input,
+output and error. Stream ids the report lacks become 0, which names no stream.
 -}
 onInitFor : Connection msg -> ( Process.Id, Maybe ( Int, Int, Int ) ) -> msg
 onInitFor connection ( processId, streams ) =
@@ -553,11 +559,12 @@ onInitFor connection ( processId, streams ) =
 
 -- EFFECT MANAGER
 --
--- On the native backend the Elm functions below are not used: the C++ manager registered as
--- "ChildProcess" (src/eco-system/ChildProcess/ChildProcessManager.{hpp,cpp}) takes their place
--- and reads MyCmd by constructor and field position, as ChildProcessManager.hpp spells out, so
--- the two must be kept in sync. The JS backend runs them, and starts each child through the
--- JS-only kSpawn.
+-- Only the JS backend runs the Elm functions below, and starts each child through the JS-only
+-- kSpawn. On the native backend the C++ manager registered as "ChildProcess"
+-- (src/eco-system/ChildProcess/ChildProcessManager.{hpp,cpp}) takes their place, and on the JVM
+-- backend a Java one (jvm/src/eco/kernel/system/io/proc/ChildProcessManager.java). Both read MyCmd
+-- by constructor and field position, as ChildProcessManager.hpp spells out, so the three must be
+-- kept in sync.
 
 
 {-| The one command of this effect manager: start a child.
@@ -643,8 +650,8 @@ kRun =
 
 
 
--- JS-only kernel, used by the effect-manager body above (the native backend does not use that
--- body, so it has no C++ counterpart).
+-- JS-only kernel, used by the effect-manager body above (the other backends do not use that body,
+-- so it has no C++ or Java counterpart).
 
 
 {-| The JS kernel's `spawn`. Given the function that sends the exit message and the encoded

@@ -4,32 +4,37 @@ module Compiler.GenerateMlir.Ops exposing
     , ecoConstructList, ecoConstructTuple2, ecoConstructTuple3, ecoConstructRecord, ecoConstructCustom, withCensusId
     , ecoProjectListHead, ecoProjectListTail, ecoProjectTuple2, ecoProjectTuple3, ecoProjectRecord, ecoProjectCustom, layoutAttrs, projectionLayout
     , ecoCallNamed, ecoReturn, ecoYield, ecoStringLiteral, ecoUnaryOp, ecoBinaryOp, ecoCase, ecoCaseString, ecoGetTag, ecoIsWord, ecoWordTag, ecoTagWord, ecoUntag
-    , arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
+    , arithConstantInt, arithConstantTypeId, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred(..), arithCmpI
     , scfWhile, scfCondition
     , ecoCaseMany, ecoCaseStringMany, ecoYieldMany, scfYieldMany
     , ecoPapCreateGroup, GroupSibling, slotKindsAttr, withSlotKinds, assertStageArity
     , aggCustomType, aggTupleType, ecoCallNamedMulti, ecoFromHeap, ecoGlobal, ecoMakeCustom, ecoMakeTuple2, ecoMakeTuple3, ecoProjectCustomAgg, ecoProjectTuple2Agg, ecoProjectTuple3Agg, ecoReturnMulti, ecoToHeap, funcFuncMulti
     )
 
-{-| The MLIR generator builds every op through this module, so that each op's
-name, operand order and attributes are written down in one place.
+{-| The name, operands and attributes of an MLIR op are plain data, so
+nothing in Elm's types stops two places from writing the same op differently.
+This module has builders for many of the ops that the MLIR generator uses, so that
+their callers need not write these out. Other modules of the generator also build
+ops themselves, from `mlirOp` and `opBuilder`.
 
-Each builder takes the generation context and returns it, with a fresh op id
-used, together with the op. The ops are in the eco dialect, which holds Elm's
-values, heap objects, calls and pattern matches, and in the standard `arith`,
+A function that builds an op takes the generation context and returns it, with a
+fresh op id used, together with the op. The ops are in the eco dialect, which holds
+Elm's values, heap objects, calls and pattern matches, and in the standard `arith`,
 `scf` and `func` dialects.
 
-Almost every op with operands carries an `_operand_types` attribute listing
-the operands' types in order; an op with no operands either omits it or
-carries an empty list.
+An op built here with operands carries an `_operand_types` attribute, which lists
+the operands' types in order. One with no operands either omits it or carries an
+empty list.
 
 Several facts recur across the builders:
 
-  - An Elm value that is not unboxed is an `!eco.value`. The `eco.constant`
-    kinds are 0 for False, 1 for True and 2 for the _empty constant_, a single
-    value shared by Unit, the empty record, the empty list, `Nothing` and the
-    empty string. Any other constructor without fields is an
-    `eco.constant.null_cons` carrying its tag.
+  - An Elm value that is neither unboxed nor a value aggregate (see below) is an
+    `!eco.value`. The `eco.constant` kinds are 0 for False, 1 for True and 2 for
+    the _empty constant_, a single value shared by Unit, the empty record, the
+    empty list, the empty string and, as a rule, `Nothing`. Another constructor
+    without fields is usually an `eco.constant.null_cons` carrying its tag. The
+    exception to both is a nullable type (`Mono.NullableInfo`), whose constructor
+    without fields is the type's _null word_ (`ecoNullWord`).
   - A _slot kind_ says how a field or capture is stored: 0 boxed, 1 Int, 2
     Float, 3 Char, as `Types.mlirTypeToKind` gives it.
   - A _value aggregate_ is a tuple or custom-type value held in SSA values
@@ -69,7 +74,7 @@ Several facts recur across the builders:
 
 # Arith Operations
 
-@docs arithConstantInt, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred, arithCmpI
+@docs arithConstantInt, arithConstantTypeId, arithConstantInt32, arithConstantFloat, arithConstantBool, arithConstantChar, CmpIPred, arithCmpI
 
 
 # SCF Operations
@@ -195,9 +200,9 @@ ecoConstantNullCons ctx resultVar tag =
 
 
 
-{-| Builds the `eco.constant.spare` of level `level` (1 to 1023): the spare null
-word `0x6 | (level << 43)` of a nullable type whose field type can be Empty or a
-null-cons word (plans/constructor-representation-followups.md F2, CGEN_089).
+{-| Builds the `eco.constant.spare` of level `level`, a _spare word_: the word of
+the empty constant with the level in bits 43 to 52. The level should be from 1 to 1023;
+nothing here checks it. A spare word is the null word of a nullable type.
 -}
 ecoConstantSpare : Ctx.Context -> String -> Int -> ( Ctx.Context, MlirOp )
 ecoConstantSpare ctx resultVar level =
@@ -207,7 +212,7 @@ ecoConstantSpare ctx resultVar level =
         |> opBuilder.build
 
 
-{-| Builds the null word `nullWord` of a nullable type: the Empty constant, a
+{-| Builds the null word `nullWord` of a nullable type: the empty constant, a
 null-cons word or a spare word.
 -}
 ecoNullWord : Ctx.Context -> String -> Mono.NullWord -> ( Ctx.Context, MlirOp )
@@ -327,9 +332,9 @@ ecoConstructRecord ctx resultVar fields =
         |> opBuilder.build
 
 
-{-| Returns `op` with the constructor-census attribute `_census_id` added when
-`maybeId` is given (`Compiler.GenerateMlir.CtorCensus`); the backend counts the
-op's executions under that id.
+{-| Returns `op` with the attribute `_census_id` added when `maybeId` is given.
+It holds a census id, under which the native runtime counts the values the op
+builds (`Compiler.GenerateMlir.CtorCensus`).
 -}
 withCensusId : Maybe Int -> MlirOp -> MlirOp
 withCensusId maybeId op =
@@ -405,7 +410,7 @@ ecoProjectListTail ctx resultVar listVar =
 
 {-| Builds an `eco.project.tuple2` reading field `field` of a heap 2-tuple at
 `resultType`. `layout` is the pair's two slot kinds, written as the op's
-`layout` when the `projectionLayouts` switch is on (`withLayout`).
+`layout` when the `projectionLayouts` switch is on.
 -}
 ecoProjectTuple2 : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
 ecoProjectTuple2 ctx resultVar field layout resultType tupleVar =
@@ -426,7 +431,7 @@ ecoProjectTuple2 ctx resultVar field layout resultType tupleVar =
 
 {-| Builds an `eco.project.tuple3` reading field `field` of a heap 3-tuple at
 `resultType`. `layout` is the triple's three slot kinds, written as the op's
-`layout` when the `projectionLayouts` switch is on (`withLayout`).
+`layout` when the `projectionLayouts` switch is on.
 -}
 ecoProjectTuple3 : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
 ecoProjectTuple3 ctx resultVar field layout resultType tupleVar =
@@ -638,7 +643,7 @@ ecoProjectTuple3Agg ctx resultVar field layout resultType ( tupleVar, tupleType 
 {-| Builds an `eco.project.record` reading the field at layout index
 `fieldIndex` of a heap record at `resultType`. `layout` is the record's slot
 kinds (`Types.recordSlotKinds`), written as the op's `layout` when the
-`projectionLayouts` switch is on (`withLayout`).
+`projectionLayouts` switch is on.
 -}
 ecoProjectRecord : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
 ecoProjectRecord ctx resultVar fieldIndex layout resultType recordVar =
@@ -660,7 +665,7 @@ ecoProjectRecord ctx resultVar fieldIndex layout resultType recordVar =
 {-| Builds an `eco.project.custom` reading field `fieldIndex` of a heap
 custom-type value at `resultType`. `layout` is the constructor's slot kinds
 (`Types.ctorSlotKinds`), written as the op's `layout` when the
-`projectionLayouts` switch is on (`withLayout`).
+`projectionLayouts` switch is on.
 -}
 ecoProjectCustom : Ctx.Context -> String -> Int -> List Int -> MlirType -> String -> ( Ctx.Context, MlirOp )
 ecoProjectCustom ctx resultVar fieldIndex layout resultType containerVar =
@@ -683,8 +688,8 @@ ecoProjectCustom ctx resultVar fieldIndex layout resultType containerVar =
 -- ====== ECO CALLS ======
 
 
-{-| Returns whether `KernelFacts` lists the callee symbol as droppable. A symbol
-it does not list, which includes every non-kernel symbol, answers False.
+{-| Returns whether `KernelFacts` lists the callee symbol as droppable. The answer
+is False for a symbol it does not list, such as that of a function of the program.
 -}
 calleeIsDroppable : String -> Bool
 calleeIsDroppable funcName =
@@ -761,8 +766,8 @@ ecoReturn ctx operand operandType =
         |> opBuilder.build
 
 
-{-| Builds an `eco.return` terminator returning several values: the terminator
-of a multi-result function built by `funcFuncMulti`.
+{-| Builds an `eco.return` terminator returning any number of values, for a
+function built by `funcFuncMulti`.
 -}
 ecoReturnMulti : Ctx.Context -> List ( String, MlirType ) -> ( Ctx.Context, MlirOp )
 ecoReturnMulti ctx operandPairs =
@@ -779,10 +784,11 @@ ecoReturnMulti ctx operandPairs =
 
 
 {-| Builds an `eco.call` to the function named `funcName` with one result per
-pair in the first list, as used to call the `$sret` worker of a function, a
-multi-result function built by `funcFuncMulti`. Such a worker is a program
-function, never a kernel, so unlike `ecoCallNamed` it records no kernel
+pair in the first list, for a function built by `funcFuncMulti`.
+
+It is not meant for a kernel: unlike `ecoCallNamed` it records no kernel
 declaration and adds no `eco.cse_safe`.
+
 -}
 ecoCallNamedMulti : Ctx.Context -> List ( String, MlirType ) -> String -> List ( String, MlirType ) -> ( Ctx.Context, MlirOp )
 ecoCallNamedMulti ctx resultPairs funcName operands =
@@ -882,6 +888,36 @@ arithConstantInt ctx resultVar value =
         |> opBuilder.build
 
 
+{-| Builds the op that gives a kernel the type id of a type, as an `i64`. `typeId`
+is the type's TypeId (`Ctx.getOrCreateTypeIdForMonoType`), which need not be the
+number the kernel receives.
+
+When type descriptors are on (`Config.typeDescsOn`) the op is an `eco.type_id`
+that refers to the type's descriptor by its symbol, and no number is written.
+Otherwise it is an `arith.constant` of `typeId`. With `names.stable` on that is a
+stable key of the type, and the constant also carries the unit attribute
+`eco.type_key`, by which the lowering knows to replace the key by the type's index.
+
+-}
+arithConstantTypeId : Ctx.Context -> String -> Int -> ( Ctx.Context, MlirOp )
+arithConstantTypeId ctx resultVar typeId =
+    let
+        ( ctx1, op ) =
+            arithConstantInt ctx resultVar typeId
+    in
+    if Ctx.typeDescsOn ctx then
+        mlirOp ctx "eco.type_id"
+            |> opBuilder.withResults [ ( resultVar, I64 ) ]
+            |> opBuilder.withAttrs (Dict.singleton "desc" (SymbolRefAttr (Ctx.typeDescSymbolOf ctx typeId)))
+            |> opBuilder.build
+
+    else if ctx.ecoConfig.names.stable then
+        ( ctx1, { op | attrs = Dict.insert "eco.type_key" UnitAttr op.attrs } )
+
+    else
+        ( ctx1, op )
+
+
 {-| Builds an `i32` `arith.constant`.
 -}
 arithConstantInt32 : Ctx.Context -> String -> Int -> ( Ctx.Context, MlirOp )
@@ -892,9 +928,8 @@ arithConstantInt32 ctx resultVar value =
         |> opBuilder.build
 
 
-{-| The `arith.cmpi` predicates the generator uses: equal, signed less or
-equal, and signed greater. Add a constructor, with its MLIR predicate number,
-when another is needed.
+{-| A comparison that `arithCmpI` can build. `CmpEq` is equality, `CmpSle` is
+signed less than or equal, and `CmpSgt` is signed greater than.
 -}
 type CmpIPred
     = CmpEq
@@ -970,8 +1005,7 @@ arithConstantChar ctx resultVar codepoint =
 -- ====== ECO OPERATORS ======
 
 
-{-| Builds the eco op named `opName`, such as `eco.int.negate`, with one
-operand.
+{-| Builds the op named `opName`, such as `eco.int.negate`, with one operand.
 -}
 ecoUnaryOp : Ctx.Context -> String -> String -> ( String, MlirType ) -> MlirType -> ( Ctx.Context, MlirOp )
 ecoUnaryOp ctx opName resultVar ( operand, operandTy ) resultTy =
@@ -986,7 +1020,7 @@ ecoUnaryOp ctx opName resultVar ( operand, operandTy ) resultTy =
         |> opBuilder.build
 
 
-{-| Builds the eco op named `opName`, such as `eco.int.add`, with two operands.
+{-| Builds the op named `opName`, such as `eco.int.add`, with two operands.
 -}
 ecoBinaryOp : Ctx.Context -> String -> String -> ( String, MlirType ) -> ( String, MlirType ) -> MlirType -> ( Ctx.Context, MlirOp )
 ecoBinaryOp ctx opName resultVar ( lhs, lhsTy ) ( rhs, rhsTy ) resultTy =
@@ -1019,9 +1053,8 @@ mkRegion args body terminator =
         }
 
 
-{-| Builds an `eco.global` named `symName`: a module-level slot that holds one
-value for the whole run, used to memoise a top-level value. It has no
-operands, results or regions.
+{-| Builds an `eco.global` named `symName`: a module-level variable that the
+runtime manages. It has no initializer.
 -}
 ecoGlobal : Ctx.Context -> String -> ( Ctx.Context, MlirOp )
 ecoGlobal ctx symName =
@@ -1109,8 +1142,8 @@ ecoCaseString ctx resultVar scrutinee scrutineeType tags stringPatterns regions 
 {-| Builds an `eco.case` that selects one of `regions` by the scrutinee and
 produces the values listed in `results`.
 
-`caseKind` becomes the `case_kind` attribute (for example `ctor`, `int`, `chr`,
-`str` or `bool`) and `tags` the `tags` attribute, one per region. `eco.case` is
+`caseKind` becomes the `case_kind` attribute (for example `ctor`, `int`, `chr`
+or `bool`) and `tags` the `tags` attribute, one per region. `eco.case` is
 not a terminator: it produces values, and each region must end in an
 `eco.yield` of values matching `results`.
 
@@ -1176,8 +1209,8 @@ ecoGetTag ctx resultVar operand =
         |> opBuilder.build
 
 
-{-| Builds the `eco.word_tag` that reads the constructor index a tagged-union
-word carries in bits 43-52, as an `i64` (CGEN_091, HEAP_086).
+{-| Builds the `eco.word_tag` that reads, as an `i64`, the constructor index in
+bits 43 to 52 of the word of a tagged union (`Compiler.MonoOpt.TaggedUnions`).
 -}
 ecoWordTag : Ctx.Context -> String -> String -> ( Ctx.Context, MlirOp )
 ecoWordTag ctx resultVar operand =
@@ -1188,8 +1221,8 @@ ecoWordTag ctx resultVar operand =
         |> opBuilder.build
 
 
-{-| Builds the `eco.tag_word` that tags the word `operand` with the constructor
-index `index` (CGEN_092, HEAP_086).
+{-| Builds the `eco.tag_word` that puts the constructor index `index` into the word
+`operand`, where `ecoWordTag` reads it. `operand` should carry no index yet.
 -}
 ecoTagWord : Ctx.Context -> String -> String -> Int -> ( Ctx.Context, MlirOp )
 ecoTagWord ctx resultVar operand index =
@@ -1205,8 +1238,8 @@ ecoTagWord ctx resultVar operand index =
         |> opBuilder.build
 
 
-{-| Builds the `eco.untag` that clears a tagged-union word's constructor index
-(CGEN_093, HEAP_086).
+{-| Builds the `eco.untag` that gives a tagged union's word with its constructor
+index cleared.
 -}
 ecoUntag : Ctx.Context -> String -> String -> ( Ctx.Context, MlirOp )
 ecoUntag ctx resultVar operand =
@@ -1217,9 +1250,9 @@ ecoUntag ctx resultVar operand =
         |> opBuilder.build
 
 
-{-| Builds the `eco.is_word` that tests whether `operand` is exactly the null
-word `nullWord` (CGEN_090). The op carries the word's two parts, its constant
-code and its index, so that no attribute needs more than 52 bits.
+{-| Builds the `eco.is_word` that tests, as an `i1`, whether `operand` is exactly
+the null word `nullWord`. The op carries the word's two parts, its constant code
+and its index, and not the word itself.
 -}
 ecoIsWord : Ctx.Context -> String -> String -> Mono.NullWord -> ( Ctx.Context, MlirOp )
 ecoIsWord ctx resultVar operand nullWord =
@@ -1347,7 +1380,7 @@ slotKindListAttr kinds =
 
 {-| Returns `attrs` with `layout` set to the slot kinds `kinds` (0 boxed, 1 Int,
 2 Float, 3 Char, in slot order) of the object a projection reads, when the
-`projectionLayouts` switch is on (JVM\_CGEN\_009), and unchanged otherwise.
+`projectionLayouts` switch is on, and unchanged otherwise.
 -}
 withLayout : Ctx.Context -> List Int -> Dict.Dict String MlirAttr -> Dict.Dict String MlirAttr
 withLayout ctx kinds attrs =
@@ -1358,9 +1391,8 @@ withLayout ctx kinds attrs =
         attrs
 
 
-{-| `kinds ()` when the `projectionLayouts` switch is on, and `[]` when it is
-off, so that a projection site computes its layout only when it is written
-(JVM\_CGEN\_009).
+{-| Returns `kinds ()` when the `projectionLayouts` switch is on, and `[]` when it
+is off, so that slot kinds that would not be written are not computed.
 -}
 projectionLayout : Ctx.Context -> (() -> List Int) -> List Int
 projectionLayout ctx kinds =
@@ -1371,9 +1403,8 @@ projectionLayout ctx kinds =
         []
 
 
-{-| The `layout` attribute of a projection from an object with slot kinds
-`kinds`, as a list for builders that take one: `[]` when the
-`projectionLayouts` switch is off (JVM\_CGEN\_009).
+{-| Returns the `layout` attribute of a projection from an object with slot kinds
+`kinds`, as a list of one, or `[]` when the `projectionLayouts` switch is off.
 -}
 layoutAttrs : Ctx.Context -> List Int -> List ( String, MlirAttr )
 layoutAttrs ctx kinds =
@@ -1418,14 +1449,16 @@ assertStageArity arity =
 -- ====== ECO papCreateGroup ======
 
 
-{-| One closure of an `eco.papCreateGroup`: what `ecoPapCreateGroup` needs to
-describe it.
+{-| One closure of a group that `ecoPapCreateGroup` creates.
 
-`slotKinds` gives the types whose slot kinds describe the closure's slots.
-`resultKind` is the slot-kind code of the function's saturated result: 0 for a
-boxed result, 1 Int, 2 Float, 3 Char. `numCaptured` and the length of
-`captureVars` are emitted as separate attributes, and nothing here makes them
-agree.
+`numCaptured` counts the captured values, closures of the group included.
+`captureVars` and `captureTypes` are the captures that are not closures of the
+group; `ecoPapCreateGroup` is given the others as cross edges. Nothing here checks
+that the numbers agree.
+
+`slotKinds` holds types, not slot kinds: the kind of each type is written for the
+slot. `resultKind` is a slot kind, that of what the function returns once it has
+all its arguments.
 
 -}
 type alias GroupSibling =
@@ -1440,16 +1473,17 @@ type alias GroupSibling =
     }
 
 
-{-| Builds one `eco.papCreateGroup` that creates a group of sibling closures
-together, for mutually recursive local functions, binding them to `resultVars`
-in sibling order.
+{-| Builds one `eco.papCreateGroup`, which creates the closures `siblings`
+together and binds them to `resultVars` in the same order. Closures that capture
+each other, as those of mutually recursive local functions do, cannot be created
+one after another.
 
-`siblings` are in sibling-index order. Each `crossEdges` triple is
-`(producer, consumer, slot)`, sibling indices and a slot index into the
-consumer's captured values, emitted flattened as `cross_edges`. Every
-sibling's captured values become the op's operands, concatenated in sibling
-order. `_result_kinds` is emitted only when some sibling's `resultKind` is not
-0, and every sibling's arity goes through `assertStageArity`.
+Each `crossEdges` triple is `( producer, consumer, slot )`: the closure at index
+`producer` of `siblings` is captured by the one at index `consumer`, in slot
+`slot` of its captured values. The `captureVars` of the siblings become the op's
+operands, concatenated in sibling order.
+
+An arity above the limit of `assertStageArity` crashes the compile.
 
 -}
 ecoPapCreateGroup :

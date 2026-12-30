@@ -6,21 +6,20 @@ module Eco.NativeDriver exposing
     , Launch, Cache(..), runJit, processId, runSupported
     )
 
-{-| In-process MLIR lowering and native linking, lowering to a runnable jar,
-and handing a program to eco-run, which runs it in memory (`eco run`).
+{-| Lets an Elm program turn the output of the eco compiler into something that
+runs.
 
-The native functions are only meaningful when called from the unified `eco`
-binary, which statically links the `EcoNativeDriverStatic` library that
-provides the actual MLIR → ELF pipeline. Other front-end builds (Stage 1
-guida.js, Stages 2–4 eco-boot*.js, eco-compiler) link only a stub that
-returns a Task failure if these are invoked. The bootstrap stages never
-reach the call site, so the stubs stay unexercised.
+The output meant is MLIR, a form of code that is not yet machine code. The
+_native driver_, which lowers it to machine code, is written in C++.
+`lowerAndLink` makes a native binary of a program's MLIR and `lowerToJar` makes
+a jar. `runJit` hands the MLIR to eco-run, a separate program that runs it in
+memory. It is the last step of the command `eco run`.
 
-`runJit` is the last step of `eco run` (plans/eco-run-jit-09-cli.md): it
-replaces the `eco` process with eco-run. `processId` names the hand-off file
-it reads, and `runSupported` says whether this build may start it at all.
-Only the unified `eco` has a working `runJit`; in the JavaScript `eco` it fails
-after the MLIR is written, and `processId` and `runSupported` work everywhere.
+What works depends on how the calling program was itself built. `lowerAndLink`,
+`lowerAndLinkBytes` and `runJit` need a native program that has the native
+driver linked in, as the native `eco` has. In any other native program, on the
+JVM and under JavaScript, their Tasks fail. `lowerToJar` can work on all three,
+and its docstring says what it needs on each.
 
 
 # Settings
@@ -49,11 +48,22 @@ import Eco.Kernel.NativeDriver
 import Task exposing (Task)
 
 
-{-| The backend settings of one lowering, `EcoNativeOptions` in
-`runtime/src/codegen/EcoNativeDriver.h`: `optLevel` 0 to 3 (above 3 is 3),
-`splitCodegen` 0 for automatic, 1 for none or a partition count, and
-`parallelOpt` 0 for the None tier, 1 for Dev and 2 for Cgu. A negative value
-keeps the driver's default for that setting.
+{-| How far one lowering optimizes a program, and how it divides the work
+between threads. For `lowerAndLink` a negative number keeps the driver's default
+for that field. `runJit` reads only `optLevel`, and gives negative numbers
+meanings of its own.
+
+`optLevel` is LLVM's optimization level, 0 to 3. A number above 3 counts as 3.
+
+`splitCodegen` is the number of parts to split the program into. 0 lets the
+driver choose and 1 asks for no split. A larger number is a request: a small
+program is normally not split at all.
+
+`parallelOpt` is 1 to optimize each part on its own quickly, 2 to optimize each
+part on its own in full, and 0 to optimize the program as a whole. Neither this
+field nor `splitCodegen` makes a difference to a shared library, and this one
+makes none to an object file that is not split.
+
 -}
 type alias Settings =
     { optLevel : Int
@@ -62,32 +72,31 @@ type alias Settings =
     }
 
 
-{-| The driver's defaults: every setting -1.
+{-| Settings that keep the native driver's default for every field: level 2, a
+split the driver chooses, and each part optimized in full. With `runJit` they
+leave the level to eco-run.
 -}
 defaultSettings : Settings
 defaultSettings =
     { optLevel = -1, splitCodegen = -1, parallelOpt = -1 }
 
 
-{-| Lower the MLIR text at `mlirPath` to an ELF executable at `outputPath`,
-with the backend `settings`.
+{-| Lowers the MLIR file at `mlirPath`, text or bytecode, to a native binary at
+`outputPath`.
 
-`rootModule` is the program's root module name (e.g. "Top"). It is baked
-into the output as the `__eco_root_module` symbol so the N-API addon
-exposes the app at `Elm.<RootModule>` — the same path host JS uses with
-the JS target. Pass "" to omit the symbol (the addon falls back to "Main").
+The extension of `outputPath` decides the kind of binary: `.o` gives an object
+file, `.so` or `.node` a shared library, and anything else an executable. A
+shared library can be made only on Linux.
 
-Runs the full pipeline in-process: parse MLIR, run the Eco → LLVM pass
-pipeline, translate to LLVM IR, run RS4GC + opt + object emission, then
-link via the system `ld` with the runtime and kernel static libraries
-baked into the binary.
+`rootModule` is the name of the program's root module. It is stored in a shared
+library and otherwise ignored. A `.node` file is an addon for Node.js. Its `Elm`
+object holds the program under the key `rootModule`, or `Main` when `rootModule`
+is `""`. A name with dots in it is still one key.
 
-Fails with a `String` error message if any pipeline stage returns
-nonzero. The most common failure is the "native driver unavailable"
-case (rc=-1) — returned when this binary doesn't link
-EcoNativeDriverStatic and only the weak stub of
-`eco_native_lower_and_link` is present (e.g. eco-compiler, or any
-AOT-compiled user program produced by `eco`).
+The Task needs the native driver, as the module's introduction says. When the
+driver itself fails, the error holds only its return code, and the reason is
+written to standard error.
+
 -}
 lowerAndLink : Settings -> String -> String -> String -> Task String ()
 lowerAndLink settings mlirPath outputPath rootModule =
@@ -100,35 +109,31 @@ lowerAndLink settings mlirPath outputPath rootModule =
         rootModule
 
 
-{-| In-memory MLIR variant: lower MLIR text bytes directly to an ELF at
-`outputPath` without a temp `.mlir` file on disk, with the driver's default
-settings. Used by Phase 2 of the single-binary plan.
-
-Same failure semantics as `lowerAndLink` — fails with a `String` error
-message on any pipeline-stage failure.
+{-| Lowers the MLIR in `bytes`, text or bytecode, to a native binary at
+`outputPath`, as `lowerAndLink` does for a file with `defaultSettings` and the
+root module `""`. Empty `bytes` make the Task fail.
 -}
 lowerAndLinkBytes : Bytes -> String -> Task String ()
 lowerAndLinkBytes bytes outputPath =
     Eco.Kernel.NativeDriver.lowerAndLinkBytes bytes outputPath
 
 
-{-| Lower the eco MLIR file at `mlirPath` (text or bytecode) to a runnable jar
-at `jarPath`: the program's classes plus the JVM runtime's, Main-Class
-`eco.program.Main`, so `java -jar jarPath` runs it (plans/jvm-phase2-08-driver.md).
+{-| Lowers the MLIR file at `mlirPath`, text or bytecode, to a jar at `jarPath`
+that `java -jar` runs. It holds the program's classes and those of eco's JVM
+runtime. `rootModule` is ignored.
 
-`rootModule` is the program's root module name; it is not baked into the jar
-(the main class is always `eco.program.Main`) and is taken for parity with
-`lowerAndLink`.
+A native program lowers in its own process, and needs eco's JVM back end linked
+in. On the JVM and under JavaScript the Task runs the tool `eco-jvmc`, which is
+the one the environment variable `ECO_JVMC` names, or else is looked for near
+the running program and then on `PATH`.
 
-Each host does the lowering its own way. The unified `eco` runs it in process
-(`eco_jvm_lower_to_jar`, linked from `EcoJvmDriverStatic`); the JavaScript and
-JVM hosts run the `eco-jvmc` tool, found through the `ECO_JVMC` environment
-variable, then beside the compiler, then on `PATH`. The runtime jar is
-`ECO_JVM_RUNTIME_JAR` when set, else the installation's
-`lib/eco-runtime/jvm/eco-runtime.jar`, else the build tree's.
+All three need eco's runtime jar. The environment variable
+`ECO_JVM_RUNTIME_JAR` names it. Without that it is looked for under the
+directory `ECO_RUNTIME_DIR` names, or, when that is not set either, in eco's
+installation and build tree.
 
-Fails with a `String` beginning `Eco.NativeDriver.lowerToJar: `, followed by
-`eco-jvmc`'s error lines when the lowering rejects the program.
+The error begins with `Eco.NativeDriver.lowerToJar:` and goes on with the
+reason.
 
 -}
 lowerToJar : String -> String -> String -> Task String ()
@@ -136,15 +141,26 @@ lowerToJar mlirPath jarPath rootModule =
     Eco.Kernel.NativeDriver.lowerToJar mlirPath jarPath rootModule
 
 
-{-| Where eco-run keeps compiled objects between runs, or no cache at all.
+{-| Whether eco-run may keep the machine code it makes, to reuse in later runs.
+
+`CacheIn` names the directory to keep it in. eco-run can still decide not to use
+the directory. An empty name means the same as `NoCache`.
+
+`NoCache` turns the cache off.
+
 -}
 type Cache
     = CacheIn String
     | NoCache
 
 
-{-| What `runJit` hands to eco-run: the MLIR file, the guest's argv[0], the
-cache, and the guest's other arguments.
+{-| A program for `runJit` to run, and what to run it with.
+
+`mlirPath` is the file with the program's MLIR. eco-run deletes it once it has
+read it. `programName` is the name the program is started under, its `argv[0]`,
+and `guestArgs` are the arguments after that. With an empty `programName`
+eco-run uses the file name in `mlirPath` without its extension.
+
 -}
 type alias Launch =
     { mlirPath : String
@@ -154,25 +170,27 @@ type alias Launch =
     }
 
 
-{-| Replace this process with eco-run running the program in `launch.mlirPath`
-(plans/eco-run-jit-09-cli.md). It never succeeds: on success the process is
-eco-run's, which exits with the program's status.
+{-| Runs a program with eco-run in place of the current one. The Task never
+succeeds: once eco-run has started, this process does not come back to it. The
+Task fails, saying why, when eco-run cannot be found or started, and in a
+program without the native driver, which includes every program on the JVM or
+under JavaScript.
 
-eco-run is looked for as the `ECO_RUN` environment variable, then beside the
-running executable, then in the build tree this executable was built in, when
-it lies inside that tree. It is started as
-`eco-run -O<optLevel> --program-name=<programName> (--cache-dir=<dir> | --no-cache) --delete-input <mlirPath> -- <guestArgs>`:
-`CacheIn dir` becomes `--cache-dir=<dir>` and `NoCache` becomes `--no-cache`.
-Only `settings.optLevel` is passed; eco-run lowers each part of the program on
-its first call, so `splitCodegen` and `parallelOpt` are not used. Two negative
-values are codes (`runtime/src/codegen/EcoNativeAPI.h`): `-2` sends
-`--optimize` in the place of `-O<optLevel>` (eco-run then starts at `-O0` and
-compiles hot parts again at `-O2`), and any other negative value leaves the
-level out.
+On Linux and macOS eco-run takes over this process. On Windows it is started as
+a second process, and this one waits for it and ends with its exit code.
 
-Fails with a `String` saying why eco-run could not be found or started. Only
-the unified `eco` (Stage 9) has a working implementation; elsewhere it fails
-with a message naming the kept MLIR file or the missing native driver.
+eco-run is the file the environment variable `ECO_RUN` names, and it is an error
+if that is not an executable file. When the variable is not set or is empty,
+eco-run is looked for beside the running executable, and then in the build tree
+that executable was built in, if it is still inside it.
+
+Only `optLevel` is used of `settings`. -2 starts eco-run with `--optimize`, any
+other negative number leaves the level to eco-run, and a number above 3 counts
+as 3.
+
+Once eco-run is found, and before it is started, other files beside
+`launch.mlirPath` are deleted if they were last written more than a day ago and
+their names match its name up to the last `-` and go on with digits and `.mlir`.
 
 -}
 runJit : Settings -> Launch -> Task String Never
@@ -192,17 +210,19 @@ runJit settings launch =
         |> Task.andThen (\() -> Task.fail "Eco.NativeDriver.runJit: eco-run returned control to eco")
 
 
-{-| The operating system's id of this process (under the JavaScript `eco`,
-Node's).
+{-| A Task that gives the operating system's id of the running process.
 -}
 processId : Task Never Int
 processId =
     Eco.Kernel.NativeDriver.processId
 
 
-{-| Fails with `eco run is not supported on Windows yet` on Windows when `eco`
-was built with the CMake option `ECO_RUN_WINDOWS=OFF` (the default is ON), and
-succeeds otherwise. It always succeeds in the JavaScript `eco`.
+{-| A Task that fails, with a message for the user, in a native program built
+for Windows with `eco run` turned off, and succeeds in every other program.
+
+Success does not mean that `runJit` will work: on the JVM and under JavaScript
+this Task succeeds, and `runJit` always fails.
+
 -}
 runSupported : Task String ()
 runSupported =

@@ -1,17 +1,18 @@
-module Compiler.GenerateMlir.ConstThunks exposing (build, report)
+module Compiler.GenerateMlir.ConstThunks exposing (factsOf, build, report)
 
-{-| A top-level value with no arguments is compiled as a _thunk_: a function
-of no parameters that every reference calls. A call hides the value from LLVM,
-so a reference to a constant such as `pi` or `2 * 1024` is not folded. This
-module decides which thunks are simple and pure enough that the back end may
-emit the thunk's own body at each reference instead of the call. Such a thunk
-is a _constant thunk_.
+{-| A top-level value that is not a function is compiled as a _thunk_: a function
+of no parameters, which a reference to the value normally calls. Behind a call, the value
+of a constant such as `pi` or `2 * 1024` is not there to be folded into the code
+that uses it. This module decides which thunks are simple and pure enough that the
+back end may emit the thunk's own body at a reference instead of the call. Such a
+thunk is a _constant thunk_.
 
 `build` returns the bodies of the admitted thunks by SpecId, for the
-`ConstThunkRef` entries of `Compiler.GenerateMlir.Context`'s `arity0BySpec`.
+`ConstThunkRef` entries of `Compiler.GenerateMlir.Context`'s `arity0BySpec`. It is not
+given the program's nodes, but the bodies that may be admitted, which `factsOf` finds one
+node at a time, so that they can be kept from an earlier build.
 The graph is not changed, and the thunk's own function is still emitted, as
-`Context` describes for that table. Because the body emitted at a reference is the
-thunk's own body, the reference computes what a call would.
+`Context` describes for that table.
 
 A _candidate_ is a `MonoDefine` whose signature has no parameters, other than
 the program's static `main`. Which candidates are admitted depends on the
@@ -21,20 +22,22 @@ At phase 1 or above, a candidate is admitted when its body is a literal other
 than a String, `()`, a kernel float constant (`pi` or `e`), or a reference to
 another nullary spec that is a null-cons constant, a well-known constant such
 as `Nothing` (the `nullCons` and `constCtor` maps `build` is given), or itself
-an admitted thunk. A chain of such references is an _alias chain_; a chain
-that leads back to a thunk already being classified is refused.
+an admitted thunk.
 
 At phase 2 or above, a candidate is also admitted when its body is _closed_:
 built from those phase-1 shapes, references to locals its own `let`s bind,
 `let`s that bind with a plain definition, and saturated calls that lower to
 pure arithmetic, with at most `maxNodes` nodes in all. A call qualifies when
 its callee is a kernel function, or an elm/core global given all its
-arguments, that `Compiler.IR.Kernel.Intrinsics` maps to a pure
-intrinsic, or kernel `Basics.logBase` with two arguments.
+arguments, that `Compiler.IR.Kernel.Intrinsics` maps to an operation this module
+counts as pure arithmetic, or kernel `Basics.logBase` with two arguments.
+Integer power is among the operations that are not counted.
+
+A thunk whose classification leads back to itself crashes the compile.
 
 `report` runs the same analysis to produce a census of it.
 
-@docs build, report
+@docs factsOf, build, report
 
 -}
 
@@ -51,21 +54,20 @@ import Set
 import System.Crash
 
 
-{-| What the analysis needs about the program, and the phase it runs at.
+{-| What the analysis asks about the program, and the phase it runs at.
 
-`mainSpec` is the static `main`, which is never a candidate. `nullCons` and
-`constCtor` are the null-cons and well-known-constant maps, consulted only for
-whether they contain a spec.
+`candidateBody` is the body of a spec that is a candidate. `isNullary` tells whether a
+spec has no parameters, and `isConstant` whether it is a null-cons or a well-known
+constant. `isPureCall` tells whether a call of a spec, with arguments and a result of
+these types, lowers to pure arithmetic.
 
 -}
 type alias Env =
     { phase : Int
-    , registry : Mono.SpecializationRegistry
-    , signatures : Array (Maybe Ctx.FuncSignature)
-    , nodes : Array (Maybe Mono.MonoNode)
-    , mainSpec : Int
-    , nullCons : Kv Int Int
-    , constCtor : Kv Int String
+    , candidateBody : Int -> Maybe Mono.MonoExpr
+    , isNullary : Int -> Bool
+    , isConstant : Int -> Bool
+    , isPureCall : Int -> List Mono.MonoType -> Mono.MonoType -> Bool
     }
 
 
@@ -74,8 +76,8 @@ type alias Env =
 `Admit` carries the shape that admitted it: `"literal"`, `"unit"`, `"kconst"`
 (a kernel float constant), `"alias"` or `"closed"`, and the admitted body.
 
-`Refuse` carries the reason, a short word the census counts, such as `"str"`,
-`"size"` or `"notThunk"`.
+`Refuse` carries the reason, a short word such as `"str"`, `"size"` or
+`"notThunk"`.
 
 -}
 type Verdict
@@ -90,31 +92,76 @@ maxNodes =
     24
 
 
+{-| Returns the body of a node that may be admitted, judged as if every other spec it
+refers to were what admits it, and `Nothing` for a node that cannot be. The result
+depends on the phase and the node alone.
+-}
+factsOf : Int -> Mono.MonoNode -> Maybe Mono.MonoExpr
+factsOf phase node =
+    if phase <= 0 then
+        Nothing
+
+    else
+        let
+            obliging : Env
+            obliging =
+                { phase = phase
+                , candidateBody = \_ -> Nothing
+                , isNullary = \_ -> True
+                , isConstant = \_ -> True
+                , isPureCall = \_ _ _ -> True
+                }
+
+            admissible : Mono.MonoExpr -> Maybe Mono.MonoExpr
+            admissible body =
+                case classifyBody obliging Set.empty body Dict.empty of
+                    ( Admit _ _, _ ) ->
+                        Just body
+
+                    ( Refuse _, _ ) ->
+                        Nothing
+        in
+        Maybe.andThen admissible (nullaryBody node)
+
+
+{-| Returns the body of a definition that has no parameters.
+-}
+nullaryBody : Mono.MonoNode -> Maybe Mono.MonoExpr
+nullaryBody node =
+    case node of
+        Mono.MonoDefine (Mono.MonoClosure info body tipe) _ ->
+            if List.isEmpty info.params then
+                Just (Mono.MonoClosure info body tipe)
+
+            else
+                Nothing
+
+        Mono.MonoDefine body _ ->
+            Just body
+
+        _ ->
+            Nothing
+
+
 {-| Returns the body of every admitted constant thunk, keyed by its SpecId,
-given the phase, the program's specs, the static main, and the null-cons and
-well-known-constant maps. At phase 0 or below the result is empty.
+given the phase, the program's specs, the bodies that may be admitted (`factsOf`), the
+static main, and the null-cons and well-known-constant maps. At phase 0 or below the
+result is empty.
 -}
 build :
     Int
     -> Mono.SpecializationRegistry
     -> Array (Maybe Ctx.FuncSignature)
-    -> Array (Maybe Mono.MonoNode)
+    -> Array (Maybe Mono.MonoExpr)
     -> Mono.MainInfo
     -> Kv Int Int
     -> Kv Int String
     -> Kv Int Mono.MonoExpr
-build phase registry signatures nodes main nullCons constCtor =
+build phase registry signatures bodies main nullCons constCtor =
     if phase <= 0 then
         Kv.empty
 
     else
-        let
-            env =
-                mkEnv phase registry signatures nodes main nullCons constCtor
-
-            verdicts =
-                classifyAll env
-        in
         Dict.foldl
             (\specId v acc ->
                 case v of
@@ -125,47 +172,65 @@ build phase registry signatures nodes main nullCons constCtor =
                         acc
             )
             Kv.empty
-            verdicts
+            (classifyAll (mkEnv phase registry signatures bodies main nullCons constCtor) bodies)
 
 
-{-| Builds the analysis environment from `build`'s arguments.
+{-| Builds the analysis environment from `build`'s arguments. The static `main` is never
+a candidate.
 -}
 mkEnv :
     Int
     -> Mono.SpecializationRegistry
     -> Array (Maybe Ctx.FuncSignature)
-    -> Array (Maybe Mono.MonoNode)
+    -> Array (Maybe Mono.MonoExpr)
     -> Mono.MainInfo
     -> Kv Int Int
     -> Kv Int String
     -> Env
-mkEnv phase registry signatures nodes main nullCons constCtor =
+mkEnv phase registry signatures bodies (Mono.StaticMain mainSpec) nullCons constCtor =
     { phase = phase
-    , registry = registry
-    , signatures = signatures
-    , nodes = nodes
-    , mainSpec =
-        case main of
-            Mono.StaticMain s ->
-                s
-    , nullCons = nullCons
-    , constCtor = constCtor
+    , candidateBody =
+        \specId ->
+            if specId == mainSpec then
+                Nothing
+
+            else
+                Array.get specId bodies |> Maybe.andThen identity
+    , isNullary =
+        \specId ->
+            case Array.get specId signatures of
+                Just (Just sig) ->
+                    List.isEmpty sig.paramTypes
+
+                _ ->
+                    False
+    , isConstant = \specId -> Kv.member specId nullCons || Kv.member specId constCtor
+    , isPureCall =
+        \specId argTypes resultType ->
+            case ( Registry.lookupSpecKey specId registry, Array.get specId signatures ) of
+                ( Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ), Just (Just sig) ) ->
+                    pkg
+                        == Pkg.core
+                        && List.length sig.paramTypes
+                        == List.length argTypes
+                        && pureIntrinsic (KernelIntrinsics.kernelIntrinsic moduleName name argTypes resultType)
+
+                _ ->
+                    False
     }
 
 
-{-| Returns the verdict for every candidate, classifying them in SpecId order.
-
-The verdicts are memoised as they are found, because an alias or a closed body
-needs the verdict of each thunk it references.
-
+{-| Returns the verdict for every candidate among `bodies`, visiting the specs in SpecId
+order. The verdicts are memoised as they are found, because an alias or a closed body
+can need the verdict of a thunk it references.
 -}
-classifyAll : Env -> Dict.Dict Int Verdict
-classifyAll env =
+classifyAll : Env -> Array (Maybe Mono.MonoExpr) -> Dict.Dict Int Verdict
+classifyAll env bodies =
     Tuple.second
         (Array.foldl
             (\_ ( specId, memo ) ->
                 ( specId + 1
-                , case candidateBody env specId of
+                , case env.candidateBody specId of
                     Just _ ->
                         Tuple.second (verdictOf env Set.empty specId memo)
 
@@ -174,39 +239,17 @@ classifyAll env =
                 )
             )
             ( 0, Dict.empty )
-            env.nodes
+            bodies
         )
-
-
-{-| Returns the body of a spec that is a candidate, a `MonoDefine` with no
-parameters that is not the static `main`, and `Nothing` for any other spec.
--}
-candidateBody : Env -> Int -> Maybe Mono.MonoExpr
-candidateBody env specId =
-    if env.mainSpec == specId then
-        Nothing
-
-    else
-        case ( Array.get specId env.nodes, Array.get specId env.signatures ) of
-            ( Just (Just (Mono.MonoDefine body _)), Just (Just sig) ) ->
-                if List.isEmpty sig.paramTypes then
-                    Just body
-
-                else
-                    Nothing
-
-            _ ->
-                Nothing
 
 
 {-| Returns the verdict for a spec, and the memo extended with it.
 
 A spec that is not a candidate is refused, and that refusal is not memoised.
 A spec in `inProgress` is already being classified further up, so reaching it
-again would be a cycle of values with no parameters referring to each other.
-Elm rejects such a recursive group, and inlining only copies bodies along
-existing references, so no such cycle reaches code generation: reaching one
-crashes the compile.
+again means that values with no parameters refer to each other in a cycle. Elm
+rejects such a recursive group in source code, so this is taken for a compiler
+bug and crashes the compile.
 
 -}
 verdictOf : Env -> Set.Set Int -> Int -> Dict.Dict Int Verdict -> ( Verdict, Dict.Dict Int Verdict )
@@ -224,7 +267,7 @@ verdictOf env inProgress specId memo =
                     )
 
             else
-                case candidateBody env specId of
+                case env.candidateBody specId of
                     Just body ->
                         let
                             ( v, memo1 ) =
@@ -293,10 +336,10 @@ phase1Class env inProgress body memo =
                     ( Nothing, memo )
 
         Mono.MonoVarGlobal _ target _ ->
-            if not (isNullaryTarget env target) then
+            if not (env.isNullary target) then
                 ( Nothing, memo )
 
-            else if Kv.member target env.nullCons || Kv.member target env.constCtor then
+            else if env.isConstant target then
                 ( Just "alias", memo )
 
             else
@@ -309,18 +352,6 @@ phase1Class env inProgress body memo =
 
         _ ->
             ( Nothing, memo )
-
-
-{-| Tells whether a spec's signature has no parameters.
--}
-isNullaryTarget : Env -> Int -> Bool
-isNullaryTarget env target =
-    case Array.get target env.signatures of
-        Just (Just sig) ->
-            List.isEmpty sig.paramTypes
-
-        _ ->
-            False
 
 
 {-| Tells whether `e` is closed, and how many nodes it has; `locals` are the
@@ -402,16 +433,7 @@ pureCallee env callee args resultType =
             pureIntrinsic (KernelIntrinsics.kernelIntrinsic home name argTypes resultType)
 
         Mono.MonoVarGlobal _ target _ ->
-            case ( Registry.lookupSpecKey target env.registry, Array.get target env.signatures ) of
-                ( Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ), Just (Just sig) ) ->
-                    pkg
-                        == Pkg.core
-                        && List.length sig.paramTypes
-                        == List.length args
-                        && pureIntrinsic (KernelIntrinsics.kernelIntrinsic moduleName name argTypes resultType)
-
-                _ ->
-                    False
+            env.isPureCall target argTypes resultType
 
         _ ->
             False
@@ -421,9 +443,9 @@ pureCallee env callee args resultType =
 and Int, Float and Char comparison intrinsics this module treats as pure
 arithmetic.
 
-Integer power (`eco.int.pow`) is excluded because it lowers to a call to a
-runtime function. Array, String and List intrinsics, generic equality, generic
-`compare` and String ordering are excluded.
+Among those excluded are integer power (`eco.int.pow`), the Array, String and List
+intrinsics, the equality ones for types other than Int, Float and Char, and
+`compare`.
 
 -}
 pureIntrinsic : Maybe (KernelIntrinsics.Intrinsic a) -> Bool
@@ -514,16 +536,17 @@ refuseReason body =
 {-| Returns a census of the analysis, as lines of text.
 
 The first line gives the phase, the number of candidates and of admitted
-thunks, and the count of each class and refusal reason, with the not-a-thunk
-refusals counted under `other`. It ends with a count of the static
-references to admitted thunks that are found in define, tail-function and port
-bodies. Each further line shows a candidate whose name is one of `hashBase`,
-`branchFactor`, `shiftStep`, `bitMask` or `wordSize`, with its verdict and its
-body.
+thunks, and the count of each class and refusal reason. It ends with a count of
+the static references to admitted thunks that are found in define,
+tail-function and port bodies. Each further line shows a candidate whose name is
+one of `hashBase`, `branchFactor`, `shiftStep`, `bitMask` or `wordSize`, with its
+verdict and its body, abbreviated.
 
-The verdicts are computed at phase 2 or above whatever `phase` is; below phase
+The verdicts are computed at phase 2 or above whatever `phase` is. Below phase
 2, closed thunks are left out of the admitted count and the reference sites,
-but are still counted as `closed`.
+but are still counted as `closed`, and an alias of a closed thunk counts as
+admitted, which it is not in `build`. At phase 0 thunks are counted as admitted
+too, though `build` admits none.
 
 -}
 report :
@@ -538,10 +561,14 @@ report :
 report phase registry signatures nodes main nullCons constCtor =
     let
         env =
-            mkEnv (max phase 2) registry signatures nodes main nullCons constCtor
+            mkEnv (max phase 2) registry signatures bodies main nullCons constCtor
+
+        bodies : Array (Maybe Mono.MonoExpr)
+        bodies =
+            Array.map (Maybe.andThen nullaryBody) nodes
 
         verdicts =
-            classifyAll env
+            classifyAll env bodies
 
         count key =
             Dict.foldl
@@ -679,8 +706,8 @@ nodeExprs node =
 
 {-| Counts the static references to admitted thunks in `exprs`.
 
-This approximates the references that are folded: it counts every reference,
-whatever position it is in, and does not look inside every kind of expression.
+The count is an approximation. The branches of a `case` that are held in its
+decision tree are not searched, for example.
 
 -}
 countRefs : Dict.Dict Int Verdict -> List Mono.MonoExpr -> Int
@@ -746,7 +773,8 @@ countRefsExpr admitted e =
 
 
 {-| Returns a short S-expression for an expression, down to `depth` levels,
-with `…` below that.
+with `…` below that. A long String is cut short, and a form that has no notation
+here is shown as `<expr>`.
 -}
 showExpr : Mono.SpecializationRegistry -> Int -> Mono.MonoExpr -> String
 showExpr registry depth e =

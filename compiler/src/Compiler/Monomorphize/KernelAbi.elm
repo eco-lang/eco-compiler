@@ -5,40 +5,40 @@ module Compiler.Monomorphize.KernelAbi exposing
     , sameTopLevelAbi, keepsUsePrimitives
     )
 
-{-| A kernel function is implemented in C++, not in Elm, so the types it is
-called with cannot shape its machine-level signature the way they shape a
-specialized Elm function's. This module supplies what decides, for each
-reference to a kernel, which of its type variables are kept boxed.
+{-| A kernel function is implemented outside Elm, so it cannot be compiled again
+for each type it is used at, as an Elm function is. This module supplies what
+decides, for each reference to a kernel, which of its type variables are kept
+boxed.
 
-The _kernel ABI_ is the MonoType a kernel reference carries; it decides which
-arguments and results cross the call boundary boxed. A type variable kept as
-`MVar _ CEcoValue` is always boxed, whatever type the call site supplies.
+The _kernel ABI_ is the MonoType a kernel reference carries. A type variable
+kept in it as `MVar _ CEcoValue` stands for a boxed value, whatever type the
+call site supplies.
 
 The rule rests on one distinction. A kernel whose canonical type has no type
 variable (e.g. `Basics.modBy : Int -> Int -> Int`) has one signature, and its
-ABI is simply its type after call-site substitution. A kernel with a type
-variable (e.g. `List.cons : a -> List a -> List a`), or any kernel of a module
-in `Compiler.IR.Kernel.Abi.alwaysPolymorphicModules`, has one boxed root implementation shared by every
-instantiation, so its ABI turns each type variable into `MVar _ CEcoValue`.
-`deriveKernelAbiMode` makes that choice and `canTypeToMonoType_preserveVars`
-builds the boxed ABI.
+ABI is its type after call-site substitution. A kernel with a type variable
+(e.g. `List.cons : a -> List a -> List a`) has to serve many types with one
+implementation, so its ABI turns each type variable into `MVar _ CEcoValue`. So
+does that of any kernel of a module in
+`Compiler.IR.Kernel.Abi.alwaysPolymorphicModules`. `deriveKernelAbiMode` makes
+that choice and `canTypeToMonoType_preserveVars` builds the boxed ABI.
 
-The exception is _suffix selection_: a few kernels also have C++ variants
-specialized to `Int`, `Float` or `Char`, named with an `_Int`, `_Float` or
-`_Char` suffix. `Compiler.IR.Kernel.Abi.suffixSelectingKernels` lists the kernels for which a caller
-may keep the concrete call-site type, so that the variant can be picked. How
-the mode and the set combine is decided by the callers
+The exception is _suffix selection_: some kernels also have variants made for
+`Int`, `Float` or `Char`, named with an `_Int`, `_Float` or `_Char` suffix.
+`Compiler.IR.Kernel.Abi.suffixSelectingKernels` lists the kernels whose
+references may keep the concrete call-site type, so that the variant can be
+picked. How the mode and that set combine is decided by the two engines
 (`Compiler.Monomorphize.Subst.Specialize.deriveKernelAbiType` and the kernel ABI
 derivation in `Compiler.Monomorphize.Solver.Translate`), not here.
 
-The rest of the module is support: finding the free type variables of a
-canonical type, and renumbering the boxed variables of an ABI. The tables of
+The rest of the module is support, such as finding the free type variables of a
+canonical type and renumbering the boxed variables of an ABI. The tables of
 kernels, and the test for a type variable, are in `Compiler.IR.Kernel.Abi`, so
 that the passes before monomorphization can use them.
 
-This module is backend-neutral: it speaks only of `MonoType`. Choosing the C
-symbol and the MLIR types of a kernel instantiation is the job of
-`Compiler.GenerateMlir.KernelAbi`.
+Choosing the symbol and the MLIR types with which a kernel is called is the job
+of `Compiler.GenerateMlir.KernelAbi`. It can still pick a variant that takes or
+returns a raw value where the type here is a boxed variable.
 
 
 # ABI Mode Selection
@@ -85,13 +85,11 @@ import Set exposing (Set)
 
 {-| How a kernel's ABI is derived from its type.
 
-`UseSubstitution` is for a kernel whose type has no type variable: its ABI is
-its type with the call-site substitution applied.
+`UseSubstitution` gives the kernel its type with the call-site substitution
+applied. It is for a kernel whose type has no type variable.
 
-`PreserveVars` is for a polymorphic kernel: each type variable becomes
-`MVar _ CEcoValue`, so it is boxed whatever the call site supplies, unless the
-caller applies the suffix-selection exception described in the module
-docstring.
+`PreserveVars` turns each type variable into `MVar _ CEcoValue`, unless the
+suffix-selection exception described in the module docstring applies.
 
 -}
 type KernelAbiMode
@@ -100,9 +98,9 @@ type KernelAbiMode
 
 
 {-| Returns the ABI mode for the kernel `( home, name )` with canonical type
-`canFuncType`: `PreserveVars` when `home` is in `Compiler.IR.Kernel.Abi.alwaysPolymorphicModules` or
-the type has any free type variable, and `UseSubstitution` otherwise. The
-kernel's name is not consulted.
+`canFuncType`: `PreserveVars` when `home` is in
+`Compiler.IR.Kernel.Abi.alwaysPolymorphicModules` or the type has any free type
+variable, and `UseSubstitution` otherwise. The kernel's name is not consulted.
 -}
 deriveKernelAbiMode : ( String, String ) -> Can.Type MVarId -> KernelAbiMode
 deriveKernelAbiMode ( home, _ ) canFuncType =
@@ -123,12 +121,10 @@ deriveKernelAbiMode ( home, _ ) canFuncType =
 
 
 {-| Returns whether two kernel types cross the call boundary alike: the same
-number of arguments over all stages, and each argument and the final result
-an `Int`, `Float` or `Char` in both or in neither, `number` variables counting
-as `Int`. Types inside an argument or result are not compared.
-
-A kernel in `Compiler.IR.Kernel.Abi.boxedAbiKernels` keeps a concrete type
-only when it has the same top-level ABI as the boxed one.
+number of arguments over all stages, and at each argument and the final result
+the same one of `Int`, `Float` and `Char`, or none of them in either type. A
+`number` variable counts as `Int`. Types inside an argument or result are not
+compared.
 -}
 sameTopLevelAbi : Mono.MonoType -> Mono.MonoType -> Bool
 sameTopLevelAbi a b =
@@ -144,12 +140,15 @@ sameTopLevelAbi a b =
         && List.all identity (List.map2 samePrimitiveSlot (resultA :: argsA) (resultB :: argsB))
 
 
-{-| Returns whether a kernel's ABI type `abi` crosses, as the same primitive,
-every argument and the final result that its use type `use` has as a concrete
-`Int`, `Float` or `Char` (REP_CLOSURE_003). A slot whose use type is a `number`
-variable or anything else is not compared: the substitution engine can reach a
-kernel value before the variable is resolved. Types inside an argument or
-result are not compared.
+{-| Returns whether a kernel's ABI type `abi` has the same primitive as its use
+type `use` at each argument, and at the final result, where `use` has an `Int`,
+`Float` or `Char`. Both types must also have the same number of arguments over
+all stages.
+
+A slot where `use` has any other type is not compared. That includes a `number`
+variable, which may not have been resolved yet. Types inside an argument or
+result are not compared either.
+
 -}
 keepsUsePrimitives : Mono.MonoType -> Mono.MonoType -> Bool
 keepsUsePrimitives abi use =
@@ -180,8 +179,9 @@ samePrimitiveSlot x y =
     primitiveSlot x == primitiveSlot y
 
 
-{-| The primitive a top-level kernel slot of type `t` crosses as: 1 for `Int`
-or a `number` variable, 2 for `Float`, 3 for `Char`, 0 for anything else.
+{-| Returns a number for the primitive that a top-level kernel slot of type `t`
+crosses as: 1 for `Int` or a `number` variable, 2 for `Float`, 3 for `Char`, 0
+for anything else.
 -}
 primitiveSlot : Mono.MonoType -> Int
 primitiveSlot t =
@@ -290,12 +290,14 @@ freeVarIdsHelp canType (( acc, seen ) as pair) =
 
 
 {-| Converts a canonical type to the boxed kernel ABI used under
-`PreserveVars`: every type variable becomes `MVar id CEcoValue` with its own id.
+`PreserveVars`: a type variable becomes `MVar id CEcoValue` with its own id.
 
-A record's extension variable is dropped, aliases are replaced by their bodies,
-and each arrow becomes a one-argument function. `Int`, `Float`, `Bool`, `Char`,
-`String` and `List` from `elm/core` become their primitive MonoTypes. The
-environment is passed through unchanged.
+A record's extension variable is dropped, and each arrow becomes a one-argument
+function. An alias is replaced by its body. In a `Holey` body the alias's own
+parameters are converted like any other type variable: the arguments are not put
+in their place.
+`Int`, `Float`, `Bool`, `Char`, `String` and `List` from `elm/core` become the
+MonoTypes made for them. The environment is passed through unchanged.
 
 -}
 canTypeToMonoType_preserveVars : MVarEnv -> Can.Type MVarId -> ( Mono.MonoType, MVarEnv )
@@ -355,8 +357,9 @@ canTypeToMonoType_preserveVars env canType =
 
 {-| Converts the type constructor `name` from module `canonical`, applied to
 `args`, converting each argument with `convert` and threading the environment
-through. The `elm/core` primitives map as `canTypeToMonoType_preserveVars`
-describes; any other type becomes a custom type.
+through. A type of the package `elm/core` named `Int`, `Float`, `Bool`, `Char`
+or `String`, or `List` with one argument, becomes the MonoType made for it,
+whatever its module. Any other type becomes a custom type.
 -}
 convertTType : (MVarEnv -> Can.Type MVarId -> ( Mono.MonoType, MVarEnv )) -> MVarEnv -> ModuleName.Canonical -> Name -> List (Can.Type MVarId) -> ( Mono.MonoType, MVarEnv )
 convertTType convert env canonical name args =
@@ -415,13 +418,12 @@ convertTType convert env canonical name args =
 distinct source id, sharing preserved), starting at `nextId0`, and returns the
 next unused id.
 
-The variables of a preserved-vars kernel ABI are layout placeholders (always
-boxed). Kept at their source ids they can be unified with a number variable
-by the program's own unification, and `Compiler.Monomorphize.Prune` would then
-close them to `MInt`; fresh ids make them immune, e.g. for `Debug` kernels.
+Such a variable marks a place that is boxed. Under its source id it could be
+found to be a `number` elsewhere in the program, and
+`Compiler.Monomorphize.Prune` would then close it to `MInt`, a raw value. A
+fresh id prevents that.
 
-Every `MVar _ CEcoValue` anywhere in the type is renamed; `CNumber` variables
-are left unchanged.
+`CNumber` variables are left unchanged.
 
 -}
 remapEcoVarsFresh : MVarId -> Mono.MonoType -> ( Mono.MonoType, MVarId )

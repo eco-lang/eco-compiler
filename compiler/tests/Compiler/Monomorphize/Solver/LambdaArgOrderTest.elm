@@ -13,18 +13,20 @@ The fixture is a state monad over `Int` and a left fold over it:
 
 The accumulator `ioAcc` is `pure ()` on the first step and the previous step's
 result after that, so the lambda set on the `ma` parameter of the `andThen`
-the step lambda calls must name both. Before the fix, the step lambda, the
-first argument, was translated before the call `pure ()`, the second, whose
-member then never reached the lambda's parameter types or the `andThen`
-demand its body files: `ma`'s set held only the step lambda, global
-optimization stamped `ma s` as a direct call to the step lambda, and the
-first iteration ran the step lambda's code on `pure ()`'s closure, which
-crashed (test/eco-elm/src/FoldPureAccumulatorTest.elm is the program). Lambda
-literals are now translated after the call's other arguments
-(`Translate.traverseByTier`).
+the step lambda calls must name both. The step lambda is the first argument of
+`myFoldl`, and the member of `pure ()` reaches the accumulator's set only when
+the second argument, the call `pure ()`, is translated. If the lambda were
+translated first, the `andThen` its body demands would get a `ma` set holding
+only the step lambda, `ma s` could become a direct call to the step lambda, and
+the first iteration would run the step lambda's code on the closure of
+`pure ()`, which can crash. `Translate.traverseByTier` therefore translates lambda literals after
+the call's other arguments. `test/eco-elm/src/FoldPureAccumulatorTest.elm` runs
+a program of this shape.
 
-The test establishes that every specialization of `andThen` has a `ma`
-parameter whose lambda set is not a set of exactly one member.
+The test checks that `andThen` has at least one specialization with a function
+type for `ma`, and that in each of those the lambda set on `ma` is not a set of
+exactly one member. Which members it holds is not checked, so an unknown set
+passes too.
 
 -}
 
@@ -100,8 +102,8 @@ suite =
         ]
 
 
-{-| Returns, for each spec of `andThen`, the annotation on its second
-parameter, `ma`.
+{-| Returns the annotation on the second parameter, `ma`, of each spec of
+`andThen` where that parameter has a function type.
 -}
 maAnnos : Mono.MonoGraph -> List Mono.LambdaSetAnno
 maAnnos (Mono.MonoGraph g) =
@@ -123,7 +125,8 @@ maAnnos (Mono.MonoGraph g) =
         g.registry.reverseMapping
 
 
-{-| Returns the first `count` parameter types of `t`, across stages.
+{-| Returns the first `count` parameter types of `t`, going on into the result
+type when it is itself a function. The list is shorter when `t` has fewer.
 -}
 params : Int -> Mono.MonoType -> List Mono.MonoType
 params count t =
@@ -139,7 +142,7 @@ params count t =
                 []
 
 
-{-| `Int -> ( Int, a )`.
+{-| Builds the source type `Int -> ( Int, a )`, a state action giving an `a`.
 -}
 io : Src.Type -> Src.Type
 io a =

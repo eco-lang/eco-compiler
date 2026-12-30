@@ -1,16 +1,27 @@
-// Socket unit tests of eco-system-core-test (system-kernel/src/eco-system/Socket/): FaceProtocol, Conn
-// and Socket.connect.
+// Regression tests of the stream-socket code of eco/system: `FaceProtocol`, `Conn` and `socketUnixConnectBody`. They
+// cover a request that could be answered twice or not at all, an error that could be reported twice, and a hold that
+// could be released twice.
 //
-// DEAD-43  FaceProtocol::writeFaceShutdown's `if (closePending_)` branch is unreachable: a pending close-write is
-//          always completed by `cancelWrites` (failOutbound -> finishShutdown -> closeDone) or synchronously by
-//          `shutdownWrite`. No behaviour bug: this pins both reachable paths (the close completes exactly once,
-//          ECANCELED / 0), so the fix's `assert(!closePending_)` can be checked against them. Passes today.
-// SOCK-03  Conn::applyInterest reported a second "write <CODE>" onError when the reactor refused the fd after a write
-//          error had already ended writing. Fixed: exactly one write error is reported.
-// SOCK-12  socketStartConnect inserted the pending connect and submitted it before makeKillHandle; when makeKillHandle
-//          threw, asyncFailure released the hold and resumed the task, and the connect's later completion released
-//          the hold a second time (holdFatal in census builds). Fixed: the kill handle is made first. Runs in a child
-//          scenario.
+// The first two tests drive a `Conn` over one end of a Unix socket pair. The `Conn` runs on the reactor thread, so they
+// call it through `onReactor`, and read what it answers from the channel-results queue or from a log. The third runs in
+// a child process of its own, because the fault it guards against aborts the process in builds that keep the hold
+// census. The census is the scheduler's record of the live holds, the tokens that keep the event loop running.
+//
+// What the tests check:
+//
+//   * `testFaceCloseWriteThenShutdown`: a close of the write face followed by `Conn::writeFaceShutdown` gets one
+//     result. It is ECANCELED if the close was still waiting for a queued write. It is 0 if nothing was queued, and
+//     then the peer sees the end of input.
+//   * `testConnSetInterestFailureAfterWriteError`: after a failed write, a reactor that refuses the fd causes a read
+//     error but no second write error, and the connection closes.
+//   * `testConnectKillHandleThrow`: when the kill handle of a Unix connect cannot be made, the Task fails, once, no
+//     connect is left pending, and the numbers of live holds are what they were before.
+//
+// The tests are compiled only on Linux; elsewhere `runSocketTests` and `registerSocketScenarios` do nothing. Without
+// `ECO_TEST_HOOKS` the third test prints that it is skipped.
+//
+// Among what is not tested: TCP and TLS connections, listeners, a connect that starts, the reasons given with the
+// results, the results of the cancelled write, and a refused fd on a connection with no earlier write error.
 
 #include "EcoSystemCoreTest.hpp"
 
@@ -53,11 +64,16 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// --- helpers (copies of the EcoSystemCoreTest.cpp reactor helpers, which are file-local there) ---------------
+// --- Helpers. All but `collectResults` are copies of helpers that are local to EcoSystemCoreTest.cpp. ----------
 
+/// Returns the process-wide reactor.
 IoReactor& R() { return IoReactor::instance(); }
 
-// Runs fn on the reactor thread and waits for it (aborts after 10 s: fn captures this frame by reference).
+/// Runs `fn` on the reactor thread and returns when it has finished, so `fn` may refer to the caller's locals. Must not
+/// be called on the reactor thread.
+///
+/// Aborts the process if `fn` has not finished within 10 s, because returning would leave the reactor a command that
+/// refers to a frame that is gone.
 void onReactor(const std::function<void()>& fn) {
     std::mutex mu;
     std::condition_variable cv;
@@ -77,6 +93,8 @@ void onReactor(const std::function<void()>& fn) {
     }
 }
 
+/// Calls `pred` on this thread about every millisecond until it returns true or `timeoutMs` milliseconds have passed.
+/// Returns whether it returned true.
 template <typename P>
 bool waitUntil(P pred, int timeoutMs = 5000) {
     auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -87,14 +105,18 @@ bool waitUntil(P pred, int timeoutMs = 5000) {
     return true;
 }
 
+/// Writes the two ends of a new, connected Unix stream socket pair to `sv`, both blocking and close-on-exec. Returns
+/// whether that succeeded. The caller owns both.
 bool makePair(int sv[2]) { return ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0; }
 
+/// Discards the channel results that are queued now, so that a test does not see those of an earlier one.
 void drainResults() {
     ChannelResult tmp;
     while (tryPopChannelResult(tmp)) {}
 }
 
-// Pops every channel result that arrives within `ms`.
+/// Spends about `ms` milliseconds taking channel results off the queue as it finds them, and returns them in order. It
+/// does not stop early, so that a result that should not come has time to show up.
 std::vector<ChannelResult> collectResults(int ms) {
     std::vector<ChannelResult> out;
     auto deadline = Clock::now() + std::chrono::milliseconds(ms);
@@ -106,7 +128,9 @@ std::vector<ChannelResult> collectResults(int ms) {
     return out;
 }
 
-// An open server Conn over `fd` (the plain transport when `t` is null).
+/// Returns an open server connection over the Unix socket `fd`, registered with the reactor and served by a
+/// `FaceProtocol`. It makes `fd` non-blocking, and the connection owns it from then on. `t` is the transport, whose
+/// handshake must complete at once; null stands for the plain one.
 std::shared_ptr<Conn> openConn(int fd, std::unique_ptr<Transport> t) {
     CHECK(setNonBlocking(fd) == 0);
     std::shared_ptr<Conn> c;
@@ -119,9 +143,9 @@ std::shared_ptr<Conn> openConn(int fd, std::unique_ptr<Transport> t) {
     return c;
 }
 
-// --- DEAD-43 --------------------------------------------------------------------------------------------------
+// --- Closing the write face, then shutting it down -------------------------------------------------------------
 
-// The close-write results for `channelId` among `res`.
+/// Returns the results in `res` that answer a close request of channel `channelId`, in the same order.
 std::vector<ChannelResult> closesOf(const std::vector<ChannelResult>& res, uint64_t channelId) {
     std::vector<ChannelResult> out;
     for (const auto& r : res) {
@@ -130,12 +154,17 @@ std::vector<ChannelResult> closesOf(const std::vector<ChannelResult>& res, uint6
     return out;
 }
 
+/// Checks that a close of the write face gets exactly one result, with the right token, when the face is then shut
+/// down. The two blocks cover a close that is still pending at the shutdown and one already answered.
+///
+/// `FaceProtocol::writeFaceShutdown` asserts, once it has called `Conn::cancelWrites`, that no close is pending.
 void testFaceCloseWriteThenShutdown() {
     std::printf("socket/face-close-write-then-shutdown-completes-the-close-once\n");
+    // Made-up channel ids: the requests go to the `Conn` directly, without a `ByteChannel`. A `ConnWriteFace` would not
+    // send this sequence: its `shutdown` does nothing after its `close`.
     constexpr uint64_t kChanA = 0x1743a, kChanB = 0x1743b;
 
-    // (a) Queued writes the peer does not read: the close-write is parked in the Conn (shutDone_), and
-    // writeFaceShutdown's cancelWrites(ECANCELED) completes it through failOutbound -> finishShutdown.
+    // (a) The peer does not read, so a write stays queued and the close waits behind it. The shutdown cancels both.
     {
         int sv[2];
         CHECK(makePair(sv));
@@ -166,8 +195,8 @@ void testFaceCloseWriteThenShutdown() {
         drainResults();
     }
 
-    // (b) Empty queue: shutdownWrite runs the close callback synchronously (closeDone(0)); the later
-    // writeFaceShutdown has nothing pending.
+    // (b) Nothing is queued, so the close is answered before `reqCloseWrite` returns, and the shutdown finds none
+    // pending.
     {
         int sv[2];
         CHECK(makePair(sv));
@@ -193,12 +222,16 @@ void testFaceCloseWriteThenShutdown() {
     }
 }
 
-// --- SOCK-03 --------------------------------------------------------------------------------------------------
+// --- A refused fd after a write error ---------------------------------------------------------------------------
 
-// A plain socket transport whose hasPendingWrite the test switches on: that gives the Conn write interest without
-// any read or queued write, so applyInterest calls setInterest with nothing else happening first.
+/// A transport that is the bare socket, except that it claims to hold unsent output while `pending` is set.
+///
+/// The claim makes an open `Conn` ask the reactor to watch the fd for writing although no read is wanted and no write
+/// is queued, so a test can provoke that request without any socket IO. The transport does not own its fd, which must
+/// stay open while it is in use.
 class PendingFlagTransport final : public Transport {
 public:
+    /// Creates a transport over the socket `fd`, which should be non-blocking, with `pending` clear.
     explicit PendingFlagTransport(int fd) : fd_(fd) {}
     ssize_t read(char* buf, size_t n) override {
         wantRead = wantWrite = false;
@@ -226,17 +259,21 @@ public:
     }
     int shutdownWrite() override { return ::shutdown(fd_, SHUT_WR) == 0 ? 0 : -1; }
     bool hasPendingWrite() const override { return pending.load(); }
-    int flush() override { return 1; }   // never drains: the flag stays on
+    int flush() override { return 1; }   // the claimed output is never sent
 
-    std::atomic<bool> pending{false};
+    std::atomic<bool> pending{false};   ///< Whether to claim unsent output.
 
 private:
     int fd_;
 };
 
-// Logs every onError code; never wants to read.
+/// A protocol that never wants input, and logs three kinds of report from the `Conn`: "eof" for the end of input,
+/// "closeAll" for an abort, and "error:" with the direction and code of an error, as in "error:write EPIPE".
+///
+/// It adds to the log on the reactor thread, without a lock, so a test must read the log there too.
 class ErrorLogProtocol final : public ConnProtocol {
 public:
+    /// Creates a protocol that appends to `log`, which must not be null.
     explicit ErrorLogProtocol(std::shared_ptr<std::vector<std::string>> log) : log_(std::move(log)) {}
     void onData(Conn&, std::string_view) override {}
     void onEof(Conn&) override { log_->push_back("eof"); }
@@ -248,10 +285,16 @@ private:
     std::shared_ptr<std::vector<std::string>> log_;
 };
 
+/// Checks that a connection whose write direction has already failed reports no second write error when the reactor
+/// then refuses to watch its fd. A protocol would otherwise be told twice that the same direction had failed.
+///
+/// The write fails with EPIPE, and is reported once. The refusal must then report a read error, which shows that it
+/// happened, and close the connection, with the number of write errors still 1.
 void testConnSetInterestFailureAfterWriteError() {
     std::printf("socket/refused-set-interest-after-a-write-error-reports-no-second-error\n");
     int sv[2];
     CHECK(makePair(sv));
+    // The `Conn` owns it, and destroys it when the connection closes.
     auto* tp = new PendingFlagTransport(sv[0]);
     auto c = openConn(sv[0], std::unique_ptr<Transport>(tp));
     auto log = std::make_shared<std::vector<std::string>>();   // touched on the reactor thread only
@@ -269,15 +312,15 @@ void testConnSetInterestFailureAfterWriteError() {
     CHECK_MSG(afterWrite.size() == 1 && afterWrite[0] == "error:write EPIPE",
               "SOCK-03 precondition: want exactly one 'write EPIPE' before the interest failure");
 
-    // Replace the socket's description with a regular file: epoll drops the old one from its set and refuses the
-    // new one (EPERM), so the next interest change fails inside applyInterest.
+    // epoll refuses a regular file with EPERM. So far the `Conn` has had no interest, so its fd is not in the epoll
+    // set, and the update below tries to add it.
     char tmpl[] = "/tmp/eco-sock03-XXXXXX";
     int reg = ::mkstemp(tmpl);
     CHECK(reg >= 0);
     ::unlink(tmpl);
     onReactor([&] {
         CHECK(::dup2(reg, sv[0]) == sv[0]);
-        tp->pending = true;   // write interest from the transport alone
+        tp->pending = true;
         c->updateInterest();
     });
     ::close(reg);
@@ -296,11 +339,14 @@ void testConnSetInterestFailureAfterWriteError() {
     CHECK_MSG(writeErrors == 1, "SOCK-03: " + std::to_string(writeErrors) + " write errors reported, want 1: " + all);
 }
 
-// --- SOCK-12 --------------------------------------------------------------------------------------------------
+// --- A connect whose kill handle cannot be made -----------------------------------------------------------------
 
+/// What each call of the connect Task's resume closure was given, in order: "ok" or "fail". Used only in the child, on
+/// its eco thread.
 std::vector<std::string> g_sock12Resumed;
 
-// The connect Task's resume closure: records whether it succeeded or failed.
+/// Stands in for the resume closure of the connect Task: records in `g_sock12Resumed` whether the finished Task,
+/// `args[0]`, succeeded, and returns the word for `()`.
 void* sock12ResumeEval(void* args[]) {
     HPointer task = dec(args[0]);
     auto* t = static_cast<Elm::Task*>(Allocator::instance().resolve(task));
@@ -308,9 +354,13 @@ void* sock12ResumeEval(void* args[]) {
     return reinterpret_cast<void*>(enc(alloc::unit()));
 }
 
-// Child: connect to a listening Unix socket with the next makeKillHandle armed to throw; the connect itself
-// succeeds on the reactor. Correct: the task fails once, the connect is not left pending, the hold count is back at
-// its baseline and the later completion does nothing. Before the fix the completion released the hold a second time.
+/// Runs in a child process: calls `socketUnixConnectBody` for a listening socket while the next `makeKillHandle` is set
+/// to throw. It checks that the Task fails before the body returns, and only once, that no connect is left pending, and
+/// that `liveHoldCount` and `pendingAsync` are back at their earlier values. Returns 0 if all checks pass, 1 if not,
+/// and 77 in a build without `ECO_TEST_HOOKS`.
+///
+/// It guards against starting the connect before the kill handle is made. The failure would then release the connect's
+/// hold, and the completion of the connect would release it again, which aborts the process in builds with a census.
 int scenarioConnectKillHandleThrow() {
 #if ECO_TEST_HOOKS
     initCoreRuntime();
@@ -341,7 +391,8 @@ int scenarioConnectKillHandleThrow() {
     CHECK_MSG(g_sock12Resumed.size() == 1 && g_sock12Resumed[0] == "fail",
               "SOCK-12 precondition: the hook did not make the connect Task fail at once");
 
-    // Let the connect finish on the reactor and dispatch its Connected event on this (the eco) thread.
+    // No connect should have started. Had one, it would succeed, as the socket is listening, so this gives its
+    // `Connected` event time to arrive and be dispatched here, on the eco thread.
     int conns = -1;
     auto deadline = Clock::now() + std::chrono::milliseconds(3000);
     while (Clock::now() < deadline) {
@@ -349,7 +400,7 @@ int scenarioConnectKillHandleThrow() {
         if (socketTables().pendingConnects.empty()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    for (int i = 0; i < 50; ++i) {   // a little longer: any late event is dispatched too
+    for (int i = 0; i < 50; ++i) {   // about 100 ms more, for an event that comes late
         socketEventsDrain();
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -374,6 +425,8 @@ int scenarioConnectKillHandleThrow() {
 #endif
 }
 
+/// Runs `scenarioConnectKillHandleThrow` in a child process and checks that it exits with 0, and that its output shows
+/// one failed resume. Without `ECO_TEST_HOOKS` it only prints that it is skipped.
 void testConnectKillHandleThrow() {
     std::printf("socket/connect-kill-handle-throw-leaves-no-pending-connect-or-double-release\n");
 #if ECO_TEST_HOOKS

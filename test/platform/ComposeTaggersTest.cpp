@@ -1,8 +1,20 @@
-/**
- * composeTaggers (plans/primitive-boxing-zero.md §3.4): `\x -> f (g x)` over two runtime closures whose parameters
- * and results are Ints and Floats keeps every value in its own kind, so the composition passes and returns raw
- * values and makes no box.
- */
+// `composeTaggers(f, g)` makes the closure `\x -> f (g x)`. An Int or Float is meant to pass through it raw, as a plain
+// number, without a heap object (a box) being made to hold it. A box made on the way need not show in the result,
+// because a call to a closure with a raw parameter reads the number back out of one. It would not stop these tests
+// either, since the test program permits boxes here. So the tests also compare the counts of the box census, which
+// `RuntimeExports.h` describes, before and after a call.
+//
+// The fixture is two closures over C++ functions, each of one parameter, with their kinds set: `g` takes an Int and
+// returns a Float, `x * 1.5`, and `f` takes a Float and returns an Int, `truncate (y * 2)`. A kind says how to read a
+// word: `PK_Int` and `PK_Float` mean a raw number.
+//
+// - `testComposedKinds`: the composition of `f` and `g` has an Int parameter and an Int result. Called with 5 it
+//   returns a raw Int, 15, and the census counts no box during the call.
+// - `testComposedChain`: the same composition, composed with itself, returns a raw Int, 18, when called with 2, and the
+//   census counts no box during the call.
+//
+// Among what is not tested: Char and boxed parameters and results, a box made by `composeTaggers` itself, which would
+// come before the first count, closures of more than one parameter, and a collection during a call.
 
 #include "ComposeTaggersTest.hpp"
 
@@ -19,13 +31,14 @@ using namespace Elm::Platform;
 
 namespace {
 
-// g : Int -> Float, `x * 1.5`.
+/// Returns `x * 1.5` for the Int `x` in `args[0]`. The evaluator, the function a closure runs, of `g : Int -> Float`.
 double intToFloat(void* args[]) {
     const auto x = static_cast<int64_t>(reinterpret_cast<uint64_t>(args[0]));
     return static_cast<double>(x) * 1.5;
 }
 
-// f : Float -> Int, `truncate (y * 2)`.
+/// Returns `y * 2`, truncated towards zero, for the Float `y` whose bits are in `args[0]`. The evaluator of
+/// `f : Float -> Int`.
 int64_t floatToInt(void* args[]) {
     const uint64_t bits = reinterpret_cast<uint64_t>(args[0]);
     double y;
@@ -33,19 +46,27 @@ int64_t floatToInt(void* args[]) {
     return static_cast<int64_t>(y * 2);
 }
 
-// Returns a closure of one parameter of kind `paramKind` over `fn`, whose result kind is `resultKind`.
+/// Returns a new closure over `fn` with one parameter, of kind `paramKind`, and the result kind `resultKind`. A GC
+/// point. The caller must root the result to keep it across another.
+///
+/// `fn` must be a function that takes a `void**` of argument words and returns the C type of `resultKind`: `int64_t`
+/// for `PK_Int`, `double` for `PK_Float`. Nothing checks this.
 HPointer typedClosure(void* fn, u8 paramKind, u8 resultKind) {
     HPointer cl = alloc::allocClosureK(reinterpret_cast<EvalFunction>(fn), 1, resultKind);
     alloc::setClosureParamKind(Allocator::resolveFast(cl), 0, paramKind);
     return cl;
 }
 
+/// Returns the number of Int, Float and Char boxes the census has counted, all three together. It is 0 while the census
+/// is off.
 uint64_t boxesSoFar() {
     uint64_t t[3];
     eco_box_census_totals(t);
     return t[0] + t[1] + t[2];
 }
 
+/// Checks the parameter and result kinds of `f` composed with `g`, and that calling it with 5 returns a raw Int, 15,
+/// with no box counted during the call.
 void testComposedKinds() {
     initAllocator();
     eco_box_census_start();
@@ -67,7 +88,12 @@ void testComposedKinds() {
     TEST_ASSERT(boxesSoFar() == before);
 }
 
-// The intermediate value is a Float in both directions: g's result kind and f's parameter kind.
+/// Checks that `f` composed with `g`, composed with itself, returns a raw Int, 18, when called with 2, and that no box
+/// is counted during the call.
+///
+/// The value changes kind at every step, Int to Float to Int to Float to Int, so it is handed on once as an Int between
+/// the two inner compositions and twice as a Float inside them. The parameter kind that the outer closure declares is
+/// not checked directly.
 void testComposedChain() {
     initAllocator();
     eco_box_census_start();
@@ -75,7 +101,6 @@ void testComposedChain() {
     Elm::StackRootGuard gRoot(&g);
     HPointer f = typedClosure(reinterpret_cast<void*>(&floatToInt), PK_Float, PK_Int);
     Elm::StackRootGuard fRoot(&f);
-    // (f . g) . (f . g): Int -> Int through two Floats.
     HPointer fg = composeTaggers(f, g);
     Elm::StackRootGuard fgRoot(&fg);
     HPointer twice = composeTaggers(fg, fg);

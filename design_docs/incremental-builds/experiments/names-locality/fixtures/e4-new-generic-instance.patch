@@ -1,0 +1,12 @@
+diff -ruN a/Compiler/Monomorphize/Prune.elm b/Compiler/Monomorphize/Prune.elm
+--- a/Compiler/Monomorphize/Prune.elm	2026-12-21 23:34:34.514895375 +0000
++++ b/Compiler/Monomorphize/Prune.elm	2026-12-21 23:34:34.522895894 +0000
+@@ -51,7 +51,7 @@
+ reachableFromMain edges (Mono.MonoGraph record) =
+     let
+         size =
+-            record.registry.nextId
++            record.registry.nextId + List.length (List.reverse [ record.main ]) - 1
+ 
+         (Mono.StaticMain mainSpecId) =
+             record.main

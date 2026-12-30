@@ -1,0 +1,66 @@
+diff -ru /tmp/ic/tree/compiler/src/Compiler/IR/Kernel/Visibility.elm src/Compiler/IR/Kernel/Visibility.elm
+--- /tmp/ic/tree/compiler/src/Compiler/IR/Kernel/Visibility.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/IR/Kernel/Visibility.elm	2026-12-27 17:03:54.516799479 +0000
+@@ -309,8 +309,7 @@
+     eco/system's effect managers work under JavaScript;
+   - `Debugger.unsafeCoerce`, which gives a value a second type without changing
+     its word, so both types have to keep their representation;
+-  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes;
+-  - `Platform.leaf`, which the code of a port calls.
++  - `Bytes.write_*`, whose C++ takes other arguments than elm/bytes passes.
+ 
+ -}
+ kernelUse : Dict ( String, String ) KernelUse
+@@ -380,6 +379,11 @@
+       ( "MVar", [ "drop", "new", "put", "read", "take" ] )
+     , -- NativeDriver: eco-kernel/src/eco-kernel/NativeDriverExports.cpp
+       ( "NativeDriver", [ "lowerAndLink", "lowerToJar", "processId", "runJit", "runSupported" ] )
++    , -- Platform: elm-kernel/src/core/PlatformExports.cpp
++      -- `leaf`, which only the code of a port calls, keeps the payload as it is. PortRuntime.cpp and
++      -- embed/EcoValue.cpp read and build payloads by the type descriptor, in whatever
++      -- representation the type has.
++      ( "Platform", [ "leaf" ] )
+     , -- Parser: elm-kernel/src/parser/ParserExports.cpp
+       ( "Parser", [ "chompBase10", "consumeBase", "consumeBase16", "findSubString", "isAsciiCode", "isSubChar", "isSubString" ] )
+     , -- Regex: elm-kernel/src/regex/RegexExports.cpp
+diff -ru /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KernelVisible.elm src/Compiler/MonoOpt/KernelVisible.elm
+--- /tmp/ic/tree/compiler/src/Compiler/MonoOpt/KernelVisible.elm	2026-12-25 12:58:28.000000000 +0000
++++ src/Compiler/MonoOpt/KernelVisible.elm	2026-12-27 17:03:54.520799737 +0000
+@@ -40,8 +40,9 @@
+     own type can have variables where the use has types.
+   - The type of an effect manager's leaf: declared with the types that
+     `Visibility.managerUses` lists for the manager, and deny-all if it lists none.
+-  - The types of ports, of the flags a host gives the program, and of the function
+-    that makes the flags: deny-all.
++  - The type of the function that makes the flags of an eco/system program: deny-all. The
++    types of ports and of the flags a host gives are no roots: the runtime reads and builds
++    those values by their type descriptors, in whatever representation the types have.
+   - Each kernel-owned type (`Visibility.kernelOwned`) in the graph's table of
+     constructor shapes: declared, with itself as the listed type.
+ 
+@@ -283,8 +284,7 @@
+         flagsRoots : List Root
+         flagsRoots =
+             List.filterMap (Maybe.map (Tuple.pair DenyAll))
+-                [ program.flagsType
+-                , program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
++                [ program.flagsDecoder |> Maybe.andThen nodeTypeAt |> Maybe.map Tuple.first
+                 ]
+ 
+     in
+@@ -382,11 +382,11 @@
+         Mono.MonoTailFunc _ expr _ ->
+             exprRoots expr []
+ 
+-        Mono.MonoPortIncoming expr t ->
+-            ( DenyAll, t ) :: exprRoots expr []
++        Mono.MonoPortIncoming expr _ ->
++            exprRoots expr []
+ 
+-        Mono.MonoPortOutgoing expr t ->
+-            ( DenyAll, t ) :: exprRoots expr []
++        Mono.MonoPortOutgoing expr _ ->
++            exprRoots expr []
+ 
+         Mono.MonoManagerLeaf home t ->
+             case Dict.get (ModuleName.toComparableCanonical home) Visibility.managerUses of

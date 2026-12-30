@@ -1,7 +1,8 @@
 module ExitRun exposing (main)
 
-{-| Prints a line, then ends by its arguments (plans/eco-run-jit-07-host-binary.md): `now <n>`
-exits with `n` at once through `System.exitWithCodeTask`; `set <n>` sets the exit code and returns;
+{-| A program whose exit status is chosen by its arguments, for the tests that eco-run passes on
+the status of the program it runs. It prints a line, then ends: `now <n>` exits with `n` at once
+through `System.exitWithCodeTask`, `set <n>` sets the exit code and lets the program finish, and
 anything else sets 2.
 -}
 

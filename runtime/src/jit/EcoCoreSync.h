@@ -1,23 +1,42 @@
 //===- EcoCoreSync.h - The cross-core barrier before a slot redirect ------===//
 //
-// A tier-up links new code and then points slots at it while the mutator
-// runs (HEAP_105). Before the first such store, every core that may be
-// running a thread of the process has to pass a point after all of the
-// publication's writes: the code bytes and their page protections, the stack
-// map section, the unwind registration, the code map. `CoreSync` makes them:
-// `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` returns only once
-// every running thread of the process has executed a full memory barrier and
-// a core-serialising instruction, and every thread that is not running does
-// so before it next runs user code. A mutator that then reads a redirected
-// slot therefore fetches, walks and unwinds the new code as published.
+// The JIT can replace a function's code while the program runs. It writes the
+// new code to memory and then stores its address in a word that running code
+// jumps through, such as the function's slot. An ordinary release store is not
+// enough for that: a core may already have fetched stale instructions from the
+// new code's addresses, and memory ordering does not make it fetch them again.
+// A thread must also execute a *core-serialising instruction*, one after which
+// its core fetches instructions afresh, before it runs the new code.
 //
-// It also answers whether the public libunwind (the copy JIT FDEs are
-// registered with) locks its FDE cache, which a link made beside a stack
-// walk needs as well.
+// `CoreSync` makes the other threads of the process do this, on behalf of the
+// thread that publishes the code. It uses the Linux system call `membarrier`,
+// with the command that covers memory order and core serialisation together. The
+// publisher must keep to this order:
 //
-// Linux only. On other hosts nothing registers and the barrier must not be
-// called. The header includes nothing of LLVM or MLIR (test/jit-tier-tsan
-// compiles the source).
+// 1. Finish every write that the new code depends on: the code bytes, the
+//    protection of their pages, and the records that describe the code to stack
+//    walks, unwinding and crash reports. Also make the instruction cache
+//    coherent for the new code, which `CoreSync` leaves to the publisher.
+// 2. Call `CoreSync::beforeRedirect`.
+// 3. Store the address of the new code with one atomic store, because other
+//    threads may be reading the word.
+//
+// Another thread that reads the new address then finds the code and its records
+// as they were finished in step 1.
+//
+// The kernel accepts the command only from a process that has registered for it,
+// so registration comes first and tells whether the barrier can be used at all.
+// Without Linux's `membarrier` registration fails, and `beforeRedirect` aborts.
+//
+// Publishing beside a running thread has one more need, which `CoreSync` only
+// reports on. The new code's unwind data is registered with the public
+// libunwind, the copy that C++ exceptions use, while another thread may be
+// looking up a frame in it. That is safe only if this libunwind locks its cache
+// of FDEs (frame description entries, the records that say how to unwind a
+// function).
+//
+// The component uses nothing of LLVM or MLIR. The standalone ThreadSanitizer
+// project, test/jit-tier-tsan, compiles its source directly.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,31 +45,44 @@
 
 namespace eco::jit {
 
-/**
- * The process's registration for the cross-core barrier, and the barrier.
- * All functions are static and thread-safe; the state is one per process.
- */
+/// The process's registration for the cross-core barrier, and the barrier
+/// itself.
+///
+/// There is one registration per process, so all functions are static. Each may
+/// be called from any thread, also while other threads call them.
 class CoreSync {
 public:
-    // Registers the process for the barrier, once: asks the kernel which
-    // `membarrier` commands it has and, if SYNC_CORE is among them, registers
-    // the process's intent to use it. Returns whether the barrier can be used
-    // (false where the kernel, a seccomp filter or the platform has none).
-    // Later calls return the first call's result.
+    /// Registers the process for the barrier, and returns whether the barrier can
+    /// be used.
+    ///
+    /// Only the first call asks the kernel. A call made meanwhile on another
+    /// thread waits for it, and later calls return the same result. The result is
+    /// false if the platform or the kernel does not have the barrier, or if the
+    /// system call is refused, for example by a seccomp filter.
     static bool registerProcess();
-    // Returns whether `registerProcess` ran and succeeded.
+
+    /// Returns whether `registerProcess` has registered the process. False can
+    /// also mean that it has not been called yet.
     static bool registered();
-    // The barrier: returns after every thread of the process has passed a
-    // full memory barrier and a core-serialising instruction, or will before
-    // it next runs user code. Never blocks on another thread. The process
-    // must be registered. A failure, which the kernel's contract excludes
-    // after a successful registration, prints `[jit] FATAL: membarrier
-    // failed ...` and aborts: redirecting without the barrier is not allowed.
+
+    /// Makes every other thread of the process ready to run code that the caller
+    /// has just written.
+    ///
+    /// On return, each of them that is running has passed a full memory barrier
+    /// and a core-serialising instruction. One that is not running needs no
+    /// barrier, and executes a core-serialising instruction before it next runs
+    /// user code.
+    ///
+    /// The caller must have finished all writes that the new code depends on, and
+    /// must have made the instruction cache coherent for that code. It must store
+    /// the code's address only after this returns, with one atomic store. The
+    /// process must be registered. If it is not, or if the system call fails, this
+    /// prints a message to standard error and aborts, because redirecting without
+    /// the barrier could make a thread run stale instructions.
     static void beforeRedirect();
-    // Returns whether the public libunwind this binary links takes its
-    // reader-writer lock around the FDE cache: the configure-time result
-    // ECO_PUBLIC_UNWIND_LOCKED (cmake/LLVMLibunwind.cmake). False where it
-    // was not checked.
+
+    /// Returns whether the build recorded that the public libunwind locks its FDE
+    /// cache. False can also mean that this was not checked.
     static bool publicUnwinderLocked();
 };
 

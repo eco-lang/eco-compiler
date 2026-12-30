@@ -1,6 +1,41 @@
-// The lazy engine and the loader (plans/eco-run-jit-05-lazy-engine.md, steps 10 and 11): JitLazy/*.
-// Each case that loads a program runs it in a forked child (ForkedChild.hpp): one engine per
-// process, and late failures end the process. See JitTests.hpp.
+// Tests of the lazy JIT as a whole: a small program goes in through `loadProgram`, and the case watches what the
+// engine does with it. A fault in how the parts work together, such as a unit linked twice, a call that never reaches
+// its function, or work that goes on during the exit, could pass the tests of the single parts.
+//
+// The engine lowers and links a program in *units*, groups of functions compiled together. A call from another unit
+// goes through a word called a *slot*, which holds the function's *lazy entry* until the unit is *published*, that is,
+// linked and its addresses stored in the slots. A call that arrives at a lazy entry waits while the unit is made and
+// published. That wait is a *pause*. A *pinned* unit holds a function that cannot be called in this way, and is
+// published before main. In eager mode every unit is.
+//
+// The programs are MLIR text in the LLVM dialect: `kBasic`, `kPinned` and `kBadAsm`. A process can have only one
+// started engine at a time, and a failure after the load ends the process, so each case that loads a program does it in
+// a forked child (ForkedChild.hpp). A child reports a failed check with `CHILD_CHECK`.
+//
+// What the cases check:
+// - Basic: the first call of an 18-argument function gives the right result with one pause and one more unit, and a
+//   second run of main adds no pause. In eager mode the result is the same without a pause.
+// - Pinned: a function with a vector parameter is in a pinned unit, whose slot is filled before main.
+// - Ledger: a gc-leaf declaration, a promise that the function never collects garbage, is refused if the definition is
+//   not stamped with the same promise, whichever of the two is seen first. A stamped definition is accepted.
+// - Initialisers: with the call census on, some linked object has an initialiser.
+// - Diagnostics: an invalid inline-assembly instruction gives an error that quotes it.
+// - UnitLog and Totals: the numbers of rows in the five files of the unit log agree with the engine's totals, and the
+//   hash of the unit plan is the same in four configurations.
+// - Exit: `finishForExit` waits for the unit being made, and no unit is counted in the 20 ms after it.
+// - SlabFull: a link without room in the code slab, the memory for JIT code, gives an error that names the setting to
+//   change, and leaves the slot alone.
+// - NoGcInResolve: four object files of the engine name none of three allocator and safepoint symbols.
+// - LinkNeedsParkedMutator: a link after the load, without the declaration that no JIT code runs, aborts.
+// - PublishHook: a publication hook is called once for each published code unit, before its slots are stored, and
+//   adding one after the start aborts.
+//
+// The test program leaves the suite out on macOS. On Windows only Ledger and NoGcInResolve are registered, and
+// NoGcInResolve checks nothing there. Basic, Pinned, Exit, SlabFull and PublishHook need lazy mode, so they fail where
+// `lazyUnsupportedReason` gives a reason or `ECO_JIT_EAGER=1` is set.
+//
+// Among what is not tested: programs that use the Elm heap, tiering, `initGlobals`, the program and object caches, and
+// that an initialiser runs once and before the slots are stored.
 
 #include "JitTests.hpp"
 
@@ -35,9 +70,11 @@ namespace {
 
 using namespace std::chrono_literals;
 
-// main calls @wide (8 i64 and 10 f64 arguments) from a block that is not certain to run (it
-// depends on @flag), so @wide is in a unit of its own, lowered on that first call. Returns the
-// exact sum 1+..+8 + (1.5+..+10.5) * 2 = 36 + 120 = 156.
+/// A program whose main calls `@wide` with 8 `i64` and 10 `f64` arguments and returns its result, 156.
+///
+/// The call is in a block that depends on `@flag`, so it is not certain to run, and the unit plan gives `@wide` a unit
+/// of its own. `@flag` is 1, so the call does run. The result is 1+..+8 + (1.5+..+10.5) * 2 = 36 + 120, which is exact
+/// in `f64`. Above -O0 a copy of `@wide` can be inlined into main, and then main does not call the unit.
 const char *kBasic = R"mlir(
 module {
   llvm.mlir.global internal @flag(1 : i64) : i64
@@ -101,8 +138,9 @@ module {
 }
 )mlir";
 
-// A function with a vector parameter, which the resolver cannot serve: it is in a pinned unit,
-// published before main, and runs in lazy mode.
+/// A program whose main calls `@vsum`, which adds the first two elements of a vector, and returns its result, 42.
+///
+/// The resolver, which serves a first call, does not support a vector parameter, so the unit of `@vsum` is pinned.
 const char *kPinned = R"mlir(
 module {
   llvm.mlir.global internal @flag(1 : i64) : i64
@@ -131,7 +169,8 @@ module {
 }
 )mlir";
 
-// A unit whose inline assembly is not a valid instruction (the late-failure shape).
+/// A program with a function `@broken` whose inline assembly is not a valid instruction. The error shows only when the
+/// function is lowered to machine code: the MLIR is valid.
 const char *kBadAsm = R"mlir(
 module {
   llvm.func @broken() -> i64 {
@@ -146,7 +185,9 @@ module {
 }
 )mlir";
 
-// Loads `mlir` with `o` (fatal prefix for tests) or fails the child.
+/// Loads the program `mlir` with the options `o`, except that the engine's messages start with "JitLazy: ", and returns
+/// it with its engine started. Throws through `TEST_FAIL` if the load fails, which makes a forked child exit with a
+/// status other than 0. What the pointers in `o` refer to must outlive the result.
 eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
     o.fatalPrefix = "JitLazy: ";
     auto linked = eco::jit::loadProgram(llvm::MemoryBuffer::getMemBufferCopy(mlir, "jit-lazy"), o);
@@ -154,8 +195,9 @@ eco::jit::LinkedProgram load(const std::string &mlir, eco::jit::LoadOptions o) {
     return std::move(*linked);
 }
 
-// Runs `scenario` in a forked child and fails with its stderr when it does not exit 0.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Runs `scenario` in a forked child, and fails the test with the child's stderr unless the child exits with 0, which
+/// is what `scenario` must return for success.
 void inChild(const std::function<int()> &scenario) {
     ForkedChild::ChildResult r = ForkedChild::runInChild(scenario);
     if (!WIFEXITED(r.status) || WEXITSTATUS(r.status) != 0)
@@ -163,6 +205,8 @@ void inChild(const std::function<int()> &scenario) {
 }
 #endif
 
+/// Checks `cond` in a scenario for a forked child. If it is false, prints it with its line to stderr and returns 1 from
+/// the enclosing function, which must therefore return `int`.
 #define CHILD_CHECK(cond)                                                                      \
     do {                                                                                       \
         if (!(cond)) {                                                                         \
@@ -171,13 +215,16 @@ void inChild(const std::function<int()> &scenario) {
         }                                                                                      \
     } while (0)
 
-// Basic: the 18-argument call reaches a unit lowered on that first call; eager gives the same
-// result with the resolver never entered.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks a first call in lazy mode, and the same program in eager mode.
+///
+/// Lazy: main returns 156, and the call of `@wide` adds one unit and is the only pause. Main run again returns 156 with
+/// no further pause. Eager: main returns 156, no pause is counted, and every unit of the plan was lowered. In both, the
+/// stack maps are complete after the load.
 void testBasic() {
     inChild([] {
         eco::jit::LoadOptions o;
-        o.optLevel = 0;   // above -O0 @wide is a leaf import copy and inlined into main
+        o.optLevel = 0;   // above -O0 a copy of @wide can be inlined into main
         auto p = load(kBasic, o);
         CHILD_CHECK(p.lazy);
         CHILD_CHECK(p.stackMapsComplete());
@@ -208,8 +255,12 @@ void testBasic() {
 }
 #endif
 
-// Pinned: the vector-parameter function's unit is published before main and runs lazily.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that in lazy mode the unit of `@vsum` is the one pinned unit, that its slot no longer holds the lazy entry
+/// before main, and that main returns 42 without a pause.
+///
+/// The load is at the default level, where a copy of `@vsum` can be inlined into main, so the result does not show that
+/// the code of the pinned unit ran.
 void testPinned() {
     inChild([] {
         auto p = load(kPinned, {});
@@ -227,8 +278,11 @@ void testPinned() {
 }
 #endif
 
-// Ledger: a gc-leaf declaration of a function some unit defines unstamped fails with CGEN_072's
-// text, in either order; a stamped one passes.
+/// Checks `GcLeafLedger` on hand-made reports, without a program.
+///
+/// A unit that declares `f` gc-leaf is refused after a unit that defines `f` without the stamp, with the expected text.
+/// In the other order the definition is refused, whatever the text. After the declaration a stamped definition passes.
+/// The first refusal names `f`, and not `eco_runtime_fn`, which is declared gc-leaf too but which no unit defines.
 void testLedger() {
     eco::GcLeafLedger ledger;
     eco::GcLeafPartitionReport owner, caller, stampedOwner;
@@ -243,7 +297,7 @@ void testLedger() {
         std::string::npos)
         TEST_FAIL("wrong ledger text: " + text);
     eco::GcLeafLedger other;
-    other.commit(caller);   // the declaration first
+    other.commit(caller);
     llvm::Error err2 = other.check(owner);
     if (!err2) TEST_FAIL("an unstamped definition of a declared leaf passed");
     llvm::consumeError(std::move(err2));
@@ -252,11 +306,13 @@ void testLedger() {
     if (auto e = other.check(stampedOwner)) TEST_FAIL(llvm::toString(std::move(e)));
 }
 
-/**
- * Records, for each linked object, whether it had initialisers and whether the head of its
- * unit still pointed at its lazy entry when the listener ran (before the slot stores).
- */
+/// A listener that counts the objects with initialisers, and the units whose slot was already filled when their object
+/// was announced.
+///
+/// The second count looks only at the unit's first function, and only at objects announced while `engine` is set.
+/// The call comes when the object is linked, before its initialisers run, so neither count shows when they run.
 struct InitListener : eco::jit::JitObjectListener {
+    /// The engine whose slots are read, or null to leave them out. Not owned; it must be alive at each call.
     eco::jit::LazyEngine *engine = nullptr;
     int withInit = 0, slotsAlreadyChanged = 0;
     void objectLinked(const eco::jit::JitObject &o) override {
@@ -269,12 +325,18 @@ struct InitListener : eco::jit::JitObjectListener {
             ++slotsAlreadyChanged;
     }
 };
+/// The listener of the case Initialisers, or null before it runs. Nothing reads it.
 InitListener *gInitListener = nullptr;
+/// Does nothing. It stands in for a host's `unitBegins` hook.
 void initHook(const char *) {}
 
-// Initialisers: with ECO_CALL_CENSUS=1 every unit with calls registers its census table once,
-// from its initialiser, while its slots still point at their lazy entries.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that with `ECO_CALL_CENSUS=1`, which gives an object with counted calls an initialiser that registers its
+/// counters, main returns 156 and at least one linked object has an initialiser.
+///
+/// The check of the slots covers only units linked after the load, because `listener.engine` is set then. Here that is
+/// `@wide`, which makes no call. That an initialiser ran, that it ran once, and that it ran before the slots were
+/// stored are not checked.
 void testInitialisers() {
     inChild([] {
         setenv("ECO_CALL_CENSUS", "1", 1);
@@ -295,9 +357,12 @@ void testInitialisers() {
 }
 #endif
 
-// Diagnostics: lowering a unit with invalid inline assembly returns an error holding the
-// assembler's message; LLVM does not abort.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that lowering the unit of `@broken` returns an error whose text quotes the bad instruction, and does not end
+/// the process.
+///
+/// It calls the steps of the lowering itself, without an engine. The unit plan's size cap is 0, so each function is a
+/// unit of its own.
 void testDiagnostics() {
     inChild([] {
         llvm::InitializeNativeTarget();
@@ -333,7 +398,10 @@ void testDiagnostics() {
 }
 #endif
 
-// Reads a CSV file (after its `#` first line, if any) as rows of fields, header included.
+/// Returns the rows of the CSV file at `path` as fields, the header row included. Quotes have no special meaning.
+///
+/// If the first line starts with `#`, it is left out and, if `first` is not null, stored in `*first`, which is
+/// otherwise left alone. The result is empty if the file cannot be read.
 std::vector<std::vector<std::string>> readCsv(const std::string &path, std::string *first = nullptr) {
     std::ifstream in(path);
     std::vector<std::vector<std::string>> rows;
@@ -356,12 +424,15 @@ std::vector<std::vector<std::string>> readCsv(const std::string &path, std::stri
     return rows;
 }
 
+/// Returns the 16 characters after `plan_hash=` in `firstLine`, or an empty string if it is not there.
 std::string planHashOf(const std::string &firstLine) {
     auto at = firstLine.find("plan_hash=");
     if (at == std::string::npos) return "";
     return firstLine.substr(at + 10, 16);
 }
 
+/// Creates a directory for this process in the system's temporary directory, if it is not there yet, and returns its
+/// path. The caller removes it.
 std::string scratchDir() {
     std::string d = std::filesystem::temp_directory_path().string() + "/eco-jit-lazy-" +
                     std::to_string(::getpid());
@@ -369,9 +440,21 @@ std::string scratchDir() {
     return d;
 }
 
-// Totals and UnitLog: the five files parse; the totals match the events; plan_hash is the same
-// at -O0, -O2, --eager and one compile thread; without ECO_RUN_UNIT_LOG no file is written.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks the unit log, the files that `ECO_RUN_UNIT_LOG` asks for, against the engine's totals.
+///
+/// Four children run `kBasic` at -O0, at -O2, in eager mode and with one compile thread. In each:
+/// - `events` has one row for the start of main, one for each pause, and one for each other unit lowered, all of those
+///   before main. Rows with another trigger are ignored;
+/// - `functions` and `plan` have as many rows as the program has functions and units;
+/// - the first row of `code` is that of the stub block, and there is one more for each function lowered;
+/// - `objects` has two rows, meant for the stub block and the data unit, more than units were lowered.
+///
+/// The plan hash must be the same in `events` and `plan`, and in all four children. A hash missing everywhere would
+/// pass, since `planHashOf` then gives equal empty strings.
+///
+/// A fifth child runs without the variable. The check that it wrote no file cannot fail, because the program is never
+/// given the path that is looked for. If the case fails, its directory stays behind.
 void testUnitLogAndTotals() {
     const std::string dir = scratchDir();
     struct Leg {
@@ -433,7 +516,6 @@ void testUnitLogAndTotals() {
         hashes.insert(planHashOf(first));
     }
     if (hashes.size() != 1) TEST_FAIL("plan_hash differs across -O0, -O2, --eager, one thread");
-    // Unset: no file.
     const std::string none = dir + "/none";
     inChild([&] {
         unsetenv("ECO_RUN_UNIT_LOG");
@@ -450,20 +532,24 @@ void testUnitLogAndTotals() {
 }
 #endif
 
+/// Whether work on the unit of `@wide` has begun in this process. `wideBegins` sets it on a compile thread.
 std::atomic<bool> gWideBegun{false};
+/// Sets `gWideBegun` if `head`, the name of the unit that a compile thread begins, is `wide`. A `unitBegins` hook.
 void wideBegins(const char *head) {
     if (std::string(head) == "wide") gWideBegun = true;
 }
 
-// Exit: finishForExit during a lowering returns after it, and afterwards nothing more is
-// recorded.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks an exit while a first call waits for its unit.
+///
+/// A second thread runs main. Once work on `@wide` has begun, `finishForExit` is called. When it returns, that unit
+/// counts as lowered, main goes on to return 156, and 20 ms later the counts of units and of operations lowered are the
+/// same. A second `finishForExit` must return too. If work on `@wide` never began, the case would wait for ever.
 void testExit() {
     inChild([] {
         eco::jit::LoadOptions o;
-        o.optLevel = 0;   // above -O0 @wide is inlined into main
-        // The case is a first call in flight at exit; speculation would lower @wide ahead
-        // (JitSpec/ExitCancels covers exit with speculative jobs).
+        o.optLevel = 0;   // above -O0 a copy of @wide can be inlined into main
+        // Speculation could lower @wide ahead, and the exit would then not meet a first call.
         o.speculate = eco::jit::SpeculatePolicy::Off;
         o.compileThreadHooks.unitBegins = &wideBegins;
         auto p = load(kBasic, o);
@@ -473,22 +559,21 @@ void testExit() {
         while (!gWideBegun) std::this_thread::yield();
         p.finishForExit();
         auto t = p.lazyTotals();
-        CHILD_CHECK(t.unitsLowered == t.unitsLoweredBeforeMain + 1);   // the one in flight finished
+        CHILD_CHECK(t.unitsLowered == t.unitsLoweredBeforeMain + 1);
         mutator.join();
         CHILD_CHECK(result == 156);
         std::this_thread::sleep_for(20ms);
         auto t2 = p.lazyTotals();
         CHILD_CHECK(t2.unitsLowered == t.unitsLowered && t2.opsLoweredAfterMain == t.opsLoweredAfterMain);
-        p.finishForExit();   // idempotent
+        p.finishForExit();
         return 0;
     });
 }
 #endif
 
-// SlabFull: with the slab nearly full after start-up, linkAndPublish of a unit returns an error
-// naming ECO_RUN_CODE_SLAB_MB, the process lives, and the unit's slots still point at their lazy
-// entries.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `linkAndPublish` of the unit of `@wide`, with the slab nearly full, returns a `LinkLeftNoTrace` error
+/// that names `ECO_RUN_CODE_SLAB_MB`, and that the slot of `@wide` still holds its lazy entry. Main is not run.
 void testSlabFull() {
     inChild([] {
         eco::jit::LoadOptions o;
@@ -499,7 +584,7 @@ void testSlabFull() {
         const auto &plan = e.plan();
         uint32_t wide = plan.index.byName.lookup("wide");
         uint32_t u = plan.index.functions[wide].unit;
-        // Leave less than one page free.
+        // Leaves at most one whole page free, which is too little for the unit.
         eco::jit::CodeSlab &slab = e.jit().codeSlab();
         uint64_t freeBytes = slab.freeBytes();
         if (freeBytes > 4096) slab.allocate(freeBytes - 4096);
@@ -523,10 +608,12 @@ void testSlabFull() {
 }
 #endif
 
-// LinkNeedsParkedMutator: after the load, a link outside the resolver with no MutatorParked
-// scope is refused with a fatal message (review finding F2): a link may make pages of published
-// code writable, which is sound only while no JIT code runs.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks that `linkAndPublish` after the load, with no `MutatorParked` object alive, ends the process with SIGABRT and
+/// a message that says why.
+///
+/// A link may make pages that hold published code writable, which is sound only while no JIT code runs, and
+/// `MutatorParked` is the declaration that none does.
 void testLinkNeedsParkedMutator() {
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         eco::jit::LoadOptions o;
@@ -551,11 +638,16 @@ void testLinkNeedsParkedMutator() {
 }
 #endif
 
-// PublishHook (HEAP_105): a publication hook given through LoadOptions is called once per code
-// unit with tier 0 and the unit's code range, before the unit's slot stores, for the units
-// `start()` publishes and for the one linked at its first call; never for the data unit. A hook
-// cannot be added once `start()` began.
 #if !defined(_WIN32)   // forks a child (ForkedChild.hpp): POSIX only
+/// Checks when and with what a publication hook is called, and that none can be added late.
+///
+/// The hook is given through `LoadOptions::publishHooks`. It is called once for each unit that the load publishes, not
+/// for `@wide` before main, then once for `@wide` at its first call, and never for the data unit. Each call has tier 0,
+/// and comes while the slots of all the unit's functions hold their lazy entries. Those slots later hold addresses in
+/// the code range that the call gave.
+///
+/// `addPublishHook` in `beforeStart` does not end the process; whether the hook added there is called is not checked.
+/// In a second child it is called after the load and must end the process with SIGABRT and a message.
 void testPublishHook() {
     inChild([] {
         struct Call {
@@ -573,7 +665,7 @@ void testPublishHook() {
         o.beforeStart = [](eco::jit::LazyEngine &e) {
             engine = &e;
             beforeStartRan = true;
-            // Legal here: start() has not begun. The control of the abort below.
+            // Allowed here, since `start` has not begun. The second child does the same too late.
             e.addPublishHook([](uint32_t, int, uint64_t, uint64_t) {});
         };
         o.publishHooks.push_back([](uint32_t unit, int tier, uint64_t lo, uint64_t hi) {
@@ -600,7 +692,7 @@ void testPublishHook() {
             CHILD_CHECK(c.tier == 0);
             CHILD_CHECK(c.unit < plan.units.size() && c.unit != e.dataUnitId());
             CHILD_CHECK(c.lo < c.hi);
-            CHILD_CHECK(c.slotsLazy);   // the hook ran before the slot stores
+            CHILD_CHECK(c.slotsLazy);
             ++perUnit[c.unit];
             for (uint32_t m : plan.units[c.unit].members) {
                 const uint64_t body = e.stubs()->slotValue(m);
@@ -611,7 +703,7 @@ void testPublishHook() {
         CHILD_CHECK(calls.size() == p.lazyTotals().unitsLowered);
         return 0;
     });
-    // After start() began the hook list is read without a lock: adding to it aborts.
+    // Once `start` has begun, the hooks are read without a lock, so adding one aborts.
     ForkedChild::ChildResult r = ForkedChild::runInChild([] {
         eco::jit::LoadOptions o;
         o.optLevel = 0;
@@ -625,8 +717,14 @@ void testPublishHook() {
 }
 #endif
 
-// NoGcInResolve: the resolver, the scheduler, the engine and the cross-core barrier reference no
-// allocator entry point and no safepoint (M33e, HEAP_102).
+/// Checks with `nm` that the object files of the resolver, the scheduler, the engine and the cross-core barrier have no
+/// undefined symbol whose name contains `eco_alloc`, `__eco_safepoint_poll` or `Elm::Allocator`.
+///
+/// While a first call is served, the calling thread must neither allocate on the Elm heap nor stop for a collection.
+/// Other ways to the heap, and what these files reach through other files, are not looked for.
+///
+/// The object files are found in the CMake build tree, and the case fails if one is missing or `nm` fails. It checks
+/// nothing on Windows or in a build without `BUILD_DIR`.
 void testNoGcInResolve() {
 #if defined(BUILD_DIR) && !defined(_WIN32)
     const std::string dir = std::string(BUILD_DIR) +

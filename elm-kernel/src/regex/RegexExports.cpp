@@ -1,42 +1,42 @@
 //===- RegexExports.cpp - C-linkage exports for Regex module --------------===//
 //
-// elm/regex's kernel functions, implemented with the vendored SRELL library
-// (a header-only engine with a std::regex-compatible interface).
+// The kernel functions of elm/regex, built on the vendored SRELL library, a header-only engine with an interface
+// modelled on `std::regex`. `KernelExports.h` gives the contract of each function; this comment gives the ideas they
+// share.
 //
-// A compiled pattern is a C++ object and cannot live on the Elm heap, so an Elm
-// `Regex` value is a heap Custom with constructor `CTOR_REGEX` whose first field
-// is an integer id into a process-wide side table of compiled patterns. Equal
-// patterns compiled with equal flags share one entry and one id (they are
-// interned), so the table grows with the number of distinct patterns, not with
-// the number of compiles. Entries are never removed, so a compiled pattern
-// outlives every Elm value that names it and a GC never has to update the table.
+// A compiled pattern is a C++ object and cannot live on the Elm heap. An Elm `Regex` is therefore a small heap object
+// that holds the pattern's id in a process-wide side table, and means nothing in another process. Patterns are
+// interned: the same pattern with the same options has one table entry and one id, so the table grows with the number
+// of distinct patterns and not with the number of compilations. Entries are never removed, so a compiled pattern
+// outlives every Elm value that names it, and the collector has nothing to do with the table.
 //
-// Patterns and subjects are matched as UTF-16 code units, as JavaScript matches a
-// regex without the `u` flag (elm/regex never passes it): `.` is one unit, so a
-// character above U+FFFF is two matches, one per surrogate, and a lone surrogate
-// is a character like any other. The engine is SRELL's `char16_t` instantiation
-// with `UnitTraits`, which, unlike SRELL's own `u16regex`, does not decode
-// surrogate pairs. Every export copies the subject into a `std::u16string` and
-// matches that, so a match's position is already the UTF-16 index that a `Match`
-// record's `index` reports, and the strings it builds keep every unit, lone
-// surrogates included.
+// The text of patterns and subjects is read as UTF-16 code units, as JavaScript reads it for a regex without the `u`
+// flag. A character above U+FFFF is two units, so `.` matches it twice, one surrogate at a time, and a lone surrogate
+// is a character like any other. SRELL's own UTF-16 regex joins surrogate pairs, so the engine is instantiated with
+// `UnitTraits`, which does not. Each function that matches copies the subject into a `std::u16string` and searches the
+// copy, so a position in it is the UTF-16 index that a `Match` reports, and no collection moves the text during a
+// search.
 //
-// Case-insensitive matching uses SRELL's Unicode simple case folding, where
-// JavaScript's non-Unicode mode compares `toUpperCase` results and never maps a
-// non-ASCII unit to an ASCII one; the two differ only on a few characters, such
-// as U+017F and U+212A, which fold to `s` and `k` here but not in JavaScript.
+// SRELL does not follow JavaScript without the `u` flag in everything. Among the differences:
 //
-// A count `n` limits the matches used: 0 means none, and a negative `n` means
-// no limit. The engine copy is on the C++ heap and immune to GC, but the heap
-// values built along the way (match records, strings, list parts) and the
-// subject itself, which the error paths return, are rooted across the
-// allocations and closure calls that follow them, as the allocation rules in
-// `ExportHelpers.hpp` require.
+// - Its syntax is stricter. Escaping a character that has no need of it is mostly an error, as in `\-` outside a
+//   character class, and so is an unpaired `]` or `}`. JavaScript takes the character literally in these cases.
+// - Two adjacent escapes that form a surrogate pair, as in `\uD83D\uDE00`, are read as one character above U+FFFF. No
+//   unit of a subject equals it, so they do not match that character there. The character itself, written in the
+//   pattern outside a character class, does match.
+// - Ignoring case uses Unicode simple case folding, where JavaScript compares upper-case forms and never takes a
+//   non-ASCII unit for an ASCII one. U+017F and U+212A, for example, match `s` and `k` here.
+// - After an empty match, the iterator first looks for a non-empty match at the same position, and moves on by one unit
+//   only if there is none. JavaScript's `replace` moves on at once.
 //
-// Only the engine's own failure, `srell::regex_error` (an invalid pattern, or a
-// match that runs out of its backtracking budget), is caught. Anything else, such
-// as an exception thrown out of the replacer that `Regex.replace` calls,
-// propagates.
+// SRELL reports a pattern that it cannot compile, or a search that exhausts its limit on backtracking, by throwing
+// `srell::regex_error`. Each exported function that compiles or matches catches it and returns an ordinary value.
+// A word that does not name a known `Regex` gets the same answer as a failed search. No other exception is caught, so
+// one thrown by the function that `Regex.replace` calls propagates.
+//
+// Building the results allocates on the Elm heap, and `Regex.replace` calls Elm code, so heap words that are needed
+// afterwards are rooted, as `HeapHelpers.hpp` requires. That includes the subject's own word wherever a failure
+// part-way returns it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -44,6 +44,7 @@
 #include "../ExportHelpers.hpp"
 #include "allocator/Heap.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/KernelMaybe.hpp"
 #include "allocator/RuntimeExports.h"
 #include "allocator/StringOps.hpp"
 #include "../../vendor/srell.hpp"
@@ -61,47 +62,47 @@ using namespace Elm::alloc;
 
 namespace {
 
-// The constructor tag of an Elm `Regex` value. Its fields are the side-table id,
-// then the caseInsensitive and multiline options as 0 or 1.
+/// The constructor tag of an Elm `Regex` value, whose fields are the side-table id and then the `caseInsensitive` and
+/// `multiline` options as 0 or 1, all three raw Ints. It is not one of the tags reserved from `CTOR_RESERVED_MIN` up.
 static constexpr u16 CTOR_REGEX = 0xFF00;
 
-// SRELL traits that read each `charT` as one character: SRELL's `utf_traits_core`,
-// rather than the `utf16_traits` its `u16regex` uses, which would combine a
-// surrogate pair into one code point.
+/// SRELL traits that read each `charT` as one character. The `utf_traits` that `srell::regex_traits` gives for
+/// `char16_t` would join a surrogate pair into one code point.
 template <class charT>
 struct UnitTraits : public srell::regex_traits<charT> {
     typedef srell::re_detail::utf_traits_core<charT> utf_traits;
 };
 
-// A pattern compiled over UTF-16 code units, and the iterator and match types over
-// a `std::u16string` subject.
+/// A pattern compiled to match UTF-16 code units one at a time.
 using UnitRegex = srell::basic_regex<char16_t, UnitTraits<char16_t>>;
+/// A position in the C++ copy of a subject. It is good only while that copy exists and is not changed.
 using U16Iter = std::u16string::const_iterator;
+/// An iterator over the successive matches of a `UnitRegex` in a subject. A default-constructed one is the end.
+/// It refers to the regex and the subject, which must both outlive it.
 using UnitIterator = srell::regex_iterator<U16Iter, char16_t, UnitTraits<char16_t>>;
+/// The result of one search, empty if nothing matched. Submatch 0 is the whole match, and the capture groups follow.
+/// The submatches are ranges of the subject, and stay good only while the subject does.
 using UnitMatch = srell::match_results<U16Iter>;
 
-// The next side-table id to hand out. Ids start at 1 and are never reused.
-// Unsynchronised, like the tables: only the one mutator thread compiles regexes.
+/// The next side-table id to hand out. Ids start at 1 and are never reused. Like the tables, it is read and written
+/// without synchronisation, so only the one thread that runs Elm code may use it.
 static int64_t s_nextRegexId = 1;
-// Returns the side table from id to compiled pattern. Its entries are `new`ed and
-// never removed or freed, so each distinct compiled pattern lives as long as the
-// process.
+/// Returns the side table, from id to compiled pattern. Entries are allocated with `new` and never removed or freed,
+/// so a pointer found in it stays good until the process ends. The table is unsynchronised.
 static std::unordered_map<int64_t, UnitRegex*>& regexTable() {
     static std::unordered_map<int64_t, UnitRegex*> table;
     return table;
 }
 
-// Returns the intern table, from `internKey` of a pattern and its flags to the id
-// of its compiled entry in `regexTable`. A pattern that fails to compile is not
-// entered.
+/// Returns the intern table, from the `internKey` of a pattern and its options to its id in `regexTable`. A pattern
+/// that does not compile is not entered. The table lives as long as the process and is unsynchronised.
 static std::unordered_map<std::u16string, int64_t>& internTable() {
     static std::unordered_map<std::u16string, int64_t> table;
     return table;
 }
 
-// Returns the intern key of `pattern` compiled with `caseInsensitive` and
-// `multiline`: one unit holding the two flag bits, then the pattern's units. The
-// fixed-length prefix keeps keys of different flags apart whatever the pattern holds.
+/// Returns the intern table's key for `pattern` with the given options: one unit holding the two options as bits, and
+/// then the pattern's units. As the prefix has a fixed length, different options never give the same key.
 static std::u16string internKey(const std::u16string& pattern, bool caseInsensitive, bool multiline) {
     std::u16string key;
     key.reserve(pattern.size() + 1);
@@ -110,17 +111,17 @@ static std::u16string internKey(const std::u16string& pattern, bool caseInsensit
     return key;
 }
 
-// Adds `re` to the side table, which takes ownership of it, and returns its new id.
+/// Adds `re`, which must have been allocated with `new`, to the side table and returns its new id. The table keeps
+/// `re` until the process ends.
 static int64_t registerRegex(UnitRegex* re) {
     int64_t id = s_nextRegexId++;
     regexTable()[id] = re;
     return id;
 }
 
-// Returns the id of `pattern` compiled with the given options: an interned entry's
-// id when one exists, and otherwise the id of a new entry compiled now. Throws
-// `srell::regex_error` when the pattern does not compile, entering nothing. Does
-// not allocate on the Elm heap.
+/// Returns the side-table id of `pattern` with the given options, compiling and entering it if it is not interned yet.
+/// Throws `srell::regex_error`, and enters nothing, if the pattern does not compile. Does not allocate on the Elm
+/// heap.
 static int64_t internRegex(const std::u16string& pattern, bool caseInsensitive, bool multiline) {
     std::u16string key = internKey(pattern, caseInsensitive, multiline);
     auto& interned = internTable();
@@ -140,20 +141,19 @@ static int64_t internRegex(const std::u16string& pattern, bool caseInsensitive, 
     return id;
 }
 
-// Returns a new Elm `Regex` value naming side-table entry `id`, compiled with the
-// given options. A GC point.
+/// Returns a new Elm `Regex` value for side-table entry `id`. The options must be those the entry was compiled with,
+/// so that equal entries give equal values. A GC point.
 static HPointer regexValue(int64_t id, bool caseInsensitive, bool multiline) {
     std::vector<Unboxable> values(3);
-    values[0].i = id;  // Integer ID into side table
+    values[0].i = id;
     values[1].i = caseInsensitive ? 1 : 0;
     values[2].i = multiline ? 1 : 0;
-    // All three fields are Ints: kind 01 in each 2-bit slot.
+    // Slot kind 1, a raw Int, for each of the three fields, at 2 bits a field.
     return custom(CTOR_REGEX, values, 0x15);
 }
 
-// Returns a copy of the UTF-16 units of the Elm string encoded as `strEnc`, in any
-// of its forms. The empty string, and any other word `toPtr` maps to null, give
-// an empty copy. Does not allocate on the Elm heap.
+/// Returns a copy of the UTF-16 units of the Elm String `strEnc`, whatever its heap form. `""` gives an empty copy, and
+/// so does any other word that `toPtr` turns into null. Does not allocate on the Elm heap.
 std::u16string elmStringToU16(uint64_t strEnc) {
     HPointer hp = Export::decode(strEnc);
     if (Elm::alloc::isEmptyString(hp)) return {};
@@ -163,16 +163,17 @@ std::u16string elmStringToU16(uint64_t strEnc) {
     return Elm::StringOps::toStdU16String(ptr);
 }
 
-// Returns a new Elm string holding the units of `s`, every unit kept as it is, a
-// lone surrogate included. A GC point unless `s` is empty.
+/// Returns a new Elm String with exactly the units of `s`, lone surrogates included. Unless it is empty, it is stored
+/// as UTF-16, even when all the units are ASCII. A GC point unless `s` is empty.
 HPointer u16ToElmString(const std::u16string& s) {
     return allocString(s);
 }
 
-// Returns a new Elm String holding the `n` units at `p` (C++ memory, which no collection moves): a UTF-8 form
-// when they are all ASCII and UTF-8 Strings are enabled, as `StringOps::append` makes an all-ASCII result,
-// so that `++` on a match joins bytes (plans/native-vs-js-gaps-2.md M6); UTF-16 otherwise. A GC point unless
-// `n` is 0.
+/// Returns a new Elm String with the `n` units at `p`, which must not point into the Elm heap, because they are read
+/// after a GC point. A GC point unless `n` is 0.
+///
+/// If `n` is 0, the result is the Empty constant. When the units are all ASCII and UTF-8 Strings are enabled, it is in
+/// a UTF-8 form, so that appending it to another UTF-8 String need not widen either. Otherwise it is UTF-16.
 HPointer unitsToElmString(const char16_t* p, size_t n) {
     if (n == 0) return emptyString();
     if (Allocator::instance().getConfig().utf8_strings_enabled) {
@@ -187,8 +188,8 @@ HPointer unitsToElmString(const char16_t* p, size_t n) {
     return allocString(reinterpret_cast<const u16*>(p), n);
 }
 
-// Appends the units of the Elm String `strEnc` (any form; the Empty constant adds none) to `out`, read where
-// they lie. Allocates nothing on the GC heap.
+/// Appends the units of the Elm String `strEnc`, whatever its heap form, to `out`. A word that `toPtr` turns into null,
+/// such as that of `""`, adds nothing. Does not allocate on the Elm heap.
 void appendStringUnits(std::u16string& out, uint64_t strEnc) {
     void* ptr = Export::toPtr(strEnc);
     if (!ptr) return;
@@ -202,11 +203,11 @@ void appendStringUnits(std::u16string& out, uint64_t strEnc) {
         });
 }
 
-// Returns the compiled pattern that the Elm `Regex` value `regexEnc` names, or
-// null if the word does not decode to a pointer, the object's constructor field
-// is not `CTOR_REGEX`, or its id is not in the side table. The object's tag is
-// not checked, so the caller must pass a Custom. The pointer is valid for the
-// life of the process.
+/// Returns the compiled pattern that the Elm `Regex` value `regexEnc` names. The pointer stays good until the process
+/// ends.
+///
+/// Returns null if the word has no object behind it, if the object's constructor tag is not `CTOR_REGEX`, or if its id
+/// is not in the side table. That the object is a `Custom` is not checked, so the caller must make sure of it.
 UnitRegex* getCompiledRegex(uint64_t regexEnc) {
     void* ptr = Export::toPtr(regexEnc);
     if (!ptr) return nullptr;
@@ -221,10 +222,11 @@ UnitRegex* getCompiledRegex(uint64_t regexEnc) {
     return it->second;
 }
 
-// The submatches of one match, in order: whether each matched, and its units.
+/// The capture groups of one match, in order: whether each took part in the match, and the units it captured, which are
+/// empty if it did not. The text is a copy, independent of the subject.
 using Submatches = std::vector<std::pair<bool, std::u16string>>;
 
-// Returns the submatches of `match`, skipping index 0, the whole match.
+/// Returns the capture groups of `match`, leaving out submatch 0, which is the whole match.
 Submatches submatchesOf(const UnitMatch& match) {
     Submatches out;
     for (size_t i = 1; i < match.size(); ++i) {
@@ -237,45 +239,39 @@ Submatches submatchesOf(const UnitMatch& match) {
     return out;
 }
 
-// Returns a new Elm `Match` record
-// { match : String, index : Int, number : Int, submatches : List (Maybe String) }
-// built from the `matchLen` units at `matchUnits` (C++ memory), `index`, `number` and `submatches`, where a
-// submatch whose flag is false becomes `Nothing`. A GC point.
-//
-// The slots follow the compiler's record layout: unboxed fields first, then
-// boxed ones, each group sorted by name, so the order is index, number, match,
-// submatches. The kind mask `0b0101`, which `record` reads as 2 bits per slot,
-// makes slots 0 and 1 Int and slots 2 and 3 boxed.
+/// Returns a new Elm `Regex.Match` record,
+/// `{ match : String, index : Int, number : Int, submatches : List (Maybe String) }`.
+///
+/// `match` is the `matchLen` units at `matchUnits`, which must not point into the Elm heap, because they are read after
+/// a GC point. A group that took no part in the match becomes `Nothing`, and one that captured no text becomes
+/// `Just ""`. A GC point.
 HPointer createMatch(const char16_t* matchUnits, size_t matchLen, int64_t index, int64_t number,
                      const Submatches& submatches) {
-    // Root submatchList (built across the loop's allocs) and matchStrHP
-    // (held across record's alloc) — each u16ToElmString / just / cons /
-    // record call is a GC point that would otherwise leave the by-value
-    // copies pointing at the pre-swap location.
+    // The list is held across the GC points below. The String is not: nothing allocates on the Elm heap between its
+    // making and the copy that `record` takes, so its guard is not needed.
     HPointer submatchList = listNil();
     HPointer matchStrHP = listNil();
     Elm::StackRootGuard guards(&submatchList, &matchStrHP);
 
-    // Build submatches list (reversed for cons)
+    // Last to first, because `cons` adds at the front.
     for (auto it = submatches.rbegin(); it != submatches.rend(); ++it) {
         HPointer submatchValue;
         if (it->first) {
-            // Just string. u16ToElmString allocates; just() also allocates
-            // and roots `str` internally via roots[]. submatchValue ends up
-            // fresh (post-just), so no extra rooting needed before cons.
-            HPointer str = u16ToElmString(it->second);
-            submatchValue = just(boxed(str), true);
+            submatchValue = shortJust(u16ToElmString(it->second));
         } else {
-            submatchValue = nothing();
+            submatchValue = shortNothing();
         }
-        // cons() roots its head/tail args internally via eco_alloc_with_roots.
+        // `cons` roots its own arguments, so `submatchValue` needs no guard.
         submatchList = cons(boxed(submatchValue), submatchList, true);
     }
 
     matchStrHP = unitsToElmString(matchUnits, matchLen);
 
-    // One buffer per thread for the four fields: `record` copies them out before anything can call back
-    // into Elm, so a nested regex call never finds it in use (plans/native-vs-js-gaps-2.md M6).
+    // The slots follow the compiler's layout for the record type: unboxed fields first, then boxed ones, each group in
+    // order of name. The mask gives slots 0 and 1 kind 1, a raw Int, and leaves slots 2 and 3 boxed.
+    //
+    // The buffer is reused by later calls on this thread. `record` copies it before it allocates, and nothing between
+    // the writes here and that copy runs Elm code, so a nested regex call never finds the buffer in use.
     static thread_local std::vector<Unboxable> fields(4);
     fields[0].i = index;
     fields[1].i = number;
@@ -284,8 +280,8 @@ HPointer createMatch(const char16_t* matchUnits, size_t matchLen, int64_t index,
 
     u64 unboxedMask = 0b0101;
 
-    // record() roots all boxed entries of `fields` internally before alloc. Nothing of the match stays in the
-    // buffer after the call.
+    // `record` roots its own copy of the boxed fields. The buffer is not a root, so its two heap words, which may be
+    // stale by now, are cleared afterwards.
     HPointer result = record(fields, unboxedMask);
     fields[2].i = 0;
     fields[3].i = 0;
@@ -297,36 +293,31 @@ HPointer createMatch(const char16_t* matchUnits, size_t matchLen, int64_t index,
 extern "C" {
 
 HPtr Elm_Kernel_Regex_never() {
-    // Returns a Regex compiled from `(?!)`, which matches nowhere. Every call names
-    // the same side-table entry, compiled on the first call. If compiling throws,
-    // returns the Nothing constant instead of a Regex.
+    // The pattern is an empty negative lookahead, which fails at every position. It is compiled on the first call, or
+    // found already interned. Should SRELL reject it, the result is Nothing, which is not a Regex.
     try {
         static const int64_t id = internRegex(u"(?!)", false, false);
         return HPtr::fromBits(Export::encode(regexValue(id, false, false)));
     } catch (const srell::regex_error&) {
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: none, a stand-in for a Regex
     }
 }
 
 int64_t Elm_Kernel_Regex_infinity() {
-    // Returns the largest Int, Elm's count for "every match". elm/regex passes it as the Int count
-    // of findAtMost, splitAtMost and replaceAtMost, so compiled code calls this as returning i64;
-    // a double result came back in the wrong register and the count was garbage (0 on arm64).
+    // The functions that take a count take it as an Int, so this is an Int too, and not the floating-point infinity
+    // that JavaScript uses. On x86-64 and arm64 a `double` is returned in a different register from an `i64`, so a
+    // caller of this signature would read garbage from one.
     return std::numeric_limits<int64_t>::max();
 }
 
 HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern) {
-    // Returns `Just` a Regex compiled from `pattern` as ECMAScript syntax, or
-    // Nothing if `options` decodes to null or the pattern does not compile. A
-    // pattern already compiled with the same options reuses its side-table entry.
-    // `options` is { caseInsensitive : Bool, multiline : Bool }, two boxed Bool
-    // slots in that order.
+    // The two options are boxed Bools, in the order of their names. They are read before anything allocates.
     uint64_t optionsEnc = options.toBits();
     uint64_t patternEnc = pattern.toBits();
 
     void* optPtr = Export::toPtr(optionsEnc);
     if (!optPtr) {
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     }
 
     Record* opts = static_cast<Record*>(optPtr);
@@ -339,18 +330,15 @@ HPtr Elm_Kernel_Regex_fromStringWith(HPtr options, HPtr pattern) {
     try {
         id = internRegex(patternU16, caseInsensitive, multiline);
     } catch (const srell::regex_error&) {
-        // Invalid regex pattern
-        return HPtr::fromBits(Export::encode(nothing()));
+        return HPtr::fromBits(Export::encode(nothing()));  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     }
 
     HPointer regex = regexValue(id, caseInsensitive, multiline);
-    HPointer result = just(boxed(regex), true);
+    HPointer result = just(boxed(regex), true);  // ordinary Maybe: Maybe Regex, a kernel-owned payload
     return HPtr::fromBits(Export::encode(result));
 }
 
 HPtr Elm_Kernel_Regex_contains(HPtr regex, HPtr str) {
-    // Returns, as a boxed Bool, whether `regex` matches anywhere in `str`; false
-    // if `regex` is not a known Regex or the engine fails. Allocates nothing.
     uint64_t regexEnc = regex.toBits();
     uint64_t strEnc = str.toBits();
     UnitRegex* re = getCompiledRegex(regexEnc);
@@ -369,9 +357,6 @@ HPtr Elm_Kernel_Regex_contains(HPtr regex, HPtr str) {
 }
 
 HPtr Elm_Kernel_Regex_findAtMost(int64_t n, HPtr regex, HPtr str) {
-    // Returns a list of Match records for the first `n` matches of `regex` in
-    // `str`, numbered from 1, in order. Returns the empty list if `regex` is not
-    // a known Regex or the engine fails.
     uint64_t regexEnc = regex.toBits();
     uint64_t strEnc = str.toBits();
 
@@ -386,9 +371,8 @@ HPtr Elm_Kernel_Regex_findAtMost(int64_t n, HPtr regex, HPtr str) {
 
     std::u16string subject = elmStringToU16(strEnc);
 
-    // The accumulated match records cross later createMatch allocations, so
-    // they are rooted, all of them with one shadow-stack record however many
-    // there are (Elm::alloc::RootedSlots).
+    // The records built so far are held across the allocations of later ones. A `RootedSlots` roots any number of them
+    // with one record on the range stack.
     Elm::alloc::RootedSlots matches;
     int64_t matchNum = 0;
 
@@ -415,10 +399,6 @@ HPtr Elm_Kernel_Regex_findAtMost(int64_t n, HPtr regex, HPtr str) {
 }
 
 HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr str) {
-    // Returns `str` with its first `n` matches of `regex` replaced by what the
-    // Elm function `closure` (Match -> String) returns for each, called once per
-    // match in order. Returns `str` unchanged if `regex` is not a known Regex or
-    // `n` is 0, or if the engine fails part-way.
     uint64_t regexEnc = regex.toBits();
 
     UnitRegex* re = getCompiledRegex(regexEnc);
@@ -430,9 +410,8 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
         return str;
     }
 
-    // Root the closure and the subject across every iteration: createMatch and
-    // eco_apply_closure are GC points, and the error path returns the subject.
-    // The matching itself reads a C++ copy, which no GC moves.
+    // `createMatch` and the call of `closure` are GC points. The closure is needed again for each match, and the
+    // subject if the engine fails part-way.
     HPointer closureHP = Export::decode(closure.toBits());
     HPointer strHP = Export::decode(str.toBits());
     Elm::StackRootGuard roots(&closureHP, &strHP);
@@ -453,34 +432,30 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
             size_t matchStart = static_cast<size_t>(match.position());
             size_t matchLen = static_cast<size_t>(match.length());
 
-            // Append text before this match
             result.append(subject, lastEnd, matchStart - lastEnd);
 
             HPointer matchRecord = createMatch(subject.data() + matchStart, matchLen,
                                                static_cast<int64_t>(matchStart), matchNum + 1, submatchesOf(match));
 
-            // Root the just-built Match record over the closure call too:
-            // closureHP is rooted by the outer guard, but matchRecord lives
-            // only in this iteration's frame.
+            // `eco_apply_closure` roots the argument, and the record is not used after the call, so this guard is not
+            // needed.
             Elm::StackRootGuard matchRoot(&matchRecord);
             HPtr cl = HPtr::fromBits(Export::encode(closureHP));
             uint64_t matchEnc = Export::encode(matchRecord);
             uint64_t replacementEnc =
                 eco_apply_closure(cl, &matchEnc, 1).toBits();
 
-            // The replacement's units, read where they lie.
+            // No GC point lies between the call and this read, so the replacement needs no root.
             appendStringUnits(result, replacementEnc);
 
             lastEnd = matchStart + matchLen;
             ++matchNum;
         }
 
-        // Append remaining text after last match
         result.append(subject, lastEnd, std::u16string::npos);
 
     } catch (const srell::regex_error&) {
-        // `strHP` is rooted, so it names the subject wherever a GC in the loop
-        // moved it.
+        // `strHP` and not `str`, which a collection in the loop may have made stale.
         return HPtr::fromBits(Export::encode(strHP));
     }
 
@@ -489,16 +464,11 @@ HPtr Elm_Kernel_Regex_replaceAtMost(int64_t n, HPtr regex, HPtr closure, HPtr st
 }
 
 HPtr Elm_Kernel_Regex_splitAtMost(int64_t n, HPtr regex, HPtr str) {
-    // Returns the parts of `str` between its first `n` matches of `regex`, in
-    // order, as a list of strings. Returns a one-element list holding `str` if
-    // `regex` is not a known Regex, `n` is 0, `str` is empty, or the engine fails
-    // part-way.
     uint64_t regexEnc = regex.toBits();
     uint64_t strEnc = str.toBits();
 
     UnitRegex* re = getCompiledRegex(regexEnc);
     if (!re) {
-        // Return list containing just the original string
         HPointer strHP = Export::decode(strEnc);
         return HPtr::fromBits(Export::encode(cons(boxed(strHP), listNil(), true)));
     }
@@ -510,8 +480,7 @@ HPtr Elm_Kernel_Regex_splitAtMost(int64_t n, HPtr regex, HPtr str) {
         return HPtr::fromBits(Export::encode(cons(boxed(elmStr), listNil(), true)));
     }
 
-    // The subject is rooted for the error path; the parts cross later string
-    // allocations and are rooted with one record (see findAtMost).
+    // The parts are held across the allocations of later ones, and the subject is needed if the engine fails part-way.
     HPointer strHP = Export::decode(strEnc);
     Elm::StackRootGuard strRoot(&strHP);
     Elm::alloc::RootedSlots parts;
@@ -529,19 +498,16 @@ HPtr Elm_Kernel_Regex_splitAtMost(int64_t n, HPtr regex, HPtr str) {
             size_t matchStart = static_cast<size_t>(match.position());
             size_t matchLen = static_cast<size_t>(match.length());
 
-            // Add part before the match
             parts.push(u16ToElmString(subject.substr(lastEnd, matchStart - lastEnd)));
 
             lastEnd = matchStart + matchLen;
             ++splitCount;
         }
 
-        // Add final part after last match
         parts.push(u16ToElmString(subject.substr(lastEnd)));
 
     } catch (const srell::regex_error&) {
-        // `strHP` is rooted, so it names the subject wherever a GC in the loop
-        // moved it.
+        // `strHP` and not `str`, which a collection in the loop may have made stale.
         return HPtr::fromBits(Export::encode(cons(boxed(strHP), listNil(), true)));
     }
 

@@ -1,25 +1,27 @@
 module TestLogic.Generate.MonoTypeShape exposing (expectMonoTypesFullyElaborated)
 
-{-| Code generation cannot lay out a number whose type is still undecided, so
-the program handed to it must hold no number variable: an `MVar` with the
-`CNumber` constraint, which stands for an `Int` or a `Float` not yet chosen
-(MONO\_001 allows a variable only with a constraint that needs no further
-inference; MONO\_002 rules out `CNumber` at code generation). Any other
-variable is an `MVar _ CEcoValue`, always boxed, and may remain.
+{-| Code generation chooses a representation from a type, and `Int` and `Float`
+have different ones, so the program handed to it must hold no number variable: an
+`MVar` with the `CNumber` constraint, which stands for an `Int` or a `Float` not
+yet chosen. Any other variable is an `MVar _ CEcoValue`, whose value is always
+boxed, and may remain.
 
-`expectMonoTypesFullyElaborated` runs a program through the pipeline of a
-default build, `TestLogic.TestPipeline.runToGlobalOpt`: the solver
+`expectMonoTypesFullyElaborated` runs a program through the pipeline of an
+optimized build, `TestLogic.TestPipeline.runToGlobalOpt`: the solver
 monomorphization engine with lambda-set specialization, then the
-post-monomorphization inliner and the global optimizer. It fails if any type
-stored in the optimized graph, at any position `MonoTraverse.anyNodeType`
-reaches (node, expression, parameter, capture and call-metadata types, and the
-branches a case holds inline) and at any depth (inside lists, tuples, records,
-custom type arguments and functions), is a number variable. The solver
-engine's final prune closes number variables, but the inliner and the global
-optimizer run after it and nothing else checks their output.
+post-monomorphization inliner and the global optimizer. It fails if a type
+stored in the optimized graph is a number variable, at the positions
+`MonoTraverse.anyNodeType` reaches (node, expression, parameter, capture and
+most call-metadata types, and the branches a case holds inline) and at any
+depth (inside lists, tuples, records, custom type arguments and functions).
 
-Among what is not checked: the substitution engine's graph, which
-`TestLogic.Generate.MonoNumericResolution` checks the same way.
+The solver engine's final prune closes number variables, but the inliner and the
+global optimizer run after it. Code generation stops only at a number variable
+whose type it describes for the runtime, so one those passes introduced elsewhere
+could go unnoticed.
+
+Among what is not checked: the substitution engine's graph, and the call-metadata
+types `anyNodeType` leaves out.
 
 -}
 
@@ -33,8 +35,8 @@ import Hash
 import TestLogic.TestPipeline as Pipeline
 
 
-{-| Returns an expectation that passes when no type in the globally optimized
-graph of `srcModule`, built with the solver engine, holds a number variable.
+{-| Returns an expectation that passes when no type the module docstring
+describes, in the globally optimized graph of `srcModule`, holds a number variable.
 It fails with the pipeline's message when the pipeline fails, and otherwise
 with one line per node holding one, labelled with the node's `SpecId`.
 -}
@@ -56,7 +58,7 @@ expectMonoTypesFullyElaborated srcModule =
                 Expect.fail (String.join "\n" issues)
 
 
-{-| One line per node of the graph holding a number variable in some type.
+{-| Returns one line per node of the graph holding a number variable in some type.
 -}
 collectMonoTypeIssues : Mono.MonoGraph -> List String
 collectMonoTypeIssues (Mono.MonoGraph data) =

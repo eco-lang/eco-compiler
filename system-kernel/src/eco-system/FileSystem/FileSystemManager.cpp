@@ -1,13 +1,12 @@
 //===- FileSystemManager.cpp - The C++ effect manager of `FileSystem` ----===//
 //
-// The manager's state is one entry in a `Registry`, so the collector updates
-// the encoded router and taggers it holds. It maps each (path, recursive) key
-// to its watch id, its liveness hold and the taggers of its subscriptions.
+// The manager's state is kept in C++, and the state that the platform runtime keeps for it is only `()`. The C++
+// state holds Elm values between calls (the router and the taggers), so it lives in a `Registry`, as its one entry,
+// where the collector keeps them alive and updates them.
 //
-// A collection may move any heap object, so a pointer obtained by resolving a
-// word is used only until the next allocation or Elm call. The closures below
-// that resolve heap objects copy the words they need out of the heap first,
-// root them, and only then allocate or call Elm.
+// A collection may move a heap object, so an address obtained by resolving a heap word is used only until the next
+// allocation or call into Elm. The functions below that read heap objects first copy out the words they need, then
+// root them or store them in the registry, and only then allocate or call Elm.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,6 +16,7 @@
 #include "eco-system/Core/Core.hpp"
 #include "eco-system/Core/Registry.hpp"
 #include "eco-system/FileSystem/WatchService.hpp"
+#include "allocator/KernelMaybe.hpp"
 
 #include <map>
 #include <string>
@@ -31,23 +31,23 @@ using namespace FileSystemManager;
 using Fs::WatchEvent;
 using Fs::WatchService;
 
-// The identity of a watch: the watched path, and whether it is recursive.
+/// What identifies a watch: the watched path as the subscription gives it, and whether the watch is recursive. Paths
+/// are compared as text, so two spellings of one path make two watches.
 using WatchKey = std::pair<std::string, bool>;
 
-// The watch of one key and the subscriptions that share it.
+/// The watch of one key, with the subscriptions that share it.
 struct WatchEntry {
-    int64_t watchId = 0;    // 0 when the path could not be watched, or after stopWatch
-    HoldToken hold = kNoHold;   // held only while watchId is not 0
-    std::vector<uint64_t> taggers;   // encoded taggers, in subscription order
+    int64_t watchId = 0;    ///< 0 when the path could not be watched, or after `stopWatch`.
+    HoldToken hold = kNoHold;   ///< Keeps the program running. `kNoHold` when `watchId` is 0.
+    std::vector<uint64_t> taggers;   ///< Encoded, in the order of the subscription list.
 };
 
-// Everything the manager keeps between calls.
+/// Everything the manager keeps between calls.
 struct ManagerState {
-    uint64_t routerEnc = 0;   // 0 until the first onEffects
+    uint64_t routerEnc = 0;   ///< The encoded router, for sending to the program. 0 until the first `onEffects`.
     std::map<WatchKey, WatchEntry> watches;
 
-    // Calls `f` on every encoded heap word the state holds, for the Registry's
-    // root scanner.
+    /// Calls `f` on every encoded heap word the state holds, as `Registry` requires of an entry.
     template <typename F>
     void forEachWord(F&& f) {
         f(routerEnc);
@@ -56,24 +56,24 @@ struct ManagerState {
     }
 };
 
+/// Stops the watch of `e` and releases its hold, if it has them, and leaves `e` with neither. Its taggers are kept.
 void stopWatch(WatchEntry& e);
 
-// The registry's discard hook: a heap reset (tests only) discards the state, so
-// every watch it holds is stopped and its hold released, as an empty
-// subscription list would have done.
+/// Stops every watch in `s`. It is the registry's discard hook, called at the first use of the registry after a heap
+/// reset, which only tests make. Without it the watches would go on with nothing left to stop them. The reset has
+/// already voided their holds, so releasing those does nothing.
 void discardState(ManagerState& s) {
     for (auto& kv : s.watches) stopWatch(kv.second);
 }
 
-// Returns the registry that holds the manager's state. It is never destroyed.
+/// Returns the registry that holds the manager's state. The reference is valid for the life of the process.
 Registry<ManagerState>& registry() {
-    static auto* r = new Registry<ManagerState>("eco-system-file-manager", &discardState);   // leaky
+    static auto* r = new Registry<ManagerState>("eco-system-file-manager", &discardState);   // never deleted
     return *r;
 }
 
-// Returns the manager's one state entry, creating an empty one on the first
-// call and again after a heap reset has cleared the registry. The reference is
-// valid until the registry is next cleared.
+/// Returns the manager's state, which is empty on the first call and on the first after a heap reset. The reference is
+/// valid until the registry is first used after the next heap reset.
 ManagerState& state() {
     static int64_t id = 0;
     auto& r = registry();
@@ -84,13 +84,13 @@ ManagerState& state() {
 
 // --- Delivery ----------------------------------------------------------------
 
-// Sends `ev` to the program once for every tagger of its watch, draining the
-// scheduler after each message. Does nothing before the first onEffects, or
-// when no current key has the event's watch id, as for an event queued before
-// its watch was stopped.
-//
-// The taggers are copied and rooted first, because the Elm calls and drains
-// may run onEffects, which can replace or erase the entry.
+/// Sends the program one message for each tagger of the watch that `ev` belongs to, and drains the scheduler's run
+/// queue after each. Does nothing if no entry has the event's watch id, as when its watch was stopped after the event
+/// was queued. May collect.
+///
+/// It works from a rooted copy of the taggers, because a message can make the program change its subscriptions, and
+/// `onEffects` then replaces the entry's taggers or erases the entry. The taggers copied at the start are all still
+/// called in that case.
 void deliver(const WatchEvent& ev) {
     ManagerState& st = state();
     if (st.routerEnc == 0) return;
@@ -109,7 +109,6 @@ void deliver(const WatchEvent& ev) {
     HPointer router = dec(st.routerEnc);
     HPointer str = alloc::listNil();
     HPointer arg = alloc::listNil();
-    // Nothing has allocated since the decodes above, so the words are current.
     Elm::StackRootGuard g({&router, &str, &arg});
     auto& rs = Allocator::instance().getRootSet();
     size_t saved = rs.stackRangePoint();
@@ -117,15 +116,13 @@ void deliver(const WatchEvent& ev) {
     for (size_t i = 0; i < taggers.size(); ++i) {
         if (ev.hasPath) {
             str = alloc::allocStringFromUTF8(ev.path);
-            // `just` allocates while its argument is rooted (`str`); its fresh
-            // result goes straight into tuple2, which roots it.
-            arg = alloc::tuple2(alloc::unboxedInt(ev.kind),
-                                alloc::boxed(alloc::just(alloc::boxed(str), true)), 0x1);
+            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::shortJust(str)), 0x1);
         } else {
-            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::nothing()), 0x1);
+            arg = alloc::tuple2(alloc::unboxedInt(ev.kind), alloc::boxed(alloc::shortNothing()), 0x1);
         }
         {
-            // The tagger's message, in its own kind (PLAT_MSG_001).
+            // The message goes on in the kind the tagger returns it in, since a message type that wraps one Int, Float
+            // or Char can be compiled to the raw value.
             const Elm::Platform::KSlot taggerArg = Elm::Platform::boxedSlot(arg);
             const Elm::Platform::KSlot msgSlot = Elm::Platform::callClosureK(taggers[i], &taggerArg, 1);
             PlatformRuntime::instance().sendToApp(router, msgSlot);
@@ -135,8 +132,8 @@ void deliver(const WatchEvent& ev) {
     rs.restoreStackRangePoint(saved);
 }
 
-// Delivers every queued watch event. An exception from a delivery ends the
-// process with a fatal error rather than unwinding into the scheduler loop.
+/// Delivers every queued watch event to the program. It is this manager's drain function, as `DrainFn` describes. A C++
+/// exception from a delivery ends the process with a fatal error instead of unwinding into the scheduler's loop.
 void watchDrain() {
     std::vector<WatchEvent> evs;
     WatchService::instance().drain(evs);
@@ -151,19 +148,22 @@ void watchDrain() {
     }
 }
 
-// Returns whether the watch service has queued records. Any thread may call it.
+/// Returns whether `watchDrain` has anything to do. It is the matching ready predicate, as `ReadyFn` describes, so it
+/// may be called with the scheduler's lock held; it takes no lock itself.
 bool watchReady() {
     return WatchService::instance().hasEvents();
 }
 
 // --- Manager closures ----------------------------------------------------------
 
-// Evaluates `init : Task Never ()`, returning a Task that succeeds with `()`.
+// The evaluators of the closures that `PlatformRuntime::ManagerInfo` describes. Each takes its arguments as encoded
+// heap words and returns one.
+
+/// Evaluates `init`: returns a Task that succeeds with `()`.
 void* initEval(void*[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Stops the watch of `e`, if it has one, and releases its hold.
 void stopWatch(WatchEntry& e) {
     if (e.watchId != 0) WatchService::instance().remove(e.watchId);
     if (e.hold != kNoHold) Scheduler::instance().releaseHold(e.hold);
@@ -171,17 +171,19 @@ void stopWatch(WatchEntry& e) {
     e.hold = kNoHold;
 }
 
-// Evaluates `onEffects router cmds subs state`, making the watches match
-// `subs`: a key no subscription names any more is stopped, a new key starts a
-// watch and, if the path could be watched, takes a Subscription hold, and every
-// remaining key gets the taggers of its current subscriptions. Returns a Task
-// that succeeds with `()`.
+/// Evaluates `onEffects router cmds subs state`: makes the watches match `subs`, and returns a Task that succeeds with
+/// `()`. The watches have changed when this returns, before the Task is run.
+///
+/// The watch of a key that no subscription has any more is stopped. A new key gets a watch and, if its path can be
+/// watched, a hold. A key that stays keeps its watch, or its failure to get one, and takes the taggers of its current
+/// subscriptions. `cmds` and `state` are not used. On Windows a list with any `Watch` in it is a fatal error.
 void* onEffectsEval(void* args[]) {
     HPointer router = dec(args[0]);
     HPointer subs = dec(args[2]);
     Elm::StackRootGuard g(&router, &subs);
 
-    // Nothing in this walk allocates, so the resolved objects stay put.
+    // Nothing in this walk allocates on the Elm heap, nor does anything before the taggers are in the registry, so the
+    // words in `wanted` stay current without being roots.
     std::map<WatchKey, std::vector<uint64_t>> wanted;
     for (alloc::ListCursor c(subs); !c.done(); c.next()) {
         void* obj = Allocator::resolveFast(c.current().p);
@@ -214,7 +216,7 @@ void* onEffectsEval(void* args[]) {
                 WatchEntry e;
                 e.watchId = WatchService::instance().add(kv.first.first, kv.first.second);
                 if (e.watchId != 0) {
-                    addDrainSource(&watchDrain, &watchReady);   // idempotent
+                    addDrainSource(&watchDrain, &watchReady);   // only the first call adds it
                     e.hold = Scheduler::instance().acquireHold(
                         HoldKind::Subscription, "FileSystem.watch");
                 }
@@ -227,16 +229,15 @@ void* onEffectsEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(alloc::unit())));
 }
 
-// Evaluates `onSelfMsg router msg state`, returning a Task that succeeds with
-// `state`. The manager sends itself no messages.
+/// Evaluates `onSelfMsg router msg state`: returns a Task that succeeds with `state`. The manager sends itself no
+/// messages.
 void* onSelfMsgEval(void* args[]) {
     return reinterpret_cast<void*>(enc(Scheduler::instance().taskSucceed(dec(args[2]))));
 }
 
 
-// Evaluates `subMap f sub`, returning a `Watch` with the same path and flag
-// whose tagger applies `f` after the old one. A value that is not a `Watch` is
-// returned unchanged.
+/// Evaluates `subMap f sub`: returns a `Watch` with the path and flag of `sub`, whose tagger applies `f` to the message
+/// that the tagger of `sub` gives. A `sub` with any other constructor index is returned unchanged.
 void* subMapEval(void* args[]) {
     HPointer f = dec(args[0]);
     HPointer sub = dec(args[1]);
@@ -246,13 +247,13 @@ void* subMapEval(void* args[]) {
     HPointer composed = alloc::listNil();
     Elm::StackRootGuard g({&f, &sub, &path, &recursive, &old, &composed});
     {
-        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // no allocation in scope
+        Custom* s = static_cast<Custom*>(Allocator::resolveFast(sub));   // stale after the next allocation
         if (s->ctor != CTOR_WATCH) return reinterpret_cast<void*>(enc(sub));
         path = s->values[WATCH_PATH_FIELD].p;
         recursive = s->values[WATCH_RECURSIVE_FIELD].p;
         old = s->values[WATCH_TAGGER_FIELD].p;
     }
-    composed = Elm::Platform::composeTaggers(f, old);  // f (old x), each in its own kind
+    composed = Elm::Platform::composeTaggers(f, old);
     std::vector<Unboxable> fields{alloc::boxed(path), alloc::boxed(recursive), alloc::boxed(composed)};
     return reinterpret_cast<void*>(enc(alloc::custom(CTOR_WATCH, fields, 0)));
 }
@@ -265,8 +266,8 @@ using namespace Eco::System;
 
 namespace {
 
-// Allocates the manager closures and registers them under "FileSystem". The
-// manager has no commands, so its cmdMap is the empty list.
+/// Allocates the manager's closures and registers them under "FileSystem". The module has no commands, so `cmdMap` is
+/// the Empty constant, which stands for no closure.
 void registerFileManager() {
     HPointer initCl = alloc::listNil();
     HPointer effCl = alloc::listNil();
@@ -279,7 +280,7 @@ void registerFileManager() {
     subMapCl = alloc::allocClosure(&subMapEval, 2);
     PlatformRuntime::ManagerInfo info{enc(initCl), enc(effCl), enc(selfCl),
                                       enc(alloc::listNil()), enc(subMapCl)};
-    PlatformRuntime::instance().registerManager("FileSystem", info);   // no allocation after encode
+    PlatformRuntime::instance().registerManager("FileSystem", info);   // no allocation since the words were encoded
 }
 
 } // namespace

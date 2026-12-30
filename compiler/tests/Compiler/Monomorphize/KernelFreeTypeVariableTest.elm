@@ -1,37 +1,34 @@
 module Compiler.Monomorphize.KernelFreeTypeVariableTest exposing (suite)
 
-{-| Tests that a type variable a call instantiates at a `number` in one
-specialization is not made a `number` in the others
-(plans/eco-0.3.0-elm-exp-issue-fixes.md F4).
+{-| Tests that a type variable of a function which one use makes a `number` stays
+free at the function's other uses. If it did not, a use with another type could get a
+specialization with an `Int` parameter, and be passed a value that is not an `Int`.
 
-The fixture is `Test.Html.Internal.Inert`'s event decoding from
-elm-explorations/test, cut down: `taggerFunction : Tagger -> (a -> msg)` is a
-kernel whose `a` nothing but the call site fixes, `eventDecoder` a kernel whose
-result's message type is free, and `taggedEventDecoder` maps each tagger over
-the decoder of the taggers after it. In its one-tagger case the type of the
-`taggerFunction` call's argument is free (erased, MONO\_003, MONO\_021); in the
-case with more taggers the recursive call, at the definition's own type (a
-recursive call in an annotated definition's own body is not instantiated
-afresh, as in stock Elm), makes it `msg`. The program uses `taggedEventDecoder`
-once with a message that is an unresolved number (`expect 42`, `Int` only after
-`Prune`, MONO\_028) and once with a custom type.
+The fixture is the event decoding of `Test.Html.Internal.Inert` in
+elm-explorations/test, cut down.
+`taggerFunction : Tagger -> (a -> msg)` calls a kernel, and nothing but the call site
+fixes its `a`. `eventDecoder` calls a kernel too, and the message type of its result
+is free. `taggedEventDecoder` maps each tagger over the decoder of the taggers after
+it:
 
-So the program needs, for `taggerFunction`, the specs `(erased -> Int)` and
-`(Int -> Int)` from the number use, `(erased -> Msg)` and `(Msg -> Msg)` from
-the other, and for `eventDecoder` `Handler Int`, `Handler Msg` and one with an
-erased message.
+  - with one tagger left, it maps over `eventDecoder`, and nothing fixes the
+    argument type of the tagger function, which is then _erased_, written `_` here;
+  - with more, it maps over its own recursive call. A recursive call in the body of an
+    annotated definition is not instantiated afresh, as in stock Elm, so it has the
+    definition's own type, and the argument type is `msg`.
 
-Before the fix the solver engine gave `taggerFunction` the specs `(Int -> Int)`
-(both cases of the number use) and `(Int -> Msg)`, and `eventDecoder` no erased
-spec: the number use's item instantiated the two callees' schemes, its store
-made their type variables `number`, and `Engine.harvestSuperTableExcept`
-recorded those callee annotation variables as `number` for the whole run, so
-every later read of them as an erased variable gave `number`, closed to `Int`.
-In the program `test/elm-explorations/src/TestHtmlEventMixedMsgTest.elm` the
-custom-message site then received a tagger lambda with an `Int` parameter.
+The program uses `taggedEventDecoder` once with the message `42`, a number that
+becomes an `Int` only at the end of monomorphization, and once with a message of the
+custom type `Msg`.
 
-Each engine is checked, and `EngineDiff`, which runs both and fails unless
-their graphs agree.
+Each test compares the types of the specializations of `taggerFunction` and
+`eventDecoder` with `expected`. The configurations are the solver engine, the
+substitution engine, `EngineDiff`, which runs both and fails when
+`Compiler.Monomorphize.Diff` finds a difference, and the solver engine with lambda-set
+specialization (LSS) off.
+
+The program `test/elm-explorations/src/TestHtmlEventMixedMsgTest.elm` runs the
+library's own code with messages of both kinds.
 
 -}
 
@@ -47,6 +44,8 @@ import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
 
+{-| One test for each configuration that the module docstring lists.
+-}
 suite : Test
 suite =
     Test.describe "a callee's type variable made a number at one call stays erased at another (F4)"
@@ -57,7 +56,8 @@ suite =
         ]
 
 
-{-| The specs each probed global must have, rendered by `render`, sorted.
+{-| The types of the specializations each probed global must have, written by `render`
+and sorted.
 -}
 expected : Dict.Dict String (List String)
 expected =
@@ -128,8 +128,8 @@ expectSpecsWith config =
             Expect.fail "fixture failed to parse"
 
 
-{-| The types of the live specs (those with a node) of each global named in
-`expected`, rendered and sorted, without duplicates.
+{-| Returns the types of the live specializations (those with a node) of each global
+named in `expected`, written by `render` and sorted, without duplicates.
 -}
 liveSpecs : Mono.MonoGraph -> Dict.Dict String (List String)
 liveSpecs (Mono.MonoGraph data) =
@@ -182,7 +182,7 @@ render t =
             renderNested t
 
 
-{-| `render`, with a function type parenthesized.
+{-| Renders a type as `render` does, with a function type parenthesized.
 -}
 renderNested : Mono.MonoType -> String
 renderNested t =
