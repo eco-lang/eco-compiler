@@ -645,6 +645,10 @@ LLVM::LLVMFuncOp EcoRuntime::getOrCreateAllocInlineMarker(OpBuilder &builder) co
     return getOrCreateFunc(builder, "__eco_alloc_inline", funcTy, /*gcLeaf=*/true);
 }
 
+LLVM::LLVMFuncOp EcoRuntime::getOrCreateObjectStackAlloc(OpBuilder &builder) const {
+    return getOrCreateFunc(builder, "__eco_object_stack_alloc", LLVM::LLVMFunctionType::get(HPTR_TY, {I64_TY}), /*gcLeaf=*/true);
+}
+
 LLVM::LLVMFuncOp EcoRuntime::getOrCreateGetTagInlineMarker(OpBuilder &builder) const {
     // Replaced by `expandGetTagMarkers` in EcoBackend.cpp.
     auto funcTy = LLVM::LLVMFunctionType::get(I32_TY, {HPTR_TY});
@@ -1225,6 +1229,7 @@ void EcoRuntime::materializeAllRuntimeDecls(OpBuilder &b) const {
     getOrCreateResolveFwdMarker(b); getOrCreateFollowForward(b);
     getOrCreateGetTagInlineMarker(b);
     getOrCreateAllocInlineMarker(b);
+    if (module.lookupSymbol("__eco_object_stack_save")) getOrCreateObjectStackAlloc(b);   // The pass from `createEcoStackObjectsPass` ran.
     getOrCreateConsHeadI64(b); getOrCreateConsHeadF64(b); getOrCreateConsHeadChar(b);
     getOrCreateListHeadHybrid(b); getOrCreateListTailHybrid(b);
     getOrCreateListHeadInlineMarker(b); getOrCreateListTailInlineMarker(b);

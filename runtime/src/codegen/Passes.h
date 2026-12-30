@@ -203,7 +203,50 @@ bool isPureCafBody(mlir::func::FuncOp f);
 ///
 /// The expansion contains span ops and `eco.call` ops, so the pass must run before the passes from
 /// `createEcoMarkGCLeafCallsPass`, `createEcoGCPreparePass` and `createSpanToLLVMPass`.
-std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass();
+///
+/// `shortFoldr` makes `eco.list.foldr` hold the elements of a list of fewer than four in SSA values, so that it makes no
+/// temporary list for them. The code is longer.
+std::unique_ptr<mlir::Pass> createEcoSpanTemplatePass(bool shortFoldr = false);
+
+// ---------- The memory passes ----------
+//
+// Four passes that make a program allocate less in the heap, for a whole program compiled ahead of time
+// (`EcoPipelineOptions::memory`). With `report`, each prints one line of counts on stderr.
+
+/// Creates a pass that joins a list op, such as `eco.list.map`, with the only consumer of its result, so that the list
+/// between them is never made. It adds functions named `<caller>$fused<n>`.
+///
+/// It must run after the pass from `createEcoListTemplatePass`, and before the ones from `createEcoOwnerTokensPass` and
+/// `createEcoSpanTemplatePass`.
+std::unique_ptr<mlir::Pass> createEcoListFusionPass(bool report = false);
+
+/// Creates a pass that replaces calls of `Array.set`, `Array.push` and `Dict.insert` by calls of the functions in
+/// allocator/OwnerTokens.cpp, which write in place where nothing else refers to what they change. It adds a call of
+/// `eco_token_share` wherever a second reference to such an array or dictionary may arise.
+///
+/// It must run after the pass from `createEcoListTemplatePass` and before the one from `createEcoSpanTemplatePass`, while
+/// the ops with a callback still name their function. No later pass may add a reference to an array or dictionary.
+std::unique_ptr<mlir::Pass> createEcoOwnerTokensPass(bool report = false);
+
+/// Creates a pass that puts `eco_scope_begin` and `eco_scope_end` around calls and loop iterations whose allocations are
+/// all dead at their end, and `eco_scope_constant` in the functions that compute top-level constants. The backend expands
+/// the first two (`expandScopes` in EcoBackend.cpp) into code that frees those allocations (allocator/Scopes.hpp).
+///
+/// It must run after the pass from `createEcoSpanTemplatePass`, so that it sees all loops, and before the one from
+/// `createEcoMarkGCLeafCallsPass`.
+std::unique_ptr<mlir::Pass> createEcoScopesPass(bool report = false);
+
+/// Creates a pass that marks `eco.on_stack` the allocations that may be on the object stack (allocator/ObjectStack.hpp),
+/// and adds markers that save and restore the stack's pointer around their use. It clones functions, as `<name>$stack`,
+/// whose result may be on the stack for only some of their callers. It does nothing in a module without a `main`.
+///
+/// It must run after every pass that adds or moves uses of objects, and before the one from `createEcoGCPreparePass`,
+/// which leaves marked ops out of its allocation groups. `createEcoStackObjectsLowerPass` must follow.
+std::unique_ptr<mlir::Pass> createEcoStackObjectsPass(bool report = false);
+
+/// Creates the pass that expands the markers of the one above. It must run right after the one from
+/// `createEcoToLLVMPass`, which adds a marker for each allocation. It does nothing in a module without markers.
+std::unique_ptr<mlir::Pass> createEcoStackObjectsLowerPass();
 
 /// The name of the private function that holds the expansion of `eco.list.append` for an element kind, without the kind, which
 /// ends it. The program has at most one for each kind.

@@ -57,6 +57,7 @@ namespace {
 /// Not every op that allocates is one: `eco.papCreate`, `eco.papExtend`, `eco.papCreateGroup`, `eco.make.closure` and
 /// `eco.to_heap`, among others, are not. An `eco.box` is, whatever its operand, although a Bool needs no object.
 static bool isMayAllocOp(Operation *op) {
+    if (op->hasAttr("eco.on_stack")) return false;    // It takes no memory of the nursery.
     return isa<eco::AllocateStringOp>(op) ||
            isa<eco::AllocateClosureOp>(op) ||
            isa<eco::ListConstructOp>(op) ||

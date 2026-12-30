@@ -271,7 +271,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagTuple2,
                     static_cast<uint64_t>(mask) & 0xF, layout::Tuple2Size);
-                Value tuple = emitInlineAllocWithHeader(
+                Value tuple = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::Tuple2Size, header);
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::Tuple2FirstOffset, a, elts[0]);
@@ -340,7 +340,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagTuple3,
                     static_cast<uint64_t>(mask) & 0x3F, layout::Tuple3Size);
-                Value tuple = emitInlineAllocWithHeader(
+                Value tuple = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::Tuple3Size, header);
                 emitFreshFieldStore(rewriter, loc, tuple,
                     layout::Tuple3FirstOffset, a, elts[0]);
@@ -416,7 +416,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             if (inlineAllocEnabled() && recByteSize <= 4096) {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagRecord, K, static_cast<uint64_t>(fieldCount));
-                Value objHPtr = emitInlineAllocWithHeader(
+                Value objHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, recByteSize, header);
                 emitInlineAllocMetaWord(rewriter, loc, objHPtr,
                                         static_cast<uint64_t>(mask));
@@ -504,7 +504,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
                     value_enc::TagCustom, K, static_cast<uint64_t>(fieldCount));
                 uint64_t meta = (static_cast<uint64_t>(op.getTag()) & 0xFFFF)
                               | (bitmap << 16);
-                Value objHPtr = emitInlineAllocWithHeader(
+                Value objHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, cusByteSize, header);
                 emitInlineAllocMetaWord(rewriter, loc, objHPtr, meta);
                 for (int64_t i = 0; i < fieldCount; ++i) {
@@ -600,7 +600,7 @@ struct ToHeapOpLowering : public OpConversionPattern<ToHeapOp> {
             if (inlineAllocEnabled()) {
                 uint64_t header = value_enc::composeHeader(
                     value_enc::TagCons, kind, layout::ConsSize);
-                Value consHPtr = emitInlineAllocWithHeader(
+                Value consHPtr = emitObjectAlloc(op,
                     rewriter, loc, runtime, layout::ConsSize, header);
                 emitFreshFieldStore(rewriter, loc, consHPtr,
                     layout::ConsHeadOffset, head, cons.getHead());

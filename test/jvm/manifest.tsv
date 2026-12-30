@@ -148,7 +148,7 @@ eco-elm	ListMapTemplateGlobalHofTaintTest	G1	e2e	run
 eco-elm	ListMapTemplateKindsTest	G1	e2e	run		
 eco-elm	ListMapTemplateNestedTest	G1	e2e	run		
 eco-elm	LocalFunctionPartialSelfTest		e2e	run		
-eco-elm	LocalMutualRecursionUnboundTest		e2e	compile-error		
+eco-elm	LocalMutualRecursionUnboundTest		e2e	run		
 eco-elm	LocalMutualRecursionWrongFunctionTest		e2e	run		
 eco-elm	LocalRecursionFunctionArgumentTest		e2e	run		
 eco-elm	LoopifyLastRoundCaptureTest	G1	e2e	run		
@@ -1141,6 +1141,7 @@ elm	ListEmptyTest	G1	e2e	run
 elm	ListFilterTest	G1	e2e	run		
 elm	ListFoldlTest	G1	e2e	run		
 elm	ListFoldrTest	G1	e2e	run		
+elm	ListFusedCallbackOrderTest		e2e	run		
 elm	ListHeadTailTest	G1	e2e	run		
 elm	ListIndexedMapTest	G1	e2e	run		
 elm	ListLengthTest	G1	e2e	run		
@@ -1175,6 +1176,7 @@ elm	LocalManyCopiesBoxedTest		e2e	run
 elm	LocalManyCopiesCaptureFunctionsTest		e2e	run		
 elm	LocalManyCopiesParameterTest		e2e	run		
 elm	LocalMultiNonTailRecTest	G1	e2e	run		
+elm	LocalMutualRecursionTwoLayoutsTest		e2e	run		
 elm	LocalMutualRecursionTypesTest		e2e	run		
 elm	LocalRecCaptureBoolTest	G1	e2e	run		
 elm	LocalRecCaptureKindsTest	G1	e2e	run		

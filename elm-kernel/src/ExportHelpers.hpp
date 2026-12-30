@@ -30,6 +30,7 @@
 #include "allocator/Heap.hpp"
 #include "allocator/Allocator.hpp"
 #include "allocator/HeapHelpers.hpp"
+#include "allocator/ObjectStack.hpp"
 #include "allocator/PermanentSpace.hpp"
 #include <cstdint>
 
@@ -54,10 +55,10 @@ inline HPointer decode(uint64_t val) {
 ///
 /// Every embedded constant gives null, with or without an index in bits 43-52, so null does not tell True from False.
 ///
-/// For an object in the heap or in `PermanentSpace`, where interned literals are, the result is the object's own
+/// For an object in the heap, on `ObjectStack` or in `PermanentSpace`, where interned literals are, the result is the object's own
 /// address, without the constructor index or view bit that the word may carry. In the heap a forwarding header is
 /// followed, as `Allocator::resolveFast` does. Any other value that is not a constant is returned unchanged if its
-/// low 43 bits lie in neither, so a word into `SnapshotSpace` keeps an index or view bit. `val` must be the word of
+/// low 43 bits lie in none of them, so a word into `SnapshotSpace` keeps an index or view bit. `val` must be the word of
 /// an Elm value, not the address of some other C++ object.
 ///
 /// The result does not root the object. It must not be used after a call that may run a collection, unless the object
@@ -77,12 +78,13 @@ inline void* toPtr(uint64_t val) {
         return Allocator::resolveFast(h);
     }
     // With a constructor index or the view bit set, the whole word lies outside the heap although its low 43 bits are
-    // the object's address. Those bits are used only if they give an address in the heap or in permanent space. This
-    // does not reliably tell a word from the address of a C++ object, which can have some of the same bits set.
+    // the object's address. Those bits are used only if they give an address in the heap, in permanent space or on
+    // the object stack. This does not reliably tell a word from the address of a C++ object, which can have some of the
+    // same bits set.
     if (h.ptr_ind == 0 && (val & WORD_KEEP_MASK) != 0) {
         void* masked = hpToAddr(h);
         if (Allocator::instance().isInHeap(masked)) return Allocator::resolveFast(h);
-        if (PermanentSpace::instance().contains(masked)) return masked;
+        if (PermanentSpace::instance().contains(masked) || ObjectStack::contains(masked)) return masked;
     }
     return raw;
 }

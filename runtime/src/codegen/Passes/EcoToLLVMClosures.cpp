@@ -776,7 +776,7 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
             // `eco_alloc_closure_k` do not count this allocation.
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagClosure, 0, static_cast<uint64_t>(arity + numExt));
-            closureHPtr = emitInlineAllocWithHeader(
+            closureHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, cloByteSize, header);
             // The evaluator is the address of static data, not a heap
             // pointer, so it is stored plainly, with no slot barrier.
@@ -847,6 +847,15 @@ struct PapCreateOpLowering : public OpConversionPattern<PapCreateOp> {
             }
             LLVM::StoreOp::create(rewriter, loc, capturedValue, valuePtr);
         }
+
+        // Every word of an object on the object stack is written, because the
+        // stack's scan recognises new objects by it (ObjectStack.cpp).
+        if (op->hasAttr("eco.on_stack"))
+            for (int64_t i = captured.size(); i < arity; ++i) {
+                auto off = LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(layout::ClosureValuesOffset + i * layout::PtrSize));
+                auto slot = LLVM::GEPOp::create(rewriter, loc, papGepTy, i8Ty, closurePtr, ValueRange{off});
+                LLVM::StoreOp::create(rewriter, loc, LLVM::ConstantOp::create(rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(0)), slot);
+            }
 
         emitClosureExtStores(rewriter, loc, closurePtr, papGepTy, arity, pk.ext);
 

@@ -27,6 +27,7 @@
 #include "HeapHelpers.hpp"
 #include "IntArith.hpp"
 #include "PermanentSpace.hpp"
+#include "Scopes.hpp"
 #include "StringOps.hpp"
 #include "ThreadLocalHeap.hpp"
 #include "TypeInfo.hpp"
@@ -5210,11 +5211,9 @@ extern "C" HPtr eco_string_flat(HPtr s) {
         // An all-ASCII rope flattens to a UTF-8 form, half the bytes of a UTF-16 copy. The rope is read after the
         // allocation.
         const u32 n = static_cast<Header*>(Allocator::resolveFast(hp))->size;
-        StringOps::AsciiOut out;
-        {
-            Elm::StackRootGuard guard(&hp);
-            out = StringOps::allocAsciiOut(n);
-        }
+        // The rope stays rooted to the end: `finishAsciiOut` may collect too, when it makes a view of large Bytes.
+        Elm::StackRootGuard guard(&hp);
+        StringOps::AsciiOut out = StringOps::allocAsciiOut(n);
         u32 written = 0;
         StringOps::forEachSegmentEx(
             Allocator::resolveFast(hp),
@@ -5246,6 +5245,7 @@ extern "C" HPtr eco_string_flat(HPtr s) {
         if (x.stamp < slot->stamp) slot = &x;
     }
     *slot = FlatEntry{hpBits(hp), flat, bytes, ++cache.clock};
+    Elm::scopes::noteKept();
     for (;;) {
         uint64_t others = 0;
         FlatEntry* oldest = nullptr;

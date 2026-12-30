@@ -11,6 +11,8 @@
 // The rest of the file is checks compiled only into validate builds, and the survivor-write census of both modes.
 
 #include "NurserySpace.hpp"
+#include "ObjectStack.hpp"
+#include "Scopes.hpp"
 #include "ValueHash.hpp"
 #include "HeapChildWalk.hpp"
 #include "ListKindCheck.hpp"
@@ -97,6 +99,7 @@ NurserySpace::~NurserySpace() {
 }
 
 void NurserySpace::initializeFromConfig() {
+    scopes::noteNurseryMoved();
     growth_threshold_ = config_->nursery_growth_threshold;
     gc_threshold_     = config_->nursery_gc_threshold;
 
@@ -126,6 +129,7 @@ void NurserySpace::initializeFromConfig() {
     updateBounds();
     refreshCapacityCaches();
     bump_.ptr = fromBase();
+    survivor_end_ = bump_.ptr;
     filler_bytes_ = filler_bytes_to_ = 0;
 #if ENABLE_GC_STATS
     // Test switches read from the environment once per process, and applied to every semi-space nursery:
@@ -380,6 +384,7 @@ void NurserySpace::checkAndGrow() {
 void NurserySpace::minorGC(OldGenSpace &oldgen, const StackMapRoots& stackmap_roots,
                            MinorGCRecord* rec) {
     ++minor_seq_;  // counted in both modes
+    scopes::noteNurseryMoved();
     if (rg_) {
         minorGCRegion(oldgen, stackmap_roots, rec);
         return;
@@ -1120,7 +1125,7 @@ void NurserySpace::evacuate(HPointer &ptr, OldGenSpace &oldgen, std::vector<void
     if (static_cast<char*>(obj) < heap_base ||
         static_cast<char*>(obj) >= heap_base + heap_reserved_) {
 #if ECO_HEAP_VALIDATE
-        if (!PermanentSpace::instance().contains(obj)) {
+        if (!PermanentSpace::instance().contains(obj) && !ObjectStack::contains(obj)) {
             std::fprintf(stderr,
                 "[gc-debug] evacuate: pointer outside heap AND permanent "
                 "space: %p\n", obj);

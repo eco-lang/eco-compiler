@@ -575,7 +575,8 @@ static bool capClosedWorld(const std::string &output) {
 /// Returns the MLIR pipeline options for `output`. For closed-world output they ask
 /// for reachability. Its roots are `main` and `__eco_init_globals` for an
 /// executable, and the `--internalize-keep` names for an object, with `eco_main`
-/// given as `main`, its name in MLIR. For other output they are the defaults.
+/// given as `main`, its name in MLIR. The memory passes are for an executable, or an object
+/// that keeps no more than one: other kept functions have callers that the passes do not see. For other output they are the defaults.
 static eco::EcoPipelineOptions capPipelineOptions(const std::string &output) {
     eco::EcoPipelineOptions o;
     o.capClosedWorld = capClosedWorld(output);
@@ -592,6 +593,10 @@ static eco::EcoPipelineOptions capPipelineOptions(const std::string &output) {
             o.capRoots.push_back(k == "eco_main" ? "main" : k.str());
         }
     }
+    if (llvm::is_contained(o.capRoots, "main") && llvm::all_of(o.capRoots, [](const std::string &root) {
+            return root == "main" || root == "__eco_init_globals";
+        }))
+        o.memory = eco::MemoryPasses::forExecutable();
     return o;
 }
 

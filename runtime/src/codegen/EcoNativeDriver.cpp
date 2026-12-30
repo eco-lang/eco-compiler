@@ -117,8 +117,10 @@ int runPipeline(ModuleOp module, eco::LoweringStats *stats,
     // command-line options, is left false: those options are not registered in every program
     // that links this library.
     eco::EcoPipelineOptions pipeOpts;
-    if (capClosedWorld)
+    if (capClosedWorld) {
         pipeOpts = eco::closedWorldPipelineOptions();
+        pipeOpts.memory = eco::MemoryPasses::forExecutable();
+    }
     if (failed(eco::runEcoToLLVMPipeline(module, pipeOpts, stats)))
         return 1;
     return 0;

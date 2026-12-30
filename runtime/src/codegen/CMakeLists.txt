@@ -199,6 +199,10 @@ set_source_files_properties(
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp
+    Passes/EcoListFusion.cpp
+    Passes/EcoOwnerTokens.cpp
+    Passes/EcoScopes.cpp
+    Passes/EcoStackObjects.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
@@ -245,6 +249,10 @@ add_mlir_library(EcoPasses
     Passes/EcoPAPSimplify.cpp
     Passes/EcoCompareCaseRewrite.cpp
     Passes/EcoUnconsFusion.cpp
+    Passes/EcoListFusion.cpp
+    Passes/EcoOwnerTokens.cpp
+    Passes/EcoScopes.cpp
+    Passes/EcoStackObjects.cpp
     Passes/JoinpointNormalization.cpp
     Passes/EcoControlFlowToSCF.cpp
     Passes/EcoListTemplate.cpp
@@ -356,6 +364,9 @@ add_llvm_executable(ecoc
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
@@ -481,6 +492,9 @@ add_mlir_library(EcoRunner
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp
@@ -607,6 +621,9 @@ add_library(EcoRuntimeStatic STATIC
     ../allocator/OldGenTenure.cpp
     ../allocator/OldGenSpace.cpp
     ../allocator/PermanentSpace.cpp
+    ../allocator/ObjectStack.cpp
+    ../allocator/OwnerTokens.cpp
+    ../allocator/Scopes.cpp
     ../allocator/SnapshotSpace.cpp
     ../allocator/SnapshotStore.cpp
     ../allocator/DirectStore.cpp

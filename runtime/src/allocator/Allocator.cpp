@@ -10,6 +10,7 @@
 #include "PageWork.hpp"
 #include "OldGenSpace.hpp"
 #include "PermanentSpace.hpp"
+#include "ObjectStack.hpp"
 #include "PlatformVirtualMemory.hpp"
 #include "SnapshotSpace.hpp"
 #include "ThreadLocalHeap.hpp"
@@ -1152,9 +1153,10 @@ void* Allocator::resolve(HPointer ptr) {
 void Allocator::wrapCheck(void* obj) {
     assert(obj && "Cannot wrap null pointer - Elm never produces null pointers");
     assert((reinterpret_cast<uintptr_t>(obj) & 7) == 0 && "Pointer must be 8-byte aligned");
-    // The word is the raw address in all three spaces.
-    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj)) &&
-           "Pointer must be within heap, permanent space or snapshot space");
+    // The word is the raw address in all of these.
+    assert((isInHeap(obj) || PermanentSpace::instance().contains(obj) || SnapshotSpace::instance().contains(obj) ||
+            ObjectStack::contains(obj)) &&
+           "Pointer must be within heap, permanent space, snapshot space or the object stack");
     (void)obj;
 }
 

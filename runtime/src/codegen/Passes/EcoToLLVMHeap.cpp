@@ -249,6 +249,15 @@ struct BoxOpLowering : public OpConversionPattern<BoxOp> {
         Type inputType = input.getType();
         Value result;
 
+        if (op->hasAttr("eco.on_stack")) {    // Never a Bool.
+            const uint64_t tag = inputType.isInteger(64) ? value_enc::TagInt : inputType.isF64() ? value_enc::TagFloat : value_enc::TagChar;
+            result = emitObjectAlloc(op, rewriter, loc, runtime, layout::BoxedPrimSize,
+                                     value_enc::composeHeader(tag, 0, layout::BoxedPrimSize));
+            emitFreshFieldStore(rewriter, loc, result, layout::HeaderSize, input, op.getValue().getType());
+            rewriter.replaceOp(op, result);
+            return success();
+        }
+
         if (inputType.isInteger(64)) {
             result = emitAllocWithSafepoint(
                 op, rewriter, runtime,
@@ -430,7 +439,7 @@ struct ListConstructOpLowering : public OpConversionPattern<ListConstructOp> {
         if (inlineAllocEnabled()) {
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagCons, headKind, layout::ConsSize);
-            Value consHPtr = emitInlineAllocWithHeader(
+            Value consHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::ConsSize, header);
             emitFreshFieldStore(rewriter, loc, consHPtr,
                 layout::ConsHeadOffset, headLLVM, op.getHead().getType());
@@ -649,7 +658,7 @@ struct Tuple2ConstructOpLowering : public OpConversionPattern<Tuple2ConstructOp>
                 value_enc::TagTuple2,
                 static_cast<uint64_t>(unboxedMask) & 0xF,
                 layout::Tuple2Size);
-            Value tuple = emitInlineAllocWithHeader(
+            Value tuple = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::Tuple2Size, header);
             emitFreshFieldStore(rewriter, loc, tuple,
                 layout::Tuple2FirstOffset, aLLVM, aOrig);
@@ -737,7 +746,7 @@ struct Tuple3ConstructOpLowering : public OpConversionPattern<Tuple3ConstructOp>
                 value_enc::TagTuple3,
                 static_cast<uint64_t>(unboxedMask) & 0x3F,
                 layout::Tuple3Size);
-            Value tuple = emitInlineAllocWithHeader(
+            Value tuple = emitObjectAlloc(op,
                 rewriter, loc, runtime, layout::Tuple3Size, header);
             emitFreshFieldStore(rewriter, loc, tuple,
                 layout::Tuple3FirstOffset, aLLVM, aOrig);
@@ -937,7 +946,7 @@ struct RecordConstructOpLowering : public OpConversionPattern<RecordConstructOp>
         if (inlineAllocEnabled() && recByteSize <= 4096) {
             uint64_t header = value_enc::composeHeader(
                 value_enc::TagRecord, K, static_cast<uint64_t>(fieldCount));
-            Value objHPtr = emitInlineAllocWithHeader(
+            Value objHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, recByteSize, header);
             emitInlineAllocMetaWord(rewriter, loc, objHPtr,
                                     static_cast<uint64_t>(unboxedBitmap));
@@ -1117,7 +1126,7 @@ struct CustomConstructOpLowering : public OpConversionPattern<CustomConstructOp>
                 LLVM::CallOp::create(rewriter, loc, runtime.getOrCreateCtorCensusCount(rewriter),
                                      ValueRange{idVal, whichVal});
             }
-            Value objHPtr = emitInlineAllocWithHeader(
+            Value objHPtr = emitObjectAlloc(op,
                 rewriter, loc, runtime, cusByteSize, header);
             emitInlineAllocMetaWord(rewriter, loc, objHPtr, meta);
             auto fieldsInl = adaptor.getFields();

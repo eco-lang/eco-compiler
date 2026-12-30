@@ -420,12 +420,37 @@ void instrumentCallCensus(Module &m) {
     }
 }
 
+/// Moves every `gc.relocate` in `m` that the optimizer has sunk back up to its statepoint.
+///
+/// The optimizer runs after RS4GC here, and to it a relocate is a pure call, which InstCombine sinks to its single use.
+/// Instruction selection lowers a relocate, where it stands, to a load of the statepoint's spill slot. A later
+/// statepoint may use the slot for something else, so no statepoint may lie between a relocate and its own. The only
+/// operand that is not a constant is the token, so a relocate can always stand right after its statepoint.
+static void raiseRelocates(Module &m) {
+    for (Function &f : m) {
+        SmallVector<GCRelocateInst *> sunk;
+        for (BasicBlock &b : f) {
+            const Value *last = nullptr;     // The last statepoint in the block so far.
+            for (Instruction &i : b) {
+                if (isa<GCStatepointInst>(i)) {
+                    last = &i;
+                } else if (auto *r = dyn_cast<GCRelocateInst>(&i)) {
+                    const Value *own = r->getArgOperand(0);
+                    if (own != last && isa<CallInst>(own)) sunk.push_back(r);
+                }
+            }
+        }
+        for (GCRelocateInst *r : sunk) r->moveAfter(cast<Instruction>(r->getArgOperand(0)));
+    }
+}
+
 /// Emits `m` as an object file into `dest` using `tm`, adding the call census first when it is
 /// enabled. Every object of the backend is emitted here.
 ///
 /// Returns an error if a function with a statepoint has no frame pointer (see
 /// `checkStatepointFramePointers`) or `tm` cannot emit objects.
 Error emitObjectTo(Module &m, TargetMachine &tm, raw_pwrite_stream &dest) {
+    raiseRelocates(m);
     if (auto err = checkStatepointFramePointers(m))
         return err;
     if (callCensusEnabled())
@@ -1822,6 +1847,65 @@ static void expandInlineAllocs(Module &m,
     if (decisions && gotUnchecked != expectUnchecked)
         report_fatal_error("expandInlineAllocs: CGEN_074 unchecked-marker "
                            "bookkeeping mismatch");
+}
+
+/// Replaces the calls `t = eco_scope_begin()` and `eco_scope_end(t)`, which the pass from `createEcoScopesPass` has put
+/// around a scope, with code. A scope in which the bump pointer does not move costs a few loads and stores of
+/// `eco_scope_state` (allocator/Scopes.hpp). Otherwise `eco_scope_end_slow` decides whether to set it back.
+///
+/// Until here the two are calls that may collect, so no capacity check and no group of allocations spans one. The bump
+/// pointer is kept as an `i64`: a collection must not take it for a reference. This must run before RS4GC, so that the
+/// two are not statepoints.
+static void expandScopes(Module &m, bool allowTls) {
+    Function *bf = m.getFunction("eco_scope_begin"), *ef = m.getFunction("eco_scope_end");
+    if (!bf || !ef) return;
+    LLVMContext &ctx = m.getContext();
+    Type *i64 = Type::getInt64Ty(ctx), *as0 = PointerType::get(ctx, 0);
+    FunctionCallee stateFn = m.getOrInsertFunction("eco_bump_state", FunctionType::get(as0, {}, false));
+    if (auto *bs = dyn_cast<Function>(stateFn.getCallee())) {
+        bs->setDoesNotAccessMemory(); bs->setDoesNotThrow(); bs->setWillReturn(); bs->setSpeculatable();
+        bs->addFnAttr("gc-leaf-function");
+    }
+    GlobalVariable *tls = allowTls && bumpStateInlineEnabled() ? getOrCreateBumpStateTls(m) : nullptr;
+    Constant *state = m.getOrInsertGlobal("eco_scope_state", ArrayType::get(i64, 3)), *stack = m.getOrInsertGlobal("eco_object_stack", ArrayType::get(i64, 3));
+    FunctionCallee slow = m.getOrInsertFunction("eco_scope_end_slow", FunctionType::get(Type::getVoidTy(ctx), {i64, i64, i64, i64}, false));
+    if (auto *f = dyn_cast<Function>(slow.getCallee())) { f->setDoesNotThrow(); f->addFnAttr("gc-leaf-function"); }
+    struct Saved { Value *mark, *inner, *written, *breaks, *stack; };
+    DenseMap<Value *, Saved> saved;
+    auto at = [&](IRBuilder<> &b, unsigned i) { return b.CreateConstInBoundsGEP1_64(i64, state, i); };
+    SmallVector<CallInst *> begins, ends;
+    for (User *u : bf->users()) begins.push_back(cast<CallInst>(u));
+    for (User *u : ef->users()) ends.push_back(cast<CallInst>(u));
+    for (CallInst *c : begins) {
+        // A scope that EcoScopes has moved out of a recursive function stays out of it.
+        if (c->getFunction()->getName().contains("$scope")) c->getFunction()->addFnAttr(Attribute::NoInline);
+        IRBuilder<> b(c);
+        Saved s;
+        s.mark = b.CreateAlignedLoad(i64, emitBumpStateAddr(b, tls, stateFn), Align(8), "scope.mark");
+        s.inner = b.CreateAlignedLoad(i64, at(b, 0), Align(8), "scope.inner");
+        s.written = b.CreateAlignedLoad(i64, at(b, 1), Align(8), "scope.written");
+        s.breaks = b.CreateAlignedLoad(i64, at(b, 2), Align(8), "scope.breaks");
+        s.stack = b.CreateAlignedLoad(i64, stack, Align(8), "scope.stack");
+        b.CreateAlignedStore(s.mark, at(b, 0), Align(8));
+        b.CreateAlignedStore(b.getInt64(~0ull), at(b, 1), Align(8));
+        saved[c] = s;
+    }
+    for (CallInst *c : ends) {
+        auto it = saved.find(c->getArgOperand(0));
+        if (it == saved.end()) report_fatal_error("expandScopes: an end without its begin");
+        const Saved s = it->second;
+        IRBuilder<> b(c);
+        Value *now = b.CreateAlignedLoad(i64, emitBumpStateAddr(b, tls, stateFn), Align(8), "scope.now");
+        Value *w = b.CreateAlignedLoad(i64, at(b, 1), Align(8), "scope.w");
+        b.CreateAlignedStore(s.inner, at(b, 0), Align(8));
+        b.CreateAlignedStore(b.CreateBinaryIntrinsic(Intrinsic::umin, s.written, w), at(b, 1), Align(8));
+        Instruction *then = SplitBlockAndInsertIfThen(b.CreateICmpNE(now, s.mark), c, /*Unreachable=*/false);
+        IRBuilder<>(then).CreateCall(slow, {s.mark, s.breaks, w, s.stack});
+    }
+    for (CallInst *c : ends) c->eraseFromParent();
+    for (CallInst *c : begins) c->eraseFromParent();
+    if (!bf->use_empty() || !ef->use_empty()) report_fatal_error("expandScopes: surviving use");
+    bf->eraseFromParent(); ef->eraseFromParent();
 }
 
 /// Replaces each `__eco_alloc_inline_dyn(size)` marker call in `m` with the checked bump of
@@ -5602,6 +5686,7 @@ Error runEcoBackend(Module &m, const EcoBackendJob &job,
     // call of an allocation.
     expandInlineAllocs(m, &capHoist, /*allowTls=*/allowTls);
     expandInlineAllocsDyn(m, /*allowTls=*/allowTls);
+    expandScopes(m, allowTls);
     stripCapPlan(m);
 
     // Register the argument arrays on the shadow root stack inline. This creates no `addrspace(1)`

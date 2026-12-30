@@ -992,6 +992,9 @@ public:
     /// Creates the expansion of `op`, a list template op, which must not be null. Adds nothing to the IR.
     ListTemplateExpander(Operation *op) : op(op), b(op), loc(op->getLoc()), ctx(op->getContext()) {}
 
+    /// Whether `foldr` treats a list of fewer than four elements apart, without allocating.
+    bool shortFoldr = false;
+
     /// Reads the callback, the captures and the slot kinds of `o`, which must be the op given to the constructor and
     /// have a callback. The templates that call the callback need it.
     template <typename OpT> void setCallback(OpT o) {
@@ -1787,6 +1790,47 @@ public:
     /// newest backing at the front of a temporary list. The second pass goes through the nodes backward and reads the
     /// run of each chunk from its end.
     Value foldr(Value acc0, Value list) {
+        if (!shortFoldr) return foldrLong(b, acc0, list);
+        // Fewer than four elements are held in SSA values, as `build` does it.
+        Type at = acc0.getType();
+        Pos p0 = enter(b, list);
+        Value n = countAhead(b, p0, c64(b, 4));
+        return ifElse(b, slt(b, n, c64(b, 4)), {at},
+            [&](OpBuilder &b2) -> SmallVector<Value> {
+                Pos p = p0;
+                SmallVector<Value, 3> xs, have;
+                for (int j = 0; j < 3; ++j) {
+                    have.push_back(slt(b2, c64(b2, j), n));
+                    SmallVector<Value> r = ifElse(b2, have[j], {},
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            SmallVector<Value> y{elem(b3, p, inKinds[0])};
+                            auto q = advance(b3, p).vals();
+                            y.append(q.begin(), q.end());
+                            return y;
+                        },
+                        [&](OpBuilder &b3) -> SmallVector<Value> {
+                            SmallVector<Value> y{dummyOf(b3, inKinds[0])};
+                            auto q = p.vals();
+                            y.append(q.begin(), q.end());
+                            return y;
+                        });
+                    xs.push_back(r[0]);
+                    p = Pos::of(ValueRange(r).slice(1, 6));
+                }
+                Value acc = acc0;
+                for (int j = 2; j >= 0; --j) {
+                    Value cur = acc;
+                    acc = ifElse(b2, have[j], {at},
+                        [&](OpBuilder &b3) -> SmallVector<Value> { return {call(b3, ValueRange{xs[j], cur}, at)}; },
+                        [&](OpBuilder &) -> SmallVector<Value> { return {cur}; })[0];
+                }
+                return {acc};
+            },
+            [&](OpBuilder &b2) -> SmallVector<Value> { return {foldrLong(b2, acc0, list)}; })[0];
+    }
+
+    /// The general form of `foldr`, for a list of any length.
+    Value foldrLong(OpBuilder &b, Value acc0, Value list) {
         Type at = acc0.getType();
         // Record the nodes.
         SmallVector<Type> condTypes{V(), V(), i64()};
@@ -2100,6 +2144,10 @@ struct EcoSpanTemplatePass
     : public PassWrapper<EcoSpanTemplatePass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(EcoSpanTemplatePass)
 
+    const bool shortFoldr;
+    explicit EcoSpanTemplatePass(bool shortFoldr) : shortFoldr(shortFoldr) {}
+    EcoSpanTemplatePass(const EcoSpanTemplatePass &other) : PassWrapper(other), shortFoldr(other.shortFoldr) {}
+
     StringRef getArgument() const override { return "eco-span-template"; }
     StringRef getDescription() const override {
         return "Expand the JsArray and String callback ops (eco.array.map, eco.string.map, ...) into span loops";
@@ -2231,6 +2279,7 @@ struct EcoSpanTemplatePass
         bool consMaps = !(chunksEnv && chunksEnv[0] == '1');
         for (Operation *op : ops) {
             ListTemplateExpander e(op);
+            e.shortFoldr = shortFoldr;
             e.consOut = consMaps && isa<ListMapOp, ListMap2Op, ListMap3Op, ListMap4Op, ListMap5Op, ListIndexedMapOp,
                                          ListFilterOp, ListFilterMapOp>(op);
             int k = kLCount;
@@ -2336,8 +2385,8 @@ struct EcoSpanTemplatePass
 
 namespace eco {
 
-std::unique_ptr<Pass> createEcoSpanTemplatePass() {
-    return std::make_unique<EcoSpanTemplatePass>();
+std::unique_ptr<Pass> createEcoSpanTemplatePass(bool shortFoldr) {
+    return std::make_unique<EcoSpanTemplatePass>(shortFoldr);
 }
 
 } // namespace eco

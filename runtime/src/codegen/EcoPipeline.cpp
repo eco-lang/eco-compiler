@@ -162,12 +162,19 @@ void buildPartEarlyPipeline(PassManager &pm, const EcoPipelineOptions &opts, boo
     // After the conversion to scf, because it matches scf.while loops, and before EcoMarkGCLeafCalls and EcoGCPrepare,
     // which must see the runtime calls it inserts.
     pm.addPass(eco::createEcoListTemplatePass(listChunks));
+    // While the list and array ops still name their callbacks. Fusion comes first, because it must find no object that is
+    // written in place between a list's maker and its consumer.
+    const MemoryPasses memory = part ? MemoryPasses{} : opts.memory;
+    if (memory.lists)
+        pm.addPass(eco::createEcoListFusionPass(memory.report));
+    if (memory.tokens)
+        pm.addPass(eco::createEcoOwnerTokensPass(memory.report));
     // Measures how well GC freedom could be decided before the span templates expand, so it runs just before them. It
     // looks at the calls of the whole program, so a part is not measured.
     if (!part)
         pm.addPass(eco::createEcoEarlyGcFreeCensusPass());
     // Before EcoMarkGCLeafCalls, EcoGCPrepare and SpanToLLVM, which process the calls and span ops it emits.
-    pm.addPass(eco::createEcoSpanTemplatePass());
+    pm.addPass(eco::createEcoSpanTemplatePass(/*shortFoldr=*/memory.lists));
 }
 
 /// Adds to `pm` the folds of the M4 slot.
@@ -186,8 +193,11 @@ void buildEcoToOptPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     addFoldPasses(pm);
 }
 
-void buildPartLatePipeline(PassManager &pm, PartProducts *part) {
+void buildPartLatePipeline(PassManager &pm, PartProducts *part, const MemoryPasses &memory) {
     addFoldPasses(pm);
+    // After the folds, which can remove the use that keeps an object from the stack.
+    if (memory.stack)
+        pm.addPass(eco::createEcoStackObjectsPass(memory.report));
 
     // Stage 2.5. EcoMarkGCLeafCalls comes after every pass that adds an eco.call of a kernel function, so that it sees
     // those calls too. It marks the ones whose callee is declared eco.gc_leaf, such as the calls to
@@ -201,6 +211,8 @@ void buildPartLatePipeline(PassManager &pm, PartProducts *part) {
     // Stage 3.
     pm.addPass(eco::createSpanToLLVMPass());
     pm.addPass(eco::createEcoToLLVMPass(part));
+    if (memory.stack)
+        pm.addPass(eco::createEcoStackObjectsLowerPass());
     // After EcoToLLVM, which has turned list projections into the marker and runtime calls it looks for,
     // and before EcoTailConversions, because it rewrites scf.while loops.
     pm.addPass(eco::createEcoListCursorPass());
@@ -235,8 +247,31 @@ void buildProgramPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
 
 void buildEcoToLLVMPipeline(PassManager &pm, const EcoPipelineOptions &opts) {
     buildPartEarlyPipeline(pm, opts, /*part=*/false, /*listChunks=*/false);
-    buildPartLatePipeline(pm, nullptr);
+    if (opts.memory.scopes)
+        pm.addPass(eco::createEcoScopesPass(opts.memory.report));
+    buildPartLatePipeline(pm, nullptr, opts.memory);
     buildProgramPipeline(pm, opts);
+}
+
+MemoryPasses MemoryPasses::forExecutable() {
+    MemoryPasses m;
+    const char *report = ::getenv("ECO_MEMORY_REPORT");
+    m.report = report && StringRef(report) == "1";
+    const char *choice = ::getenv("ECO_MEMORY_PASSES");
+    if (!choice) {
+        m.lists = m.tokens = m.stack = m.scopes = true;
+        return m;
+    }
+    SmallVector<StringRef> names;
+    StringRef(choice).split(names, ',', -1, /*KeepEmpty=*/false);
+    for (StringRef name : names) {
+        if (name == "lists") m.lists = true;
+        else if (name == "tokens") m.tokens = true;
+        else if (name == "stack") m.stack = true;
+        else if (name == "scopes") m.scopes = true;
+        else if (name != "0") llvm::errs() << "Warning: ECO_MEMORY_PASSES: unknown pass '" << name << "'\n";
+    }
+    return m;
 }
 
 EcoPipelineOptions closedWorldPipelineOptions() {

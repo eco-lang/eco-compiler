@@ -1,6 +1,8 @@
 #include "ThreadLocalHeap.hpp"
 #include "P1Census.hpp"
 #include "Allocator.hpp"
+#include "ObjectStack.hpp"
+#include "Scopes.hpp"
 #include "StackMap.hpp"
 #include "StackUnwind.hpp"
 #include "StackUnwindCapture.hpp"
@@ -379,7 +381,10 @@ void ThreadLocalHeap::ensureNursery(size_t n) {
     assert(n <= 4096 && (n & 7) == 0 &&
            "ensureNursery: budget out of inline-alloc bounds");
     GC_STATS_ENSURE_SLOW_CALL(stats_);
+    ensureNurseryRoom(n);
+}
 
+void ThreadLocalHeap::ensureNurseryRoom(size_t n) {
     if (nursery_.ensureHeadroom(n)) {
         return;
     }
@@ -492,6 +497,7 @@ void* ThreadLocalHeap::allocateYoungLarge(size_t size, Tag tag) {
         obj = old_gen_.allocateYoungLarge(size, tag, nursery_.minor_color_);
     }
     if (!obj) heapExhausted("a large object (YLOS)", size);
+    scopes::noteOutsideObject();
     noteDirectAlloc(size);
     return obj;
 }
@@ -1168,7 +1174,8 @@ void ThreadLocalHeap::forEachMajorRoot(RootSet& root_set, F&& f) {
         }
     }
     for (HPointer* slot : root_set.getSingleRoots()) f(*slot, 1);
-    // A scanner reports 64-bit words of storage outside the heap.
+    // A scanner reports 64-bit words of storage outside the heap. The object stack's must leave none out here.
+    const ObjectStack::ScanAll scan_all;
     for (auto& scanner : root_set.getExternalRootScanners()) {
         scanner([&f](uint64_t& ref) {
             HPointer hp;

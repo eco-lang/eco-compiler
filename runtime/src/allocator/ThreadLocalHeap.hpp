@@ -326,6 +326,9 @@ public:
     /// `tryAllocByteBufferNoCollect` can do too.
     void ensureNursery(size_t n);
 
+    /// Does what `ensureNursery` does, without its bound on `n`, for runtime code that makes several objects at once.
+    void ensureNurseryRoom(size_t n);
+
     /// Allocates `total` contiguous bytes in the nursery after a minor collection, for a group of objects such as
     /// closures that refer to each other. Always collects. The caller must divide the bytes into objects that fill
     /// them, and write every header, before anything can collect. None of the objects may be larger than

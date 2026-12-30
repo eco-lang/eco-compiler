@@ -66,11 +66,28 @@ void registerRequiredDialects(mlir::DialectRegistry &registry);
 /// Loads into `context` the dialects used by the lowering and its input: eco, func, cf, arith, scf and llvm.
 void loadRequiredDialects(mlir::MLIRContext &context);
 
+/// Which of the memory passes to add (see `Passes.h`), and whether they report what they did.
+///
+/// They look at a whole program and need its `main` in the module. So they are for the ahead-of-time lowering of an
+/// executable, and are off by default, also in `closedWorldPipelineOptions`. A part of a program never gets them.
+struct MemoryPasses {
+    bool lists = false;    ///< `EcoListFusion`, and the short form of `eco.list.foldr`.
+    bool tokens = false;   ///< `EcoOwnerTokens`.
+    bool stack = false;    ///< `EcoStackObjects` and its lowering.
+    bool scopes = false;   ///< `EcoScopes`.
+    bool report = false;
+
+    /// Returns the choice for an executable: all four, unless the environment variable `ECO_MEMORY_PASSES` is set. It is
+    /// then `0` for none, or a comma-separated list of the members' names. An unknown name is ignored, with a warning on
+    /// stderr. `report` is whether `ECO_MEMORY_REPORT` is `1`.
+    static MemoryPasses forExecutable();
+};
+
 /// The settings of a lowering, passed to the pipeline builders.
 ///
 /// The defaults describe open-world output, such as a shared library, whose symbols may be used from outside. For an
 /// executable or a JIT program, start from `closedWorldPipelineOptions`. `buildEcoToEcoPipeline` and
-/// `buildEcoToOptPipeline` read only `typeDescsTable`.
+/// `buildEcoToOptPipeline` read only `typeDescsTable` and `memory`.
 struct EcoPipelineOptions {
     /// Whether the output is closed-world: an executable, a JIT program, or an object whose users refer only to
     /// `capRoots`. The capacity-hoisting plan (see `createEcoCapHoistPlanPass`) records the value. It must equal
@@ -96,6 +113,9 @@ struct EcoPipelineOptions {
     /// Returns whether the environment variable `ECO_TYPE_DESCS` selects the table form: true for `table`, and false
     /// for `native`, an empty value or no value. Any other value gives false, with a warning on stderr the first time.
     static bool typeDescsTableDefault();
+
+    /// The memory passes to add. `buildEcoToOptPipeline` adds only those of `lists` and `tokens`.
+    MemoryPasses memory;
 
     /// Where the passes over the whole program keep what they read of its functions, for each other and for the caller.
     /// If null, they share it only among themselves. A caller's object must not have been made, or be of the module as it is
@@ -123,7 +143,8 @@ void buildEcoToEcoPipeline(mlir::PassManager &pm,
 
 /// Adds to `pm` what `buildEcoToEcoPipeline` adds, then Stage 2 and the M4 slot, stopping just before GC preparation.
 ///
-/// Stage 2 is `JoinpointNormalization`, `EcoControlFlowToSCF`, `EcoListTemplate`, `EcoEarlyGcFreeCensus` (a measurement
+/// Stage 2 is `JoinpointNormalization`, `EcoControlFlowToSCF`, `EcoListTemplate`, `EcoListFusion` and
+/// `EcoOwnerTokens` as `opts.memory` says, `EcoEarlyGcFreeCensus` (a measurement
 /// that does nothing unless `ECO_GCFREE_CENSUS` asks for it) and `EcoSpanTemplate`.
 ///
 /// The M4 slot is `EcoFoldProject`, unless the environment variable `ECO_MLIR_FOLD` is exactly `0`, and then MLIR's CSE
@@ -136,6 +157,9 @@ void buildEcoToOptPipeline(mlir::PassManager &pm,
 
 /// Adds to `pm` the full lowering from Eco to the LLVM dialect: what `buildEcoToOptPipeline` adds, then Stage 2.5 and
 /// Stage 3.
+///
+/// As `opts.memory` says, `EcoScopes` runs before the M4 slot, `EcoStackObjects` after it, and `EcoStackObjectsLower`
+/// right after `EcoToLLVM`.
 ///
 /// Stage 2.5 is `EcoMarkGCLeafCalls`, `EcoGCPrepare` (which strips `eco.cse_safe`) and, only in
 /// `ECO_LOWERING_VALIDATION` builds, `EcoGCLivenessAudit`.
@@ -165,8 +189,9 @@ struct PartProducts;
 void buildPartEarlyPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts, bool part, bool listChunks);
 
 /// Adds the second stretch: the M4 slot, Stage 2.5, and Stage 3 up to and including `EcoTailConversions`. `part` goes to
-/// `EcoToLLVM` and must outlive `pm`. It is null for a whole program.
-void buildPartLatePipeline(mlir::PassManager &pm, PartProducts *part);
+/// `EcoToLLVM` and must outlive `pm`. It is null for a whole program. `memory` says whether to add `EcoStackObjects`; for a
+/// part it must not.
+void buildPartLatePipeline(mlir::PassManager &pm, PartProducts *part, const MemoryPasses &memory = {});
 
 /// Adds the third stretch: `EcoReachability`, `EcoCapHoistPlan`, `EcoGcFreePropagation` and the census report.
 void buildProgramPipeline(mlir::PassManager &pm, const EcoPipelineOptions &opts);

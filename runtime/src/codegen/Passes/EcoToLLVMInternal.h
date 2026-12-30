@@ -1110,6 +1110,8 @@ struct EcoRuntime {
     /// backend replaces with an inline nursery allocation, whose code may collect;
     /// see `emitInlineAllocWithHeader`.
     mlir::LLVM::LLVMFuncOp getOrCreateAllocInlineMarker(mlir::OpBuilder &builder) const;
+    /// Declares the marker `__eco_object_stack_alloc(bytes)`, gc-leaf. See `emitObjectAlloc`.
+    mlir::LLVM::LLVMFuncOp getOrCreateObjectStackAlloc(mlir::OpBuilder &builder) const;
     /// Declares `eco_cons_head_i64`, gc-leaf.
     mlir::LLVM::LLVMFuncOp getOrCreateConsHeadI64(mlir::OpBuilder &builder) const;
     /// Declares `eco_cons_head_f64`, gc-leaf.
@@ -1555,6 +1557,21 @@ inline mlir::Value emitInlineAllocWithHeader(mlir::OpBuilder &b,
     // The object's address is the address of its header.
     mlir::LLVM::StoreOp::create(b, loc, headerConst, obj, /*alignment=*/8);
 
+    return obj;
+}
+
+/// Does what `emitInlineAllocWithHeader` does, except that an object whose op
+/// carries `eco.on_stack` is allocated on the object stack. That never collects.
+/// The pass from `createEcoStackObjectsLowerPass` replaces the marker it emits.
+inline mlir::Value emitObjectAlloc(mlir::Operation *op, mlir::OpBuilder &b, mlir::Location loc,
+                                   const EcoRuntime &runtime, uint64_t byteSize, uint64_t headerWord) {
+    if (!op->hasAttr("eco.on_stack"))
+        return emitInlineAllocWithHeader(b, loc, runtime, byteSize, headerWord);
+    auto i64Ty = mlir::IntegerType::get(b.getContext(), 64);
+    auto size = mlir::LLVM::ConstantOp::create(b, loc, i64Ty, static_cast<int64_t>(byteSize));
+    mlir::Value obj = mlir::LLVM::CallOp::create(b, loc, runtime.getOrCreateObjectStackAlloc(b), mlir::ValueRange{size}).getResult();
+    auto header = mlir::LLVM::ConstantOp::create(b, loc, i64Ty, static_cast<int64_t>(headerWord));
+    mlir::LLVM::StoreOp::create(b, loc, header, obj, /*alignment=*/8);
     return obj;
 }
 

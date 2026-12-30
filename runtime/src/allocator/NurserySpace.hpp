@@ -123,6 +123,10 @@ public:
     /// with each allocation and collection. It works in both modes.
     NurseryBump* bumpState() { return &bump_; }
 
+    /// Returns the lowest address at which an object has been allocated since the last minor collection. Every object
+    /// from there to the bump pointer has survived no collection, and no other object of the nursery has.
+    char* freshBase() const { return survivor_end_; }
+
     /// Allocates `size` bytes, rounded up to a multiple of 8, and returns their address, or null if they do not fit
     /// below the limit.
     ///

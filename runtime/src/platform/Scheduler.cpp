@@ -4,6 +4,8 @@
 #include "allocator/Allocator.hpp"
 #include "allocator/HeapHelpers.hpp"
 #include "allocator/RuntimeExports.h"
+#include "allocator/Scopes.hpp"
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -668,6 +670,7 @@ ReleasedRing g_releasedHolds;
 }
 
 void Scheduler::drain() {
+    assert(!Elm::scopes::anyOpen() && "a scope around code with effects");
     syncHeapGeneration();
     working_ = true;
     ++drainDepth_;
