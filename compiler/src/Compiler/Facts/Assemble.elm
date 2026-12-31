@@ -9,6 +9,7 @@ specialization its stable hash. `partOf` then makes one part, `readersOf` the fi
 -}
 
 import Array exposing (Array)
+import Bytes exposing (Bytes)
 import Compiler.Core.StableHash as StableHash
 import Compiler.Facts.Gather exposing (Gathered, Mentions, UnitFacts)
 import Compiler.Facts.Hashes as Hashes
@@ -389,15 +390,9 @@ labels env =
 {-| The tables of a file while it is made. The maps go from what the build has to the position in the file, and the lists are in
 reverse.
 
-A file that takes rows over from a file of the last build beside those of this build (`indexMerged`) has `valueAt`: every row that it has by what the row
-says, with the positions of this file in it, so that a row that comes from both is in the file once. `oldRowAt` goes from the position of a row in the
-file of the last build to its position here. The table of a build has each row once (`SpecCodec`), so a file that is made from it alone needs neither.
-
 -}
 type alias Table =
     { rowAt : Dict Int Int
-    , oldRowAt : Dict Int Int
-    , valueAt : Maybe (Dict ( Int, List Int, ( List Int, List Int ) ) Int)
     , rows : List Row
     , rowCount : Int
     , stringAt : Dict String Int
@@ -414,8 +409,6 @@ type alias Table =
 startTable : List Mono.SpecId -> Table
 startTable specs =
     { rowAt = Dict.empty
-    , oldRowAt = Dict.empty
-    , valueAt = Nothing
     , rows = []
     , rowCount = 0
     , stringAt = Dict.empty
@@ -478,96 +471,11 @@ useRow env i table =
                     ( 0, table )
 
 
-{-| Returns the position of a row that is given with the positions of this file in it, after adding it if the file has not got it.
+{-| Returns the position of a new row that is given with the positions of this file in it.
 -}
 addRow : Int -> List Int -> List Int -> List Int -> Table -> ( Int, Table )
 addRow tag nums ss kids table =
-    case table.valueAt of
-        Nothing ->
-            ( table.rowCount, { table | rows = Row tag nums ss kids :: table.rows, rowCount = table.rowCount + 1 } )
-
-        Just valueAt ->
-            case Dict.get ( tag, nums, ( ss, kids ) ) valueAt of
-                Just j ->
-                    ( j, table )
-
-                Nothing ->
-                    ( table.rowCount
-                    , { table | valueAt = Just (Dict.insert ( tag, nums, ( ss, kids ) ) table.rowCount valueAt), rows = Row tag nums ss kids :: table.rows, rowCount = table.rowCount + 1 }
-                    )
-
-
-{-| The tables of a file of the last build, for the rows that are taken over from it: its rows, its strings, and for each of its names the specialization
-of this build.
--}
-type alias Old =
-    { rows : Array Row
-    , strings : Array String
-    , specs : Array (Maybe Mono.SpecId)
-    }
-
-
-{-| Does for a row of a file of the last build what `useRow` does for one of the build's table, in the same order: the rows it is made of, its strings,
-and then the row.
--}
-useOldRow : Old -> Int -> Table -> ( Int, Table )
-useOldRow old i table =
-    case Dict.get i table.oldRowAt of
-        Just j ->
-            ( j, table )
-
-        Nothing ->
-            case Array.get i old.rows of
-                Just (Row tag nums ss kids) ->
-                    let
-                        ( kids1, t1 ) =
-                            useAll (useOldRow old) kids table
-
-                        ( ss1, t2 ) =
-                            useAll (useOldString old) ss t1
-
-                        ( j, t3 ) =
-                            addRow tag nums ss1 kids1 t2
-                    in
-                    ( j, { t3 | oldRowAt = Dict.insert i j t3.oldRowAt } )
-
-                Nothing ->
-                    ( 0, table )
-
-
-useOldString : Old -> Int -> Table -> ( Int, Table )
-useOldString old i =
-    useString (Maybe.withDefault "" (Array.get i old.strings))
-
-
-useOldSpecs : Old -> List Int -> Table -> ( List Int, Table )
-useOldSpecs old positions =
-    useAll useSpec (List.filterMap (\i -> Array.get i old.specs |> Maybe.andThen identity) positions)
-
-
-{-| Does for a row of facts of a file of the last build what `useItem` does for one that this build made, in the same order.
--}
-useOldItem : Old -> Maybe Stored -> Table -> ( Maybe Stored, Table )
-useOldItem old maybeStored t0 =
-    case maybeStored of
-        Nothing ->
-            ( Nothing, t0 )
-
-        Just stored ->
-            let
-                ( rows, t1 ) =
-                    useAll (useOldRow old) stored.rows t0
-
-                ( strings, t2 ) =
-                    useAll (useOldString old) stored.strings t1
-
-                ( specs, t3 ) =
-                    useOldSpecs old stored.specs t2
-
-                ( lambdas, t4 ) =
-                    useAll (useOldString old) stored.lambdas t3
-            in
-            ( Just { rows = rows, strings = strings, specs = specs, lambdas = lambdas, vars = stored.vars, blob = stored.blob }, t4 )
+    ( table.rowCount, { table | rows = Row tag nums ss kids :: table.rows, rowCount = table.rowCount + 1 } )
 
 
 {-| Returns what the member of a lambda set stands for in words, or an empty text for a lambda.
@@ -1358,143 +1266,151 @@ indexOf env files readers made =
     indexWith env files readers Nothing (Dict.toList env.members) made
 
 
-{-| Makes an index that has only these parts, for a build that has made a part of the program. Each part comes with the hash that names its file, the key of its unit and the labels
-of the parts that it reads. What the index says of the whole program is what this build knows of it.
+{-| Makes an index that has only these parts, for a build that has made a part of the program, and returns with it the rows of each of them as the index
+has them in bytes. Each part comes with the hash that names its file, the key of its unit and the labels of the parts that it reads. What the index says of
+the whole program is what this build knows of it.
 -}
-pieceOf : Env -> StateFiles -> List ( Units.UnitId, { a | file : String, unit : String, asks : List String } ) -> Index
+pieceOf : Env -> StateFiles -> List ( Units.UnitId, { a | file : String, unit : String, asks : List String } ) -> ( Index, List Parts.Segment )
 pieceOf env files made =
-    indexWith env
-        files
-        ""
-        Nothing
-        (List.map (\( unit, _ ) -> ( unit, Maybe.withDefault [] (Dict.get unit env.members) )) made)
-        (List.map Tuple.second made)
+    let
+        units : List ( Units.UnitId, List ( String, Mono.SpecId ) )
+        units =
+            List.map (\( unit, _ ) -> ( unit, Maybe.withDefault [] (Dict.get unit env.members) )) made
+
+        segments : List Parts.Segment
+        segments =
+            List.map (\( _, own ) -> segmentOf env own) units
+    in
+    ( headWith env files "" Dict.empty units (List.map Tuple.second made) (List.map Parts.encodeSegment segments), segments )
 
 
-{-| What a build that has made a part of the program takes over from the index of the last build: that index, for each of its names the specialization of
-this build (`specs`, in the order of `index.names`), and the labels of the parts that are not taken over, because the build made them again or because the
-program has them no more (`joined`).
+{-| What a build that has made a part of the program takes over from the index of the last build: that index, and the labels of the parts that are not
+taken over, because the build made them again or because the program has them no more (`joined`).
 -}
 type alias Kept =
     { index : Index
-    , specs : List (Maybe Mono.SpecId)
     , joined : Set String
     }
 
 
 {-| Makes the index of the whole program in a build that has made a part of it. `made` are the parts that the build made, each with the hash that names its
 file, the key of its unit and the labels of the parts that it reads. Every other part of the index of the last build is taken over (`Kept`): its row, with
-the sections of the state file as they are now, and the rows of its specializations as they were, with the positions of this index in them. Nothing of them
-is made again. What the index says of the whole program is what this build knows of it, as in `pieceOf`.
+the sections of the state file as they are now, and the rows of its specializations as the bytes that they were. Nothing of them is made again or read.
+What the index says of the whole program is what this build knows of it, as in `pieceOf`.
 
-The index is the one that a build of the whole program writes, byte for byte: the parts are in the order of their units, and every string, row and name
-gets its position when it is first used in that order, which is how `indexOf` gives them out. The result is `Err` when a specialization of a part that is
-taken over is one that this build does not know.
+The index is the one that a build of the whole program writes, byte for byte: the parts are in the order of their units, and the rows of a part say
+nothing of another part but names (`Parts.Segment`), so they are the same bytes in every index of a program in which the part is the same.
+
+The result is `Err` when a part that is taken over reads a part that the program has no more, or names a specialization that it has no more. Only the
+parts that were made again can have lost one. So the names of the others are read only when one of these is gone.
 
 -}
 indexMerged : Env -> StateFiles -> String -> Kept -> List ( Units.UnitId, { a | file : String, unit : String, asks : List String } ) -> Result String Index
 indexMerged env files readers kept made =
     let
-        oldSpecs : Array (Maybe Mono.SpecId)
-        oldSpecs =
-            Array.fromList kept.specs
-
         oldLabels : Array String
         oldLabels =
             Array.fromList (List.map .label kept.index.parts)
 
-        oldRows : Array Parts.SpecRow
-        oldRows =
-            Array.fromList kept.index.specs
+        old : List ( Parts.PartRow, Bytes )
+        old =
+            List.map2 Tuple.pair kept.index.parts kept.index.rows
 
-        oldNames : Array Name
-        oldNames =
-            Array.fromList kept.index.names
-
-        known : Int -> Bool
-        known i =
-            (Array.get i oldSpecs |> Maybe.andThen identity) /= Nothing
-
-        -- Whether this build knows every specialization that the row names.
-        resolves : Parts.SpecRow -> Bool
-        resolves row =
-            List.all known row.refs
-                && List.all known row.needs
-                && List.all known row.edges
-                && List.all (\item -> List.all known (Maybe.withDefault [] (Maybe.map .specs item))) [ row.adds, row.graph, row.chain, row.madeAs ]
-
-        -- The parts that are taken over, each with its specializations and their rows, and whether this build knows all of them.
-        taken : List ( Units.UnitId, ( List ( Mono.SpecId, ( Name, Parts.SpecRow ) ), { file : String, unit : String, asks : List String } ) )
+        taken : List ( Units.UnitId, ( Bytes, Parts.PartRow ) )
         taken =
-            List.foldl
-                (\part ( from, acc ) ->
-                    ( from + part.specs
-                    , if Set.member part.label kept.joined then
-                        acc
+            List.filterMap
+                (\( part, rows ) ->
+                    if Set.member part.label kept.joined then
+                        Nothing
 
-                      else
-                        ( Units.unitOfLabel part.label
-                        , ( List.filterMap
-                                (\i -> Maybe.map3 (\specId name row -> ( specId, ( name, row ) )) (Array.get i oldSpecs |> Maybe.andThen identity) (Array.get i oldNames) (Array.get i oldRows))
-                                (List.range from (from + part.specs - 1))
-                          , { file = part.file, unit = part.unit, asks = List.filterMap (\i -> Array.get i oldLabels) part.asks }
-                          )
-                        )
-                            :: acc
-                    )
+                    else
+                        Just ( Units.unitOfLabel part.label, ( rows, part ) )
                 )
-                ( 0, [] )
-                kept.index.parts
-                |> Tuple.second
+                old
 
-        -- This build knows every specialization of the parts that are taken over, and every one that their rows name, and every part that they read.
-        whole : Bool
-        whole =
-            List.map2
-                (\( _, ( specs, part ) ) row -> List.length specs == row.specs && List.length part.asks == List.length row.asks && List.all (\( _, ( _, spec ) ) -> resolves spec) specs)
-                (List.reverse taken)
-                (List.filter (\part -> not (Set.member part.label kept.joined)) kept.index.parts)
-                |> List.all identity
-
-        own : List ( Units.UnitId, ( List ( String, Mono.SpecId ), { file : String, unit : String, asks : List String } ) )
+        own : List ( Units.UnitId, List ( String, Mono.SpecId ) )
         own =
-            List.map (\( unit, part ) -> ( unit, ( Maybe.withDefault [] (Dict.get unit env.members), { file = part.file, unit = part.unit, asks = part.asks } ) )) made
+            List.map (\( unit, _ ) -> ( unit, Maybe.withDefault [] (Dict.get unit env.members) )) made
+
+        labelsNow : Set String
+        labelsNow =
+            Set.fromList (List.map (Tuple.first >> Units.unitLabel) (own ++ List.map (Tuple.mapSecond (\_ -> [])) taken))
+
+        readBy : Parts.PartRow -> List String
+        readBy part =
+            List.filterMap (\i -> Array.get i oldLabels) part.asks
+
+        -- Every part that a part which is taken over reads is still there.
+        reads : Bool
+        reads =
+            List.all (\( _, ( _, part ) ) -> List.length (readBy part) == List.length part.asks && List.all (\label -> Set.member label labelsNow) (readBy part)) taken
+
+        namesNow : Set Name
+        namesNow =
+            List.foldl (\( _, specs ) acc -> List.foldl (\( _, specId ) -> Set.insert (Tuple.second (nameAt env.names specId))) acc specs) Set.empty own
+
+        -- The names of the parts that are not taken over which the program has no more, or `Nothing` when the rows of one cannot be read.
+        gone : Maybe (Set Name)
+        gone =
+            List.foldl
+                (\( part, rows ) acc ->
+                    if Set.member part.label kept.joined then
+                        Maybe.map2
+                            (\names found -> List.foldl Set.insert found (List.filter (\name -> not (Set.member name namesNow)) names))
+                            (Parts.sectionsOf rows |> Maybe.andThen Parts.ownNamesIn)
+                            acc
+
+                    else
+                        acc
+                )
+                (Just Set.empty)
+                old
+
+        -- Whether the rows of a part that is taken over name one of these.
+        dangles : Set Name -> Bool
+        dangles names =
+            List.any
+                (\( _, ( rows, _ ) ) ->
+                    case Parts.sectionsOf rows |> Maybe.andThen Parts.otherNamesIn of
+                        Just others ->
+                            List.any (\name -> Set.member name names) others
+
+                        Nothing ->
+                            True
+                )
+                taken
 
         all : List ( Units.UnitId, ( List ( String, Mono.SpecId ), { file : String, unit : String, asks : List String } ) )
         all =
-            List.sortBy Tuple.first (own ++ List.map (Tuple.mapSecond (Tuple.mapFirst (List.map (\( specId, _ ) -> ( "", specId ))))) taken)
+            List.sortBy Tuple.first
+                (List.map2 (\( unit, specs ) ( _, part ) -> ( unit, ( specs, { file = part.file, unit = part.unit, asks = part.asks } ) )) own made
+                    ++ List.map (\( unit, ( _, part ) ) -> ( unit, ( [], { file = part.file, unit = part.unit, asks = readBy part } ) )) taken
+                )
     in
-    if not whole then
+    if not reads then
         Err "kept-unknown"
 
     else if List.length all /= Set.size (Set.fromList (List.map Tuple.first all)) then
         Err "kept-twice"
 
     else
-        let
-            index : Index
-            index =
-                indexWith env
-                    files
-                    readers
-                    (Just
-                        { rows = Dict.fromList (List.concatMap (Tuple.second >> Tuple.first) taken)
-                        , sections =
-                            List.filter (\part -> not (Set.member part.label kept.joined)) kept.index.parts
-                                |> List.map (\part -> ( part.label, List.map Tuple.first part.sections ))
-                                |> Dict.fromList
-                        , old = { rows = Array.fromList kept.index.rows, strings = Array.fromList kept.index.strings, specs = oldSpecs }
-                        }
-                    )
-                    (List.map (Tuple.mapSecond Tuple.first) all)
-                    (List.map (Tuple.second >> Tuple.second) all)
-        in
-        -- A row that is taken over and names a specialization of no part would give the index a name too many.
-        if List.length index.names /= List.sum (List.map .specs index.parts) then
-            Err "kept-dangling"
+        case gone of
+            Nothing ->
+                Err "kept-unknown"
 
-        else
-            Ok index
+            Just names ->
+                if not (Set.isEmpty names) && dangles names then
+                    Err "kept-dangling"
+
+                else
+                    Ok
+                        (indexWith env
+                            files
+                            readers
+                            (Just (Dict.fromList (List.map (\( _, ( rows, part ) ) -> ( part.label, ( rows, part ) )) taken)))
+                            (List.map (Tuple.mapSecond Tuple.first) all)
+                            (List.map (Tuple.second >> Tuple.second) all)
+                        )
 
 
 {-| What an index says of the whole program and not of one part: the number of units of each module, the blocked members, the hash of the open declared
@@ -1519,11 +1435,7 @@ tablesOf index =
     let
         digests : { strings : Array Name, rows : Array Name }
         digests =
-            Hashes.tableOf index.strings index.rows
-
-        names : Array Name
-        names =
-            Array.fromList index.names
+            Hashes.tableOf index.forms.strings index.forms.rows
 
         formed : List ( Int, String ) -> List ( Name, String )
         formed =
@@ -1532,10 +1444,10 @@ tablesOf index =
     { buckets = index.buckets
     , blocked = index.blocked
     , homeTypes = index.homeTypes
-    , roots = List.map (Hashes.digestIn names) index.roots
-    , erased = List.map (Hashes.digestIn digests.rows) index.erased
-    , nullable = formed index.nullable
-    , tagged = formed index.tagged
+    , roots = index.roots
+    , erased = List.map (Hashes.digestIn digests.rows) index.forms.erased
+    , nullable = formed index.forms.nullable
+    , tagged = formed index.forms.tagged
     }
 
 
@@ -1564,87 +1476,155 @@ differs what a b =
         Just what
 
 
+{-| Makes an index of these parts, in this order. The rows of a part that is in `kept`, by its label, are the bytes that are there, and its sections of the
+state file are those that its row there names; the rows of every other part are made from what this build collected.
+-}
 indexWith :
     Env
     -> StateFiles
     -> String
-    -> Maybe { rows : Dict Mono.SpecId ( Name, Parts.SpecRow ), sections : Dict String (List String), old : Old }
+    -> Maybe (Dict String ( Bytes, Parts.PartRow ))
     -> List ( Units.UnitId, List ( String, Mono.SpecId ) )
     -> List { a | file : String, unit : String, asks : List String }
     -> Index
 indexWith env files readers kept units made =
     let
+        taken : Dict String ( Bytes, Parts.PartRow )
+        taken =
+            Maybe.withDefault Dict.empty kept
+    in
+    headWith env
+        files
+        readers
+        (Dict.map (\_ ( _, part ) -> part) taken)
+        units
+        made
+        (List.map
+            (\( unit, own ) ->
+                case Dict.get (Units.unitLabel unit) taken of
+                    Just ( rows, _ ) ->
+                        rows
+
+                    Nothing ->
+                        Parts.encodeSegment (segmentOf env own)
+            )
+            units
+        )
+
+
+{-| Makes an index of these parts, in this order, given the rows of each as bytes. A part that is in `kept`, by its label, has the sections of the state
+file and the number of specializations that its row there has.
+-}
+headWith :
+    Env
+    -> StateFiles
+    -> String
+    -> Dict String Parts.PartRow
+    -> List ( Units.UnitId, List ( String, Mono.SpecId ) )
+    -> List { a | file : String, unit : String, asks : List String }
+    -> List Bytes
+    -> Index
+headWith env files readers kept units made rows =
+    let
         gathered : Gathered
         gathered =
             env.gathered
-
-        -- The row of a specialization that is taken over from the index of the last build, with the positions of this index.
-        keptStep : Old -> Parts.SpecRow -> ( List Parts.SpecRow, Table ) -> ( List Parts.SpecRow, Table )
-        keptStep old row ( acc, t0 ) =
-            let
-                ( homeAt, t1 ) =
-                    useOldString old row.home t0
-
-                ( globalAt, t2 ) =
-                    useOldString old row.name t1
-
-                ( adds, t3 ) =
-                    useOldItem old row.adds t2
-
-                ( graph, t4 ) =
-                    useOldItem old row.graph t3
-
-                ( chain, t5 ) =
-                    useOldItem old row.chain t4
-
-                ( madeAs, t5a ) =
-                    useOldItem old row.madeAs t5
-
-                ( refs, t6 ) =
-                    useOldSpecs old row.refs t5a
-
-                ( needs, t7 ) =
-                    useOldSpecs old row.needs t6
-
-                ( edges, t8 ) =
-                    useOldSpecs old row.edges t7
-            in
-            ( { row | home = homeAt, name = globalAt, adds = adds, graph = graph, chain = chain, madeAs = madeAs, refs = refs, needs = needs, edges = Set.toList (Set.fromList edges) } :: acc
-            , t8
-            )
-
-        start : Table
-        start =
-            let
-                table : Table
-                table =
-                    startTable specs
-            in
-            if kept == Nothing then
-                table
-
-            else
-                { table | valueAt = Just Dict.empty }
-
-        specs : List Mono.SpecId
-        specs =
-            List.concatMap (\( _, own ) -> List.map Tuple.second own) units
 
         placeOf : Dict String Int
         placeOf =
             Dict.fromList (List.indexedMap (\i ( unit, _ ) -> ( Units.unitLabel unit, i )) units)
 
-        step : Mono.SpecId -> ( List Parts.SpecRow, Table ) -> ( List Parts.SpecRow, Table )
-        step specId state =
-            case Maybe.andThen (\some -> Maybe.map (Tuple.pair some.old) (Dict.get specId some.rows)) kept of
-                Just ( old, ( _, row ) ) ->
-                    keptStep old row state
+        ( erased, u1 ) =
+            formRows env gathered.forms.erased (startTable [])
 
-                Nothing ->
-                    ownStep specId state
+        ( nullable, u2 ) =
+            formRows env gathered.forms.nullable u1
 
-        ownStep : Mono.SpecId -> ( List Parts.SpecRow, Table ) -> ( List Parts.SpecRow, Table )
-        ownStep specId ( acc, t0 ) =
+        ( tagged, u3 ) =
+            formRows env gathered.forms.tagged u2
+    in
+    { state = files.state
+    , definitions = files.definitions
+    , readers = readers
+    , buckets = Dict.toList gathered.plan.buckets
+    , blocked = List.filterMap (\member -> Dict.get member gathered.hashes) (Dict.keys gathered.blocked) |> List.sort
+    , homeTypes =
+        List.foldl
+            (\( specId, hash ) ->
+                Dict.update (Units.unitLabel (Maybe.withDefault Units.linkUnit (Array.get specId env.unitOf))) (Maybe.withDefault ( 0, 0 ) >> Hashes.plus hash >> Just)
+            )
+            Dict.empty
+            (homeTypesIn env)
+            |> Dict.toList
+    , roots = List.map (nameAt env.names >> Tuple.second) gathered.roots
+    , forms = { strings = List.reverse u3.strings, rows = List.reverse u3.rows, erased = List.map Tuple.first erased, nullable = nullable, tagged = tagged }
+    , parts =
+        List.map2
+            (\( unit, own ) part ->
+                { label = Units.unitLabel unit
+                , file = part.file
+                , unit = part.unit
+                , sections =
+                    -- A part that is taken over is in the sections that it was in, and their hashes are those of this build.
+                    case Dict.get (Units.unitLabel unit) kept of
+                        Just row ->
+                            List.map (\( home, _ ) -> ( home, Maybe.withDefault "" (Dict.get home env.sections) )) row.sections
+
+                        Nothing ->
+                            sectionsOf env (List.map Tuple.second own)
+                , specs =
+                    case Dict.get (Units.unitLabel unit) kept of
+                        Just row ->
+                            row.specs
+
+                        Nothing ->
+                            List.length own
+                , asks = List.filterMap (\label -> Dict.get label placeOf) part.asks
+                }
+            )
+            units
+            made
+    , rows = rows
+    }
+
+
+{-| Makes the rows that the index has of the specializations of a part, which are given in the order of their symbols.
+
+The tables have their entries in the order in which the rows first need them. The `madeAs` items of all are looked at before anything else, so that a
+build can read them with the start of the tables alone (`Parts.madeIn`).
+
+-}
+segmentOf : Env -> List ( String, Mono.SpecId ) -> Parts.Segment
+segmentOf env own =
+    let
+        gathered : Gathered
+        gathered =
+            env.gathered
+
+        specs : List Mono.SpecId
+        specs =
+            List.map Tuple.second own
+
+        ( madeItems, t1 ) =
+            useAll (\specId -> useMaybe env (at specId env.made)) specs (startTable specs)
+
+        sorted : List Mono.SpecId -> List Mono.SpecId
+        sorted =
+            List.sortBy (\other -> Tuple.first (nameAt env.names other))
+
+        needsOf : Mono.SpecId -> List Mono.SpecId
+        needsOf specId =
+            if isAt specId gathered.emit then
+                Set.diff
+                    (Set.fromList (refsAt specId gathered.inlineRefs ++ listAt specId gathered.called ++ listAt specId gathered.stamped))
+                    (Set.fromList (refsAt specId gathered.refs))
+                    |> Set.toList
+
+            else
+                []
+
+        step : ( Mono.SpecId, Maybe Stored ) -> ( List Parts.SpecRow, Table ) -> ( List Parts.SpecRow, Table )
+        step ( specId, madeAs ) ( acc, t2 ) =
             let
                 ( home, name ) =
                     case Array.get specId env.registry.reverseMapping of
@@ -1664,12 +1644,6 @@ indexWith env files readers kept units made =
                         _ ->
                             ( "", "" )
 
-                ( homeAt, t1 ) =
-                    useString home t0
-
-                ( globalAt, t2 ) =
-                    useString name t1
-
                 ( adds, t3 ) =
                     useMaybe env (at specId gathered.adds) t2
 
@@ -1679,15 +1653,8 @@ indexWith env files readers kept units made =
                 ( chain, t5 ) =
                     useMaybe env (at specId gathered.chain) t4
 
-                sorted : List Mono.SpecId -> List Mono.SpecId
-                sorted =
-                    List.sortBy (\other -> Tuple.first (nameAt env.names other))
-
-                ( madeAs, t5a ) =
-                    useMaybe env (at specId env.made) t5
-
                 ( refs, t6 ) =
-                    useAll useSpec (sorted (refsAt specId gathered.refs)) t5a
+                    useAll useSpec (sorted (refsAt specId gathered.refs)) t5
 
                 ( needs, t7 ) =
                     useAll useSpec (sorted (needsOf specId)) t6
@@ -1700,8 +1667,8 @@ indexWith env files readers kept units made =
                     else
                         ( [], t7 )
             in
-            ( { home = homeAt
-              , name = globalAt
+            ( { home = home
+              , name = name
               , live = isAt specId gathered.emit
               , made = specId >= gathered.given
               , loops = BitSet.member specId gathered.loops
@@ -1734,86 +1701,14 @@ indexWith env files readers kept units made =
             , t8
             )
 
-        needsOf : Mono.SpecId -> List Mono.SpecId
-        needsOf specId =
-            if isAt specId gathered.emit then
-                Set.diff
-                    (Set.fromList (refsAt specId gathered.inlineRefs ++ listAt specId gathered.called ++ listAt specId gathered.stamped))
-                    (Set.fromList (refsAt specId gathered.refs))
-                    |> Set.toList
-
-            else
-                []
-
-        ( specRows, u1 ) =
-            List.foldl step ( [], start ) specs
-
-        ( erased, u3 ) =
-            formRows env gathered.forms.erased u1
-
-        ( nullable, u4 ) =
-            formRows env gathered.forms.nullable u3
-
-        ( tagged, u5 ) =
-            formRows env gathered.forms.tagged u4
-
-        ( roots, u6 ) =
-            useAll useSpec gathered.roots u5
+        ( rows, table ) =
+            List.foldl step ( [], t1 ) (List.map2 Tuple.pair specs madeItems)
     in
-    { state = files.state
-    , definitions = files.definitions
-    , strings = List.reverse u6.strings
-    , rows = List.reverse u6.rows
-    , names =
-        List.reverse
-            (List.map
-                (\specId ->
-                    -- One that is taken over keeps the name that it had.
-                    case Maybe.andThen (\some -> Dict.get specId some.rows) kept of
-                        Just ( name, _ ) ->
-                            name
-
-                        Nothing ->
-                            Tuple.second (nameAt env.names specId)
-                )
-                u6.specs
-            )
-    , parts =
-        List.map2
-            (\( unit, own ) part ->
-                { label = Units.unitLabel unit
-                , file = part.file
-                , unit = part.unit
-                , sections =
-                    -- A part that is taken over is in the sections that it was in, and their hashes are those of this build.
-                    case Maybe.andThen (\some -> Dict.get (Units.unitLabel unit) some.sections) kept of
-                        Just homes ->
-                            List.map (\home -> ( home, Maybe.withDefault "" (Dict.get home env.sections) )) homes
-
-                        Nothing ->
-                            sectionsOf env (List.map Tuple.second own)
-                , specs = List.length own
-                , asks = List.filterMap (\label -> Dict.get label placeOf) part.asks
-                }
-            )
-            units
-            made
-    , buckets = Dict.toList gathered.plan.buckets
-    , specs = List.reverse specRows
-    , blocked = List.filterMap (\member -> Dict.get member gathered.hashes) (Dict.keys gathered.blocked) |> List.sort
-    , homeTypes =
-        List.foldl
-            (\( specId, hash ) ->
-                Dict.update (Units.unitLabel (Maybe.withDefault Units.linkUnit (Array.get specId env.unitOf))) (Maybe.withDefault ( 0, 0 ) >> Hashes.plus hash >> Just)
-            )
-            Dict.empty
-            (homeTypesIn env)
-            |> Dict.toList
-    , roots = roots
-    , readers = readers
-    , erased = List.map Tuple.first erased
-    , nullable = nullable
-    , tagged = tagged
+    { names = List.reverse (List.map (\specId -> Tuple.second (nameAt env.names specId)) table.specs)
+    , strings = List.reverse table.strings
+    , rows = List.reverse table.rows
+    , made = { strings = t1.stringCount, rows = t1.rowCount }
+    , specs = List.reverse rows
     }
 
 

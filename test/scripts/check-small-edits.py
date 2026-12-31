@@ -27,6 +27,8 @@ cases.json has for each case, besides `edit` (a list of file, old text, new text
   parts      the largest number of parts that the prediction may name for the edit and for the edit taken back
   main       the file of the main module under src, when it is not A.elm
   givesUp    reasons for which the partial run (--facts partial, --facts skip) may give up on this case, beside too-many. Any other fails the case
+  smoke      the case is one of the smoke set (--smoke): about 40 cases that between them show every rule, every kind of join and every reason for
+             making everything that a case of the corpus reaches. A case that a longer run finds wrong and the smoke set did not joins it
 
 A line `INCREMENTAL-STATS key=value ...` in the log of a build is read as its counters. With --require expect, a case with
 `expect` must show in them what it expects, and a build of the mode comments that changes only positions must end at check 1.
@@ -43,14 +45,38 @@ they are. Its output, its facts and what it wrote to the fragment cache must be 
 made everything fails the case, unless the reason is `too-many` or the case names it under `givesUp`.
 `parts` in a case is the largest number of parts that may be predicted for its edit, there and back.
 
+Which cases. Without a word, all of test/incremental/small and test/relations. --corpus DIR takes the cases of another folder of the same form in
+their place (a larger program that is kept elsewhere, say). CASE names some. --smoke takes the smoke set; --groups takes the cases whose names start with one of the given
+words (`--groups form-,r4-`); --slice K/N takes one of N slices of the cases that are not in the smoke set, the same ones for the same K and N whatever
+else is in the corpus, so that runs with K = 0, 1, ... cover the corpus between them. The three add up: a case that any of them takes is run once.
+
+Stored references. A clean build of every state of every case is half of the work of a run, and what it leaves is the same as long as the compiler
+makes the same output. --write-references FILE makes the run as ever and writes to FILE, for each state of a case that passed, what its clean build
+left, in hashes: of the output (or the message of the failure), the facts, the state file where --state-file compares it, and the fragments in the
+caches. The state is named by a hash of its sources and of the settings of the case. --references FILE takes these for the clean builds: a warm
+build is compared with the reference of its state, and only when there is none, or the two differ, is the clean build made and compared as ever,
+which says what differs. A build that agrees with today's clean build and not with the reference fails too: the file is of a compiler that makes
+other output. It is made by one named binary, and made again when a change is meant to change the output or the facts; it belongs with that
+binary, not in the repository.
+
+What a reference cannot say. The key of a unit and the hash of a slice have the hash of the compiler's executable in them, so the facts of two
+compilers differ in those fields whatever the program, and so do the names of the entries of the caches that are found by them. A reference has
+the facts without those fields (facts_files.canonical) and, of the caches, the fragments, which are found by the hash of their bytes. With
+--references the fields are compared inside the run instead: every build of a state of a case must leave the facts, byte for byte, that the other
+builds of that state left, and the caches of the first build of a folder, which is a clean build, must all be in the caches of a build on caches of
+the same state. With the modes edit and reverse both states of a case have such a first build. The later edits of a chain and the states with
+comments have none, so for those a key or a slice that is wrong the same way in every build is not seen: a run without --references sees it.
+
 usage: check-small-edits.py --eco ECO [--out DIR] [--jobs N] [--modes MODE,...] [--no-with-relations] [--state-file] [--facts off|on|predict|verify|partial|skip] [--facts-most N]
-                            [--require none|expect] [--keep] [CASE ...]
+                            [--require none|expect] [--keep] [--corpus DIR] [--smoke] [--groups WORD,...] [--slice K/N] [--references FILE]
+                            [--write-references FILE] [CASE ...]
 
 A case of test/relations is named relations/NAME. DIR must be under a build tree or the temp dir. The folder of a case that
 fails is kept there. Exit 0 iff no case failed. Local only (CMake target `incremental-small`).
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -62,12 +88,14 @@ import small_edits_common as common
 SMALL = os.path.join(common.ROOT, "test", "incremental", "small")
 RELATIONS = os.path.join(common.ROOT, "test", "relations")
 MODES = ("edit", "reverse", "chain", "comments")
+# The names, in a file of references, of the states that each case that passed made a clean build of.
+MADE_BY_CASE = {}
 
 
-def load_cases(with_relations):
-    """name -> (folder, case)"""
+def load_cases(with_relations, corpus=None):
+    """name -> (folder, case), of the corpus of the repository, or of the folder `corpus` alone."""
     cases = {}
-    for root, prefix in ((SMALL, ""), (RELATIONS, "relations/")):
+    for root, prefix in ((corpus, ""),) if corpus else ((SMALL, ""), (RELATIONS, "relations/")):
         if prefix and not with_relations:
             continue
         with open(os.path.join(root, "cases.json"), encoding="utf-8") as f:
@@ -78,6 +106,28 @@ def load_cases(with_relations):
                     sys.exit(f"small-edits: {name} expects {case['expect']}, which is none of {', '.join(common.LEVELS)}")
                 cases[prefix + name] = os.path.join(root, name), case
     return cases
+
+
+def chosen_cases(args, every):
+    """The names of the cases to run, in the order of the corpus."""
+    picked = set(args.cases)
+    if args.smoke:
+        picked |= {name for name, (_, case) in every.items() if case.get("smoke")}
+    if args.groups:
+        words = [w for w in args.groups.split(",") if w]
+        picked |= {name for name in every if any(name.startswith(w) for w in words)}
+    if args.slice:
+        try:
+            k, n = (int(x) for x in args.slice.split("/"))
+            assert n > 0
+        except (ValueError, AssertionError):
+            sys.exit("small-edits: --slice takes K/N, as in 3/8")
+        # The slice of a case hangs on its name alone, so a new case moves no other.
+        picked |= {name for name, (_, case) in every.items()
+                   if not case.get("smoke") and int(hashlib.md5(name.encode()).hexdigest(), 16) % n == k % n}
+    if not (args.cases or args.smoke or args.groups or args.slice):
+        return list(every)
+    return [name for name in every if name in picked]
 
 
 def failing_steps(mode, base, edited):
@@ -155,11 +205,14 @@ def check(args, name, folder, case):
         # The cases say what an edit does to an optimized build. In dev mode an edit may change less, so it is not checked there.
         if mode == "edit" and not wrong and not fails and common.BUILD_MODE == "optimized":
             same = case.get("sameOutput", False) or level in ("check1", "check2")
-            if same != (site.clean(base)[0].data == site.clean(edited)[0].data):
+            if same != (site.output_hash(base) == site.output_hash(edited)):
                 wrong.append("the edit changes the output, and the case says that it does not" if same else "the edit does not change the output, so it shows nothing")
         results[mode] = wrong
-    if not any(results.values()) and not args.keep:
-        site.remove()
+    if not any(results.values()):
+        # Only a case that passed says what a clean build leaves.
+        MADE_BY_CASE[name] = [site.reference_key(json.loads(key)) for key in site.cleans]
+        if not args.keep:
+            site.remove()
     return results, site.counters
 
 
@@ -189,6 +242,12 @@ def main():
     ap.add_argument("--facts-most", type=int, help="the value of names.factsMost; 0 takes away the limit on how much of the program a prediction or a partial run looks at")
     ap.add_argument("--require", choices=["none", "expect"], default="none", help="expect: the counters must show what a case expects")
     ap.add_argument("--keep", action="store_true", help="keep the folders of the cases that pass")
+    ap.add_argument("--corpus", metavar="DIR", help="the cases of DIR, a folder with a cases.json and a folder for each case, in place of those of the repository")
+    ap.add_argument("--smoke", action="store_true", help="the cases of the smoke set")
+    ap.add_argument("--groups", help="the cases whose names start with one of these words, separated by commas")
+    ap.add_argument("--slice", metavar="K/N", help="slice K of N of the cases that are not in the smoke set")
+    ap.add_argument("--references", metavar="FILE", help="take what the clean builds left from FILE, and make only those that it does not have")
+    ap.add_argument("--write-references", metavar="FILE", help="write what the clean builds of the cases that pass left to FILE")
     ap.add_argument("cases", nargs="*")
     ap.add_argument("--build", choices=["optimized", "dev"], default="optimized", help="the build mode of every build")
     args = ap.parse_args()
@@ -199,12 +258,31 @@ def main():
     args.modes = args.modes.split(",")
     if not set(args.modes) <= set(MODES):
         sys.exit(f"small-edits: --modes takes some of {', '.join(MODES)}")
-    every = load_cases(args.with_relations)
+    every = load_cases(args.with_relations, args.corpus and os.path.abspath(args.corpus))
     unknown = [n for n in args.cases if n not in every]
     if unknown:
         sys.exit(f"small-edits: no such case: {', '.join(unknown)}")
-    chosen = args.cases or list(every)
+    chosen = chosen_cases(args, every)
+    if not chosen:
+        sys.exit("small-edits: no case is chosen")
     args.state_payload = common.load_state_payload() if args.state_file else None
+    if args.references:
+        with open(args.references, encoding="utf-8") as f:
+            stored = json.load(f)
+        if stored.get("form") != common.REFERENCE_FORM:
+            sys.exit(f"small-edits: {args.references} is not written in the form of references that this script reads; make it again (--write-references)")
+        common.REFERENCES = stored["states"]
+        print(f"references: {len(common.REFERENCES)} states from {args.references}, made by {stored.get('made by')}", flush=True)
+    binary = None
+    if args.write_references:
+        with open(args.eco, "rb") as f:
+            binary = {"binary": args.eco, "md5": hashlib.md5(f.read()).hexdigest()}
+        if os.path.exists(args.write_references):
+            with open(args.write_references, encoding="utf-8") as f:
+                there = json.load(f)
+            if there.get("made by") != binary or there.get("form") != common.REFERENCE_FORM:
+                sys.exit(f"small-edits: {args.write_references} has the references of another binary, or in another form; move it away, or name another file")
+        common.REFERENCES_MADE = {}
     args.out = common.prepare_out(args.out)
     began = time.time()
     warm_packages(args, [every[n] for n in chosen])
@@ -227,6 +305,22 @@ def main():
             elif not bad:
                 print(f"OK {name}", flush=True)
     print(common.counters_summary(counters))
+    if common.REFERENCES is not None:
+        use = common.REFERENCE_USE
+        print(f"references: {use['taken']} builds compared with a stored reference and no clean build, {use['missing']} with a clean build for want of one, "
+              f"{use['differed']} differed from theirs and were compared with a clean build; of those with a reference, {use['paired']} were compared "
+              f"with another build of their state in the run, {use['with a first build']} of them with a first build of a folder or as one")
+    if args.write_references:
+        states = {}
+        if os.path.exists(args.write_references):
+            with open(args.write_references, encoding="utf-8") as f:
+                states = json.load(f)["states"]
+        new = {key: common.REFERENCES_MADE[key] for name in chosen if name not in failed for key in MADE_BY_CASE.get(name, []) if key in common.REFERENCES_MADE}
+        states.update(new)
+        with open(args.write_references + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"form": common.REFERENCE_FORM, "made by": binary, "states": states}, f, indent=1, sort_keys=True)
+        os.replace(args.write_references + ".tmp", args.write_references)
+        print(f"references: {len(new)} states of {sum(name not in failed for name in chosen)} cases written to {args.write_references}, which has {len(states)} now")
     for mode in args.modes:
         t = totals[mode]
         print(f"{mode}: {t['passed']} passed, {t['failed']} failed, {t['known']} known failures")

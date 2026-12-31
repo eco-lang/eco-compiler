@@ -162,7 +162,22 @@ rowsOf numbers facts =
             Ok ( noTables, { closure = numbers.nextClosure, var = numbers.nextVar } )
     in
     List.foldl (\part -> addPart Strict (fileOf numbers part.rows part.strings part.names) part) start facts.parts
-        |> addIndex Strict (fileOf numbers facts.index.rows facts.index.strings facts.index.names) facts.index
+        |> (\read ->
+                List.foldl
+                    (\rows ->
+                        Result.andThen
+                            (\acc ->
+                                case Parts.decodeSegment rows of
+                                    Just segment ->
+                                        addSegment Strict (fileOf numbers segment.rows segment.strings segment.names) segment (Ok acc)
+
+                                    Nothing ->
+                                        Err "the rows of a part in the index cannot be read"
+                            )
+                    )
+                    read
+                    facts.index.rows
+           )
         |> Result.map Tuple.first
 
 
@@ -203,11 +218,11 @@ type alias Beside =
     }
 
 
-{-| Reads the index of the earlier build for the graph that the monomorphizer of this build returned. The numbers of closures are those of that graph and
-go on from its `nextLambdaIndex`.
+{-| Reads the index of the earlier build for the graph that the monomorphizer of this build returned, given its parts with the rows of each. The numbers
+of closures are those of that graph and go on from its `nextLambdaIndex`.
 -}
-beside : Mono.MonoGraph -> Parts.Index -> Beside
-beside (Mono.MonoGraph g) index =
+beside : Mono.MonoGraph -> List ( Parts.PartRow, Parts.Segment ) -> Beside
+beside (Mono.MonoGraph g) parts =
     let
         given : Int
         given =
@@ -241,49 +256,58 @@ beside (Mono.MonoGraph g) index =
             , nextClosure = g.nextLambdaIndex
             , nextVar = 1048576
             }
-                |> withClosures (closureSymbols index.strings (List.concatMap (\spec -> List.filterMap identity [ spec.adds, spec.graph, spec.chain, spec.madeAs ]) index.specs))
-
-        file0 : File
-        file0 =
-            fileOf numbers0 index.rows index.strings index.names
-
-        names : Array Name
-        names =
-            Array.fromList index.names
+                |> withClosures
+                    (List.foldl
+                        (\( _, segment ) acc ->
+                            List.foldl Set.insert acc (closureSymbols segment.strings (List.concatMap (\spec -> List.filterMap identity [ spec.adds, spec.graph, spec.chain, spec.madeAs ]) segment.specs))
+                        )
+                        Set.empty
+                        parts
+                        |> Set.toList
+                    )
 
         -- The specializations that a later step made, which get a number here unless the monomorphizer has made one of that name.
         ( made, numbers, next0 ) =
             List.foldl
-                (\( i, spec ) (( acc, n, free ) as same) ->
-                    case ( spec.madeAs, Array.get i names ) of
-                        ( Just item, Just name ) ->
-                            if Dict.member name n.specs then
-                                same
+                (\( _, segment ) start ->
+                    if List.all (\spec -> spec.madeAs == Nothing) segment.specs then
+                        start
 
-                            else
-                                case readItem file0 free Rows.madeD item of
-                                    Ok ( row, next1 ) ->
-                                        ( ( n.count, row ) :: acc, { n | count = n.count + 1, specs = Dict.insert name n.count n.specs }, next1 )
+                    else
+                        let
+                            file0 : File
+                            file0 =
+                                fileOf numbers0 (List.take segment.made.rows segment.rows) (List.take segment.made.strings segment.strings) segment.names
+                        in
+                        List.foldl
+                            (\( name, spec ) (( acc, n, free ) as same) ->
+                                case spec.madeAs of
+                                    Just item ->
+                                        if Dict.member name n.specs then
+                                            same
 
-                                    Err _ ->
+                                        else
+                                            case readItem file0 free Rows.madeD item of
+                                                Ok ( row, next1 ) ->
+                                                    ( ( n.count, row ) :: acc, { n | count = n.count + 1, specs = Dict.insert name n.count n.specs }, next1 )
+
+                                                Err _ ->
+                                                    same
+
+                                    Nothing ->
                                         same
-
-                        _ ->
-                            same
+                            )
+                            start
+                            (List.map2 Tuple.pair segment.names segment.specs)
                 )
                 ( [], numbers0, { closure = numbers0.nextClosure, var = numbers0.nextVar } )
-                (List.indexedMap Tuple.pair index.specs)
-
-        file : File
-        file =
-            { file0 | numbers = numbers, specAt = \i -> Array.get i names |> Maybe.andThen (\name -> Dict.get name numbers.specs) }
-
-        labels : List String
-        labels =
-            List.concatMap (\part -> List.repeat part.specs part.label) index.parts
+                parts
 
         ( tables, next ) =
-            addIndex Tolerant file index (Ok ( noTables, next0 ))
+            List.foldl
+                (\( _, segment ) acc -> addSegment Tolerant (fileOf numbers segment.rows segment.strings segment.names) segment acc)
+                (Ok ( noTables, next0 ))
+                parts
                 |> Result.withDefault ( noTables, next0 )
     in
     { numbers = numbers
@@ -291,16 +315,21 @@ beside (Mono.MonoGraph g) index =
     , made = List.reverse made
     , rows =
         List.foldl
-            (\( i, ( label, spec ) ) acc ->
-                case file.specAt i of
-                    Just specId ->
-                        Dict.insert specId ( label, spec ) acc
+            (\( part, segment ) found ->
+                List.foldl
+                    (\( name, spec ) acc ->
+                        case Dict.get name numbers.specs of
+                            Just specId ->
+                                Dict.insert specId ( part.label, spec ) acc
 
-                    Nothing ->
-                        acc
+                            Nothing ->
+                                acc
+                    )
+                    found
+                    (List.map2 Tuple.pair segment.names segment.specs)
             )
             Dict.empty
-            (List.indexedMap Tuple.pair (List.map2 Tuple.pair labels index.specs))
+            parts
     , tables = tables
     , next = next
     }
@@ -699,8 +728,10 @@ withLists file specId spec tables =
         { added | copies = Dict.insert specId copies added.copies }
 
 
-addIndex : Reading -> File -> Parts.Index -> Result String ( Tables, Next ) -> Result String ( Tables, Next )
-addIndex reading file index start =
+{-| Adds the rows that the index has of a part, given what reads its tables.
+-}
+addSegment : Reading -> File -> Parts.Segment -> Result String ( Tables, Next ) -> Result String ( Tables, Next )
+addSegment reading file segment start =
     let
         step : ( Int, Parts.SpecRow ) -> Result String ( Tables, Next ) -> Result String ( Tables, Next )
         step ( i, spec ) =
@@ -780,7 +811,7 @@ addIndex reading file index start =
                                 Err ("no specialization for row " ++ String.fromInt i ++ " of the index")
                 )
     in
-    List.foldl step start (List.indexedMap Tuple.pair index.specs)
+    List.foldl step start (List.indexedMap Tuple.pair segment.specs)
 
 
 add : Reading -> File -> Mono.SpecId -> (Codec.Env -> BD.Decoder a) -> Maybe Stored -> (Tables -> Table a) -> (Table a -> Tables -> Tables) -> Result String ( Tables, Next ) -> Result String ( Tables, Next )

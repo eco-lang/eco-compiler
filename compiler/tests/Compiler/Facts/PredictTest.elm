@@ -33,7 +33,7 @@ suite =
     describe "Compiler.Facts.Predict"
         [ test "what the roots refer to is in the program" <|
             \_ ->
-                (Program.live [ 0 ] (Program.fromIndex (indexOf functions))).reached
+                (Program.live [ 0 ] (programOf functions)).reached
                     |> numbersIn
                     |> Expect.equal [ 0, 1, 2 ]
         , test "a name without facts is unknown" <|
@@ -45,7 +45,7 @@ suite =
 
                     program : Program.Program
                     program =
-                        Program.fromIndex (indexOf functions) |> Program.replace [ "Main#0" ] (pieceOf [ "Main" ] changed)
+                        programOf functions |> Program.replace [ "Main#0" ] (pieceOf [ "Main" ] changed)
                 in
                 (Program.live [ 0 ] program).unknown
                     |> List.map (Program.nameOf program)
@@ -55,7 +55,7 @@ suite =
                 let
                     program : Program.Program
                     program =
-                        Program.fromIndex (indexOf functions) |> Program.replace [ "C#0" ] (pieceOf [ "C" ] (List.filter (\f -> f.home /= "C") functions))
+                        programOf functions |> Program.replace [ "C#0" ] (pieceOf [ "C" ] (List.filter (\f -> f.home /= "C") functions))
                 in
                 Program.specAt program 2 |> Expect.equal Nothing
         , test "cycles of calls, also through a function that was replaced" <|
@@ -63,7 +63,7 @@ suite =
                 let
                     program : Program.Program
                     program =
-                        Program.fromIndex (indexOf functions)
+                        programOf functions
 
                     closed : Program.Program
                     closed =
@@ -76,7 +76,7 @@ suite =
                 let
                     program : Program.Program
                     program =
-                        Program.fromIndex (indexOf functions)
+                        programOf functions
                 in
                 Program.bucketCounts (BitSet.empty |> BitSet.insertGrowing 0 |> BitSet.insertGrowing 1) program
                     |> Dict.keys
@@ -193,7 +193,9 @@ predictedWith inReaders homes after =
                 case
                     Predict.step Config.default
                         whole
-                        { piece = { index = indexOf after, parts = partsOf state.waiting after }, old = partsOf state.waiting functions }
+                        { piece = { index = indexOf after, segments = Dict.fromList (List.map (\f -> ( f.home ++ "#0", segmentOf f )) after), parts = partsOf state.waiting after }
+                        , old = partsOf state.waiting functions
+                        }
                         state
                 of
                     More next ->
@@ -209,7 +211,7 @@ predictedWith inReaders homes after =
         ended how state =
             ( how, Set.toList (Predict.predicted state) )
     in
-    go (Predict.start whole [] { index = old, readers = inReaders (readersOf functions), changes = changes })
+    go (Predict.start whole [] { index = old, segments = List.map segmentOf functions, program = programOf functions, readers = inReaders (readersOf functions), changes = changes })
 
 
 
@@ -281,55 +283,63 @@ positionsIn names wanted =
             )
 
 
-indexOf : List Function -> Index
-indexOf all =
+{-| The rows that the index has of a function, which is a part by itself: its own name comes first, and then the others that it refers to.
+-}
+segmentOf : Function -> Parts.Segment
+segmentOf f =
     let
-        -- The functions come first, and names without facts after them.
         names : List String
         names =
-            List.map .name all ++ Set.toList (Set.diff (Set.fromList (List.concatMap .refs all)) (Set.fromList (List.map .name all)))
+            f.name :: Set.toList (Set.remove f.name (Set.fromList f.refs))
 
-        rowOf : Function -> Parts.SpecRow
-        rowOf f =
-            let
-                refs : List Int
-                refs =
-                    positionsIn names f.refs
-            in
-            { home = 0
-            , name = 0
-            , live = f.live
-            , made = False
-            , loops = f.loops
-            , counts = True
-            , arity = 0
-            , shows = 0
-            , decided = Nothing
-            , adds = Nothing
-            , graph = Just (callsRow refs)
-            , chain = Nothing
-            , madeAs = Nothing
-            , refs = refs
-            , needs = []
-            , edges = refs
-            , holds = []
-            }
+        refs : List Int
+        refs =
+            positionsIn names f.refs
     in
-    { state = ""
-    , definitions = ""
+    { names = List.map Parts.nameOf names
     , strings = [ "" ]
     , rows = []
-    , names = List.map Parts.nameOf names
-    , parts = List.map (\f -> { label = f.home ++ "#0", file = "", unit = "", sections = [], specs = 1, asks = [] }) all
+    , made = { strings = 0, rows = 0 }
+    , specs =
+        [ { home = ""
+          , name = ""
+          , live = f.live
+          , made = False
+          , loops = f.loops
+          , counts = True
+          , arity = 0
+          , shows = 0
+          , decided = Nothing
+          , adds = Nothing
+          , graph = Just (callsRow refs)
+          , chain = Nothing
+          , madeAs = Nothing
+          , refs = refs
+          , needs = []
+          , edges = refs
+          , holds = []
+          }
+        ]
+    }
+
+
+programOf : List Function -> Program.Program
+programOf all =
+    Program.fromIndex (indexOf all) (List.map segmentOf all)
+
+
+indexOf : List Function -> Index
+indexOf all =
+    { state = ""
+    , definitions = ""
+    , readers = ""
     , buckets = List.filter .live all |> List.map (\f -> ( f.home, 1 ))
-    , specs = List.map rowOf all
     , blocked = []
     , homeTypes = []
-    , roots = [ 0 ]
-    , readers = ""
-    , erased = []
-    , nullable = []
-    , tagged = []
+    , roots = List.map (.name >> Parts.nameOf) (List.take 1 all)
+    , forms = { strings = [], rows = [], erased = [], nullable = [], tagged = [] }
+    , parts = List.map (\f -> { label = f.home ++ "#0", file = "", unit = "", sections = [], specs = 1, asks = [] }) all
+    , rows = List.map (segmentOf >> Parts.encodeSegment) all
     }
 
 
@@ -375,7 +385,10 @@ partOf f =
 
 pieceOf : List String -> List Function -> Program.Piece
 pieceOf homes all =
-    { index = indexOf all, parts = List.filter (\f -> List.member f.home homes) all |> List.map partOf }
+    { index = indexOf all
+    , segments = Dict.fromList (List.map (\f -> ( f.home ++ "#0", segmentOf f )) all)
+    , parts = List.filter (\f -> List.member f.home homes) all |> List.map partOf
+    }
 
 
 readersOf : List Function -> Readers

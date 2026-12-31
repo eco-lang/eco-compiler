@@ -31,6 +31,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import facts_reasons
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 OPTIMIZED = ("--optimize",)
 KEPT_OUTPUT = 4  # the kind of the entry (Compiler/GenerateMlir/Store.elm)
@@ -104,6 +106,60 @@ area shape =
             a * b
 """
 PROGRAM = {"A": A, "B": B, "C": C, "D": D}
+
+# A program whose `put` asks a SeqDict for one key three times. The pass that merges the hashes of one value merges them (cse.hashMerge, on by
+# default), unless its limit cse.maxPerDef is 0.
+HASHES = {
+    "A": """port module A exposing (main)
+
+import Other
+import Platform
+import SeqDict exposing (SeqDict)
+
+
+port out : String -> Cmd msg
+
+
+put : String -> Int -> SeqDict String Int -> SeqDict String Int
+put k v d =
+    if SeqDict.member k d then
+        SeqDict.insert k (v + 1) d
+
+    else
+        SeqDict.insert k v (SeqDict.remove k d)
+
+
+main : Program Int Int ()
+main =
+    Platform.worker
+        { init = \\n -> ( 0, out (String.join "," (List.map Tuple.first (SeqDict.toList (put (String.fromInt n) (Other.two n) (put "a" 1 SeqDict.empty))))) )
+        , update = \\_ m -> ( m, Cmd.none )
+        , subscriptions = \\_ -> Sub.none
+        }
+""",
+    "Other": """module Other exposing (two)
+
+
+two : Int -> Int
+two n =
+    if n > 100 then
+        two (n - 1)
+
+    else
+        n * 2
+""",
+}
+SYSTEM_JSON = {
+    "type": "application",
+    "source-directories": ["src"],
+    "elm-version": "0.19.1",
+    "dependencies": {
+        "direct": {"eco/experimental": "1.0.0", "eco/system": "1.0.0", "elm/bytes": "1.0.8", "elm/core": "1.0.5", "elm/html": "1.0.0",
+                   "elm/http": "2.0.0", "elm/json": "1.1.3", "elm/time": "1.0.0", "elm/virtual-dom": "1.0.3", "folkertdev/elm-flate": "2.0.6"},
+        "indirect": {"elm/file": "1.0.5", "elm/url": "1.0.0", "elm-explorations/linear-algebra": "1.0.3"},
+    },
+    "test-dependencies": {"direct": {}, "indirect": {}},
+}
 UNUSED = "\n\nunused : Int -> Int\nunused n =\n    n + 41\n"
 
 
@@ -200,6 +256,8 @@ class Project:
         got, log = self.run(self.cwd, tag, incremental, flags, config, roots, extra)
         said = left_out(log)
         SKIPPED.append((f"{self.name} {tag}", said))
+        if facts_reasons.unlisted(log):
+            raise Wrong(f"{what}: it made everything for a reason that the list does not have: {said} ({tag}.log; stored-facts.md, CGEN_133)")
         if got is None and said == "skipped":
             raise Wrong(f"{what}: it failed after it said that it left work out ({tag}.log)")
         if skipped is True and said != "skipped":
@@ -821,6 +879,59 @@ def settings_change(args, name):
     p.build("the first again", "check1")
     p.build("a limit of the specs", "none", "settings", config={"mono": {"limits": {"specBreadth": 4000}}})
     p.build("the first once more", "none", "settings")
+    # A limit that a pass reads in two modes, of which the one that is on by default is not the one that the limit is named after
+    # (cse.maxPerDef, read by the hash-only mode of cse.hashMerge too): alone, and together with an edit. No limit on how much of the program
+    # an edit may reach, so that the build with the edit would leave work out if it took the facts of the other setting for its own.
+    limit, free = {"cse": {"maxPerDef": 0}, "names": {"factsMost": 0}}, {"names": {"factsMost": 0}}
+    for edit in (False, True):
+        q = Project(args, os.path.join(name, "limit-and-edit" if edit else "limit"), HASHES)
+        q.elm_json = SYSTEM_JSON
+        if q.clean(list(OPTIMIZED), {}, ["A"], [])[0] == q.clean(list(OPTIMIZED), {"cse": {"maxPerDef": 0}}, ["A"], [])[0]:
+            raise Wrong("the limit of merged hashes changes nothing in this program, so the case shows nothing")
+        q.build("base", config=free)
+        if edit:
+            q.sources["Other"] = HASHES["Other"].replace("n * 2", "n * 3")
+        q.build("another limit of merged hashes" + (" and an edit" if edit else ""), "none", config=limit, skipped=False)
+        q.build("the same again", "check1", config=limit)
+        q.build("the first limit again", "none" if edit else "check1", config=free)
+    # With the inliner before the monomorphizer the monomorphizer keeps no state file and the build keeps no output. So every build makes everything
+    # and says why, with an edit and without one.
+    first = {"inline": {"preMono": True}, "names": {"factsMost": 0}}
+    r = Project(args, os.path.join(name, "inliner-first"))
+    r.build("base", config=first, skipped="no-state-file")
+    r.sources["D"] = D.replace("n * n", "n * n + 1")
+    r.build("an edit", "none", config=first, skipped="no-state-file")
+    r.build("no edit", "none", config=first, skipped="no-state-file")
+
+
+@case
+def facts_not_written(args, name):
+    """The folder of the store that holds the facts takes no new folder while a build with an edit runs, so the files of the new parts cannot be
+    written. The build says so (`write-failed`) and its output is right. The index stays the one of the build before, while the state file is the
+    new one; so the next build, with the folder as it was, finds the index to be of another state file and makes everything, and the build
+    after that leaves work out again."""
+    if os.geteuid() == 0:
+        return  # root writes where it likes
+    free = {"names": {"factsMost": 0}}
+    p = Project(args, name)
+    p.build("base", config=free)
+    keys = [d for d, _, _ in os.walk(os.path.join(p.cwd, "eco-stuff")) if os.path.basename(d) == "key"]
+    if not keys:
+        raise Wrong("no folder of the store to take the right to write from")
+    p.sources["D"] = D.replace("n * n", "n * n + 1")
+    for d in keys:
+        os.chmod(d, 0o555)
+    try:
+        log = p.build("an edit while the facts cannot be written", "none", config=free)
+    finally:
+        for d in keys:
+            os.chmod(d, 0o755)
+    if not re.search(r"^FACTS written=0 reason=write-failed", log, re.M):
+        raise Wrong("the build did not say that it could not write the facts, so the case shows nothing")
+    p.sources["C"] = C.replace("    k * n +", "    k * n + 2 +")
+    p.build("another edit, the folder as it was", "none", config=free, skipped="other-state-file")
+    p.sources["D"] = D.replace("n * n", "n * n + 2")
+    p.build("a third edit", "none", config=free, skipped=True)
 
 
 @case
@@ -933,6 +1044,8 @@ def run_and_make(args, name):
                 raise Wrong(f"{what}: eco run made another program than a clean build ({p.n:02d}-run.log)")
         said = left_out(log)
         SKIPPED.append((f"{name} {p.n:02d}-run-{what}", said))
+        if facts_reasons.unlisted(log):
+            raise Wrong(f"{what}: it made everything for a reason that the list does not have: {said} ({p.n:02d}-run.log)")
         if skipped is False and said == "skipped":
             raise Wrong(f"{what}: it left work out ({p.n:02d}-run.log)")
 

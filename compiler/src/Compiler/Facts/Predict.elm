@@ -38,10 +38,13 @@ import Dict exposing (Dict)
 import Set exposing (Set)
 
 
-{-| What is known of the last build: its index and readers, and how the state file of this build differs from the one that goes with them.
+{-| What is known of the last build: its index and readers, the program that the index describes (`Program.fromIndex`), and how the state file of this
+build differs from the one that goes with them. `segments` are the rows that the index has of each part, read.
 -}
 type alias Prior =
     { index : Index
+    , segments : List Parts.Segment
+    , program : Program
     , readers : Readers
     , changes : Changes
     }
@@ -176,7 +179,7 @@ startWith maybeWhole unnamed prior =
     let
         program : Program
         program =
-            Program.fromIndex prior.index
+            prior.program
 
         partOf : Int -> Maybe String
         partOf id =
@@ -219,7 +222,7 @@ startWith maybeWhole unnamed prior =
                         Program.specAt program id
                             |> Maybe.andThen
                                 (\spec ->
-                                    if Set.member ( textAt spec.source spec.row.home, textAt spec.source spec.row.name ) globals then
+                                    if Set.member ( spec.row.home, spec.row.name ) globals then
                                         Just ( "unnamed", spec.part )
 
                                     else
@@ -394,12 +397,7 @@ startWith maybeWhole unnamed prior =
                     List.filterMap (Program.idOf program) whole.roots
 
                 Nothing ->
-                    let
-                        names : Array Name
-                        names =
-                            Array.fromList prior.index.names
-                    in
-                    List.filterMap (\i -> Array.get i names |> Maybe.andThen (Program.idOf program)) prior.index.roots
+                    List.filterMap (Program.idOf program) prior.index.roots
 
         -- A part that asked for something that had no place in the lists of the readers cannot be told what changed for it.
         ofLost : List Join
@@ -465,11 +463,6 @@ globalKey global =
 
         Mono.Accessor name ->
             ( "", name )
-
-
-textAt : Source -> Int -> String
-textAt source i =
-    Maybe.withDefault "" (Array.get i source.strings)
 
 
 {-| Returns the parts that ask for one of these positions.
@@ -748,12 +741,11 @@ step config whole added state =
 
             else
                 List.foldl
-                    (\part ( acc, names ) ->
-                        ( List.foldl (\name -> Dict.insert name part.label) acc (List.take part.specs names), List.drop part.specs names )
+                    (\( part, rows ) acc ->
+                        List.foldl (\name -> Dict.insert name part.label) acc (Maybe.withDefault [] (Parts.sectionsOf rows |> Maybe.andThen Parts.ownNamesIn))
                     )
-                    ( Dict.empty, added.piece.index.names )
-                    added.piece.index.parts
-                    |> Tuple.first
+                    Dict.empty
+                    (List.map2 Tuple.pair added.piece.index.parts added.piece.index.rows)
 
         ofUnknown : List Join
         ofUnknown =
@@ -936,7 +928,7 @@ madeForLambdas whole program touched sources state =
 
                         home : String
                         home =
-                            textAt own.spec.source own.spec.row.home
+                            own.spec.row.home
 
                         symbol : String
                         symbol =
@@ -1170,7 +1162,7 @@ differences erased state program added =
 
         globalText : Own -> String
         globalText own =
-            textAt own.spec.source own.spec.row.home ++ " " ++ textAt own.spec.source own.spec.row.name
+            own.spec.row.home ++ " " ++ own.spec.row.name
 
         seen : Shapes.Erased -> Own -> Dict String (List (Maybe Shapes.Shape)) -> Dict String (List (Maybe Shapes.Shape))
         seen by own =

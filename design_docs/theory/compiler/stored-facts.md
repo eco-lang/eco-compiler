@@ -70,6 +70,13 @@ output, `endEarly` off, no store): it could not leave work out and its facts wou
   (`lost`), and a part with any joins in every build (`no-place`). The line `FACTS written=1` has both counts (`asksWithoutPlace`, `asksOfNoTable`).
 - One index, under the key of the entry point. It names each part file, the readers, the state file and the definitions file by hash. It is written last, by one
   rename, so what it names is there. A build that fails writes none of them.
+  It has two things (`Parts.Index`). First a head: what the build knows of the whole program (the roots, the units of each module, the blocked members,
+  the open declared types, the types with another form), and a row for each part (`Parts.PartRow`: its label, the hash of its file, the key of its unit, its
+  sections of the state file, and the parts that it reads). Then, for each part in the order of the units, the rows of its specializations as a run of
+  bytes that stands alone (`Parts.Segment`): it has tables of its own for names, strings and types, and it says nothing of another part but names of
+  specializations. So the rows of a part are the same bytes in every index of a program in which the part is the same, a build that does not make the
+  part again copies them, and each kind of thing in them is a section that can be read without the others (`Parts.Sections`). A build still reads the
+  rows of all parts at its start (`PredictRun.before`); that the bytes of a part can be left unread is what the layout is for, and is not used yet.
 
 The index names the state file and the definitions file that it goes with, by their hashes, and it is of use only to a build that reads just these. A build that
 ends at check 2 writes new files for the same program, so it gives the index their hashes (`Files.renamed`). It does so only for an index that names the files that this
@@ -324,7 +331,7 @@ the line `FACTS partialJoined=`. A part that joins without need is made again an
 - the whole output must be the bytes that the full build wrote (`outputDiffers`). The units of the parts that joined are compared one by one before
   that, so a difference here is in a unit of the type descriptors, in the link unit, or in which units there are;
 - the index that the run put together from the rows of the last index and the rows of its own parts must be the index that the full build wrote,
-  list by list (`indexDiffers`).
+  list by list, and for the rows of each part by a hash of their bytes (`indexDiffers`).
 
 **"The last round is right by construction" needs a round, and says nothing of what no round makes.** The last round is one run of the passes over the
 final set of parts, so its parts are right if what it read of the others is still true. Whether it is still true is what the start and the comparing
@@ -359,11 +366,13 @@ first, as in every build. Then:
    key of the pool is not there;
 2. the output file, which is the bundle of the whole output of the run (`Backend.writeWhole`);
 3. the facts (`Files.writeBack`): the files of the parts of the last round, the file of the readers, and then the index, which names them by hash.
-   The files of the other parts are those that are there. The index is the one that a build of the whole program would write: the rows of the kept
-   parts are taken from the last index and numbered again, in the order in which `Assemble.indexOf` walks a whole program, together with the fresh
-   rows of the round's parts (`Assemble.indexMerged`). A specialization that no part holds any more has no row. A kept row that names something
-   which this build does not know, a name that two parts hold, or a count that does not add up ends the run (`kept-unknown`, `kept-twice`,
-   `kept-dangling`), and the build makes everything;
+   The files of the other parts are those that are there. The index is the one that a build of the whole program would write, byte for byte: the rows
+   of a kept part are the bytes that the last index has for it, copied as they are, and only its row in the head is made anew (its sections of the
+   state file as they are now, and the parts that it reads by their places in the new order). They stand beside the fresh rows of the round's parts,
+   in the order of the units (`Assemble.indexMerged`). A specialization that no part holds any more has no row. A kept part that reads a part which
+   the program has no more, a unit that is both made and kept, or kept rows that name a specialization which went away with a part that was made
+   again end the run (`kept-unknown`, `kept-twice`, `kept-dangling`), and the build makes everything. The names in the rows of the kept parts are
+   read for that only when a specialization did go away;
 4. the sweep of the store, with the entries of all units, parts, readers and the index in the manifest, and then the kept output
    (`Generate.keepOutput`), which is written last and only by a build that succeeded.
 
@@ -373,7 +382,8 @@ then finds `other-state-file` and makes everything, or finds every unit under it
 
 **When the build makes everything.** One list, and each is said on the line `FACTS skipped=0 reason=` of `--stats`; `skipped=1` is a build that left
 work out. The build then runs the representation, the inliner, global optimization and code generation on the whole program and writes all facts, as
-with `on`. It does not run the prediction check, which belongs to `predict` and `partial`.
+with `on`. It does not run the prediction check, which belongs to `predict` and `partial`. The table is the list: the tests read it
+(`test/scripts/facts_reasons.py`), and a build of theirs that gives a word which is not in it fails its case.
 
 | Reason | When |
 |---|---|
@@ -387,7 +397,15 @@ with `on`. It does not run the prediction check, which belongs to `predict` and 
 | `unit-gone`, `no-unit-cache` | the fragment cache does not have a unit under the key that the last build stored for it (a sweep, a store that was removed), or is off |
 | `late-check` | a node that the round made is over the stage arity limit. The full build then reports it as a clean build does |
 | `kept-unknown`, `kept-twice`, `kept-dangling` | the index cannot be put together from the rows that are kept |
+| `representation-failed` | the step that chooses the representations fails on the parts of a round (`what=` has its words). The full build then reports the fault as a clean build does, if it has it too |
+| `output-not-kept` | this build keeps no output (`KeptOutput.refusal`, a text output, a store that cannot be opened), and only a build that keeps its output may stand for the next one |
+| `no-store` | the store cannot be opened when the run starts |
+| `no-rows`, `no-output` | a round ended without the rows of code generation, or the run without an output, and gave no reason of its own. No way to either is known; the words are there so that such a build says something |
 | `write-failed` (on the line `written=0`) | a file of the facts could not be written. The index stays the old one, which the next build finds to be of another state file |
+
+Each of these is a value that the run returns, and the run has no step of its own that ends the build. The passes and generators that it shares with
+the full build keep their `crash` calls for states that no program should bring about (`Ops.assertStageArity`, for one). Nothing catches such a
+crash: the build ends with its message, and the facts and the kept output stay those of the last build.
 
 **When a file of a part is looked at.** A build that leaves work out reads the files of the parts that it needs rows of, and checks each against the
 hash that names it when it reads it (`Files.readPart`) or writes it (`Files.writeNamed`). A file of a part that it needs nothing of is not opened.
@@ -456,6 +474,13 @@ specialization. The checks on the graph of the monomorphizer have all nodes in e
 rows (`Load`), runs the representation, the inliner, global optimization and code generation a second time from these, and requires the same
 bytes. It includes what `predict` does. A field that decides nothing in the program at hand could be read wrong there unseen, so it also writes each row again as it was read
 (`Sound.sameRows`) and compares it with the file. It also says whether the facts of the build before could be used (`last=`). A failure stops the build with a message that starts with `names.facts:`.
+
+**The index that is read back is this build's.** The index of an entry point has one place in the store, so another build of the same folder that
+ran in the meantime has put its own there. `predict`, `verify` and `partial` each read the index back, and each compares what it reads with the
+bytes that this build wrote, by their length and hash (`Files.readIndexOf`). When another index is there, the check says so and compares nothing:
+`predicted=0 reason=another-index`, `verified=0 reason=another-index`, `partial=1 compared=0 reason=another-index`. The build then ends as it
+would alone, and the other build's facts stay. The files of the parts need no such care: each is found by the hash of its bytes.
+`check-facts-files.py`, `at once, held`, stops a build right after it has written its index, runs another from start to end, and lets the first go on.
 
 Rows cannot give everything there: the closure numbers inside a node come from the node itself, and `Sound` lists the hashes that it
 cannot check. That warm facts equal clean facts is tested by `--facts` of the three scripts for edits, and damage by `test/scripts/check-facts-files.py`. The random rows of

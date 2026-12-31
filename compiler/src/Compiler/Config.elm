@@ -563,15 +563,17 @@ and `maxPerDef` caps the groups of repeats merged in one body. `report`
 prints a census on stderr.
 
 `enabled` is off by default. When it is on, `hash` gets `cse=1`, and a token
-for each of the two limits that differs from `default`. `report` has no token.
+for `minCost` if it differs from `default`. `report` has no token.
 With `enabled` on, a build keeps no facts for the next one (`Compiler.Facts.Mode`).
 
 `hashMerge`, on by default, runs the pass in its hash-only mode when `enabled`
 is off: it merges the repeated hashes (`FNV.hash`) of one local variable within
 a function, and nothing else. That mode ignores `minCost` but not `maxPerDef`.
-When `hashMerge` is on, `hash` gets `hcse=1`, but no token for `maxPerDef` while
-`enabled` is off. With `enabled` on, hashes are merged as part of the general
-pass whatever `hashMerge` says.
+When `hashMerge` is on, `hash` gets `hcse=1`. With `enabled` on, hashes are
+merged as part of the general pass whatever `hashMerge` says.
+
+`maxPerDef` has a token in `hash` if it differs from `default` and either of the
+two is on, since the pass reads it in both modes.
 
 -}
 type alias CseConfig =
@@ -2076,12 +2078,13 @@ hash cfg =
                             else
                                 []
                            )
-                        ++ (if cfg.cse.maxPerDef /= default.cse.maxPerDef then
-                                [ "cseMax=" ++ String.fromInt cfg.cse.maxPerDef ]
 
-                            else
-                                []
-                           )
+                else
+                    []
+               )
+            -- The hash-only mode obeys this limit too (`Compiler.Pipeline.Steps.cse`).
+            ++ (if (cfg.cse.enabled || cfg.cse.hashMerge) && cfg.cse.maxPerDef /= default.cse.maxPerDef then
+                    [ "cseMax=" ++ String.fromInt cfg.cse.maxPerDef ]
 
                 else
                     []

@@ -16,6 +16,9 @@ and generates the program again from it.
            When every build left facts, the build after the one that ended early can use them.
   at once  two builds of one folder run at the same time, of two states of the source and started a little apart. Each writes the output of a clean
            build of one of the two. What they leave is no facts, or the whole facts of one of the two, and the next build is right.
+  at once, held   a build with `verify` or `partial` is stopped right after it has put its index in the store, another build of another state of the
+           source runs from start to end, and the first goes on. It finds the index of the other where its own was, says so (`another-index`),
+           compares nothing with it, and ends with the output of a clean build, as the other does and the build after them.
   at once with skip   the same with `names.facts` at `skip`, where a build makes only the parts that an edit concerns and takes the rest from the
            caches. Each of the two ends and writes the output of a clean build of one of the two states, and so do the three builds
            after them: of the first state, of the second, and of a third.
@@ -35,11 +38,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
 import facts_files
+import facts_reasons
 import small_edits_common as common
 
 CASE = "random-1000"
@@ -278,6 +283,76 @@ class Check:
             self.build(f"{what}: the build after", self.state(2 * i + 1), ".*")
             self.build(f"{what}: the build after that", self.state(2 * i + 2), "ok")
 
+    def at_once_held(self):
+        """A build is stopped as soon as the index in the store is another file than before, which is when it has put its own there. Then another
+        build of another state runs from start to end, and the first goes on. What it reads back after that is the index of the other build.
+
+        A stop can come too late, after the build has read the index back, and then the try shows nothing. So each mode is tried until two builds said
+        that they found another index, 12 times at most."""
+        if not hasattr(signal, "SIGSTOP"):
+            return
+        before = self.site
+        for mode in ("verify", "partial"):
+            site = self.site = self.new_site(f"at-once-held-{mode}")
+            site.config = {"names": {"facts": mode, "factsMost": 0}}
+            # The build that is stopped is of the program with the edit, and the other of the program without it, so the facts of the two differ in
+            # more than a number: a build that took the other's for its own would find that out.
+            unedited = {name: text + "\n\n-- state 51\n" for name, text in self.base.items()}
+            unedited["A.elm"] = unedited["A.elm"].replace(", String.fromInt (", ", String.fromInt (51 + ", 1)
+            states = [self.state(50), unedited, self.state(52)]
+            wanted = [site.clean(files)[0].data for files in states]
+            site.write(site.warm_dir, self.base)
+            self.check(f"at once, held, {mode}: the first build", site.run(site.warm_dir, "out", caches=True).data is not None)
+            site.keep()
+            said = 0
+            for attempt in range(12):
+                what = f"at once, held, {mode}, try {attempt}"
+                if attempt:
+                    site.restore()
+                index = files_of(site.warm_dir, facts_files.INDEX)
+                if len(index) != 1:
+                    self.check(f"{what}: one index", False, str(index))
+                    break
+                was = os.stat(index[0]).st_ino
+                site.write(site.warm_dir, states[0])
+                one = self.start("one")
+                held = False
+                try:
+                    while one.poll() is None:
+                        try:
+                            if os.stat(index[0]).st_ino != was:
+                                one.send_signal(signal.SIGSTOP)
+                                os.waitpid(one.pid, os.WUNTRACED)
+                                held = True
+                                break
+                        except FileNotFoundError:
+                            pass
+                    site.write(site.warm_dir, states[1])
+                    two = site.run(site.warm_dir, "two", caches=True)
+                finally:
+                    if held:
+                        one.send_signal(signal.SIGCONT)
+                log = one.communicate(timeout=600)[0].decode("utf-8", "replace")
+                with open(os.path.join(site.warm_dir, f"one-{attempt}.log"), "w", encoding="utf-8") as f:
+                    f.write(log)
+                self.check(f"{what}: the build that was stopped ends", one.returncode == 0, log.split("[gc-stats]")[0][-600:])
+                if one.returncode == 0:
+                    self.check(f"{what}: the build that was stopped: output", read(os.path.join(site.warm_dir, "one.mlir")) == wanted[0])
+                self.check(f"{what}: the other build: output", two.data is not None and two.data == wanted[1], "" if two.data else two.log.split("[gc-stats]")[0][-600:])
+                lines = re.findall(r"^FACTS (?:predicted|verified|partial=1 compared)=0 reason=another-index", log, re.M)
+                wrote = re.search(r"^FACTS written=1", log, re.M) is not None
+                if held and wrote and one.returncode == 0:
+                    # It wrote its index and was stopped before its end, so what it read back after the stop was the other's.
+                    self.check(f"{what}: it read the index back before the stop, or says that it found another", lines or re.search(r"^FACTS verified=1|^FACTS partial=1 compared=1", log, re.M), "no line")
+                said += bool(lines)
+                site.write(site.warm_dir, states[2])
+                after = site.run(site.warm_dir, "out", caches=True)
+                self.check(f"{what}: the build after: output", after.data is not None and after.data == wanted[2], "" if after.data else after.log.split("[gc-stats]")[0][-600:])
+                if said >= 2:
+                    break
+            self.check(f"at once, held, {mode}: a build found the index of another", said >= 1, f"none of {attempt + 1}")
+        self.site = before
+
     def at_once_skip(self):
         """As `at_once`, with the value `skip` and no limit on how much of the program an edit may reach, so that the builds leave work out."""
         before = self.site
@@ -293,6 +368,7 @@ class Check:
             found = re.search(r"^FACTS skipped=([01])(?: reason=(\S+))?", build.log, re.M)
             word = "ended early" if found is None else "left work out" if found[1] == "1" else f"made everything: {found[2]}"
             said[word] = said.get(word, 0) + 1
+            self.check(f"{what}: a reason of the list", not facts_reasons.unlisted(build.log), word)
 
         after("at once with skip: before", self.state(0))
         for i, wait in enumerate((0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 1.6)):
@@ -418,13 +494,14 @@ def main():
     ap.add_argument("--eco", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--every-file", action="store_true", help="damage with skip: every file of the caches, not two of each kind and four of the parts")
-    ap.add_argument("--only", choices=["damage", "failed", "off", "older", "at_once", "at_once_skip", "damage_skip"], help="only this check")
+    ap.add_argument("--only", choices=["damage", "failed", "off", "older", "at_once", "at_once_held", "at_once_skip", "damage_skip"], help="only this check")
     args = ap.parse_args()
     args.eco = os.path.abspath(args.eco)
     args.out = common.prepare_out(args.out)
     common.FACTS = "verify"
     c = Check(args)
-    for part in (c.damage, c.failed, c.off, c.older, c.at_once, c.at_once_skip, c.damage_skip):
+    c.check("the reasons about a file are in the list of all reasons", FILE_REASONS <= facts_reasons.listed(), str(sorted(FILE_REASONS - facts_reasons.listed())))
+    for part in (c.damage, c.failed, c.off, c.older, c.at_once, c.at_once_held, c.at_once_skip, c.damage_skip):
         if args.only not in (None, part.__name__):
             continue
         before = c.failures

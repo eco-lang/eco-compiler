@@ -56,36 +56,35 @@ problem { index, parts } =
         specs =
             List.foldl addSpecs Dict.empty parts
 
-        inIndex : { names : Array Name, links : Hashes.Links, hoistPrefix : Maybe Int }
-        inIndex =
-            let
-                links : { names : Array Name, links : Hashes.Links }
-                links =
-                    linksOf index
-            in
-            { names = links.names
-            , links = links.links
-            , hoistPrefix = List.indexedMap Tuple.pair index.strings |> List.filter (\( _, s ) -> s == CafHoistRun.hoistPrefix) |> List.head |> Maybe.map Tuple.first
-            }
+        -- The rows that the index has of each part, or nothing for one whose rows cannot be read.
+        segments : List (Maybe Parts.Segment)
+        segments =
+            List.map Parts.decodeSegment index.rows
+
+        read : List Parts.Segment
+        read =
+            List.filterMap identity segments
 
         owned : List Name
         owned =
-            List.take (List.length index.specs) index.names
+            List.concatMap (\segment -> List.take (List.length segment.specs) segment.names) read
 
         rowsOf : Dict Name Parts.SpecRow
         rowsOf =
-            Dict.fromList (List.map2 Tuple.pair owned index.specs)
+            List.foldl (\segment acc -> List.foldl (\( name, row ) -> Dict.insert name row) acc (List.map2 Tuple.pair segment.names segment.specs)) Dict.empty read
     in
     firstOf
-        [ \() -> check (owned == List.concatMap ownNames parts) "the index has other specializations than the parts"
+        [ \() -> check (List.length read == List.length segments && List.length segments == List.length index.parts) "the rows of a part in the index cannot be read"
+        , \() -> check (owned == List.concatMap ownNames parts) "the index has other specializations than the parts"
         , \() -> check (List.length index.parts == List.length parts) "the index has another number of parts"
         , \() -> check (List.map .unit index.parts == List.map .unit parts) "the index has another key of a unit than the part"
         , \() -> check (List.all (inBuckets index) parts) "the index has another number of units for a module"
         , \() ->
             firstOf
-                (List.map2
-                    (\row part () -> partProblem index inIndex rowsOf specs row part |> Maybe.map (\what -> what ++ " in part " ++ part.label))
+                (List.map3
+                    (\row segment part () -> partProblem index (linksOf segment) rowsOf specs row part |> Maybe.map (\what -> what ++ " in part " ++ part.label))
                     index.parts
+                    read
                     parts
                 )
         ]
@@ -166,22 +165,29 @@ sameRows gathered rows { index, parts } =
             in
             firstOf (List.map2 (\name spec -> specRows ( name, spec )) part.names part.specs)
 
-        sameInIndex : Mono.SpecId -> Dict Mono.SpecId row -> (row -> Codec.Acc -> Codec.Acc) -> Maybe Stored -> Bool
-        sameInIndex =
-            same index
-
-        indexRows : Name -> Parts.SpecRow -> () -> Maybe String
-        indexRows name spec () =
-            Dict.get name specIds
-                |> Maybe.andThen
-                    (\specId ->
-                        firstOf
-                            [ \() -> check (sameInIndex specId rows.adds (Rows.sourceE ctx) spec.adds) "adds"
-                            , \() -> check (sameInIndex specId rows.graph (Rows.graphE ctx) spec.graph) "graph"
-                            , \() -> check (sameInIndex specId rows.chain (Rows.chainE ctx) spec.chain) "chain"
-                            ]
-                            |> Maybe.map (\what -> "the " ++ what ++ " row is read as another one, of " ++ StableNames.symbolOf gathered.registry specId)
-                    )
+        -- The rows that the index has of a part, which have tables of their own.
+        indexRows : Parts.Segment -> List (() -> Maybe String)
+        indexRows segment =
+            let
+                sameInIndex : Mono.SpecId -> Dict Mono.SpecId row -> (row -> Codec.Acc -> Codec.Acc) -> Maybe Stored -> Bool
+                sameInIndex =
+                    same segment
+            in
+            List.map2
+                (\name spec () ->
+                    Dict.get name specIds
+                        |> Maybe.andThen
+                            (\specId ->
+                                firstOf
+                                    [ \() -> check (sameInIndex specId rows.adds (Rows.sourceE ctx) spec.adds) "adds"
+                                    , \() -> check (sameInIndex specId rows.graph (Rows.graphE ctx) spec.graph) "graph"
+                                    , \() -> check (sameInIndex specId rows.chain (Rows.chainE ctx) spec.chain) "chain"
+                                    ]
+                                    |> Maybe.map (\what -> "the " ++ what ++ " row is read as another one, of " ++ StableNames.symbolOf gathered.registry specId)
+                            )
+                )
+                segment.names
+                segment.specs
 
         -- The index says which members of lambda sets a specialization holds, and the row of its closures has them.
         holders : () -> Maybe String
@@ -197,7 +203,7 @@ sameRows gathered rows { index, parts } =
                 |> List.head
                 |> Maybe.map (\( specId, _, _ ) -> "the index has other members of lambda sets than the row of the closures, of " ++ StableNames.symbolOf gathered.registry specId)
     in
-    firstOf (List.map partRows parts ++ List.map2 indexRows index.names index.specs ++ [ holders ])
+    firstOf (List.map partRows parts ++ List.concatMap indexRows (List.filterMap Parts.decodeSegment index.rows) ++ [ holders ])
 
 
 {-| Tells whether these are the representations that the index has. They are what was chosen from the rows.
@@ -218,11 +224,11 @@ sameForms gathered chosen index =
 
         stored : List ( Int, String ) -> List ( Name, String )
         stored =
-            named (Hashes.tableOf index.strings index.rows)
+            named (Hashes.tableOf index.forms.strings index.forms.rows)
     in
-    (here forms.erased == stored (List.map (\row -> ( row, "" )) index.erased))
-        && (here forms.nullable == stored index.nullable)
-        && (here forms.tagged == stored index.tagged)
+    (here forms.erased == stored (List.map (\row -> ( row, "" )) index.forms.erased))
+        && (here forms.nullable == stored index.forms.nullable)
+        && (here forms.tagged == stored index.forms.tagged)
 
 
 {-| Tells whether the bucket in the label of a part is one that its module has. A module of which the program has nothing is not in the
@@ -334,7 +340,7 @@ addSpecs part acc =
     List.foldl add acc (List.map2 Tuple.pair part.names part.specs)
 
 
-partProblem : Parts.Index -> { names : Array Name, links : Hashes.Links, hoistPrefix : Maybe Int } -> Dict Name Parts.SpecRow -> Dict Name Spec -> Parts.PartRow -> Part -> Maybe String
+partProblem : Parts.Index -> { names : Array Name, links : Hashes.Links } -> Dict Name Parts.SpecRow -> Dict Name Spec -> Parts.PartRow -> Part -> Maybe String
 partProblem index inIndex rowsOf specs row part =
     let
         file : { names : Array Name, links : Hashes.Links }
@@ -348,10 +354,6 @@ partProblem index inIndex rowsOf specs row part =
         homes : Set String
         homes =
             Set.fromList (List.map Tuple.first row.sections)
-
-        textAt : Int -> String
-        textAt =
-            inIndex.links.closureOf
 
         plain : String -> Bool
         plain =
@@ -380,8 +382,8 @@ partProblem index inIndex rowsOf specs row part =
                     in
                     firstOf
                         [ \() -> check (Parts.nameOf spec.symbol == name) "the name is not that of the symbol"
-                        , \() -> check (textAt inIndexRow.home == "" || Set.member (textAt inIndexRow.home) homes) "the index has a module that is none of the sections of the part"
-                        , \() -> check (not (plain (textAt inIndexRow.name)) || String.contains (textAt inIndexRow.name) spec.symbol) "the index has another name"
+                        , \() -> check (inIndexRow.home == "" || Set.member inIndexRow.home homes) "the index has a module that is none of the sections of the part"
+                        , \() -> check (not (plain inIndexRow.name) || String.contains inIndexRow.name spec.symbol) "the index has another name"
                         , \() -> check (inIndexRow.live == (spec.emit /= Nothing)) "the index is wrong about whether the program has it"
                         , \() -> check ((spec.slice /= "") == inIndexRow.live) "it has a slice and is not in the program, or the other way round"
                         , \() -> check (List.map (digestIn inIndex.names) inIndexRow.refs == List.map (digestIn file.names) spec.final) "the index has other references"
@@ -411,7 +413,7 @@ partProblem index inIndex rowsOf specs row part =
         isHoisted name =
             case Dict.get name rowsOf of
                 Just inIndexRow ->
-                    inIndexRow.live && inIndex.hoistPrefix == Just inIndexRow.name
+                    inIndexRow.live && inIndexRow.name == CafHoistRun.hoistPrefix
 
                 Nothing ->
                     False

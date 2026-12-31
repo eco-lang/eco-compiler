@@ -312,7 +312,8 @@
         "        n * 5",
         "        let\n            ( p, q ) =\n                F.g n 9\n        in\n        p * q"
       ]
-    ]
+    ],
+    "smoke": true
   },
   "hashed-lost": {
     "relation": "R46",
@@ -515,7 +516,8 @@
       "inline": {
         "postMonoThreshold": 25
       }
-    }
+    },
+    "smoke": true
   },
   "rep6e": {
     "relation": "R42",

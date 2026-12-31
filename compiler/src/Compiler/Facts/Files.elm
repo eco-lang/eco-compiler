@@ -1,4 +1,4 @@
-module Compiler.Facts.Files exposing (Done, write, writeBack, renamed, spoil, Facts, read, readIndex, readParts, readReaders)
+module Compiler.Facts.Files exposing (Done, write, writeBack, renamed, spoil, Facts, read, readOf, readIndex, readIndexOf, readParts, readReaders)
 
 {-| Writes the facts of a build into the store and reads them again (`Compiler.Facts.Parts`).
 
@@ -6,7 +6,7 @@ Each part has a file named by the hash of its bytes, so a part that is the same 
 again, and two builds that write at the same time do not harm each other. The index is written last and replaces the one
 of the build before. So whoever finds an index finds the parts that it names, or, if one is gone or damaged, has no facts.
 
-@docs Done, write, writeBack, renamed, spoil, Facts, read, readIndex, readParts, readReaders
+@docs Done, write, writeBack, renamed, spoil, Facts, read, readOf, readIndex, readIndexOf, readParts, readReaders
 
 -}
 
@@ -24,18 +24,20 @@ import Time
 
 
 {-| What came of it: the entries of the store that are in use, the times of the steps in milliseconds, and the counts as `--stats` prints them.
+`index` has the bytes of the index that was written, by which the build knows its own index from that of another build (`readIndexOf`).
 -}
 type alias Done =
     { entries : List String
     , times : List ( String, Int )
     , line : String
     , whole : Maybe Assemble.Whole
+    , index : Maybe Bytes
     }
 
 
 refused : String -> Done
 refused reason =
-    { entries = [], times = [], line = "written=0 reason=" ++ reason, whole = Nothing }
+    { entries = [], times = [], line = "written=0 reason=" ++ reason, whole = Nothing, index = Nothing }
 
 
 {-| What is known while the parts are written, the last part first.
@@ -205,6 +207,7 @@ writeIndex store files key env prepareMs progress =
                                                                     , "indexBytes=" ++ String.fromInt (Bytes.width bytes)
                                                                     ]
                                                             , whole = Just (Assemble.wholeOf env)
+                                                            , index = Just bytes
                                                             }
 
                                                         else
@@ -259,6 +262,7 @@ writeBack store key facts =
                                                         , "indexBytes=" ++ String.fromInt (Bytes.width bytes)
                                                         ]
                                                 , whole = Nothing
+                                                , index = Just bytes
                                                 }
 
                                             else
@@ -308,16 +312,24 @@ type alias Facts =
 -}
 read : Store -> String -> Task Never (Result String Facts)
 read store key =
-    readIndex store key
-        |> Task.andThen
-            (\found ->
-                case found of
-                    Err reason ->
-                        Task.succeed (Err reason)
+    readIndex store key |> Task.andThen (withParts store)
 
-                    Ok index ->
-                        readParts store index.parts |> Task.map (Result.map (\parts -> { index = index, parts = parts }))
-            )
+
+{-| Does what `read` does for the index that this build wrote (`readIndexOf`).
+-}
+readOf : Store -> String -> Bytes -> Task Never (Result String Facts)
+readOf store key written =
+    readIndexOf store key written |> Task.andThen (withParts store)
+
+
+withParts : Store -> Result String Parts.Index -> Task Never (Result String Facts)
+withParts store found =
+    case found of
+        Err reason ->
+            Task.succeed (Err reason)
+
+        Ok index ->
+            readParts store index.parts |> Task.map (Result.map (\parts -> { index = index, parts = parts }))
 
 
 {-| Reads only the index.
@@ -336,6 +348,41 @@ readIndex store key =
 
                     Store.Found index ->
                         Ok index
+            )
+
+
+{-| Reads the index with the key `key` if it is the one that this build wrote, whose bytes are `written`. The index of an entry point has one place in
+the store, so another build of the same entry point that ran in the meantime has put its own there. The result is then `Err "another-index"`: what is
+there says nothing of this build, and is left as it is.
+-}
+readIndexOf : Store -> String -> Bytes -> Task Never (Result String Parts.Index)
+readIndexOf store key written =
+    let
+        hash : String
+        hash =
+            Rows.hashOf written
+    in
+    Store.readEntry store
+        Store.IndexEntry
+        key
+        (\bytes ->
+            if Bytes.width bytes == Bytes.width written && Rows.hashOf bytes == hash then
+                Maybe.map Ok (Parts.decodeIndex bytes)
+
+            else
+                Just (Err "another-index")
+        )
+        |> Task.map
+            (\found ->
+                case found of
+                    Store.Missing ->
+                        Err "no-index"
+
+                    Store.Damaged ->
+                        Err "damaged-index"
+
+                    Store.Found result ->
+                        result
             )
 
 

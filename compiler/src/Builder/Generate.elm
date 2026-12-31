@@ -3627,8 +3627,8 @@ writeBuilt form ecoConfig stats cacheRoot keeps { monoGraph, facts, files, befor
                     |> Task.andThen
                         (\( output, generated ) ->
                             writeFacts ecoConfig stats cacheRoot entryHome files before generated.facts
-                                |> Task.andThen (\( names, predicted ) -> checkPartial ecoConfig stats cacheRoot entryHome target partial predicted output |> Task.map (\_ -> names))
-                                |> Task.andThen (\names -> verifyFacts ecoConfig stats cacheRoot entryHome target again generated.facts names output |> Task.map (\_ -> names))
+                                |> Task.andThen (\wrote -> checkPartial ecoConfig stats cacheRoot entryHome target partial wrote.index wrote.predicted output |> Task.map (\_ -> wrote))
+                                |> Task.andThen (\wrote -> verifyFacts ecoConfig stats cacheRoot entryHome target again generated.facts wrote.names wrote.index output |> Task.map (\_ -> wrote.names))
                                 |> Task.map (\names -> ( Maybe.andThen (keptIf keeps) output, { generated | facts = Nothing, cacheUse = Maybe.map (withEntries names) generated.cacheUse } ))
                         )
                     |> Task.andThen
@@ -3709,10 +3709,11 @@ withEntries names use =
 
 
 {-| Writes the facts for the next build, if this build collected some: a file for each part, but for those that are there
-from an earlier build, and then the index, which names them all. Returns the names of the files, and the parts that the prediction
-joined, if the build made one (`checkPrediction`).
+from an earlier build, and then the index, which names them all. Returns the names of the files, the parts that the prediction
+joined, if the build made one (`checkPrediction`), and the bytes of the index that it wrote, by which a later step knows it from the index of another
+build that ran in the meantime (`FactFiles.readIndexOf`).
 -}
-writeFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.StateFiles -> Maybe PredictRun.Before -> Maybe Gather.Gathered -> Task Exit.Generate ( List String, Maybe (Dict String ( Int, String )) )
+writeFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.StateFiles -> Maybe PredictRun.Before -> Maybe Gather.Gathered -> Task Exit.Generate { names : List String, predicted : Maybe (Dict String ( Int, String )), index : Maybe Bytes }
 writeFacts ecoConfig stats cacheRoot entryHome maybeFiles maybeBefore maybeFacts =
     case ( maybeFiles, maybeFacts ) of
         ( Just files, Just facts ) ->
@@ -3725,8 +3726,8 @@ writeFacts ecoConfig stats cacheRoot entryHome maybeFiles maybeBefore maybeFacts
                                 FEStats.recordDetails stats FEStats.PhaseFacts (List.reverse facts.times ++ done.times)
                                     |> Task.mapError never
                                     |> Task.andThen (\_ -> factsLine stats done.line)
-                                    |> Task.andThen (\_ -> checkPrediction ecoConfig stats cacheRoot entryHome done.whole maybeBefore)
-                                    |> Task.map (\predicted -> ( done.entries, predicted ))
+                                    |> Task.andThen (\_ -> checkPrediction ecoConfig stats cacheRoot entryHome done.whole done.index maybeBefore)
+                                    |> Task.map (\predicted -> { names = done.entries, predicted = predicted, index = done.index })
                             )
                 )
 
@@ -3745,22 +3746,22 @@ writeFacts ecoConfig stats cacheRoot entryHome maybeFiles maybeBefore maybeFacts
                 ( _, Nothing ) ->
                     factsLine stats "written=0 reason=no-state-file"
             )
-                |> Task.map (\_ -> ( [], Nothing ))
+                |> Task.map (\_ -> { names = [], predicted = Nothing, index = Nothing })
 
 
 {-| Works out what the edit can have changed, from the facts of the last build, and fails when this build made something else for a part that was
-called unchanged.
+called unchanged. `maybeIndex` has the bytes of the index that this build wrote.
 -}
-checkPrediction : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.Whole -> Maybe PredictRun.Before -> Task Exit.Generate (Maybe (Dict String ( Int, String )))
-checkPrediction ecoConfig stats cacheRoot entryHome maybeWhole maybeBefore =
-    case ( maybeWhole, maybeBefore ) of
-        ( Just whole, Just before ) ->
+checkPrediction : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.Whole -> Maybe Bytes -> Maybe PredictRun.Before -> Task Exit.Generate (Maybe (Dict String ( Int, String )))
+checkPrediction ecoConfig stats cacheRoot entryHome maybeWhole maybeIndex maybeBefore =
+    case ( maybeWhole, maybeIndex, maybeBefore ) of
+        ( Just whole, Just written, Just before ) ->
             Task.io (Store.open cacheRoot (Slices.stamp ecoConfig))
                 |> Task.andThen
                     (\maybeStore ->
                         case maybeStore of
                             Just store ->
-                                Task.io (PredictRun.run ecoConfig store (factsKey entryHome) whole before)
+                                Task.io (PredictRun.run ecoConfig store (factsKey entryHome) written whole before)
                                     |> Task.andThen
                                         (\report ->
                                             factsLine stats report.line
@@ -3786,10 +3787,10 @@ checkPrediction ecoConfig stats cacheRoot entryHome maybeWhole maybeBefore =
 
 
 {-| Compares what the partial run made with what the build made and wrote, and fails when it is not the same. `output` has the bytes of the output that the
-build wrote, if it wrote bytecode. What the run read and made is written to a file next to `target`.
+build wrote, if it wrote bytecode, and `written` those of the index that it wrote. What the run read and made is written to a file next to `target`.
 -}
-checkPartial : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Partial -> Maybe (Dict String ( Int, String )) -> Maybe Bytes -> Task Exit.Generate ()
-checkPartial ecoConfig stats cacheRoot entryHome target maybePartial predicted output =
+checkPartial : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Partial -> Maybe Bytes -> Maybe (Dict String ( Int, String )) -> Maybe Bytes -> Task Exit.Generate ()
+checkPartial ecoConfig stats cacheRoot entryHome target maybePartial written predicted output =
     case maybePartial of
         Nothing ->
             Task.succeed ()
@@ -3803,7 +3804,7 @@ checkPartial ecoConfig stats cacheRoot entryHome target maybePartial predicted o
                     (\maybeStore ->
                         case maybeStore of
                             Just store ->
-                                Task.io (PartialRun.check store (factsKey entryHome) begun run predicted output) |> Task.map (Tuple.pair maybeStore)
+                                Task.io (PartialRun.check store (factsKey entryHome) written begun run predicted output) |> Task.map (Tuple.pair maybeStore)
 
                             Nothing ->
                                 Task.succeed ( maybeStore, { lines = [ "partial=1 compared=0 reason=no-store" ], compared = False, wrong = Nothing, files = [] } )
@@ -3873,9 +3874,13 @@ lastFacts ecoConfig stats entryHome stateFile state output graph =
 
 {-| Reads the facts that this build has written and makes the output again, with the tables of every step after the monomorphizer made from
 them, and fails when it is not the same. The other output stays next to `target` then.
+
+`written` has the bytes of the index that the build wrote. When the index of another build is in its place by now, nothing is made again, and a line says
+so (`FactFiles.readIndexOf`).
+
 -}
-verifyFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Again -> Maybe Gather.Gathered -> List String -> Maybe Bytes -> Task Exit.Generate ()
-verifyFacts ecoConfig stats cacheRoot entryHome target maybeAgain maybeFacts names maybeOutput =
+verifyFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Again -> Maybe Gather.Gathered -> List String -> Maybe Bytes -> Maybe Bytes -> Task Exit.Generate ()
+verifyFacts ecoConfig stats cacheRoot entryHome target maybeAgain maybeFacts names written maybeOutput =
     case ( ( maybeAgain, maybeFacts ), ( names, maybeOutput ) ) of
         ( ( Just again, Just gathered ), ( _ :: _, Just output ) ) ->
             let
@@ -3910,7 +3915,12 @@ verifyFacts ecoConfig stats cacheRoot entryHome target maybeAgain maybeFacts nam
                             (\maybeStore ->
                                 case maybeStore of
                                     Just store ->
-                                        FactFiles.read store (factsKey entryHome)
+                                        case written of
+                                            Just bytes ->
+                                                FactFiles.readOf store (factsKey entryHome) bytes
+
+                                            Nothing ->
+                                                FactFiles.read store (factsKey entryHome)
 
                                     Nothing ->
                                         Task.succeed (Err "no-store")
@@ -3950,6 +3960,9 @@ verifyFacts ecoConfig stats cacheRoot entryHome target maybeAgain maybeFacts nam
                         |> Task.andThen
                             (\( loaded, times ) ->
                                 case loaded of
+                                    Err "another-index" ->
+                                        factsLine stats "verified=0 reason=another-index"
+
                                     Err reason ->
                                         wrong ("the facts cannot be read: " ++ reason)
 

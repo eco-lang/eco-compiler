@@ -9,7 +9,8 @@
                 "        pick n (List.map (\\i -> ( i, acc )) (List.range n acc))\n"
             ]
         ],
-        "parts": 4
+        "parts": 4,
+        "smoke": true
     },
     "r1-chain-gained": {
         "why": "Rule 1. C.f gains a $sret worker. B.g, which returns its result and loops, has none, and H.h calls B.g.",
@@ -32,7 +33,8 @@
                 "pick (List.reverse [ ( acc, n ), ( n, acc ) ])"
             ]
         ],
-        "parts": 5
+        "parts": 5,
+        "smoke": true
     },
     "r1-sret-chain-gained": {
         "why": "Rule 1, fault E. C.f gains a $sret worker, so B.g, which returns the result of C.f, gains one too.",
@@ -126,7 +128,8 @@
                 "keep [ p, p ]"
             ]
         ],
-        "parts": 6
+        "parts": 6,
+        "smoke": true
     },
     "r1-psplit-chain-gained": {
         "why": "Rule 1. C.f gains a $psplit worker, so B.g, which passes its pair on whole to C.f, gains one too.",
@@ -527,7 +530,8 @@
                 "        ( n, 6 )\n"
             ]
         ],
-        "parts": 2
+        "parts": 2,
+        "smoke": true
     },
     "deep-pass-6": {
         "why": "Rule 1. The edited function passes its pair on to a chain of functions, 6 modules deep. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
@@ -597,7 +601,8 @@
                 "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255, B.f256 ])\n"
             ]
         ],
-        "parts": 4
+        "parts": 4,
+        "smoke": true
     },
     "bucket-down": {
         "why": "Rule 5, fault F. The live specs of B go from 257 to 256, so the number of its units changes.",
@@ -741,7 +746,8 @@
                 "        d (n - 1) + List.sum (List.map E.e (List.reverse [ n, 2 ]))\n"
             ]
         ],
-        "parts": 8
+        "parts": 8,
+        "smoke": true
     },
     "gone-unrevive": {
         "why": "Rule 5. The use of a function as a value goes. It is copied into its other caller and must be dropped.",
@@ -753,7 +759,8 @@
                 "        d (n - 1) + E.e n\n"
             ]
         ],
-        "parts": 8
+        "parts": 8,
+        "smoke": true
     },
     "hashed-g-edit": {
         "why": "Rule 1. The function with the $hashed worker is edited. The calls that ask for the worker are in a module that is not.",
@@ -777,7 +784,8 @@
                 "        let\n            p =\n                G.g pr n\n        in\n        List.map Hash.hashed (List.reverse [ p, p ])\n"
             ]
         ],
-        "parts": 5
+        "parts": 5,
+        "smoke": true
     },
     "hashed-seed-new": {
         "why": "Rules 1 and 3, fault H. A call that asks for a $hashed worker of G.g comes. G is not edited.",
@@ -914,7 +922,8 @@
                 "text =\n    wrap >> Text\n\n\nwrap : String -> String\nwrap s =\n    s ++ \"#\"\n"
             ]
         ],
-        "parts": 4
+        "parts": 4,
+        "smoke": true
     },
     "plain1a": {
         "why": "Front, facts that cross modules. B gets a definition made with << that B.fromChars calls.",
@@ -1105,7 +1114,8 @@
                 "sub : number -> Int -> Int\n"
             ]
         ],
-        "parts": 3
+        "parts": 3,
+        "smoke": true
     },
     "arity-set": {
         "why": "Rule 3. Oth starts to use Lib.same at another arity, so Lib.opt gets a second instance. Bas passes it to Mid and is not edited.",
@@ -1176,7 +1186,8 @@
                 "    String.fromInt (Lib.size \"x\" n)\n"
             ]
         ],
-        "parts": 5
+        "parts": 5,
+        "smoke": true
     },
     "member-arity": {
         "why": "Rule 4. A function that Mid knows only as a lambda-set member takes one parameter and returns a function.",
@@ -1579,7 +1590,8 @@
                 "        M0.f11 9\n            (case M0.f11 7 8 of\n                ( a1, b1 ) ->\n                    a1 * 2 - b1\n            )\n"
             ]
         ],
-        "parts": 6
+        "parts": 6,
+        "smoke": true
     },
     "random-1188": {
         "why": "Rule 4, a lambda whose owner goes: its new symbol must reach the caller. A random program that a prototype got wrong.",
@@ -1766,7 +1778,8 @@
                 "        { init = \\n -> ( n, Cmd.batch [ out (String.join \",\" (results n)), save (Just \"x\") ] )\n"
             ]
         ],
-        "parts": 3
+        "parts": 3,
+        "smoke": true
     },
     "r3-kernel-alias": {
         "why": "Rule 3. U starts to call H.h, which calls an alias of a kernel function. Then the alias is of another kernel function. The copied alias leaves no reference.",
@@ -1876,7 +1889,8 @@
                 "    else\n",
                 "    else\n        -- twice\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "end-blank-lines": {
         "why": "Ends at check 1. Blank lines are added at the top, so every position in the module changes.",
@@ -1987,7 +2001,8 @@
                 "1 + g (n - 1) [ n ] [ a ]",
                 "1 + g (n - 1) [ b ] a"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "growing-two-circles": {
         "why": "Two pairs of functions whose types grow for ever, of which E's come first in main and D's by name. The message must name the same one in a warm build and in a clean one.",
@@ -2003,7 +2018,8 @@
                 "1 + q (n - 1) x",
                 "1 + q (n - 1) (Just x)"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "growing-local": {
         "why": "Two local functions that call each other: at one type, then at ever larger ones.",
@@ -2349,7 +2365,8 @@
                 "    if n <= 0 then\n        f n\n\n    else\n        f4 f (n - 1) - f ((1 - n) * ((\\( a1, b1 ) -> a1 * 2 - b1) (f1 4 5)))"
             ]
         ],
-        "parts": 7
+        "parts": 7,
+        "smoke": true
     },
     "random-20087": {
         "why": "Whole-program steps. The code of a specialization made for a lambda alone changes, and with it only a part that has no other change. A random program that the prediction got wrong.",
@@ -2487,7 +2504,8 @@
                     "        i + 8\n"
                 ]
             ]
-        ]
+        ],
+        "smoke": true
     },
     "type-only-row": {
         "why": "Types. Only a type inside a function changes, to another one without a layout: its row differs in the type and in nothing else, and the functions that take the body in have other code.",
@@ -2550,7 +2568,8 @@
                 "module P exposing (..)\n\nimport Lib\n\n"
             ]
         ],
-        "sameOutput": true
+        "sameOutput": true,
+        "smoke": true
     },
     "open-type-field": {
         "why": "Pass.pick keeps the type variable of T.Id open. The type gets a second field, is no longer erased, and Pass is not found.",
@@ -2665,7 +2684,8 @@
                 "        List.foldl (\\p q -> p * q + 5 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 2 (List.range 1 x)\n",
                 "        List.foldl (\\p q -> p * q + 5 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 9 (List.range 1 x)\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "print-shape-of-field": {
         "why": "A field of a constructor gets another wrapper type, which is erased to the same type. The other modules only pass the value on, or print it. What is left of the constructor after erasure is the same, and what it is printed with is not.",
@@ -2702,7 +2722,8 @@
                 ]
             ]
         ],
-        "sameOutput": true
+        "sameOutput": true,
+        "smoke": true
     },
     "null-word-depth": {
         "why": "Rule 2, null words. Outer holds its empty constructor as a null word, and which word that is hangs on how deep it is nested: Inner is held the same way. Inner gets a third constructor and is no longer held so, and Outer gets another word. M has only a case on Outer, and nothing in it names Inner.",
@@ -2798,7 +2819,8 @@
         "parts": 2,
         "knownFailWith": {
             "verify": "the second code generation of the value verify crashes with MONO_019 (two different lambdas under one name in two output units): a body with a lambda that the inliner copied into two units. In the stage 5 compiler too; not a fault of the facts"
-        }
+        },
+        "smoke": true
     },
     "fusion-loop-callback-cycle-far": {
         "why": "As fusion-loop-callback-cycle, with one function more in between: X.h hands the lambda of M.g on to Y.k, both recursive, and the edit makes Y.k call it. The part of B reads M.g and X.h, and neither changes: only whether M.g is in a cycle does, there and back.",
@@ -2880,7 +2902,8 @@
                 "    | Q (List Int)\n",
                 "    | Q (List Int)\n    | S\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-add-constructor-floats": {
         "why": "A constructor is added to a type with two unboxed fields. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2891,7 +2914,8 @@
                 "    = P Float Float\n",
                 "    = P Float Float\n    | Q Int\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-third-constructor": {
         "why": "A third constructor with a boxed field is added. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2902,7 +2926,8 @@
                 "    | Q Int\n",
                 "    | Q Int\n    | S (List Int)\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-char-fields": {
         "why": "A constructor without fields is added to a type with a Char and an Int. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2913,7 +2938,8 @@
                 "    = P Char Int\n",
                 "    = P Char Int\n    | Q\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-plain": {
         "why": "The type is no longer a wrapper that is erased, and no specialization has a constructor of it. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2924,7 +2950,8 @@
                 "    = X Int\n\n",
                 "    = X Int\n    | Y\n\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-json-auto": {
         "why": "As form-plain, and the values come from Json.Auto. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2935,7 +2962,8 @@
                 "    = X Int\n\n",
                 "    = X Int\n    | Y\n\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "form-below": {
         "why": "The type whose form changes is only inside another type. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
@@ -2946,7 +2974,8 @@
                 "    = D Int\n\n",
                 "    = D Int\n    | E\n\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "pool-rename": {
         "why": "A constructor is renamed that only the type descriptors name. No part changes, but the output does.",
@@ -2957,7 +2986,8 @@
                 "    | Y\n",
                 "    | Yy\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "dynamic-type-refused": {
         "why": "A type three levels below a type that Json.Auto reads gets a function. The build must fail, though no part differs.",
@@ -2980,7 +3010,8 @@
                 "        B.len [] n\n",
                 "        n + 2\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "unit-second": {
         "why": "A module gets a second unit because functions were added. Passes.",
@@ -2991,7 +3022,8 @@
                 "    else\n        n\n",
                 "    else\n        f250 (n + 5)\n\n\nf250 : Int -> Int\nf250 n =\n    if n > 9000 then\n        f250 (n - 251)\n\n    else\n        f251 (n + 6)\n\n\nf251 : Int -> Int\nf251 n =\n    if n > 9000 then\n        f251 (n - 252)\n\n    else\n        f252 (n + 7)\n\n\nf252 : Int -> Int\nf252 n =\n    if n > 9000 then\n        f252 (n - 253)\n\n    else\n        f253 (n + 1)\n\n\nf253 : Int -> Int\nf253 n =\n    if n > 9000 then\n        f253 (n - 254)\n\n    else\n        f254 (n + 2)\n\n\nf254 : Int -> Int\nf254 n =\n    if n > 9000 then\n        f254 (n - 255)\n\n    else\n        f255 (n + 3)\n\n\nf255 : Int -> Int\nf255 n =\n    if n > 9000 then\n        f255 (n - 256)\n\n    else\n        f256 (n + 4)\n\n\nf256 : Int -> Int\nf256 n =\n    if n > 9000 then\n        f256 (n - 257)\n\n    else\n        f257 (n + 5)\n\n\nf257 : Int -> Int\nf257 n =\n    if n > 9000 then\n        f257 (n - 258)\n\n    else\n        f258 (n + 6)\n\n\nf258 : Int -> Int\nf258 n =\n    if n > 9000 then\n        f258 (n - 259)\n\n    else\n        f259 (n + 7)\n\n\nf259 : Int -> Int\nf259 n =\n    if n > 9000 then\n        f259 (n - 260)\n\n    else\n        f260 (n + 1)\n\n\nf260 : Int -> Int\nf260 n =\n    if n > 9000 then\n        f260 (n - 261)\n\n    else\n        f261 (n + 2)\n\n\nf261 : Int -> Int\nf261 n =\n    if n > 9000 then\n        f261 (n - 262)\n\n    else\n        n\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "free-variable-number": {
         "why": "One string changes in Z. A stored emit row in P holds the number of a type variable that nothing fixes, and a warm build numbers it otherwise than a clean one. Then predict and partial stop with \"wrongly called unchanged\" though nothing is wrong.",
@@ -3068,7 +3100,8 @@
                 "    | S String\n",
                 "    | S (List Int)\n"
             ]
-        ]
+        ],
+        "smoke": true
     },
     "null-word-2-fields": {
         "why": "Rule 2, null words, 2 types deep, and nothing else is edited. A constructor with two fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
@@ -3190,7 +3223,8 @@
                 "zflipfunctiontestFil223 : Int -> Int\nzflipfunctiontestFil223 n =\n    ",
                 "zflipfunctiontestFil223 : Int -> Int\nzflipfunctiontestFil223 n =\n    if n > 9000 then\n        zflipfunctiontestFil223 (n - 224)\n\n    else\n        zflipfunctiontestFil224 n\n\n\nzflipfunctiontestFil224 : Int -> Int\nzflipfunctiontestFil224 n =\n    if n > 9000 then\n        zflipfunctiontestFil224 (n - 225)\n\n    else\n        zflipfunctiontestFil225 n\n\n\nzflipfunctiontestFil225 : Int -> Int\nzflipfunctiontestFil225 n =\n    if n > 9000 then\n        zflipfunctiontestFil225 (n - 226)\n\n    else\n        zflipfunctiontestFil226 n\n\n\nzflipfunctiontestFil226 : Int -> Int\nzflipfunctiontestFil226 n =\n    if n > 9000 then\n        zflipfunctiontestFil226 (n - 227)\n\n    else\n        zflipfunctiontestFil227 n\n\n\nzflipfunctiontestFil227 : Int -> Int\nzflipfunctiontestFil227 n =\n    if n > 9000 then\n        zflipfunctiontestFil227 (n - 228)\n\n    else\n        zflipfunctiontestFil228 n\n\n\nzflipfunctiontestFil228 : Int -> Int\nzflipfunctiontestFil228 n =\n    if n > 9000 then\n        zflipfunctiontestFil228 (n - 229)\n\n    else\n        zflipfunctiontestFil229 n\n\n\nzflipfunctiontestFil229 : Int -> Int\nzflipfunctiontestFil229 n =\n    if n > 9000 then\n        zflipfunctiontestFil229 (n - 230)\n\n    else\n        zflipfunctiontestFil230 n\n\n\nzflipfunctiontestFil230 : Int -> Int\nzflipfunctiontestFil230 n =\n    if n > 9000 then\n        zflipfunctiontestFil230 (n - 231)\n\n    else\n        zflipfunctiontestFil231 n\n\n\nzflipfunctiontestFil231 : Int -> Int\nzflipfunctiontestFil231 n =\n    if n > 9000 then\n        zflipfunctiontestFil231 (n - 232)\n\n    else\n        zflipfunctiontestFil232 n\n\n\nzflipfunctiontestFil232 : Int -> Int\nzflipfunctiontestFil232 n =\n    if n > 9000 then\n        zflipfunctiontestFil232 (n - 233)\n\n    else\n        zflipfunctiontestFil233 n\n\n\nzflipfunctiontestFil233 : Int -> Int\nzflipfunctiontestFil233 n =\n    if n > 9000 then\n        zflipfunctiontestFil233 (n - 234)\n\n    else\n        zflipfunctiontestFil234 n\n\n\nzflipfunctiontestFil234 : Int -> Int\nzflipfunctiontestFil234 n =\n    if n > 9000 then\n        zflipfunctiontestFil234 (n - 235)\n\n    else\n        zflipfunctiontestFil235 n\n\n\nzflipfunctiontestFil235 : Int -> Int\nzflipfunctiontestFil235 n =\n    if n > 9000 then\n        zflipfunctiontestFil235 (n - 236)\n\n    else\n        zflipfunctiontestFil236 n\n\n\nzflipfunctiontestFil236 : Int -> Int\nzflipfunctiontestFil236 n =\n    if n > 9000 then\n        zflipfunctiontestFil236 (n - 237)\n\n    else\n        zflipfunctiontestFil237 n\n\n\nzflipfunctiontestFil237 : Int -> Int\nzflipfunctiontestFil237 n =\n    if n > 9000 then\n        zflipfunctiontestFil237 (n - 238)\n\n    else\n        zflipfunctiontestFil238 n\n\n\nzflipfunctiontestFil238 : Int -> Int\nzflipfunctiontestFil238 n =\n    if n > 9000 then\n        zflipfunctiontestFil238 (n - 239)\n\n    else\n        zflipfunctiontestFil239 n\n\n\nzflipfunctiontestFil239 : Int -> Int\nzflipfunctiontestFil239 n =\n    if n > 9000 then\n        zflipfunctiontestFil239 (n - 240)\n\n    else\n        zflipfunctiontestFil240 n\n\n\nzflipfunctiontestFil240 : Int -> Int\nzflipfunctiontestFil240 n =\n    if n > 9000 then\n        zflipfunctiontestFil240 (n - 241)\n\n    else\n        zflipfunctiontestFil241 n\n\n\nzflipfunctiontestFil241 : Int -> Int\nzflipfunctiontestFil241 n =\n    if n > 9000 then\n        zflipfunctiontestFil241 (n - 242)\n\n    else\n        zflipfunctiontestFil242 n\n\n\nzflipfunctiontestFil242 : Int -> Int\nzflipfunctiontestFil242 n =\n    if n > 9000 then\n        zflipfunctiontestFil242 (n - 243)\n\n    else\n        zflipfunctiontestFil243 n\n\n\nzflipfunctiontestFil243 : Int -> Int\nzflipfunctiontestFil243 n =\n    if n > 9000 then\n        zflipfunctiontestFil243 (n - 244)\n\n    else\n        zflipfunctiontestFil244 n\n\n\nzflipfunctiontestFil244 : Int -> Int\nzflipfunctiontestFil244 n =\n    if n > 9000 then\n        zflipfunctiontestFil244 (n - 245)\n\n    else\n        zflipfunctiontestFil245 n\n\n\nzflipfunctiontestFil245 : Int -> Int\nzflipfunctiontestFil245 n =\n    if n > 9000 then\n        zflipfunctiontestFil245 (n - 246)\n\n    else\n        zflipfunctiontestFil246 n\n\n\nzflipfunctiontestFil246 : Int -> Int\nzflipfunctiontestFil246 n =\n    if n > 9000 then\n        zflipfunctiontestFil246 (n - 247)\n\n    else\n        zflipfunctiontestFil247 n\n\n\nzflipfunctiontestFil247 : Int -> Int\nzflipfunctiontestFil247 n =\n    if n > 9000 then\n        zflipfunctiontestFil247 (n - 248)\n\n    else\n        zflipfunctiontestFil248 n\n\n\nzflipfunctiontestFil248 : Int -> Int\nzflipfunctiontestFil248 n =\n    if n > 9000 then\n        zflipfunctiontestFil248 (n - 249)\n\n    else\n        zflipfunctiontestFil249 n\n\n\nzflipfunctiontestFil249 : Int -> Int\nzflipfunctiontestFil249 n =\n    if n > 9000 then\n        zflipfunctiontestFil249 (n - 250)\n\n    else\n        zflipfunctiontestFil250 n\n\n\nzflipfunctiontestFil250 : Int -> Int\nzflipfunctiontestFil250 n =\n    if n > 9000 then\n        zflipfunctiontestFil250 (n - 251)\n\n    else\n        zflipfunctiontestFil251 n\n\n\nzflipfunctiontestFil251 : Int -> Int\nzflipfunctiontestFil251 n =\n    if n > 9000 then\n        zflipfunctiontestFil251 (n - 252)\n\n    else\n        zflipfunctiontestFil252 n\n\n\nzflipfunctiontestFil252 : Int -> Int\nzflipfunctiontestFil252 n =\n    if n > 9000 then\n        zflipfunctiontestFil252 (n - 253)\n\n    else\n        zflipfunctiontestFil253 n\n\n\nzflipfunctiontestFil253 : Int -> Int\nzflipfunctiontestFil253 n =\n    if n > 9000 then\n        zflipfunctiontestFil253 (n - 254)\n\n    else\n        zflipfunctiontestFil254 n\n\n\nzflipfunctiontestFil254 : Int -> Int\nzflipfunctiontestFil254 n =\n    if n > 9000 then\n        zflipfunctiontestFil254 (n - 255)\n\n    else\n        zflipfunctiontestFil255 n\n\n\nzflipfunctiontestFil255 : Int -> Int\nzflipfunctiontestFil255 n =\n    if n > 9000 then\n        zflipfunctiontestFil255 (n - 256)\n\n    else\n        zflipfunctiontestFil256 n\n\n\nzflipfunctiontestFil256 : Int -> Int\nzflipfunctiontestFil256 n =\n    if n > 9000 then\n        zflipfunctiontestFil256 (n - 257)\n\n    else\n        zflipfunctiontestFil257 n\n\n\nzflipfunctiontestFil257 : Int -> Int\nzflipfunctiontestFil257 n =\n    if n > 9000 then\n        zflipfunctiontestFil257 (n - 258)\n\n    else\n        zflipfunctiontestFil258 n\n\n\nzflipfunctiontestFil258 : Int -> Int\nzflipfunctiontestFil258 n =\n    if n > 9000 then\n        zflipfunctiontestFil258 (n - 259)\n\n    else\n        zflipfunctiontestFil259 n\n\n\nzflipfunctiontestFil259 : Int -> Int\nzflipfunctiontestFil259 n =\n    if n > 9000 then\n        zflipfunctiontestFil259 (n - 260)\n\n    else\n        zflipfunctiontestFil260 n\n\n\nzflipfunctiontestFil260 : Int -> Int\nzflipfunctiontestFil260 n =\n    if n > 9000 then\n        zflipfunctiontestFil260 (n - 261)\n\n    else\n        zflipfunctiontestFil261 n\n\n\nzflipfunctiontestFil261 : Int -> Int\nzflipfunctiontestFil261 n =\n    if n > 9000 then\n        zflipfunctiontestFil261 (n - 262)\n\n    else\n        zflipfunctiontestFil262 n\n\n\nzflipfunctiontestFil262 : Int -> Int\nzflipfunctiontestFil262 n =\n    if n > 9000 then\n        zflipfunctiontestFil262 (n - 263)\n\n    else\n        zflipfunctiontestFil263 n\n\n\nzflipfunctiontestFil263 : Int -> Int\nzflipfunctiontestFil263 n =\n    "
             ]
-        ]
+        ],
+        "smoke": true
     },
     "random-30011": {
         "why": "Rows that cannot be read, found in the middle of a round. M0.f7 was `max 3`, and its body was copied into two specializations of M1.f11 that are in the part of M2. The edit makes f7 another function, so the specialization of max is gone and the rows of those two name a specialization that this build does not have. They are read only when global optimization asks for all closures of a member of a lambda set that they hold too. The part of M2 must then join; the run used to give up with nothing-new instead. A random program (seed 30011, --imports --pointfree).",
@@ -3200,6 +3234,83 @@
                 "    max 3\n",
                 "    f6 3 >> Tuple.second\n"
             ]
-        ]
+        ],
+        "smoke": true
+    },
+    "group-closed-two-calls-away": {
+        "why": "M.g and M.big are in a cycle of calls after the edit, and only M.far was edited, two calls away. C copied the body of M.g. The type of a name in a recursive group is another than outside it, so C joins by what it reads itself.",
+        "expect": "skip",
+        "edit": [
+            [
+                "M.elm",
+                "    String.length (String.fromInt x)\n",
+                "    if x > 100 then\n        g (x - 50)\n\n    else\n        String.length (String.fromInt x)\n"
+            ]
+        ],
+        "debug": true
+    },
+    "group-calls-itself-otherwise": {
+        "why": "The three functions of a recursive group pass a function round. After the edit the last one starts the round with another function. The body of the first two is as it was.",
+        "expect": "skip",
+        "edit": [
+            [
+                "M.elm",
+                "        a0 * a1 + a1 * a2 + a2 * a3 + a3 * a4 + a4 * a5 + a5 * a6 + a6 * a0 + g f (x - 50)\n",
+                "        a0 * a1 + a1 * a2 + a2 * a3 + a3 * a4 + a4 * a5 + a5 * a6 + a6 * a0 + g K.de (x - 50)\n"
+            ]
+        ],
+        "debug": true
+    },
+    "closure-also-passed-to-itself": {
+        "why": "A closure of K.loop is run by M.run. After the edit K.loop also passes it to itself. M.run is not edited and gets the same closure as before.",
+        "expect": "skip",
+        "edit": [
+            [
+                "K.elm",
+                "        1 + M.run k n\n",
+                "        1 + M.run k n + loop (n - 1) k\n"
+            ]
+        ],
+        "debug": true
+    },
+    "constant-through-four-rounds": {
+        "why": "The value of the constant Zm3.testValue hangs on whether Zm2.size is made of a literal alone. It takes four rounds to find all parts: changed and new, early, late, not-loaded.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Zm2.elm",
+                "            1\n",
+                "            (always 1 \"u\")\n"
+            ]
+        ],
+        "main": "PolyChainDictLikeInsertChained5TimesWithTupleKeysConcreteCallerTest.elm",
+        "debug": true,
+        "smoke": true
+    },
+    "bottom-type-of-four-users": {
+        "why": "Only the lowest of two types is edited: a wrapper of a list becomes an enumeration with a field. The users of the upper type compare, hash, print, put in lists and describe it, and 13 of 17 parts join in three rounds.",
+        "expect": "skip",
+        "edit": [
+            [
+                "T0m.elm",
+                "    = Q (List Int)\n\n\nmk0 : Int -> T0\nmk0 n =\n    Q [ n, 2 ]\n",
+                "    = P\n    | Q Bool\n\n\nmk0 : Int -> T0\nmk0 n =\n    if n == 0 then\n        P\n\n    else \n        Q (n > 2)\n"
+            ]
+        ],
+        "debug": true,
+        "smoke": true
+    },
+    "cycle-over-three-modules": {
+        "why": "K.fix calls B.go through a function value, and B.go calls it back. D has what goes round, a pair. After the edit B.go calls back twice and joins the pairs.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    if D.un (D.mk x) < 1 then\n        D.mk 2\n\n    else\n        rec (x // 2)\n",
+                "    case x of\n        0 ->\n            D.mk 0\n\n        1 ->\n            D.mk 1\n\n        _ ->\n            D.join (rec (x - 1)) (rec (x - 2))\n"
+            ]
+        ],
+        "debug": true,
+        "smoke": true
     }
 }

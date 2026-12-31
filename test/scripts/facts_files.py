@@ -2,7 +2,8 @@
 """Reads the facts that a build leaves for the next one (names.facts, Compiler/Facts/Parts.elm), for the checks that compare them.
 
 `load` takes the facts out of a project's caches: the content of the index, and that of each part that it names. Two builds left the same
-facts when these are equal byte for byte. `difference` says where they are not.
+facts when these are equal byte for byte. `difference` says where they are not. `canonical` gives the facts without what hangs on the compiler's
+executable, for comparing what two compilers left.
 
 usage: facts_files.py FOLDER            what fills the files in the caches under FOLDER
        facts_files.py FOLDER OTHER      where the facts of two folders differ; exit 0 iff they do not
@@ -14,7 +15,7 @@ import sys
 
 PART, INDEX = 6, 7
 HEADER = 112
-VERSION = 7
+VERSION = 8
 
 
 class Reader:
@@ -42,6 +43,9 @@ class Reader:
     def many(self, one):
         return [one() for _ in range(self.u())]
 
+    def many_text(self):
+        return self.many(self.text)
+
     def numbers(self):
         return self.many(self.u)
 
@@ -51,8 +55,13 @@ class Reader:
     def wide(self):
         return self.take(13).hex()
 
-    def hash(self):
-        return self.take(16).hex() if self.u() else ""
+    def hash(self, spans=None):
+        """A hash that may be absent. With `spans`, the place of its 16 bytes is added to that list."""
+        if not self.u():
+            return ""
+        if spans is not None:
+            spans.append((self.at, self.at + 16))
+        return self.take(16).hex()
 
     def pair(self):
         return self.text(), self.hash()
@@ -94,13 +103,14 @@ def tables_of(strings, rows, names, symbols):
     return dict(strings=strings, row=row, name=lambda i: symbols.get(names[i], names[i]))
 
 
-def part_of(data, symbols):
-    """The content of a part file as a dict from a path to a value."""
+def part_of(data, symbols, stamped=None):
+    """The content of a part file as a dict from a path to a value. With `stamped`, a list, the places of the bytes that hang on the compiler's
+    executable are added to it (`canonical`)."""
     r = Reader(data)
     assert r.u() == VERSION
     said = {}
     label = r.text()
-    said["unit"] = r.hash()
+    said["unit"] = r.hash(stamped)
     said["hoisted"] = r.u()
     strings, rows, names = r.field("strings", lambda: r.many(r.text)), r.field("rows", lambda: r.many(r.row)), r.field("names", lambda: r.many(r.wide))
     t = tables_of(strings, rows, names, symbols)
@@ -111,7 +121,7 @@ def part_of(data, symbols):
             said[f"{symbol} {kind}"] = named(t, r.field(kind, r.item))
         for kind in ("source", "inline", "optimize", "emit"):
             said[f"{symbol} offer {kind}"] = r.field("offers", r.wide)
-        said[f"{symbol} slice"] = r.field("slices", r.hash)
+        said[f"{symbol} slice"] = r.field("slices", lambda: r.hash(stamped))
         for kind in ("before", "inlined", "final", "stamped", "copies", "called"):
             said[f"{symbol} {kind}"] = [t["name"](i) for i in r.field("refs", r.numbers)]
 
@@ -130,51 +140,90 @@ def part_of(data, symbols):
     return label, said, r.spent
 
 
-def index_of(data, symbols):
+def index_of(data, symbols, stamped=None):
+    """The content of the index as a dict from a path to a value, the parts that it names with their files, and the bytes that each kind of thing
+    takes. `stamped` is as in `part_of`."""
     r = Reader(data)
     assert r.u() == VERSION
-    said = {"state": r.hash(), "definitions": r.hash()}
-    strings, rows, names = r.field("strings", lambda: r.many(r.text)), r.field("rows", lambda: r.many(r.row)), r.field("names", lambda: r.many(r.wide))
-    t = tables_of(strings, rows, names, symbols)
-    parts = []
+    said = {"state": r.hash(), "definitions": r.hash(), "readers": r.hash()}
+    said["buckets"] = r.field("buckets", lambda: r.many(lambda: (r.text(), r.u())))
+    said["blocked"] = r.field("blocked", lambda: r.many(lambda: (r.u() << 26) + r.u()))
+    said["homeTypes"] = r.field("homeTypes", lambda: r.many(lambda: (r.text(), r.wide())))
+    said["roots"] = [symbols.get(name, name) for name in r.field("roots", lambda: r.many(r.wide))]
+    forms = tables_of(r.field("forms", lambda: r.many(r.text)), r.field("forms", lambda: r.many(r.row)), [], symbols)
+    said["erased"] = [forms["row"](i) for i in r.field("forms", r.numbers)]
+    for kind in ("nullable", "tagged"):
+        said[kind] = [(forms["row"](i), form) for i, form in r.field("forms", lambda: r.many(lambda: (r.u(), r.text())))]
+    parts, widths = [], []
 
     def part():
-        label, file, unit, sections, count, asks = r.text(), r.hash(), r.hash(), r.many(r.pair), r.u(), r.numbers()
+        label, file, unit, sections, count, asks = r.text(), r.hash(stamped), r.hash(stamped), r.many(r.pair), r.u(), r.numbers()
         parts.append((label, file))
+        widths.append((label, count, r.u()))
         said[f"part {label}"] = file, unit, sections, count, asks
 
     r.field("parts", lambda: r.many(part))
-    said["buckets"] = r.field("buckets", lambda: r.many(lambda: (r.text(), r.u())))
-    count = [0]
-
-    def spec():
-        name = t["name"](count[0])
-        count[0] += 1
-        home, short, flags = r.field("globals", lambda: (strings[r.u()], strings[r.u()], r.u()))
-        assert flags < 128
-        said[f"{name} global"] = home, short, flags & ~88, r.field("globals", r.u), r.field("globals", r.u)
-        said[f"{name} decided"] = r.field("decided", r.wide) if flags & 8 else None
-        for kind in ("adds", "graph", "chain"):
-            said[f"{name} {kind}"] = named(t, r.field(kind, r.item))
-        said[f"{name} madeAs"] = named(t, r.field("madeAs", r.stored)) if flags & 64 else None
-        said[f"{name} refs"] = [t["name"](i) for i in r.field("refs", r.numbers)]
-        said[f"{name} needs"] = [t["name"](i) for i in r.field("refs", r.numbers)] if flags & 16 else []
-        more = r.field("edges", lambda: r.take(1)[0])
-        assert more < 4
-        said[f"{name} edges"] = [t["name"](i) for i in r.field("edges", r.numbers)] if more & 1 else None
-        said[f"{name} holds"] = r.field("holds", lambda: r.many(lambda: (r.u() << 26) + r.u())) if more & 2 else []
-
-    r.many(spec)
-
-    said["blocked"] = r.field("blocked", lambda: r.many(lambda: (r.u() << 26) + r.u()))
-    said["homeTypes"] = r.field("homeTypes", lambda: r.many(lambda: (r.text(), r.wide())))
-    said["roots"] = [t["name"](i) for i in r.numbers()]
-    said["readers"] = r.hash()
-    said["erased"] = [t["row"](i) for i in r.field("forms", r.numbers)]
-    for kind in ("nullable", "tagged"):
-        said[kind] = [(t["row"](i), form) for i, form in r.field("forms", lambda: r.many(lambda: (r.u(), r.text())))]
+    for label, count, width in widths:
+        rows_of(r.take(width), label, count, said, symbols, r.spent)
     assert r.at == len(data)
     return said, parts, r.spent
+
+
+def rows_of(data, label, count, said, symbols, spent):
+    """Adds what the rows that the index has of a part say (Parts.Segment) to `said`."""
+    r = Reader(data)
+    own, others = r.u(), r.u()
+    assert own == count, label
+    names = [r.wide() for _ in range(own + others)]
+    spent["names"] = spent.get("names", 0) + 13 * len(names)
+
+    def block(kind):
+        width = r.u()
+        spent[kind] = spent.get(kind, 0) + width
+        return Reader(r.take(width))
+
+    cols, globs, links, holds, tables, made, adds, graph, chain = [block(kind) for kind in ("cols", "globals", "links", "holds", "tables", "madeAs", "adds", "graph", "chain")]
+    assert r.at == len(data), label
+    made_strings, made_rows = tables.u(), tables.u()
+    strings = Reader(tables.take(tables.u())).many_text()
+    rows = tables.many(tables.row)
+    assert tables.at == len(tables.data) and made_strings <= len(strings) and made_rows <= len(rows), label
+    t = tables_of(strings, rows, names, symbols)
+    name = [t["name"](i) for i in range(own)]
+    said[f"rows {label}"] = name, made_strings, made_rows
+    texts = globs.many(globs.text)
+    for i in range(own):
+        flags = cols.take(1)[0]
+        assert flags < 64 and not flags & 16, label
+        said[f"{name[i]} global"] = texts[globs.u()], texts[globs.u()], flags & ~8, cols.u(), cols.u()
+        said[f"{name[i]} decided"] = cols.wide() if flags & 8 else None
+        said[f"{name[i]} refs"] = [t["name"](k) for k in links.numbers()]
+        more = links.take(1)[0]
+        assert more < 4, label
+        said[f"{name[i]} needs"] = [t["name"](k) for k in links.numbers()] if more & 1 else []
+        said[f"{name[i]} edges"] = [t["name"](k) for k in links.numbers()] if more & 2 else None
+        said[f"{name[i]} holds"] = []
+        said[f"{name[i]} madeAs"] = None
+    for _ in range(holds.u()):
+        at = holds.u()
+        said[f"{name[at]} holds"] = holds.many(lambda: (holds.u() << 26) + holds.u())
+    for _ in range(made.u()):
+        at = made.u()
+        said[f"{name[at]} madeAs"] = named(t, made.stored())
+    for kind, section in (("adds", adds), ("graph", graph), ("chain", chain)):
+        ends = [int.from_bytes(section.take(4), "little") for _ in range(own)]
+        start = 0
+        for i, end in enumerate(ends):
+            assert end >= start, label
+            if end == start:
+                said[f"{name[i]} {kind}"] = None
+            else:
+                item = Reader(section.take(end - start))
+                said[f"{name[i]} {kind}"] = named(t, item.stored())
+                assert item.at == len(item.data), label
+            start = end
+    for section in (cols, globs, links, holds, made, adds, graph, chain):
+        assert section.at == len(section.data), label
 
 
 def entries(folder):
@@ -206,6 +255,30 @@ def load(folder):
     at = 1 + 17 + 1
     index = index[:at] + bytes(16) + index[at + 16:]
     return {"": index, **{label: found[PART][file] for label, file in parts}}
+
+
+def canonical(facts):
+    """A result of `load` with every field that hangs on the compiler's executable set to zero, or None for None.
+
+    The key of a unit and the hash of a slice have the stamp of the store in them (`Compiler.GenerateMlir.Slices.stamp`), and the stamp has the hash
+    of the executable. So two builds of one program by two compilers that make the same code leave facts that differ in three kinds of field: in a
+    part, the key of its unit and the slice of each specialization; in the index, for each part, the hash of its file and the key of its unit.
+    Everything else is the same bytes, in the same order, and is left as it is here. What this cannot show, then, is a key or a slice that is not
+    the one that this compiler makes for the code: for that, compare with a build of the same compiler."""
+    if facts is None:
+        return None
+    found = {}
+    for label, data in facts.items():
+        stamped = []
+        if label == "":
+            index_of(data, {}, stamped)
+        else:
+            part_of(data, {}, stamped)
+        plain = bytearray(data)
+        for start, end in stamped:
+            plain[start:end] = bytes(end - start)
+        found[label] = bytes(plain)
+    return found
 
 
 def symbols_in(facts):

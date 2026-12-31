@@ -65,7 +65,7 @@ before store key files (Mono.MonoGraph g) =
         isOf hash bytes =
             Maybe.map Slices.hashBytes bytes == Just hash
 
-        read : Task Never (Result String ( Index, Readers ))
+        read : Task Never (Result String ( ( Index, List Parts.Segment ), Readers ))
         read =
             Files.readIndex store key
                 |> Task.andThen
@@ -82,7 +82,12 @@ before store key files (Mono.MonoGraph g) =
                                     Task.succeed (Err "other-definitions-file")
 
                                 else
-                                    Files.readReaders store index |> Task.map (Result.map (Tuple.pair index))
+                                    case segmentsOf index of
+                                        Just segments ->
+                                            Files.readReaders store index |> Task.map (Result.map (Tuple.pair ( index, segments )))
+
+                                        Nothing ->
+                                            Task.succeed (Err "damaged-index")
                     )
 
         changesNow : () -> Result String StateChanges.Changes
@@ -126,7 +131,11 @@ before store key files (Mono.MonoGraph g) =
                     (\() ->
                         Task.succeed
                             (Result.andThen
-                                (\( index, readers ) -> Result.map (\changes -> { index = index, readers = readers, changes = changes }) (changesNow ()))
+                                (\( ( index, segments ), readers ) ->
+                                    Result.map
+                                        (\changes -> { index = index, segments = segments, program = Program.fromIndex index segments, readers = readers, changes = changes })
+                                        (changesNow ())
+                                )
                                 found
                             )
                     )
@@ -158,19 +167,24 @@ joinedIn state =
     Dict.map (\label round -> ( round, Maybe.withDefault "" (Dict.get label state.why) )) state.joined
 
 
-{-| Predicts, given what this build knows of the whole program, and compares the prediction with the facts that the build has written.
+{-| Predicts, given what this build knows of the whole program, and compares the prediction with the facts that the build has written. `written` are
+the bytes of the index that it wrote. When the index of another build is in its place by now, nothing is compared, and the line says so
+(`Files.readIndexOf`).
 -}
-run : Config.EcoConfig -> Store -> String -> Assemble.Whole -> Before -> Task Never Report
-run config store key whole earlier =
+run : Config.EcoConfig -> Store -> String -> Bytes -> Assemble.Whole -> Before -> Task Never Report
+run config store key written whole earlier =
     case earlier.prior of
         Err reason ->
             Task.succeed { line = "predicted=0 reason=" ++ reason, wrong = Nothing, joined = Nothing }
 
         Ok prior ->
-            Files.readIndex store key
+            Files.readIndexOf store key written
                 |> Task.andThen
                     (\found ->
                         case found of
+                            Err "another-index" ->
+                                Task.succeed { line = "predicted=0 reason=another-index", wrong = Nothing, joined = Nothing }
+
                             Err reason ->
                                 Task.succeed { line = "predicted=0 reason=" ++ reason, wrong = Just ("the facts that were written cannot be read: " ++ reason), joined = Nothing }
 
@@ -244,8 +258,38 @@ rounds config store whole prior index startMs first =
 -}
 freshFrom : Store -> Index -> List String -> Task Never (Result String Program.Piece)
 freshFrom store index labels =
-    Files.readParts store (rowsOf labels index)
-        |> Task.map (Result.map (\parts -> { index = index, parts = parts }))
+    let
+        wanted : Set String
+        wanted =
+            Set.fromList labels
+
+        segments : Maybe (Dict String Parts.Segment)
+        segments =
+            List.foldl
+                (\( part, rows ) acc ->
+                    if Set.member part.label wanted then
+                        Maybe.map2 (Dict.insert part.label) (Parts.decodeSegment rows) acc
+
+                    else
+                        acc
+                )
+                (Just Dict.empty)
+                (List.map2 Tuple.pair index.parts index.rows)
+    in
+    case segments of
+        Just read ->
+            Files.readParts store (rowsOf labels index)
+                |> Task.map (Result.map (\parts -> { index = index, segments = read, parts = parts }))
+
+        Nothing ->
+            Task.succeed (Err "damaged-index")
+
+
+{-| Reads the rows that an index has of each of its parts, or gives `Nothing` when those of a part cannot be read.
+-}
+segmentsOf : Index -> Maybe (List Parts.Segment)
+segmentsOf index =
+    List.foldr (\rows acc -> Maybe.map2 (::) (Parts.decodeSegment rows) acc) (Just []) index.rows
 
 
 rowsOf : List String -> Index -> List Parts.PartRow
@@ -341,7 +385,7 @@ check config store earlier prior index ended =
                        )
                 , "of=" ++ String.fromInt (Dict.size new)
                 , "specs=" ++ String.fromInt (Predict.size ended.state)
-                , "ofSpecs=" ++ String.fromInt (List.length prior.index.specs)
+                , "ofSpecs=" ++ String.fromInt (List.sum (List.map .specs prior.index.parts))
                 , "rounds=" ++ String.fromInt ended.state.round
                 , "why="
                     ++ (if reasons == "" then
@@ -476,32 +520,29 @@ wrongRows config predicted old new state =
     let
         rowsIn : Index -> Dict Name (List ( String, Name ))
         rowsIn index =
-            let
-                source : Program.Source
-                source =
-                    Program.sourceOf index
-
-                hashes : { strings : Array Name, rows : Array Name }
-                hashes =
-                    Hashes.tableOf index.strings index.rows
-
-                links : Hashes.Links
-                links =
-                    { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
-            in
             List.foldl
-                (\part ( acc, rest ) ->
-                    ( if Set.member part.label predicted then
+                (\( part, segment ) acc ->
+                    if Set.member part.label predicted then
                         acc
 
-                      else
-                        List.foldl (\( name, row ) -> Dict.insert name (( part.label, name ) :: Program.saidOfRow links row)) acc (List.take part.specs rest)
-                    , List.drop part.specs rest
-                    )
+                    else
+                        let
+                            source : Program.Source
+                            source =
+                                Program.sourceOf segment
+
+                            hashes : { strings : Array Name, rows : Array Name }
+                            hashes =
+                                Hashes.tableOf segment.strings segment.rows
+
+                            links : Hashes.Links
+                            links =
+                                { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
+                        in
+                        List.foldl (\( name, row ) -> Dict.insert name (( part.label, name ) :: Program.saidOfRow links row)) acc (List.map2 Tuple.pair segment.names segment.specs)
                 )
-                ( Dict.empty, List.map2 Tuple.pair index.names index.specs )
-                index.parts
-                |> Tuple.first
+                Dict.empty
+                (List.map2 Tuple.pair index.parts (Maybe.withDefault [] (segmentsOf index)))
 
         problem : String -> List ( String, Name ) -> Maybe String -> Maybe String
         problem what row acc =
@@ -553,13 +594,9 @@ wrongTables config new state =
         program =
             state.program
 
-        idAt : Array (Maybe Int)
-        idAt =
-            Array.fromList (List.map (Program.idOf program) new.names)
-
         reached : BitSet.BitSet
         reached =
-            (Program.live (List.filterMap (\i -> Array.get i idAt |> Maybe.andThen identity) new.roots) program).reached
+            (Program.live (List.filterMap (Program.idOf program) new.roots) program).reached
 
         looping : BitSet.BitSet
         looping =
@@ -567,7 +604,7 @@ wrongTables config new state =
 
         rows : List ( Maybe Int, Parts.SpecRow )
         rows =
-            List.map2 (\name row -> ( Program.idOf program name, row )) new.names new.specs
+            List.concatMap (\segment -> List.map2 (\name row -> ( Program.idOf program name, row )) segment.names segment.specs) (Maybe.withDefault [] (segmentsOf new))
 
         firstOf : String -> (Int -> Parts.SpecRow -> Bool) -> Maybe String
         firstOf what same =
@@ -582,15 +619,7 @@ wrongTables config new state =
                 )
                 rows
                 |> List.head
-                |> Maybe.map (\( _, row ) -> what ++ " solved from the rows is not that of the build, for " ++ textAt row.home ++ " " ++ textAt row.name)
-
-        strings : Array String
-        strings =
-            Array.fromList new.strings
-
-        textAt : Int -> String
-        textAt i =
-            Maybe.withDefault "" (Array.get i strings)
+                |> Maybe.map (\( _, row ) -> what ++ " solved from the rows is not that of the build, for " ++ row.home ++ " " ++ row.name)
 
         decisions : Maybe String
         decisions =

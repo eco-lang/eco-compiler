@@ -178,7 +178,10 @@ whether the build succeeds, depends on.
 It covers the stamp of the store (`Slices.stamp`: the compiler and `Config.hash`), the
 settings that `Config.hash` leaves out and that can make a build fail
 (`mono.limits`), and the fields of `Program`. The settings that both leave out change
-neither, or `refusal` does not let a build with them end early.
+neither, or `refusal` does not let a build with them end early. That holds only while
+`Config.hash` has a token for a setting in every mode in which a pass reads it: a limit
+whose token is written under one switch and that is read under another too would be
+left out here as well (`test/scripts/check-config-hash-coverage.py`).
 
 The form of the output is in it by name, since only bytecode is kept.
 

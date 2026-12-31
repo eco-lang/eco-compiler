@@ -54,12 +54,14 @@ import Dict exposing (Dict)
 import Set exposing (Set)
 
 
-{-| The tables of a file, which the rows in it refer to by position.
+{-| The tables of a part, which the rows in it refer to by position. `ids` has the numbers that the program has for its names, for a part of the old index:
+each of its rows is read with these, and no name is looked up. The names of a newer part are looked up, and it has no `ids`.
 -}
 type alias Source =
     { rows : Array Row
     , strings : Array String
     , names : Array Name
+    , ids : Array Int
     }
 
 
@@ -72,13 +74,13 @@ type alias Spec =
     }
 
 
-{-| The program. `old` are the rows of the old index with the position of the part of each in `parts`, and `changed` the specializations of parts that were
-replaced, with `Nothing` for one that is gone. `replaced` are the labels of these parts.
+{-| The program. `old` are the rows of the old index with the position of the part of each in `parts`, `sources` has the tables of each of these parts, and
+`changed` the specializations of parts that were replaced, with `Nothing` for one that is gone. `replaced` are the labels of these parts.
 -}
 type alias Program =
     { old : Array ( Int, SpecRow )
     , parts : Array String
-    , source : Source
+    , sources : Array Source
     , changed : Dict Int (Maybe Spec)
     , replaced : Set String
     , names : Array Name
@@ -86,31 +88,52 @@ type alias Program =
     }
 
 
-{-| Returns the tables of an index or a part.
+{-| Returns the tables of the rows that the index has of a part, or of a part, where the names are looked up.
 -}
 sourceOf : { a | rows : List Row, strings : List String, names : List Name } -> Source
 sourceOf file =
-    { rows = Array.fromList file.rows, strings = Array.fromList file.strings, names = Array.fromList file.names }
+    { rows = Array.fromList file.rows, strings = Array.fromList file.strings, names = Array.fromList file.names, ids = Array.empty }
 
 
-{-| Returns the program that an index describes.
+{-| Returns the program that an index describes, given the rows of each of its parts in their order.
 -}
-fromIndex : Index -> Program
-fromIndex index =
-    { old = Array.fromList (List.map2 Tuple.pair (List.concat (List.indexedMap (\i part -> List.repeat part.specs i) index.parts)) index.specs)
+fromIndex : Index -> List Parts.Segment -> Program
+fromIndex index segments =
+    let
+        names : List Name
+        names =
+            List.concatMap (\segment -> List.take (List.length segment.specs) segment.names) segments
+
+        ids : Dict Name Int
+        ids =
+            Dict.fromList (List.indexedMap (\i name -> ( name, i )) names)
+    in
+    { old = Array.fromList (List.concat (List.indexedMap (\i segment -> List.map (Tuple.pair i) segment.specs) segments))
     , parts = Array.fromList (List.map .label index.parts)
-    , source = sourceOf index
+    , sources =
+        Array.fromList
+            (List.map
+                (\segment ->
+                    { rows = Array.fromList segment.rows
+                    , strings = Array.fromList segment.strings
+                    , names = Array.fromList segment.names
+                    , ids = Array.fromList (List.map (\name -> Maybe.withDefault -1 (Dict.get name ids)) segment.names)
+                    }
+                )
+                segments
+            )
     , changed = Dict.empty
     , replaced = Set.empty
-    , names = Array.fromList index.names
-    , ids = Dict.fromList (List.indexedMap (\i name -> ( name, i )) index.names)
+    , names = Array.fromList names
+    , ids = ids
     }
 
 
-{-| New facts of some parts: an index that has these parts, and maybe others, and their files.
+{-| New facts of some parts: an index that has these parts, the rows that it has of them, read, by their labels, and their files.
 -}
 type alias Piece =
     { index : Index
+    , segments : Dict String Parts.Segment
     , parts : List Part
     }
 
@@ -124,30 +147,28 @@ replace labels piece program =
         asked =
             Set.fromList labels
 
-        source : Source
-        source =
-            sourceOf piece.index
-
-        rows : Array SpecRow
-        rows =
-            Array.fromList piece.index.specs
-
-        ( _, own ) =
+        -- The rows of the parts that are put in place, each with its part, the tables of that and its position there. The last comes first.
+        own : List ( ( String, Source ), ( Int, SpecRow ) )
+        own =
             List.foldl
-                (\part ( first, acc ) ->
-                    ( first + part.specs
-                    , if Set.member part.label asked then
-                        List.foldl (\i specs -> ( part.label, i ) :: specs) acc (List.range first (first + part.specs - 1))
+                (\part acc ->
+                    case ( Set.member part.label asked, Dict.get part.label piece.segments ) of
+                        ( True, Just segment ) ->
+                            let
+                                source : Source
+                                source =
+                                    sourceOf segment
+                            in
+                            List.foldl (\row specs -> ( ( part.label, source ), row ) :: specs) acc (List.indexedMap Tuple.pair segment.specs)
 
-                      else
-                        acc
-                    )
+                        _ ->
+                            acc
                 )
-                ( 0, [] )
+                []
                 piece.index.parts
 
-        named : Int -> Program -> Program
-        named i p =
+        named : Source -> Int -> Program -> Program
+        named source i p =
             case Array.get i source.names of
                 Just name ->
                     if Dict.member name p.ids then
@@ -175,24 +196,19 @@ replace labels piece program =
                 program.old
                 |> (\( _, changed ) -> { program | changed = changed, replaced = Set.union asked program.replaced })
 
-        add : ( String, Int ) -> Program -> Program
-        add ( label, i ) p0 =
-            case Array.get i rows of
-                Just row ->
-                    let
-                        p1 : Program
-                        p1 =
-                            List.foldl named p0 (i :: row.refs ++ row.needs ++ specsIn row.graph ++ specsIn row.chain)
-                    in
-                    case Array.get i source.names |> Maybe.andThen (\name -> Dict.get name p1.ids) of
-                        Just id ->
-                            { p1 | changed = Dict.insert id (Just { part = label, row = row, source = source }) p1.changed }
-
-                        Nothing ->
-                            p1
+        add : ( ( String, Source ), ( Int, SpecRow ) ) -> Program -> Program
+        add ( ( label, source ), ( i, row ) ) p0 =
+            let
+                p1 : Program
+                p1 =
+                    List.foldl (named source) p0 (i :: row.refs ++ row.needs ++ specsIn row.graph ++ specsIn row.chain)
+            in
+            case Array.get i source.names |> Maybe.andThen (\name -> Dict.get name p1.ids) of
+                Just id ->
+                    { p1 | changed = Dict.insert id (Just { part = label, row = row, source = source }) p1.changed }
 
                 Nothing ->
-                    p0
+                    p1
     in
     List.foldl add gone own
 
@@ -212,7 +228,8 @@ specAt program id =
 
         Nothing ->
             Array.get id program.old
-                |> Maybe.map (\( part, row ) -> { part = Maybe.withDefault "" (Array.get part program.parts), row = row, source = program.source })
+                |> Maybe.andThen
+                    (\( part, row ) -> Maybe.map2 (\label source -> { part = label, row = row, source = source }) (Array.get part program.parts) (Array.get part program.sources))
 
 
 {-| Returns how many numbers are given out. All are below it.
@@ -238,11 +255,27 @@ idOf program name =
 
 idsOf : Program -> Spec -> List Int -> List Int
 idsOf program spec positions =
-    if Set.member spec.part program.replaced then
-        List.filterMap (\i -> Array.get i spec.source.names |> Maybe.andThen (idOf program)) positions
+    List.filterMap (idAt program spec.source) positions
+
+
+{-| Returns the number that the program has for the name at a position in the tables of a part.
+-}
+idAt : Program -> Source -> Int -> Maybe Int
+idAt program source i =
+    if Array.isEmpty source.ids then
+        Array.get i source.names |> Maybe.andThen (idOf program)
 
     else
-        positions
+        case Array.get i source.ids of
+            Just id ->
+                if id < 0 then
+                    Nothing
+
+                else
+                    Just id
+
+            Nothing ->
+                Nothing
 
 
 {-| Returns the specializations that one keeps in the program.
@@ -365,9 +398,9 @@ fusedBefore program =
         (\id ->
             Array.get id program.old
                 |> Maybe.andThen
-                    (\( _, row ) ->
+                    (\( part, row ) ->
                         if row.live then
-                            Just row.edges
+                            Maybe.map (\source -> List.filterMap (idAt program source) row.edges) (Array.get part program.sources)
 
                         else
                             Nothing
@@ -559,7 +592,7 @@ chainRows : Program -> List Int -> ReadRows -> Result String ReadRows
 chainRows program ids known =
     let
         -- The rows of the old index and those of each new one have their own tables.
-        bySource : List ( Source, Bool, List ( Int, Stored ) )
+        bySource : List ( ( String, Source ), Bool, List ( Int, Stored ) )
         bySource =
             List.foldl
                 (\id acc ->
@@ -578,22 +611,22 @@ chainRows program ids known =
                 []
                 ids
 
-        addTo : Spec -> Bool -> ( Int, Stored ) -> List ( Source, Bool, List ( Int, Stored ) ) -> List ( Source, Bool, List ( Int, Stored ) )
+        addTo : Spec -> Bool -> ( Int, Stored ) -> List ( ( String, Source ), Bool, List ( Int, Stored ) ) -> List ( ( String, Source ), Bool, List ( Int, Stored ) )
         addTo spec isNew item groups =
             case groups of
                 [] ->
-                    [ ( spec.source, isNew, [ item ] ) ]
+                    [ ( ( spec.part, spec.source ), isNew, [ item ] ) ]
 
-                (( source, new, items ) as group) :: rest ->
-                    -- A round adds one source of new rows.
-                    if new == isNew && (not isNew || Array.length source.names == Array.length spec.source.names && Array.length source.rows == Array.length spec.source.rows) then
-                        ( source, new, item :: items ) :: rest
+                (( ( part, source ), new, items ) as group) :: rest ->
+                    -- A part has one set of tables at a time: those of the old index, or those of the round that made it last.
+                    if new == isNew && part == spec.part then
+                        ( ( part, source ), new, item :: items ) :: rest
 
                     else
                         group :: addTo spec isNew item rest
 
-        read : ( Source, Bool, List ( Int, Stored ) ) -> ReadRows -> Result String ReadRows
-        read ( source, isNew, items ) acc0 =
+        read : ( ( String, Source ), Bool, List ( Int, Stored ) ) -> ReadRows -> Result String ReadRows
+        read ( ( _, source ), isNew, items ) acc0 =
             readItems program source isNew Rows.chainD items { members = acc0.members, closures = acc0.closures }
                 |> Result.map
                     (\( found, numbers ) ->
@@ -611,10 +644,10 @@ type alias Numbers =
     }
 
 
-{-| Reads items of one file. In those of the old index a specialization has the number of the program, and elsewhere its name is looked up.
+{-| Reads items of one part (`idAt`).
 -}
 readItems : Program -> Source -> Bool -> (Codec.Env -> BD.Decoder a) -> List ( Int, Stored ) -> Numbers -> Result String ( List ( Int, a ), Numbers )
-readItems program source byName decoder items known =
+readItems program source _ decoder items known =
     let
         rows : List Int
         rows =
@@ -657,12 +690,7 @@ readItems program source byName decoder items known =
         { count = count program, specs = Dict.empty, members = members, closures = closures, holders = Dict.empty, nextClosure = 1048576, nextVar = 1048576 }
         { rowAt = \i -> Array.get i source.rows
         , strings = source.strings
-        , specAt =
-            if byName then
-                \i -> Array.get i source.names |> Maybe.andThen (idOf program)
-
-            else
-                Just
+        , specAt = idAt program source
         }
         rows
         decoder
@@ -723,12 +751,7 @@ decideAll config program order rows =
 -}
 globalOf : Spec -> Mono.Global
 globalOf spec =
-    let
-        text : Int -> String
-        text i =
-            Maybe.withDefault "" (Array.get i spec.source.strings)
-    in
-    case ( String.split ":" (text spec.row.home), text spec.row.name ) of
+    case ( String.split ":" spec.row.home, spec.row.name ) of
         ( [ pkg, moduleName ], name ) ->
             case String.split "/" pkg of
                 [ author, project ] ->
@@ -1029,7 +1052,7 @@ showsOf globals program =
                     let
                         name : String
                         name =
-                            Maybe.withDefault "" (Array.get spec.row.name spec.source.strings)
+                            spec.row.name
                     in
                     if spec.row.shows == 0 || not (Set.member name names) then
                         acc
@@ -1038,7 +1061,7 @@ showsOf globals program =
                         let
                             global : String
                             global =
-                                Maybe.withDefault "" (Array.get spec.row.home spec.source.strings) ++ " " ++ name
+                                spec.row.home ++ " " ++ name
                         in
                         if Set.member global globals then
                             Dict.update global (Maybe.withDefault Set.empty >> Set.insert spec.row.shows >> Just) acc
@@ -1083,29 +1106,9 @@ holdersOf wanted program =
                 Nothing ->
                     False
 
-        inOld : BitSet
-        inOld =
-            Array.foldl
-                (\row ( i, acc ) ->
-                    ( i + 1
-                    , if isWanted row then
-                        BitSet.insertGrowing i acc
-
-                      else
-                        acc
-                    )
-                )
-                ( 0, BitSet.empty )
-                program.source.rows
-                |> Tuple.second
-
         names : Spec -> Stored -> Bool
         names spec item =
-            if Set.member spec.part program.replaced then
-                List.any (\i -> Maybe.withDefault False (Maybe.map isWanted (Array.get i spec.source.rows))) item.rows
-
-            else
-                List.any (\i -> BitSet.member i inOld) item.rows
+            List.any (\i -> Maybe.withDefault False (Maybe.map isWanted (Array.get i spec.source.rows))) item.rows
 
         step : Int -> Result String (Dict Int (List ( Int, Rows.LambdaRow ))) -> Result String (Dict Int (List ( Int, Rows.LambdaRow )))
         step id acc =

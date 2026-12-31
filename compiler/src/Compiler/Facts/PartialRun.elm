@@ -175,7 +175,7 @@ startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as 
     let
         first : Load.Beside
         first =
-            Load.beside graph prior.index
+            Load.beside graph (List.map2 Tuple.pair prior.index.parts prior.segments)
 
         ( numbers, tables, next ) =
             ( first.numbers, first.tables, first.next )
@@ -255,7 +255,7 @@ startWith config typeEnv store place files prior unnamed ((Mono.MonoGraph g) as 
     , users = users
     , old = Dict.empty
     , rows = Dict.fromList (List.map (\row -> ( row.label, row )) prior.index.parts)
-    , ids = Array.fromList (List.map (\name -> Dict.get name numbers.specs) prior.index.names)
+    , ids = Array.map (\name -> Dict.get name numbers.specs) prior.program.names
     , holders =
         Dict.foldl
             (\specId members acc -> List.foldl (\member -> Dict.update member (\known -> Just (specId :: Maybe.withDefault [] known))) acc members)
@@ -893,7 +893,8 @@ passes begun0 joined asked =
                                 (\( represented, times ) ->
                                     case represented of
                                         Err message ->
-                                            Err (Failed ("representation: " ++ String.left 200 message))
+                                            -- One word for the reason, as for every other (CGEN_133), and what the step said after it.
+                                            Err (Failed ("representation-failed what=" ++ String.join "-" (String.words (String.left 200 message))))
 
                                         Ok ( chosen, _ ) ->
                                             Ok { begun = first.begun, sets = first.sets, given = first.given, value = { chosen = chosen, gathered = first.value.gathered }, times = times }
@@ -1118,6 +1119,7 @@ type alias Generated =
     { parts : List Made
     , readers : List Name -> List Readers.Asks -> Readers
     , index : Parts.Index
+    , segments : Dict String Parts.Segment
     , whole : Assemble.Whole
     , moved : List Predict.Join
     , missed : List Reads.Asked
@@ -1281,10 +1283,15 @@ assembled begun sets output env =
         names : Dict String (List Name)
         names =
             Dict.fromList (List.map (Tuple.mapFirst Units.unitLabel) (Assemble.namesOf env))
+
+        piece : ( Parts.Index, List Parts.Segment )
+        piece =
+            Assemble.pieceOf env begun.files (List.map (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks } )) made)
     in
     { parts = List.map (Tuple.second >> Tuple.first) made
     , readers = Assemble.readersFrom env
-    , index = Assemble.pieceOf env begun.files (List.map (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks } )) made)
+    , index = Tuple.first piece
+    , segments = Dict.fromList (List.map2 (\( unit, _ ) segment -> ( Units.unitLabel unit, segment )) made (Tuple.second piece))
     , whole = Assemble.wholeOf env
     , moved = outside ++ moved
     , missed = List.map (Reads.OfSpec "offers") (Set.toList (Set.fromList (List.concatMap (Tuple.second >> Tuple.second) made)))
@@ -1295,7 +1302,7 @@ assembled begun sets output env =
             Assemble.indexMerged env
                 begun.files
                 readers
-                { index = begun.prior.index, specs = Array.toList begun.ids, joined = sets.joined }
+                { index = begun.prior.index, joined = sets.joined }
                 (List.map (\( unit, ( part, _ ) ) -> ( unit, { file = part.file, unit = part.part.unit, asks = List.map .part part.part.asks } )) made)
     }
 
@@ -1972,7 +1979,7 @@ roundWith begun0 state asked done readMs =
                 (\() ->
                     Predict.step begun.config
                         made.whole
-                        { piece = { index = made.index, parts = List.map .part made.parts }
+                        { piece = { index = made.index, segments = made.segments, parts = List.map .part made.parts }
                         , old = List.filterMap (\label -> Dict.get label begun.old) (Set.toList joined)
                         }
                         (Predict.again made.whole begun.unnamed state)
@@ -2199,9 +2206,12 @@ The parts that joined here need not be those that the prediction from the facts 
 soon as it joins, and a round here has the facts that follow when only the parts of the round are made anew. So one can join a part that the other
 does not, in either direction, for a reason that the next facts take away again. The lines say how the two sets compare and name the parts.
 
+`written` are the bytes of the index that the build wrote. When the index of another build is in its place by now, nothing is compared, and a line says
+so (`Files.readIndexOf`).
+
 -}
-check : Store -> String -> Start -> Ended -> Maybe (Dict String ( Int, String )) -> Maybe Bytes -> Task Never Report
-check store key begun run_ maybePredicted built =
+check : Store -> String -> Maybe Bytes -> Start -> Ended -> Maybe (Dict String ( Int, String )) -> Maybe Bytes -> Task Never Report
+check store key written begun run_ maybePredicted built =
     let
         summary : List String
         summary =
@@ -2227,10 +2237,19 @@ check store key begun run_ maybePredicted built =
             Task.succeed { lines = summary ++ [ against ], compared = False, wrong = Nothing, files = [] }
 
         Just last ->
-            Files.readIndex store key
+            (case written of
+                Just bytes ->
+                    Files.readIndexOf store key bytes
+
+                Nothing ->
+                    Files.readIndex store key
+            )
                 |> Task.andThen
                     (\found ->
                         case found of
+                            Err "another-index" ->
+                                Task.succeed { lines = summary ++ [ against, "partial=1 compared=0 reason=another-index" ], compared = False, wrong = Nothing, files = [] }
+
                             Err reason ->
                                 Task.succeed { lines = summary, compared = False, wrong = Just ("the facts that were written cannot be read: " ++ reason), files = [] }
 
@@ -2299,27 +2318,21 @@ indexDiffers run_ theirs =
                                 ++ ")"
                             )
             in
-            if ours == theirs then
-                Nothing
-
-            else
-                firstOf
-                    [ list "the hashes of the state file and of the definitions" (\index -> [ index.state, index.definitions ])
-                    , list "the name of the file of the readers" (\index -> [ index.readers ])
-                    , list "the names" .names
-                    , list "the parts" .parts
-                    , list "the strings" .strings
-                    , list "the rows of types" .rows
-                    , list "the rows of the specializations" .specs
-                    , list "the units of the modules" .buckets
-                    , list "the blocked members" .blocked
-                    , list "the open declared types" .homeTypes
-                    , list "the roots" .roots
-                    , list "the erased types" .erased
-                    , list "the types with another form" (\index -> index.nullable ++ index.tagged)
-                    ]
-                    |> Maybe.withDefault "something"
-                    |> (\what -> Just ("the partial run leaves another index than the build wrote: " ++ what))
+            -- The rows of the parts are bytes, which are compared by their hashes.
+            firstOf
+                [ list "the hashes of the state file and of the definitions" (\index -> [ index.state, index.definitions ])
+                , list "the name of the file of the readers" (\index -> [ index.readers ])
+                , list "the parts" .parts
+                , list "the rows of the specializations of a part" (\index -> List.map Rows.hashOf index.rows)
+                , list "the units of the modules" .buckets
+                , list "the blocked members" .blocked
+                , list "the open declared types" .homeTypes
+                , list "the roots" .roots
+                , list "the tables of the types with another form" (\index -> [ ( index.forms.strings, index.forms.rows ) ])
+                , list "the erased types" (\index -> index.forms.erased)
+                , list "the types with another form" (\index -> index.forms.nullable ++ index.forms.tagged)
+                ]
+                |> Maybe.map (\what -> "the partial run leaves another index than the build wrote: " ++ what)
 
 
 {-| Says whether the whole output of the run is another one than the bytes that the build wrote. The units of the parts were compared one by one before
@@ -2457,7 +2470,7 @@ summaryOf begun run_ =
         , "parts=" ++ String.fromInt (Dict.size run_.joined)
         , "of=" ++ String.fromInt (List.length begun.prior.index.parts)
         , "specs=" ++ String.fromInt run_.specs
-        , "ofSpecs=" ++ String.fromInt (List.length begun.prior.index.specs)
+        , "ofSpecs=" ++ String.fromInt (Array.length begun.prior.program.names)
         , "kept=" ++ String.fromInt (begun.from - begun.given)
         , "unreadable=" ++ String.fromInt (Dict.size begun.tables.damaged)
         , "why="
@@ -2672,7 +2685,7 @@ readersOf begun joined parts from =
 
         oldNames : Array Name
         oldNames =
-            Array.fromList begun.prior.index.names
+            begun.prior.program.names
 
         -- The parts of the last build that did not join, each with the names of its specializations and with what it asks for.
         old : Dict String ( List Name, Readers.Asks )
@@ -3007,49 +3020,76 @@ by what they say and not by the positions that they have in the tables of their 
 indexRowsDiffer : String -> Parts.Index -> Parts.Index -> Set String -> Maybe String
 indexRowsDiffer what ours theirs labels =
     let
+        bytesIn : Parts.Index -> Dict String Bytes
+        bytesIn from =
+            List.foldl
+                (\( part, rows ) acc ->
+                    if Set.member part.label labels then
+                        Dict.insert part.label rows acc
+
+                    else
+                        acc
+                )
+                Dict.empty
+                (List.map2 Tuple.pair from.parts from.rows)
+
+        -- The parts of which the two do not have the same bytes. Only their rows are read.
+        other : Set String
+        other =
+            Dict.merge
+                (\label _ -> Set.insert label)
+                (\label a b acc ->
+                    if Rows.hashOf a == Rows.hashOf b then
+                        acc
+
+                    else
+                        Set.insert label acc
+                )
+                (\label _ -> Set.insert label)
+                (bytesIn ours)
+                (bytesIn theirs)
+                Set.empty
+
         rowsIn : Parts.Index -> Dict Name (List ( String, Name ))
         rowsIn from =
-            let
-                source : Program.Source
-                source =
-                    Program.sourceOf from
+            Dict.foldl
+                (\label bytes acc ->
+                    case ( Set.member label other, Parts.decodeSegment bytes ) of
+                        ( True, Just segment ) ->
+                            let
+                                source : Program.Source
+                                source =
+                                    Program.sourceOf segment
 
-                hashes : { strings : Array Name, rows : Array Name }
-                hashes =
-                    Hashes.tableOf from.strings from.rows
+                                hashes : { strings : Array Name, rows : Array Name }
+                                hashes =
+                                    Hashes.tableOf segment.strings segment.rows
 
-                links : Hashes.Links
-                links =
-                    { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
+                                links : Hashes.Links
+                                links =
+                                    { stringOf = Hashes.digestIn hashes.strings, rowOf = Hashes.digestIn hashes.rows, nameOf = Hashes.digestIn source.names, closureOf = \i -> Maybe.withDefault "" (Array.get i source.strings) }
+                            in
+                            List.foldl
+                                (\( name, row ) ->
+                                    Dict.insert name
+                                        (( label, name )
+                                            :: ( "home", Parts.nameOf row.home )
+                                            :: ( "name", Parts.nameOf row.name )
+                                            :: ( "shows", Parts.nameOf (String.fromInt row.shows) )
+                                            :: Program.saidOfRow links row
+                                        )
+                                )
+                                acc
+                                (List.map2 Tuple.pair segment.names segment.specs)
 
-                text : Int -> Name
-                text i =
-                    Parts.nameOf (Maybe.withDefault "" (Array.get i source.strings))
-            in
-            List.foldl
-                (\part ( acc, rest ) ->
-                    ( if Set.member part.label labels then
-                        List.foldl
-                            (\( name, row ) ->
-                                Dict.insert name
-                                    (( part.label, name )
-                                        :: ( "home", text row.home )
-                                        :: ( "name", text row.name )
-                                        :: ( "shows", Parts.nameOf (String.fromInt row.shows) )
-                                        :: Program.saidOfRow links row
-                                    )
-                            )
+                        ( True, Nothing ) ->
+                            Dict.insert ( 0, 0 ) [ ( label, ( 0, 0 ) ), ( "rows that cannot be read", Parts.nameOf (Rows.hashOf bytes) ) ] acc
+
+                        ( False, _ ) ->
                             acc
-                            (List.take part.specs rest)
-
-                      else
-                        acc
-                    , List.drop part.specs rest
-                    )
                 )
-                ( Dict.empty, List.map2 Tuple.pair from.names from.specs )
-                from.parts
-                |> Tuple.first
+                Dict.empty
+                (bytesIn from)
 
         differing : ( String, Name ) -> ( String, Name ) -> List String
         differing ( kind, x ) ( _, y ) =
@@ -3068,19 +3108,32 @@ indexRowsDiffer what ours theirs labels =
                 Just _ ->
                     acc
     in
-    Dict.merge
-        (\_ row -> problem "one that the build has not" row)
-        (\_ a b acc ->
-            if a == b then
-                acc
-
-            else
-                problem (String.join " " (List.concat (List.map2 differing a b))) a acc
-        )
-        (\_ row -> problem "one that only the build has" row)
-        (rowsIn ours)
-        (rowsIn theirs)
+    if Set.isEmpty other then
         Nothing
+
+    else
+        Dict.merge
+            (\_ row -> problem "one that the build has not" row)
+            (\_ a b acc ->
+                if a == b then
+                    acc
+
+                else
+                    problem (String.join " " (List.concat (List.map2 differing a b))) a acc
+            )
+            (\_ row -> problem "one that only the build has" row)
+            (rowsIn ours)
+            (rowsIn theirs)
+            Nothing
+            |> (\found ->
+                    case found of
+                        Just _ ->
+                            found
+
+                        Nothing ->
+                            -- The rows say the same, and are not the same bytes.
+                            Just (what ++ ": the bytes of the rows in " ++ String.join " " (List.take 4 (Set.toList other)))
+               )
 
 
 {-| Says what the index of the build has for the parts that did not join that the index of the last build had not: a build that makes only the parts

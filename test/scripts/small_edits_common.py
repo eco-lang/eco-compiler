@@ -5,6 +5,7 @@ A program is a dict from the path of a file under src/ to its text. `Site` is th
 whose caches (eco-stuff) live from build to build, and a folder of its own for each clean build.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -12,8 +13,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 import facts_files
+import facts_reasons
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 MARK = ".small-edits"
@@ -46,6 +49,25 @@ PLACELESS = [0, 0]
 # The build mode of every build: "optimized" (--optimize, and --debug where a case uses Debug) or "dev" (neither flag).
 # The scripts set it from --build before they start a build.
 BUILD_MODE = "optimized"
+
+# Stored references (--references and --write-references of check-small-edits.py). A reference says what the clean build of one state of a case
+# left, in hashes: `reference_of`. With REFERENCES set, a warm build is compared with the reference of its state when there is one, and the clean
+# build of that state is not made. When the two differ, the clean build is made after all and the build is compared with it as without references,
+# which says what differs; a build that then agrees with the clean build fails all the same, since the reference is of a compiler that makes other
+# output and must be made again. A state without a reference is built clean. With REFERENCES_MADE set, the reference of every clean build that
+# is made is put there.
+#
+# A reference is made by one compiler and read by others, so it has only what does not hang on the compiler's executable: not the keys of the
+# units and the slices in the facts, nor the entries of the caches that are found by them (`facts_files.canonical`). Those are compared among the
+# builds of one state in the run itself, of which the first build of a folder is a clean one (`Site.unlike_same_state`).
+REFERENCES = None
+REFERENCES_MADE = None
+# The form of a file of references; a file of another form is not read.
+REFERENCE_FORM = 2
+# How many warm builds were compared with a reference alone, how many with a clean build for want of one, and how many differed from theirs; and
+# how many builds were compared with another build of their state in the run, and how many of those with a first build of a folder.
+REFERENCE_USE = {"taken": 0, "missing": 0, "differed": 0, "paired": 0, "with a first build": 0}
+REFERENCE_LOCK = threading.Lock()
 
 
 def default_jobs():
@@ -122,6 +144,38 @@ def with_comments(files, lines):
 
 
 # --- builds -----------------------------------------------------------------
+
+
+def md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def facts_digest(facts):
+    """One hash for a result of `facts_files.load`, or None for None."""
+    if facts is None:
+        return None
+    return md5("".join(f"{label}={md5(data)};" for label, data in sorted(facts.items())).encode())
+
+
+def fragments(store):
+    """Of a result of `store_entries`, the fragments: name -> hash. A fragment is found by the hash of its bytes, so its name is the same with every
+    compiler that makes the same code; the other entries are found by keys that have the stamp of the store in them."""
+    return {name: md5(data) for name, data in store.items() if name.startswith("frag/")}
+
+
+def reference_of(build, state, facts, folder):
+    """What a clean build left that a clean build of another compiler with the same output leaves too, in hashes: of its output, or the message that
+    it failed with; of its state file, if `state` has it; of its facts without what hangs on the executable (`facts_files.canonical`), if it wrote
+    some, and whether it said that it wrote none; and of each fragment in its caches."""
+    store = store_entries(folder)
+    return {
+        "output": None if build.data is None else md5(build.data),
+        "error": error_text(build.log) if build.data is None else None,
+        "state": None if not state else md5(state),
+        "facts": facts_digest(facts_files.canonical(facts or None)),
+        "written0": re.search(r"^FACTS written=0", build.log, re.M) is not None,
+        "fragments": fragments(store) if store else None,
+    }
 
 
 class Build:
@@ -201,6 +255,7 @@ class Site:
     def __init__(self, eco, folder, elm_json, config=None, debug=False, state_payload=None, require="none", main="A.elm"):
         self.eco, self.folder, self.elm_json, self.main = eco, folder, elm_json, main
         self.config, self.debug = config, debug
+        self.case_config = config
         if FACTS:
             self.config = {**(config or {}), "names": {**(config or {}).get("names", {}), "facts": FACTS}}
             if FACTS_MOST is not None:
@@ -209,6 +264,8 @@ class Site:
         self.warm_dir = os.path.join(folder, "warm")
         self.kept = os.path.join(folder, "kept")
         self.cleans = {}
+        # What each build left for which a stored reference stood in for the clean build, by the state of the sources (`unlike_same_state`).
+        self.left = {}
         self.counters = []
         os.makedirs(self.warm_dir)
 
@@ -262,7 +319,94 @@ class Site:
             self.write(where, files)
             build = self.run(where, "out", caches=self.state_payload is not None or FACTS not in (None, "off"))
             self.cleans[key] = build, self.state_payload and self.state_payload(where), FACTS not in (None, "off") and facts_files.load(where)
+            if REFERENCES_MADE is not None:
+                made = reference_of(*self.cleans[key], where)
+                with REFERENCE_LOCK:
+                    REFERENCES_MADE[self.reference_key(files)] = made
         return self.cleans[key]
+
+    def reference_key(self, files):
+        """The name of a state of the sources in a file of references: a hash of the sources and of every setting that a clean build of them depends
+        on. Of `names.facts` only whether facts are kept counts, since the first build of a program makes everything and leaves the same facts with
+        every value that keeps them."""
+        kept = "kept" if FACTS not in (None, "off") else str(FACTS)
+        return md5(json.dumps([files, self.elm_json, self.case_config, self.debug, self.main, BUILD_MODE, kept], sort_keys=True).encode())
+
+    def reference(self, files):
+        """The stored reference of this state, or None."""
+        return None if REFERENCES is None else REFERENCES.get(self.reference_key(files))
+
+    def output_hash(self, files):
+        """The hash of the output of a clean build of `files`, or None if it fails: from the reference of the state, or else from the build."""
+        ref = self.reference(files)
+        if ref is not None:
+            return ref["output"]
+        data = self.clean(files)[0].data
+        return None if data is None else md5(data)
+
+    def like_reference(self, ref, tag, warm, cold, fails, left):
+        """Whether a warm build left what the reference of its state says, in all that `step` compares with a clean build and that does not hang on
+        the compiler's executable. `left` is what the build left in the folder (`left_in`)."""
+        if fails:
+            return warm.data is None and ref["output"] is None and error_text(warm.log) == ref["error"]
+        if warm.data is None or ref["output"] != md5(warm.data):
+            return False
+        if self.state_payload:
+            state = self.state_payload(self.warm_dir)
+            if state is None or ref["state"] != md5(state):
+                return False
+        if FACTS == "skip" and not cold:
+            if ref["fragments"] is None:
+                return False
+            if any(left["store"].get(name) != hashed for name, hashed in ref["fragments"].items()):
+                return False
+        if FACTS not in (None, "off"):
+            if left["facts"] is None:
+                # Neither build left facts: right only when the clean build said that it writes none, and the warm build wrote none.
+                if not (ref["facts"] is None and ref["written0"] and not re.search(r"^FACTS written=1", warm.log, re.M)):
+                    return False
+                WITHOUT_FACTS.append(tag)
+            elif ref["facts"] != facts_digest(facts_files.canonical(left["facts"])):
+                return False
+        return True
+
+    def left_in(self):
+        """What the last build left in the warm folder, as far as it is compared: its facts (`facts_files.load`) and the hashes of the entries of its
+        caches that are found by a key or a hash, each only if the value of names.facts has it compared."""
+        return {
+            "facts": facts_files.load(self.warm_dir) if FACTS not in (None, "off") else None,
+            "store": {name: md5(data) for name, data in store_entries(self.warm_dir).items()} if FACTS == "skip" else None,
+        }
+
+    def unlike_same_state(self, tag, files, cold, left):
+        """What a build left otherwise than the other builds of the same state of the sources in this run of the case.
+
+        A stored reference stands in for the clean build, and it cannot say what hangs on the compiler's executable: the keys of the units and the
+        slices in the facts, and the entries of the caches that are found by such keys. A clean build of the compiler under test says it, and the
+        first build of a folder is one: it has no caches to take from. So what each build leaves is kept by its state, and compared with what the
+        builds of that state before it left: the facts byte for byte, and every entry in the caches of a first build must be in the caches of a build
+        on caches, with the same bytes. The mode edit reaches the edited program on caches and the mode reverse starts from it, so both states of a
+        case are compared with a first build when both modes run. A state that only builds on caches reach (the later edits of a chain, the comments)
+        has the comparison among those builds alone, and for it the reference is all there is."""
+        if FACTS in (None, "off"):
+            return []
+        mine = {"tag": tag, "cold": cold, "facts": left["facts"] and facts_digest(left["facts"]), "store": left["store"]}
+        others = self.left.setdefault(json.dumps(files, sort_keys=True), [])
+        wrong = []
+        for other in others:
+            if other["facts"] != mine["facts"]:
+                wrong.append(f"the facts are not those that the build {other['tag']} left for the same sources, {'a first build' if other['cold'] else 'a build on caches'}")
+            for first, later in ((other, mine), (mine, other)):
+                if first["cold"] and not later["cold"] and first["store"] is not None and later["store"] is not None:
+                    lacking = sorted(name for name, hashed in first["store"].items() if later["store"].get(name) != hashed)
+                    if lacking:
+                        wrong.append(f"the caches after {later['tag']} lack {len(lacking)} of the {len(first['store'])} entries of the first build {first['tag']} "
+                                     f"of the same sources, or have them otherwise: {', '.join(lacking[:4])}")
+        with REFERENCE_LOCK:
+            REFERENCE_USE["paired"] += bool(others)
+            REFERENCE_USE["with a first build"] += any(other["cold"] != cold for other in others)
+        others.append(mine)
+        return wrong
 
     def clean_dir(self, files):
         """The folder of the clean build of `files`, which `clean` has made."""
@@ -283,6 +427,54 @@ class Site:
         `gives_up` are the reasons for which the partial run of this case may give up, beside `too-many`."""
         self.write(self.warm_dir, files)
         warm = self.run(self.warm_dir, tag, caches=True)
+        ref = self.reference(files)
+        left = self.left_in() if ref is not None and not fails and warm.data is not None else None
+        if ref is not None and self.like_reference(ref, tag, warm, cold, fails, left):
+            with REFERENCE_LOCK:
+                REFERENCE_USE["taken"] += 1
+            wrong = [] if fails else self.unlike_same_state(tag, files, cold, left)
+        else:
+            if REFERENCES is not None:
+                with REFERENCE_LOCK:
+                    REFERENCE_USE["missing" if ref is None else "differed"] += 1
+            wrong = self.unlike_clean(tag, warm, files, cold, fails)
+            if ref is not None and not wrong:
+                wrong = ["the build left what a clean build of this compiler leaves, and not what the stored reference of this state says: the references "
+                         "are of a compiler that leaves something else, and must be made again if the difference is meant (--write-references)"]
+            if wrong or fails or warm.data is None:
+                return wrong
+        if fails:
+            return wrong
+        if FACTS in ("predict", "verify", "partial") and not cold:
+            wrong += self.prediction_problem(tag, warm.log, parts)
+        if FACTS == "partial" and not cold:
+            wrong += self.partial_problem(tag, warm.log, gives_up)
+        if FACTS == "skip" and not cold:
+            wrong += self.skip_problem(tag, warm.log, gives_up)
+        if FACTS is None and not cold:
+            # With the settings as they are without a word of ours, a build may leave work out or not. What it did is counted.
+            self.skip_problem(tag, warm.log, gives_up)
+        if FACTS == "off" and re.search(r"^FACTS ", warm.log, re.M):
+            wrong.append("a build with names.facts off has a line FACTS")
+        if FACTS not in (None, "off"):
+            placeless = re.search(r"^FACTS written=1 .*asksWithoutPlace=(\d+) asksOfNoTable=(\d+)", warm.log, re.M)
+            if placeless:
+                PLACELESS[0] += int(placeless[1])
+                PLACELESS[1] += int(placeless[2])
+            last = re.search(r"^FACTS last=(\S+)", warm.log, re.M)
+            if last and last[1] != ("no-index" if cold else "ok"):
+                wrong.append(f"the facts of the build before cannot be used: {last[1]}")
+        if not cold:
+            self.counters.append(warm.counters)
+            if not warm.used_caches():
+                wrong.append("the build took nothing from the caches, so it shows nothing")
+            if self.require == "expect" and expect:
+                problem = expectation_problem(expect, warm.counters)
+                wrong += [problem] if problem else []
+        return wrong
+
+    def unlike_clean(self, tag, warm, files, cold, fails):
+        """What a warm build left otherwise than the clean build of its state, which is made here if it was not yet."""
         clean, clean_state, clean_facts = self.clean(files)
         if fails:
             return failure_problem(warm, clean)
@@ -298,39 +490,15 @@ class Site:
                 wrong.append("a build did not leave exactly one state file")
             elif state != clean_state:
                 wrong.append(f"the state file is not that of a clean build; {first_difference(state, clean_state)}")
-        if FACTS in ("predict", "verify", "partial") and not cold:
-            wrong += self.prediction_problem(tag, warm.log, parts)
-        if FACTS == "partial" and not cold:
-            wrong += self.partial_problem(tag, warm.log, gives_up)
         if FACTS == "skip" and not cold:
-            wrong += self.skip_problem(tag, warm.log, gives_up)
             wrong += store_problem(self.warm_dir, self.clean_dir(files))
-        if FACTS is None and not cold:
-            # With the settings as they are without a word of ours, a build may leave work out or not. What it did is counted.
-            self.skip_problem(tag, warm.log, gives_up)
-        if FACTS == "off" and re.search(r"^FACTS ", warm.log, re.M):
-            wrong.append("a build with names.facts off has a line FACTS")
         if FACTS not in (None, "off"):
-            placeless = re.search(r"^FACTS written=1 .*asksWithoutPlace=(\d+) asksOfNoTable=(\d+)", warm.log, re.M)
-            if placeless:
-                PLACELESS[0] += int(placeless[1])
-                PLACELESS[1] += int(placeless[2])
-            last = re.search(r"^FACTS last=(\S+)", warm.log, re.M)
-            if last and last[1] != ("no-index" if cold else "ok"):
-                wrong.append(f"the facts of the build before cannot be used: {last[1]}")
             facts = facts_files.load(self.warm_dir)
             if facts is None and clean_facts is None and re.search(r"^FACTS written=0", clean.log, re.M) and not re.search(r"^FACTS written=1", warm.log, re.M):
                 WITHOUT_FACTS.append(tag)
             else:
                 problem = facts_files.difference(facts, clean_facts)
                 wrong += [f"the facts are not those of a clean build; {problem}"] if problem else []
-        if not cold:
-            self.counters.append(warm.counters)
-            if not warm.used_caches():
-                wrong.append("the build took nothing from the caches, so it shows nothing")
-            if self.require == "expect" and expect:
-                problem = expectation_problem(expect, warm.counters)
-                wrong += [problem] if problem else []
         return wrong
 
     def prediction_problem(self, tag, log, most):
@@ -395,6 +563,8 @@ class Site:
             return ["the build did not say whether it left work out"]
         reason = "skipped" if found[1] == "1" else found[2]
         SKIPS.append((name, reason))
+        if facts_reasons.unlisted(log):
+            return [f"the build made everything for a reason that the list does not have: {reason} (stored-facts.md, CGEN_133)"]
         if found[1] == "1" or reason == "too-many" or reason in gives_up:
             return []
         return [f"the build made everything: {reason}"]
