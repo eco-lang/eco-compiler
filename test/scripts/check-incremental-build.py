@@ -28,11 +28,15 @@ With --unit-cache verify, the build with the caches left also generates every un
 stops if one comes out different from the unit stored under its key (CGEN_118). Such a build takes no unit from the cache, so
 its count of units taken is of those it found and compared.
 
+With --facts on|verify, every build by ECO is made with that value of `names.facts`, and the facts that the build with the caches left for
+the next one must be those of the clean build (facts_files.py). The clean build then starts with no eco-stuff folder too, but keeps its caches.
+Its line says how many parts were written.
+
 With --require-build-id, on Linux, ECO must hold a build id (`readelf -n`). A compiler without one hashes its whole file
 on every build, which is slower and nothing else would show it. The `eco` that CMake links has one. A compiler made by
 `eco make --output=<exe>` has none.
 
-usage: check-incremental-build.py --eco ECO --out DIR [--reference OLD] [--state-file] [--unit-cache on|verify] [--require-build-id] [--build optimized|dev] [--edits all|ID,ID...] [--replay N] [--seed S]
+usage: check-incremental-build.py --eco ECO --out DIR [--reference OLD] [--state-file] [--unit-cache on|verify] [--facts on|verify] [--require-build-id] [--build optimized|dev] [--edits all|ID,ID...] [--replay N] [--seed S]
 
 ECO is a native eco. DIR must not exist, or be one that this script made. Exit 0 iff every step was as described.
 """
@@ -48,6 +52,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+import facts_files
 
 # An optimized build keeps caches only when it is asked to (the setting `incremental`), and this gate is about them.
 os.environ["ECO_INCREMENTAL"] = "1"
@@ -134,6 +140,8 @@ class Gate:
         counts = {}
         for kind, rest in re.findall(r"^(STATE|CACHE|ASKED) (.*)$", text, re.M):
             counts.update({k: int(v) for k, v in (p.split("=") for p in rest.split() if "=" in p) if v.isdigit()})
+        ended = re.search(r"^INCREMENTAL-STATS .*\bendedAt=(\w+)", text, re.M)
+        counts["endedAt"] = ended.group(1) if ended else "none"
         if rc != 0 or not os.path.exists(out):
             self.failures += 1
             print(f"FAIL {tag}: the compiler exited {rc} (see {self.out}/{tag}.log)", flush=True)
@@ -158,6 +166,18 @@ class Gate:
         """Builds with no eco-stuff folder and the caches off, and puts back the folder that was there."""
         with self.no_store():
             return self.build(tag, OFF, eco)
+
+    def clean_with_facts(self, tag):
+        """Builds with no eco-stuff folder. Returns the bundle's path, the seconds, and the facts the build left."""
+        with self.no_store():
+            out, seconds, _ = self.build(tag, self.warm_config())
+            return out, seconds, facts_files.load(self.project)
+
+    def facts_line(self, tag):
+        """How many files of the facts the build wrote, from its log."""
+        with open(os.path.join(self.out, tag + ".log"), encoding="utf-8", errors="replace") as f:
+            found = re.search(r"^FACTS written=.*$", f.read(), re.M)
+        return found[0] if found else "no FACTS line"
 
     def state_file_problems(self, tag, warm):
         """Builds from nothing with the state file on, and returns what is wrong with `warm`, the content of the file that the build with the caches left."""
@@ -202,11 +222,11 @@ class Gate:
 
     def warm_config(self):
         """The settings of a build with the caches left, or None for the defaults."""
-        if self.args.unit_cache == "on":
+        if self.args.unit_cache == "on" and not self.args.facts:
             return None
         config = os.path.join(self.out, "unit-cache.json")
         with open(config, "w", encoding="utf-8") as f:
-            json.dump({"names": {"unitCache": self.args.unit_cache}}, f)
+            json.dump({"names": {"unitCache": self.args.unit_cache, "facts": self.args.facts or "off"}}, f)
         return config
 
     def compare(self, tag, what):
@@ -214,23 +234,31 @@ class Gate:
         warm, warm_s, counts = self.build(tag + "-warm", self.warm_config())
         state = state_payload(self.project) if self.args.state_file else None
         modules = sum(before.get(path) != at for path, at in self.ecot_times().items())
-        clean, clean_s, _ = self.clean_build(tag + "-clean")
+        if self.args.facts:
+            facts = facts_files.load(self.project)
+            clean, clean_s, clean_facts = self.clean_with_facts(tag + "-clean")
+        else:
+            clean, clean_s, _ = self.clean_build(tag + "-clean")
         if warm is None or clean is None:
             print(f"     {tag} ({what}): the build with the caches wrote {modules} .ecot files", flush=True)
             return
         problems = []
         if not filecmp.cmp(warm, clean, shallow=False):
             problems.append("the output is not that of a clean build")
-        if counts.get("taken", 0) == 0:
+        early = counts.get("endedAt", "none") != "none"  # nothing had changed, and the kept output was written
+        if not early and counts.get("taken", 0) == 0:
             problems.append("no spec was taken from the state file")
-        if counts.get("hits", 0) - counts.get("pool", 0) <= 0:
+        if not early and counts.get("hits", 0) - counts.get("pool", 0) <= 0:
             problems.append("no unit of specs was taken from the fragment cache")
+        if self.args.facts:
+            difference = facts_files.difference(facts, clean_facts)
+            problems += [f"the facts are not those of a clean build; {difference}"] if difference else []
         if self.args.state_file:
             problems += self.state_file_problems(tag, state)
         problems += self.reference_problems(tag, clean)
         self.failures += bool(problems)
-        print(f"{'FAIL' if problems else 'OK'} {tag} ({what}): warm {warm_s:.1f} s, clean {clean_s:.1f} s, .ecot files written {modules}, specs taken {counts.get('taken', 0)}, "
-              f"sections copied {counts.get('copied', '-')} of {counts.get('sections', '-')}, units taken {counts.get('hits', 0)} ({counts.get('pool', 0)} of the descriptor pool) and made {counts.get('misses', 0)}" + "".join("; " + p for p in problems), flush=True)
+        print(f"{'FAIL' if problems else 'OK'} {tag} ({what}): warm {warm_s:.1f} s{' (ended early)' if early else ''}, clean {clean_s:.1f} s, .ecot files written {modules}, specs taken {counts.get('taken', 0)}, "
+              f"sections copied {counts.get('copied', '-')} of {counts.get('sections', '-')}, units taken {counts.get('hits', 0)} ({counts.get('pool', 0)} of the descriptor pool) and made {counts.get('misses', 0)}" + (f"; {self.facts_line(tag + '-warm')}" if self.args.facts else "") + "".join("; " + p for p in problems), flush=True)
         if not problems:
             os.remove(warm)
             os.remove(clean)
@@ -271,6 +299,7 @@ def main():
     p.add_argument("--reference", default=None, help="another native eco, whose clean builds must write the same bytes")
     p.add_argument("--state-file", action="store_true", help="also compare the state file with that of a build from nothing")
     p.add_argument("--unit-cache", choices=["on", "verify"], default="on", help="verify: also generate every unit found in the fragment cache, and fail if one differs")
+    p.add_argument("--facts", choices=["on", "verify"], default=None, help="keep facts for the next build (names.facts), and compare them with those of a clean build")
     p.add_argument("--require-build-id", action="store_true", help="on Linux, fail if ECO holds no build id")
     p.add_argument("--build", choices=["optimized", "dev"], default="optimized")
     p.add_argument("--edits", default=None, help="default: nl-e1, or all with --replay")
@@ -290,7 +319,7 @@ def main():
             sys.exit(f"incremental-build: {args.eco} has no build id, so it hashes its whole file on every build (eco_apply_unified_link in compiler/CMakeLists.txt)")
         print(f"build id {found}", flush=True)
     gate = Gate(args)
-    base, seconds, _ = gate.build("base")
+    base, seconds, _ = gate.build("base", gate.warm_config() if args.facts else None)
     if base is not None:
         print(f"OK base: {seconds:.1f} s", flush=True)
         gate.compare_base(base)

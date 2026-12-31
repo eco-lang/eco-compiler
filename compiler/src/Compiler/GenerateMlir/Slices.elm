@@ -1,9 +1,12 @@
 module Compiler.GenerateMlir.Slices exposing
     ( Stamp, stamp, cacheFormatVersion
     , Memo, emptyMemo
-    , UnitSlices, unitSlices, descPoolKey, contentUnitKey
+    , UnitSlices, unitSlices, descPoolKey, poolKey, contentUnitKey
     , opHash, hashBytes
+    , int, sharedNames
     , nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
+    , Asked, asksOf, linkAsks, linkMisses, withoutAsked
+    , unitCacheMode
     )
 
 {-| The MLIR generated for a part of the program can be taken from an earlier build
@@ -36,7 +39,8 @@ A slice hash is made of these components, each hashed on its own, and the stamp:
     The body of a constant thunk (`Compiler.GenerateMlir.ConstThunks`), which is copied
     into the spec's code, is in its rows, and can refer to such specs. When the node calls
     `Bytes.encode`, whose fusion looks into the bodies of functions (`Ctx.inlineBodies`),
-    those bodies are here too, for the specs reached, and are followed in the same way.
+    those bodies are here too, for the specs reached, and are followed in the same way. With them comes which of the numbered
+    local names (`nameE`) of the node and of the bodies are the same name (`sharedNames`), since each is written with numbers of its own.
   - `c5b`, the stable symbols of the closures met in the others.
 
 The layout of a custom type is not a component. It is part of the _digest_ by which a
@@ -52,29 +56,38 @@ layout does not change the slice of code that only passes the type on. This take
 code generation reads no layout but those of mentioned types, which the value 256 of
 `test.loopCheck` checks (`Compiler.GenerateMlir.Layouts`).
 
+**The slice asks for everything that code generation reads.** While it makes the code of a unit, code generation reads the
+tables of `Compiler.GenerateMlir.Context.Tables` only where the slice of the unit has asked them, and crashes on any other
+read (`Compiler.IR.Mono.Reads.inSlice`). The slice alone says what is to be loaded for a unit. So a build that generates a
+unit from a part of the program must always compute its slice first, also when the fragment cache and the slice dump, the two
+that need the key, are off. Today every table has the whole program, and a build with both off computes no slices. The value
+512 of `test.loopCheck` computes them always, and gives code generation tables with only what was asked for (`asksOf`).
+
 The _stamp_ (`stamp`) stands for the compiler and its settings. The unit key is the
 hash of the stamp, the unit's label, and the symbols and slice hashes of its specs in
 symbol order.
 
 A unit of the type descriptor pool has no specs. Its descriptors are generated in every
 build, and its key (`descPoolKey`) is made from what they say of themselves, so that they
-need not be encoded again. The link unit is generated in every build and has no key in the
+need not be encoded again. In most builds they need not even be made: the pool has a key as a
+whole (`poolKey`), made from the types and layouts it describes. The link unit is generated in every build and has no key in the
 cache. `contentUnitKey` makes one with its contents for the slice dump.
 
 What is hashed is written with `Bytes.Encode` and never read back. The tags and lengths
-in it are there to keep different inputs from being written as the same bytes. They do
-not help with a large Int: it is written as a 64-bit float, so two different Ints beyond
-2^53 can be written alike.
+in it are there to keep different inputs from being written as the same bytes. An Int of any size and a Float are written
+exactly.
 
 @docs Stamp, stamp, cacheFormatVersion
 @docs Memo, emptyMemo
-@docs UnitSlices, unitSlices, descPoolKey, contentUnitKey
+@docs UnitSlices, unitSlices, descPoolKey, poolKey, contentUnitKey
 @docs opHash, hashBytes
+@docs int, sharedNames
 @docs nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
+@docs Asked, asksOf, linkAsks, linkMisses, withoutAsked
+@docs unitCacheMode
 
 -}
 
-import Array
 import Bytes exposing (Bytes)
 import Bytes.Encode as BE
 import Compiler.Config as Config
@@ -89,7 +102,7 @@ import Compiler.GenerateMlir.Units as Units
 import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as DTest
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Data.NonEmptyList as NE
@@ -100,6 +113,7 @@ import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType)
 import Mlir.Pretty as Pretty
 import Set exposing (Set)
+import System.Crash exposing (crash)
 
 
 
@@ -111,7 +125,7 @@ stamp. It must be raised when either changes.
 -}
 cacheFormatVersion : Int
 cacheFormatVersion =
-    4
+    9
 
 
 {-| A hash that stands for the compiler and its settings, as 32 hex digits. `stamp` says
@@ -201,6 +215,41 @@ descPoolKey stampHash unit descs =
         |> Maybe.map (\encs -> hashEncoders (str stampHash :: str (Units.unitLabel unit) :: int (List.length descs) :: encs))
 
 
+{-| Returns the key of the whole type descriptor pool, which can be known before a
+descriptor is made. `asked` has the descriptor keys (`StableNames.typeKeyPair`) of the types
+that the program's units and its runtime entries ask for.
+
+A descriptor is made from its type and the layouts of the program's types, and so are the
+further types that are described because one asked for leads to them
+(`Compiler.GenerateMlir.Context.getOrCreateTypeIdForMonoType`). So the key is made from the
+stamp, the keys `asked`, and the layout of every type that has one (`layoutHash`). A layout
+that no descriptor has in it can so change the key for nothing. The version of the
+descriptors is in the stamp.
+
+-}
+poolKey : Stamp -> Ctx.Context -> Memo -> Set ( Int, Int ) -> String
+poolKey stampHash ctx memo0 asked =
+    let
+        ( digests, _ ) =
+            Mono.layoutMapFoldl
+                (\t _ ( acc, memo ) -> Tuple.mapFirst (\d -> d :: acc) (typeDigest ctx t memo))
+                ( [], memo0 )
+                (Layouts.laidOutTypes ctx.layouts)
+
+        encodeAsked : List BE.Encoder
+        encodeAsked =
+            Set.foldr (\( a, b ) acc -> int a :: int b :: acc) [] asked
+    in
+    hashEncoders
+        (str stampHash
+            :: str "typedescs"
+            :: int (Set.size asked)
+            :: BE.sequence encodeAsked
+            :: int (List.length digests)
+            :: List.map str (List.sort digests)
+        )
+
+
 {-| Returns a key for a unit made from the stamp, the unit's label and the hashes of its
 ops (`opHash`), in order. The fragment cache does not use it. It is what the slice dump
 shows for the link unit, which has no slices.
@@ -208,6 +257,41 @@ shows for the link unit, which has no slices.
 contentUnitKey : Stamp -> Units.UnitId -> List String -> String
 contentUnitKey stampHash unit opHashes =
     hashEncoders (str stampHash :: str (Units.unitLabel unit) :: List.map str opHashes)
+
+
+{-| Returns what the fragment cache does in this build. That is `names.unitCache`,
+except that the cache is off where a unit's key does not cover its output, or where a
+reused unit would leave something out:
+
+  - in a build that keeps nothing for a later one (`incremental` off);
+  - without a bundle, a unit has no fragment;
+  - without a build id or hash of the running executable, the stamp does not name
+    the compiler;
+  - with the constructor census, code generation numbers the constructors of the
+    program by position;
+  - with `test.inject` the output can be wrong on purpose;
+  - with `names.dump` or `names.unitsDump`, rows are written that only
+    generating a unit gives.
+
+-}
+unitCacheMode : Config.EcoConfig -> Config.UnitCache
+unitCacheMode ecoConfig =
+    -- The first two come first so that a build without the cache does not ask for `executableHash`,
+    -- which can hash the whole executable.
+    if
+        ecoConfig.incremental
+            && (ecoConfig.names.unitCache /= Config.CacheOff)
+            && Config.bundleOn ecoConfig.names
+            && (Eco.Hash.executableHash /= "")
+            && (ecoConfig.repr.census == Nothing)
+            && (ecoConfig.test.inject == 0)
+            && String.isEmpty ecoConfig.names.dump
+            && String.isEmpty ecoConfig.names.unitsDump
+    then
+        ecoConfig.names.unitCache
+
+    else
+        Config.CacheOff
 
 
 
@@ -219,7 +303,9 @@ the same program.
 
 `types` holds the digests that `typeDigest` gives, `shapes` those without layouts, and
 `nested` those of `nestedDigest`. `shallow` and `inline` hold entries by SpecId: the shallow entry of a spec, and
-the entry made from its inlinable body.
+the entry made from its inlinable body. An entry for which something was not loaded is not kept.
+`asked`, if there is one, gathers the types whose digest `typeDigest` gives for the code at hand; the entries of other specs
+add theirs when a slice takes them in (`closure`).
 
 -}
 type alias Memo =
@@ -228,6 +314,7 @@ type alias Memo =
     , nested : Kv Mono.MonoType String
     , shallow : Dict Int Shallow
     , inline : Dict Int Shallow
+    , asked : Maybe (Kv Mono.MonoType ())
     }
 
 
@@ -235,20 +322,24 @@ type alias Memo =
 -}
 emptyMemo : Memo
 emptyMemo =
-    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
+    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, shallow = Dict.empty, inline = Dict.empty, asked = Nothing }
 
 
 {-| What a spec contributes to the slice of a spec that refers to it.
 
 The shallow entry of a spec covers its symbol, signature and rows. Its inline entry
 covers its symbol and its inlinable body. `refs` are the other specs referred to in what
-the entry covers, and `lambdas` the symbols of the closures in it.
+the entry covers, and `lambdas` the symbols of the closures in it. `names` are the numbered local names (`nameE`) in the order
+of the numbers that stand for them in what is hashed. The hash does not cover them, and `sharedNames` is what they are for.
+`types` are the types whose layout is in the entry, if the memo gathers them (`asked`).
 
 -}
 type alias Shallow =
     { hash : String
     , refs : List Int
     , lambdas : List String
+    , names : List String
+    , types : List Mono.MonoType
     }
 
 
@@ -257,11 +348,13 @@ type alias Shallow =
 A line has these columns, separated by tabs: `spec`, the unit's label, the spec's
 symbol, its slice hash, the components `c1`, `c2`, `c3`, `c4`, `c5` and `c5b`, and the
 symbols of the specs whose bodies code generation may copy into this one, separated by
-commas.
+commas. `reached` has for each spec the others of which its slice has an entry, which is all that code generation reads of others for it.
 
 -}
 type alias UnitSlices =
     { key : String
+    , slices : List ( String, String )
+    , reached : List (Set Int)
     , rows : List String
     }
 
@@ -270,33 +363,36 @@ type alias UnitSlices =
 `ctx` is the context with the code generator's tables in it. The dump lines are left
 empty unless `withRows` is set.
 -}
-unitSlices : Bool -> Stamp -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( UnitSlices, Memo )
+unitSlices : Bool -> Stamp -> Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( Reads.Noted UnitSlices, Memo )
 unitSlices withRows stampHash ctx unit specs memo0 =
     let
         label =
             Units.unitLabel unit
 
-        ( revPairs, revRows, memoOut ) =
-            List.foldl
-                (\( specId, node ) ( accPairs, rows, memo ) ->
-                    let
-                        ( s, memo1 ) =
-                            specSlice stampHash ctx label specId node memo
-                    in
-                    ( ( s.symbol, s.slice ) :: accPairs
-                    , if withRows then
-                        String.join "\t" [ "spec", label, s.symbol, s.slice, s.c1, s.c2, s.c3, s.c4, s.c5, s.c5b, String.join "," (List.map (StableNames.symbolOf ctx.registry) s.bodies) ] :: rows
+        step : ( Int, Mono.MonoNode ) -> { pairs : List ( String, String ), reached : List (Set Int), rows : List String, notes : Reads.Notes, memo : Memo } -> { pairs : List ( String, String ), reached : List (Set Int), rows : List String, notes : Reads.Notes, memo : Memo }
+        step ( specId, node ) acc =
+            let
+                s : SpecSlice
+                s =
+                    specSlice stampHash ctx label specId node acc.notes acc.memo
+            in
+            { pairs = ( s.symbol, s.slice ) :: acc.pairs
+            , reached = s.reached :: acc.reached
+            , rows =
+                if withRows then
+                    String.join "\t" [ "spec", label, s.symbol, s.slice, s.c1, s.c2, s.c3, s.c4, s.c5, s.c5b, String.join "," s.bodies ] :: acc.rows
 
-                      else
-                        rows
-                    , memo1
-                    )
-                )
-                ( [], [], memo0 )
-                specs
+                else
+                    acc.rows
+            , notes = s.notes
+            , memo = s.memo
+            }
+
+        all =
+            List.foldl step { pairs = [], reached = [], rows = [], notes = Reads.noNotes, memo = memo0 } specs
 
         pairs =
-            List.sortBy Tuple.first revPairs
+            List.sortBy Tuple.first all.pairs
 
         key =
             hashEncoders
@@ -306,35 +402,125 @@ unitSlices withRows stampHash ctx unit specs memo0 =
                     :: List.concatMap (\( sym, sl ) -> [ str sym, str sl ]) pairs
                 )
     in
-    ( { key = key, rows = List.reverse revRows }, memoOut )
+    ( Reads.noted all.notes { key = key, slices = pairs, reached = all.reached, rows = List.reverse all.rows }, all.memo )
 
 
 {-| Returns the custom types whose layout is in the key of the unit `unit` with the specs
 `specs`. They are what `unitSlices` leaves in the memo's `types` when it starts with an
 empty memo, since every type whose layout it hashes goes there.
 -}
-typesWithLayout : Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Mono.LayoutMap ()
+typesWithLayout : Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Reads.Noted (Mono.LayoutMap ())
 typesWithLayout ctx unit specs =
     let
-        ( _, memo ) =
+        ( slices, memo ) =
             unitSlices False "" ctx unit specs emptyMemo
-    in
-    Kv.foldUnordered
-        (\t _ acc ->
-            case t of
-                Mono.MCustom _ _ _ ->
-                    Mono.layoutMapInsert t () acc
 
-                _ ->
-                    acc
-        )
-        Mono.layoutMapEmpty
-        memo.types
+        types : Mono.LayoutMap ()
+        types =
+            Kv.foldUnordered
+                (\t _ acc ->
+                    case t of
+                        Mono.MCustom _ _ _ ->
+                            Mono.layoutMapInsert t () acc
+
+                        _ ->
+                            acc
+                )
+                Mono.layoutMapEmpty
+                memo.types
+    in
+    Reads.map (\_ -> types) slices
+
+
+{-| What the slice of a unit asks for, and in how many rounds.
+-}
+type alias Asked =
+    { asks : Reads.Asks
+    , rounds : Int
+    }
+
+
+{-| Returns what the slice of the unit `unit` with the specs `specs` asks for, and the memo extended.
+
+It is found as a build finds it that has loaded nothing. The slice is computed on tables that have nothing, and what it asks
+for is added to them, until it asks for no more. Each round can ask for more, since a row can refer to further specs. What
+the memo has of other units is not used, as nothing would be asked for it.
+
+-}
+asksOf : Ctx.Context -> Units.UnitId -> List ( Int, Mono.MonoNode ) -> Memo -> ( Asked, Memo )
+asksOf ctx unit specs memo =
+    asksUntilWhole (\tables -> unitSlices False "" { ctx | tables = tables } unit specs) ctx.tables { memo | shallow = Dict.empty, inline = Dict.empty }
+
+
+{-| Returns what generating the main entry asks for, and in how many rounds. It is part of the link unit, which is generated in
+every build and has no slice. `flagsInit` is the init of the flags, if the program has one, which the main entry refers to.
+-}
+linkAsks : Ctx.Context -> Mono.MainInfo -> Maybe Int -> Asked
+linkAsks ctx main flagsInit =
+    Tuple.first (asksUntilWhole (linkWalk ctx main flagsInit) ctx.tables emptyMemo)
+
+
+{-| Returns what generating the main entry asks for that the tables of `ctx` have not loaded, in a build that has rows for a part of the program only.
+With any of these the main entry cannot be generated.
+-}
+linkMisses : Ctx.Context -> Mono.MainInfo -> Maybe Int -> List Reads.Asked
+linkMisses ctx main flagsInit =
+    Reads.toLoad (Tuple.first (linkWalk ctx main flagsInit ctx.tables emptyMemo))
+
+
+{-| Walks what generating the main entry reads of the tables `tables`, and notes what it asks for.
+-}
+linkWalk : Ctx.Context -> Mono.MainInfo -> Maybe Int -> Ctx.Tables -> Memo -> ( Reads.Noted (), Memo )
+linkWalk ctx (Mono.StaticMain mainSpec) flagsInit tables memo =
+    let
+        tablesCtx : Ctx.Context
+        tablesCtx =
+            { ctx | tables = tables }
+
+        refs : Acc
+        refs =
+            emptyAcc Reads.noNotes memo
+                |> symbolE tablesCtx mainSpec
+                |> maybeE (specE tablesCtx) flagsInit
+
+        cl : Closure
+        cl =
+            closure tablesCtx False refs.st.specs refs.st.notes refs.st.memo
+    in
+    ( Reads.noted cl.notes (), cl.memo )
+
+
+{-| Returns the memo without the types that the slices noted for the facts (`Memo.asked`), so that the slices made with it note none.
+-}
+withoutAsked : Memo -> Memo
+withoutAsked memo =
+    { memo | asked = Nothing }
+
+
+{-| Runs `walk` on the tables with what it has asked for so far, until nothing is missing.
+-}
+asksUntilWhole : (Ctx.Tables -> Memo -> ( Reads.Noted a, Memo )) -> Ctx.Tables -> Memo -> ( Asked, Memo )
+asksUntilWhole walk tables =
+    let
+        go : Asked -> Memo -> ( Asked, Memo )
+        go { asks, rounds } memo0 =
+            let
+                ( result, memo ) =
+                    walk (Ctx.onlyAsked "" asks tables) memo0
+            in
+            case Reads.toLoad result of
+                [] ->
+                    ( { asks = asks, rounds = rounds + 1 }, memo )
+
+                missing ->
+                    go { asks = Reads.withAsks missing asks, rounds = rounds + 1 } memo
+    in
+    go { asks = Reads.noAsks, rounds = 0 }
 
 
 {-| The slice hash of one spec, with the components it is made of, as the module
-docstring names them. `bodies` are the specs whose bodies code generation may copy into
-this one.
+docstring names them. `bodies` are the symbols of the specs whose bodies code generation may
+copy into this one, and `reached` all specs of which the slice has an entry. `notes` and `memo` are those given, extended.
 -}
 type alias SpecSlice =
     { symbol : String
@@ -345,21 +531,29 @@ type alias SpecSlice =
     , c4 : String
     , c5 : String
     , c5b : String
-    , bodies : List Int
+    , bodies : List String
+    , reached : Set Int
+    , notes : Reads.Notes
+    , memo : Memo
     }
 
 
 {-| Returns the slice of the spec `specId`, whose node is `node` and whose unit has the
-label `label`, and the memo extended.
+label `label`.
 -}
-specSlice : Stamp -> Ctx.Context -> String -> Int -> Mono.MonoNode -> Memo -> ( SpecSlice, Memo )
-specSlice stampHash ctx label specId node memo0 =
-    let
-        symbol =
-            StableNames.symbolOf ctx.registry specId
+specSlice : Stamp -> Ctx.Context -> String -> Int -> Mono.MonoNode -> Reads.Notes -> Memo -> SpecSlice
+specSlice stampHash ctx label specId node notes0 memo0 =
+    symbolFor ctx specId
+        |> Reads.andNotes notes0 (\symbol notes -> namedSlice stampHash ctx label specId symbol node notes memo0)
 
+
+{-| Does what `specSlice` does for the spec with the symbol `symbol`.
+-}
+namedSlice : Stamp -> Ctx.Context -> String -> Int -> String -> Mono.MonoNode -> Reads.Notes -> Memo -> SpecSlice
+namedSlice stampHash ctx label specId symbol node notes0 memo0 =
+    let
         nodeAcc =
-            nodeE ctx node (emptyAcc memo0)
+            nodeE ctx node (emptyAcc notes0 memo0)
 
         c1 =
             hashEncoders (List.reverse nodeAcc.enc)
@@ -371,8 +565,19 @@ specSlice stampHash ctx label specId node memo0 =
                 , bool (ctx.entryMainSpec == Just specId)
                 ]
 
+        -- What code generation reads of the spec itself besides its rows is made from its node, which c1 covers.
+        ownNotes =
+            nodeAcc.st.notes
+                |> ask (Reads.ofSpec specId ctx.tables.signatures)
+                |> (if nodeAcc.st.bytesEncode then
+                        ask (Reads.ofSpec specId ctx.tables.inlineBodies)
+
+                    else
+                        identity
+                   )
+
         rowsAcc =
-            rowsE ctx specId (emptyAcc nodeAcc.st.memo)
+            rowsE ctx specId (emptyAcc ownNotes nodeAcc.st.memo)
 
         c3 =
             hashEncoders (List.reverse rowsAcc.enc)
@@ -381,13 +586,13 @@ specSlice stampHash ctx label specId node memo0 =
             Set.remove specId (Set.union nodeAcc.st.specs rowsAcc.st.specs)
 
         cl =
-            closure ctx nodeAcc.st.bytesEncode direct rowsAcc.st.memo
+            closure ctx nodeAcc.st.bytesEncode direct rowsAcc.st.notes rowsAcc.st.memo
 
         c4 =
             hashEncoders (List.map str cl.direct)
 
         c5 =
-            hashEncoders (List.map str cl.copied)
+            hashEncoders (sharedNames (namesInOrder nodeAcc.st) cl.inlined ++ List.map str cl.copied)
 
         c5b =
             hashEncoders (List.map str (List.sort (nodeAcc.st.lambdas ++ rowsAcc.st.lambdas ++ cl.lambdas)))
@@ -395,21 +600,25 @@ specSlice stampHash ctx label specId node memo0 =
         slice =
             hashEncoders (List.map str [ c1, c2, c3, c4, c5, c5b, stampHash ])
     in
-    ( { symbol = symbol, slice = slice, c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c5b = c5b, bodies = cl.bodies }, cl.memo )
+    { symbol = symbol, slice = slice, c1 = c1, c2 = c2, c3 = c3, c4 = c4, c5 = c5, c5b = c5b, bodies = cl.bodies, reached = cl.reached, notes = cl.notes, memo = cl.memo }
 
 
 {-| What `closure` finds by following references from one spec.
 
 `direct` are the hashes of the shallow entries of the specs it refers to itself, and
 `copied` those of the other entries. `lambdas` are the symbols of the closures in both,
-and `bodies` the specs whose bodies code generation may copy.
+and `bodies` the symbols of the specs whose bodies code generation may copy. `inlined` has the inline entries among the
+others, each as its hash and its `names`. `reached` are all specs with an entry. The types of the entries are added to those that the memo gathers.
 
 -}
 type alias Closure =
     { direct : List String
     , copied : List String
+    , inlined : List ( String, List String )
     , lambdas : List String
-    , bodies : List Int
+    , bodies : List String
+    , reached : Set Int
+    , notes : Reads.Notes
     , memo : Memo
     }
 
@@ -422,186 +631,320 @@ which are used only when `bytesEncode` is set, are copied ones. Both lists of ha
 sorted.
 
 -}
-closure : Ctx.Context -> Bool -> Set Int -> Memo -> Closure
-closure ctx bytesEncode direct memo0 =
+closure : Ctx.Context -> Bool -> Set Int -> Reads.Notes -> Memo -> Closure
+closure ctx bytesEncode direct notes0 memo0 =
     let
         visit ref ( seen, acc ) =
             if Set.member ref seen then
                 ( seen, acc )
 
             else
-                let
-                    ( sh, memo1 ) =
-                        shallowOf ctx ref acc.memo
+                shallowOf ctx ref acc.memo
+                    |> Reads.andNotes acc.notes
+                        (\( sh, memo ) notes ->
+                            (if bytesEncode then
+                                inlineOf ctx ref memo
 
-                    ( inl, memo2 ) =
-                        if bytesEncode then
-                            inlineOf ctx ref memo1
+                             else
+                                Reads.known ( Nothing, memo )
+                            )
+                                |> Reads.andNotes notes (\( inl, memo1 ) -> visitEntry ref sh inl seen { acc | memo = memo1 })
+                        )
 
-                        else
-                            ( Nothing, memo1 )
+        visitEntry ref sh inl seen acc notes0After =
+            isConstThunk ctx ref
+                |> Reads.andNotes notes0After
+                    (\thunk notes ->
+                        (if inl /= Nothing || thunk then
+                            Reads.map (\symbol -> symbol :: acc.bodies) (symbolFor ctx ref)
 
-                    isDirect =
-                        Set.member ref direct
+                         else
+                            Reads.known acc.bodies
+                        )
+                            |> Reads.andNotes notes (\bodies -> follow ref sh inl seen { acc | bodies = bodies })
+                    )
 
-                    acc1 =
-                        { acc
-                            | memo = memo2
-                            , direct =
-                                if isDirect then
-                                    sh.hash :: acc.direct
+        follow ref sh inl seen acc notes =
+            let
+                isDirect =
+                    Set.member ref direct
 
-                                else
-                                    acc.direct
-                            , copied =
-                                (if isDirect then
-                                    acc.copied
+                acc1 =
+                    { acc
+                        | direct =
+                            if isDirect then
+                                sh.hash :: acc.direct
 
-                                 else
-                                    sh.hash :: acc.copied
-                                )
-                                    |> (\c -> Maybe.withDefault c (Maybe.map (\i -> i.hash :: c) inl))
-                            , bodies =
-                                if inl /= Nothing || isConstThunk ctx ref then
-                                    ref :: acc.bodies
+                            else
+                                acc.direct
+                        , copied =
+                            (if isDirect then
+                                acc.copied
 
-                                else
-                                    acc.bodies
-                            , lambdas = sh.lambdas ++ Maybe.withDefault [] (Maybe.map .lambdas inl) ++ acc.lambdas
-                        }
+                             else
+                                sh.hash :: acc.copied
+                            )
+                                |> (\c -> Maybe.withDefault c (Maybe.map (\i -> i.hash :: c) inl))
+                        , inlined =
+                            case inl of
+                                Just i ->
+                                    ( i.hash, i.names ) :: acc.inlined
 
-                    next =
-                        sh.refs ++ Maybe.withDefault [] (Maybe.map .refs inl)
-                in
-                List.foldl visit ( Set.insert ref seen, acc1 ) next
+                                Nothing ->
+                                    acc.inlined
+                        , notes = notes
+                        , memo = gather (sh.types ++ Maybe.withDefault [] (Maybe.map .types inl)) acc.memo
+                        , lambdas = sh.lambdas ++ Maybe.withDefault [] (Maybe.map .lambdas inl) ++ acc.lambdas
+                    }
 
-        ( _, result ) =
-            Set.foldl visit ( Set.empty, { direct = [], copied = [], lambdas = [], bodies = [], memo = memo0 } ) direct
+                next =
+                    sh.refs ++ Maybe.withDefault [] (Maybe.map .refs inl)
+            in
+            List.foldl visit ( Set.insert ref seen, acc1 ) next
+
+        ( reached, result ) =
+            Set.foldl visit ( Set.empty, { direct = [], copied = [], inlined = [], lambdas = [], bodies = [], reached = Set.empty, notes = notes0, memo = memo0 } ) direct
     in
-    { result | direct = List.sort result.direct, copied = List.sort result.copied }
+    { result | reached = reached, direct = List.sort result.direct, copied = List.sort result.copied, inlined = List.sort result.inlined }
+
+
+{-| Returns what tells which numbered names a spec's node and the bodies that bytes fusion may look into have in common.
+
+The node and each body are written with numbers of their own for these names, so the hashes of the parts do not tell a body
+that binds the caller's `mono_inline$1` from one that binds another name in the same place. Here the names of all parts are
+numbered together, first those of the node, `own`, and then those of the bodies in the order of `inlined`, and each part's names are
+written with these numbers. A counter that has shifted for all of them does not change it. It is empty when no body has such a name.
+
+-}
+sharedNames : List String -> List ( String, List String ) -> List BE.Encoder
+sharedNames own inlined =
+    let
+        number : String -> ( Dict String Int, List BE.Encoder ) -> ( Dict String Int, List BE.Encoder )
+        number name ( numbers, encs ) =
+            case Dict.get name numbers of
+                Just k ->
+                    ( numbers, int k :: encs )
+
+                Nothing ->
+                    ( Dict.insert name (Dict.size numbers) numbers, int (Dict.size numbers) :: encs )
+
+        part : List String -> ( Dict String Int, List BE.Encoder ) -> ( Dict String Int, List BE.Encoder )
+        part names ( numbers, encs ) =
+            List.foldl number ( numbers, int (List.length names) :: encs ) names
+    in
+    if List.all (\( _, names ) -> List.isEmpty names) inlined then
+        []
+
+    else
+        List.foldl (\( _, names ) acc -> part names acc) (part own ( Dict.empty, [] )) inlined
+            |> Tuple.second
+            |> List.reverse
 
 
 {-| Returns whether `ref` is a constant thunk, whose body code generation emits at a
 reference to it.
 -}
-isConstThunk : Ctx.Context -> Int -> Bool
+isConstThunk : Ctx.Context -> Int -> Reads.Noted Bool
 isConstThunk ctx ref =
-    case Kv.get ref ctx.arity0BySpec of
-        Just (Ctx.ConstThunkRef _) ->
-            True
+    case Reads.ofSpec ref ctx.tables.constants of
+        Reads.Known constant ->
+            case constant of
+                Ctx.ConstThunkRef _ ->
+                    Reads.known True
 
-        _ ->
-            False
+                _ ->
+                    Reads.known False
+
+        Reads.Absent ->
+            Reads.known False
+
+        Reads.NotLoaded miss ->
+            Reads.withMiss miss (Reads.known False)
+
+
+{-| Returns the symbol of `specId`. It is empty when it is not loaded, which is noted. A spec
+that the program does not have crashes the compile.
+-}
+symbolFor : Ctx.Context -> Int -> Reads.Noted String
+symbolFor ctx specId =
+    case Reads.ofSpec specId ctx.tables.symbols of
+        Reads.Known symbol ->
+            Reads.known symbol
+
+        Reads.Absent ->
+            crash ("Slices.symbolFor: MONO_005 no registry entry for SpecId " ++ String.fromInt specId)
+
+        Reads.NotLoaded miss ->
+            Reads.withMiss miss (Reads.known "")
 
 
 {-| Returns the shallow entry of `ref`, from the memo if it is there, and the memo
 with it.
 -}
-shallowOf : Ctx.Context -> Int -> Memo -> ( Shallow, Memo )
+shallowOf : Ctx.Context -> Int -> Memo -> Reads.Noted ( Shallow, Memo )
 shallowOf ctx ref memo =
     case Dict.get ref memo.shallow of
         Just sh ->
-            ( sh, memo )
+            Reads.known ( sh, memo )
 
         Nothing ->
             let
                 acc =
-                    emptyAcc memo
-                        |> strE (StableNames.symbolOf ctx.registry ref)
+                    emptyAcc Reads.noNotes (gathersAnew memo)
+                        |> symbolE ctx ref
                         |> signatureE ctx ref
                         |> rowsE ctx ref
 
-                sh =
+                entry : Reads.Noted Shallow
+                entry =
                     accShallow ref acc
+
+                -- An entry for which something was not loaded is not kept, so that a later walk asks for that again.
+                memo1 : Memo
+                memo1 =
+                    { memo
+                        | shallow = Reads.keepWhole ref entry acc.st.memo.shallow
+                        , types = acc.st.memo.types
+                        , shapes = acc.st.memo.shapes
+                    }
             in
-            ( sh, { memo | shallow = Dict.insert ref sh acc.st.memo.shallow, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
+            Reads.map (\sh -> ( sh, memo1 )) entry
 
 
 {-| Returns the inline entry of `ref`, or `Nothing` when it has no inlinable body, and
 the memo with it.
 -}
-inlineOf : Ctx.Context -> Int -> Memo -> ( Maybe Shallow, Memo )
+inlineOf : Ctx.Context -> Int -> Memo -> Reads.Noted ( Maybe Shallow, Memo )
 inlineOf ctx ref memo =
-    case Dict.get ref ctx.inlineBodies of
-        Nothing ->
-            ( Nothing, memo )
+    case Reads.ofSpec ref ctx.tables.inlineBodies of
+        Reads.Absent ->
+            Reads.known ( Nothing, memo )
 
-        Just ( params, body ) ->
+        Reads.NotLoaded miss ->
+            Reads.withMiss miss (Reads.known ( Nothing, memo ))
+
+        Reads.Known ( params, body ) ->
             case Dict.get ref memo.inline of
                 Just sh ->
-                    ( Just sh, memo )
+                    Reads.known ( Just sh, memo )
 
                 Nothing ->
                     let
                         acc =
-                            emptyAcc memo
-                                |> strE (StableNames.symbolOf ctx.registry ref)
+                            emptyAcc Reads.noNotes (gathersAnew memo)
+                                |> symbolE ctx ref
                                 |> listE (paramE ctx) params
                                 |> exprE ctx body
 
-                        sh =
+                        entry : Reads.Noted Shallow
+                        entry =
                             accShallow ref acc
+
+                        memo1 : Memo
+                        memo1 =
+                            { memo
+                                | inline = Reads.keepWhole ref entry acc.st.memo.inline
+                                , types = acc.st.memo.types
+                                , shapes = acc.st.memo.shapes
+                            }
                     in
-                    ( Just sh, { memo | inline = Dict.insert ref sh acc.st.memo.inline, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
+                    Reads.map (\sh -> ( Just sh, memo1 )) entry
 
 
 {-| Returns a hash of a node, as `c1` is, and the memo extended. The symbols of the closures
 the node names are hashed with it.
 -}
-nodeDigest : Ctx.Context -> Mono.MonoNode -> Memo -> ( String, Memo )
+nodeDigest : Ctx.Context -> Mono.MonoNode -> Memo -> ( Reads.Noted String, Memo )
 nodeDigest ctx node memo =
     let
         acc : Acc
         acc =
-            nodeE ctx node (emptyAcc memo)
+            nodeE ctx node (emptyAcc Reads.noNotes memo)
     in
-    ( hashEncoders (List.reverse acc.enc), acc.st.memo )
+    ( Reads.noted acc.st.notes (hashEncoders (List.reverse acc.enc)), acc.st.memo )
 
 
 {-| Returns a row `entry <spec> <symbol> <shallow> <specs> <inline> <specs> <specs>`: the hashes of
 the shallow and the inline entry of a spec, each with the specs it leads to, and then the specs
 that its node refers to. The inline hash is `-` when the spec has no such entry.
 -}
-entryRow : Ctx.Context -> Int -> Mono.MonoNode -> Memo -> ( String, Memo )
+entryRow : Ctx.Context -> Int -> Mono.MonoNode -> Memo -> ( Reads.Noted String, Memo )
 entryRow ctx specId node memo =
     let
-        ( shallow, memo1 ) =
-            shallowOf ctx specId memo
-
-        ( inline, memo2 ) =
-            inlineOf ctx specId memo1
-
-        nodeAcc : Acc
-        nodeAcc =
-            nodeE ctx node (emptyAcc memo2)
-
         specsOf : List Int -> String
         specsOf ids =
             String.join "," (List.map String.fromInt ids)
+
+        rowOf : String -> Shallow -> ( Maybe Shallow, Memo ) -> Reads.Notes -> ( Reads.Noted String, Memo )
+        rowOf symbol shallow ( inline, memo2 ) notes =
+            let
+                nodeAcc : Acc
+                nodeAcc =
+                    nodeE ctx node (emptyAcc notes memo2)
+            in
+            ( String.join "\t"
+                [ "entry"
+                , String.fromInt specId
+                , symbol
+                , shallow.hash
+                , specsOf shallow.refs
+                , Maybe.withDefault "-" (Maybe.map .hash inline)
+                , specsOf (Maybe.withDefault [] (Maybe.map .refs inline))
+                , specsOf (Set.toList nodeAcc.st.specs)
+                ]
+                |> Reads.noted nodeAcc.st.notes
+            , nodeAcc.st.memo
+            )
     in
-    ( String.join "\t"
-        [ "entry"
-        , String.fromInt specId
-        , StableNames.symbolOf ctx.registry specId
-        , shallow.hash
-        , specsOf shallow.refs
-        , Maybe.withDefault "-" (Maybe.map .hash inline)
-        , specsOf (Maybe.withDefault [] (Maybe.map .refs inline))
-        , specsOf (Set.toList nodeAcc.st.specs)
-        ]
-    , nodeAcc.st.memo
-    )
+    symbolFor ctx specId
+        |> Reads.andNotes Reads.noNotes
+            (\symbol notes ->
+                shallowOf ctx specId memo
+                    |> Reads.andNotes notes
+                        (\( shallow, memo1 ) notes1 -> inlineOf ctx specId memo1 |> Reads.andNotes notes1 (rowOf symbol shallow))
+            )
 
 
-{-| Returns the entry for `ref` made from what a walk collected. Its `refs` do not hold
+{-| Returns the entry for `ref` made from what a walk collected, with the notes of the walk. Its `refs` do not hold
 `ref` itself.
 -}
-accShallow : Int -> Acc -> Shallow
+accShallow : Int -> Acc -> Reads.Noted Shallow
 accShallow ref acc =
-    { hash = hashEncoders (List.reverse acc.enc)
-    , refs = Set.toList (Set.remove ref acc.st.specs)
-    , lambdas = acc.st.lambdas
-    }
+    Reads.noted acc.st.notes
+        { hash = hashEncoders (List.reverse acc.enc)
+        , refs = Set.toList (Set.remove ref acc.st.specs)
+        , lambdas = acc.st.lambdas
+        , names = namesInOrder acc.st
+        , types = Maybe.withDefault [] (Maybe.map (Kv.foldUnordered (\t _ types -> t :: types) []) acc.st.memo.asked)
+        }
+
+
+{-| Returns the memo for a walk whose types are gathered by themselves, if this one gathers any.
+-}
+gathersAnew : Memo -> Memo
+gathersAnew memo =
+    { memo | asked = Maybe.map (\_ -> Kv.empty) memo.asked }
+
+
+{-| Adds types to those that the memo gathers, if it gathers any.
+-}
+gather : List Mono.MonoType -> Memo -> Memo
+gather types memo =
+    case ( types, memo.asked ) of
+        ( _ :: _, Just asked ) ->
+            { memo | asked = Just (List.foldl (\t acc -> Kv.insert t () acc) asked types) }
+
+        _ ->
+            memo
+
+
+{-| Returns the names that `nameE` has replaced by numbers, in the order of the numbers.
+-}
+namesInOrder : St -> List String
+namesInOrder st =
+    Dict.toList st.counterNames
+        |> List.sortBy Tuple.second
+        |> List.map Tuple.first
 
 
 
@@ -624,7 +967,7 @@ type alias Acc =
 
 `specs` are the specs referred to, and `lambdas` the symbols of the closures met.
 `counterNames` numbers the local names that `nameE` replaces. `bytesEncode` is set once a
-call of `Bytes.encode` has been met.
+call of `Bytes.encode` has been met. `notes` has what was asked for and is not loaded.
 
 -}
 type alias St =
@@ -632,15 +975,43 @@ type alias St =
     , counterNames : Dict String Int
     , lambdas : List String
     , bytesEncode : Bool
+    , notes : Reads.Notes
     , memo : Memo
     }
 
 
 {-| Returns the state at the start of a walk.
 -}
-emptyAcc : Memo -> Acc
-emptyAcc memo =
-    { enc = [], st = { specs = Set.empty, counterNames = Dict.empty, lambdas = [], bytesEncode = False, memo = memo } }
+emptyAcc : Reads.Notes -> Memo -> Acc
+emptyAcc notes memo =
+    { enc = [], st = { specs = Set.empty, counterNames = Dict.empty, lambdas = [], bytesEncode = False, notes = notes, memo = memo } }
+
+
+{-| Writes down what is not loaded. Nothing is added for it, since the hash is then not used.
+-}
+noteMiss : Reads.Miss -> Acc -> Acc
+noteMiss miss acc =
+    let
+        st =
+            acc.st
+    in
+    { acc | st = { st | notes = Reads.note miss st.notes } }
+
+
+{-| Asks for something that code generation reads and that the hash covers in another way: it is written down if it is not loaded,
+and nothing is added to the hash.
+-}
+ask : Reads.Read a -> Reads.Notes -> Reads.Notes
+ask answer notes =
+    case answer of
+        Reads.Known _ ->
+            notes
+
+        Reads.Absent ->
+            notes
+
+        Reads.NotLoaded miss ->
+            Reads.note miss notes
 
 
 {-| Adds an encoder.
@@ -657,11 +1028,19 @@ str s =
     BE.sequence [ BE.unsignedInt32 Bytes.LE (String.length s), BE.string s ]
 
 
-{-| Encodes an Int as a 64-bit float, which is exact up to 2^53.
+{-| Encodes an Int, so that no two Ints have the same bytes.
+
+An Int below 2^53 in size is written as a 64-bit float, which holds it exactly. Of the larger ones several have one nearest
+float, so such an Int is written as infinity, which no Int gives, and then as text.
+
 -}
 int : Int -> BE.Encoder
 int n =
-    BE.float64 Bytes.LE (toFloat n)
+    if n < 9007199254740992 && n > -9007199254740992 then
+        BE.float64 Bytes.LE (toFloat n)
+
+    else
+        BE.sequence [ BE.float64 Bytes.LE (1 / 0), str (String.fromInt n) ]
 
 
 {-| Encodes a Bool as one byte.
@@ -714,14 +1093,17 @@ listE f xs acc =
 
 {-| Adds a local name.
 
-A name in which `counterName` finds a number is written as its position among such names
-in this walk, so that a counter that has shifted does not change the slice.
-This takes it that such a name does not show in the generated code.
+A name with a number from a counter (`StableNames.numberedPrefix`) is written as its position among such names
+in this walk, so that a counter that has shifted does not change the slice. A slice made from several walks whose names can meet
+needs `sharedNames` too.
+This takes it that such a name does not show in the generated code, and that nothing in code generation follows the order of
+such names as text. Where names must be put in an order, `StableNames.sortLocals` gives one that does not change with the
+numbers.
 
 -}
 nameE : String -> Acc -> Acc
 nameE n acc =
-    case counterName n of
+    case StableNames.numberedPrefix n of
         Just _ ->
             let
                 st =
@@ -740,22 +1122,6 @@ nameE n acc =
 
         Nothing ->
             acc |> tag 0 |> strE n
-
-
-{-| Returns the number in a name of the form `$ka<n>` or `mono_cse_<n>`, and `Nothing` for
-any other name. The solver engine makes names of the first form for arguments of a kernel
-call, and common subexpression elimination those of the second.
--}
-counterName : String -> Maybe Int
-counterName n =
-    if String.startsWith "$ka" n then
-        String.toInt (String.dropLeft 3 n)
-
-    else if String.startsWith "mono_cse_" n then
-        String.toInt (String.dropLeft 9 n)
-
-    else
-        Nothing
 
 
 {-| Adds a tag that tells `Just` from `Nothing`, and the value by `f` if there is one.
@@ -841,7 +1207,19 @@ record or custom type count without their layouts (`shapeDigest`).
 -}
 typeDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
 typeDigest ctx t memo =
-    digestWith (OwnLayout ctx) t memo
+    case memo.asked of
+        Nothing ->
+            digestWith (OwnLayout ctx) t memo
+
+        Just asked ->
+            digestWith (OwnLayout ctx)
+                t
+                (if Kv.member t asked then
+                    memo
+
+                 else
+                    { memo | asked = Just (Kv.insert t () asked) }
+                )
 
 
 {-| Returns a digest of `t` with the layout of every type in it, at any depth but in the
@@ -1005,11 +1383,11 @@ layoutHash ctx t memo0 =
             listE (\sh a -> a |> strE sh.name |> intE sh.tag |> listE shapeE sh.fieldTypes) shapes
 
         laid =
-            emptyAcc memo0
+            emptyAcc Reads.noNotes memo0
                 |> maybeE shapesE entry.ctorShapes
                 |> maybeE shapesE entry.printShapes
                 |> boolE entry.erased
-                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> nullWordE n.nullWord) entry.nullable
+                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> boolE n.nullFirst |> nullWordE n.nullWord) entry.nullable
                 |> maybeE (listE (\( n, form ) a -> a |> strE n |> tagFormE form)) entry.tagged
     in
     ( hashEncoders (List.reverse laid.enc), laid.st.memo )
@@ -1048,13 +1426,33 @@ the entry for it, or a tag that there is none.
 -}
 rowsE : Ctx.Context -> Int -> Acc -> Acc
 rowsE ctx specId acc =
+    let
+        tables : Ctx.Tables
+        tables =
+            ctx.tables
+    in
     acc
-        |> maybeE (sretE ctx) (Kv.get specId ctx.sretPromoted)
-        |> maybeE (\p a -> listE (maybeE (slotPlanE ctx)) p.paramPlans a) (Dict.get specId ctx.psplitPromoted)
-        |> maybeE (hashedE ctx) (Kv.get specId ctx.hashedPromoted)
-        |> maybeE (arity0E ctx) (Kv.get specId ctx.arity0BySpec)
-        |> maybeE (ctorShapeE ctx) (Kv.get specId ctx.ctorBySpec)
-        |> maybeE (listTemplateE ctx) (Dict.get specId ctx.listTemplates.bySpec)
+        |> readE (sretE ctx) (Reads.ofSpec specId tables.structReturn)
+        |> readE (\p a -> listE (maybeE (slotPlanE ctx)) p.paramPlans a) (Reads.ofSpec specId tables.paramSplit)
+        |> readE (hashedE ctx) (Reads.ofSpec specId tables.hashed)
+        |> readE (arity0E ctx) (Reads.ofSpec specId tables.constants)
+        |> readE (ctorShapeE ctx) (Reads.ofSpec specId tables.constructors)
+        |> readE (listTemplateE ctx) (Reads.ofSpec specId tables.listTemplates)
+
+
+{-| Adds what a table has for a spec, as `maybeE` does.
+-}
+readE : (a -> Acc -> Acc) -> Reads.Read a -> Acc -> Acc
+readE f answer acc =
+    case answer of
+        Reads.Known a ->
+            maybeE f (Just a) acc
+
+        Reads.Absent ->
+            maybeE f Nothing acc
+
+        Reads.NotLoaded miss ->
+            noteMiss miss acc
 
 
 {-| Adds the result promotion of a spec.
@@ -1196,20 +1594,19 @@ listOpName op =
 {-| Adds the signature of `specId`, or a tag that it has none.
 -}
 signatureE : Ctx.Context -> Int -> Acc -> Acc
-signatureE ctx specId acc =
-    case Array.get specId ctx.signatures of
-        Just (Just sig) ->
-            acc |> tag 1 |> listE (typeE ctx) sig.paramTypes |> typeE ctx sig.returnType |> boolE sig.evaluatorBoxesAll
-
-        _ ->
-            tag 0 acc
+signatureE ctx specId =
+    readE
+        (\sig acc -> acc |> listE (typeE ctx) sig.paramTypes |> typeE ctx sig.returnType |> boolE sig.evaluatorBoxesAll)
+        (Reads.ofSpec specId ctx.tables.signatures)
 
 
 
 -- ====== NODES ======
 
 
-{-| Adds a reference to a spec, by its symbol, and collects the spec.
+{-| Adds a reference to a spec, by its symbol, and collects the spec. The global and the type of the spec are asked for as well,
+since code generation looks at the global of a function that is called or named. The number at the end of the symbol is the hash
+of the two.
 -}
 specE : Ctx.Context -> Int -> Acc -> Acc
 specE ctx specId acc =
@@ -1217,7 +1614,22 @@ specE ctx specId acc =
         st =
             acc.st
     in
-    strE (StableNames.symbolOf ctx.registry specId) { acc | st = { st | specs = Set.insert specId st.specs } }
+    symbolE ctx specId { acc | st = { st | specs = Set.insert specId st.specs, notes = ask (Reads.ofSpec specId ctx.tables.keys) st.notes } }
+
+
+{-| Adds the symbol of a spec.
+-}
+symbolE : Ctx.Context -> Int -> Acc -> Acc
+symbolE ctx specId acc =
+    case Reads.ofSpec specId ctx.tables.symbols of
+        Reads.Known symbol ->
+            strE symbol acc
+
+        Reads.Absent ->
+            crash ("Slices.symbolE: MONO_005 no registry entry for SpecId " ++ String.fromInt specId)
+
+        Reads.NotLoaded miss ->
+            noteMiss miss acc
 
 
 {-| Adds a closure's identity: its stable symbol, which is also collected, or its home
@@ -1225,16 +1637,29 @@ module and number when it has none.
 -}
 lambdaE : Ctx.Context -> Mono.LambdaId -> Acc -> Acc
 lambdaE ctx (Mono.AnonymousLambda home uid) acc =
-    case Dict.get uid ctx.lambdaSymbols of
-        Just sym ->
-            let
-                st =
-                    acc.st
-            in
-            { acc | st = { st | lambdas = sym :: st.lambdas } } |> tag 1 |> strE sym
-
+    let
+        unnamed : Acc -> Acc
+        unnamed a =
+            a |> tag 2 |> canonicalE home |> intE uid
+    in
+    case ctx.tables.lambdaSymbols of
         Nothing ->
-            acc |> tag 2 |> canonicalE home |> intE uid
+            unnamed acc
+
+        Just symbols ->
+            case Reads.ofLambda uid symbols of
+                Reads.Known sym ->
+                    let
+                        st =
+                            acc.st
+                    in
+                    { acc | st = { st | lambdas = sym :: st.lambdas } } |> tag 1 |> strE sym
+
+                Reads.Absent ->
+                    unnamed acc
+
+                Reads.NotLoaded miss ->
+                    noteMiss miss acc
 
 
 {-| Adds the node of a spec.
@@ -1299,16 +1724,7 @@ exprE ctx e acc =
             acc |> tag 6 |> closureInfoE ctx info |> exprE ctx body |> typeE ctx t
 
         Mono.MonoCall _ f args t info ->
-            (if isBytesEncode ctx f then
-                let
-                    st =
-                        acc.st
-                in
-                { acc | st = { st | bytesEncode = True } }
-
-             else
-                acc
-            )
+            noteBytesEncode ctx f acc
                 |> tag 7
                 |> exprE ctx f
                 |> listE (exprE ctx) args
@@ -1349,25 +1765,46 @@ exprE ctx e acc =
             acc |> tag 18 |> strE n |> typeE ctx t
 
 
-{-| Returns whether `f` is `Bytes.Encode.encode`, as the elm/bytes global or as the
-kernel function it stands for.
+{-| Records that `f` is called, if it is `Bytes.Encode.encode`, as the elm/bytes global or as
+the kernel function it stands for.
 -}
-isBytesEncode : Ctx.Context -> Mono.MonoExpr -> Bool
-isBytesEncode ctx f =
+noteBytesEncode : Ctx.Context -> Mono.MonoExpr -> Acc -> Acc
+noteBytesEncode ctx f acc =
+    let
+        st : St
+        st =
+            acc.st
+
+        met : Acc
+        met =
+            { acc | st = { st | bytesEncode = True } }
+    in
     case f of
         Mono.MonoVarKernel _ _ "Bytes" "encode" _ ->
-            True
+            met
 
         Mono.MonoVarGlobal _ specId _ ->
-            case Registry.lookupSpecKey specId ctx.registry of
-                Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
-                    pkg == Pkg.bytes && moduleName == "Bytes.Encode" && name == "encode"
+            case Reads.ofSpec specId ctx.tables.keys of
+                Reads.Known ( global, _ ) ->
+                    case global of
+                        Mono.Global (ModuleName.Canonical pkg moduleName) name ->
+                            if pkg == Pkg.bytes && moduleName == "Bytes.Encode" && name == "encode" then
+                                met
 
-                _ ->
-                    False
+                            else
+                                acc
+
+                        Mono.Accessor _ ->
+                            acc
+
+                Reads.Absent ->
+                    acc
+
+                Reads.NotLoaded miss ->
+                    noteMiss miss acc
 
         _ ->
-            False
+            acc
 
 
 {-| Adds a literal. A Float is written as its text.
@@ -1382,7 +1819,7 @@ literalE lit acc =
             acc |> tag 2 |> intE i
 
         Mono.LFloat f ->
-            acc |> tag 3 |> strE (String.fromFloat f)
+            acc |> tag 3 |> put (BE.float64 Bytes.LE f)
 
         Mono.LChar s ->
             acc |> tag 4 |> strE s

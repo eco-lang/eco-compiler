@@ -93,7 +93,9 @@ is parse / check / build, `PhaseLoad` is typed graph load, `PhaseIds` is id
 assignment, `PhasePreMono` is pre-mono passes, `PhaseMono` is monomorphization,
 `PhaseRepresentation` is representation, `PhaseInlineSimplify` is inline +
 simplify, `PhaseGlobalOpt` is global optimization, `PhaseCensus` is post-opt
-census and `PhaseMlir` is MLIR codegen.
+census and `PhaseMlir` is MLIR codegen. `PhaseEndEarly` is the look at the kept output
+before anything is loaded, and `PhaseKeep` the writing of the kept output
+(`Compiler.Pipeline.KeptOutput`).
 
 -}
 type PhaseName
@@ -108,6 +110,9 @@ type PhaseName
     | PhaseInlineSimplify
     | PhaseGlobalOpt
     | PhaseMlir
+    | PhaseEndEarly
+    | PhaseFacts
+    | PhaseKeep
 
 
 {-| One of the three per-module steps, each of which gets its own per-module
@@ -881,6 +886,15 @@ phaseLabel phase =
         PhaseMlir ->
             "MLIR codegen"
 
+        PhaseEndEarly ->
+            "end early, check 1"
+
+        PhaseFacts ->
+            "facts for the next build"
+
+        PhaseKeep ->
+            "keep the output"
+
 
 {-| Returns the name `stage` is reported under.
 -}
@@ -936,6 +950,15 @@ phaseOrd phase =
         PhaseCensus ->
             10
 
+        PhaseEndEarly ->
+            11
+
+        PhaseKeep ->
+            12
+
+        PhaseFacts ->
+            13
+
 
 {-| Returns the key `stage` is stored under.
 -}
@@ -956,7 +979,7 @@ stageOrd stage =
 -}
 allPhases : List PhaseName
 allPhases =
-    [ PhaseDeps, PhaseLocal, PhaseLoad, PhaseIds, PhasePreMono, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseCensus, PhaseMlir ]
+    [ PhaseDeps, PhaseLocal, PhaseEndEarly, PhaseLoad, PhaseIds, PhasePreMono, PhaseMono, PhaseRepresentation, PhaseInlineSimplify, PhaseGlobalOpt, PhaseCensus, PhaseMlir, PhaseFacts, PhaseKeep ]
 
 
 {-| Every module stage, in report order.

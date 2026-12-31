@@ -18,27 +18,27 @@ module TestLogic.TestPipeline exposing
     , localGraphToGlobalGraph
     , productionConfig
     , runSolverMonoKeys
-    , runSolverWithState
     , runSolverMonoWithLimits
     , runSolverMonoWithLimitsNoPreMono
     , runSolverMonoWithReport
     , runSolverMonoWithReportNoPreMono
+    , runSolverWithState
+    , runSolverWithStateAndLimits
     , runSubstMonoWithLimits
     , runToAssigned
     , runToGlobalOpt
     , runToGlobalOptNoPreMono
     , runToGlobalOptStage5
-    , runToMlir
-    , runToMlirTable
-    , runToMlirWith
-    , runToMonoWith
-    , withoutReprPasses
     , runToGlobalOptWith
+    , runToMlir
     , runToMlirNoPreMono
     , runToMlirStage5
+    , runToMlirTable
+    , runToMlirWith
     , runToMono
     , runToMonoNoPreMono
     , runToMonoStage5
+    , runToMonoWith
     , runToPostSolve
     , runToReports
     , runToReportsThrough
@@ -48,6 +48,7 @@ module TestLogic.TestPipeline exposing
     , stageName
     , stampLikeCompile
     , typeTableConfig
+    , withoutReprPasses
     )
 
 {-| Drives one test program through the compiler to a chosen stage, so that
@@ -726,7 +727,7 @@ globalOptStepsFrom : Config.EcoConfig -> MonoArtifacts -> Result String GlobalOp
 globalOptStepsFrom ecoConfig a =
     let
         simplified =
-            Steps.prune ecoConfig (Tuple.first (Steps.knownCtorCase ecoConfig (Tuple.first (Steps.inline ecoConfig a.monoGraph))))
+            Steps.prune ecoConfig (Tuple.first (Steps.knownCtorCase Nothing ecoConfig (Tuple.first (Steps.inline ecoConfig a.monoGraph))))
     in
     Steps.checkPruned ecoConfig simplified
         |> Result.andThen (\_ -> Steps.checkStageArity (Tuple.first (globalOpt ecoConfig simplified)))
@@ -987,7 +988,14 @@ with the same one. Returns the graph as the engine gives it, before the
 representation passes, and what the run gives back about the files.
 -}
 runSolverWithState : { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
-runSolverWithState state srcModule =
+runSolverWithState =
+    runSolverWithStateAndLimits productionConfig.mono.limits
+
+
+{-| `runSolverWithState` under the given watchdog `limits`.
+-}
+runSolverWithStateAndLimits : Config.SpecLimits -> { mode : Config.UnitCache, bytes : Maybe Bytes, artefact : String, definitions : Maybe Bytes } -> Src.Module -> Result String ( Mono.MonoGraph, SpecState.Output )
+runSolverWithStateAndLimits limits state srcModule =
     runToTypedOpt srcModule
         |> Result.andThen
             (\{ canonical, localGraph } ->
@@ -1002,10 +1010,14 @@ runSolverWithState state srcModule =
 
                     (TOpt.GlobalGraph nodes _ _ _) =
                         prepared.graph
+
+                    mono =
+                        productionConfig.mono
                 in
                 Steps.monomorphizeWithState
                     { mode = state.mode
                     , bytes = state.bytes
+                    , identify = True
                     , definitions =
                         Maybe.map
                             (\eta ->
@@ -1017,7 +1029,7 @@ runSolverWithState state srcModule =
                             )
                             pre.etaFacts
                     }
-                    productionConfig
+                    { productionConfig | mono = { mono | limits = limits } }
                     (buildGlobalTypeEnv canonical)
                     pre.assigned
             )

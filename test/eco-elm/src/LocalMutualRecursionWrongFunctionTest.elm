@@ -1,11 +1,15 @@
 module LocalMutualRecursionWrongFunctionTest exposing (main)
 
-{-| A known fault: this program, in which two mutually recursive local functions pass a function
-on, gives a wrong answer in native code, with no error.
+{-| Two mutually recursive local functions pass a function on, and the result is right.
 
-In `v14`, `ev2` passes `dec` to `od3`, which returns it. The CHECK line expects 70, the sum of 35
-for each of two list elements. Native code prints 0, so the test fails there until the fault is
-fixed. The names carry no meaning, and some helpers are not used.
+In `v14`, `ev2` passes `dec` to `od3`, which returns it through its own local function `q9`. The result is 70, the sum of 35
+for each of two list elements. The names carry no meaning, and some helpers are not used.
+
+## eco
+
+Native code printed 0. The call `q9 x7` returns a function that `q9` takes from around it, and the type of the call was read
+before that was written into it (`translateLocalMultiCall` in compiler/src/Compiler/Monomorphize/Solver/Translate.elm), so
+the call of the result was made straight to another function (LSS\_045).
 
 -}
 

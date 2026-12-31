@@ -12,12 +12,12 @@ calls `myAny` with a lambda which itself calls `myAny` with a lambda reading
 
 Regression test for a post-mono inliner miscompile in loopification.
 `loopifyCall` in compiler/src/Compiler/MonoOpt/InlineSimplify.elm re-binds a
-lambda's captures to fresh `mono_inline_N` lets, and used to rebuild the lambda
+lambda's captures to fresh `mono_inline$N` lets, and used to rebuild the lambda
 with no captures, relying on the next round's beta reduction to close it. When
 the loopify happened on the last fixpoint round (the round cap
 `postMonoFixpointIterations`, compiler/src/Compiler/Config.elm), the open
 closure reached code generation and failed with "lookupVar: unbound variable
-mono_inline_N". The `|>` into an applied lambda shifts the nested loopifies onto
+mono_inline$N". The `|>` into an applied lambda shifts the nested loopifies onto
 odd rounds, so the default cap of 4 hit it. The lambda now captures the fresh
 names.
 

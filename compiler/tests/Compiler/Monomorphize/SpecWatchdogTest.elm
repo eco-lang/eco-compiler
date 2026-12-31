@@ -22,8 +22,8 @@ demands `depth` at a type with one more `List` than the last, so both the
 number of `depth` specs and the size of their types grow without bound. Each
 test expected to trip sets one limit and disables the other, so only one
 check can trip. The solver engine has a check of its own that rejects this
-growth as polymorphic recursion once the type has grown twice, which under the
-limits used here is before either watchdog would trip. Its watchdogs are
+growth as polymorphic recursion, and gives that reason also when a watchdog
+trips first. Its watchdogs are
 therefore tested on `manyTypesModule`, which uses one global at four unrelated
 types, and on `bigTypeModule`, which uses it once, on an argument whose type
 has 63 nodes. `benignModule`, whose `testValue` is the literal `42`, is the
@@ -44,12 +44,14 @@ The tests establish:
     type.
   - The solver engine, with `Config.defaultLss`, fails on `manyTypesModule` at
     `specBreadth = 3` with a message containing
-    `"specialization budget exceeded"` and `"mono.limits.specBreadth"`.
+    `"specialization budget exceeded"` and `"mono.limits.specBreadth"`, which says that
+    the engine found no endless polymorphic recursion.
   - The solver engine fails on `bigTypeModule` at `specTypeNodes = 40` with a
     message containing `"specialization type too large"` and
-    `"mono.limits.specTypeNodes"`.
+    `"mono.limits.specTypeNodes"`, which says the same.
   - The substitution engine fails on `polyRecModule` at `specBreadth = 8` with
-    the breadth message's two phrases.
+    the breadth message's two phrases, and names polymorphic recursion as the
+    usual cause, since that engine does not look for it.
   - The solver engine succeeds on `benignModule` at `specTypeNodes = 200` and
     `specBreadth = 8`.
 
@@ -63,10 +65,10 @@ import Compiler.AST.SourceBuilder
     exposing
         ( TypedDef
         , UnionDef
+        , binopsExpr
         , callExpr
         , caseExpr
         , ctorExpr
-        , binopsExpr
         , floatExpr
         , intExpr
         , listExpr
@@ -158,7 +160,8 @@ suite =
                         manyTypesModule
                         |> expectErrContaining
                             [ "specialization budget exceeded"
-                            , "mono.limits.specBreadth"
+                            , "Raise mono.limits.specBreadth in eco-config.json"
+                            , "found none"
                             ]
             , Test.test "solver: type-node limit → clean LimitExceeded" <|
                 \() ->
@@ -168,7 +171,8 @@ suite =
                         bigTypeModule
                         |> expectErrContaining
                             [ "specialization type too large"
-                            , "mono.limits.specTypeNodes"
+                            , "Raise mono.limits.specTypeNodes in eco-config.json"
+                            , "found none"
                             ]
             , Test.test "subst: breadth limit → clean Err (drain-level check)" <|
                 \() ->
@@ -178,6 +182,7 @@ suite =
                         |> expectErrContaining
                             [ "specialization budget exceeded"
                             , "mono.limits.specBreadth"
+                            , "This usually means polymorphic recursion"
                             ]
             , Test.test "benign module passes with tiny limits (no false positive)" <|
                 \() ->

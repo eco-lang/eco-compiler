@@ -20,8 +20,8 @@
 //   `Dict`, `Set` and custom types; a program with `Bytes` in its flags type is only started without flags;
 // - some Markdown, such as a bare URL or raw HTML, is rendered differently from the JavaScript library that the Elm
 //   package uses;
-// - some programs that Elm accepts are refused by the compiler: two with polymorphic recursion, and one that is
-//   ill-typed and that Elm accepts through a fault of its own;
+// - some programs that Elm accepts are refused by the compiler: those with polymorphic recursion that needs endlessly many
+//   types, and one that is ill-typed and that Elm accepts through a fault of its own;
 // - a worker that subscribes to a browser event ends with an error when it runs, as there is no page;
 // - deep recursion, and very wide closures and constructors, work where the JavaScript that Elm generates overflows the
 //   stack of Node.js.

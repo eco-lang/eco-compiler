@@ -1,5 +1,5 @@
 module Compiler.IR.Typed.BodyHash exposing
-    ( Result, hashNodes, hashNode, hashType, globalName
+    ( Result, hashNodes, hashNode, hashType, globalName, globalNamed
     , Aliases, noAliases, Program, Definition, hashDefinition, hashAnnotations
     )
 
@@ -46,7 +46,7 @@ A `Link`, a node that only leads to another global, is hashed by `hashNodes` and
 number of links in a row, and write a marker in place of the node where they do
 not reach one.
 
-@docs Result, hashNodes, hashNode, hashType, globalName
+@docs Result, hashNodes, hashNode, hashType, globalName, globalNamed
 
 
 # With the annotations
@@ -99,6 +99,24 @@ type alias Result =
 globalName : TOpt.Global -> String
 globalName (TOpt.Global (ModuleName.Canonical ( author, project ) moduleName) name) =
     author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name
+
+
+{-| Returns the global that `globalName` gives this name, or `Nothing` for a text of
+another form.
+-}
+globalNamed : String -> Maybe TOpt.Global
+globalNamed text =
+    case String.split "/" text of
+        [ author, project, place ] ->
+            case List.reverse (String.indexes "." place) of
+                i :: _ ->
+                    Just (TOpt.Global (ModuleName.Canonical ( author, project ) (String.left i place)) (String.dropLeft (i + 1) place))
+
+                [] ->
+                    Nothing
+
+        _ ->
+            Nothing
 
 
 {-| Returns the body hash of every node of the graph.
@@ -543,7 +561,6 @@ hashNodeWith withPositions aliases node =
     case nodeW node acc0 of
         Acc h ids ->
             ( ( SH.finishW h, SH.finishW ids.pos ), ids.aliases )
-
 
 
 

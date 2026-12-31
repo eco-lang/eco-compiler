@@ -2117,6 +2117,16 @@ if(NOT WIN32 AND TARGET eco-run)
         COMMENT "Running the relations gate (an edit must not reach unrelated modules)"
     )
 endif()
+# The late passes read other specializations only through tables that tell "not loaded" from "absent" (test/scripts/
+# check-whole-program-reads.py; plans/per-module-work-skipping.md, stage 5; invariant MONO_056). Reads the compiler's source only; a second.
+if(NOT WIN32)
+    add_custom_target(whole-program-reads
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-whole-program-reads.py ${CMAKE_SOURCE_DIR} --self-test
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking that late passes read other specializations through the tables of Reads only"
+    )
+endif()
 # One symbol, one code (test/scripts/check-same-symbol.py): a fixed set of test programs is compiled, and a function that several of
 # them have must name the same symbols in all. Less than a minute; local only. Needs RELATIONS_ECO, as above, and an ECO_HOME with
 # the packages of the test programs.
@@ -2127,6 +2137,76 @@ if(NOT WIN32)
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         USES_TERMINAL
         COMMENT "Checking that a symbol stands for one code in every program"
+    )
+endif()
+# Builds that end early because nothing has changed (test/scripts/check-end-early.py; plans/per-module-work-skipping.md, stage 2):
+# small programs edited, damaged and built again on the caches of the build before; the output or the error must be that of a clean
+# build. About a minute; local only. END_EARLY_ARGS passes options on. Needs RELATIONS_ECO, as above.
+if(NOT WIN32)
+    add_custom_target(end-early
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-end-early.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/end-early $$END_EARLY_ARGS
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking builds that end early against clean builds"
+    )
+endif()
+# The facts that a build leaves for the next one (test/scripts/check-facts-files.py; plans/per-module-work-skipping.md, stage 5): their
+# files damaged, gone, or written by two builds at once. Under a minute; local only. Needs RELATIONS_ECO, as above.
+if(NOT WIN32)
+    add_custom_target(facts-files
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-facts-files.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/facts-files
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking the files of the facts for the next build"
+    )
+endif()
+# The files that a build keeps of each module (test/scripts/check-module-files.py; invariant BUILD_006): those of another source,
+# damaged, or gone beside a d.dat that describes others, as builds at the same time and killed builds leave them; the output must be
+# that of a clean build, for MLIR and for JavaScript. A few minutes; local only. Needs RELATIONS_ECO, as above.
+if(NOT WIN32)
+    add_custom_target(module-files
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-module-files.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/module-files
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking builds on module files that d.dat does not describe"
+    )
+endif()
+# Incremental builds of small programs (plans/per-module-work-skipping.md, stage 1). incremental-small: each program of
+# test/incremental/small and test/relations edited and built on the caches of the build before, in several orders; the output
+# must be that of a clean build (test/scripts/check-small-edits.py). INCREMENTAL_SMALL_ARGS passes options on. incremental-fuzz:
+# the same for random programs and random chains of edits (test/scripts/fuzz-small-edits.py), with the options in FUZZ_ARGS. A few
+# minutes at most; local only. Both need RELATIONS_ECO, as above.
+if(NOT WIN32)
+    add_custom_target(incremental-small
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-small-edits.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/incremental-small $$INCREMENTAL_SMALL_ARGS
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking incremental builds of small programs against clean builds"
+    )
+    add_custom_target(incremental-fuzz
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/fuzz-small-edits.py --eco $$RELATIONS_ECO
+            --out ${CMAKE_BINARY_DIR}/test/incremental-fuzz $$FUZZ_ARGS
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking incremental builds of random programs against clean builds"
+    )
+endif()
+# Programs of the end-to-end tests edited and built on the caches of the build before (test/scripts/check-edited-programs.py;
+# plans/per-module-work-skipping.md, stage 6): 40 programs of test/elm/src with one small edit each. Every warm output must be that
+# of a clean build, the warm builds must leave work out, and the edited program must run as its clean build does and as stock Elm on
+# Node says. A few minutes; local only. EDITED_PROGRAMS_ARGS passes options on. Needs RELATIONS_ECO, as above.
+if(NOT WIN32 AND TARGET eco-run)
+    add_custom_target(edited-programs
+        COMMAND ${CMAKE_SOURCE_DIR}/test/scripts/check-edited-programs.py --eco $$RELATIONS_ECO
+            --eco-run $<TARGET_FILE:eco-run> --out ${CMAKE_BINARY_DIR}/test/edited-programs $$EDITED_PROGRAMS_ARGS
+        DEPENDS eco-run
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Checking edited end-to-end programs built on the caches of the build before"
     )
 endif()
 

@@ -24,6 +24,10 @@ type's arguments, and does the same for the custom types those field types hold,
 transitively. So a type reached only through a constructor field, such as
 `Point` in a port payload `Shape = Circle Point` that the program never takes
 apart, gets its shapes too, and so does a constructor the program never builds.
+The one exception is a type that holds itself at ever larger types
+(`Compiler.Monomorphize.NestedTypes`). Of its instantiations only those get shapes
+that the first step collected. All code that builds or takes apart a value names
+its type, so the program has no values of the others.
 Much of the file is the first step.
 
 The other exposed functions serve single types. `ctorShapesOf` gives the shapes
@@ -50,6 +54,7 @@ import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.IR.Typed.TypeEnv as TypeEnv
+import Compiler.Monomorphize.NestedTypes as NestedTypes
 import Compiler.Monomorphize.State as State exposing (MVarEnv, Substitution)
 import Compiler.Monomorphize.TypeSubst as TypeSubst
 import Data.Map
@@ -620,7 +625,8 @@ convertCanTypeNameToMVarId nameToId canType =
 
 
 {-| Returns the ctor shapes of `customTypes` and
-of the custom types their constructors' fields hold, transitively. Each type has the shapes
+of the custom types their constructors' fields hold, transitively, except along the
+growing steps of a nested type (`NestedTypes.isGrowing`), which have no end. Each type has the shapes
 of all its constructors, in declaration order, including ones the program never
 builds. The table is keyed by layout, as `Mono.LayoutMap` describes.
 
@@ -642,7 +648,35 @@ computeCtorShapes globalTypeEnv customTypes =
                         Tuple.first (buildCompleteCtorShapes canonical paramEnv unionData.vars monoArgs unionData.alts)
                     )
 
-        processCustomType monoType customType ( acc, fieldTypes ) =
+        steps : NestedTypes.Steps
+        steps =
+            Mono.layoutMapFoldl (\_ ( canonical, typeName, _ ) acc -> ( canonical, typeName ) :: acc) [] customTypes
+                |> NestedTypes.steps (lookupUnion globalTypeEnv)
+
+        -- The custom types in the fields of `customType` to go on with. Those in its arguments are left to whoever has
+        -- named `customType`: a growing step that was left out there must not come back through a `Maybe`.
+        held ( canonical, typeName, monoArgs ) completeCtors =
+            let
+                inArgs : CustomTypes
+                inArgs =
+                    List.foldl collectCustomTypesFromMonoType noCustomTypes monoArgs
+            in
+            List.concatMap .fieldTypes completeCtors
+                |> List.foldl collectCustomTypesFromMonoType noCustomTypes
+                |> Mono.layoutMapFoldl
+                    (\monoType (( fieldHome, fieldName, _ ) as fieldType) acc ->
+                        if
+                            Mono.layoutMapMember monoType inArgs
+                                || NestedTypes.isGrowing steps ( canonical, typeName ) ( fieldHome, fieldName )
+                        then
+                            acc
+
+                        else
+                            ( monoType, fieldType ) :: acc
+                    )
+                    []
+
+        processCustomType monoType customType ( acc, pending ) =
             case shapesFor customType of
                 Nothing ->
                     case customType of
@@ -656,53 +690,50 @@ computeCtorShapes globalTypeEnv customTypes =
 
                 Just completeCtors ->
                     ( Mono.layoutMapInsert monoType completeCtors acc
-                    , List.concatMap .fieldTypes completeCtors ++ fieldTypes
+                    , held customType completeCtors :: pending
                     )
 
-        ( direct, directFieldTypes ) =
+        ( direct, directPending ) =
             Mono.layoutMapFoldl processCustomType
                 ( Mono.layoutMapEmpty, [] )
                 customTypes
     in
-    closeOverFields shapesFor directFieldTypes direct
+    closeOverFields shapesFor held directPending direct
 
 
-{-| Returns `acc` with the shapes added of the custom types that `acc` does not
-hold yet and that are found in `pending` or, transitively, in the constructor
+{-| Returns `acc` with the shapes added of the custom types in `pending` that `acc` does
+not hold yet and, transitively, of those that `held` finds in the constructor
 fields of a type added. `shapesFor` gives a type's shapes, and a type it has none
 for is left out.
 -}
-closeOverFields : (CustomType -> Maybe (List Mono.CtorShape)) -> List Mono.MonoType -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
-closeOverFields shapesFor pending acc =
+closeOverFields :
+    (CustomType -> Maybe (List Mono.CtorShape))
+    -> (CustomType -> List Mono.CtorShape -> List ( Mono.MonoType, CustomType ))
+    -> List (List ( Mono.MonoType, CustomType ))
+    -> Mono.LayoutMap (List Mono.CtorShape)
+    -> Mono.LayoutMap (List Mono.CtorShape)
+closeOverFields shapesFor held pending acc =
     case pending of
         [] ->
             acc
 
-        t :: rest ->
-            let
-                found =
-                    collectCustomTypesFromMonoType t Mono.layoutMapEmpty
+        [] :: rest ->
+            closeOverFields shapesFor held rest acc
 
-                ( acc1, newFieldTypes ) =
-                    Mono.layoutMapFoldl
-                        (\monoType customType ( a, more ) ->
-                            if Mono.layoutMapMember monoType a then
-                                ( a, more )
+        (( monoType, customType ) :: more) :: rest ->
+            if Mono.layoutMapMember monoType acc then
+                closeOverFields shapesFor held (more :: rest) acc
 
-                            else
-                                case shapesFor customType of
-                                    Just completeCtors ->
-                                        ( Mono.layoutMapInsert monoType completeCtors a
-                                        , List.concatMap .fieldTypes completeCtors ++ more
-                                        )
+            else
+                case shapesFor customType of
+                    Just completeCtors ->
+                        closeOverFields shapesFor
+                            held
+                            (held customType completeCtors :: more :: rest)
+                            (Mono.layoutMapInsert monoType completeCtors acc)
 
-                                    Nothing ->
-                                        ( a, more )
-                        )
-                        ( acc, [] )
-                        found
-            in
-            closeOverFields shapesFor (newFieldTypes ++ rest) acc1
+                    Nothing ->
+                        closeOverFields shapesFor held (more :: rest) acc
 
 
 {-| Returns the ctor shapes of the custom type `monoType`, in declaration order,

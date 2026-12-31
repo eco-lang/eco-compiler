@@ -42,6 +42,7 @@ import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.FreeLocals as FreeLocals
@@ -317,6 +318,7 @@ assembleRawGraphFrom finalAccum lambdaCounter mainSpecIdVal flagsDecoderSpecId f
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 
@@ -383,10 +385,10 @@ checkNewSpecs limits from registry =
                         Registry.createdCount global registry
                 in
                 if limits.specBreadth > 0 && count > limits.specBreadth then
-                    Just (Registry.breadthLimitMessage global count limits.specBreadth)
+                    Just (Registry.breadthLimitMessage Registry.NoEndlessCheck global count limits.specBreadth)
 
                 else if limits.specTypeNodes > 0 && not (Mono.typeNodesWithin limits.specTypeNodes monoType) then
-                    Just (Registry.typeNodesLimitMessage global limits.specTypeNodes)
+                    Just (Registry.typeNodesLimitMessage Registry.NoEndlessCheck global limits.specTypeNodes)
 
                 else
                     checkNewSpecs limits (from + 1) registry

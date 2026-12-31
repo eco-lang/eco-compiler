@@ -1,7 +1,7 @@
 module Compiler.MonoOpt.InlineSimplifyTest exposing (suite)
 
 {-| Checks that the post-monomorphization inliner,
-`Compiler.MonoOpt.InlineSimplify.optimize`, does the rewrites it is there for.
+`Compiler.MonoOpt.InlineRun.optimize`, does the rewrites it is there for.
 A rewrite that stopped happening would leave programs correct but slower, so
 nothing else need fail. Each of four small fixtures is built for one rewrite,
 and the test reads the counter of that rewrite in the inliner's metrics.
@@ -48,6 +48,7 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Config as Config
 import Compiler.IR.Source as Src
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Dict
 import Expect
@@ -95,10 +96,10 @@ expectReportGated srcModule =
                     Config.default.inline
 
                 ( graphOn, metricsOn ) =
-                    MonoInlineSimplify.optimize { inlineConfig | report = True } monoGraph
+                    InlineRun.optimize Nothing { inlineConfig | report = True } monoGraph
 
                 ( graphOff, metricsOff ) =
-                    MonoInlineSimplify.optimize { inlineConfig | report = False } monoGraph
+                    InlineRun.optimize Nothing { inlineConfig | report = False } monoGraph
             in
             Expect.all
                 [ \_ -> Expect.equal False (Dict.isEmpty metricsOn.inlinedByCallee)
@@ -124,7 +125,7 @@ expectMetric label read atLeast srcModule =
         Ok { monoGraph } ->
             let
                 ( _, metrics ) =
-                    MonoInlineSimplify.optimize Config.default.inline monoGraph
+                    InlineRun.optimize Nothing Config.default.inline monoGraph
             in
             if read metrics >= atLeast then
                 Expect.pass

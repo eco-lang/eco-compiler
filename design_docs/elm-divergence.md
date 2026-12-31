@@ -296,10 +296,16 @@ there, with the report titles shown; eco's JavaScript target compiles them as El
   ```
 
   `depth` at `Nested Int` needs `helper` at `Nested (List Int)`, which needs `depth` there, then
-  at `Nested (List (List Int))`, and so on. The solver reports it when a function's type has
-  strictly grown (by embedding) twice around a call cycle
-  (`Compiler.Monomorphize.Solver.Engine.polymorphicRecursionFailure`): a type-parametric call
-  graph then repeats without end. (`MonoFailsCases` "Polymorphic recursion")
+  at `Nested (List (List Int))`, and so on. The solver rejects a program exactly when the set of
+  copies has no end: when some type variable, followed from call to call around a cycle, comes
+  back to itself inside a larger type (`Compiler.Monomorphize.Solver.PolymorphicRecursion`,
+  MONO_055). Recursion at larger types that comes to an end compiles, however often a type grows,
+  and so does a cycle that the program does not use, also one that only an unused local function
+  leads to. A growing cycle in code that never runs still counts, and so does one that an unused
+  `let` value leads to, since Elm works such a value out. The message names the functions of the cycle
+  and the call at which the type grows. (`MonoFailsCases` "Polymorphic recursion",
+  `test/eco-divergence/src/PolymorphicRecursion*`; the programs that end are
+  `test/elm/src/PolymorphicRecursion*`)
 - *A closure over the size limit after specialization* (`STAGE ARITY LIMIT`, HEAP_078). The
   limit above is checked again after monomorphization, where a captured polymorphic local
   function becomes one captured copy per type it is used at, so a closure within the limit in the
@@ -646,7 +652,7 @@ what eco guarantees.*
 | `Bitwise` width | 32-bit | *TODO* |
 | `Random` sequences for a seed | reference | *TODO* (may differ) |
 | Deep recursion | `RangeError` at ~10k frames | larger limit, SIGSEGV |
-| Polymorphic recursion | compiles and runs | native: `MONOMORPHIZATION ERROR`; JS target: compiles |
+| Polymorphic recursion that needs infinitely many types | compiles and runs | native: `MONOMORPHIZATION ERROR`; JS target: compiles |
 | Closure of over 2047 parameters and captures after specialization | compiles | native: `STAGE ARITY LIMIT` |
 | Function, closure, record or constructor over the size limits in the source | compiles | `TOO MANY …` (every target) |
 | Ill-typed unannotated recursive group | accepted, may crash at run time | `TYPE MISMATCH` |
@@ -665,5 +671,4 @@ what eco guarantees.*
 - `Debug` under `--optimize` on the native path.
 - Every suspected item in §5: check it, then move it to §4 or delete it.
 - Polymorphic recursion on the native backend: whether any of it could be compiled instead of
-  rejected (for example by boxing the recursive calls), and whether the growth check can reject a
-  program that monomorphization could finish (§4.4 argues not; no exhaustive test).
+  rejected (for example by boxing the recursive calls).

@@ -19,8 +19,12 @@
 # 256  layouts        code generation reads the layout of a custom type (Compiler.GenerateMlir.Layouts) only where the key of
 #                     the unit it generates covers it (CGEN_118): any other read stops the compiler, so the program fails here
 #
-# A read that is never checked would pass, so with 256 in the mask one more program is compiled, LOOP_FAULT, with a
-# fault: the types named `Maybe` are taken out of what may be read (bit 8 of `test.inject`). The compiler must stop on it.
+# 512  reads         code generation reads of other specializations only what the slice of the unit asks for (CGEN_124): each unit is
+#                     generated from tables with nothing else in them, and any other read stops the compiler, so the program fails here
+#
+# A read that is never checked would pass, so with 256 or 512 in the mask one more program is compiled, LOOP_FAULT, with a
+# fault for each: the types named `Maybe` are taken out of what may be read (bit 8 of `test.inject`), or all signatures (bit 16).
+# The compiler must stop on it.
 #
 # The compiler counts what differs on the NAMES line of `--stats` (`lc...`) and writes its rows to
 # `test.loopDump`; test/scripts/check-loop.py marks again from those rows and requires every count of a
@@ -31,7 +35,7 @@
 #   LOOP_ECO      a native `eco` to compile with (required: Stage 1 under node is too slow for the self-compile
 #                 and is not worth it for the rest)
 #   LOOP_SEEDS    the seeds (default "0 1 51 1001 1003"; 0 is the default order)
-#   LOOP_CHECKS   the mask (default 343, the checks above)
+#   LOOP_CHECKS   the mask (default 855, the checks above)
 #   LOOP_MODE     optimized (default: `--optimize --debug`) or dev (neither: development mode, lambda sets off); the
 #                 self-compile is always optimized
 #   LOOP_FILTER   a grep -E pattern on "<suite> <Name>" to run a subset (default all)
@@ -50,7 +54,7 @@ ROOT=$(cd "${1:-$(dirname "$0")/../..}" && pwd)
 BUILD=$(cd "${2:-$ROOT/build}" && pwd)
 OUT=${LOOP_OUT:-$BUILD/test/loop-check}
 SEEDS=${LOOP_SEEDS:-"0 1 51 1001 1003"}
-MASK=${LOOP_CHECKS:-343}
+MASK=${LOOP_CHECKS:-855}
 # In the name of every build folder, so that two runs at once do not take each other's.
 RUN=$$
 MODE=${LOOP_MODE:-optimized}
@@ -77,6 +81,7 @@ config() {
 counts() {
     grep -a -m1 '^NAMES ' "$1"
     grep -a -m1 '^LAYOUTS ' "$1"
+    grep -a -m1 '^READS ' "$1"
 }
 
 one() {
@@ -91,7 +96,7 @@ one() {
             if ( cd "$ROOT/test/$suite" && ulimit -c 0 && timeout 600 "$ECO" make "src/$prog.elm" $FLAGS --text-mlir \
                      $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$RUN-$s \
                      "--output=$base.mlir" ) > "$base.default.log" 2>&1; then
-                echo "FAIL $suite/$prog $s $(grep -a -m1 -oE '(read set|layout guard): .*' "$base.log")"
+                echo "FAIL $suite/$prog $s $(grep -a -m1 -oE '(read set|layout guard|slice guard): .*' "$base.log")"
             else
                 echo "SKIP $suite/$prog"
             fi
@@ -142,21 +147,24 @@ if [ "${LOOP_SELF:-0}" = 1 ]; then
     done
 fi
 
-if [ $((MASK & 256)) != 0 ]; then
+# fault <check> <bit of test.inject> <what the compiler must say> <what a pass would mean>
+fault() {
     read -r suite prog <<< "${LOOP_FAULT:-elm NullableMaybeFlowTest}"
-    base=$OUT/fault.$suite.$prog
-    echo '{ "names": { "unitCache": "off", "specState": "off" }, "test": { "loopCheck": 256, "inject": 8 } }' > "$base.json"
+    base=$OUT/fault.$1.$suite.$prog
+    echo "{ \"names\": { \"unitCache\": \"off\", \"specState\": \"off\" }, \"test\": { \"loopCheck\": $1, \"inject\": $2 } }" > "$base.json"
     if ( cd "$ROOT/test/$suite" && ulimit -c 0 && timeout 600 "$ECO" make "src/$prog.elm" $FLAGS --text-mlir --config "$base.json" \
              $PKGS --local-package eco/experimental="$ROOT/experimental-kernel" --builddir=loop-check-$RUN-fault \
              "--output=$base.mlir" ) > "$base.log" 2>&1; then
-        echo "FAIL the fault in $suite/$prog was not found: a read of the layout of a Maybe is not checked"
+        echo "FAIL the fault in $suite/$prog was not found: $4"
         status=1
-    elif ! grep -a -m1 -oE 'layout guard: .* reads the layout of [^,]*Maybe.*' "$base.log"; then
+    elif ! grep -a -m1 -oE "$3" "$base.log"; then
         echo "FAIL $suite/$prog stopped, but not on the fault (see $base.log)"
         status=1
     fi
-    for d in "$ROOT/test/$suite"/eco-stuff/*/loop-check-$RUN-fault; do [ -d "$d" ] && mv "$d" "$OUT/builddir.fault"; done
-fi
+    for d in "$ROOT/test/$suite"/eco-stuff/*/loop-check-$RUN-fault; do [ -d "$d" ] && mv "$d" "$OUT/builddir.fault.$1"; done
+}
+[ $((MASK & 256)) != 0 ] && fault 256 8 'layout guard: .* reads the layout of [^,]*Maybe.*' "a read of the layout of a Maybe is not checked"
+[ $((MASK & 512)) != 0 ] && fault 512 16 'slice guard: .* reads the signature of .*' "a read of a signature is not checked"
 
 python3 "$ROOT/test/scripts/check-loop.py" "$OUT" "$MASK" || status=1
 [ $status = 0 ] && echo "loop-check: PASS" || echo "loop-check: FAIL"

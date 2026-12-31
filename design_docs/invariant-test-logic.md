@@ -1263,7 +1263,7 @@ ir: MonoClosure after GlobalOpt
 logic: For every MonoClosure with MFunction type after GlobalOpt:
   * Compute stageArity = length of outermost MFunction param list
   * Assert length(closureInfo.params) == stageArity
-  * Established by Staging.regroup in GlobalOpt; checked at compile time under mono.validate by Compiler.Pipeline.Steps.checkClosureStaging
+  * Established by Staging.regroupNode in GlobalOpt; checked at compile time under mono.validate by Compiler.Pipeline.Steps.checkClosureStaging
 inputs: GlobalOpt output graphs
 oracle: All closures have param counts matching their stage arity.
 tests: compiler/tests/TestLogic/Generate/MonoFunctionArityTest.elm (replaces the removed TestLogic/GlobalOpt/ClosureStageArityTest.elm)
@@ -2511,7 +2511,7 @@ invariants: OPT_DEBUG_ORDER_001
 ir: MonoGraph before/after CSE, inlining, CAF dedupe and CAF hoisting
 logic: With CAF hoisting enabled:
   * Build closed subtrees that call `Debug.log` directly, through a global, and through a global that calls such a global.
-  * Run CafHoist and assert none of them is hoisted (all counted in `skippedDebug`) and their bodies are unchanged; the Debug check is transitive (`CsePurity.analyze`'s `safeSpecs`), as in CSE.
+  * Run CafHoist and assert none of them is hoisted (all counted in `skippedDebug`) and their bodies are unchanged; the Debug check is transitive (`CsePurityRun.analyze`'s `safeSpecs`), as in CSE.
   End to end on the default pipeline: Debug.log output keeps source order and is never dropped.
 inputs: Hand-built graphs; E2E programs with Debug.log
 oracle: No Debug-bearing expression is moved into a CAF, merged or dropped.

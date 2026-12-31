@@ -1,9 +1,9 @@
 module Compiler.Monomorphize.Solver.MemberNames exposing
     ( Census, emptyCensus, censusToDict
     , Program
-    , nameSpecs, nameSpecsWithoutMembers
+    , Known, nothingKnown, Hashes, hashSpecs, nameSpecs, nameSpecsWithoutMembers
     , dumpRows
-    , Canon, canonInit, canonType, canonMember
+    , Canon, canonInit, canonOf, canonType, canonMember
     )
 
 {-| The stable symbol of a specialization contains a hash of its type, and a type can
@@ -50,9 +50,9 @@ types of two specs equal.
 
 @docs Census, emptyCensus, censusToDict
 @docs Program
-@docs nameSpecs, nameSpecsWithoutMembers
+@docs Known, nothingKnown, Hashes, hashSpecs, nameSpecs, nameSpecsWithoutMembers
 @docs dumpRows
-@docs Canon, canonInit, canonType, canonMember
+@docs Canon, canonInit, canonOf, canonType, canonMember
 
 -}
 
@@ -65,6 +65,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
+import Compiler.IR.Typed.BodyHash as BodyHash
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -143,8 +144,8 @@ type alias Program =
 {-| What a member token is computed from.
 
 `keyOf` and `familyKeyOf` give the key of a member id and of a family number.
-`holders` gives the holder name of a source lambda's id, and `sites` says where the
-lambda is, and `freeLocals` what it captures. `annotations` gives the declared type of a global. `entries` gives the global
+`holders` gives the holder name of a source lambda's id, `nodes` the definitions, from which
+`siteOf` finds where the lambda is, and `freeLocals` what it captures. `annotations` gives the declared type of a global. `entries` gives the global
 and type of a SpecId, for a key that names a spec.
 
 A lambda without a site has its captures written with their names, and a type of a
@@ -155,7 +156,7 @@ type alias Tables =
     { keyOf : Dict Int Engine.MemberKey
     , familyKeyOf : Dict Int Engine.FamilyKey
     , holders : Dict Int String
-    , sites : Dict Int FreeLocals.LambdaSite
+    , nodes : Data.Map.Dict String TOpt.Global (TOpt.Node TypeIds.MVarId)
     , freeLocals : Array (Maybe (List String))
     , annotations : TOpt.AnnotationsByGlobal TypeIds.MVarId
     , entries : Array (Maybe ( Mono.Global, Mono.MonoType ))
@@ -164,7 +165,8 @@ type alias Tables =
 
 {-| The state of computing tokens: the tokens already known of members, families
 and types, of the types that qualify the keys of a global (`instances`), the members
-whose tokens are being computed (`visiting`), and the counts so far.
+whose tokens are being computed (`visiting`), the sites of the lambdas in the definitions
+looked at (`sites`, by the name of the definition), and the counts so far.
 -}
 type alias Memo =
     { members : Dict Int String
@@ -172,8 +174,67 @@ type alias Memo =
     , types : Kv.Kv (Hash.Hashed Mono.MonoType) String
     , instances : Kv.Kv ( TOpt.Global, Hash.Hashed Mono.MonoType ) String
     , visiting : Set Int
+    , sites : Dict String (Dict Int FreeLocals.LambdaSite)
     , census : Census
     }
+
+
+{-| A `Memo` that knows these tokens of members.
+-}
+memoWith : Dict Int String -> Memo
+memoWith members =
+    { members = members, families = Dict.empty, types = Kv.empty, instances = Kv.empty, visiting = Set.empty, sites = Dict.empty, census = emptyCensus }
+
+
+{-| Returns where source lambda `raw` is, or `Nothing` if it has no holder name or its
+definition is not in the program.
+
+The sites of a definition are worked out when the first of its lambdas is asked for. A build
+that has most tokens from the build before looks at few definitions.
+
+-}
+siteOf : Tables -> Int -> Memo -> ( Maybe FreeLocals.LambdaSite, Memo )
+siteOf tables raw memo =
+    case Dict.get raw tables.holders of
+        Nothing ->
+            ( Nothing, memo )
+
+        Just holder ->
+            let
+                definition : String
+                definition =
+                    FreeLocals.holderGlobalName holder
+            in
+            case Dict.get definition memo.sites of
+                Just sites ->
+                    ( Dict.get raw sites, memo )
+
+                Nothing ->
+                    let
+                        sites : Dict Int FreeLocals.LambdaSite
+                        sites =
+                            BodyHash.globalNamed definition
+                                |> Maybe.map (\g -> sitesAt 8 g)
+                                |> Maybe.withDefault Dict.empty
+
+                        -- A member of a cycle links to the node of the cycle.
+                        sitesAt : Int -> TOpt.Global -> Dict Int FreeLocals.LambdaSite
+                        sitesAt fuel g =
+                            case Data.Map.get TOpt.toComparableGlobal g tables.nodes of
+                                Just (TOpt.Link target) ->
+                                    if fuel <= 0 then
+                                        Dict.empty
+
+                                    else
+                                        sitesAt (fuel - 1) target
+
+                                Just node ->
+                                    FreeLocals.lambdaSitesOf g node
+
+                                Nothing ->
+                                    Dict.empty
+                    in
+                    ( Dict.get raw sites, { memo | sites = Dict.insert definition sites memo.sites } )
 
 
 {-| Returns the `StableNames.TypeHasher` that writes members by `memberToken`
@@ -187,24 +248,105 @@ hasher tables =
     }
 
 
-{-| Returns `pruned` with a stable symbol for each spec it keeps, hashed from
-the spec's global and type in `raw`, the graph before pruning. `holders` is the
-program's `FreeLocals.lambdaHolders` and `table` the engine's member table.
+{-| What is known of the names before they are made, from the build before
+(`Compiler.Monomorphize.Solver.SpecState`). Each value must be the one that would be made.
 
-The registry of the result also has `lambdaPlaces`, which is `holders`, and
-`unitModules` (`unitModulesOf`), which its `lambdaFacts` has for the lambdas. The result's `lssMemberHashes` holds the hash in the token of each interned member
-and, for each source lambda in `holders`, the hash of its `L<holder>` token. Its
+`hash` gives the `StableNames.hashSpecKey` of a spec, and `memberHashes` has the hash in the
+token of members. `unit` says of a spec, and `lambdaUnits` of lambda members, what
+`unitModulesOf` finds: a module, or that the spec or the lambda has none of its own.
+
+-}
+type alias Known =
+    { hash : Mono.SpecId -> Maybe Int
+    , memberHashes : Dict Int Int
+    , unit : Mono.SpecId -> Maybe (Maybe ModuleName.Canonical)
+    , lambdaUnits : Dict Int (Maybe ModuleName.Canonical)
+    }
+
+
+{-| What is known in a build from nothing.
+-}
+nothingKnown : Known
+nothingKnown =
+    { hash = \_ -> Nothing, memberHashes = Dict.empty, unit = \_ -> Nothing, lambdaUnits = Dict.empty }
+
+
+{-| The hashes that the specs' symbols end with, by `SpecId`, and what `nameSpecs` goes on
+with. `made` counts those that were not known.
+-}
+type alias Hashes =
+    { bySpec : Array (Maybe Int)
+    , made : Int
+    , tables : Tables
+    , memo : Memo
+    }
+
+
+{-| Returns the hash of the global and the type of each spec in the registry for which
+`isWanted` holds, from `known` where that has it.
+
+`holders` is the program's `FreeLocals.lambdaHolders` and `table` the engine's member table.
+
+-}
+hashSpecs : Program -> Dict Int String -> Engine.LssMemberTable -> Known -> (Mono.SpecId -> Bool) -> Mono.SpecializationRegistry -> Hashes
+hashSpecs program holders table known isWanted registry =
+    let
+        tables : Tables
+        tables =
+            buildTables (Just program) holders table registry
+
+        step : Maybe ( Mono.Global, Mono.MonoType ) -> Hashes -> Hashes
+        step entry acc =
+            let
+                specId : Mono.SpecId
+                specId =
+                    Array.length acc.bySpec
+            in
+            case entry of
+                Just ( global, t ) ->
+                    if isWanted specId then
+                        case known.hash specId of
+                            Just h ->
+                                { acc | bySpec = Array.push (Just h) acc.bySpec }
+
+                            Nothing ->
+                                case StableNames.hashSpecKey (instanceToken tables) global t acc.memo of
+                                    ( h, memo1 ) ->
+                                        { acc | bySpec = Array.push (Just h) acc.bySpec, made = acc.made + 1, memo = memo1 }
+
+                    else
+                        { acc | bySpec = Array.push Nothing acc.bySpec }
+
+                Nothing ->
+                    { acc | bySpec = Array.push Nothing acc.bySpec }
+    in
+    Array.foldl step
+        { bySpec = Array.empty
+        , made = 0
+        , tables = tables
+        , memo = memoWith (Dict.map (\_ h -> "M" ++ String.fromInt h) known.memberHashes)
+        }
+        registry.reverseMapping
+
+
+{-| Returns `pruned` with a stable symbol for each spec it keeps, from `hashes`, those of the
+registry before the prune, which closes number variables, and before the merge.
+
+The registry of the result also has `lambdaPlaces`, which is the program's
+`FreeLocals.lambdaHolders`, and `unitModules` (`unitModulesOf`), which its `lambdaFacts` has
+for the lambdas. The result's `lssMemberHashes` holds the hash in the token of each interned
+member and, for each source lambda with a holder name, the hash of its `L<holder>` token. Its
 `nameCensus` holds the counts of `Census`.
 
 Crashes if `memberCycle`, `unknownMember` or `collisionGroups` is not 0, since a
 name could then depend on more than its own spec.
 
 -}
-nameSpecs : Program -> Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
-nameSpecs program holders table raw pruned =
+nameSpecs : Program -> Known -> Hashes -> Mono.MonoGraph -> Mono.MonoGraph
+nameSpecs program known hashes pruned =
     let
         ((Mono.MonoGraph named) as graph) =
-            nameSpecsWith program holders table raw pruned
+            nameSpecsWith program known hashes pruned
 
         census k =
             Maybe.withDefault 0 (Dict.get k named.nameCensus)
@@ -227,69 +369,75 @@ nameSpecs program holders table raw pruned =
 {-| Returns what `nameSpecs` does, with the counts in `nameCensus` left
 unchecked.
 -}
-nameSpecsWith : Program -> Dict Int String -> Engine.LssMemberTable -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
-nameSpecsWith program holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned) =
+nameSpecsWith : Program -> Known -> Hashes -> Mono.MonoGraph -> Mono.MonoGraph
+nameSpecsWith program known hashes (Mono.MonoGraph pruned) =
     let
         tables : Tables
         tables =
-            buildTables (Just program) holders table raw.registry
+            hashes.tables
 
         -- Interned members that no spec's type names need a hash too.
-        memo1 : Memo
-        memo1 =
-            Dict.foldl (\mid _ memo -> Tuple.second (memberToken tables mid memo))
-                { members = Dict.empty, families = Dict.empty, types = Kv.empty, instances = Kv.empty, visiting = Set.empty, census = emptyCensus }
-                tables.keyOf
+        memo : Memo
+        memo =
+            Dict.foldl (\mid _ acc -> Tuple.second (memberToken tables mid acc)) hashes.memo tables.keyOf
 
-        isLive i =
-            case Array.get i pruned.registry.reverseMapping of
-                Just (Just _) ->
-                    True
+        addLive : Maybe Int -> ( Int, List ( Int, Int ) ) -> ( Int, List ( Int, Int ) )
+        addLive maybeHash ( specId, acc ) =
+            ( specId + 1
+            , case ( maybeHash, Array.get specId pruned.registry.reverseMapping ) of
+                ( Just h, Just (Just _) ) ->
+                    ( specId, h ) :: acc
 
                 _ ->
-                    False
+                    acc
+            )
 
-        ( registry1, memo2, clashes ) =
-            StableNames.assignSpecSymbols
-                { keyToken = instanceToken tables
-                , fullMember = fullMemberString tables 8
-                }
-                memo1
-                raw.registry.reverseMapping
-                isLive
+        ( registry1, clashes ) =
+            StableNames.setSpecSymbols (fullMemberString tables 8)
+                tables.entries
+                (Tuple.second (Array.foldl addLive ( 0, [] ) hashes.bySpec))
                 pruned.registry
 
         census0 =
-            memo2.census
+            memo.census
 
         census =
             { census0
                 | collisionGroups = clashes
-                , namedSpecs = Array.foldl (\sym n -> if String.isEmpty sym then n else n + 1) 0 registry1.symbols
+                , namedSpecs =
+                    Array.foldl
+                        (\sym n ->
+                            if String.isEmpty sym then
+                                n
+
+                            else
+                                n + 1
+                        )
+                        0
+                        registry1.symbols
                 , members = Dict.size tables.keyOf
             }
 
-        internedHashes : Dict Int Int
-        internedHashes =
-            Dict.foldl
-                (\mid tok acc ->
-                    case String.toInt (String.dropLeft 1 tok) of
-                        Just h ->
-                            if Dict.member mid tables.keyOf then
-                                Dict.insert mid h acc
+        addHash : Int -> String -> Dict Int Int -> Dict Int Int
+        addHash mid tok acc =
+            if Dict.member mid acc then
+                acc
 
-                            else
-                                acc
+            else
+                case String.toInt (String.dropLeft 1 tok) of
+                    Just h ->
+                        if Dict.member mid tables.keyOf then
+                            Dict.insert mid h acc
 
-                        Nothing ->
+                        else
                             acc
-                )
-                Dict.empty
-                memo2.members
+
+                    Nothing ->
+                        acc
 
         homes : UnitModules
         homes =
-            unitModulesOf tables program.typeEnv registry1.symbols
+            unitModulesOf tables program.typeEnv known registry1.symbols
 
         facts : Mono.LambdaFacts
         facts =
@@ -299,11 +447,11 @@ nameSpecsWith program holders table (Mono.MonoGraph raw) (Mono.MonoGraph pruned)
         { pruned
             | registry =
                 { registry1
-                    | lambdaPlaces = holders
+                    | lambdaPlaces = tables.holders
                     , unitModules = homes.specs
                 }
             , lambdaFacts = { facts | unitModules = homes.lambdas }
-            , lssMemberHashes = Dict.foldl (addHolderHash tables.keyOf) internedHashes holders
+            , lssMemberHashes = Dict.foldl (addHolderHash tables.keyOf) (Dict.foldl addHash known.memberHashes memo.members) tables.holders
             , nameCensus = censusToDict census
         }
 
@@ -318,7 +466,7 @@ buildTables maybeProgram holders table registry =
       keyOf = Kv.foldUnordered (\key mid acc -> Dict.insert mid key acc) Dict.empty table.byKey
     , familyKeyOf = Kv.foldUnordered (\fk fam acc -> Dict.insert fam fk acc) Dict.empty table.families
     , holders = holders
-    , sites = Maybe.withDefault Dict.empty (Maybe.map (.nodes >> FreeLocals.lambdaSites) maybeProgram)
+    , nodes = Maybe.withDefault Data.Map.empty (Maybe.map .nodes maybeProgram)
     , freeLocals = Maybe.withDefault Array.empty (Maybe.map .freeLocals maybeProgram)
     , annotations = Maybe.withDefault Data.Map.empty (Maybe.map .annotations maybeProgram)
     , entries = registry.reverseMapping
@@ -352,7 +500,23 @@ counts.
 -}
 nameSpecsWithoutMembers : Program -> Dict Int String -> Mono.MonoGraph -> Mono.MonoGraph -> Mono.MonoGraph
 nameSpecsWithoutMembers program holders raw pruned =
-    nameSpecsWith program holders Engine.emptyMemberTable raw pruned
+    let
+        (Mono.MonoGraph { registry }) =
+            raw
+
+        (Mono.MonoGraph kept) =
+            pruned
+
+        isKept : Mono.SpecId -> Bool
+        isKept specId =
+            case Array.get specId kept.registry.reverseMapping of
+                Just (Just _) ->
+                    True
+
+                _ ->
+                    False
+    in
+    nameSpecsWith program nothingKnown (hashSpecs program holders Engine.emptyMemberTable nothingKnown isKept registry) pruned
 
 
 
@@ -513,7 +677,18 @@ walkFamily tables (Engine.FamilyKey raw q tag) acc =
                         |> emit ("?" ++ String.fromInt raw)
                         |> Tuple.mapSecond (bump (\c -> { c | unknownMember = c.unknownMember + 1 }))
     in
-    acc1 |> walkQualifier tables (Maybe.map .holder (Dict.get raw tables.sites)) q |> emit ("#" ++ String.fromInt tag)
+    case siteFor tables raw acc1 of
+        ( site, acc2 ) ->
+            acc2 |> walkQualifier tables (Maybe.map .holder site) q |> emit ("#" ++ String.fromInt tag)
+
+
+{-| Returns `siteOf`, and the accumulator with the memo it returns.
+-}
+siteFor : Tables -> Int -> Acc -> ( Maybe FreeLocals.LambdaSite, Acc )
+siteFor tables raw ( st, memo ) =
+    case siteOf tables raw memo of
+        ( site, memo1 ) ->
+            ( site, ( st, memo1 ) )
 
 
 {-| Adds a qualifier to the hash: a type by its token, or a spec by its global
@@ -598,13 +773,17 @@ The names are written if the lambda has no site.
 
 -}
 walkSig : Tables -> Engine.FamilyKey -> String -> Acc -> Acc
-walkSig tables (Engine.FamilyKey raw _ _) sig acc =
+walkSig tables (Engine.FamilyKey raw _ _) sig acc0 =
+    let
+        ( site, acc ) =
+            siteFor tables raw acc0
+    in
     case Engine.parseCaptureSig sig of
         Just entries ->
             let
                 ordered : List ( String, List Engine.SigToken )
                 ordered =
-                    case Dict.get raw tables.sites of
+                    case site of
                         Just { depths, copied } ->
                             let
                                 place : String -> ( Int, String )
@@ -910,6 +1089,10 @@ walkInstance tables scope0 canType0 mt st =
                 Nothing
 
         ( _, Mono.MInt ) ->
+            leaf "Int"
+
+        -- The merge takes an open number for an `Int`, so the two must have one token.
+        ( _, Mono.MVar _ Mono.CNumber ) ->
             leaf "Int"
 
         ( _, Mono.MFloat ) ->
@@ -1218,12 +1401,14 @@ It does not depend on which specs call this one: a new caller moves nothing.
 
 The same is said of the lambda members (`LambdaFacts.unitModules`), by the functions that
 their keys name and the module that holds the lambda. A specialization that is made for
-one lambda alone (`Compiler.MonoOpt.LambdaHome`) is named after its key, and so it belongs
+one lambda alone (`Compiler.MonoOpt.LambdaHomeRun`) is named after its key, and so it belongs
 where the key says.
 
+What `known` has of them is taken from there.
+
 -}
-unitModulesOf : Tables -> TypeEnv.GlobalTypeEnv -> Array String -> UnitModules
-unitModulesOf tables typeEnv symbols =
+unitModulesOf : Tables -> TypeEnv.GlobalTypeEnv -> Known -> Array String -> UnitModules
+unitModulesOf tables typeEnv known symbols =
     let
         homes : Dict String ModuleName.Canonical
         homes =
@@ -1259,31 +1444,42 @@ unitModulesOf tables typeEnv symbols =
 
         addSpec : String -> ( Int, ( Dict Mono.SpecId ModuleName.Canonical, Dict String (Set String) ), InMemo ) -> ( Int, ( Dict Mono.SpecId ModuleName.Canonical, Dict String (Set String) ), InMemo )
         addSpec sym ( specId, acc, memo ) =
-            case ( String.isEmpty sym, Array.get specId tables.entries |> Maybe.andThen identity ) of
-                ( False, Just ( Mono.Global home _, t ) ) ->
-                    case typeInputs inputs t memo of
-                        ( named, memo1 ) ->
-                            ( specId + 1, add specId home named acc, memo1 )
+            if String.isEmpty sym then
+                ( specId + 1, acc, memo )
 
-                _ ->
-                    ( specId + 1, acc, memo )
+            else
+                case known.unit specId of
+                    Just (Just unitHome) ->
+                        ( specId + 1, Tuple.mapFirst (Dict.insert specId unitHome) acc, memo )
+
+                    Just Nothing ->
+                        ( specId + 1, acc, memo )
+
+                    Nothing ->
+                        case Array.get specId tables.entries |> Maybe.andThen identity of
+                            Just ( Mono.Global home _, t ) ->
+                                case typeInputs inputs t memo of
+                                    ( named, memo1 ) ->
+                                        ( specId + 1, add specId home named acc, memo1 )
+
+                            _ ->
+                                ( specId + 1, acc, memo )
 
         addLambda : Int -> Engine.MemberKey -> ( ( Dict Int ModuleName.Canonical, Dict String (Set String) ), InMemo ) -> ( ( Dict Int ModuleName.Canonical, Dict String (Set String) ), InMemo )
         addLambda member key ( acc, memo ) =
-            case key of
-                Engine.KeyLambda (Engine.FamilyKey raw _ _) _ ->
-                    case Dict.get raw tables.sites of
-                        Just { holder } ->
-                            let
-                                (TOpt.Global home _) =
-                                    holder
-                            in
+            case ( key, Dict.get member known.lambdaUnits ) of
+                ( Engine.KeyLambda (Engine.FamilyKey raw _ _) _, Nothing ) ->
+                    case holderModule tables raw of
+                        Just home ->
                             case memberInputs inputs member memo of
                                 ( named, memo1 ) ->
                                     ( add member home named acc, memo1 )
 
                         Nothing ->
                             ( acc, memo )
+
+                ( _, Just (Just unitHome) ) ->
+                    ( Tuple.mapFirst (Dict.insert member unitHome) acc, memo )
 
                 _ ->
                     ( acc, memo )
@@ -1293,6 +1489,15 @@ unitModulesOf tables typeEnv symbols =
             { specs = specs
             , lambdas = Dict.foldl addLambda ( ( Dict.empty, reach ), memo ) tables.keyOf |> Tuple.first |> Tuple.first
             }
+
+
+{-| Returns the module that source lambda `raw` is in, if it has a holder name.
+-}
+holderModule : Tables -> Int -> Maybe ModuleName.Canonical
+holderModule tables raw =
+    Dict.get raw tables.holders
+        |> Maybe.andThen (FreeLocals.holderGlobalName >> BodyHash.globalNamed)
+        |> Maybe.map (\(TOpt.Global home _) -> home)
 
 
 {-| Returns the module of `named` that `unitModulesOf` takes for a global of the module
@@ -1377,7 +1582,7 @@ dumpRows program holders table (Mono.MonoGraph raw) (Mono.MonoGraph named) =
             { tables | holders = Dict.map (\_ h -> holderOnly h) holders }
 
         memo0 =
-            { members = Dict.empty, families = Dict.empty, types = Kv.empty, instances = Kv.empty, visiting = Set.empty, census = emptyCensus }
+            memoWith Dict.empty
 
         srcRows =
             Dict.foldl
@@ -1463,7 +1668,7 @@ inputModules tables =
             ModuleName.toComparableCanonical home
     in
     { tables = tables
-    , ofLambda = \lam -> Maybe.map (.holder >> moduleOf) (Dict.get lam tables.sites)
+    , ofLambda = \lam -> Maybe.map ModuleName.toComparableCanonical (holderModule tables lam)
     , ofGlobal = moduleOf
     }
 
@@ -1699,7 +1904,17 @@ member table and the registry. A member interned afterwards is not known to it.
 canonInit : Dict Int String -> Engine.LssMemberTable -> Mono.SpecializationRegistry -> Canon
 canonInit holders table registry =
     { tables = buildTables Nothing holders table registry
-    , memo = { members = Dict.empty, families = Dict.empty, types = Kv.empty, instances = Kv.empty, visiting = Set.empty, census = emptyCensus }
+    , memo = memoWith Dict.empty
+    }
+
+
+{-| Returns what `canonInit` does for the program, the member table and the registry that
+`hashes` was made from.
+-}
+canonOf : Hashes -> Canon
+canonOf { tables } =
+    { tables = { tables | nodes = Data.Map.empty, freeLocals = Array.empty, annotations = Data.Map.empty }
+    , memo = memoWith Dict.empty
     }
 
 

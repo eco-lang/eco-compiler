@@ -42,7 +42,7 @@ Bytes fusion is that fast path. When MLIR generation meets a call to `Bytes.Enco
 
 JavaScript output keeps the original Elm generator for JavaScript and HTML. The compiler is itself an Elm program that has to run as JavaScript before any native binary exists, and JavaScript is the reference for how an Elm program behaves. The generator sits behind a small interface and is fed the erased graph, so it stays independent of the typed pipeline. See [javascript-output.md](javascript-output.md).
 
-The build driver is the Elm-written code that runs the pipeline over a project. It finds the project, resolves and builds dependencies, compiles modules in parallel from an on-disk cache keyed by timestamps and interface equality, links the cached graphs into one program, chooses the path, and runs the whole-program steps. Everything it needs from the host, such as files, processes and network access, goes through one replaceable input and output layer, so the same source builds with stock Elm and runs both as JavaScript and as native code. That is what lets the compiler compile itself. See [build-driver.md](build-driver.md).
+The build driver is the Elm-written code that runs the pipeline over a project. It finds the project, resolves and builds dependencies, compiles modules in parallel from an on-disk cache keyed by timestamps and interface equality, links the cached graphs into one program, chooses the path, and runs the whole-program steps. Everything it needs from the host, such as files, processes and network access, goes through one replaceable input and output layer, so the same source builds with stock Elm and runs both as JavaScript and as native code. That is what lets the compiler compile itself. See [build-driver.md](build-driver.md), [stored-facts.md](stored-facts.md).
 
 ## Typed or erased, chosen once per build
 
@@ -141,7 +141,7 @@ A change fits when it computes its fact in the half and at the step that can com
 
 Parent: [eco.md](../../../THEORY.md).
 
-Children: [front-end.md](front-end.md), [local-optimization.md](local-optimization.md), [monomorphization.md](monomorphization.md), [lambda-set-specialization.md](lambda-set-specialization.md), [global-optimization.md](global-optimization.md), [mlir-generation.md](mlir-generation.md), [bytes-fusion.md](bytes-fusion.md), [javascript-output.md](javascript-output.md), [build-driver.md](build-driver.md).
+Children: [front-end.md](front-end.md), [local-optimization.md](local-optimization.md), [monomorphization.md](monomorphization.md), [lambda-set-specialization.md](lambda-set-specialization.md), [global-optimization.md](global-optimization.md), [mlir-generation.md](mlir-generation.md), [bytes-fusion.md](bytes-fusion.md), [javascript-output.md](javascript-output.md), [build-driver.md](build-driver.md), [stored-facts.md](stored-facts.md).
 
 Code:
 

@@ -10,7 +10,7 @@ The expected value is what Elm 0.19.1 prints for this program.
 
 This is the end-to-end form of the case "unused local tail-recursive function" in compiler/tests/SourceIR/CovMonoSolverCases.elm.
 
-Because `unused` is never called, the solver (compiler/src/Compiler/Monomorphize/Solver/Engine.elm) records no instance for it, so the test exercises translating a local tail-recursive definition that has no specialization.
+Because nothing uses `unused`, typed local optimization (compiler/src/Compiler/LocalOpt/Typed/Expression.elm) leaves it out, so the program that monomorphization gets has only `used`.
 
 -}
 

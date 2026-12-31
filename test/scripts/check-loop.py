@@ -7,7 +7,7 @@ For every <program>.s<seed>.stats and .rows below <out-dir>: the counts of diffe
 be 0, and the specs marked from the root rows along the `edge` rows' edges must be exactly the rows marked live.
 With 16 in the mask (test.loopCheck), every spec translated alone must have had its reads checked. With 256, the
 LAYOUTS line must show that units were generated with the reads of layouts checked, and that the types they may read
-were not none in every run.
+were not none in every run. With 512, the READS line must show the same for the reads of other specializations.
 Across the seeds of one program the live specs' filing keys, edges and roots must be the same.
 Prints the totals of every `lc` count, and the first differences.
 """
@@ -48,9 +48,11 @@ def main():
             totals.update(lc)
             if traced and (not lc.get('lcTraced') or lc['lcTraced'] != lc['lcAlone']):
                 bad.append(f'{name}: {lc.get("lcTraced", 0)} of {lc.get("lcAlone", 0)} specs had their reads checked')
-            totals.update({k: counts[k] for k in ('lgUnits', 'lgTypes') if k in counts})
+            totals.update({k: counts[k] for k in ('lgUnits', 'lgTypes', 'rgUnits', 'rgAsked') if k in counts})
             if mask & 256 and not counts.get('lgUnits'):
                 bad.append(f'{name}: no unit was generated with the reads of layouts checked')
+            if mask & 512 and (not counts.get('rgUnits') or not counts.get('rgAsked')):
+                bad.append(f'{name}: no unit was generated with the reads of other specializations checked')
             for k, v in lc.items():
                 if ZERO.match(k) and v:
                     bad.append(f'{name}: {k}={v}')

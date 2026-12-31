@@ -5,7 +5,7 @@ module Compiler.IR.Optimized exposing
     , GlobalGraph(..), LocalGraph(..), Node(..), Main(..), EffectsType(..)
     , empty, typedPathStub, toKernelGlobal, ecoKernelHome
     , globalGraphEncoder, globalGraphDecoder
-    , localGraphEncoder, localGraphDecoder
+    , localGraphEncoder, localGraphDecoder, graphFormatVersion
     )
 
 {-| The erased intermediate representation that the JavaScript back end
@@ -61,7 +61,7 @@ The compiler builds a graph of definitions for dead code elimination:
 # Binary Serialization
 
 @docs globalGraphEncoder, globalGraphDecoder
-@docs localGraphEncoder, localGraphDecoder
+@docs localGraphEncoder, localGraphDecoder, graphFormatVersion
 
 -}
 
@@ -473,10 +473,12 @@ localGraphDecoder =
 byte. It must change with any change to the layout, so that a graph stored in
 an older layout (in `o.dat`, `d.dat`, a package's `artifacts.dat` or a
 module's `.eco`) fails to decode rather than decoding into the wrong values.
+`Builder.Deps.Details.detailsFormatVersion` must change with it, since a build that finds its `d.dat` current
+takes the `.eco` files to be current as well, and stops when it cannot read one.
 -}
 graphFormatVersion : Int
 graphFormatVersion =
-    3
+    4
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -724,7 +726,7 @@ exprEncoder expr =
             Bytes.Encode.sequence
                 [ Bytes.Encode.unsignedInt8 3
                 , A.regionEncoder region
-                , BE.int value
+                , BE.int64 value
                 ]
 
         Float region value ->
@@ -944,7 +946,7 @@ exprDecoder =
                     3 ->
                         Bytes.Decode.map2 Int
                             A.regionDecoder
-                            BD.int
+                            BD.int64
 
                     4 ->
                         Bytes.Decode.map2 Float

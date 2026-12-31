@@ -33,7 +33,7 @@ reports:
   - a `MonoTailFunc` node whose parameter count differs from the stage arity
     of its type. The global optimizer re-types a tail function so that its
     first stage holds exactly its parameters
-    (`Compiler.MonoOpt.Staging.regroup`), so a tail function that returns a
+    (`Compiler.MonoOpt.Staging.regroupNode`), so a tail function that returns a
     function has a later stage of its own;
   - a `MonoCall` with more arguments than the flattened arity of its callee's
     type, when that arity is above 0. A call with fewer arguments, a partial

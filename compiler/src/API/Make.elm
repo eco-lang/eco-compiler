@@ -94,21 +94,25 @@ runHelp root path (Flags debug optimize withSourceMaps) =
                                     style =
                                         Reporting.json
                                 in
-                                Task.eio Exit.MakeBadDetails (Stuff.resolveBundledPackages [] |> Task.andThen (\locals -> Details.load style scope root Nothing Nothing Nothing False False locals Registry.Normal))
-                                    |> Task.andThen
-                                        (\details ->
-                                            buildPaths style root details (NE.Nonempty path [])
-                                                |> Task.andThen
-                                                    (\artifacts ->
-                                                        case getRootMain artifacts of
-                                                            Nothing ->
-                                                                Task.throw Exit.MakeNoMain
+                                Details.withoutStale Exit.staleModules
+                                    (\forgotten ->
+                                        Task.eio Exit.MakeBadDetails (Stuff.resolveBundledPackages [] |> Task.andThen (\locals -> Details.load style scope root Nothing Nothing Nothing False False locals Registry.Normal))
+                                            |> Task.map (Details.forget forgotten)
+                                            |> Task.andThen
+                                                (\details ->
+                                                    buildPaths style root details (NE.Nonempty path [])
+                                                        |> Task.andThen
+                                                            (\artifacts ->
+                                                                case getRootMain artifacts of
+                                                                    Nothing ->
+                                                                        Task.throw Exit.MakeNoMain
 
-                                                            Just name ->
-                                                                toBuilder withSourceMaps Html.leadingLines root details desiredMode artifacts
-                                                                    |> Task.map (Html.sandwich name)
-                                                    )
-                                        )
+                                                                    Just name ->
+                                                                        toBuilder withSourceMaps Html.leadingLines root details desiredMode artifacts
+                                                                            |> Task.map (Html.sandwich name)
+                                                            )
+                                                )
+                                    )
                             )
                     )
         )
@@ -189,7 +193,7 @@ isMain targetName modul =
         Build.Fresh name _ (Opt.LocalGraph maybeMain _ _) _ ->
             Maybe.isJust maybeMain && name == targetName
 
-        Build.Cached name mainIsDefined _ ->
+        Build.Cached name mainIsDefined _ _ ->
             mainIsDefined && name == targetName
 
 

@@ -1,7 +1,8 @@
 module Compiler.MonoOpt.AbiCloning exposing
-    ( AbiCloningStats, abiCloningPass, calledHomes, renderCallbackCensus
-    , Fingerprint, instanceFingerprint, peelStages
-    , Row, rowsOfNode, PrintNames, stableNames, signatureOf
+    ( AbiCloningStats, emptyStats, renderCallbackCensus
+    , Tables, Candidate, Settings, StampCtx, Forwarder, startState, stampNode, listCallback
+    , calledHomes, templateNameOf
+    , peelStages, Signature, signatureOf, nodeExprs
     )
 
 {-| Lets a call through a function value jump straight to that function's code
@@ -23,36 +24,26 @@ call: it writes what it proved into the fields of the call's `CallInfo` that
 when the program runs, so a wrong one calls the wrong code. The pass therefore
 declines where its rules do not prove that the instances are interchangeable.
 
+The pass works on one node at a time. What it asks about anything else is in its `Tables`, and
+`Compiler.MonoOpt.AbiCloningRun` makes these for a program.
 
-# The index
 
-The first part of the module files the instances by member. A closure counts
-against the member in its `lssMember`, or else its source lambda's id. A
-closure with neither, whose own type names a single member, has an _adopted_
-identity: nothing says that it is a copy of the member's code, so it _blocks_
-the member. The graph can also list a member as blocked. The index keeps no
-instances of a blocked member, so its sites cannot be given one.
+# The instances
 
-The inliner copies closures, so which instances of a member there are depends on the
-whole program. The index therefore keeps only those in the member's _home_, the one
-specialization that `Compiler.MonoOpt.LambdaHome` has found or made for it
-(`memberHomes` in the graph), and none of a member without a home. The others are only
-checked to be copies of it (`checkCopy`).
-
-A member's instances are divided into _layout groups_, whose instances have the
+What the instances of a member are (`Compiler.MonoOpt.Instances`) is a fact of the whole program. Only those in the member's
+_home_ count, one specialization. They are divided into _layout groups_, whose instances have the
 same parameter and return types apart from arrow annotations (`Mono.eqLayout`).
-A stamp made from the index names a group's _representative_, the first of its
-instances in the home. A group is good for a stamp only while its instances agree with
+A stamp names a group's _representative_. A group is good for a stamp only while its instances agree with
 the representative on their capture types, apart from arrow annotations, and on their
 _fingerprint_, a rendering of the closure that leaves out or renumbers details in which copies
-of the same code differ (`instanceFingerprint`). For a call, unlike a callback,
-the representative must also have no `Char` capture.
+of the same code differ. For a call, unlike a callback,
+the representative must also have no `Char` capture. A member that is _blocked_ gets no stamp.
+What the program has for its members (`Tables`, `members`) is called the _index_ below.
 
 
 # The decisions
 
-The part after it walks the graph. At a singleton site whose member is in the
-index, the argument count is compared with the callee's type. A call that
+At a singleton site whose member is in the index, the argument count is compared with the callee's type. A call that
 supplies exactly the parameters of a group can be stamped with its representative,
 directly or after flattening a curried callee type. A call that supplies more
 can be stamped for its first stage alone, and a callee that is an instance
@@ -89,23 +80,23 @@ The counts change no decision.
 
 # API
 
-@docs AbiCloningStats, abiCloningPass, calledHomes, renderCallbackCensus
-@docs Fingerprint, instanceFingerprint, peelStages
-@docs Row, rowsOfNode, PrintNames, stableNames, signatureOf
+@docs AbiCloningStats, emptyStats, renderCallbackCensus
+@docs Tables, Candidate, Settings, StampCtx, Forwarder, startState, stampNode, listCallback
+@docs calledHomes, templateNameOf
+@docs peelStages, Signature, signatureOf, nodeExprs
 
 -}
 
-import Array
 import Compiler.Core.Annotation as A exposing (Region)
-import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.StableHash as StableHash
-import Compiler.Elm.Package as Pkg
 import Compiler.Elm.ModuleName as ModuleName
-import Compiler.IR.DecisionTree.Test as DT
+import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
+import Compiler.MonoOpt.Instances as Instances
 import Compiler.MonoOpt.ListCombinators as ListCombinators
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -114,9 +105,7 @@ import System.Crash exposing (crash)
 
 
 
--- ============================================================================
 -- ====== STATS ======
--- ============================================================================
 
 
 {-| The counts the pass reports about the calls it saw and what it did with them.
@@ -178,8 +167,8 @@ Callback arguments of template kernel calls (`stampCallbackArg`):
 `callbackStamped` counts those stamped with a closure instance, `callbackSpec`
 those stamped with a global's specialization, partially applied or not, and
 `callbackDeclined` the rest. `templateCallbacks` counts the same callbacks, and
-those of the `List` functions of `listCallbackStamps`, by
-`<template>|<outcome>` (`callbackOutcome`).
+those of the `List` functions of `listCallback`, by
+`<template>|<outcome>` (`CallbackVerdict`).
 
 -}
 type alias AbiCloningStats =
@@ -253,352 +242,6 @@ emptyStats =
     }
 
 
-
--- ============================================================================
--- ====== INSTANCE INDEX ======
--- ============================================================================
-
-
-{-| What the index holds for one member: whether its sites may be stamped, and its
-instances in layout groups.
-
-`buckets` files the groups under `siteFingerprint` keys. One key can cover
-several groups, which `Mono.eqLayout` tells apart. A blocked member has no
-buckets.
-
--}
-type alias MemberInfo =
-    { blocked : Bool
-    , blockedBy : Maybe Mono.LambdaId -- an adopted closure; Nothing when the graph lists the member
-    , buckets : Dict String (List LayoutGroup)
-    }
-
-
-{-| The instances of one member that share a parameter and return layout, with what
-is known about whether a stamp naming `rep` is right for all of them.
-
-`rep` is the first instance in the order `collectNode` walks the member's home, and is
-the one a stamp names. `paramCount` is the number of its parameters.
-`unanimous` is whether every instance's capture types equal `rep`'s apart from
-arrow annotations, and `charFree` whether `rep` has no `Char` capture.
-`fpUnanimous` is whether every instance has `rep`'s fingerprint; it is kept up
-to date only while it and `unanimous` are both `True`, and once either is
-`False` the group is not used for a stamp. `repPrint` is `rep`'s fingerprint once
-an instance has been compared with it, so that it is made once and not for each
-instance, and `Nothing` before that.
-
--}
-type alias LayoutGroup =
-    { rep : Instance
-    , paramCount : Int
-    , unanimous : Bool
-    , charFree : Bool
-    , multi : Bool -- statistics only
-    , fpUnanimous : Bool
-    , repPrint : Maybe Fingerprint
-    , count : Int -- statistics only
-    }
-
-
-{-| One closure as the index records it: its lambda id, its capture, parameter and
-return types, the names its captures have in its body, the fingerprint of its code, and where it is.
-
-`print` makes the fingerprint each time it is called. It walks the closure's whole
-body, and most closures are alone in their layout group and never need one. As it is a
-function, two instances cannot be compared with `==`.
-
-`topLevelSpec` is the SpecId whose function this closure is emitted as, set
-when the closure is the capture-free top-level expression of a definition or
-port node, and `Nothing` otherwise (see `fastEvaluatorSpec` on `Mono.CallInfo`).
-
--}
-type alias Instance =
-    { lambdaId : Mono.LambdaId
-    , captureTypes : List Mono.MonoType
-    , captureNames : List Name
-    , paramTypes : List Mono.MonoType
-    , returnType : Mono.MonoType
-    , print : () -> Fingerprint
-    , topLevelSpec : Maybe Mono.SpecId
-    }
-
-
-{-| A closure with a member, as a fact of the node that holds it: the member it
-counts against, whether that identity is adopted (`instanceMember`), the
-instance, and the node's SpecId. It is a function of the node and of the node's own SpecId alone.
--}
-type alias Row =
-    { member : Int
-    , adopted : Bool
-    , instance : Instance
-    , spec : Mono.SpecId
-    }
-
-
-{-| The depth to which `siteFingerprint` renders each type. Layouts that agree to
-this depth share a bucket key and are told apart by a full `Mono.eqLayout`
-comparison, so a shared key costs a comparison, not a wrong stamp.
--}
-fingerprintDepth : Int
-fingerprintDepth =
-    4
-
-
-{-| Returns the bucket key for parameter types `params` and return type `ret`: each
-type's `Mono.shallowLayoutKey` to `fingerprintDepth`.
--}
-siteFingerprint : List Mono.MonoType -> Mono.MonoType -> String
-siteFingerprint params ret =
-    String.join "," (List.map (Mono.shallowLayoutKey fingerprintDepth) params)
-        ++ "->"
-        ++ Mono.shallowLayoutKey fingerprintDepth ret
-
-
-{-| Builds the instance index of a graph, by member id. The graph's own list of
-blocked members is not read here.
-
-`reverseWalk` walks the nodes from the last to the first. It is a probe: the
-representatives should come out the same either way.
-
-Only the closures in a member's home (`memberHomes`) are its instances. The others are
-copies of them, which are only checked (`checkCopy`). A member with no home is in the
-index with no instance, so that no call is given one: the choice of one would be a fact
-of the whole program.
-
--}
-collectInstances : Bool -> Mono.MonoGraph -> Dict Int MemberInfo
-collectInstances reverseWalk ((Mono.MonoGraph record) as graph) =
-    let
-        names : PrintNames
-        names =
-            stableNames graph
-
-        rows : List (List Row)
-        rows =
-            Array.toIndexedList record.nodes
-                |> List.filterMap
-                    (\( specId, maybeNode ) ->
-                        Maybe.map (rowsOfNode names specId) maybeNode
-                    )
-    in
-    let
-        sort row ( filed, copies ) =
-            case Dict.get row.member record.memberHomes of
-                Just home ->
-                    if home == row.spec || row.adopted then
-                        ( fileRow row filed, copies )
-
-                    else
-                        ( filed, row :: copies )
-
-                Nothing ->
-                    if row.adopted then
-                        ( fileRow row filed, copies )
-
-                    else
-                        ( Dict.update row.member (\present -> Just (Maybe.withDefault noInstances present)) filed, copies )
-
-        ( ofHomes, others ) =
-            List.foldl (\ofNode acc -> List.foldl sort acc ofNode)
-                ( Dict.empty, [] )
-                (if reverseWalk then
-                    List.reverse rows
-
-                 else
-                    rows
-                )
-    in
-    List.foldl checkCopy ofHomes others
-
-
-{-| What the index holds for a member before any instance of it is filed.
--}
-noInstances : MemberInfo
-noInstances =
-    { blocked = False, blockedBy = Nothing, buckets = Dict.empty }
-
-
-{-| Returns the rows of a node's closures, in the order `collectNode` walks them.
-`names` writes the specializations and members in the fingerprints.
--}
-rowsOfNode : PrintNames -> Mono.SpecId -> Mono.MonoNode -> List Row
-rowsOfNode names specId node =
-    List.reverse (collectNode specId node { rows = [], names = names, spec = specId }).rows
-
-
-{-| Checks a copy of a closure against the instances in the closure's home. A stamp
-makes a call run the home's code with the values the copy captured, so the two must
-capture the same in the same order (`sameCaptures`). Where they do not, no call is
-stamped with the group of the copy's signature. A copy of another signature
-must agree with some group, or none is used.
--}
-checkCopy : Row -> Dict Int MemberInfo -> Dict Int MemberInfo
-checkCopy row index =
-    let
-        spoil g =
-            { g | unanimous = False }
-
-        check groups =
-            case List.filter (\g -> sameSignatureLayout g.rep row.instance) groups of
-                own :: _ ->
-                    if sameCaptures own.rep row.instance then
-                        Nothing
-
-                    else
-                        Just
-                            (\g ->
-                                if sameSignatureLayout g.rep row.instance then
-                                    spoil g
-
-                                else
-                                    g
-                            )
-
-                [] ->
-                    if List.any (\g -> sameCaptures g.rep row.instance) groups then
-                        Nothing
-
-                    else
-                        Just spoil
-    in
-    case Dict.get row.member index of
-        Just mi ->
-            case check (List.concat (Dict.values mi.buckets)) of
-                Just change ->
-                    Dict.insert row.member { mi | buckets = Dict.map (\_ gs -> List.map change gs) mi.buckets } index
-
-                Nothing ->
-                    index
-
-        Nothing ->
-            index
-
-
-{-| Returns whether a closure and a copy of it capture values of the same layouts, in the
-same order as far as the names tell. The inliner may have given a capture a new
-name in either of them, and then only its layout is compared.
--}
-sameCaptures : Instance -> Instance -> Bool
-sameCaptures a b =
-    let
-        renamed name =
-            String.startsWith "mono_inline_" name
-    in
-    sameCaptureLayout a b
-        && List.all identity (List.map2 (\x y -> x == y || renamed x || renamed y) a.captureNames b.captureNames)
-
-
-{-| Files a row in the index. An adopted identity replaces its member's entry with
-a blocked one and no groups. A copy of a member that is already blocked is not
-filed.
--}
-fileRow : Row -> Dict Int MemberInfo -> Dict Int MemberInfo
-fileRow row index =
-    if row.adopted then
-        Dict.insert row.member { blocked = True, blockedBy = Just row.instance.lambdaId, buckets = Dict.empty } index
-
-    else
-        Dict.update row.member
-            (\present ->
-                case present of
-                    Just mi ->
-                        if mi.blocked then
-                            present
-
-                        else
-                            Just { mi | buckets = insertInstance row.instance mi.buckets }
-
-                    Nothing ->
-                        Just { noInstances | buckets = insertInstance row.instance Dict.empty }
-            )
-            index
-
-
-{-| Returns the symbol of `specId` (`StableNames.symbolOf`). A SpecId the registry knows
-nothing of gives `""`, where `symbolOf` would crash.
--}
-symbolIfKnown : Mono.SpecializationRegistry -> Mono.SpecId -> String
-symbolIfKnown registry specId =
-    let
-        named =
-            case Array.get specId registry.symbols of
-                Just sym ->
-                    not (String.isEmpty sym)
-
-                Nothing ->
-                    False
-
-        mapped =
-            case Array.get specId registry.reverseMapping of
-                Just (Just _) ->
-                    True
-
-                _ ->
-                    False
-    in
-    if named || mapped then
-        StableNames.symbolOf registry specId
-
-    else
-        ""
-
-
-{-| The state of `rowsOfNode`: the rows so far, last first, and the node's SpecId.
--}
-type alias Collect =
-    { rows : List Row
-    , names : PrintNames
-    , spec : Mono.SpecId
-    }
-
-
-{-| Adds the closures of one node to the index. When a `MonoDefine` or port node's
-whole expression is a closure, that closure is offered `specId` as its
-`topLevelSpec` (see `collectRoot`). A `MonoTailFunc`'s expression is its body,
-so a closure there is a nested one.
--}
-collectNode : Mono.SpecId -> Mono.MonoNode -> Collect -> Collect
-collectNode specId node acc =
-    case node of
-        Mono.MonoDefine expr _ ->
-            collectRoot specId expr acc
-
-        Mono.MonoPortIncoming expr _ ->
-            collectRoot specId expr acc
-
-        Mono.MonoPortOutgoing expr _ ->
-            collectRoot specId expr acc
-
-        Mono.MonoTailFunc _ expr _ ->
-            collectGo expr acc
-
-        Mono.MonoCtor _ _ _ ->
-            acc
-
-        Mono.MonoEnum _ _ _ _ ->
-            acc
-
-        Mono.MonoExtern _ ->
-            acc
-
-        Mono.MonoManagerLeaf _ _ ->
-            acc
-
-
-{-| Adds the closures in the whole expression of the node `specId` to the
-index. When the expression is itself a closure, it is offered `specId` as its
-`topLevelSpec`, which `collectClosure` keeps only for a capture-free closure.
--}
-collectRoot : Mono.SpecId -> Mono.MonoExpr -> Collect -> Collect
-collectRoot specId expr acc =
-    case expr of
-        Mono.MonoClosure closureInfo body tipe ->
-            collectClosure (Just specId) closureInfo body tipe acc
-
-        _ ->
-            collectGo expr acc
-
-
 {-| Returns the expression a definition, tail function or port node holds, or
 nothing for the other kinds of node.
 -}
@@ -630,615 +273,186 @@ nodeExprs node =
             []
 
 
-{-| Runs `collectClosure` on the closures in `expr`, at any depth, as nested ones.
--}
-collectGo : Mono.MonoExpr -> Collect -> Collect
-collectGo expr acc =
-    case expr of
-        Mono.MonoClosure closureInfo body tipe ->
-            collectClosure Nothing closureInfo body tipe acc
 
-        Mono.MonoCall _ func args _ _ ->
-            List.foldl collectGo (collectGo func acc) args
-
-        Mono.MonoTailCall _ args _ ->
-            List.foldl (\( _, e ) a -> collectGo e a) acc args
-
-        Mono.MonoIf branches final _ ->
-            collectGo final (List.foldl (\( c, t ) a -> collectGo t (collectGo c a)) acc branches)
-
-        Mono.MonoLet def body _ ->
-            collectGo body (collectGoDef def acc)
-
-        Mono.MonoDestruct _ inner _ ->
-            collectGo inner acc
-
-        Mono.MonoCase _ _ decider jumps _ ->
-            List.foldl (\( _, e ) a -> collectGo e a) (collectGoDecider decider acc) jumps
-
-        Mono.MonoList _ items _ ->
-            List.foldl collectGo acc items
-
-        Mono.MonoRecordCreate fields _ ->
-            List.foldl (\( _, e ) a -> collectGo e a) acc fields
-
-        Mono.MonoRecordAccess inner _ _ ->
-            collectGo inner acc
-
-        Mono.MonoRecordUpdate record updates _ ->
-            List.foldl (\( _, e ) a -> collectGo e a) (collectGo record acc) updates
-
-        Mono.MonoTupleCreate _ elements _ ->
-            List.foldl collectGo acc (Mono.tupleToList elements)
-
-        Mono.MonoLiteral _ _ ->
-            acc
-
-        Mono.MonoVarLocal _ _ ->
-            acc
-
-        Mono.MonoVarGlobal _ _ _ ->
-            acc
-
-        Mono.MonoVarKernel _ _ _ _ _ ->
-            acc
-
-        Mono.MonoUnit ->
-            acc
-
-        Mono.MonoAccessorValue _ _ _ ->
-            acc
-
-
-{-| Adds the row of one closure, of type `tipe`, when it has a member
-(`instanceMember`), and does the same for the closures in its captures and body.
-
-`topLevelSpec` is recorded on the instance only when the closure has no
-captures.
-
--}
-collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
-collectClosure topLevelSpec closureInfo body tipe acc =
-    let
-        -- A name of its own, so that `print` does not hold on to `acc`.
-        names : PrintNames
-        names =
-            acc.names
-
-        rows : List Row
-        rows =
-            case instanceMember closureInfo tipe of
-                Just ( m, isAdopted ) ->
-                    { member = m
-                    , adopted = isAdopted
-                    , spec = acc.spec
-                    , instance =
-                        { lambdaId = closureInfo.lambdaId
-                        , captureTypes = List.map (\( _, e, _ ) -> Mono.typeOf e) closureInfo.captures
-                        , captureNames = List.map (\( n, _, _ ) -> n) closureInfo.captures
-                        , paramTypes = List.map Tuple.second closureInfo.params
-                        , returnType = Mono.typeOf body
-                        , print = \() -> fingerprintWith names closureInfo body
-                        , topLevelSpec =
-                            if List.isEmpty closureInfo.captures then
-                                topLevelSpec
-
-                            else
-                                Nothing
-                        }
-                    }
-                        :: acc.rows
-
-                Nothing ->
-                    acc.rows
-    in
-    List.foldl (\( _, e, _ ) a -> collectGo e a) { acc | rows = rows } closureInfo.captures
-        |> collectGo body
-
-
-{-| Adds the closures inside a let definition's expression to the index.
--}
-collectGoDef : Mono.MonoDef -> Collect -> Collect
-collectGoDef def acc =
-    case def of
-        Mono.MonoDef _ e ->
-            collectGo e acc
-
-        Mono.MonoTailDef _ _ e ->
-            collectGo e acc
-
-
-{-| Adds the closures in a decision tree's inline leaves to the index. Jump targets
-are reached through the case's jump list instead.
--}
-collectGoDecider : Mono.Decider Mono.MonoChoice -> Collect -> Collect
-collectGoDecider decider acc =
-    case decider of
-        Mono.Leaf (Mono.Inline e) ->
-            collectGo e acc
-
-        Mono.Leaf (Mono.Jump _) ->
-            acc
-
-        Mono.Chain _ success failure ->
-            collectGoDecider failure (collectGoDecider success acc)
-
-        Mono.FanOut _ edges fallback ->
-            collectGoDecider fallback (List.foldl (\( _, d ) a -> collectGoDecider d a) acc (NE.toList edges))
-
-
-{-| Files an instance in `buckets`, under the key of its parameter types and return
-type, joining or starting a layout group.
--}
-insertInstance : Instance -> Dict String (List LayoutGroup) -> Dict String (List LayoutGroup)
-insertInstance inst buckets =
-    Dict.update (siteFingerprint inst.paramTypes inst.returnType)
-        (\present -> Just (joinGroup inst (Maybe.withDefault [] present)))
-        buckets
-
-
-{-| Adds `inst` to the first group in `groups` with the same parameter and return
-layout, or puts it in a new group of its own, last, as representative.
-
-Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
-hold, compares the instance's fingerprint with the representative's. No other
-fingerprint is made.
-
--}
-joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
-joinGroup inst groups =
-    case groups of
-        [] ->
-            [ { rep = inst
-              , paramCount = List.length inst.paramTypes
-              , unanimous = True
-              , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
-              , multi = False
-              , fpUnanimous = True
-              , repPrint = Nothing
-              , count = 1
-              }
-            ]
-
-        g :: rest ->
-            if sameSignatureLayout g.rep inst then
-                let
-                    uni1 =
-                        g.unanimous && sameCaptureLayout g.rep inst
-
-                    ( fpUni1, repPrint1 ) =
-                        if g.fpUnanimous && uni1 then
-                            let
-                                repPrint : Fingerprint
-                                repPrint =
-                                    case g.repPrint of
-                                        Just made ->
-                                            made
-
-                                        Nothing ->
-                                            g.rep.print ()
-                            in
-                            ( inst.print () == repPrint, Just repPrint )
-
-                        else
-                            ( g.fpUnanimous, g.repPrint )
-                in
-                { g
-                    | unanimous = uni1
-                    , multi = True
-                    , fpUnanimous = fpUni1
-                    , repPrint = repPrint1
-                    , count = g.count + 1
-                }
-                    :: rest
-
-            else
-                g :: joinGroup inst rest
-
-
-{-| Returns whether two instances' parameter and return types are the same apart
-from arrow annotations.
--}
-sameSignatureLayout : Instance -> Instance -> Bool
-sameSignatureLayout a b =
-    eqLayoutLists a.paramTypes b.paramTypes && Mono.eqLayout a.returnType b.returnType
-
-
-{-| Returns whether two instances' capture types are the same apart from arrow
-annotations.
--}
-sameCaptureLayout : Instance -> Instance -> Bool
-sameCaptureLayout a b =
-    eqLayoutLists a.captureTypes b.captureTypes
-
-
-{-| Returns whether two lists of types have the same length and are pairwise equal
-apart from arrow annotations.
--}
-eqLayoutLists : List Mono.MonoType -> List Mono.MonoType -> Bool
-eqLayoutLists xs ys =
-    case ( xs, ys ) of
-        ( [], [] ) ->
-            True
-
-        ( x :: restX, y :: restY ) ->
-            Mono.eqLayout x y && eqLayoutLists restX restY
-
-        _ ->
-            False
-
-
-{-| Returns the member id a closure counts against, and whether that identity is
-adopted, or `Nothing` for a closure that has no member and is not indexed.
-
-The closure's `lssMember` is used when it has one, and its source lambda's id
-otherwise. A closure with neither takes the member that the head annotation of
-its own type names, when that annotation is an `LSet` of one member, and that
-identity is adopted: only the closure's type links it to the member, so it need
-not be a copy of the member's code.
-
--}
-instanceMember : Mono.ClosureInfo -> Mono.MonoType -> Maybe ( Int, Bool )
-instanceMember closureInfo tipe =
-    case closureInfo.lssMember of
-        Just m ->
-            Just ( m, False )
-
-        Nothing ->
-            case closureInfo.srcLambda of
-                Just m ->
-                    Just ( Id.toComparable m, False )
-
-                Nothing ->
-                    Maybe.map (\m -> ( m, True )) (Mono.singletonHeadMember tipe)
-
-
-
--- ============================================================================
 -- ====== STAMPING ======
--- ============================================================================
 
 
-{-| The state threaded through the walk: the closure kind numbers given out so
-far, the statistics, and the tables the post-settle path and the census read.
+{-| What the pass knows of other specializations, of members and of globals.
 
-`kindIds` gives a member its `ClosureKindId` number. It starts as the graph's
-`lssMemberHashes`, whose numbers do not depend on the order of the nodes or
-members, and `stableKinds` says that this table was not empty. When it is
-empty, a member gets `nextKind`, the next unused number, when it is first
-stamped. `kindOwners` maps a number to the member it was given to, so that two
-members with one number crash instead of sharing a kind (`kindIdFor`).
+  - `members`: what the instances of a member are. A member without a closure in the program has no row, and one that is
+    blocked or has no home has one without instances.
+  - `origins`: what a member stands for, the graph's `lssMemberOrigins`.
+  - `kinds`: the number of a member's closure kind, the graph's `lssMemberHashes`.
+  - `candidates`: _all_ the specializations of a global. One is only taken when it is the one that fits, so a row must have
+    every one that the program has.
+  - `signatures`: the parameters and return of a specialization whose node is callable (`signatureOf`).
+  - `templates`: the specializations of elm/core's `Elm.JsArray` and `List`, which can stand for template kernels
+    (`templateNameOf`).
+  - `texts`: the interned key of a member (`lssMemberKinds`), for the report. It has rows only when one is made.
+  - `closuresOf`: for each source lambda the members of its closures, for the census. It has rows only when one is made.
 
-`hostGlobal` and `hostSpecId` name the node being walked, for the census.
+-}
+type alias Tables =
+    { members : Reads.MemberTable Instances.MemberInfo
+    , origins : Reads.MemberTable Mono.MemberOrigin
+    , kinds : Reads.MemberTable Int
+    , candidates : Reads.GlobalTable (List Candidate)
+    , signatures : Reads.SpecTable Signature
+    , templates : Reads.SpecTable ( Name, Name )
+    , texts : Reads.MemberTable String
+    , closuresOf : Reads.MemberTable (List (Maybe Int))
+    }
+
+
+{-| A specialization of a global, with its type in the registry. What its node says is not here, since this can be known
+of a specialization whose node is not loaded.
+-}
+type alias Candidate =
+    { specId : Mono.SpecId
+    , tipe : Mono.MonoType
+    }
+
+
+{-| What is counted, and how closure kinds are numbered.
+
+`census` turns on the tallies in `AbiCloningStats.instQual`, and `report` the
+per-member and per-shape tallies (`declineByMember` through `varSiteShapes`).
+Neither changes a stamping decision. The table `texts` was filled only with `report` on, and is asked only then.
+
+`stableKinds` says that the program gives every member a number in `kinds`: the setting `names.stable`. Without it a member gets the next unused
+number when it is first stamped, so the numbers depend on the nodes that came before.
+
+-}
+type alias Settings =
+    { census : Bool
+    , report : Bool
+    , stableKinds : Bool
+    }
+
+
+{-| The state threaded through the walk: what the pass asked for and did not get, the statistics, the closure kinds given out
+so far, the forwarders made so far, and the node being walked.
+
+`hostGlobal` names the global of that node, and `hostSpecId` is its SpecId. Both are for the census.
 
 -}
 type alias StampCtx =
-    { kindIds : Dict Int Int
-    , kindOwners : Dict Int Int
-    , stableKinds : Bool
-    , nextKind : Int
+    { tables : Tables
+    , settings : Settings
+    , notes : Reads.Notes
     , stats : AbiCloningStats
-    , origins : Dict Int Mono.MemberOrigin -- the graph's lssMemberOrigins
-    , specsByGlobal : Dict String (List ( Int, Mono.MonoType )) -- each global's (SpecId, type) pairs
-    , hostGlobal : String -- the global owning the node walked; "?" off census
+    , kinds : GivenKinds
+    , forwarders : Forwarders
+    , hostGlobal : String -- "?" off census
     , hostSpecId : Int
-    , functions : Array.Array (Maybe Signature) -- the parameters and return of each callable node, by SpecId
-    , specGlobals : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -- the registry's reverse mapping
-    , memberKinds : Dict Int String -- the graph's lssMemberKinds
-    , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
-    , census : Bool
-    , report : Bool -- fill the six report tallies of `AbiCloningStats`
-    , forwarders : Dict String Mono.SpecId -- the forwarders made so far, by `forwarderKey`
-    , made : List Forwarder -- the same, the most recent first
-    , nextLambda : Int -- the graph's nextLambdaIndex, counting on for the forwarders
     , charOk : Bool -- a partial application may hold a Char: True for template callbacks
     }
 
 
-{-| Stamps the calls through a function value whose target it can prove, as the
-module docstring describes, names the callbacks it can prove, and returns the
-new graph with the statistics. The new graph's `listCallbacks` is what
-`listCallbackStamps` finds.
-
-The first argument, `reverseWalk`, is a probe for dependence on the order of the
-nodes: it makes `collectInstances` walk them backwards.
-`census` turns on the tallies in `AbiCloningStats.instQual`, and `report` the
-per-member and per-shape tallies (`declineByMember` through `varSiteShapes`);
-neither changes a stamping decision.
-
-The graph is returned unchanged, its `listCallbacks` included, with every count
-zero, when no closure has a member (`instanceMember`) and both
-`lssBlockedMembers` and `lssMemberOrigins` are empty.
-
+{-| The closure kinds given out so far: the member that each number was given to, so that two members with one number crash
+instead of sharing a kind (`kindIdFor`), and, without `stableKinds`, the number of each member.
 -}
-abiCloningPass : Bool -> Bool -> Bool -> Mono.MonoGraph -> ( Mono.MonoGraph, AbiCloningStats )
-abiCloningPass reverseWalk census report ((Mono.MonoGraph record) as graph) =
-    let
-        -- Members the graph lists as blocked replace whatever the walk found.
-        index =
-            Dict.foldl
-                (\m () acc -> Dict.insert m { blocked = True, blockedBy = Nothing, buckets = Dict.empty } acc)
-                (collectInstances reverseWalk graph)
-                record.lssBlockedMembers
-    in
-    if Dict.isEmpty index && Dict.isEmpty record.lssMemberOrigins then
-        -- Post-settle rewriting reads the origins, not the index, so an
-        -- empty index alone is no reason to stop.
-        ( graph, emptyStats )
-
-    else
-        let
-            stats0 =
-                { emptyStats
-                    | multiInstanceGroups = countMultiInstanceGroups index
-                    , instQual =
-                        { byHost = Dict.empty
-                        , flatStamped = 0
-                        , shape = Dict.empty
-                        , niGuard = Dict.empty
-                        , absentL =
-                            if census then
-                                indexSummary index
-
-                            else
-                                Dict.empty
-                        , multiSites = Dict.empty
-                        }
-                    , blockedMembers =
-                        Dict.foldr
-                            (\m mi acc ->
-                                if mi.blocked then
-                                    ( m, mi.blockedBy ) :: acc
-
-                                else
-                                    acc
-                            )
-                            []
-                            index
-                }
-
-            -- Each global's specs, in descending SpecId order.
-            specsByGlobal =
-                Tuple.second
-                    (Array.foldl
-                        (\maybeEntry ( i, acc ) ->
-                            case maybeEntry of
-                                Just ( global, specType ) ->
-                                    ( i + 1
-                                    , Dict.update (Mono.toComparableGlobal global)
-                                        (\v -> Just (( i, specType ) :: Maybe.withDefault [] v))
-                                        acc
-                                    )
-
-                                Nothing ->
-                                    ( i + 1, acc )
-                        )
-                        ( 0, Dict.empty )
-                        record.registry.reverseMapping
-                    )
-
-            ( ( nodes1, _ ), finalCtx ) =
-                Array.foldl
-                    (\maybeNode ( ( accNodes, specId ), accCtx ) ->
-                        case maybeNode of
-                            Just node ->
-                                let
-                                    ( newNode, ctx1 ) =
-                                        stampNode index
-                                            { accCtx
-                                                | hostGlobal =
-                                                    if census then
-                                                        hostGlobalAt record.registry.reverseMapping specId
-
-                                                    else
-                                                        "?"
-                                                , hostSpecId = specId
-                                            }
-                                            node
-                                in
-                                ( ( Array.push (Just newNode) accNodes, specId + 1 ), ctx1 )
-
-                            Nothing ->
-                                ( ( Array.push Nothing accNodes, specId + 1 ), accCtx )
-                    )
-                    ( ( Array.empty, 0 )
-                    , { kindIds = record.lssMemberHashes
-                      , kindOwners = Dict.empty
-                      , stableKinds = not (Dict.isEmpty record.lssMemberHashes)
-                      , nextKind = 0
-                      , stats = stats0
-                      , origins = record.lssMemberOrigins
-                      , specsByGlobal = specsByGlobal
-                      , census = census
-                      , report = report
-                      , hostGlobal = "?"
-                      , hostSpecId = -1
-                      , functions = Array.map (Maybe.andThen signatureOf) record.nodes
-                      , specGlobals = record.registry.reverseMapping
-                      , memberKinds = record.lssMemberKinds
-                      , forwarders = Dict.empty
-                      , made = []
-                      , nextLambda = record.nextLambdaIndex
-                      , charOk = False
-                      , srcIndex =
-                            if census then
-                                collectSrcIndex record.nodes
-
-                            else
-                                Dict.empty
-                      }
-                    )
-                    record.nodes
-        in
-        let
-            ( ( listStamps, listOutcomes ), endCtx ) =
-                listCallbackStamps index finalCtx graph
-
-            finalStats =
-                finalCtx.stats
-
-            (Mono.MonoGraph withMade) =
-                withForwarders endCtx nodes1 graph
-        in
-        ( Mono.MonoGraph { withMade | listCallbacks = listStamps }
-        , { finalStats | templateCallbacks = Dict.foldl (\k n acc -> Dict.update k (\v -> Just (Maybe.withDefault 0 v + n)) acc) finalStats.templateCallbacks listOutcomes }
-        )
+type alias GivenKinds =
+    { owners : Dict Int Int
+    , numbers : Dict Int Int
+    }
 
 
-{-| Returns the `CallbackStamp` of the function parameter of each specialization of
-elm/core's `List.map`, `indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`,
-`any` and `all`, keyed by SpecId, where the parameter's type proves one: what
-`callbackStampFor` gives for the parameter, applied to as many arguments as the
-function passes it.
-
-The parameter's type is read, and not a call in the body, because inlining can
-replace that call by the callee's body, which leaves no call to read the callee
-from.
-
-Also returns a tally of those parameters by `List.<function>|<outcome>`
-(`callbackOutcome`). The context returned has the forwarders the stamps name.
-
+{-| The forwarders made so far, by `forwarderKey` and as a list with the most recent first, and the SpecId and the lambda id
+that the next one gets. These two only have to be unused. A forwarder's name in the output is its symbol.
+`kept` has, by symbol, the SpecIds that forwarders of an earlier build are known by in this one. One of those that is made again takes that
+number and none of the new ones.
 -}
-listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( ( Dict Int Mono.CallbackStamp, Dict String Int ), StampCtx )
-listCallbackStamps index ctx0 (Mono.MonoGraph record) =
-    let
-        label comb =
-            "List."
-                ++ (case comb of
-                        ListCombinators.Map ->
-                            "map"
-
-                        ListCombinators.IndexedMap ->
-                            "indexedMap"
-
-                        ListCombinators.Filter ->
-                            "filter"
-
-                        ListCombinators.FilterMap ->
-                            "filterMap"
-
-                        ListCombinators.Foldl ->
-                            "foldl"
-
-                        ListCombinators.Foldr ->
-                            "foldr"
-
-                        ListCombinators.Any ->
-                            "any"
-
-                        ListCombinators.All ->
-                            "all"
-
-                        _ ->
-                            "other"
-                   )
-
-        tally key counts =
-            Dict.update key (\v -> Just (Maybe.withDefault 0 v + 1)) counts
-
-        appArity comb =
-            case comb of
-                ListCombinators.Map ->
-                    Just 1
-
-                ListCombinators.IndexedMap ->
-                    Just 2
-
-                ListCombinators.Filter ->
-                    Just 1
-
-                ListCombinators.FilterMap ->
-                    Just 1
-
-                ListCombinators.Foldl ->
-                    Just 2
-
-                ListCombinators.Foldr ->
-                    Just 2
-
-                ListCombinators.Any ->
-                    Just 1
-
-                ListCombinators.All ->
-                    Just 1
-
-                _ ->
-                    Nothing
-    in
-    Dict.foldl
-        (\specId comb ( ( acc, counts ), ctxIn ) ->
-            case ( appArity comb, specFunctionRow specId ctxIn ) of
-                ( Just arity, Just ( params, _ ) ) ->
-                    case params of
-                        fType :: _ ->
-                            let
-                                callback =
-                                    Mono.MonoVarLocal "callback" fType
-
-                                ctx =
-                                    ensureForwarder index callback arity ctxIn
-
-                                outcome =
-                                    callbackOutcome index ctx callback arity
-                            in
-                            case callbackStampFor index ctx callback arity of
-                                Just stamp ->
-                                    ( ( Dict.insert specId stamp acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
-
-                                Nothing ->
-                                    ( ( acc, tally (label comb ++ "|" ++ outcome) counts ), ctx )
-
-                        [] ->
-                            ( ( acc, counts ), ctxIn )
-
-                _ ->
-                    ( ( acc, counts ), ctxIn )
-        )
-        ( ( Dict.empty, Dict.empty ), ctx0 )
-        (ListCombinators.recognize record.registry)
+type alias Forwarders =
+    { byKey : Dict String Forwarder
+    , made : List Forwarder
+    , kept : Dict String Mono.SpecId
+    , nextSpec : Mono.SpecId
+    , nextLambda : Int
+    }
 
 
-{-| Returns, for a specialization, the homes (`memberHomes`) of the lambdas
-that the pass may make its node refer to: of the one member in the set of a callee's
+{-| Returns the state before the first node, with these statistics to start from. `nextSpec` and `nextLambda` are the first
+SpecId and lambda id that nothing in the program has.
+-}
+startState : Settings -> Tables -> { nextSpec : Mono.SpecId, nextLambda : Int, kept : Dict String Mono.SpecId } -> AbiCloningStats -> StampCtx
+startState settings tables { nextSpec, nextLambda, kept } stats =
+    { tables = tables
+    , settings = settings
+    , notes = Reads.noNotes
+    , stats = stats
+    , kinds = { owners = Dict.empty, numbers = Dict.empty }
+    , forwarders = { byKey = Dict.empty, made = [], kept = kept, nextSpec = nextSpec, nextLambda = nextLambda }
+    , hostGlobal = "?"
+    , hostSpecId = -1
+    , charOk = False
+    }
+
+
+{-| Writes down what was asked for and is not loaded.
+-}
+noteMiss : Reads.Miss -> StampCtx -> StampCtx
+noteMiss miss ctx =
+    { ctx | notes = Reads.note miss ctx.notes }
+
+
+{-| Returns the homes of the lambdas
+that the pass may make this node refer to: of the one member in the set of a callee's
 type, of the callback of a template kernel call, and, for a `List` function that is
-compiled to a template, of its function parameter.
+compiled to a template (`listCallback`), of its function parameter. `listFunction` is the node's own type when it is such a
+function.
 
 When inlining has copied a home's body into all its callers, only these references still
 need it, and nothing else ever refers to a home made for a lambda. So a prune before the
 pass must follow them.
 
 -}
-calledHomes : Mono.MonoGraph -> Mono.SpecId -> List Mono.SpecId
-calledHomes (Mono.MonoGraph record) =
+calledHomes : { homes : Reads.MemberTable Mono.SpecId, templates : Reads.SpecTable ( Name, Name ) } -> Maybe Mono.MonoType -> Mono.MonoNode -> Reads.Noted (List Mono.SpecId)
+calledHomes { homes, templates } listFunction node =
     let
-        listFunctions =
-            ListCombinators.recognize record.registry
-
+        ofType : Mono.MonoType -> Reads.Noted (List Mono.SpecId) -> Reads.Noted (List Mono.SpecId)
         ofType tipe acc =
-            case Mono.singletonHeadMember tipe |> Maybe.andThen (\m -> Dict.get m record.memberHomes) of
-                Just home ->
-                    if List.member home acc then
-                        acc
+            case Mono.singletonHeadMember tipe of
+                Just member ->
+                    case Reads.ofMember member homes of
+                        Reads.Known home ->
+                            Reads.map
+                                (\found ->
+                                    if List.member home found then
+                                        found
 
-                    else
-                        home :: acc
+                                    else
+                                        home :: found
+                                )
+                                acc
+
+                        Reads.Absent ->
+                            acc
+
+                        Reads.NotLoaded miss ->
+                            Reads.withMiss miss acc
 
                 Nothing ->
                     acc
 
+        ofCallback : Mono.MonoExpr -> List Mono.MonoExpr -> Reads.Noted (List Mono.SpecId) -> Reads.Noted (List Mono.SpecId)
         ofCallback func args acc =
-            case templateKernel record.registry.reverseMapping func of
-                Just k ->
-                    case List.head (List.drop k.callbackIndex args) of
+            case templateKernel templates func of
+                Reads.Known template ->
+                    case List.head (List.drop template.callbackIndex args) of
                         Just callback ->
                             ofType (Mono.typeOf callback) acc
 
                         Nothing ->
                             acc
 
-                Nothing ->
+                Reads.Absent ->
                     acc
 
+                Reads.NotLoaded miss ->
+                    Reads.withMiss miss acc
+
+        step : Reads.Noted (List Mono.SpecId) -> Mono.MonoExpr -> Reads.Noted (List Mono.SpecId)
         step acc expr =
             case expr of
                 Mono.MonoCall _ func args _ _ ->
@@ -1247,26 +461,16 @@ calledHomes (Mono.MonoGraph record) =
                 _ ->
                     acc
 
-        ofParameter specId acc =
-            if Dict.member specId listFunctions then
-                case Array.get specId record.registry.reverseMapping of
-                    Just (Just ( _, Mono.MFunction _ (callback :: _) _ )) ->
-                        ofType (Hash.value callback) acc
-
-                    _ ->
-                        acc
-
-            else
-                acc
+        inExprs : Reads.Noted (List Mono.SpecId)
+        inExprs =
+            List.foldl (\e acc -> MonoTraverse.foldExprAccFirst step acc e) (Reads.known []) (nodeExprs node)
     in
-    \specId ->
-        case Array.get specId record.nodes of
-            Just (Just node) ->
-                List.foldl (\e acc -> MonoTraverse.foldExprAccFirst step acc e) [] (nodeExprs node)
-                    |> ofParameter specId
+    case listFunction of
+        Just (Mono.MFunction _ (callback :: _) _) ->
+            ofType (Hash.value callback) inExprs
 
-            _ ->
-                []
+        _ ->
+            inExprs
 
 
 {-| A _forwarder_: a new specialization that only calls a kernel function on its own
@@ -1276,6 +480,7 @@ kernel function has none.
 Its symbol is made from the kernel's name and the layout alone, so whoever needs it
 makes the same one. The program often has functions that do the same, such as
 `Char.toUpper`, but which ones depends on every module, so none of them is used.
+`params` has the types of its parameters.
 
 -}
 type alias Forwarder =
@@ -1284,6 +489,7 @@ type alias Forwarder =
     , tipe : Mono.MonoType
     , node : Mono.MonoNode
     , symbol : String
+    , params : List Mono.MonoType
     }
 
 
@@ -1296,58 +502,61 @@ forwarderKey ( prefix, home, name ) params ret =
     String.join " " (prefix :: home :: name :: List.map (StableNames.typeDescSymbol << StableNames.typeKeyPair) (ret :: params))
 
 
-{-| Returns the context with the forwarder that `callbackStampFor` needs for
-`callback`, a function that is applied to `appArity` arguments. It makes one only
-when the callback is a kernel function, or such a function partially applied, and
-the context has none for it at that layout.
+{-| Returns the forwarder of the kernel function `kernel` at the type `tipe` flattened to
+`arity` parameters, or `Nothing` when it does not flatten to them (`peelKernel`). It is made when there is none yet for that layout.
 -}
-ensureForwarder : Dict Int MemberInfo -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
-ensureForwarder index callback appArity ctx =
-    let
-        need : ( Name, Name, Name ) -> Int -> Mono.MonoType -> StampCtx
-        need kernel arity t =
-            case peelKernel arity t of
-                Just ( params, ret ) ->
-                    if Dict.member (forwarderKey kernel params ret) ctx.forwarders then
-                        ctx
+forwarderOf : ( Name, Name, Name ) -> Int -> Mono.MonoType -> StampCtx -> ( Maybe Forwarder, StampCtx )
+forwarderOf kernel arity tipe ctx =
+    case peelKernel arity tipe of
+        Just ( params, ret ) ->
+            let
+                supply : Forwarders
+                supply =
+                    ctx.forwarders
 
-                    else
-                        addForwarder kernel params ret ctx
+                key : String
+                key =
+                    forwarderKey kernel params ret
+            in
+            case Dict.get key supply.byKey of
+                Just forwarder ->
+                    ( Just forwarder, ctx )
 
                 Nothing ->
-                    ctx
-    in
-    case callback of
-        Mono.MonoVarKernel _ prefix home name t ->
-            need ( prefix, home, name ) appArity t
+                    let
+                        forwarder : Forwarder
+                        forwarder =
+                            newForwarder key kernel params ret supply
+                    in
+                    ( Just forwarder
+                    , { ctx
+                        | forwarders =
+                            { byKey = Dict.insert key forwarder supply.byKey
+                            , made = forwarder :: supply.made
+                            , kept = supply.kept
+                            , nextSpec =
+                                if forwarder.specId == supply.nextSpec then
+                                    supply.nextSpec + 1
 
-        Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name t) bound _ _ ->
-            need ( prefix, home, name ) (List.length bound + appArity) t
+                                else
+                                    supply.nextSpec
+                            , nextLambda = supply.nextLambda + 1
+                            }
+                      }
+                    )
 
-        Mono.MonoVarLocal _ ((Mono.MFunction (Mono.LSet [ m ]) _ _) as t) ->
-            case ( Dict.member m index, Dict.get m ctx.origins ) of
-                ( False, Just (Mono.OriginKernel prefix home name) ) ->
-                    need ( prefix, home, name ) appArity t
-
-                _ ->
-                    ctx
-
-        _ ->
-            ctx
+        Nothing ->
+            ( Nothing, ctx )
 
 
-{-| Returns the context with a new forwarder of a kernel function at a layout.
+{-| Returns the new forwarder with this key (`forwarderKey`) of a kernel function at a layout.
 -}
-addForwarder : ( Name, Name, Name ) -> List Mono.MonoType -> Mono.MonoType -> StampCtx -> StampCtx
-addForwarder (( prefix, home, name ) as kernel) params ret ctx =
+newForwarder : String -> ( Name, Name, Name ) -> List Mono.MonoType -> Mono.MonoType -> Forwarders -> Forwarder
+newForwarder key ( prefix, home, name ) params ret { nextSpec, nextLambda, kept } =
     let
-        key : String
-        key =
-            forwarderKey kernel params ret
-
-        specId : Mono.SpecId
-        specId =
-            Array.length ctx.functions
+        symbol : String
+        symbol =
+            StableNames.specSymbol global (StableHash.finish (StableHash.string key StableHash.init))
 
         global : Mono.Global
         global =
@@ -1371,7 +580,7 @@ addForwarder (( prefix, home, name ) as kernel) params ret ctx =
 
         info : Mono.ClosureInfo
         info =
-            { lambdaId = Mono.AnonymousLambda (ModuleName.Canonical Pkg.kernel home) ctx.nextLambda
+            { lambdaId = Mono.AnonymousLambda (ModuleName.Canonical Pkg.kernel home) nextLambda
             , srcLambda = Nothing
             , lssMember = Nothing
             , captures = []
@@ -1379,54 +588,14 @@ addForwarder (( prefix, home, name ) as kernel) params ret ctx =
             , closureKind = Nothing
             , captureAbi = Nothing
             }
-
-        forwarder : Forwarder
-        forwarder =
-            { specId = specId
-            , global = global
-            , tipe = tipe
-            , node = Mono.MonoDefine (Mono.MonoClosure info body tipe) tipe
-            , symbol = StableNames.specSymbol global (StableHash.finish (StableHash.string key StableHash.init))
-            }
     in
-    { ctx
-        | forwarders = Dict.insert key specId ctx.forwarders
-        , functions = Array.push (Just ( params, ret )) ctx.functions
-        , nextLambda = ctx.nextLambda + 1
-        , made = forwarder :: ctx.made
+    { specId = Maybe.withDefault nextSpec (Dict.get symbol kept)
+    , global = global
+    , tipe = tipe
+    , node = Mono.MonoDefine (Mono.MonoClosure info body tipe) tipe
+    , symbol = symbol
+    , params = params
     }
-
-
-{-| Returns the graph with the nodes `nodes` and with the forwarders that the
-context has made added after them. Their SpecIds follow the graph's.
--}
-withForwarders : StampCtx -> Array.Array (Maybe Mono.MonoNode) -> Mono.MonoGraph -> Mono.MonoGraph
-withForwarders ctx nodes (Mono.MonoGraph g) =
-    let
-        made : List Forwarder
-        made =
-            List.reverse ctx.made
-
-        registry : Mono.SpecializationRegistry
-        registry =
-            g.registry
-    in
-    Mono.MonoGraph
-        { g
-            | nodes = List.foldl (\f acc -> Array.push (Just f.node) acc) nodes made
-            , nextLambdaIndex = ctx.nextLambda
-            , registry =
-                { registry
-                    | nextId = registry.nextId + List.length made
-                    , reverseMapping = List.foldl (\f acc -> Array.push (Just ( f.global, f.tipe )) acc) registry.reverseMapping made
-                    , symbols =
-                        if Array.isEmpty registry.symbols then
-                            registry.symbols
-
-                        else
-                            List.foldl (\f acc -> StableNames.setSymbol f.specId f.symbol acc) registry.symbols made
-                }
-        }
 
 
 {-| Returns a kernel function's type flattened to `arity` parameters (`peelStages`), or
@@ -1443,76 +612,109 @@ peelKernel arity t =
             peeled
 
 
-{-| Returns the comparable key of the global that SpecId `specId` specializes, or
-`"?"` when the registry has no entry for it.
+{-| Stamps the calls in the node of specialization `specId`, and counts what it did in the state. `hostGlobal` names the
+node's global for the census.
 -}
-hostGlobalAt : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -> Int -> String
-hostGlobalAt reverseMapping specId =
-    case Array.get specId reverseMapping of
-        Just (Just ( global, _ )) ->
-            Mono.toComparableGlobal global
+stampNode : { specId : Mono.SpecId, hostGlobal : String } -> Mono.MonoNode -> StampCtx -> Reads.Noted ( Mono.MonoNode, StampCtx )
+stampNode host node ctx =
+    let
+        ( stamped, after ) =
+            walkNode { ctx | notes = Reads.noNotes, hostGlobal = host.hostGlobal, hostSpecId = host.specId } node
+    in
+    Reads.noted after.notes ( stamped, after )
+
+
+{-| Returns the stamp of the function parameter of a specialization of
+elm/core's `List.map`, `indexedMap`, `filter`, `filterMap`, `foldl`, `foldr`,
+`any` or `all`, where the parameter's type proves one: what
+`callbackVerdict` gives for the parameter, applied to as many arguments as the
+function passes it. Counts the outcome as `List.<function>|<outcome>` in `templateCallbacks`.
+There is none, and no outcome, for another `List` function, and for a node that is not callable.
+
+The parameter's type is read, and not a call in the body, because inlining can
+replace that call by the callee's body, which leaves no call to read the callee
+from.
+
+-}
+listCallback : ListCombinators.Combinator -> Mono.MonoNode -> StampCtx -> Reads.Noted ( Maybe Mono.CallbackStamp, StampCtx )
+listCallback combinator node ctx0 =
+    case ( listTemplateOf combinator, signatureOf node ) of
+        ( Just ( label, arity ), Just ( callback :: _, _ ) ) ->
+            let
+                ( verdict, ctx ) =
+                    callbackVerdict (Mono.MonoVarLocal "callback" callback) arity { ctx0 | notes = Reads.noNotes }
+            in
+            Reads.noted ctx.notes ( verdict.stamp, countCallback ("List." ++ label) verdict ctx )
 
         _ ->
-            "?"
+            Reads.noted Reads.noNotes ( Nothing, ctx0 )
 
 
-{-| Counts the layout groups in the index that hold more than one instance.
+{-| Returns the name of a `List` function that is compiled to a template, and the number of arguments it passes to its
+function parameter.
 -}
-countMultiInstanceGroups : Dict Int MemberInfo -> Int
-countMultiInstanceGroups index =
-    Dict.foldl
-        (\_ mi acc ->
-            Dict.foldl
-                (\_ groups acc2 ->
-                    List.foldl
-                        (\g a ->
-                            if g.multi then
-                                a + 1
+listTemplateOf : ListCombinators.Combinator -> Maybe ( String, Int )
+listTemplateOf combinator =
+    case combinator of
+        ListCombinators.Map ->
+            Just ( "map", 1 )
 
-                            else
-                                a
-                        )
-                        acc2
-                        groups
-                )
-                acc
-                mi.buckets
-        )
-        0
-        index
+        ListCombinators.IndexedMap ->
+            Just ( "indexedMap", 2 )
+
+        ListCombinators.Filter ->
+            Just ( "filter", 1 )
+
+        ListCombinators.FilterMap ->
+            Just ( "filterMap", 1 )
+
+        ListCombinators.Foldl ->
+            Just ( "foldl", 2 )
+
+        ListCombinators.Foldr ->
+            Just ( "foldr", 2 )
+
+        ListCombinators.Any ->
+            Just ( "any", 1 )
+
+        ListCombinators.All ->
+            Just ( "all", 1 )
+
+        _ ->
+            Nothing
 
 
 {-| Stamps the calls in a node's expression. Nodes that hold no expression are
 returned unchanged.
 -}
-stampNode : Dict Int MemberInfo -> StampCtx -> Mono.MonoNode -> ( Mono.MonoNode, StampCtx )
-stampNode index ctx node =
+walkNode : StampCtx -> Mono.MonoNode -> ( Mono.MonoNode, StampCtx )
+walkNode ctx node =
     case node of
         Mono.MonoDefine expr tipe ->
             let
                 ( newExpr, ctx1 ) =
-                    stampExprTree index ctx expr
+                    stampExprTree ctx expr
             in
             ( Mono.MonoDefine newExpr tipe, ctx1 )
 
         Mono.MonoTailFunc params expr tipe ->
             let
                 ( newExpr, ctx1 ) =
-                    stampExprTree index ctx expr
+                    stampExprTree ctx expr
             in
             ( Mono.MonoTailFunc params newExpr tipe, ctx1 )
 
         Mono.MonoPortIncoming expr tipe ->
             let
                 ( newExpr, ctx1 ) =
-                    stampExprTree index ctx expr
+                    stampExprTree ctx expr
             in
             ( Mono.MonoPortIncoming newExpr tipe, ctx1 )
 
         Mono.MonoPortOutgoing expr tipe ->
             let
                 ( newExpr, ctx1 ) =
-                    stampExprTree index ctx expr
+                    stampExprTree ctx expr
             in
             ( Mono.MonoPortOutgoing newExpr tipe, ctx1 )
 
@@ -1523,58 +725,57 @@ stampNode index ctx node =
 {-| Stamps the calls in one expression tree, or returns the tree unchanged, without
 rebuilding it, when `scanExpr` finds nothing in it to stamp.
 -}
-stampExprTree : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
-stampExprTree index ctx expr =
-    if scanExpr index expr then
-        goExpr index ctx expr
+stampExprTree : StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+stampExprTree ctx expr =
+    if scanExpr expr then
+        goExpr ctx expr
 
     else
         ( expr, ctx )
 
 
 {-| Returns whether `expr` contains a call whose callee, or one of whose arguments,
-has a type with an `LSet` of exactly one member as its head annotation. `index`
-is not read.
+has a type with an `LSet` of exactly one member as its head annotation.
 -}
-scanExpr : Dict Int MemberInfo -> Mono.MonoExpr -> Bool
-scanExpr index expr =
+scanExpr : Mono.MonoExpr -> Bool
+scanExpr expr =
     case expr of
         Mono.MonoCall _ func args _ _ ->
             -- An argument may be a template kernel's callback (`stampCallbackArg`).
-            isSingletonHead func || List.any isSingletonHead args || scanExpr index func || List.any (scanExpr index) args
+            isSingletonHead func || List.any isSingletonHead args || scanExpr func || List.any scanExpr args
 
         Mono.MonoClosure info body _ ->
-            List.any (\( _, e, _ ) -> scanExpr index e) info.captures || scanExpr index body
+            List.any (\( _, e, _ ) -> scanExpr e) info.captures || scanExpr body
 
         Mono.MonoTailCall _ args _ ->
-            List.any (\( _, e ) -> scanExpr index e) args
+            List.any (\( _, e ) -> scanExpr e) args
 
         Mono.MonoIf branches final _ ->
-            List.any (\( c, t ) -> scanExpr index c || scanExpr index t) branches || scanExpr index final
+            List.any (\( c, t ) -> scanExpr c || scanExpr t) branches || scanExpr final
 
         Mono.MonoLet def body _ ->
-            scanDef index def || scanExpr index body
+            scanDef def || scanExpr body
 
         Mono.MonoDestruct _ inner _ ->
-            scanExpr index inner
+            scanExpr inner
 
         Mono.MonoCase _ _ decider jumps _ ->
-            scanDecider index decider || List.any (\( _, e ) -> scanExpr index e) jumps
+            scanDecider decider || List.any (\( _, e ) -> scanExpr e) jumps
 
         Mono.MonoList _ items _ ->
-            List.any (scanExpr index) items
+            List.any scanExpr items
 
         Mono.MonoRecordCreate fields _ ->
-            List.any (\( _, e ) -> scanExpr index e) fields
+            List.any (\( _, e ) -> scanExpr e) fields
 
         Mono.MonoRecordAccess inner _ _ ->
-            scanExpr index inner
+            scanExpr inner
 
         Mono.MonoRecordUpdate record updates _ ->
-            scanExpr index record || List.any (\( _, e ) -> scanExpr index e) updates
+            scanExpr record || List.any (\( _, e ) -> scanExpr e) updates
 
         Mono.MonoTupleCreate _ elements _ ->
-            List.any (scanExpr index) (Mono.tupleToList elements)
+            List.any scanExpr (Mono.tupleToList elements)
 
         Mono.MonoLiteral _ _ ->
             False
@@ -1610,39 +811,39 @@ isSingletonHead func =
 
 {-| Returns whether `scanExpr` holds for a let definition's expression.
 -}
-scanDef : Dict Int MemberInfo -> Mono.MonoDef -> Bool
-scanDef index def =
+scanDef : Mono.MonoDef -> Bool
+scanDef def =
     case def of
         Mono.MonoDef _ e ->
-            scanExpr index e
+            scanExpr e
 
         Mono.MonoTailDef _ _ e ->
-            scanExpr index e
+            scanExpr e
 
 
 {-| Returns whether `scanExpr` holds for one of a decision tree's inline leaves.
 -}
-scanDecider : Dict Int MemberInfo -> Mono.Decider Mono.MonoChoice -> Bool
-scanDecider index decider =
+scanDecider : Mono.Decider Mono.MonoChoice -> Bool
+scanDecider decider =
     case decider of
         Mono.Leaf choice ->
-            scanChoice index choice
+            scanChoice choice
 
         Mono.Chain _ success failure ->
-            scanDecider index success || scanDecider index failure
+            scanDecider success || scanDecider failure
 
         Mono.FanOut _ edges fallback ->
-            List.any (\( _, d ) -> scanDecider index d) (NE.toList edges) || scanDecider index fallback
+            List.any (\( _, d ) -> scanDecider d) (NE.toList edges) || scanDecider fallback
 
 
 {-| Returns whether `scanExpr` holds for a decision-tree leaf's inline expression. It
 is `False` for a jump.
 -}
-scanChoice : Dict Int MemberInfo -> Mono.MonoChoice -> Bool
-scanChoice index choice =
+scanChoice : Mono.MonoChoice -> Bool
+scanChoice choice =
     case choice of
         Mono.Inline e ->
-            scanExpr index e
+            scanExpr e
 
         Mono.Jump _ ->
             False
@@ -1651,110 +852,111 @@ scanChoice index choice =
 {-| Decides every call in `expr`, a call's callee and arguments before the call
 itself, threading the context left to right.
 -}
-goExpr : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
-goExpr index ctx expr =
+goExpr : StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+goExpr ctx expr =
     case expr of
         Mono.MonoCall region func args resultType callInfo ->
             let
                 ( newFunc, ctx1 ) =
-                    goExpr index ctx func
+                    goExpr ctx func
 
                 ( newArgs, ctx2 ) =
-                    goList index ctx1 args
+                    goList ctx1 args
+
                 ( stamped, ctx3 ) =
-                    stampCall index ctx2 region newFunc newArgs resultType callInfo
+                    stampCall ctx2 region newFunc newArgs resultType callInfo
             in
-            stampCallbackArg index ctx3 stamped
+            stampCallbackArg ctx3 stamped
 
         Mono.MonoClosure info body closureType ->
             let
                 ( newCaptures, ctx1 ) =
-                    goCaptures index ctx info.captures
+                    goCaptures ctx info.captures
 
                 ( newBody, ctx2 ) =
-                    goExpr index ctx1 body
+                    goExpr ctx1 body
             in
             ( Mono.MonoClosure { info | captures = newCaptures } newBody closureType, ctx2 )
 
         Mono.MonoTailCall name args resultType ->
             let
                 ( newArgs, ctx1 ) =
-                    goNamedList index ctx args
+                    goNamedList ctx args
             in
             ( Mono.MonoTailCall name newArgs resultType, ctx1 )
 
         Mono.MonoIf branches final resultType ->
             let
                 ( newBranches, ctx1 ) =
-                    goBranches index ctx branches
+                    goBranches ctx branches
 
                 ( newFinal, ctx2 ) =
-                    goExpr index ctx1 final
+                    goExpr ctx1 final
             in
             ( Mono.MonoIf newBranches newFinal resultType, ctx2 )
 
         Mono.MonoLet def body resultType ->
             let
                 ( newDef, ctx1 ) =
-                    goDef index ctx def
+                    goDef ctx def
 
                 ( newBody, ctx2 ) =
-                    goExpr index ctx1 body
+                    goExpr ctx1 body
             in
             ( Mono.MonoLet newDef newBody resultType, ctx2 )
 
         Mono.MonoDestruct path inner resultType ->
             let
                 ( newInner, ctx1 ) =
-                    goExpr index ctx inner
+                    goExpr ctx inner
             in
             ( Mono.MonoDestruct path newInner resultType, ctx1 )
 
         Mono.MonoCase label scrutinee decider jumps resultType ->
             let
                 ( newDecider, ctx1 ) =
-                    goDecider index ctx decider
+                    goDecider ctx decider
 
                 ( newJumps, ctx2 ) =
-                    goJumps index ctx1 jumps
+                    goJumps ctx1 jumps
             in
             ( Mono.MonoCase label scrutinee newDecider newJumps resultType, ctx2 )
 
         Mono.MonoList region items resultType ->
             let
                 ( newItems, ctx1 ) =
-                    goList index ctx items
+                    goList ctx items
             in
             ( Mono.MonoList region newItems resultType, ctx1 )
 
         Mono.MonoRecordCreate fields resultType ->
             let
                 ( newFields, ctx1 ) =
-                    goNamedList index ctx fields
+                    goNamedList ctx fields
             in
             ( Mono.MonoRecordCreate newFields resultType, ctx1 )
 
         Mono.MonoRecordAccess inner field resultType ->
             let
                 ( newInner, ctx1 ) =
-                    goExpr index ctx inner
+                    goExpr ctx inner
             in
             ( Mono.MonoRecordAccess newInner field resultType, ctx1 )
 
         Mono.MonoRecordUpdate record updates resultType ->
             let
                 ( newRecord, ctx1 ) =
-                    goExpr index ctx record
+                    goExpr ctx record
 
                 ( newUpdates, ctx2 ) =
-                    goNamedList index ctx1 updates
+                    goNamedList ctx1 updates
             in
             ( Mono.MonoRecordUpdate newRecord newUpdates resultType, ctx2 )
 
         Mono.MonoTupleCreate region elements resultType ->
             let
                 ( newElements, ctx1 ) =
-                    Mono.tupleMapAccum (\e c -> goExpr index c e) ctx elements
+                    Mono.tupleMapAccum (\e c -> goExpr c e) ctx elements
             in
             ( Mono.MonoTupleCreate region newElements resultType, ctx1 )
 
@@ -1779,8 +981,8 @@ goExpr index ctx expr =
 
 {-| Stamps the calls in each expression of a list, in order.
 -}
-goList : Dict Int MemberInfo -> StampCtx -> List Mono.MonoExpr -> ( List Mono.MonoExpr, StampCtx )
-goList index ctx items =
+goList : StampCtx -> List Mono.MonoExpr -> ( List Mono.MonoExpr, StampCtx )
+goList ctx items =
     case items of
         [] ->
             ( [], ctx )
@@ -1788,18 +990,18 @@ goList index ctx items =
         e :: rest ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
 
                 ( rest1, ctx2 ) =
-                    goList index ctx1 rest
+                    goList ctx1 rest
             in
             ( e1 :: rest1, ctx2 )
 
 
 {-| Stamps the calls in each named expression of a list, in order.
 -}
-goNamedList : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr ) -> ( List ( a, Mono.MonoExpr ), StampCtx )
-goNamedList index ctx items =
+goNamedList : StampCtx -> List ( a, Mono.MonoExpr ) -> ( List ( a, Mono.MonoExpr ), StampCtx )
+goNamedList ctx items =
     case items of
         [] ->
             ( [], ctx )
@@ -1807,18 +1009,18 @@ goNamedList index ctx items =
         ( n, e ) :: rest ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
 
                 ( rest1, ctx2 ) =
-                    goNamedList index ctx1 rest
+                    goNamedList ctx1 rest
             in
             ( ( n, e1 ) :: rest1, ctx2 )
 
 
 {-| Stamps the calls in each capture expression of a closure, in order.
 -}
-goCaptures : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr, b ) -> ( List ( a, Mono.MonoExpr, b ), StampCtx )
-goCaptures index ctx items =
+goCaptures : StampCtx -> List ( a, Mono.MonoExpr, b ) -> ( List ( a, Mono.MonoExpr, b ), StampCtx )
+goCaptures ctx items =
     case items of
         [] ->
             ( [], ctx )
@@ -1826,18 +1028,18 @@ goCaptures index ctx items =
         ( n, e, t ) :: rest ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
 
                 ( rest1, ctx2 ) =
-                    goCaptures index ctx1 rest
+                    goCaptures ctx1 rest
             in
             ( ( n, e1, t ) :: rest1, ctx2 )
 
 
 {-| Stamps the calls in each condition and branch of an `if`, in order.
 -}
-goBranches : Dict Int MemberInfo -> StampCtx -> List ( Mono.MonoExpr, Mono.MonoExpr ) -> ( List ( Mono.MonoExpr, Mono.MonoExpr ), StampCtx )
-goBranches index ctx branches =
+goBranches : StampCtx -> List ( Mono.MonoExpr, Mono.MonoExpr ) -> ( List ( Mono.MonoExpr, Mono.MonoExpr ), StampCtx )
+goBranches ctx branches =
     case branches of
         [] ->
             ( [], ctx )
@@ -1845,95 +1047,95 @@ goBranches index ctx branches =
         ( c, t ) :: rest ->
             let
                 ( c1, ctx1 ) =
-                    goExpr index ctx c
+                    goExpr ctx c
 
                 ( t1, ctx2 ) =
-                    goExpr index ctx1 t
+                    goExpr ctx1 t
 
                 ( rest1, ctx3 ) =
-                    goBranches index ctx2 rest
+                    goBranches ctx2 rest
             in
             ( ( c1, t1 ) :: rest1, ctx3 )
 
 
 {-| Stamps the calls in a case's jump bodies, in order.
 -}
-goJumps : Dict Int MemberInfo -> StampCtx -> List ( Int, Mono.MonoExpr ) -> ( List ( Int, Mono.MonoExpr ), StampCtx )
+goJumps : StampCtx -> List ( Int, Mono.MonoExpr ) -> ( List ( Int, Mono.MonoExpr ), StampCtx )
 goJumps =
     goNamedList
 
 
 {-| Stamps the calls in a let definition's expression.
 -}
-goDef : Dict Int MemberInfo -> StampCtx -> Mono.MonoDef -> ( Mono.MonoDef, StampCtx )
-goDef index ctx def =
+goDef : StampCtx -> Mono.MonoDef -> ( Mono.MonoDef, StampCtx )
+goDef ctx def =
     case def of
         Mono.MonoDef name e ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
             in
             ( Mono.MonoDef name e1, ctx1 )
 
         Mono.MonoTailDef name params e ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
             in
             ( Mono.MonoTailDef name params e1, ctx1 )
 
 
 {-| Stamps the calls in a decision tree's inline leaves.
 -}
-goDecider : Dict Int MemberInfo -> StampCtx -> Mono.Decider Mono.MonoChoice -> ( Mono.Decider Mono.MonoChoice, StampCtx )
-goDecider index ctx decider =
+goDecider : StampCtx -> Mono.Decider Mono.MonoChoice -> ( Mono.Decider Mono.MonoChoice, StampCtx )
+goDecider ctx decider =
     case decider of
         Mono.Leaf choice ->
             let
                 ( c1, ctx1 ) =
-                    goChoice index ctx choice
+                    goChoice ctx choice
             in
             ( Mono.Leaf c1, ctx1 )
 
         Mono.Chain testChain success failure ->
             let
                 ( s1, ctx1 ) =
-                    goDecider index ctx success
+                    goDecider ctx success
 
                 ( f1, ctx2 ) =
-                    goDecider index ctx1 failure
+                    goDecider ctx1 failure
             in
             ( Mono.Chain testChain s1 f1, ctx2 )
 
         Mono.FanOut path edges fallback ->
             let
                 ( edges1, ctx1 ) =
-                    goNonemptyEdges index ctx edges
+                    goNonemptyEdges ctx edges
 
                 ( fb1, ctx2 ) =
-                    goDecider index ctx1 fallback
+                    goDecider ctx1 fallback
             in
             ( Mono.FanOut path edges1 fb1, ctx2 )
 
 
 {-| Stamps the calls in each subtree of a fan-out, in order.
 -}
-goNonemptyEdges : Dict Int MemberInfo -> StampCtx -> NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ) -> ( NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
-goNonemptyEdges index ctx (NE.Nonempty ( t, d ) rest) =
+goNonemptyEdges : StampCtx -> NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ) -> ( NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
+goNonemptyEdges ctx (NE.Nonempty ( t, d ) rest) =
     let
         ( d1, ctx1 ) =
-            goDecider index ctx d
+            goDecider ctx d
 
         ( rest1, ctx2 ) =
-            goEdges index ctx1 rest
+            goEdges ctx1 rest
     in
     ( NE.Nonempty ( t, d1 ) rest1, ctx2 )
 
 
 {-| Stamps the calls in each subtree of a list of fan-out edges, in order.
 -}
-goEdges : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.Decider Mono.MonoChoice ) -> ( List ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
-goEdges index ctx edges =
+goEdges : StampCtx -> List ( a, Mono.Decider Mono.MonoChoice ) -> ( List ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
+goEdges ctx edges =
     case edges of
         [] ->
             ( [], ctx )
@@ -1941,23 +1143,23 @@ goEdges index ctx edges =
         ( t, d ) :: rest ->
             let
                 ( d1, ctx1 ) =
-                    goDecider index ctx d
+                    goDecider ctx d
 
                 ( rest1, ctx2 ) =
-                    goEdges index ctx1 rest
+                    goEdges ctx1 rest
             in
             ( ( t, d1 ) :: rest1, ctx2 )
 
 
 {-| Stamps the calls in a decision-tree leaf's inline expression.
 -}
-goChoice : Dict Int MemberInfo -> StampCtx -> Mono.MonoChoice -> ( Mono.MonoChoice, StampCtx )
-goChoice index ctx choice =
+goChoice : StampCtx -> Mono.MonoChoice -> ( Mono.MonoChoice, StampCtx )
+goChoice ctx choice =
     case choice of
         Mono.Inline e ->
             let
                 ( e1, ctx1 ) =
-                    goExpr index ctx e
+                    goExpr ctx e
             in
             ( Mono.Inline e1, ctx1 )
 
@@ -1979,14 +1181,14 @@ counts it in `declinedNoInstance`. Any other annotation leaves the call as it
 was.
 
 -}
-stampCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
-stampCall index ctx region func args resultType callInfo =
+stampCall : StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
+stampCall ctx region func args resultType callInfo =
     case Mono.typeOf func of
         Mono.MFunction (Mono.LSet [ m ]) fargs fret ->
-            stampSingletonCall index ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
+            stampSingletonCall ctx region func args resultType callInfo m (List.map Hash.value fargs) (Hash.value fret)
 
         calleeType ->
-            stampUnresolvedCall index ctx region func args resultType callInfo (Mono.headAnno calleeType)
+            stampUnresolvedCall ctx region func args resultType callInfo (Mono.headAnno calleeType)
 
 
 {-| Returns the shape of a call of `func` when `func` is a template kernel, a kernel
@@ -2001,47 +1203,102 @@ recognized through a global of the module `Elm.JsArray`, and a `List` one
 through a global of elm/core's `List`.
 
 -}
-templateKernel : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
-templateKernel specGlobals func =
+templateKernel : Reads.SpecTable ( Name, Name ) -> Mono.MonoExpr -> Reads.Read Template
+templateKernel templates func =
+    case templateName templates func of
+        Reads.Known ( home, name ) ->
+            case templateOf home name of
+                Just template ->
+                    Reads.Known template
+
+                Nothing ->
+                    Reads.Absent
+
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss
+
+
+{-| The shape of a call of a template kernel, as `templateKernel` describes, and its name for the census, such as `JsArray.map`,
+`String.foldl`, `Parser.isSubChar` or `List.map2`.
+-}
+type alias Template =
+    { label : String
+    , callbackIndex : Int
+    , appArity : Int
+    , kernelArity : Int
+    }
+
+
+{-| Returns the kernel module and the name that a callee stands for, if it is a kernel function or a global that `templates` has.
+-}
+templateName : Reads.SpecTable ( Name, Name ) -> Mono.MonoExpr -> Reads.Read ( Name, Name )
+templateName templates func =
+    case func of
+        Mono.MonoVarKernel _ _ home name _ ->
+            Reads.Known ( home, name )
+
+        Mono.MonoVarGlobal _ specId _ ->
+            Reads.ofSpec specId templates
+
+        _ ->
+            Reads.Absent
+
+
+{-| Returns the kernel module and the name that a global stands for: a function of the module `Elm.JsArray`, or of elm/core's
+`List`.
+-}
+templateNameOf : Mono.Global -> Maybe ( Name, Name )
+templateNameOf global =
+    case global of
+        Mono.Global (ModuleName.Canonical _ "Elm.JsArray") name ->
+            Just ( "JsArray", name )
+
+        Mono.Global (ModuleName.Canonical pkg "List") name ->
+            if pkg == Pkg.core then
+                Just ( "List", name )
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+{-| Returns the shape of a call of the function `name` of the kernel module `home`, if it is a template kernel.
+-}
+templateOf : Name -> Name -> Maybe Template
+templateOf home name =
     let
-        named =
-            case func of
-                Mono.MonoVarKernel _ _ home n _ ->
-                    Just ( home, n )
+        shape : Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+        shape =
+            case home of
+                "JsArray" ->
+                    jsArrayTemplate name
 
-                Mono.MonoVarGlobal _ specId _ ->
-                    case Array.get specId specGlobals |> Maybe.andThen identity of
-                        Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
-                            Just ( "JsArray", n )
+                "String" ->
+                    stringTemplate name
 
-                        Just ( Mono.Global (ModuleName.Canonical pkg "List") n, _ ) ->
-                            if pkg == Pkg.core then
-                                Just ( "List", n )
+                "Parser" ->
+                    if name == "isSubChar" then
+                        Just { callbackIndex = 0, appArity = 1, kernelArity = 3 }
 
-                            else
-                                Nothing
+                    else
+                        Nothing
 
-                        _ ->
-                            Nothing
+                "List" ->
+                    listTemplate name
 
                 _ ->
                     Nothing
     in
-    case named of
-        Just ( "JsArray", n ) ->
-            jsArrayTemplate n
-
-        Just ( "String", n ) ->
-            stringTemplate n
-
-        Just ( "Parser", "isSubChar" ) ->
-            Just { callbackIndex = 0, appArity = 1, kernelArity = 3 }
-
-        Just ( "List", n ) ->
-            listTemplate n
-
-        _ ->
-            Nothing
+    Maybe.map
+        (\{ callbackIndex, appArity, kernelArity } ->
+            { label = home ++ "." ++ name, callbackIndex = callbackIndex, appArity = appArity, kernelArity = kernelArity }
+        )
+        shape
 
 
 {-| Returns the shape (`templateKernel`) of a call of a `List` template kernel, by
@@ -2124,151 +1381,234 @@ jsArrayTemplate name =
 
 {-| Sets `callbackStamp` on `expr` when it is a call of a template kernel
 (`templateKernel`) with all of the kernel's arguments, to what
-`callbackStampFor` proves about the callback argument, and counts the outcome.
+`callbackVerdict` proves about the callback argument, and counts the outcome.
 Any other expression is returned as it was.
 -}
-stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
-stampCallbackArg index ctxIn expr =
+stampCallbackArg : StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+stampCallbackArg ctx expr =
     case expr of
         Mono.MonoCall region func args resultType callInfo ->
-            case templateKernel ctxIn.specGlobals func of
-                Just k ->
-                    if List.length args /= k.kernelArity then
-                        ( expr, ctxIn )
+            case templateKernel ctx.tables.templates func of
+                Reads.Known template ->
+                    case ( List.length args == template.kernelArity, List.head (List.drop template.callbackIndex args) ) of
+                        ( True, Just callback ) ->
+                            let
+                                ( verdict, ctx1 ) =
+                                    callbackVerdict callback template.appArity ctx
+                            in
+                            ( Mono.MonoCall region func args resultType { callInfo | callbackStamp = verdict.stamp }
+                            , countCallback template.label verdict (countStamp verdict.stamp ctx1)
+                            )
 
-                    else
-                        case List.drop k.callbackIndex args |> List.head of
-                            Just callback ->
-                                let
-                                    ctx =
-                                        ensureForwarder index callback k.appArity ctxIn
+                        _ ->
+                            ( expr, ctx )
 
-                                    stamp =
-                                        callbackStampFor index ctx callback k.appArity
+                Reads.Absent ->
+                    ( expr, ctx )
 
-                                    stats =
-                                        ctx.stats
-
-                                    stats1 =
-                                        case stamp of
-                                            Just (Mono.CallbackLambda _ _ _) ->
-                                                { stats | callbackStamped = stats.callbackStamped + 1 }
-
-                                            Just (Mono.CallbackSpec _) ->
-                                                { stats | callbackSpec = stats.callbackSpec + 1 }
-
-                                            Just (Mono.CallbackPap _ _) ->
-                                                { stats | callbackSpec = stats.callbackSpec + 1 }
-
-                                            Nothing ->
-                                                { stats | callbackDeclined = stats.callbackDeclined + 1 }
-
-                                    key =
-                                        templateLabel ctx func ++ "|" ++ callbackOutcome index ctx callback k.appArity
-                                in
-                                ( Mono.MonoCall region func args resultType { callInfo | callbackStamp = stamp }
-                                , { ctx | stats = { stats1 | templateCallbacks = bumpDictStr key stats1.templateCallbacks } }
-                                )
-
-                            Nothing ->
-                                ( expr, ctxIn )
-
-                Nothing ->
-                    ( expr, ctxIn )
+                Reads.NotLoaded miss ->
+                    ( expr, noteMiss miss ctx )
 
         _ ->
-            ( expr, ctxIn )
+            ( expr, ctx )
 
 
-{-| Returns the stamp for `callback`, a function that is applied to `appArity`
-arguments, or `Nothing` when its code is not proven. The expression itself is
-tried first (`directCallbackStamp`), and where that gives nothing, the lambda set
-of its type (`callbackStampByType`).
+{-| Counts what the callback argument of a template kernel was stamped with.
 -}
-callbackStampFor : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
-callbackStampFor index ctx callback appArity =
-    case directCallbackStamp ctx callback appArity of
-        Just stamp ->
-            Just stamp
+countStamp : Maybe Mono.CallbackStamp -> StampCtx -> StampCtx
+countStamp stamp ctx =
+    let
+        stats =
+            ctx.stats
+    in
+    { ctx
+        | stats =
+            case stamp of
+                Just (Mono.CallbackLambda _ _ _) ->
+                    { stats | callbackStamped = stats.callbackStamped + 1 }
 
-        Nothing ->
-            callbackStampByType index ctx callback appArity
+                Just (Mono.CallbackSpec _) ->
+                    { stats | callbackSpec = stats.callbackSpec + 1 }
+
+                Just (Mono.CallbackPap _ _) ->
+                    { stats | callbackSpec = stats.callbackSpec + 1 }
+
+                Nothing ->
+                    { stats | callbackDeclined = stats.callbackDeclined + 1 }
+    }
+
+
+{-| Counts the outcome for a callback of the template with this name.
+-}
+countCallback : String -> CallbackVerdict -> StampCtx -> StampCtx
+countCallback label verdict ctx =
+    let
+        stats =
+            ctx.stats
+    in
+    { ctx | stats = { stats | templateCallbacks = bumpDictStr (label ++ "|" ++ verdict.outcome) stats.templateCallbacks } }
+
+
+{-| What is proven about a template's callback: its stamp, if its code is proven, and the name of the outcome for the census.
+
+`direct`, `lambda`, `spec` and `pap` mean that there is a stamp: from the callback expression itself, or from its type as a closure
+instance, a specialization or a partial application of one. The other names,
+from `verdictByType`, say why there is none.
+
+-}
+type alias CallbackVerdict =
+    { stamp : Maybe Mono.CallbackStamp
+    , outcome : String
+    }
+
+
+{-| Returns the verdict on `callback`, a function that is applied to `appArity`
+arguments. The expression itself is
+tried first (`directStamp`), and where that gives nothing, the lambda set
+of its type (`verdictByType`). The context returned has the forwarder that the stamp names, if it is one.
+-}
+callbackVerdict : Mono.MonoExpr -> Int -> StampCtx -> ( CallbackVerdict, StampCtx )
+callbackVerdict callback appArity ctx =
+    let
+        ( direct, ctx1 ) =
+            directStamp callback appArity ctx
+    in
+    case direct of
+        Reads.Known stamp ->
+            ( { stamp = Just stamp, outcome = "direct" }, ctx1 )
+
+        Reads.Absent ->
+            verdictByType callback appArity ctx1
+
+        Reads.NotLoaded miss ->
+            verdictNotLoaded miss ctx1
+
+
+{-| Writes the miss down and gives a verdict that is not used, since `stampNode` returns the miss with the node.
+-}
+verdictNotLoaded : Reads.Miss -> StampCtx -> ( CallbackVerdict, StampCtx )
+verdictNotLoaded miss ctx =
+    ( { stamp = Nothing, outcome = "notLoaded" }, noteMiss miss ctx )
 
 
 {-| Returns the stamp of a callback written as a global, a kernel or a partial
 application of one, as in `String.foldr (::)`, `List.map2 (+)` or
-`List.map2 (add3 1)`, and `Nothing` for any other expression.
+`List.map2 (add3 1)`, and `Absent` for any other expression.
 
 A global gives its specialization, when that takes exactly `appArity`
 parameters. A kernel gives its forwarder at the reference's type flattened to
-`appArity` parameters (`forwarderAt`). A partial application of either gives a
-`CallbackPap` (`papStamp`).
+`appArity` parameters (`forwarderOf`). A partial application of either gives a
+`CallbackPap`, when what is applied takes exactly the arguments supplied and the `appArity` the template passes.
 
 -}
-directCallbackStamp : StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
-directCallbackStamp ctx callback appArity =
+directStamp : Mono.MonoExpr -> Int -> StampCtx -> ( Reads.Read Mono.CallbackStamp, StampCtx )
+directStamp callback appArity ctx =
     case callback of
         Mono.MonoVarGlobal _ specId _ ->
-            if specArity ctx specId == Just appArity then
-                Just (Mono.CallbackSpec specId)
-
-            else
-                Nothing
+            ( stampOfSpec specId appArity (\_ -> Mono.CallbackSpec specId) ctx, ctx )
 
         Mono.MonoVarKernel _ prefix home name t ->
-            Maybe.map Mono.CallbackSpec (forwarderAt ctx ( prefix, home, name ) appArity t)
+            stampOfForwarder ( prefix, home, name ) appArity t (\forwarder -> Mono.CallbackSpec forwarder.specId) ctx
 
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) bound _ _ ->
-            case specFunctionRow specId ctx of
-                Just ( params, _ ) ->
-                    papStamp ctx specId (List.take (List.length bound) params) appArity
-
-                Nothing ->
-                    Nothing
+            ( stampOfSpec specId
+                (List.length bound + appArity)
+                (\params -> Mono.CallbackPap specId (List.take (List.length bound) params))
+                ctx
+            , ctx
+            )
 
         Mono.MonoCall _ (Mono.MonoVarKernel _ prefix home name t) bound _ _ ->
-            case forwarderAt ctx ( prefix, home, name ) (List.length bound + appArity) t of
-                Just specId ->
-                    Maybe.andThen (\( params, _ ) -> papStamp ctx specId (List.take (List.length bound) params) appArity)
-                        (specFunctionRow specId ctx)
-
-                Nothing ->
-                    Nothing
+            stampOfForwarder ( prefix, home, name )
+                (List.length bound + appArity)
+                t
+                (\forwarder -> Mono.CallbackPap forwarder.specId (List.take (List.length bound) forwarder.params))
+                ctx
 
         _ ->
-            Nothing
+            ( Reads.Absent, ctx )
 
 
-{-| Returns the forwarder of the kernel function `kernel` at the type `t` flattened to
-`arity` parameters, if `ensureForwarder` has made it.
+{-| Returns the stamp that `stampOf` makes from the types of a specialization's parameters, when it is callable and has exactly
+`arity` of them.
 -}
-forwarderAt : StampCtx -> ( Name, Name, Name ) -> Int -> Mono.MonoType -> Maybe Mono.SpecId
-forwarderAt ctx kernel arity t =
-    peelKernel arity t
-        |> Maybe.andThen (\( params, ret ) -> Dict.get (forwarderKey kernel params ret) ctx.forwarders)
+stampOfSpec : Mono.SpecId -> Int -> (List Mono.MonoType -> Mono.CallbackStamp) -> StampCtx -> Reads.Read Mono.CallbackStamp
+stampOfSpec specId arity stampOf ctx =
+    case Reads.ofSpec specId ctx.tables.signatures of
+        Reads.Known ( params, _ ) ->
+            if List.length params == arity then
+                Reads.Known (stampOf params)
+
+            else
+                Reads.Absent
+
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss
 
 
-{-| Returns the stamp of a callback from the lambda set of its type, or `Nothing`
-when that is not an `LSet` of one member or the member's code is not proven.
+{-| Returns the stamp that `stampOf` makes from the forwarder of a kernel function, if it can have one (`forwarderOf`).
+-}
+stampOfForwarder : ( Name, Name, Name ) -> Int -> Mono.MonoType -> (Forwarder -> Mono.CallbackStamp) -> StampCtx -> ( Reads.Read Mono.CallbackStamp, StampCtx )
+stampOfForwarder kernel arity tipe stampOf ctx =
+    case forwarderOf kernel arity tipe ctx of
+        ( Just forwarder, ctx1 ) ->
+            ( Reads.Known (stampOf forwarder), ctx1 )
+
+        ( Nothing, ctx1 ) ->
+            ( Reads.Absent, ctx1 )
+
+
+{-| Returns the verdict on a callback from the lambda set of its type.
 
 It decides as `stampCall` does for a call with `appArity` arguments, with two
 differences. The rules against `Char` captures and `Char` arguments of a partial
 application do not apply. And a template calls the callback's code with all of
-its parameters, so an instance that is partially applied, or that takes only
-the first stage of the arguments, gives `Nothing`, as does a specialization that
+its parameters, so there is no stamp for an instance that is partially applied, or that takes only
+the first stage of the arguments, nor for a specialization that
 takes another number of parameters.
 
+For a member with instances the outcome without a stamp is `lambda:<decline>` with the reason
+`resolveRepresentative` gives, or `lambda:pap` or `lambda:staged` for an
+instance the callback's arguments do not exactly fill. For another member
+it is `noSpec`, `ambiguous`, `spec:arity` or `pap:arity` for a specialization
+that takes another number of parameters, or the `reasonKey` of the reason
+`postSettleTarget` gives. A lambda set of `n` members, `n` not one, gives
+`multi:<n>`, another annotation `open`, and a type that is not a function
+`notFunction`.
+
 -}
-callbackStampByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
-callbackStampByType index ctx callback appArity =
+verdictByType : Mono.MonoExpr -> Int -> StampCtx -> ( CallbackVerdict, StampCtx )
+verdictByType callback appArity ctx =
+    let
+        without : String -> ( CallbackVerdict, StampCtx )
+        without outcome =
+            ( { stamp = Nothing, outcome = outcome }, ctx )
+
+        lambda : Instances.Instance -> ( CallbackVerdict, StampCtx )
+        lambda inst =
+            ( { stamp = Just (Mono.CallbackLambda inst.lambdaId inst.topLevelSpec inst.captureTypes), outcome = "lambda" }, ctx )
+
+        -- The type can match while the node takes only the first stage's
+        -- arguments and returns a function for the rest.
+        ofSpec : String -> Mono.SpecId -> Int -> Mono.CallbackStamp -> ( CallbackVerdict, StampCtx )
+        ofSpec outcome specId arity stamp =
+            case stampOfSpec specId arity (\_ -> stamp) ctx of
+                Reads.Known _ ->
+                    ( { stamp = Just stamp, outcome = outcome }, ctx )
+
+                Reads.Absent ->
+                    without (outcome ++ ":arity")
+
+                Reads.NotLoaded miss ->
+                    verdictNotLoaded miss ctx
+    in
     case Mono.typeOf callback of
         (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
-            case Dict.get m index of
-                Just memberInfo ->
-                    let
-                        lambda inst =
-                            Just (Mono.CallbackLambda inst.lambdaId inst.topLevelSpec inst.captureTypes)
-                    in
+            case Reads.ofMember m ctx.tables.members of
+                Reads.Known memberInfo ->
                     case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity (allowCharCaptures memberInfo) of
                         Stamp inst ->
                             lambda inst
@@ -2276,151 +1616,62 @@ callbackStampByType index ctx callback appArity =
                         StampFlat inst ->
                             lambda inst
 
-                        _ ->
-                            Nothing
+                        StampPap _ _ ->
+                            without "lambda:pap"
 
-                Nothing ->
+                        StampStaged _ ->
+                            without "lambda:staged"
+
+                        Decline why _ ->
+                            without ("lambda:" ++ why)
+
+                Reads.Absent ->
                     case postSettleTarget m callback (List.length fargs) appArity { ctx | charOk = True } of
                         PsStamp specId _ ->
-                            -- The type can match while the node takes only the first stage's
-                            -- arguments and returns a function for the rest.
-                            if specArity ctx specId == Just appArity then
-                                Just (Mono.CallbackSpec specId)
-
-                            else
-                                Nothing
+                            ofSpec "spec" specId appArity (Mono.CallbackSpec specId)
 
                         PsKernel kernel _ _ ->
-                            Maybe.map Mono.CallbackSpec (forwarderAt ctx kernel appArity calleeType)
+                            case forwarderOf kernel appArity calleeType ctx of
+                                ( Just forwarder, ctx1 ) ->
+                                    ( { stamp = Just (Mono.CallbackSpec forwarder.specId), outcome = "spec" }, ctx1 )
+
+                                ( Nothing, _ ) ->
+                                    without "spec"
 
                         PsStampPap target ->
-                            papStamp ctx target.specId target.captureTypes appArity
+                            ofSpec "pap" target.specId (List.length target.captureTypes + appArity) (Mono.CallbackPap target.specId target.captureTypes)
 
-                        _ ->
-                            Nothing
+                        PsNoSpec ->
+                            without "noSpec"
+
+                        PsAmbiguous _ ->
+                            without "ambiguous"
+
+                        PsNotCandidate why ->
+                            without (reasonKey why)
+
+                        PsNotLoaded miss ->
+                            verdictNotLoaded miss ctx
+
+                Reads.NotLoaded miss ->
+                    verdictNotLoaded miss ctx
+
+        Mono.MFunction (Mono.LSet ms) _ _ ->
+            without ("multi:" ++ String.fromInt (List.length ms))
+
+        Mono.MFunction _ _ _ ->
+            without "open"
 
         _ ->
-            Nothing
-
-
-{-| Returns the number of parameters of specialization `specId` when its node is
-callable (`specFunctionRow`).
--}
-specArity : StampCtx -> Mono.SpecId -> Maybe Int
-specArity ctx specId =
-    Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx)
-
-
-{-| Returns a `CallbackPap` of specialization `specId` with arguments of types
-`bound` already supplied, when the specialization takes exactly those and the
-`appArity` the template passes.
--}
-papStamp : StampCtx -> Mono.SpecId -> List Mono.MonoType -> Int -> Maybe Mono.CallbackStamp
-papStamp ctx specId bound appArity =
-    if specArity ctx specId == Just (List.length bound + appArity) then
-        Just (Mono.CallbackPap specId bound)
-
-    else
-        Nothing
+            without "notFunction"
 
 
 {-| Returns `memberInfo` with every group marked as having no `Char` capture, which
 lifts that rule of `resolveRepresentative` for a template callback.
 -}
-allowCharCaptures : MemberInfo -> MemberInfo
+allowCharCaptures : Instances.MemberInfo -> Instances.MemberInfo
 allowCharCaptures memberInfo =
     { memberInfo | buckets = Dict.map (\_ groups -> List.map (\g -> { g | charFree = True }) groups) memberInfo.buckets }
-
-
-{-| Returns the census name of what happens to a template callback.
-
-`direct`, `lambda`, `spec` and `pap` mean that `callbackStampFor` names its
-code: from the callback expression itself, or from its type as a closure
-instance, a specialization or a partial application of one. The other names,
-from `callbackOutcomeByType`, say why it does not.
-
--}
-callbackOutcome : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> String
-callbackOutcome index ctx callback appArity =
-    case ( directCallbackStamp ctx callback appArity, Mono.typeOf callback ) of
-        ( Just _, _ ) ->
-            "direct"
-
-        ( Nothing, calleeTy ) ->
-            callbackOutcomeByType index ctx callback calleeTy appArity
-
-
-{-| Returns the census name of what `callbackStampByType` does with a callback of
-type `calleeTy`: `lambda`, `spec` or `pap` for a stamp, and otherwise why there
-is none.
-
-For a member in the index that is `lambda:<decline>` with the reason
-`resolveRepresentative` gives, or `lambda:pap` or `lambda:staged` for an
-instance the callback's arguments do not exactly fill. For a member that is not,
-it is `noSpec`, `ambiguous`, `spec:arity` or `pap:arity` for a specialization
-that takes another number of parameters, or the `reasonKey` of the reason
-`postSettleTarget` gives. A lambda set of `n` members, `n` not one, gives
-`multi:<n>`, another annotation `open`, and a type that is not a function
-`notFunction`.
--}
-callbackOutcomeByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Mono.MonoType -> Int -> String
-callbackOutcomeByType index ctx callback calleeTy appArity =
-    case calleeTy of
-        (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
-            case Dict.get m index of
-                Just memberInfo ->
-                    case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity (allowCharCaptures memberInfo) of
-                        Stamp _ ->
-                            "lambda"
-
-                        StampFlat _ ->
-                            "lambda"
-
-                        StampPap _ _ ->
-                            "lambda:pap"
-
-                        StampStaged _ ->
-                            "lambda:staged"
-
-                        Decline why _ ->
-                            "lambda:" ++ why
-
-                Nothing ->
-                    case postSettleTarget m callback (List.length fargs) appArity { ctx | charOk = True } of
-                        PsStamp specId _ ->
-                            if Maybe.map (Tuple.first >> List.length) (specFunctionRow specId ctx) == Just appArity then
-                                "spec"
-
-                            else
-                                "spec:arity"
-
-                        PsKernel _ _ _ ->
-                            "spec"
-
-                        PsStampPap target ->
-                            if papStamp ctx target.specId target.captureTypes appArity == Nothing then
-                                "pap:arity"
-
-                            else
-                                "pap"
-
-                        PsNoSpec ->
-                            "noSpec"
-
-                        PsAmbiguous _ ->
-                            "ambiguous"
-
-                        PsNotCandidate why ->
-                            reasonKey why
-
-        Mono.MFunction (Mono.LSet ms) _ _ ->
-            "multi:" ++ String.fromInt (List.length ms)
-
-        Mono.MFunction _ _ _ ->
-            "open"
-
-        _ ->
-            "notFunction"
 
 
 {-| Returns the reason of a `PsNotCandidate` without its per-site detail: `papChar`
@@ -2437,30 +1688,6 @@ reasonKey why =
 
         [] ->
             why
-
-
-{-| Returns the name of a template kernel for the census, such as `JsArray.map`,
-`String.foldl`, `Parser.isSubChar` or `List.map2`.
--}
-templateLabel : StampCtx -> Mono.MonoExpr -> String
-templateLabel ctx func =
-    case func of
-        Mono.MonoVarKernel _ _ home n _ ->
-            home ++ "." ++ n
-
-        Mono.MonoVarGlobal _ specId _ ->
-            case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
-                Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
-                    "JsArray." ++ n
-
-                Just ( Mono.Global (ModuleName.Canonical _ home) n, _ ) ->
-                    home ++ "." ++ n
-
-                _ ->
-                    "?"
-
-        _ ->
-            "?"
 
 
 {-| Renders two lines of counts, each sorted from the largest down.
@@ -2486,128 +1713,53 @@ renderCallbackCensus stats =
 {-| Decides a call whose callee type's outermost arrow, from `fargs` to `fret`,
 is annotated with the singleton set of member `m`, as `stampCall` describes.
 -}
-stampSingletonCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Int -> List Mono.MonoType -> Mono.MonoType -> ( Mono.MonoExpr, StampCtx )
-stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
-    case Dict.get m index of
-        Just memberInfo ->
+stampSingletonCall : StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Int -> List Mono.MonoType -> Mono.MonoType -> ( Mono.MonoExpr, StampCtx )
+stampSingletonCall ctx region func args resultType callInfo m fargs fret =
+    let
+        -- The call with a stamp, and what `count` counts for it.
+        stamped : StampTarget -> (StampCtx -> StampCtx) -> ( Mono.MonoExpr, StampCtx )
+        stamped target count =
+            let
+                ( stampedInfo, ctx1 ) =
+                    stampInfo m target callInfo ctx
+            in
+            ( Mono.MonoCall region func args resultType stampedInfo, count ctx1 )
+    in
+    case Reads.ofMember m ctx.tables.members of
+        Reads.Known memberInfo ->
             case resolveRepresentative (Mono.typeOf func) fargs fret (List.length args) memberInfo of
                 Stamp inst ->
-                    let
-                        ( kindId, ctx1 ) =
-                            kindIdFor m ctx
-
-                        stamped =
-                            { callInfo
-                                | closureKind = Just (Mono.Known (Mono.ClosureKindId kindId))
-                                , captureAbi =
-                                    Just
-                                        { captureTypes = inst.captureTypes
-                                        , paramTypes = inst.paramTypes
-                                        , returnType = inst.returnType
-                                        }
-                                , fastEvaluator = Just inst.lambdaId
-                                , fastEvaluatorSpec = inst.topLevelSpec
-                            }
-
-                        stats1 =
-                            ctx1.stats
-                    in
-                    ( Mono.MonoCall region func args resultType stamped
-                    , bumpHost "stamped"
-                        { ctx1
-                            | stats =
-                                { stats1
-                                    | dispatchUpgraded = stats1.dispatchUpgraded + 1
-                                }
-                        }
-                    )
+                    stamped (targetOf inst) (\c -> bumpHost "stamped" (countStats (\st -> { st | dispatchUpgraded = st.dispatchUpgraded + 1 }) c))
 
                 StampFlat inst ->
-                    let
-                        ( kindIdF, ctxF ) =
-                            kindIdFor m ctx
-
-                        statsF =
-                            ctxF.stats
-
-                        iqF =
-                            statsF.instQual
-                    in
-                    ( Mono.MonoCall region
-                        func
-                        args
-                        resultType
-                        { callInfo
-                            | closureKind = Just (Mono.Known (Mono.ClosureKindId kindIdF))
-                            , captureAbi =
-                                Just
-                                    { captureTypes = inst.captureTypes
-                                    , paramTypes = inst.paramTypes
-                                    , returnType = inst.returnType
-                                    }
-                            , fastEvaluator = Just inst.lambdaId
-                            , fastEvaluatorSpec = inst.topLevelSpec
-                        }
-                    , bumpHost "stampedFlat"
-                        { ctxF
-                            | stats =
-                                { statsF
-                                    | dispatchUpgraded = statsF.dispatchUpgraded + 1
-                                    , instQual = { iqF | flatStamped = iqF.flatStamped + 1 }
-                                }
-                        }
-                    )
+                    stamped (targetOf inst)
+                        (\c ->
+                            bumpHost "stampedFlat"
+                                (countStats
+                                    (\st ->
+                                        let
+                                            iq =
+                                                st.instQual
+                                        in
+                                        { st | dispatchUpgraded = st.dispatchUpgraded + 1, instQual = { iq | flatStamped = iq.flatStamped + 1 } }
+                                    )
+                                    c
+                                )
+                        )
 
                 StampPap inst k ->
-                    let
-                        ( kindId, ctx1 ) =
-                            kindIdFor m ctx
-
-                        stamped =
-                            { callInfo
-                                | closureKind = Just (Mono.Known (Mono.ClosureKindId kindId))
-                                , captureAbi =
-                                    Just
-                                        { captureTypes = inst.captureTypes ++ List.take k inst.paramTypes
-                                        , paramTypes = List.drop k inst.paramTypes
-                                        , returnType = inst.returnType
-                                        }
-                                , fastEvaluator = Just inst.lambdaId
-                                , fastEvaluatorSpec = inst.topLevelSpec
-                                , fastPapPrefix = Just k
-                            }
-
-                        stats1 =
-                            ctx1.stats
-                    in
-                    ( Mono.MonoCall region func args resultType stamped
-                    , { ctx1 | stats = { stats1 | stampedPapPrefix = stats1.stampedPapPrefix + 1 } }
-                    )
+                    stamped
+                        { captureTypes = inst.captureTypes ++ List.take k inst.paramTypes
+                        , paramTypes = List.drop k inst.paramTypes
+                        , returnType = inst.returnType
+                        , lambdaId = inst.lambdaId
+                        , specId = inst.topLevelSpec
+                        , prefix = Just k
+                        }
+                        (countStats (\st -> { st | stampedPapPrefix = st.stampedPapPrefix + 1 }))
 
                 StampStaged inst ->
-                    let
-                        ( kindId, ctx1 ) =
-                            kindIdFor m ctx
-
-                        stamped =
-                            { callInfo
-                                | closureKind = Just (Mono.Known (Mono.ClosureKindId kindId))
-                                , captureAbi =
-                                    Just
-                                        { captureTypes = inst.captureTypes
-                                        , paramTypes = inst.paramTypes
-                                        , returnType = inst.returnType
-                                        }
-                                , fastEvaluator = Just inst.lambdaId
-                                , fastEvaluatorSpec = inst.topLevelSpec
-                            }
-
-                        stats1 =
-                            ctx1.stats
-                    in
-                    ( Mono.MonoCall region func args resultType stamped
-                    , { ctx1 | stats = { stats1 | stampedStaged = stats1.stampedStaged + 1 } }
-                    )
+                    stamped (targetOf inst) (countStats (\st -> { st | stampedStaged = st.stampedStaged + 1 }))
 
                 Decline reason bump ->
                     let
@@ -2620,12 +1772,12 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                     ( Mono.MonoCall region func args resultType callInfo
                     , noteSite m
                         reason
-                        (if ctxB.report then
+                        (if ctxB.settings.report then
                             { ctxB
                                 | stats =
                                     { statsB
                                         | declineByMember = bumpDict m statsB.declineByMember
-                                        , memberReps = Dict.insert m (memberRepsOf memberInfo) statsB.memberReps
+                                        , memberReps = Dict.insert m (Instances.repsOf memberInfo) statsB.memberReps
                                     }
                             }
 
@@ -2634,7 +1786,7 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                         )
                     )
 
-        Nothing ->
+        Reads.Absent ->
             case postSettleTarget m func (List.length fargs) (List.length args) ctx of
                 PsStamp specId isCtor ->
                     let
@@ -2717,31 +1869,15 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                 PsStampPap target ->
                     -- The callee expression is kept as it is: the
                     -- bound arguments are read back out of it.
-                    let
-                        ( kindId, ctx1 ) =
-                            kindIdFor m ctx
-
-                        stamped =
-                            { callInfo
-                                | closureKind = Just (Mono.Known (Mono.ClosureKindId kindId))
-                                , captureAbi =
-                                    Just
-                                        { captureTypes = target.captureTypes
-                                        , paramTypes = target.paramTypes
-                                        , returnType = target.returnType
-                                        }
-                                , fastEvaluator = Just target.sentinel
-                                , fastEvaluatorSpec = Just target.specId
-                                , fastPapPrefix = Just target.k
-                            }
-
-                        stats1 =
-                            ctx1.stats
-                    in
-                    ( Mono.MonoCall region func args resultType stamped
-                    , bumpHost "stampedPapGlobal"
-                        { ctx1 | stats = { stats1 | stampedPapGlobal = stats1.stampedPapGlobal + 1 } }
-                    )
+                    stamped
+                        { captureTypes = target.captureTypes
+                        , paramTypes = target.paramTypes
+                        , returnType = target.returnType
+                        , lambdaId = target.sentinel
+                        , specId = Just target.specId
+                        , prefix = Just target.k
+                        }
+                        (\c -> bumpHost "stampedPapGlobal" (countStats (\st -> { st | stampedPapGlobal = st.stampedPapGlobal + 1 }) c))
 
                 PsNotCandidate why ->
                     let
@@ -2760,6 +1896,75 @@ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
                         )
                     )
 
+                PsNotLoaded miss ->
+                    ( Mono.MonoCall region func args resultType callInfo, noteMiss miss ctx )
+
+        Reads.NotLoaded miss ->
+            ( Mono.MonoCall region func args resultType callInfo, noteMiss miss ctx )
+
+
+{-| What a stamp names: the types of the captures, parameters and result, the lambda, the specialization that it is emitted as, if it
+is one, and, for a partial application, the number of arguments it holds.
+-}
+type alias StampTarget =
+    { captureTypes : List Mono.MonoType
+    , paramTypes : List Mono.MonoType
+    , returnType : Mono.MonoType
+    , lambdaId : Mono.LambdaId
+    , specId : Maybe Mono.SpecId
+    , prefix : Maybe Int
+    }
+
+
+{-| Returns the target of a stamp that names an instance with all its parameters.
+-}
+targetOf : Instances.Instance -> StampTarget
+targetOf inst =
+    { captureTypes = inst.captureTypes
+    , paramTypes = inst.paramTypes
+    , returnType = inst.returnType
+    , lambdaId = inst.lambdaId
+    , specId = inst.topLevelSpec
+    , prefix = Nothing
+    }
+
+
+{-| Returns the call's `CallInfo` with a stamp for member `m`, as `Compiler.IR.Mono` describes its fields.
+-}
+stampInfo : Int -> StampTarget -> Mono.CallInfo -> StampCtx -> ( Mono.CallInfo, StampCtx )
+stampInfo m target callInfo ctx =
+    case kindIdFor m ctx of
+        ( Just kindId, ctx1 ) ->
+            ( { callInfo
+                | closureKind = Just (Mono.Known (Mono.ClosureKindId kindId))
+                , captureAbi =
+                    Just
+                        { captureTypes = target.captureTypes
+                        , paramTypes = target.paramTypes
+                        , returnType = target.returnType
+                        }
+                , fastEvaluator = Just target.lambdaId
+                , fastEvaluatorSpec = target.specId
+                , fastPapPrefix =
+                    if target.prefix == Nothing then
+                        callInfo.fastPapPrefix
+
+                    else
+                        target.prefix
+              }
+            , ctx1
+            )
+
+        ( Nothing, ctx1 ) ->
+            ( callInfo, ctx1 )
+
+
+{-| Changes the statistics.
+-}
+countStats : (AbiCloningStats -> AbiCloningStats) -> StampCtx -> StampCtx
+countStats count ctx =
+    { ctx | stats = count ctx.stats }
+
 
 {-| Leaves a call as it was whose callee type's head annotation, `anno`, is anything
 but a singleton set, and counts it: under `report` for an `LSet`, an `LTop` or
@@ -2767,41 +1972,45 @@ an `LVar`, and always for an `LPartial`. On census an `LSet` is also counted in
 `byHost` and `multiSites`. A callee type that is not a function has the head
 annotation `Mono.topLegacy`.
 -}
-stampUnresolvedCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.LambdaSetAnno -> ( Mono.MonoExpr, StampCtx )
-stampUnresolvedCall index ctx region func args resultType callInfo anno =
+stampUnresolvedCall : StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.LambdaSetAnno -> ( Mono.MonoExpr, StampCtx )
+stampUnresolvedCall ctx region func args resultType callInfo anno =
     case anno of
         Mono.LSet ms ->
             -- Any set but a singleton, including an empty one.
             let
-                stats0 =
-                    ctx.stats
+                -- The representatives of each member that has instances.
+                countMember : Int -> StampCtx -> StampCtx
+                countMember member acc =
+                    let
+                        stats =
+                            acc.stats
 
-                statsMembers =
-                    if not ctx.report then
-                        stats0
+                        counted : AbiCloningStats
+                        counted =
+                            { stats | multiSetMembers = bumpDict member stats.multiSetMembers }
+                    in
+                    case Reads.ofMember member acc.tables.members of
+                        Reads.Known mi ->
+                            { acc | stats = { counted | memberReps = Dict.insert member (Instances.repsOf mi) counted.memberReps } }
 
-                    else
-                        List.foldl
-                            (\mid acc ->
-                                { acc
-                                    | multiSetMembers = bumpDict mid acc.multiSetMembers
-                                    , memberReps =
-                                        case Dict.get mid index of
-                                            Just mi ->
-                                                Dict.insert mid (memberRepsOf mi) acc.memberReps
+                        Reads.Absent ->
+                            { acc | stats = counted }
 
-                                            Nothing ->
-                                                acc.memberReps
-                                }
-                            )
-                            { stats0 | multiSetSiteHist = bumpDict (List.length ms) stats0.multiSetSiteHist }
+                        Reads.NotLoaded miss ->
+                            noteMiss miss { acc | stats = counted }
+
+                ctx1 : StampCtx
+                ctx1 =
+                    if ctx.settings.report then
+                        List.foldl countMember
+                            (countStats (\st -> { st | multiSetSiteHist = bumpDict (List.length ms) st.multiSetSiteHist }) ctx)
                             ms
 
-                statsSites =
-                    noteMultiSite ctx.memberKinds ctx.census ms statsMembers
+                    else
+                        ctx
             in
             ( Mono.MonoCall region func args resultType callInfo
-            , bumpHost ("multi" ++ String.fromInt (List.length ms)) { ctx | stats = statsSites }
+            , bumpHost ("multi" ++ String.fromInt (List.length ms)) (noteMultiSite ms ctx1)
             )
 
         Mono.LTop _ ->
@@ -2810,7 +2019,7 @@ stampUnresolvedCall index ctx region func args resultType callInfo anno =
                     ctx.stats
             in
             ( Mono.MonoCall region func args resultType callInfo
-            , if ctx.report then
+            , if ctx.settings.report then
                 { ctx | stats = { stats0 | topSiteShapes = bumpDictStr (calleeShape func) stats0.topSiteShapes } }
 
               else
@@ -2837,7 +2046,7 @@ stampUnresolvedCall index ctx region func args resultType callInfo anno =
                     ctx.stats
             in
             ( Mono.MonoCall region func args resultType callInfo
-            , if ctx.report then
+            , if ctx.settings.report then
                 { ctx | stats = { stats0 | varSiteShapes = bumpDictStr (calleeShape func) stats0.varSiteShapes } }
 
               else
@@ -2852,7 +2061,7 @@ the argument count and with `miss` in place of `exact` when it does not.
 -}
 bumpShape : Mono.MonoType -> List Mono.MonoType -> Int -> String -> StampCtx -> StampCtx
 bumpShape calleeType fargs argCount reason ctx =
-    if not ctx.census || argCount <= List.length fargs then
+    if not ctx.settings.census || argCount <= List.length fargs then
         ctx
 
     else
@@ -2895,7 +2104,7 @@ bumpAbsentL why m func argCount ctx0 =
         ctx =
             noteSite m ("ni:" ++ why) ctx0
     in
-    if not ctx.census || why /= "g1absentl" then
+    if not ctx.settings.census || why /= "g1absentl" then
         ctx
 
     else
@@ -2909,8 +2118,8 @@ bumpAbsentL why m func argCount ctx0 =
             shape =
                 calleeShape func
 
-            key =
-                Maybe.withDefault "?" (Dict.get m ctx.memberKinds)
+            ( key, ctx1 ) =
+                memberText m ctx
 
             ( keyShape, raw ) =
                 case String.split "|" key of
@@ -2939,17 +2148,14 @@ bumpAbsentL why m func argCount ctx0 =
                     _ ->
                         ( key, Nothing )
 
-            sourceRow =
+            ( sourceRow, ctx2 ) =
                 case raw of
                     Nothing ->
-                        "noRaw"
+                        ( "noRaw", ctx1 )
 
                     Just r ->
-                        case Dict.get r ctx.srcIndex of
-                            Nothing ->
-                                "closures=0"
-
-                            Just members ->
+                        case Reads.ofMember r ctx1.tables.closuresOf of
+                            Reads.Known members ->
                                 let
                                     eq =
                                         List.length (List.filter (\x -> x == Just m) members)
@@ -2957,7 +2163,7 @@ bumpAbsentL why m func argCount ctx0 =
                                     none =
                                         List.length (List.filter (\x -> x == Nothing) members)
                                 in
-                                "closures="
+                                ( "closures="
                                     ++ String.fromInt (List.length members)
                                     ++ "|sameMember="
                                     ++ String.fromInt eq
@@ -2965,6 +2171,14 @@ bumpAbsentL why m func argCount ctx0 =
                                     ++ String.fromInt (List.length members - eq - none)
                                     ++ "|noMember="
                                     ++ String.fromInt none
+                                , ctx1
+                                )
+
+                            Reads.Absent ->
+                                ( "closures=0", ctx1 )
+
+                            Reads.NotLoaded miss ->
+                                ( "", noteMiss miss ctx1 )
 
             d1 =
                 bumpDictStr ("M|" ++ String.fromInt m) iq.absentL
@@ -2981,7 +2195,7 @@ bumpAbsentL why m func argCount ctx0 =
             d5 =
                 bumpDictStr ("R|" ++ sourceRow) d4
         in
-        { ctx | stats = { st | instQual = { iq | absentL = d5 } } }
+        { ctx2 | stats = { st | instQual = { iq | absentL = d5 } } }
 
 
 {-| Records, on census, one `T|<host>|<specId>|<member>|<outcome>` row in the
@@ -2989,7 +2203,7 @@ bumpAbsentL why m func argCount ctx0 =
 -}
 noteSite : Int -> String -> StampCtx -> StampCtx
 noteSite m outcome ctx =
-    if not ctx.census then
+    if not ctx.settings.census then
         ctx
 
     else
@@ -3014,86 +2228,12 @@ noteSite m outcome ctx =
         }
 
 
-{-| Returns one `I|<member>|<representative uids>|n=<instances>` row per indexed
-member, with `|blocked` added for a blocked member.
--}
-indexSummary : Dict Int MemberInfo -> Dict String Int
-indexSummary index =
-    Dict.foldl
-        (\m mi acc ->
-            let
-                uids =
-                    memberRepsOf mi
-                        |> List.map (\(Mono.AnonymousLambda _ uid) -> String.fromInt uid)
-                        |> String.join ","
-
-                n =
-                    Dict.foldl (\_ groups a -> List.foldl (\g b -> b + g.count) a groups) 0 mi.buckets
-            in
-            Dict.insert
-                ("I|"
-                    ++ String.fromInt m
-                    ++ "|"
-                    ++ uids
-                    ++ "|n="
-                    ++ String.fromInt n
-                    ++ (if mi.blocked then
-                            "|blocked"
-
-                        else
-                            ""
-                       )
-                )
-                1
-                acc
-        )
-        Dict.empty
-        index
-
-
-{-| Returns, for every closure in the graph that has a source lambda, its
-`lssMember`, filed under that source lambda's id, whether or not the closure is
-indexed.
--}
-collectSrcIndex : Array.Array (Maybe Mono.MonoNode) -> Dict Int (List (Maybe Int))
-collectSrcIndex nodes =
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just node ->
-                    List.foldl (\e a -> MonoTraverse.foldExprAccFirst noteSrc a e) acc (nodeExprs node)
-
-                Nothing ->
-                    acc
-        )
-        Dict.empty
-        nodes
-
-
-{-| Files one closure's `lssMember` under its source lambda's id, and ignores any
-other expression.
--}
-noteSrc : Dict Int (List (Maybe Int)) -> Mono.MonoExpr -> Dict Int (List (Maybe Int))
-noteSrc acc expr =
-    case expr of
-        Mono.MonoClosure info _ _ ->
-            case info.srcLambda of
-                Just src ->
-                    Dict.update (Id.toComparable src) (\v -> Just (info.lssMember :: Maybe.withDefault [] v)) acc
-
-                Nothing ->
-                    acc
-
-        _ ->
-            acc
-
-
 {-| Records, on census, a site that `postSettleTarget` turned away as `<host>|<why>`
 in the `niGuard` tally, where `why` is the reason it gave.
 -}
 bumpNiGuard : String -> StampCtx -> StampCtx
 bumpNiGuard why ctx =
-    if not ctx.census then
+    if not ctx.settings.census then
         ctx
 
     else
@@ -3112,7 +2252,7 @@ tally.
 -}
 bumpHost : String -> StampCtx -> StampCtx
 bumpHost outcome ctx =
-    if not ctx.census then
+    if not ctx.settings.census then
         ctx
 
     else
@@ -3145,76 +2285,89 @@ bumpDictStr k d =
 members, their distinct kind letters, and how many distinct code objects they
 name followed by those names (`memberIdentityOf`).
 
-When `memberKinds` is empty a single `DISARMED` row is counted instead, because
-without the interned keys every member would look like a distinct code object.
+Without the interned keys (`report`) a single `DISARMED` row is counted instead; because
+every member would look like a distinct code object.
 
 -}
-noteMultiSite : Dict Int String -> Bool -> List Int -> AbiCloningStats -> AbiCloningStats
-noteMultiSite memberKinds censusOn ms stats =
-    if not censusOn then
-        stats
+noteMultiSite : List Int -> StampCtx -> StampCtx
+noteMultiSite ms ctx =
+    let
+        count : String -> StampCtx -> StampCtx
+        count key =
+            countStats
+                (\st ->
+                    let
+                        iq =
+                            st.instQual
+                    in
+                    { st | instQual = { iq | multiSites = bumpDictStr key iq.multiSites } }
+                )
+    in
+    if not ctx.settings.census then
+        ctx
 
-    else if Dict.isEmpty memberKinds then
-        let
-            iq =
-                stats.instQual
-        in
-        { stats | instQual = { iq | multiSites = bumpDictStr "DISARMED|set ECO_REPORT_LSS=1 too" iq.multiSites } }
+    else if not ctx.settings.report then
+        count "DISARMED|set ECO_REPORT_LSS=1 too" ctx
 
     else
         let
+            ( texts, ctx1 ) =
+                List.foldl (\m ( acc, c ) -> Tuple.mapFirst (\text -> ( m, text ) :: acc) (memberText m c)) ( [], ctx ) ms
+
             idents =
-                distinctSorted (List.map (memberIdentityOf memberKinds) ms)
+                distinctSorted (List.map memberIdentityOf texts)
 
             kinds =
-                String.concat (distinctSorted (List.map (memberKindOf memberKinds) ms))
-
-            key =
-                String.fromInt (List.length ms)
-                    ++ "|"
-                    ++ kinds
-                    ++ "|"
-                    ++ String.fromInt (List.length idents)
-                    ++ "id|"
-                    ++ String.join "," idents
-
-            iq =
-                stats.instQual
+                String.concat (distinctSorted (List.map (Tuple.second >> String.left 1) texts))
         in
-        { stats | instQual = { iq | multiSites = bumpDictStr key iq.multiSites } }
+        count
+            (String.fromInt (List.length ms)
+                ++ "|"
+                ++ kinds
+                ++ "|"
+                ++ String.fromInt (List.length idents)
+                ++ "id|"
+                ++ String.join "," idents
+            )
+            ctx1
 
 
-{-| Returns the kind letter that begins a member's interned key, or `"?"` when the
-key is not known.
+{-| Returns a member's interned key, or `"?"` when it has none, or `report` is off.
 -}
-memberKindOf : Dict Int String -> Int -> String
-memberKindOf memberKinds mid =
-    case Dict.get mid memberKinds of
-        Just k ->
-            String.left 1 k
+memberText : Int -> StampCtx -> ( String, StampCtx )
+memberText member ctx =
+    if ctx.settings.report then
+        case Reads.ofMember member ctx.tables.texts of
+            Reads.Known text ->
+                ( text, ctx )
 
-        Nothing ->
-            "?"
+            Reads.Absent ->
+                ( "?", ctx )
+
+            Reads.NotLoaded miss ->
+                ( "?", noteMiss miss ctx )
+
+    else
+        ( "?", ctx )
 
 
 {-| Returns the second `|`-separated field of a member's interned key, which names
 the code object, so that `g|G|...` and `p|G|...` both give `G`. A key with one
-field is returned whole, and a member with no key gives `"?"` followed by its
-id.
+field is returned whole, and a member with no key, whose text is `"?"`, gives that followed by its
+number.
 -}
-memberIdentityOf : Dict Int String -> Int -> String
-memberIdentityOf memberKinds mid =
-    case Dict.get mid memberKinds of
-        Just k ->
-            case String.split "|" k of
-                _ :: ident :: _ ->
-                    ident
+memberIdentityOf : ( Int, String ) -> String
+memberIdentityOf ( member, text ) =
+    if text == "?" then
+        "?" ++ String.fromInt member
 
-                _ ->
-                    k
+    else
+        case String.split "|" text of
+            _ :: ident :: _ ->
+                ident
 
-        Nothing ->
-            "?" ++ String.fromInt mid
+            _ ->
+                text
 
 
 {-| Returns the distinct strings of `xs` in ascending order.
@@ -3222,16 +2375,6 @@ memberIdentityOf memberKinds mid =
 distinctSorted : List String -> List String
 distinctSorted xs =
     Dict.keys (List.foldl (\x d -> Dict.insert x () d) Dict.empty xs)
-
-
-{-| Returns the representative lambda id of each of a member's layout groups.
--}
-memberRepsOf : MemberInfo -> List Mono.LambdaId
-memberRepsOf mi =
-    Dict.foldl
-        (\_ groups acc -> List.foldl (\g a -> g.rep.lambdaId :: a) acc groups)
-        []
-        mi.buckets
 
 
 {-| Returns a short name for the form of a callee expression, used in census keys:
@@ -3295,10 +2438,10 @@ counts the decline.
 
 -}
 type Resolution
-    = Stamp Instance
-    | StampPap Instance Int
-    | StampStaged Instance
-    | StampFlat Instance
+    = Stamp Instances.Instance
+    | StampPap Instances.Instance Int
+    | StampStaged Instances.Instance
+    | StampFlat Instances.Instance
     | Decline String (StampCtx -> StampCtx)
 
 
@@ -3318,7 +2461,7 @@ types agree and its fingerprints agree, and each failure is a decline of its
 own, checked in that order.
 
 -}
-resolveRepresentative : Mono.MonoType -> List Mono.MonoType -> Mono.MonoType -> Int -> MemberInfo -> Resolution
+resolveRepresentative : Mono.MonoType -> List Mono.MonoType -> Mono.MonoType -> Int -> Instances.MemberInfo -> Resolution
 resolveRepresentative calleeType fargs fret argCount memberInfo =
     if memberInfo.blocked then
         Decline "blocked" bumpBlocked
@@ -3348,7 +2491,7 @@ resolveRepresentative calleeType fargs fret argCount memberInfo =
                 resolution
 
             Nothing ->
-                if Dict.member (siteFingerprint fargs fret) memberInfo.buckets then
+                if Dict.member (Instances.siteFingerprint fargs fret) memberInfo.buckets then
                     resolvePapSuffix fargs fret argCount memberInfo bumpShapeLayout
 
                 else
@@ -3358,14 +2501,14 @@ resolveRepresentative calleeType fargs fret argCount memberInfo =
 {-| Returns the verdict for the first group in `groups` whose representative has
 exactly the site's parameter and return layout, or `Nothing` when none has.
 -}
-resolveInGroups : List Mono.MonoType -> Mono.MonoType -> Int -> List LayoutGroup -> Maybe Resolution
+resolveInGroups : List Mono.MonoType -> Mono.MonoType -> Int -> List Instances.LayoutGroup -> Maybe Resolution
 resolveInGroups fargs fret argCount groups =
     case groups of
         [] ->
             Nothing
 
         g :: rest ->
-            if g.paramCount == argCount && eqLayoutLists g.rep.paramTypes fargs && Mono.eqLayout g.rep.returnType fret then
+            if g.paramCount == argCount && Instances.eqLayoutLists g.rep.paramTypes fargs && Mono.eqLayout g.rep.returnType fret then
                 Just
                     (if not g.charFree then
                         Decline "char" bumpShapeChar
@@ -3388,9 +2531,9 @@ resolveInGroups fargs fret argCount groups =
 first stage, from a group matching that first stage, `fargs` to `fret`. It
 declines as `arityOver` when no group matches.
 -}
-resolveStagedFirstStage : List Mono.MonoType -> Mono.MonoType -> MemberInfo -> Resolution
+resolveStagedFirstStage : List Mono.MonoType -> Mono.MonoType -> Instances.MemberInfo -> Resolution
 resolveStagedFirstStage fargs fret memberInfo =
-    case Dict.get (siteFingerprint fargs fret) memberInfo.buckets of
+    case Dict.get (Instances.siteFingerprint fargs fret) memberInfo.buckets of
         Nothing ->
             Decline "arityOver" bumpShapeArityOver
 
@@ -3401,14 +2544,14 @@ resolveStagedFirstStage fargs fret memberInfo =
 {-| Returns the verdict for the first group in `groups` matching `fargs` and
 `fret`, with the same checks as `resolveInGroups`, or an `arityOver` decline.
 -}
-stagedScan : List Mono.MonoType -> Mono.MonoType -> List LayoutGroup -> Resolution
+stagedScan : List Mono.MonoType -> Mono.MonoType -> List Instances.LayoutGroup -> Resolution
 stagedScan fargs fret groups =
     case groups of
         [] ->
             Decline "arityOver" bumpShapeArityOver
 
         g :: rest ->
-            if g.paramCount == List.length fargs && eqLayoutLists g.rep.paramTypes fargs && Mono.eqLayout g.rep.returnType fret then
+            if g.paramCount == List.length fargs && Instances.eqLayoutLists g.rep.paramTypes fargs && Mono.eqLayout g.rep.returnType fret then
                 if not g.charFree then
                     Decline "char" bumpShapeChar
 
@@ -3475,14 +2618,14 @@ Unlike the exact path it never looks for a partial application: its stamp says
 the call supplies every parameter the instance takes.
 
 -}
-flattenedResolution : Int -> Mono.MonoType -> MemberInfo -> Maybe Resolution
+flattenedResolution : Int -> Mono.MonoType -> Instances.MemberInfo -> Maybe Resolution
 flattenedResolution argCount calleeType memberInfo =
     case peelStages argCount calleeType of
         Nothing ->
             Nothing
 
         Just ( flatArgs, flatRet ) ->
-            case Dict.get (siteFingerprint flatArgs flatRet) memberInfo.buckets of
+            case Dict.get (Instances.siteFingerprint flatArgs flatRet) memberInfo.buckets of
                 Nothing ->
                     Nothing
 
@@ -3494,14 +2637,14 @@ flattenedResolution argCount calleeType memberInfo =
 parameters and return, with the same checks as `resolveInGroups`, or `Nothing`
 when no group matches.
 -}
-flattenedScan : Int -> List Mono.MonoType -> Mono.MonoType -> List LayoutGroup -> Maybe Resolution
+flattenedScan : Int -> List Mono.MonoType -> Mono.MonoType -> List Instances.LayoutGroup -> Maybe Resolution
 flattenedScan argCount flatArgs flatRet groups =
     case groups of
         [] ->
             Nothing
 
         g :: rest ->
-            if g.paramCount == argCount && eqLayoutLists g.rep.paramTypes flatArgs && Mono.eqLayout g.rep.returnType flatRet then
+            if g.paramCount == argCount && Instances.eqLayoutLists g.rep.paramTypes flatArgs && Mono.eqLayout g.rep.returnType flatRet then
                 Just
                     (if not g.charFree then
                         Decline "char" bumpShapeChar
@@ -3526,95 +2669,122 @@ after its first `k` match `fargs` and its return matches `fret`. All of the
 member's groups are searched, in bucket-key order. `noMatch` counts the decline
 when none matches.
 -}
-resolvePapSuffix : List Mono.MonoType -> Mono.MonoType -> Int -> MemberInfo -> (StampCtx -> StampCtx) -> Resolution
+resolvePapSuffix : List Mono.MonoType -> Mono.MonoType -> Int -> Instances.MemberInfo -> (StampCtx -> StampCtx) -> Resolution
 resolvePapSuffix fargs fret argCount memberInfo noMatch =
     papScan fargs fret argCount (List.concat (Dict.values memberInfo.buckets)) noMatch
 
 
-{-| Returns the verdict for the first group in `groups` with a matching partial
-application. Besides the checks `resolveInGroups` makes, none of the first `k`
+{-| Returns the verdict for the group in `groups` with a matching partial
+application. Groups that differ in their first parameters can match alike, and nothing
+at the call says which of them it is, so where more than one matches none is taken.
+
+Besides the checks `resolveInGroups` makes, none of the first `k`
 parameter types may be `Char`, since a stamp lists them among the capture
 types.
+
 -}
-papScan : List Mono.MonoType -> Mono.MonoType -> Int -> List LayoutGroup -> (StampCtx -> StampCtx) -> Resolution
+papScan : List Mono.MonoType -> Mono.MonoType -> Int -> List Instances.LayoutGroup -> (StampCtx -> StampCtx) -> Resolution
 papScan fargs fret argCount groups noMatch =
-    case groups of
+    let
+        fits : Instances.LayoutGroup -> Bool
+        fits g =
+            (g.paramCount > argCount)
+                && Instances.eqLayoutLists (List.drop (g.paramCount - argCount) g.rep.paramTypes) fargs
+                && Mono.eqLayout g.rep.returnType fret
+    in
+    case List.filter fits groups of
         [] ->
             Decline "bucketOrLayoutMiss" noMatch
 
-        g :: rest ->
+        [ g ] ->
             let
+                k : Int
                 k =
                     g.paramCount - argCount
             in
-            if k >= 1 && eqLayoutLists (List.drop k g.rep.paramTypes) fargs && Mono.eqLayout g.rep.returnType fret then
-                if not g.charFree || List.any ((==) Mono.MChar) (List.take k g.rep.paramTypes) then
-                    -- The first k parameters sit in capture slots.
-                    Decline "char" bumpShapeChar
+            if not g.charFree || List.any ((==) Mono.MChar) (List.take k g.rep.paramTypes) then
+                -- The first k parameters sit in capture slots.
+                Decline "char" bumpShapeChar
 
-                else if not g.unanimous then
-                    Decline "abiMismatch" bumpAbiMismatch
+            else if not g.unanimous then
+                Decline "abiMismatch" bumpAbiMismatch
 
-                else if g.fpUnanimous then
-                    StampPap g.rep k
-
-                else
-                    Decline "bodyMismatch" bumpBodyMismatch
+            else if g.fpUnanimous then
+                StampPap g.rep k
 
             else
-                papScan fargs fret argCount rest noMatch
+                Decline "bodyMismatch" bumpBodyMismatch
+
+        _ ->
+            Decline "papAmbiguous" noMatch
 
 
 {-| Returns the `ClosureKindId` number of member `m`, and records a `stamp` row for
-the site on census.
+the site on census. There is none when it is not loaded, and then it is noted.
 
-The number is `m`'s entry in `kindIds`. When there is none and the graph gave no
-numbers at all, it is the next unused one, which is then kept for `m`.
+The number is `m`'s entry in `kinds`. When the program gave no
+numbers at all (`stableKinds`), it is the next unused one, which is then kept for `m`.
 
-Crashes when `m` has the number of another stamped member, or when the graph
+Crashes when `m` has the number of another stamped member, or when the program
 gave numbers to some members but not to `m`. Choosing another number instead
 would make it depend on the order members are stamped in.
 
 -}
-kindIdFor : Int -> StampCtx -> ( Int, StampCtx )
+kindIdFor : Int -> StampCtx -> ( Maybe Int, StampCtx )
 kindIdFor m ctx0 =
     let
+        ctx : StampCtx
         ctx =
             noteSite m "stamp" ctx0
+
+        given : GivenKinds
+        given =
+            ctx.kinds
     in
-    case Dict.get m ctx.kindIds of
-        Just kid ->
-            case Dict.get kid ctx.kindOwners of
-                Just owner ->
-                    if owner == m then
-                        ( kid, ctx )
+    if ctx.settings.stableKinds then
+        case Reads.ofMember m ctx.tables.kinds of
+            Reads.Known kid ->
+                case Dict.get kid given.owners of
+                    Just owner ->
+                        if owner == m then
+                            ( Just kid, ctx )
 
-                    else
-                        crash
-                            ("AbiCloning.kindIdFor: members "
-                                ++ String.fromInt owner
-                                ++ " and "
-                                ++ String.fromInt m
-                                ++ " have the same closure kind "
-                                ++ String.fromInt kid
-                                ++ " (a stable member hash clash, NAME_001)"
-                            )
+                        else
+                            crash
+                                ("AbiCloning.kindIdFor: members "
+                                    ++ String.fromInt owner
+                                    ++ " and "
+                                    ++ String.fromInt m
+                                    ++ " have the same closure kind "
+                                    ++ String.fromInt kid
+                                    ++ " (a stable member hash clash, NAME_001)"
+                                )
 
-                Nothing ->
-                    ( kid, { ctx | kindOwners = Dict.insert kid m ctx.kindOwners } )
+                    Nothing ->
+                        ( Just kid, { ctx | kinds = { given | owners = Dict.insert kid m given.owners } } )
 
-        Nothing ->
-            if ctx.stableKinds then
+            Reads.Absent ->
                 crash
                     ("AbiCloning.kindIdFor: member "
                         ++ String.fromInt m
                         ++ " has no stable hash in lssMemberHashes (NAME_001)"
                     )
 
-            else
-                ( ctx.nextKind
-                , { ctx | kindIds = Dict.insert m ctx.nextKind ctx.kindIds, nextKind = ctx.nextKind + 1 }
-                )
+            Reads.NotLoaded miss ->
+                ( Nothing, noteMiss miss ctx )
+
+    else
+        case Dict.get m given.numbers of
+            Just kid ->
+                ( Just kid, ctx )
+
+            Nothing ->
+                let
+                    kid : Int
+                    kid =
+                        Dict.size given.numbers
+                in
+                ( Just kid, { ctx | kinds = { given | numbers = Dict.insert m kid given.numbers } } )
 
 
 {-| Counts one site declined because its member is blocked.
@@ -3647,6 +2817,8 @@ carries how many have the callee's layout.
 `PsStampPap` is a partial application of a global, to be stamped as
 `PapTarget` describes.
 
+`PsNotLoaded` is a site that cannot be decided, since something is not loaded.
+
 -}
 type PostSettleOutcome
     = PsStamp Mono.SpecId Bool
@@ -3655,6 +2827,7 @@ type PostSettleOutcome
     | PsAmbiguous Int
     | PsNotCandidate String
     | PsStampPap PapTarget
+    | PsNotLoaded Reads.Miss
 
 
 {-| What `papResolve` finds for a partial application of a global: the one
@@ -3692,28 +2865,47 @@ variable.
 -}
 postSettleTarget : Int -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
 postSettleTarget m func firstStage argCount ctx =
-    case Dict.get m ctx.origins of
-        Nothing ->
-            PsNotCandidate ("g1absent" ++ Maybe.withDefault "?" (Maybe.map (String.left 1) (Dict.get m ctx.memberKinds)))
+    case Reads.ofMember m ctx.tables.origins of
+        Reads.Known origin ->
+            postSettleOrigin origin func firstStage argCount ctx
 
-        Just (Mono.OriginPap home name k fixed) ->
-            case papResolve home name k fixed func firstStage argCount ctx of
-                Ok target ->
-                    PsStampPap target
+        Reads.Absent ->
+            if ctx.settings.report then
+                case Reads.ofMember m ctx.tables.texts of
+                    Reads.Known text ->
+                        PsNotCandidate ("g1absent" ++ String.left 1 text)
 
-                Err key ->
-                    PsNotCandidate key
+                    Reads.Absent ->
+                        PsNotCandidate "g1absent?"
 
-        Just (Mono.OriginGlobal home name) ->
+                    Reads.NotLoaded miss ->
+                        PsNotLoaded miss
+
+            else
+                PsNotCandidate "g1absent?"
+
+        Reads.NotLoaded miss ->
+            PsNotLoaded miss
+
+
+{-| Decides a singleton site whose member has this origin, as `postSettleTarget` describes.
+-}
+postSettleOrigin : Mono.MemberOrigin -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
+postSettleOrigin origin func firstStage argCount ctx =
+    case origin of
+        Mono.OriginPap home name k fixed ->
+            papResolve home name k fixed func firstStage argCount ctx
+
+        Mono.OriginGlobal home name ->
             postSettleLocal (Mono.Global home name) False func firstStage argCount ctx
 
-        Just (Mono.OriginCtor home name) ->
+        Mono.OriginCtor home name ->
             postSettleLocal (Mono.Global home name) True func firstStage argCount ctx
 
-        Just (Mono.OriginKernel prefix home name) ->
+        Mono.OriginKernel prefix home name ->
             postSettleKernel ( prefix, home, name ) func argCount ctx
 
-        Just (Mono.OriginAccessor field) ->
+        Mono.OriginAccessor field ->
             postSettleLocal (Mono.Accessor field) False func firstStage argCount ctx
 
 
@@ -3722,7 +2914,6 @@ with `argCount` arguments. The callee must be a local variable. The call is made
 the kernel function itself, at the callee type flattened to `argCount` parameters.
 A type that does not flatten so (`peelKernel`) is turned away as
 `g1kernelUnpeelable`.
-
 -}
 postSettleKernel : ( Name, Name, Name ) -> Mono.MonoExpr -> Int -> StampCtx -> PostSettleOutcome
 postSettleKernel key func argCount ctx =
@@ -3760,11 +2951,11 @@ otherwise the census key of the check that failed.
 
 The callee must be a local variable, and its type must flatten to exactly
 `argCount` parameters (`peelStages`). The specializations of the global that
-match are those whose node is callable (`specFunctionRow`), whose parameter
+match are those whose node is callable (`signatureOf`), whose parameter
 count is `k` plus the site's, and whose parameters after the first `k` and
 return match the site's apart from arrow annotations. Exactly one must match: two
 specializations of one global can share a layout, so picking one of several
-would be a guess. Unless `charOk` is set, its first `k` parameters must not
+would be a guess. So it is asked for all of them at once, and never for those that are loaded. Unless `charOk` is set, its first `k` parameters must not
 include `Char`.
 
 That exactly one matches must not be an accident of what the program uses, or a new
@@ -3780,11 +2971,11 @@ except for a callee that is not a local variable, keyed
 `g1absentp|papCallee-<form>`.
 
 -}
-papResolve : ModuleName.Canonical -> Name -> Int -> Bool -> Mono.MonoExpr -> Int -> Int -> StampCtx -> Result String PapTarget
+papResolve : ModuleName.Canonical -> Name -> Int -> Bool -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
 papResolve home name k fixed func firstStage argCount ctx =
     let
         no reason =
-            Err ("g1absentp|" ++ reason ++ "|k=" ++ String.fromInt k ++ "|site=" ++ String.fromInt firstStage ++ "->" ++ String.fromInt argCount)
+            PsNotCandidate ("g1absentp|" ++ reason ++ "|k=" ++ String.fromInt k ++ "|site=" ++ String.fromInt firstStage ++ "->" ++ String.fromInt argCount)
     in
     case func of
         Mono.MonoVarLocal _ calleeType ->
@@ -3800,62 +2991,101 @@ papResolve home name k fixed func firstStage argCount ctx =
                         no "papHasArrow"
 
                     else
-                        let
-                            specs =
-                                Dict.get (Mono.toComparableGlobal (Mono.Global home name)) ctx.specsByGlobal
-                                    |> Maybe.withDefault []
-
-                            ( matches, nonFn ) =
-                                List.foldr
-                                    (\( specId, _ ) ( accM, accN ) ->
-                                        case specFunctionRow specId ctx of
-                                            Just ( params, ret ) ->
-                                                if
-                                                    (List.length params == k + List.length fargs)
-                                                        && eqLayoutLists (List.drop k params) fargs
-                                                        && Mono.eqLayout ret fret
-                                                then
-                                                    ( ( specId, params, ret ) :: accM, accN )
+                        case Reads.ofGlobal home name ctx.tables.candidates of
+                            Reads.Known candidates ->
+                                case papMatches k fargs fret ctx.tables.signatures { fitting = [], someNotCallable = False } candidates of
+                                    Reads.Known matches ->
+                                        case matches.fitting of
+                                            [ ( specId, params, ret ) ] ->
+                                                if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
+                                                    no "papChar"
 
                                                 else
-                                                    ( accM, accN )
+                                                    PsStampPap
+                                                        { specId = specId
+                                                        , k = k
+                                                        , captureTypes = List.take k params
+                                                        , paramTypes = List.drop k params
+                                                        , returnType = ret
+                                                        , sentinel = Mono.AnonymousLambda home (negate specId - 1)
+                                                        }
 
-                                            Nothing ->
-                                                ( accM, True )
-                                    )
-                                    ( [], False )
-                                    specs
-                        in
-                        case matches of
-                            [ ( specId, params, ret ) ] ->
-                                if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
-                                    no "papChar"
+                                            [] ->
+                                                if matches.someNotCallable then
+                                                    no "papNonFn"
 
-                                else
-                                    Ok
-                                        { specId = specId
-                                        , k = k
-                                        , captureTypes = List.take k params
-                                        , paramTypes = List.drop k params
-                                        , returnType = ret
-                                        , sentinel = Mono.AnonymousLambda home (negate specId - 1)
-                                        }
+                                                else
+                                                    no "papShapeMiss"
 
-                            [] ->
-                                if List.isEmpty specs then
-                                    no "papNoSpec"
+                                            _ ->
+                                                no "papAmbiguous"
 
-                                else if nonFn then
-                                    no "papNonFn"
+                                    Reads.Absent ->
+                                        no "papShapeMiss"
 
-                                else
-                                    no "papShapeMiss"
+                                    Reads.NotLoaded miss ->
+                                        PsNotLoaded miss
 
-                            _ ->
-                                no "papAmbiguous"
+                            Reads.Absent ->
+                                no "papNoSpec"
+
+                            Reads.NotLoaded miss ->
+                                PsNotLoaded miss
 
         _ ->
-            Err ("g1absentp|papCallee-" ++ calleeShape func)
+            PsNotCandidate ("g1absentp|papCallee-" ++ calleeShape func)
+
+
+{-| The specializations of a global that fit a site, with their parameters and return. `someNotCallable` says that the
+global also has one that is not callable.
+-}
+type alias PapMatches =
+    { fitting : List ( Mono.SpecId, List Mono.MonoType, Mono.MonoType )
+    , someNotCallable : Bool
+    }
+
+
+{-| Returns which of `candidates` take `k` parameters and then `fargs`, and return `fret`, apart from arrow annotations.
+It is not loaded when the signature of any of them is not, since that one could fit too. `found` has those before.
+-}
+papMatches : Int -> List Mono.MonoType -> Mono.MonoType -> Reads.SpecTable Signature -> PapMatches -> List Candidate -> Reads.Read PapMatches
+papMatches k fargs fret signatures found candidates =
+    case candidates of
+        [] ->
+            Reads.Known found
+
+        candidate :: rest ->
+            case Reads.ofSpec candidate.specId signatures of
+                Reads.Known ( params, ret ) ->
+                    papMatches k
+                        fargs
+                        fret
+                        signatures
+                        (if
+                            (List.length params == k + List.length fargs)
+                                && Instances.eqLayoutLists (List.drop k params) fargs
+                                && Mono.eqLayout ret fret
+                         then
+                            { found | fitting = ( candidate.specId, params, ret ) :: found.fitting }
+
+                         else
+                            found
+                        )
+                        rest
+
+                Reads.Absent ->
+                    papMatches k fargs fret signatures { found | someNotCallable = True } rest
+
+                Reads.NotLoaded miss ->
+                    case papMatches k fargs fret signatures found rest of
+                        Reads.Known _ ->
+                            Reads.NotLoaded miss
+
+                        Reads.Absent ->
+                            Reads.NotLoaded miss
+
+                        Reads.NotLoaded other ->
+                            Reads.NotLoaded (Reads.both miss other)
 
 
 {-| Tells whether a type has an arrow in it.
@@ -3905,14 +3135,6 @@ signatureOf node =
             Nothing
 
 
-{-| Returns the signature of a specialization (`signatureOf`), or `Nothing` when its
-node is not callable or it has none.
--}
-specFunctionRow : Mono.SpecId -> StampCtx -> Maybe Signature
-specFunctionRow specId ctx =
-    Array.get specId ctx.functions |> Maybe.andThen identity
-
-
 {-| Checks the argument count, `argCount`, of a call through a local variable of
 type `calleeType`, and if the call qualifies picks the specialization of `target`
 to call (`matchSpec`).
@@ -3947,9 +3169,9 @@ postSettleArity target isCtor calleeType firstStage argCount ctx =
         PsNotCandidate ("g3under|" ++ String.fromInt firstStage ++ "->" ++ String.fromInt argCount)
 
 
-{-| Picks the specialization of `target` to call: the only one whose type equals
-`calleeType`, or failing that the only one equal to it apart from arrow
-annotations.
+{-| Picks the specialization of `target` to call: the only one whose type has the spec key of
+`calleeType` (`Mono.eqKeySpec`), or failing that the only one equal to it apart from arrow
+annotations. Neither looks at the ids of type variables.
 
 Returns `PsNoSpec` when none matches even by layout, and `PsAmbiguous` when
 neither rule gives exactly one. Two specializations of one global with the same
@@ -3964,43 +3186,47 @@ uses `target`.
 -}
 matchSpec : Mono.Global -> Bool -> Mono.MonoType -> StampCtx -> PostSettleOutcome
 matchSpec target isCtor calleeType ctx =
-    let
-        ( layoutMatches, exactMatches ) =
-            List.foldr
-                (\(( _, specType ) as e) ( accL, accE ) ->
-                    if Mono.eqLayout specType calleeType then
-                        ( e :: accL
-                        , if specType == calleeType then
-                            e :: accE
-
-                          else
-                            accE
-                        )
-
-                    else
-                        ( accL, accE )
-                )
-                ( [], [] )
-                (Dict.get (Mono.toComparableGlobal target) ctx.specsByGlobal
-                    |> Maybe.withDefault []
-                )
-    in
     if passesFunctions calleeType then
         PsNotCandidate "fnPassesFunctions"
 
     else
-        case ( exactMatches, layoutMatches ) of
-            ( [ ( specId, _ ) ], _ ) ->
-                PsStamp specId isCtor
+        case candidatesOf target ctx of
+            Reads.Known candidates ->
+                let
+                    layoutMatches : List Candidate
+                    layoutMatches =
+                        List.filter (\candidate -> Mono.eqLayout candidate.tipe calleeType) candidates
+                in
+                case ( List.filter (\candidate -> Mono.eqKeySpec candidate.tipe calleeType) layoutMatches, layoutMatches ) of
+                    ( [ { specId } ], _ ) ->
+                        PsStamp specId isCtor
 
-            ( [], [ ( specId, _ ) ] ) ->
-                PsStamp specId isCtor
+                    ( [], [ { specId } ] ) ->
+                        PsStamp specId isCtor
 
-            ( [], [] ) ->
+                    ( [], [] ) ->
+                        PsNoSpec
+
+                    ( _, many ) ->
+                        PsAmbiguous (List.length many)
+
+            Reads.Absent ->
                 PsNoSpec
 
-            ( _, many ) ->
-                PsAmbiguous (List.length many)
+            Reads.NotLoaded miss ->
+                PsNotLoaded miss
+
+
+{-| Returns all the specializations of a global.
+-}
+candidatesOf : Mono.Global -> StampCtx -> Reads.Read (List Candidate)
+candidatesOf target ctx =
+    case target of
+        Mono.Global home name ->
+            Reads.ofGlobal home name ctx.tables.candidates
+
+        Mono.Accessor field ->
+            Reads.ofAccessor field ctx.tables.candidates
 
 
 {-| Counts one singleton site whose member is not in the index and which was
@@ -4099,654 +3325,3 @@ bumpBodyMismatch ctx =
             ctx.stats
     in
     { ctx | stats = { stats | declinedBodyMismatch = stats.declinedBodyMismatch + 1 } }
-
-
-
--- ============================================================================
--- ====== FINGERPRINT ======
--- ============================================================================
-
-
-{-| A rendering of a closure, from its header and body, for telling whether two
-closures are copies of the same code (`instanceFingerprint`). Two fingerprints are
-compared with `==`, and copies can have different ones.
-
-`text` is the rendering with each type left out and `fpTypeMark` in its place.
-`types` holds those types, last first, each as its `Mono.specKeyType`
-representative, so no type is written out as text.
-
--}
-type alias Fingerprint =
-    { text : String
-    , types : List (Hashed Mono.MonoType)
-    }
-
-
-{-| How a fingerprint writes what a build numbers: a specialization, and a
-lambda-set member or source lambda.
--}
-type alias PrintNames =
-    { spec : Mono.SpecId -> String
-    , member : Int -> String
-    }
-
-
-{-| Writes the numbers themselves. Two fingerprints made with these names can be
-compared only within one graph.
--}
-numberNames : PrintNames
-numberNames =
-    { spec = String.fromInt
-    , member = String.fromInt
-    }
-
-
-{-| Writes a specialization as its symbol and a member as its stable hash, so that a
-fingerprint does not depend on how this build numbered them. A specialization
-with no symbol, or a member with no hash, as every member is with `names.stable`
-off, is written as `#` and its number, so that no two are written alike.
--}
-stableNames : Mono.MonoGraph -> PrintNames
-stableNames (Mono.MonoGraph record) =
-    { spec =
-        \specId ->
-            case symbolIfKnown record.registry specId of
-                "" ->
-                    "#" ++ String.fromInt specId
-
-                symbol ->
-                    symbol
-    , member =
-        \m ->
-            case Dict.get m record.lssMemberHashes of
-                Just hash ->
-                    String.fromInt hash
-
-                Nothing ->
-                    "#" ++ String.fromInt m
-    }
-
-
-{-| Returns the fingerprint of a closure, from its header and body, with
-specializations and members written as their numbers.
--}
-instanceFingerprint : Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
-instanceFingerprint =
-    fingerprintWith numberNames
-
-
-{-| Returns the fingerprint of a closure, from its header and body.
-
-Local names, and the lambda ids of the closure and of the closures inside it,
-are replaced by numbers in order of first appearance, so that a consistent
-one-to-one renaming of the local names does not show. Types are held as their
-`Mono.specKeyType` representatives, so types with one representative, such as
-two that differ only in `LPartial` against `LSet`, count as the same.
-
-Among what is not rendered are source regions, the closure's own type (the
-types of closures inside it are), the home module of lambda ids, and the
-`fastEvaluatorSpec` and `setArity` of each `CallInfo`. A lambda id that a
-`CallInfo` refers to and that has not been numbered yet is written as `x`
-followed by its uid. String and character literals are written without quotes.
-
--}
-fingerprintWith : PrintNames -> Mono.ClosureInfo -> Mono.MonoExpr -> Fingerprint
-fingerprintWith names info body =
-    let
-        ( frags, types, _ ) =
-            fpClosureParts info body ( [], [], { names = names, lamMap = Dict.empty, nextLam = 0, nameMap = Dict.empty, nextName = 0 } )
-    in
-    { text = String.concat (List.reverse frags), types = types }
-
-
-{-| Appends a local name as its number, numbering it on first appearance.
--}
-fpName : String -> FpState -> FpState
-fpName name ( acc, types, ctx ) =
-    case Dict.get name ctx.nameMap of
-        Just pos ->
-            ( ("n" ++ String.fromInt pos) :: acc, types, ctx )
-
-        Nothing ->
-            ( ("n" ++ String.fromInt ctx.nextName) :: acc
-            , types
-            , { ctx | nameMap = Dict.insert name ctx.nextName ctx.nameMap, nextName = ctx.nextName + 1 }
-            )
-
-
-{-| The numbering built up while a fingerprint is rendered: the numbers given so
-far to lambda ids and to local names, and the next of each to give.
--}
-type alias FpCtx =
-    { names : PrintNames
-    , lamMap : Dict Int Int -- lambda uid to its number
-    , nextLam : Int
-    , nameMap : Dict String Int -- local name to its number
-    , nextName : Int
-    }
-
-
-{-| A fingerprint being built: its text fragments so far and its types so far,
-each newest first, and the numbering.
--}
-type alias FpState =
-    ( List String, List (Hashed Mono.MonoType), FpCtx )
-
-
-{-| Appends a fragment of text.
--}
-fpStr : String -> FpState -> FpState
-fpStr s ( acc, types, ctx ) =
-    ( s :: acc, types, ctx )
-
-
-{-| Appends a specialization, as the names in use write it.
--}
-fpSpec : Mono.SpecId -> FpState -> FpState
-fpSpec specId (( _, _, ctx ) as st) =
-    fpStr (ctx.names.spec specId) st
-
-
-{-| Appends a member or source lambda as the names in use write it, or `-` for
-`Nothing`.
--}
-fpMember : Maybe Int -> FpState -> FpState
-fpMember member (( _, _, ctx ) as st) =
-    case member of
-        Just m ->
-            fpStr (ctx.names.member m) st
-
-        Nothing ->
-            fpStr "-" st
-
-
-{-| Appends a type: `fpTypeMark` to the text, and the type's `Mono.specKeyType`
-representative to the types.
--}
-fpTy : Mono.MonoType -> FpState -> FpState
-fpTy t ( acc, types, ctx ) =
-    ( fpTypeMark :: acc, Mono.hashChild (Mono.specKeyType t) :: types, ctx )
-
-
-{-| The text that stands for a type in a fingerprint's `text`.
--}
-fpTypeMark : String
-fpTypeMark =
-    "\u{0001}"
-
-
-{-| Appends the lambda id of a closure being rendered as the next number, and
-records the number for `fpLamRef`.
--}
-fpLam : Mono.LambdaId -> FpState -> FpState
-fpLam (Mono.AnonymousLambda _ uid) ( acc, types, ctx ) =
-    ( ("l" ++ String.fromInt ctx.nextLam) :: acc
-    , types
-    , { ctx | lamMap = Dict.insert uid ctx.nextLam ctx.lamMap, nextLam = ctx.nextLam + 1 }
-    )
-
-
-{-| Appends a lambda id that a `CallInfo` refers to: its number when it has one,
-and otherwise `x` followed by its raw uid.
--}
-fpLamRef : Mono.LambdaId -> FpState -> FpState
-fpLamRef (Mono.AnonymousLambda _ uid) (( _, _, ctx ) as st) =
-    case Dict.get uid ctx.lamMap of
-        Just pos ->
-            fpStr ("l" ++ String.fromInt pos) st
-
-        Nothing ->
-            fpStr ("x" ++ String.fromInt uid) st
-
-
-{-| Appends a closure's lambda id, source lambda, member, captures, parameters,
-closure kind, capture ABI and body. Its type is not included.
--}
-fpClosureParts : Mono.ClosureInfo -> Mono.MonoExpr -> FpState -> FpState
-fpClosureParts info body st =
-    st
-        |> fpStr "Clo("
-        |> fpLam info.lambdaId
-        |> fpStr ";src="
-        |> fpMember (Maybe.map Id.toComparable info.srcLambda)
-        |> fpStr ";mem="
-        |> fpMember info.lssMember
-        |> fpStr ";caps=["
-        |> fpCaps info.captures
-        |> fpStr "];params=["
-        |> fpParams info.params
-        |> fpStr ("];ck=" ++ fpClosureKind info.closureKind ++ ";cabi=")
-        |> fpCaptureAbi info.captureAbi
-        |> fpStr ";"
-        |> fpExpr body
-        |> fpStr ")"
-
-
-{-| Appends each capture's name, its flag and its expression.
--}
-fpCaps : List ( String, Mono.MonoExpr, Bool ) -> FpState -> FpState
-fpCaps caps st =
-    List.foldl
-        (\( n, e, b ) a ->
-            a
-                |> fpName n
-                |> fpStr
-                    (if b then
-                        "!"
-
-                     else
-                        "="
-                    )
-                |> fpExpr e
-                |> fpStr ","
-        )
-        st
-        caps
-
-
-{-| Appends each parameter's name and type.
--}
-fpParams : List ( String, Mono.MonoType ) -> FpState -> FpState
-fpParams params st =
-    List.foldl (\( n, t ) a -> a |> fpName n |> fpStr ":" |> fpTy t |> fpStr ",") st params
-
-
-{-| Renders an optional number, with `-` for `Nothing`.
--}
-fpMaybeInt : Maybe Int -> String
-fpMaybeInt m =
-    case m of
-        Just i ->
-            String.fromInt i
-
-        Nothing ->
-            "-"
-
-
-{-| Renders a closure kind, with `-` for `Nothing`.
--}
-fpClosureKind : Mono.MaybeClosureKind -> String
-fpClosureKind mck =
-    case mck of
-        Just (Mono.Known (Mono.ClosureKindId k)) ->
-            "K" ++ String.fromInt k
-
-        Nothing ->
-            "-"
-
-
-{-| Appends a capture ABI's capture, parameter and return types, or `-` for
-`Nothing`.
--}
-fpCaptureAbi : Maybe Mono.CaptureABI -> FpState -> FpState
-fpCaptureAbi mabi st =
-    case mabi of
-        Nothing ->
-            fpStr "-" st
-
-        Just abi ->
-            st
-                |> fpStr "{c="
-                |> fpTys abi.captureTypes
-                |> fpStr ";p="
-                |> fpTys abi.paramTypes
-                |> fpStr ";r="
-                |> fpTy abi.returnType
-                |> fpStr "}"
-
-
-{-| Appends each type of a list.
--}
-fpTys : List Mono.MonoType -> FpState -> FpState
-fpTys ts st =
-    List.foldl (\t a -> a |> fpTy t |> fpStr ",") st ts
-
-
-{-| Renders a list of numbers, separated by commas.
--}
-fpInts : List Int -> String
-fpInts xs =
-    String.join "," (List.map String.fromInt xs)
-
-
-{-| Appends every field of a `CallInfo` except `fastEvaluatorSpec` and the advisory
-`setArity`.
--}
-fpCallInfo : Mono.CallInfo -> FpState -> FpState
-fpCallInfo ci st =
-    st
-        |> fpStr
-            ((case ci.callModel of
-                Mono.FlattenedExternal ->
-                    "FE"
-
-                Mono.StageCurried ->
-                    "SC"
-             )
-                ++ "|sa="
-                ++ fpInts ci.stageArities
-                ++ (if ci.isSingleStageSaturated then
-                        "|s1"
-
-                    else
-                        "|s0"
-                   )
-                ++ "|ir="
-                ++ String.fromInt ci.initialRemaining
-                ++ "|ra="
-                ++ fpInts ci.remainingStageArities
-                ++ "|ck="
-                ++ fpClosureKind ci.closureKind
-                ++ "|ca="
-            )
-        |> fpCaptureAbi ci.captureAbi
-        |> fpStr "|fe="
-        |> (\a ->
-                case ci.fastEvaluator of
-                    Just lid ->
-                        fpLamRef lid a
-
-                    Nothing ->
-                        fpStr "-" a
-           )
-        |> fpStr
-            ("|pp="
-                ++ fpMaybeInt ci.fastPapPrefix
-                ++ "|"
-                ++ (case ci.callKind of
-                        Mono.CallDirectKnownSegmentation ->
-                            "KS"
-
-                        Mono.CallDirectFlat ->
-                            "DF"
-
-                        Mono.CallGenericApply ->
-                            "GA"
-
-                        Mono.CallSegmentationUnknown ->
-                            "SU"
-                   )
-                ++ "|rt="
-            )
-        |> fpTy ci.evaluatorReturnType
-        -- After `EraseWrappers` the print type can be the only difference between
-        -- `Debug.toString` at `String` and at an erased `Box String`, whose
-        -- closures must not be interchanged.
-        |> (\a ->
-                case ci.printType of
-                    Just pt ->
-                        a |> fpStr "|pt=" |> fpTy pt
-
-                    Nothing ->
-                        a
-           )
-        |> (\a ->
-                case ci.callbackStamp of
-                    Just (Mono.CallbackLambda lid spec caps) ->
-                        List.foldl fpTy
-                            ((case spec of
-                                Just specId ->
-                                    a |> fpStr "|cb" |> fpSpec specId
-
-                                Nothing ->
-                                    a |> fpStr "|cb-"
-                             )
-                                |> fpStr "="
-                                |> fpLamRef lid
-                            )
-                            caps
-
-                    Just (Mono.CallbackSpec specId) ->
-                        a |> fpStr "|cbs=" |> fpSpec specId
-
-                    Just (Mono.CallbackPap specId bound) ->
-                        List.foldl fpTy (a |> fpStr "|cbp=" |> fpSpec specId |> fpStr ":") bound
-
-                    Nothing ->
-                        a
-           )
-
-
-{-| Appends an expression, with the type of each node that has one, leaving out
-regions.
--}
-fpExpr : Mono.MonoExpr -> FpState -> FpState
-fpExpr expr st =
-    case expr of
-        Mono.MonoLiteral lit t ->
-            st |> fpStr ("Li(" ++ fpLit lit ++ "):") |> fpTy t
-
-        Mono.MonoVarLocal name t ->
-            st |> fpStr "VL(" |> fpName name |> fpStr "):" |> fpTy t
-
-        Mono.MonoVarGlobal _ specId t ->
-            st |> fpStr "VG(" |> fpSpec specId |> fpStr "):" |> fpTy t
-
-        Mono.MonoVarKernel _ prefix home name t ->
-            st |> fpStr ("VK(" ++ prefix ++ "." ++ home ++ "." ++ name ++ "):") |> fpTy t
-
-        Mono.MonoList _ items t ->
-            st |> fpStr "Ls[" |> fpExprs items |> fpStr "]:" |> fpTy t
-
-        Mono.MonoClosure info body t ->
-            st |> fpClosureParts info body |> fpStr ":" |> fpTy t
-
-        Mono.MonoCall _ func args t callInfo ->
-            st
-                |> fpStr "Ca("
-                |> fpExpr func
-                |> fpStr ",["
-                |> fpExprs args
-                |> fpStr "];ci="
-                |> fpCallInfo callInfo
-                |> fpStr "):"
-                |> fpTy t
-
-        Mono.MonoTailCall name args t ->
-            st
-                |> fpStr "TC("
-                |> fpName name
-                |> fpStr ",["
-                |> (\a -> List.foldl (\( n, e ) acc -> acc |> fpName n |> fpStr "=" |> fpExpr e |> fpStr ",") a args)
-                |> fpStr "]):"
-                |> fpTy t
-
-        Mono.MonoIf branches final t ->
-            st
-                |> fpStr "If(["
-                |> (\a -> List.foldl (\( c, b ) acc -> acc |> fpExpr c |> fpStr "->" |> fpExpr b |> fpStr ";") a branches)
-                |> fpStr "],"
-                |> fpExpr final
-                |> fpStr "):"
-                |> fpTy t
-
-        Mono.MonoLet def body t ->
-            st |> fpStr "Le(" |> fpDef def |> fpStr "," |> fpExpr body |> fpStr "):" |> fpTy t
-
-        Mono.MonoDestruct dtor body t ->
-            st |> fpStr "De(" |> fpDtor dtor |> fpStr "," |> fpExpr body |> fpStr "):" |> fpTy t
-
-        Mono.MonoCase n1 n2 decider jumps t ->
-            st
-                |> fpStr "Cs("
-                |> fpName n1
-                |> fpStr ","
-                |> fpName n2
-                |> fpStr ","
-                |> fpDecider decider
-                |> fpStr ",j=["
-                |> (\a -> List.foldl (\( i, e ) acc -> acc |> fpStr (String.fromInt i ++ "=") |> fpExpr e |> fpStr ",") a jumps)
-                |> fpStr "]):"
-                |> fpTy t
-
-        Mono.MonoRecordCreate fields t ->
-            st |> fpStr "Rc[" |> fpNamedExprs fields |> fpStr "]:" |> fpTy t
-
-        Mono.MonoRecordAccess record name t ->
-            st |> fpStr "Ra(" |> fpExpr record |> fpStr ("." ++ name ++ "):") |> fpTy t
-
-        Mono.MonoRecordUpdate record updates t ->
-            st |> fpStr "Ru(" |> fpExpr record |> fpStr ",[" |> fpNamedExprs updates |> fpStr "]):" |> fpTy t
-
-        Mono.MonoTupleCreate _ items t ->
-            st |> fpStr "Tu[" |> fpExprs (Mono.tupleToList items) |> fpStr "]:" |> fpTy t
-
-        Mono.MonoUnit ->
-            fpStr "U" st
-
-        Mono.MonoAccessorValue _ name t ->
-            st |> fpStr ("Av(" ++ name ++ "):") |> fpTy t
-
-
-{-| Appends each expression of a list.
--}
-fpExprs : List Mono.MonoExpr -> FpState -> FpState
-fpExprs items st =
-    List.foldl (\e a -> a |> fpExpr e |> fpStr ",") st items
-
-
-{-| Appends each field name, as written, and its expression.
--}
-fpNamedExprs : List ( String, Mono.MonoExpr ) -> FpState -> FpState
-fpNamedExprs fields st =
-    List.foldl (\( n, e ) a -> a |> fpStr (n ++ "=") |> fpExpr e |> fpStr ",") st fields
-
-
-{-| Renders a literal behind a one-letter tag. Strings and characters are written
-as they are, without quotes.
--}
-fpLit : Mono.Literal -> String
-fpLit lit =
-    case lit of
-        Mono.LBool b ->
-            if b then
-                "BT"
-
-            else
-                "BF"
-
-        Mono.LInt i ->
-            "I" ++ String.fromInt i
-
-        Mono.LFloat f ->
-            "F" ++ String.fromFloat f
-
-        Mono.LChar c ->
-            "C" ++ c
-
-        Mono.LStr s ->
-            "S" ++ s
-
-
-{-| Appends a let definition: its name, a tail definition's parameters, and its
-expression.
--}
-fpDef : Mono.MonoDef -> FpState -> FpState
-fpDef def st =
-    case def of
-        Mono.MonoDef name e ->
-            st |> fpName name |> fpStr "=" |> fpExpr e
-
-        Mono.MonoTailDef name params e ->
-            st |> fpName name |> fpStr "([" |> fpParams params |> fpStr "])=" |> fpExpr e
-
-
-{-| Appends a destructuring binding: the name it binds, the path it reads, and its
-type.
--}
-fpDtor : Mono.MonoDestructor -> FpState -> FpState
-fpDtor (Mono.MonoDestructor name path t) st =
-    st |> fpName name |> fpStr "<-" |> fpPath path |> fpStr ":" |> fpTy t
-
-
-{-| Appends a destructuring path.
--}
-fpPath : Mono.MonoPath -> FpState -> FpState
-fpPath path st =
-    case path of
-        Mono.MonoIndex i ck t sub ->
-            st |> fpStr ("Ix" ++ String.fromInt i ++ fpContainer ck ++ ":") |> fpTy t |> fpStr "." |> fpPath sub
-
-        Mono.MonoField name t sub ->
-            st |> fpStr ("Fd" ++ name ++ ":") |> fpTy t |> fpStr "." |> fpPath sub
-
-        Mono.MonoUnbox t sub ->
-            st |> fpStr "Ub:" |> fpTy t |> fpStr "." |> fpPath sub
-
-        Mono.MonoRoot name t ->
-            st |> fpStr "Rt" |> fpName name |> fpStr ":" |> fpTy t
-
-
-{-| Renders a container kind.
--}
-fpContainer : Mono.ContainerKind -> String
-fpContainer ck =
-    case ck of
-        Mono.ListContainer ->
-            "@L"
-
-        Mono.Tuple2Container ->
-            "@2"
-
-        Mono.Tuple3Container ->
-            "@3"
-
-        Mono.CustomContainer n ->
-            "@C" ++ n
-
-
-{-| Appends a decision tree, rendering its tests with `DT.testToComparable`.
--}
-fpDecider : Mono.Decider Mono.MonoChoice -> FpState -> FpState
-fpDecider decider st =
-    case decider of
-        Mono.Leaf choice ->
-            st |> fpStr "Lf(" |> fpChoice choice |> fpStr ")"
-
-        Mono.Chain tests success failure ->
-            st
-                |> fpStr "Ch(["
-                |> (\a -> List.foldl (\( p, t ) acc -> acc |> fpDtPath p |> fpStr ("?" ++ DT.testToComparable t ++ ";")) a (NE.toList tests))
-                |> fpStr "],"
-                |> fpDecider success
-                |> fpStr ","
-                |> fpDecider failure
-                |> fpStr ")"
-
-        Mono.FanOut path edges fallback ->
-            st
-                |> fpStr "Fo("
-                |> fpDtPath path
-                |> fpStr ",["
-                |> (\a -> List.foldl (\( t, d ) acc -> acc |> fpStr (DT.testToComparable (DT.fromFanTest t) ++ "->") |> fpDecider d |> fpStr ";") a (NE.toList edges))
-                |> fpStr "],"
-                |> fpDecider fallback
-                |> fpStr ")"
-
-
-{-| Appends a decision-tree leaf: an inline expression or a jump number.
--}
-fpChoice : Mono.MonoChoice -> FpState -> FpState
-fpChoice choice st =
-    case choice of
-        Mono.Inline e ->
-            st |> fpStr "In(" |> fpExpr e |> fpStr ")"
-
-        Mono.Jump j ->
-            fpStr ("Jm" ++ String.fromInt j) st
-
-
-{-| Appends a decision-tree path.
--}
-fpDtPath : Mono.MonoDtPath -> FpState -> FpState
-fpDtPath path st =
-    case path of
-        Mono.DtRoot name t ->
-            st |> fpStr "dR" |> fpName name |> fpStr ":" |> fpTy t
-
-        Mono.DtIndex i ck t sub ->
-            st |> fpStr ("dI" ++ String.fromInt i ++ fpContainer ck ++ ":") |> fpTy t |> fpStr "." |> fpDtPath sub
-
-        Mono.DtUnbox t sub ->
-            st |> fpStr "dU:" |> fpTy t |> fpStr "." |> fpDtPath sub
-

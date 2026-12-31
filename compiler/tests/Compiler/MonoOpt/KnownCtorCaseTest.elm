@@ -60,7 +60,7 @@ import Compiler.AST.SourceBuilder
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.KnownCtorCase as KnownCtorCase
+import Compiler.MonoOpt.KnownCtorRun as KnownCtorRun
 import Expect
 import Test exposing (Test, describe, test)
 import TestLogic.TestPipeline as Pipeline
@@ -217,7 +217,7 @@ suite =
                     Ok g ->
                         let
                             ( g1, stats ) =
-                                KnownCtorCase.run { fold = False } g
+                                KnownCtorRun.run Nothing { fold = False } g
                         in
                         Expect.all
                             [ \_ -> Expect.equal stats.sites 6
@@ -236,7 +236,7 @@ suite =
                     Ok g ->
                         let
                             ( g1, stats ) =
-                                KnownCtorCase.run { fold = True } g
+                                KnownCtorRun.run Nothing { fold = True } g
                         in
                         Expect.all
                             [ \_ -> Expect.equal stats.folded 4

@@ -10,10 +10,10 @@ The fixture has a wrapper inside a `Maybe`: `type W = W { n : Int }`, and a `cas
 The tests establish:
 
   - `Representation.run` gives the same nodes, call edges and next lambda index, the same nullable
-    types and the same statistics as erasure followed by `NullableMaybe.run` on the erased graph.
+    types and the same statistics as erasure followed by `Representation.runNullable` on the erased graph.
     It erases one constructor, makes one type nullable and rewrites at least one test, so the
     comparison is not between two unchanged graphs.
-  - `EraseWrappers.rewriteNodes`, the walk itself, run for the erasure alone, does not visit
+  - `EraseWrappersRun.rewriteNodes`, the walk itself, run for the erasure alone, does not visit
     `inc : Int -> Int`, which mentions no erased type. The nodes it does not visit come back equal
     to what they were.
 
@@ -42,7 +42,7 @@ import Array
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.TypeEnv as TypeEnv
-import Compiler.MonoOpt.EraseWrappers as EraseWrappers
+import Compiler.MonoOpt.EraseWrappersRun as EraseWrappersRun
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
 import Compiler.MonoOpt.Representation as Representation
@@ -77,17 +77,17 @@ suite =
 
                             -- Two passes, one after the other.
                             ( erased, eraseStats1 ) =
-                                EraseWrappers.erase opts kv monoGraph
+                                EraseWrappersRun.erase opts kv monoGraph
 
                             kvErased =
                                 visibleTypes globalTypeEnv erased
 
                             ( Mono.MonoGraph sequential, nullStats1 ) =
-                                NullableMaybe.run nullOpts kvErased erased
+                                Representation.runNullable nullOpts kvErased erased
 
                             -- One loop.
                             plan =
-                                EraseWrappers.plan opts kv monoGraph
+                                EraseWrappersRun.plan opts kv monoGraph
 
                             ( Mono.MonoGraph fused, eraseStats2, nullStats2 ) =
                                 Representation.run plan (Just (NullableMaybe.choose nullOpts kvErased plan.ctorShapes)) monoGraph
@@ -119,10 +119,10 @@ suite =
                                 visibleTypes globalTypeEnv monoGraph
 
                             plan =
-                                EraseWrappers.plan { allowUnboxed = False } kv monoGraph
+                                EraseWrappersRun.plan { allowUnboxed = False } kv monoGraph
 
                             rewritten =
-                                EraseWrappers.rewriteNodes plan (\_ -> False) (\x _ -> ( Nothing, x )) () monoGraph
+                                EraseWrappersRun.rewriteNodes plan (\_ -> False) (\x _ -> ( Nothing, x )) () monoGraph
 
                             (Mono.MonoGraph g) =
                                 monoGraph

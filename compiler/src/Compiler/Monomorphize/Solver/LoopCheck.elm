@@ -1060,7 +1060,7 @@ factsOf sDrained sLive sid node =
 
         homes : List String
         homes =
-            homeFacts (SettleInputs.ofParts (Contribution.ofNodes (Array.fromList [ Just node ])))
+            homeFacts (SettleInputs.ofParts (always True) (Contribution.ofNodes (Array.fromList [ Just node ])))
     in
     members ++ writes ++ homes
 
@@ -1150,7 +1150,7 @@ tableSummary live sDrained sLive =
         [ ( "Members", set (List.map String.fromInt (Dict.keys liveMembers)) )
         , ( "MuTied", set (List.map String.fromInt (List.filter (\m -> Dict.member m liveMembers) (Dict.keys sDrained.lssMemberTable.muTied))) )
         , ( "Ports", set (List.map (portText sDrained) sDrained.ports) )
-        , ( "Homes", set (homeFacts (SettleInputs.ofParts (Contribution.ofNodes sLive.nodes))) )
+        , ( "Homes", set (homeFacts (SettleInputs.ofParts (always True) (Contribution.ofNodes sLive.nodes))) )
         ]
 
 
@@ -1403,8 +1403,8 @@ contributes to it, and compares the two choices.
 Specs are merged when they have the same global and the same type after the
 settle passes; here types are compared by their stable hash. The one kept is the
 one whose filing type is first in the order of its text
-(`MemberNames.canonType`), and among equal texts the one with the lowest
-`SpecId`. `remap` is the merge's own choice, and `s0` the state it was made in.
+(`MemberNames.canonType`), and among equal texts the one whose filing type has the
+least hash (`MonoKeys.keyTypeHash`). `remap` is the merge's own choice, and `s0` the state it was made in.
 
 The counts are `lcTableMerge`, the specs merged away, and `lcTableMergeBad`, how
 the two choices differ (`mismatches`), which should be 0.
@@ -1432,16 +1432,16 @@ mergeInputs holders remap s0 results =
                 ( Dict.empty, s.monoKeys )
                 s.registry
 
-        rank : Int -> MemberNames.Canon -> ( ( String, Int ), MemberNames.Canon )
+        rank : Int -> MemberNames.Canon -> ( ( ( String, ( Int, Int ) ), Int ), MemberNames.Canon )
         rank sid canon =
             case Array.get sid s.monoKeys.filing of
                 Just (Just t) ->
-                    Tuple.mapFirst (\text -> ( text, sid )) (MemberNames.canonType t canon)
+                    Tuple.mapFirst (\text -> ( ( text, Tuple.first (MonoKeys.keyTypeHash s.registry (Mono.specKeyType t) s.monoKeys) ), sid )) (MemberNames.canonType t canon)
 
                 _ ->
-                    ( ( "", sid ), canon )
+                    ( ( ( "", ( 0, 0 ) ), sid ), canon )
 
-        ranked : List Int -> MemberNames.Canon -> ( List ( String, Int ), MemberNames.Canon )
+        ranked : List Int -> MemberNames.Canon -> ( List ( ( String, ( Int, Int ) ), Int ), MemberNames.Canon )
         ranked ids canon0 =
             List.foldl
                 (\sid ( acc, canon ) ->

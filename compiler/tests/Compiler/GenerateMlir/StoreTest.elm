@@ -2,7 +2,7 @@ module Compiler.GenerateMlir.StoreTest exposing (suite)
 
 {-| A build that took a damaged cache file for a good one could emit wrong code. These tests check
 the file formats of the MLIR fragment cache in memory: the entry and the pack of
-`Compiler.GenerateMlir.Store`, and the bytes of a `Compiler.GenerateMlir.UnitRecord`. The store on
+`Compiler.GenerateMlir.Store`, and the bytes of the records of `Compiler.GenerateMlir.UnitRecord`. The store on
 disk is checked by `test/scripts/check-unit-cache.py`.
 
 The fixture is one entry of the kind `UnitEntry` with a short payload, and `record`.
@@ -22,6 +22,8 @@ What the tests establish:
   - "record: same bytes": two records that differ only in the lambda set of a function type and in
     the number of a type variable have the same bytes.
   - "record: cut short": no proper prefix of a record's bytes decodes.
+  - "pool record: round trip" and "pool record: cut short": the same two for the record of the type
+    descriptor pool.
 
 Among what is not tested: an entry of the kind `StateEntry` or one read as another kind, and a pack
 that is cut short or damaged.
@@ -35,7 +37,7 @@ import Compiler.Core.Id as Id
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Store as Store
-import Compiler.GenerateMlir.UnitRecord as UnitRecord exposing (UnitRecord)
+import Compiler.GenerateMlir.UnitRecord as UnitRecord exposing (PoolRecord, UnitRecord)
 import Compiler.IR.Mono as Mono
 import Dict
 import Eco.Hash
@@ -81,7 +83,8 @@ suite =
         , test "record: round trip" <|
             \_ ->
                 UnitRecord.decode (UnitRecord.encode (record (nthVar 7) Mono.topLegacy))
-                    |> Expect.equal (Just (record TypeIds.boxedMVarId Mono.topLegacy))
+                    |> Maybe.map contents
+                    |> Expect.equal (Just (contents (record TypeIds.boxedMVarId Mono.topLegacy)))
         , test "record: same bytes" <|
             \_ ->
                 bytesOf (UnitRecord.encode (record (nthVar 7) (Mono.LSet [])))
@@ -96,7 +99,39 @@ suite =
                     |> List.filterMap (\n -> UnitRecord.decode (take n bytes))
                     |> List.length
                     |> Expect.equal 0
+        , test "pool record: round trip" <|
+            \_ ->
+                UnitRecord.decodePool (UnitRecord.encodePool pool)
+                    |> Expect.equal (Just pool)
+        , test "pool record: cut short" <|
+            \_ ->
+                let
+                    bytes =
+                        UnitRecord.encodePool pool
+                in
+                List.range 0 (Bytes.width bytes - 1)
+                    |> List.filterMap (\n -> UnitRecord.decodePool (take n bytes))
+                    |> List.length
+                    |> Expect.equal 0
         ]
+
+
+{-| The record of a pool with two units.
+-}
+pool : PoolRecord
+pool =
+    { parts = [ { bucket = 0, key = key, fragment = stamp }, { bucket = 31, key = stamp, fragment = key } ]
+    , types = 12
+    , collisions = 1
+    }
+
+
+{-| Returns the record's parts in a form that `==` compares: on JavaScript it takes any two `Bytes`
+for equal, and the types are held as such.
+-}
+contents : UnitRecord -> ( UnitRecord, List ( Int, Int ), Maybe (List Mono.MonoType) )
+contents r =
+    ( { r | types = UnitRecord.noTypes }, UnitRecord.typeKeys r.types, UnitRecord.readTypes r.types )
 
 
 {-| The stamp `entry` is written under: 32 hexadecimal digits, as the format requires.
@@ -153,6 +188,8 @@ record var lambdas =
         , Mono.mRecord Dict.empty
         , Mono.MInt
         ]
+            |> List.indexedMap (\i t -> ( ( i, 2 ^ 52 - 1 - i ), t ))
+            |> UnitRecord.typesOf
     }
 
 

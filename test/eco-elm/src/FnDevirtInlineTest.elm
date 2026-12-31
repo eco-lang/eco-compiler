@@ -11,10 +11,10 @@ inside the list given to `BE.sequence`, around a literal `unsignedInt8 99`. With
 Exercises function-value devirtualization together with Bytes encoder fusion.
 With `ECO_MONO_LSS_DEVIRT_FN=1` the call `f n` carries the singleton lambda set
 for `sectionOf`, is devirtualized to a direct call and then inlined, which
-plants a `mono_inline_N` let inside the `BE.sequence` element list. The
+plants a `mono_inline$N` let inside the `BE.sequence` element list. The
 BytesFusion reifier (compiler/src/Compiler/GenerateMlir/BytesFusion) walks past
 that let; before the fix the leftover reference crashed MLIR emission with
-`lookupVar: unbound variable mono_inline_N`. The walked-past bindings are now
+`lookupVar: unbound variable mono_inline$N`. The walked-past bindings are now
 resolved at the fused-emit boundary in
 compiler/src/Compiler/GenerateMlir/Expr.elm (`resolveFusedLets`).
 

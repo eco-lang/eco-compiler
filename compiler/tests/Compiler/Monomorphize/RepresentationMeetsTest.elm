@@ -52,6 +52,7 @@ import Compiler.Config as Config
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Source as Src
 import Compiler.Monomorphize.RepresentationMeets as RM
 import Compiler.Pipeline.Steps as Steps
@@ -212,9 +213,17 @@ withCall parameter argument =
                     loop =
                         Mono.MonoTailFunc [ ( "m", parameter ), ( "x", argument ) ]
                             (Mono.MonoTailCall "loop" [ ( "m", Mono.MonoVarLocal "x" argument ) ] Mono.MInt)
-                            (Mono.mFunction Mono.topLegacy [ parameter, argument ] Mono.MInt)
+                            loopType
+
+                    loopType : Mono.MonoType
+                    loopType =
+                        Mono.mFunction Mono.topLegacy [ parameter, argument ] Mono.MInt
+
+                    -- Every node has an entry in the registry (MONO_005). The new one gets the next SpecId, its place in `nodes`.
+                    ( _, registry ) =
+                        Registry.getOrCreateSpecId (Mono.Global (ModuleName.Canonical ( "eco", "example" ) "TestMod") "loop") loopType g.registry
                 in
-                Steps.representation Pipeline.productionConfig globalTypeEnv (Mono.MonoGraph { g | nodes = Array.push (Just loop) g.nodes })
+                Steps.representation Pipeline.productionConfig globalTypeEnv (Mono.MonoGraph { g | nodes = Array.push (Just loop) g.nodes, registry = registry })
             )
         |> Result.map (\_ -> ())
 

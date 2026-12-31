@@ -38,6 +38,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BackendModule as Backend
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Data.BitSet as BitSet
 import Dict
@@ -199,6 +200,7 @@ generate leaves withFlags =
                 , listCallbacks = Dict.empty
                 , memberHomes = Dict.empty
                 , lambdaFacts = Mono.noLambdaFacts
+                , loaded = Loaded.everything
                 , repr = Mono.emptyReprInfo
                 }
     in

@@ -1,11 +1,12 @@
 module Compiler.MonoOpt.EraseWrappers exposing
-    ( EraseStats, emptyStats, erase, check, renderStats
-    , Options, Plan, CtorSpec, ctorSpecOf, plan, planFrom, planNothing, Rewritten, rewriteNodes, finish
-    , Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType
+    ( EraseStats, choiceStats, renderStats
+    , Options, Plan, CtorSpec, ctorSpecOf, plan, planNothing
+    , State, startState, rewriteNode
+    , Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType, eraseTypeMaybe, mentions
     )
 
 {-| A type that only wraps another, such as `type Id = Id String`, need not cost a
-heap object. This module erases such types from a monomorphized graph, so that a
+heap object. This module erases such types from a monomorphized program, so that a
 value of the type is represented as the value it wraps.
 
 A _wrapper_ is a custom type with one constructor, which has one field, its
@@ -27,8 +28,7 @@ held. An instantiation is left alone if
 Where a value of the type goes in the program is no reason
 (`Compiler.MonoOpt.RepresentationChoice.conflicts`).
 
-**Rewriting.** `rewriteNodes` changes the nodes, and `finish` makes the new graph
-from them. A call of an erased constructor with its argument becomes the argument,
+**Rewriting.** `rewriteNode` changes one node, and `Compiler.MonoOpt.EraseWrappersRun` a whole graph. A call of an erased constructor with its argument becomes the argument,
 and a path loses its `MonoUnbox` or `DtUnbox` steps out of an erased type. An
 erased constructor's node becomes the identity function at the same SpecId, so
 references to it, as in `List.map Id`, stay valid.
@@ -38,17 +38,18 @@ A direct call of one whose printed argument has a type that mentions an erased
 one keeps the original type in its `printType`, and the graph's `repr` keeps the
 original constructor shapes.
 
-@docs EraseStats, emptyStats, erase, check, renderStats
-@docs Options, Plan, CtorSpec, ctorSpecOf, plan, planFrom, planNothing, Rewritten, rewriteNodes, finish
-@docs Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType
+@docs EraseStats, choiceStats, renderStats
+@docs Options, Plan, CtorSpec, ctorSpecOf, plan, planNothing
+@docs State, startState, rewriteNode
+@docs Erasable, erasableFromList, erasableSize, erasableIsEmpty, isErasable, eraseType, eraseTypeMaybe, mentions
 
 -}
 
-import Array exposing (Array)
 import Compiler.Core.Id as Id
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Kernel.Visibility as Visibility
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Data.NonEmptyList as NE
@@ -382,7 +383,6 @@ eraseList e ts =
                     Just (Maybe.withDefault (Hash.value t) mt :: Maybe.withDefault (List.map Hash.value rest) mr)
 
 
-
 {-| Returns `payload`, the payload of the instantiation `listed`, with each type
 variable of `listed`'s arguments replaced by what stands at the same position in
 `actual`'s arguments. The two types must have one layout key. Lambda sets in
@@ -455,6 +455,7 @@ instantiateLike listed actual payload =
 
     else
         apply payload
+
 
 
 -- ====== CHOOSING ======
@@ -703,52 +704,19 @@ choose opts kv ctorShapes =
 -- ====== THE PASS ======
 
 
-{-| Erases the wrappers of `graph` that the options and `kv` allow, by the rules of
-the module docstring, and returns the graph with what was done. `kv` must have been
-taken from `graph`.
--}
-erase :
-    Options
-    -> KernelVisible.KvSet
-    -> Mono.MonoGraph
-    -> ( Mono.MonoGraph, EraseStats )
-erase opts kv graph =
-    let
-        p =
-            plan opts kv graph
-    in
-    if erasableIsEmpty p.erasable then
-        ( graph, choiceStats p.choice )
-
-    else
-        finish p (rewriteNodes p (\_ -> False) (\x _ -> ( Nothing, x )) () graph) graph
-
-
 {-| What is to be erased from a graph, decided before any node is changed.
 
-`ctorSpecs` holds the constructors of erased types that have a node, by SpecId,
-each with its home module, its shape and the type it builds. `ctorShapes` is the
+`ctorSpecs` holds the constructors of erased types that have a node, by SpecId. It is asked only when something is
+erased. Each has its home module, its shape and the type it builds. `ctorShapes` is the
 graph's table of constructor shapes as it will be after the erasure.
 
 -}
 type alias Plan =
     { erasable : Erasable
     , choice : Choice
-    , ctorSpecs : Dict Int CtorSpec
+    , ctorSpecs : Reads.SpecTable CtorSpec
     , ctorShapes : Mono.LayoutMap (List Mono.CtorShape)
     }
-
-
-{-| Decides what to erase from `graph`, by the rules of the module docstring, without
-changing it. The arguments are those of `erase`.
--}
-plan :
-    Options
-    -> KernelVisible.KvSet
-    -> Mono.MonoGraph
-    -> Plan
-plan opts kv (Mono.MonoGraph g) =
-    planFrom opts kv g.ctorShapes (Array.map (Maybe.andThen ctorSpecOf) g.nodes)
 
 
 {-| A node that is a constructor: its home module, its shape and the type it builds.
@@ -769,16 +737,17 @@ ctorSpecOf node =
             Nothing
 
 
-{-| Decides what `plan` does, from the constructor shapes of a graph and the
-constructors among its nodes, by SpecId.
+{-| Decides what to erase, by the rules of the module docstring, from the constructor shapes of the program. `kv` must
+have been taken from the same program. `ctors` has the constructors among its nodes. They decide nothing: the plan keeps
+those of the erased types.
 -}
-planFrom :
+plan :
     Options
     -> KernelVisible.KvSet
     -> Mono.LayoutMap (List Mono.CtorShape)
-    -> Array (Maybe CtorSpec)
+    -> Reads.SpecTable CtorSpec
     -> Plan
-planFrom opts kv ctorShapes ctors =
+plan opts kv ctorShapes ctors =
     let
         choice =
             choose opts kv ctorShapes
@@ -787,28 +756,21 @@ planFrom opts kv ctorShapes ctors =
             choice.erasable
     in
     if erasableIsEmpty e then
-        { erasable = e, choice = choice, ctorSpecs = Dict.empty, ctorShapes = ctorShapes }
+        { erasable = e, choice = choice, ctorSpecs = ctors, ctorShapes = ctorShapes }
 
     else
         { erasable = e
         , choice = choice
         , ctorSpecs =
-            Array.foldl
-                (\maybeCtor ( acc, i ) ->
-                    case maybeCtor of
-                        Just (( _, _, t ) as ctor) ->
-                            if isErasable e t then
-                                ( Dict.insert i ctor acc, i + 1 )
+            Reads.derive
+                (\_ (( _, _, built ) as ctor) ->
+                    if isErasable e built then
+                        Reads.Known ctor
 
-                            else
-                                ( acc, i + 1 )
-
-                        Nothing ->
-                            ( acc, i + 1 )
+                    else
+                        Reads.Absent
                 )
-                ( Dict.empty, 0 )
                 ctors
-                |> Tuple.first
         , ctorShapes =
             Mono.layoutMapFoldl
                 (\key shapes acc ->
@@ -833,14 +795,14 @@ planFrom opts kv ctorShapes ctors =
         }
 
 
-{-| Returns the plan that erases nothing from a graph with the constructor shapes
-`ctorShapes`.
+{-| Returns the plan that erases nothing from a program with the constructor shapes
+`ctorShapes` and the constructors `ctors`.
 -}
-planNothing : Mono.LayoutMap (List Mono.CtorShape) -> Plan
-planNothing ctorShapes =
+planNothing : Mono.LayoutMap (List Mono.CtorShape) -> Reads.SpecTable CtorSpec -> Plan
+planNothing ctorShapes ctors =
     { erasable = emptyErasable
     , choice = { erasable = emptyErasable, ctors = Set.empty, excludedKv = 0, excludedCycle = 0, excludedUnboxed = 0 }
-    , ctorSpecs = Dict.empty
+    , ctorSpecs = ctors
     , ctorShapes = ctorShapes
     }
 
@@ -852,24 +814,30 @@ choiceStats choice =
     { emptyStats | excludedKv = choice.excludedKv, excludedCycle = choice.excludedCycle, excludedUnboxed = choice.excludedUnboxed }
 
 
-{-| The outcome of `rewriteNodes`, from which `finish` makes a graph.
-
-`nextLambda` is the first lambda index still free, after those given to the
-identity functions. `extra` is the final context of the extra step, and `visited`
-holds the SpecIds of the nodes that were rewritten or replaced.
-
+{-| What is passed on from node to node: the first lambda index still free, what the erasure has done, the context of
+the extra step, and the erased forms of types that have been worked out.
 -}
-type alias Rewritten ctx =
-    { nodes : Array (Maybe Mono.MonoNode)
-    , nextLambda : Int
+type alias State ctx =
+    { nextLambda : Int
     , counts : Counts
     , extra : ctx
-    , visited : Set Int
+    , memo : EraseMemo
     }
 
 
-{-| Rewrites the nodes of the graph by the plan, and lets another rewrite, `extra`,
-share the traversal of each node.
+{-| Returns the state before the first node, with the first free lambda index and the context of the extra step.
+-}
+startState : Int -> ctx -> State ctx
+startState nextLambda extra =
+    { nextLambda = nextLambda
+    , counts = { calls = 0, steps = 0, lastRemoved = Nothing, notes = Reads.noNotes }
+    , extra = extra
+    , memo = Kv.empty
+    }
+
+
+{-| Rewrites the node `specId` by the plan, and lets another rewrite, `extra`, share the traversal. `ownType` is the
+type of `specId` in the registry. `Nothing` means that the node stays as it is.
 
 The node of an erased constructor becomes the identity function on the payload.
 In any other node that mentions an erased type the expressions are rewritten
@@ -878,232 +846,88 @@ erased afterwards. `extra` therefore sees types from before the erasure, and has
 to apply `eraseType` to one it looks up.
 
 A node that mentions no erased type is traversed only if `extraTouches` gives
-`True` for it, and then only `extra` is run on it. The remaining nodes are kept as
-they are. `extra` is not run on the identity functions.
+`True` for it, and then only `extra` is run on it. `extra` is not run on the identity functions.
 
 -}
-rewriteNodes : Plan -> (Mono.MonoNode -> Bool) -> (ctx -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, ctx )) -> ctx -> Mono.MonoGraph -> Rewritten ctx
-rewriteNodes p extraTouches extra ctx0 (Mono.MonoGraph g) =
+rewriteNode :
+    Plan
+    -> (Mono.MonoNode -> Bool)
+    -> (ctx -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, ctx ))
+    -> Mono.MonoType
+    -> Mono.SpecId
+    -> Mono.MonoNode
+    -> State ctx
+    -> Reads.Noted ( Maybe Mono.MonoNode, State ctx )
+rewriteNode p extraTouches extra ownType specId node st =
     let
+        e : Erasable
         e =
             p.erasable
 
+        erasing : Bool
         erasing =
             not (erasableIsEmpty e)
 
-        eraseTypes node memo =
-            if erasing then
-                Tuple.mapFirst (Maybe.withDefault node) (Traverse.mapNodeTypesMaybe (eraseTypeMemo e) memo node)
+        eraseTypes : Mono.MonoNode -> ( Mono.MonoNode, EraseMemo )
+        eraseTypes changed =
+            Tuple.mapFirst (Maybe.withDefault changed) (Traverse.mapNodeTypesMaybe (eraseTypeMemo e) st.memo changed)
 
-            else
-                ( node, memo )
+        expressions : () -> Reads.Noted ( Maybe Mono.MonoNode, State ctx )
+        expressions () =
+            let
+                counts : Counts
+                counts =
+                    st.counts
 
-        mentionsErased node =
-            erasing && Traverse.anyNodeType (mentions e) node
+                mentionsErased : Bool
+                mentionsErased =
+                    erasing && Traverse.anyNodeType (mentions e) node
+            in
+            if mentionsErased || extraTouches node then
+                let
+                    ( node1, ( counts1, extra1 ) ) =
+                        rewriteNodeExprs mentionsErased e p.ctorSpecs extra node ( { counts | notes = Reads.noNotes }, st.extra )
 
-        ( nodes, ( _, lam, ( counts, ctx, ( visited, _ ) ) ) ) =
-            Array.foldl
-                (\maybeNode ( acc, ( i, l, ( cnt, x, ( vis, memo ) ) ) ) ->
-                    let
-                        st =
-                            ( cnt, x )
-                    in
-                    case ( maybeNode, Dict.get i p.ctorSpecs ) of
-                        ( Just _, Just ( home, shape, _ ) ) ->
-                            let
-                                -- From the registry, to agree with the SpecId's entry there: the
-                                -- shape can hold other ids for its type variables.
-                                payload =
-                                    case Array.get i g.registry.reverseMapping |> Maybe.andThen identity of
-                                        Just ( _, Mono.MFunction _ [ par ] _ ) ->
-                                            Hash.value par
-
-                                        _ ->
-                                            List.head shape.fieldTypes |> Maybe.withDefault Mono.MUnit
-                            in
-                            let
-                                ( node1, memo1 ) =
-                                    eraseTypes (identityNode home payload l) memo
-                            in
-                            ( Array.push (Just node1) acc, ( i + 1, l + 1, ( cnt, x, ( Set.insert i vis, memo1 ) ) ) )
-
-                        ( Just node, Nothing ) ->
-                            if mentionsErased node then
-                                let
-                                    ( node1, ( cnt1, x1 ) ) =
-                                        rewriteNodeExprs True e p.ctorSpecs extra node st
-
-                                    ( node2, memo1 ) =
-                                        eraseTypes node1 memo
-                                in
-                                ( Array.push (Just node2) acc, ( i + 1, l, ( cnt1, x1, ( Set.insert i vis, memo1 ) ) ) )
-
-                            else if extraTouches node then
-                                let
-                                    ( node1, ( cnt1, x1 ) ) =
-                                        rewriteNodeExprs False e p.ctorSpecs extra node st
-                                in
-                                ( Array.push (Just node1) acc, ( i + 1, l, ( cnt1, x1, ( Set.insert i vis, memo ) ) ) )
-
-                            else
-                                ( Array.push maybeNode acc, ( i + 1, l, ( cnt, x, ( vis, memo ) ) ) )
-
-                        ( Nothing, _ ) ->
-                            ( Array.push Nothing acc, ( i + 1, l, ( cnt, x, ( vis, memo ) ) ) )
-                )
-                ( Array.empty, ( 0, g.nextLambdaIndex, ( { calls = 0, steps = 0, lastRemoved = Nothing }, ctx0, ( Set.empty, Kv.empty ) ) ) )
-                g.nodes
-    in
-    { nodes = nodes, nextLambda = lam, counts = counts, extra = ctx, visited = visited }
-
-
-{-| Returns the graph with the rewritten nodes in it, and what was done.
-
-If the plan erases something, more than the nodes changes. The
-constructor shapes are those of the plan, the types in the registry are erased, and
-the call edges of the visited nodes are computed again. A lambda-set member that
-was an erased constructor is recorded as a global. The graph's `repr` gets the
-erased types, and the original constructor shapes unless it has some already.
-
--}
-finish : Plan -> Rewritten ctx -> Mono.MonoGraph -> ( Mono.MonoGraph, EraseStats )
-finish p rewritten (Mono.MonoGraph g) =
-    let
-        e =
-            p.erasable
-    in
-    if erasableIsEmpty e then
-        ( Mono.MonoGraph { g | nodes = rewritten.nodes }, choiceStats p.choice )
-
-    else
-        let
-            erasedKeys =
-                Mono.layoutMapFoldl
-                    (\key _ acc ->
-                        if isErasable e key then
-                            Mono.layoutMapInsert key () acc
+                    ( node2, memo1 ) =
+                        if mentionsErased then
+                            eraseTypes node1
 
                         else
-                            acc
-                    )
-                    g.repr.erasedKeys
-                    g.ctorShapes
+                            ( node1, st.memo )
+                in
+                Reads.noted counts1.notes ( Just node2, { st | counts = counts1, extra = extra1, memo = memo1 } )
 
-            erasedCtorNames : Set ( String, String )
-            erasedCtorNames =
-                Dict.values p.ctorSpecs
-                    |> List.map (\( home, shape, _ ) -> ( ModuleName.toComparableCanonical home, shape.name ))
-                    |> Set.fromList
-
-            registry =
-                g.registry
-
-            repr =
-                g.repr
-
-            stats =
-                choiceStats p.choice
-        in
-        ( Mono.MonoGraph
-            { g
-                | nodes = rewritten.nodes
-                , nextLambdaIndex = rewritten.nextLambda
-                , ctorShapes = p.ctorShapes
-                , callEdges =
-                    Array.indexedMap
-                        (\i edges ->
-                            if Set.member i rewritten.visited then
-                                Array.get i rewritten.nodes |> Maybe.andThen identity |> Maybe.map Traverse.specEdgesOfNode
-
-                            else
-                                edges
-                        )
-                        g.callEdges
-                , registry =
-                    { registry
-                        | reverseMapping =
-                            Array.map
-                                (\entry ->
-                                    case entry of
-                                        Just ( gl, t ) ->
-                                            case eraseTypeMaybe e t of
-                                                Just t1 ->
-                                                    Just ( gl, t1 )
-
-                                                Nothing ->
-                                                    entry
-
-                                        Nothing ->
-                                            entry
-                                )
-                                registry.reverseMapping
-                    }
-                , lssMemberOrigins =
-                    Dict.map
-                        (\_ origin ->
-                            case origin of
-                                Mono.OriginCtor home name ->
-                                    if Set.member ( ModuleName.toComparableCanonical home, name ) erasedCtorNames then
-                                        Mono.OriginGlobal home name
-
-                                    else
-                                        origin
-
-                                _ ->
-                                    origin
-                        )
-                        g.lssMemberOrigins
-                , repr =
-                    { repr
-                        | printShapes =
-                            if Mono.layoutMapValues repr.printShapes |> List.isEmpty then
-                                changedShapes p.ctorShapes g.ctorShapes
-
-                            else
-                                repr.printShapes
-                        , erasedKeys = erasedKeys
-                    }
-            }
-        , { stats
-            | erasedCtors = Set.size p.choice.ctors
-            , erasedKeys = erasableSize e
-            , ctorCallsRemoved = rewritten.counts.calls
-            , unboxStepsRemoved = rewritten.counts.steps
-          }
-        )
-
-
-{-| Returns the entries of `before` that `after`, the table once wrapper types are erased,
-does not have in the same form: the erased types, and those that mention one. A type the
-erasure does not concern has no entry, so that whether the program has an erased wrapper at
-all shows only in the types that mention one.
--}
-changedShapes : Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
-changedShapes after before =
-    let
-        sameShape : Mono.CtorShape -> Mono.CtorShape -> Bool
-        sameShape a b =
-            a.name == b.name && a.tag == b.tag && sameList Mono.eqKeyLayout a.fieldTypes b.fieldTypes
-
-        sameList : (a -> a -> Bool) -> List a -> List a -> Bool
-        sameList same xs ys =
-            List.length xs == List.length ys && List.all identity (List.map2 same xs ys)
+            else
+                Reads.noted Reads.noNotes ( Nothing, st )
     in
-    Mono.layoutMapFoldl
-        (\key shapes acc ->
-            case Mono.layoutMapGet key after of
-                Just shapes1 ->
-                    if sameList sameShape shapes shapes1 then
-                        acc
+    if not erasing then
+        expressions ()
 
-                    else
-                        Mono.layoutMapInsert key shapes acc
+    else
+        case Reads.ofSpec specId p.ctorSpecs of
+            Reads.Known ( home, shape, _ ) ->
+                let
+                    -- From the registry, to agree with the SpecId's entry there: the
+                    -- shape can hold other ids for its type variables.
+                    payload : Mono.MonoType
+                    payload =
+                        case ownType of
+                            Mono.MFunction _ [ par ] _ ->
+                                Hash.value par
 
-                Nothing ->
-                    Mono.layoutMapInsert key shapes acc
-        )
-        Mono.layoutMapEmpty
-        before
+                            _ ->
+                                List.head shape.fieldTypes |> Maybe.withDefault Mono.MUnit
+
+                    ( node1, memo1 ) =
+                        eraseTypes (identityNode home payload st.nextLambda)
+                in
+                Reads.noted Reads.noNotes ( Just node1, { st | nextLambda = st.nextLambda + 1, memo = memo1 } )
+
+            Reads.Absent ->
+                expressions ()
+
+            Reads.NotLoaded miss ->
+                Reads.noted (Reads.note miss Reads.noNotes) ( Nothing, st )
 
 
 {-| Returns a definition of the identity function on `payload`, whose closure has the
@@ -1134,7 +958,8 @@ identityNode home payload lambdaIndex =
         fnType
 
 
-{-| How many constructor calls and unbox steps the erasure has removed.
+{-| How many constructor calls and unbox steps the erasure has removed, and what it asked for in this node and is not
+loaded.
 
 `lastRemoved` is set when the latest step of the traversal removed a constructor
 call. It holds the argument that took the call's place and the type of the call,
@@ -1142,7 +967,7 @@ which `setPrintType` needs.
 
 -}
 type alias Counts =
-    { calls : Int, steps : Int, lastRemoved : Maybe ( Mono.MonoExpr, Mono.MonoType ) }
+    { calls : Int, steps : Int, lastRemoved : Maybe ( Mono.MonoExpr, Mono.MonoType ), notes : Reads.Notes }
 
 
 {-| Rewrites the expressions in the body of a definition, a tail function or a port,
@@ -1159,7 +984,7 @@ every step of the erasure clears or sets anew.
 rewriteNodeExprs :
     Bool
     -> Erasable
-    -> Dict Int a
+    -> Reads.SpecTable CtorSpec
     -> (ctx -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, ctx ))
     -> Mono.MonoNode
     -> ( Counts, ctx )
@@ -1294,15 +1119,19 @@ or `Nothing` if it does not change, and the updated counts. A call of an erased
 constructor becomes its argument, and the paths in a `MonoDestruct` or in the
 decision tree of a `case` lose their steps out of erased types.
 -}
-rewriteExpr : Erasable -> Dict Int a -> Counts -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, Counts )
+rewriteExpr : Erasable -> Reads.SpecTable CtorSpec -> Counts -> Mono.MonoExpr -> ( Maybe Mono.MonoExpr, Counts )
 rewriteExpr e ctorSpecs cnt expr =
     case expr of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) [ arg ] callType _ ->
-            if Dict.member specId ctorSpecs then
-                ( Just arg, { cnt | calls = cnt.calls + 1, lastRemoved = Just ( arg, callType ) } )
+            case Reads.ofSpec specId ctorSpecs of
+                Reads.Known _ ->
+                    ( Just arg, { cnt | calls = cnt.calls + 1, lastRemoved = Just ( arg, callType ) } )
 
-            else
-                ( Nothing, cnt )
+                Reads.Absent ->
+                    ( Nothing, cnt )
+
+                Reads.NotLoaded miss ->
+                    ( Nothing, { cnt | notes = Reads.note miss cnt.notes } )
 
         Mono.MonoDestruct (Mono.MonoDestructor name path ty) inner t ->
             let
@@ -1456,42 +1285,3 @@ eraseDecider e decider n =
 
                 [] ->
                     ( decider, n )
-
-
-
--- ====== CHECK (MONO_031) ======
-
-
-{-| Checks that the nodes of a graph no longer mention the types its
-`repr.erasedKeys` lists, and returns one message for each node that does. The types
-looked at are those of `Traverse.anyNodeType`, so a call's `printType`, which keeps
-an erased type on purpose, is not among them.
--}
-check : Mono.MonoGraph -> List String
-check (Mono.MonoGraph g) =
-    let
-        e : Erasable
-        e =
-            Mono.layoutMapFoldl (\key _ acc -> erasableInsert key Mono.MUnit acc) emptyErasable g.repr.erasedKeys
-    in
-    if erasableIsEmpty e then
-        []
-
-    else
-        Array.foldl
-            (\maybeNode ( acc, i ) ->
-                case maybeNode of
-                    Just node ->
-                        if Traverse.anyNodeType (mentions e) node then
-                            ( ("MONO_031 violation (spec " ++ String.fromInt i ++ "): a type still mentions an erased wrapper") :: acc, i + 1 )
-
-                        else
-                            ( acc, i + 1 )
-
-                    Nothing ->
-                        ( acc, i + 1 )
-            )
-            ( [], 0 )
-            g.nodes
-            |> Tuple.first
-            |> List.reverse

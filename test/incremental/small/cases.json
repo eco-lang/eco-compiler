@@ -1,0 +1,3205 @@
+{
+    "r1-chain-lost": {
+        "why": "Rule 1. C.f loses its $sret worker. B.g, which returns its result and loops, has none, and H.h calls B.g.",
+        "expect": "skip",
+        "edit": [
+            [
+                "C.elm",
+                "        ( acc, n )\n",
+                "        pick n (List.map (\\i -> ( i, acc )) (List.range n acc))\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r1-chain-gained": {
+        "why": "Rule 1. C.f gains a $sret worker. B.g, which returns its result and loops, has none, and H.h calls B.g.",
+        "expect": "skip",
+        "edit": [
+            [
+                "C.elm",
+                "        pick n (List.map (\\i -> ( i, acc )) (List.range n acc))\n",
+                "        ( acc, n )\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r1-sret-chain-lost": {
+        "why": "Rule 1, fault E. C.f loses its $sret worker, so B.g, which returns the result of C.f, loses its own, which H.h calls.",
+        "edit": [
+            [
+                "C.elm",
+                "( acc, n + 1 )",
+                "pick (List.reverse [ ( acc, n ), ( n, acc ) ])"
+            ]
+        ],
+        "parts": 5
+    },
+    "r1-sret-chain-gained": {
+        "why": "Rule 1, fault E. C.f gains a $sret worker, so B.g, which returns the result of C.f, gains one too.",
+        "edit": [
+            [
+                "C.elm",
+                "pick (List.reverse [ ( acc, n ), ( n, acc ) ])",
+                "( acc, n + 1 )"
+            ]
+        ],
+        "parts": 5
+    },
+    "r1-ring": {
+        "why": "Rule 1. Only H is edited. C.f, which is not loaded, has a $sret worker, and must keep it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "H.elm",
+                "    String.fromInt (a + b * c - d)\n",
+                "    String.fromInt (a + b * c + d)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "r1-mutual-gained": {
+        "why": "Rule 1. f and g return each other's result. f starts to fit, so both gain a $sret worker, which a stored \"no\" would forbid.",
+        "expect": "skip",
+        "edit": [
+            [
+                "F.elm",
+                "        pick n (List.map (\\i -> ( i, acc )) (List.range n acc))\n",
+                "        ( acc, n )\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r1-mutual-lost": {
+        "why": "Rule 1. f and g return each other's result. f stops fitting, so both lose the $sret worker.",
+        "expect": "skip",
+        "edit": [
+            [
+                "F.elm",
+                "        ( acc, n )\n",
+                "        pick n (List.map (\\i -> ( i, acc )) (List.range n acc))\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r1-split-lost": {
+        "why": "Rule 1. B.g passes its pair on whole to C.f, which stops taking it apart. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "C.elm",
+                "        Tuple.first p\n",
+                "        keep [ p, p ]\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "r1-split-gained": {
+        "why": "Rule 1. B.g passes its pair on whole to C.f, which starts to take it apart only. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "C.elm",
+                "        keep [ p, p ]\n",
+                "        Tuple.first p\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "r1-split-ring": {
+        "why": "Rule 1. Only H is edited, which passes a new pair to B.g, which passes it on to C.f. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "H.elm",
+                "    String.fromInt (B.g ( n, n + 1 ) 3 + B.g ( n + 2, 4 ) n)\n",
+                "    String.fromInt (B.g ( n, n + 1 ) 3 + B.g ( n + 2, 5 ) n)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "r1-psplit-chain-lost": {
+        "why": "Rule 1. C.f loses its $psplit worker, so B.g loses the one it has because it passes its pair on whole to C.f, and H.h must call both without.",
+        "edit": [
+            [
+                "C.elm",
+                "Tuple.first p",
+                "keep [ p, p ]"
+            ]
+        ],
+        "parts": 6
+    },
+    "r1-psplit-chain-gained": {
+        "why": "Rule 1. C.f gains a $psplit worker, so B.g, which passes its pair on whole to C.f, gains one too.",
+        "edit": [
+            [
+                "C.elm",
+                "keep [ p, p ]",
+                "Tuple.first p"
+            ]
+        ],
+        "parts": 6
+    },
+    "r1-psplit-ring": {
+        "why": "Rule 1. Only H is edited. B.g keeps its $psplit worker, although C.f is not loaded.",
+        "edit": [
+            [
+                "H.elm",
+                "n + 2, 4",
+                "n + 2, 5"
+            ]
+        ],
+        "parts": 2
+    },
+    "r1-split-mutual": {
+        "why": "Rule 1. g passes its pair on to f, and f starts to pass it back. The $psplit decision then hangs on itself and both lose their workers; a stored \"yes\" would keep them.",
+        "edit": [
+            [
+                "F.elm",
+                "        Tuple.first p\n",
+                "        g p 3\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "r1-thunk": {
+        "why": "Rule 1. A constant behind two aliases becomes a computed value.",
+        "expect": "skip",
+        "edit": [
+            [
+                "N.elm",
+                "    4096\n",
+                "    String.length (String.repeat 3 \"ab\")\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "r1-thunk-asks": {
+        "why": "Rule 1. A constant is computed from a constant of another module, which stops being one that is known at compile time.",
+        "edit": [
+            [
+                "M.elm",
+                "    pi * 3\n",
+                "    toFloat (String.length (String.repeat 3 \"ab\"))\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "hoist-two-types": {
+        "why": "Two functions of H share a constant that has another type in each, by what is known of the functions in it. The edit swaps the order in which they are found, and the facts of the constant must not change with it.",
+        "edit": [
+            [
+                "A.elm",
+                "    [ H.f n\n    , H.g n\n",
+                "    [ H.g n\n    , H.f n\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "gone-inlined": {
+        "why": "Rule 3, fault B. The edited function is copied into its caller and dropped, so nothing in the output has its name.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "    n + 1\n",
+                "    n + 2\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "gone-chain": {
+        "why": "Rule 3, fault B. The edited function is copied through two modules and dropped.",
+        "expect": "skip",
+        "edit": [
+            [
+                "E.elm",
+                "    n + 1\n",
+                "    n + 2\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "lam-late-2-1": {
+        "why": "Rule 4. D starts to use a function whose lambda comes from 2 modules away and goes through 1 more function.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + n\n",
+                "        d (n - 1) + H.h n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-late-8-1": {
+        "why": "Rule 4. D starts to use a function whose lambda comes from 8 modules away and goes through 1 more function.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + n\n",
+                "        d (n - 1) + H.h n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-late-8-2": {
+        "why": "Rule 4. D starts to use a function whose lambda comes from 8 modules away and goes through 2 more functions.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + n\n",
+                "        d (n - 1) + H.h n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-late-8-3": {
+        "why": "Rule 4. D starts to use a function whose lambda comes from 8 modules away and goes through 3 more functions.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + n\n",
+                "        d (n - 1) + H.h n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "capture-gained": {
+        "why": "Rule 4, fault C. The lambda given to List.map gains a capture. Its owner and number stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + 5) (List.range 0 n))\n",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + n) (List.range 0 n))\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "capture-lost": {
+        "why": "Rule 4, fault C. The lambda given to List.map loses its capture.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + n) (List.range 0 n))\n",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + 5) (List.range 0 n))\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "capture-gained-user": {
+        "why": "Rule 4, fault C. The lambda given to W.w, of another module, gains a capture.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + W.w (\\x -> x + 5) n\n",
+                "        d (n - 1) + W.w (\\x -> x + n) n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "shift-0": {
+        "why": "Rule 3, fault A. W.w is edited. Its caller O.o copied a function that was dropped, 0 forwarders away, so without it the numbers of the lambdas of O.o shift.",
+        "expect": "skip",
+        "edit": [
+            [
+                "W.elm",
+                "        f 1 2\n",
+                "        f 4 2\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "shift-1": {
+        "why": "Rule 3, fault A. W.w is edited. Its caller O.o copied a function that was dropped, 1 forwarders away, so without it the numbers of the lambdas of O.o shift.",
+        "expect": "skip",
+        "edit": [
+            [
+                "W.elm",
+                "        f 1 2\n",
+                "        f 4 2\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "shift-2": {
+        "why": "Rule 3, fault A. W.w is edited. Its caller O.o copied a function that was dropped, 2 forwarders away, so without it the numbers of the lambdas of O.o shift.",
+        "expect": "skip",
+        "edit": [
+            [
+                "W.elm",
+                "        f 1 2\n",
+                "        f 4 2\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "shift-3": {
+        "why": "Rule 3, fault A. W.w is edited. Its caller O.o copied a function that was dropped, 3 forwarders away, so without it the numbers of the lambdas of O.o shift.",
+        "expect": "skip",
+        "edit": [
+            [
+                "W.elm",
+                "        f 1 2\n",
+                "        f 4 2\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "shift-5": {
+        "why": "Rule 3, fault A. W.w is edited. Its caller O.o copied a function that was dropped, 5 forwarders away, so without it the numbers of the lambdas of O.o shift.",
+        "expect": "skip",
+        "edit": [
+            [
+                "W.elm",
+                "        f 1 2\n",
+                "        f 4 2\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "inner-lambda": {
+        "why": "Rule 4, fault D. The lambda given to List.map gets a lambda inside it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + 5) (List.range 0 n))\n",
+                "        d (n - 1) + List.sum (List.map (\\w -> List.sum (List.map (\\v -> v + w) [ 5, w ])) (List.range 0 n))\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "inner-lambda-lost": {
+        "why": "Rule 4, fault D. The lambda inside the one given to List.map goes.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map (\\w -> W.w (\\v -> v + 1) w) (List.range 0 n))\n",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + 5) (List.range 0 n))\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "inner-lambda-new": {
+        "why": "Rule 4, fault D. The lambda given to List.map gets a lambda inside it, which goes to W.w.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map (\\w -> w + W.k) (List.range 0 n))\n",
+                "        d (n - 1) + List.sum (List.map (\\w -> W.w (\\v -> v + 1) w) (List.range 0 n))\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "deep-sret-3": {
+        "why": "Rule 1, fault E. The caller of a chain of 3 functions that return one another's tuple is edited. The $sret workers must stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "                d (n - 1) + a - b\n",
+                "                d (n - 1) + a + b\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-sret-6": {
+        "why": "Rule 1, fault E. The caller of a chain of 6 functions that return one another's tuple is edited. The $sret workers must stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "                d (n - 1) + a - b\n",
+                "                d (n - 1) + a + b\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-sret-10": {
+        "why": "Rule 1, fault E. The caller of a chain of 10 functions that return one another's tuple is edited. The $sret workers must stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "                d (n - 1) + a - b\n",
+                "                d (n - 1) + a + b\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-split-3": {
+        "why": "Rule 1. The caller of a chain of functions that pass a pair on, 3 modules deep, is edited. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + C3.c ( n, 7 ) 3\n",
+                "        d (n - 1) + C3.c ( n, 9 ) 3\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-split-6": {
+        "why": "Rule 1. The caller of a chain of functions that pass a pair on, 6 modules deep, is edited. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + C6.c ( n, 7 ) 3\n",
+                "        d (n - 1) + C6.c ( n, 9 ) 3\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-split-10": {
+        "why": "Rule 1. The caller of a chain of functions that pass a pair on, 10 modules deep, is edited. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + C10.c ( n, 7 ) 3\n",
+                "        d (n - 1) + C10.c ( n, 9 ) 3\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-psplit-6": {
+        "why": "Rule 1, fault E. The caller of a chain of 7 functions with a $psplit worker each is edited. The chain is longer than the ring, and the workers must stay.",
+        "edit": [
+            [
+                "H.elm",
+                "n + 2, 4",
+                "n + 2, 5"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-psplit-10": {
+        "why": "Rule 1, fault E. The caller of a chain of 11 functions with a $psplit worker each is edited. The chain is longer than the ring, and the workers must stay.",
+        "edit": [
+            [
+                "H.elm",
+                "n + 2, 4",
+                "n + 2, 5"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-leaf-3": {
+        "why": "Rule 1, fault E. The edited function ends a chain of 3 functions that return one another's tuple, and needs all of them for its own $sret worker.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        ( n, 5 )\n",
+                "        ( n, 6 )\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-pass-3": {
+        "why": "Rule 1. The edited function passes its pair on to a chain of functions, 3 modules deep. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        C3.c p n + 5\n",
+                "        C3.c p n + 6\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-leaf-6": {
+        "why": "Rule 1, fault E. The edited function ends a chain of 6 functions that return one another's tuple, and needs all of them for its own $sret worker.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        ( n, 5 )\n",
+                "        ( n, 6 )\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-pass-6": {
+        "why": "Rule 1. The edited function passes its pair on to a chain of functions, 6 modules deep. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        C6.c p n + 5\n",
+                "        C6.c p n + 6\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-leaf-10": {
+        "why": "Rule 1, fault E. The edited function ends a chain of 10 functions that return one another's tuple, and needs all of them for its own $sret worker.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        ( n, 5 )\n",
+                "        ( n, 6 )\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-pass-10": {
+        "why": "Rule 1. The edited function passes its pair on to a chain of functions, 10 modules deep. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        C10.c p n + 5\n",
+                "        C10.c p n + 6\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-psplit-leaf-6": {
+        "why": "Rule 1, fault E. The edited function passes its pair on to a chain of 7 functions, and its own $psplit worker needs those of all.",
+        "edit": [
+            [
+                "D.elm",
+                "+ 5",
+                "+ 6"
+            ]
+        ],
+        "parts": 2
+    },
+    "deep-psplit-leaf-10": {
+        "why": "Rule 1, fault E. The edited function passes its pair on to a chain of 11 functions, and its own $psplit worker needs those of all.",
+        "edit": [
+            [
+                "D.elm",
+                "+ 5",
+                "+ 6"
+            ]
+        ],
+        "parts": 2
+    },
+    "bucket-up": {
+        "why": "Rule 5, fault F. The live specs of B go from 256 to 257, so the number of its units changes.",
+        "expect": "skip",
+        "edit": [
+            [
+                "U.elm",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255 ])\n",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255, B.f256 ])\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "bucket-down": {
+        "why": "Rule 5, fault F. The live specs of B go from 257 to 256, so the number of its units changes.",
+        "expect": "skip",
+        "edit": [
+            [
+                "U.elm",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255, B.f256 ])\n",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255 ])\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "bucket-replace": {
+        "why": "Rule 5. One of the 256 live specs of B dies and another becomes live: the number of units stays.",
+        "expect": "skip",
+        "edit": [
+            [
+                "U.elm",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f255 ])\n",
+                "    String.fromInt (List.foldl (\\f acc -> acc + f n 1) 0 [ B.f0, B.f1, B.f2, B.f3, B.f4, B.f5, B.f6, B.f7, B.f8, B.f9, B.f10, B.f11, B.f12, B.f13, B.f14, B.f15, B.f16, B.f17, B.f18, B.f19, B.f20, B.f21, B.f22, B.f23, B.f24, B.f25, B.f26, B.f27, B.f28, B.f29, B.f30, B.f31, B.f32, B.f33, B.f34, B.f35, B.f36, B.f37, B.f38, B.f39, B.f40, B.f41, B.f42, B.f43, B.f44, B.f45, B.f46, B.f47, B.f48, B.f49, B.f50, B.f51, B.f52, B.f53, B.f54, B.f55, B.f56, B.f57, B.f58, B.f59, B.f60, B.f61, B.f62, B.f63, B.f64, B.f65, B.f66, B.f67, B.f68, B.f69, B.f70, B.f71, B.f72, B.f73, B.f74, B.f75, B.f76, B.f77, B.f78, B.f79, B.f80, B.f81, B.f82, B.f83, B.f84, B.f85, B.f86, B.f87, B.f88, B.f89, B.f90, B.f91, B.f92, B.f93, B.f94, B.f95, B.f96, B.f97, B.f98, B.f99, B.f100, B.f101, B.f102, B.f103, B.f104, B.f105, B.f106, B.f107, B.f108, B.f109, B.f110, B.f111, B.f112, B.f113, B.f114, B.f115, B.f116, B.f117, B.f118, B.f119, B.f120, B.f121, B.f122, B.f123, B.f124, B.f125, B.f126, B.f127, B.f128, B.f129, B.f130, B.f131, B.f132, B.f133, B.f134, B.f135, B.f136, B.f137, B.f138, B.f139, B.f140, B.f141, B.f142, B.f143, B.f144, B.f145, B.f146, B.f147, B.f148, B.f149, B.f150, B.f151, B.f152, B.f153, B.f154, B.f155, B.f156, B.f157, B.f158, B.f159, B.f160, B.f161, B.f162, B.f163, B.f164, B.f165, B.f166, B.f167, B.f168, B.f169, B.f170, B.f171, B.f172, B.f173, B.f174, B.f175, B.f176, B.f177, B.f178, B.f179, B.f180, B.f181, B.f182, B.f183, B.f184, B.f185, B.f186, B.f187, B.f188, B.f189, B.f190, B.f191, B.f192, B.f193, B.f194, B.f195, B.f196, B.f197, B.f198, B.f199, B.f200, B.f201, B.f202, B.f203, B.f204, B.f205, B.f206, B.f207, B.f208, B.f209, B.f210, B.f211, B.f212, B.f213, B.f214, B.f215, B.f216, B.f217, B.f218, B.f219, B.f220, B.f221, B.f222, B.f223, B.f224, B.f225, B.f226, B.f227, B.f228, B.f229, B.f230, B.f231, B.f232, B.f233, B.f234, B.f235, B.f236, B.f237, B.f238, B.f239, B.f240, B.f241, B.f242, B.f243, B.f244, B.f245, B.f246, B.f247, B.f248, B.f249, B.f250, B.f251, B.f252, B.f253, B.f254, B.f256 ])\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "lam-new-user0": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 3 calls deep. A module that is last by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (G0.g0 [ n + 1 ]) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "lam-new-first0": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 3 calls deep. A module that is first by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Aa.elm",
+                "        String.fromInt (n + 5) ++ a (n - 1)\n",
+                "        String.fromInt (G0.g0 [ n + 1 ]) ++ a (n - 1)\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "lam-new-user1": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 2 calls deep. A module that is last by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (G1.g1 [ n + 1 ]) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-new-first1": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 2 calls deep. A module that is first by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Aa.elm",
+                "        String.fromInt (n + 5) ++ a (n - 1)\n",
+                "        String.fromInt (G1.g1 [ n + 1 ]) ++ a (n - 1)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-new-user2": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 1 call deep. A module that is last by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (G2.g2 [ n + 1 ]) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "lam-new-first2": {
+        "why": "Rule 4. A lambda reaches a module only by inlining, 1 call deep. A module that is first by name starts to use it.",
+        "expect": "skip",
+        "edit": [
+            [
+                "Aa.elm",
+                "        String.fromInt (n + 5) ++ a (n - 1)\n",
+                "        String.fromInt (G2.g2 [ n + 1 ]) ++ a (n - 1)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "dict-str": {
+        "why": "Rules 3 and 4. D starts to fold a Dict through two inlined functions, with keys of a type that another module uses.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (Ge.tot (Dict.fromList [ ( \"q\", n ) ])) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "dict-chr": {
+        "why": "Rules 3 and 4. As dict-str, with keys of a type that is new in the program.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (Ge.tot (Dict.fromList [ ( 'q', n ) ])) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 6
+    },
+    "dict-int": {
+        "why": "Rules 3 and 4. As dict-str, with the key type of the module that goes through both functions.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        String.fromInt (n + 1) ++ d (n - 1)\n",
+                "        String.fromInt (Ge.tot (Dict.fromList [ ( n, n ) ])) ++ d (n - 1)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "gone-revive": {
+        "why": "Rule 3. A function that was copied everywhere and dropped is used as a value too, so it is live again.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + E.e n\n",
+                "        d (n - 1) + List.sum (List.map E.e (List.reverse [ n, 2 ]))\n"
+            ]
+        ],
+        "parts": 8
+    },
+    "gone-unrevive": {
+        "why": "Rule 5. The use of a function as a value goes. It is copied into its other caller and must be dropped.",
+        "expect": "skip",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + List.sum (List.map E.e (List.reverse [ n, 2 ]))\n",
+                "        d (n - 1) + E.e n\n"
+            ]
+        ],
+        "parts": 8
+    },
+    "hashed-g-edit": {
+        "why": "Rule 1. The function with the $hashed worker is edited. The calls that ask for the worker are in a module that is not.",
+        "expect": "skip",
+        "edit": [
+            [
+                "G.elm",
+                "        P (a * 3) [ a, n ]\n",
+                "        P (a * 4) [ a, n ]\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "hashed-seed-gone": {
+        "why": "Rules 1 and 3, fault H. The calls that ask for the $hashed worker of G.g go. G is not edited.",
+        "expect": "skip",
+        "edit": [
+            [
+                "X.elm",
+                "        [ Hash.hashed (G.g pr n), Hash.hashed (G.g pr (n + 1)) ]\n",
+                "        let\n            p =\n                G.g pr n\n        in\n        List.map Hash.hashed (List.reverse [ p, p ])\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "hashed-seed-new": {
+        "why": "Rules 1 and 3, fault H. A call that asks for a $hashed worker of G.g comes. G is not edited.",
+        "expect": "skip",
+        "edit": [
+            [
+                "X.elm",
+                "        List.map Hash.hashed (List.reverse [ p, p ])\n",
+                "        [ Hash.hashed (G.g pr n), Hash.hashed p ]\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "annot-member": {
+        "why": "Rule 4, fault I. The declared types of two functions that are lambda-set members get narrower. Their bodies stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "G.elm",
+                "f : number -> number\n",
+                "f : Int -> Int\n"
+            ],
+            [
+                "G.elm",
+                "mk : number -> (Int -> Int)\n",
+                "mk : Int -> (Int -> Int)\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "hole1": {
+        "why": "Front, facts that cross modules. B.fromChars becomes a definition made with <<. Its callers C and A are not edited and need its new number of arguments.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text\n",
+                "    P.text << normalize\n\n\nnormalize : String -> String\nnormalize s =\n    keep s\n\n\nkeep : String -> String\nkeep s =\n    s ++ \"\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "hole2": {
+        "why": "Front, facts that cross modules. As hole1, with an alias of B.fromChars in D between it and its callers.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text\n",
+                "    P.text << normalize\n\n\nnormalize : String -> String\nnormalize s =\n    keep s\n\n\nkeep : String -> String\nkeep s =\n    s ++ \"\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "hole3": {
+        "why": "Front, facts that cross modules. As hole1, for a caller that uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text\n",
+                "    P.text << normalize\n\n\nnormalize : String -> String\nnormalize s =\n    keep s\n\n\nkeep : String -> String\nkeep s =\n    s ++ \"\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "hole4": {
+        "why": "Front, facts that cross modules. B.fromChars, an alias, becomes a function with a parameter.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "fromChars =\n    P.text\n",
+                "fromChars s =\n    P.text (s ++ \"?\")\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hole5": {
+        "why": "Front, facts that cross modules. B.fromChars, a function with a parameter, becomes an alias.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "fromChars s =\n    P.text (s ++ \"?\")\n",
+                "fromChars =\n    P.text\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hole6": {
+        "why": "Front, facts that cross modules. As hole4, with an alias of B.fromChars in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "fromChars =\n    P.text\n",
+                "fromChars s =\n    P.text (s ++ \"?\")\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hole7": {
+        "why": "Front, facts that cross modules. P.text, at the end of two aliases, becomes a definition that is a lambda.",
+        "expect": "skip",
+        "edit": [
+            [
+                "P.elm",
+                "text s =\n    Text s\n",
+                "text =\n    \\s -> Text (s ++ \"#\")\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hole8": {
+        "why": "Front, facts that cross modules. P.text, at the end of two aliases, becomes a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "P.elm",
+                "text s =\n    Text s\n",
+                "text =\n    wrap >> Text\n\n\nwrap : String -> String\nwrap s =\n    s ++ \"#\"\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hole9": {
+        "why": "Front, facts that cross modules. As hole8, for a caller that uses the alias in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "P.elm",
+                "text s =\n    Text s\n",
+                "text =\n    wrap >> Text\n\n\nwrap : String -> String\nwrap s =\n    s ++ \"#\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "plain1a": {
+        "why": "Front, facts that cross modules. B gets a definition made with << that B.fromChars calls.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    inner s\n\n\ninner : String -> P.Text\ninner =\n    P.text << normalize\n\n\nnormalize : String -> String\nnormalize x =\n    x ++ \"n\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "plain1b": {
+        "why": "Front, facts that cross modules. B gets a definition made with << that B.fromChars calls. The callers use it through an alias in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    inner s\n\n\ninner : String -> P.Text\ninner =\n    P.text << normalize\n\n\nnormalize : String -> String\nnormalize x =\n    x ++ \"n\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "plain1c": {
+        "why": "Front, facts that cross modules. B gets a definition made with << that B.fromChars calls. The caller uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    inner s\n\n\ninner : String -> P.Text\ninner =\n    P.text << normalize\n\n\nnormalize : String -> String\nnormalize x =\n    x ++ \"n\"\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "plain2a": {
+        "why": "Front, facts that cross modules. The body of B.fromChars becomes an applied <<.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    (P.text << (\\x -> x ++ \"n\")) s\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain2b": {
+        "why": "Front, facts that cross modules. The body of B.fromChars becomes an applied <<. The callers use it through an alias in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    (P.text << (\\x -> x ++ \"n\")) s\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain2c": {
+        "why": "Front, facts that cross modules. The body of B.fromChars becomes an applied <<. The caller uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    (P.text << (\\x -> x ++ \"n\")) s\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain3a": {
+        "why": "Front, facts that cross modules. Only a string in B changes. B.fromChars is made with <<, and its facts stay.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    s ++ \"1\"\n",
+                "    s ++ \"2\"\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain3b": {
+        "why": "Front, facts that cross modules. Only a string in B changes. B.fromChars is made with <<, and its facts stay. The callers use it through an alias in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    s ++ \"1\"\n",
+                "    s ++ \"2\"\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain3c": {
+        "why": "Front, facts that cross modules. Only a string in B changes. B.fromChars is made with <<, and its facts stay. The caller uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    s ++ \"1\"\n",
+                "    s ++ \"2\"\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain4a": {
+        "why": "Front, facts that cross modules. B.fromChars, made with <<, is written with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text << one\n",
+                "    one >> P.text\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain4b": {
+        "why": "Front, facts that cross modules. B.fromChars, made with <<, is written with >>. The callers use it through an alias in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text << one\n",
+                "    one >> P.text\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain4c": {
+        "why": "Front, facts that cross modules. B.fromChars, made with <<, is written with >>. The caller uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text << one\n",
+                "    one >> P.text\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "plain5a": {
+        "why": "Front, facts that cross modules. The body of B.fromChars gets a lambda given to String.map.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    P.text\n        (String.map\n            (\\c ->\n                if c == 'x' then\n                    'z'\n\n                else\n                    c\n            )\n            s\n        )\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain5b": {
+        "why": "Front, facts that cross modules. The body of B.fromChars gets a lambda given to String.map. The callers use it through an alias in D.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    P.text\n        (String.map\n            (\\c ->\n                if c == 'x' then\n                    'z'\n\n                else\n                    c\n            )\n            s\n        )\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "plain5c": {
+        "why": "Front, facts that cross modules. The body of B.fromChars gets a lambda given to String.map. The caller uses it in a definition made with >>.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "    P.text s\n",
+                "    P.text\n        (String.map\n            (\\c ->\n                if c == 'x' then\n                    'z'\n\n                else\n                    c\n            )\n            s\n        )\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "prefix-fixed": {
+        "why": "Rule 4, fault I. The declared type of Lib.sub gets wider and its body stays. Mid.run, which gets it partially applied, changes.",
+        "edit": [
+            [
+                "Lib.elm",
+                "sub : Int -> Int -> Int\n",
+                "sub : number -> Int -> Int\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "arity-set": {
+        "why": "Rule 3. Oth starts to use Lib.same at another arity, so Lib.opt gets a second instance. Bas passes it to Mid and is not edited.",
+        "edit": [
+            [
+                "Oth.elm",
+                "    String.fromInt (app (\\g k -> g k) n)\n",
+                "    String.fromInt (app Lib.same n)\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "cross-meet": {
+        "why": "Rule 2. Lib.show becomes an alias of Debug.toString, so a kernel sees Maybe String, which Look holds. Look and Use are not edited.",
+        "debug": true,
+        "edit": [
+            [
+                "Lib.elm",
+                "show _ =\n    \"x\"\n",
+                "show =\n    Debug.toString\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "ctor-chain": {
+        "why": "Rule 3. A constructor behind two aliases becomes a function. Bas passes the first alias on and is not edited.",
+        "edit": [
+            [
+                "W.elm",
+                "mk =\n    W\n",
+                "mk a b =\n    W a b\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "arity-chain": {
+        "why": "Rule 3. The number of parameters at the end of a chain of aliases changes. Bas calls the first alias.",
+        "edit": [
+            [
+                "D.elm",
+                "f a b =\n",
+                "f a =\n"
+            ],
+            [
+                "D.elm",
+                "        f (a - 9) b\n",
+                "        \\b -> f (a - 9) b\n"
+            ],
+            [
+                "D.elm",
+                "        a * 3 + b\n",
+                "        \\b -> a * 3 + b\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "erase-ambiguous": {
+        "why": "Rule 3. Oth asks for a second instance of Lib.size, which is the same as the first once Box is erased. Bas passes the first on.",
+        "edit": [
+            [
+                "Oth.elm",
+                "module Oth exposing (go)\n",
+                "module Oth exposing (go)\n\nimport Lib\n"
+            ],
+            [
+                "Oth.elm",
+                "    String.fromInt n\n",
+                "    String.fromInt (Lib.size \"x\" n)\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "member-arity": {
+        "why": "Rule 4. A function that Mid knows only as a lambda-set member takes one parameter and returns a function.",
+        "edit": [
+            [
+                "Lib.elm",
+                "two a b =\n",
+                "two a =\n"
+            ],
+            [
+                "Lib.elm",
+                "        two (a - 9) b\n",
+                "        two (a - 9)\n"
+            ],
+            [
+                "Lib.elm",
+                "        a * 3 + b\n",
+                "        \\b -> a * 3 + b\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "member-body": {
+        "why": "Rule 4. The body of a function that Mid knows only as a lambda-set member changes. Mid must stay as it is.",
+        "edit": [
+            [
+                "Lib.elm",
+                "        a * 3 + b\n",
+                "        a * 4 + b\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "inlined-alone": {
+        "why": "Rule 3, fault B. The only function of Lib is edited. It was copied into its caller and dropped.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    x * 3 + 1\n",
+                "    x * 5 + 1\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "inlined-beside": {
+        "why": "Rule 3, fault B. As inlined-alone, in a module that keeps another function.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    x * 3 + 1\n",
+                "    x * 5 + 1\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "ctor-chain-alive": {
+        "why": "Rule 3. A constructor behind two aliases becomes a function. Bas passes the first alias on and is not edited. Here the callers call themselves, so they are not copied into A.",
+        "edit": [
+            [
+                "W.elm",
+                "mk =\n    W\n",
+                "mk a b =\n    W a b\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "erase-ambiguous-alive": {
+        "why": "Rule 3. Oth asks for a second instance of Lib.size, which is the same as the first once Box is erased. Bas passes the first on. Here the callers call themselves, so they are not copied into A.",
+        "edit": [
+            [
+                "Oth.elm",
+                "module Oth exposing (go)\n",
+                "module Oth exposing (go)\n\nimport Lib\n"
+            ],
+            [
+                "Oth.elm",
+                "        String.fromInt n\n",
+                "        String.fromInt (Lib.size \"x\" n)\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "cross-meet-alive": {
+        "why": "Rule 2. Lib.show becomes an alias of Debug.toString, so a kernel sees Maybe String, which Look holds. Look and Use are not edited. Here the callers call themselves, so they are not copied into A.",
+        "debug": true,
+        "edit": [
+            [
+                "Lib.elm",
+                "show _ =\n    \"x\"\n",
+                "show =\n    Debug.toString\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "arity-chain-alive": {
+        "why": "Rule 3. The number of parameters at the end of a chain of aliases changes. Bas calls the first alias. Here the callers call themselves, so they are not copied into A.",
+        "edit": [
+            [
+                "D.elm",
+                "f a b =\n",
+                "f a =\n"
+            ],
+            [
+                "D.elm",
+                "        f (a - 9) b\n",
+                "        \\b -> f (a - 9) b\n"
+            ],
+            [
+                "D.elm",
+                "        a * 3 + b\n",
+                "        \\b -> a * 3 + b\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "caf-gained": {
+        "why": "Rule 4, fault J. A function becomes a computed value, so a constant is split off from it.",
+        "edit": [
+            [
+                "Lib.elm",
+                "f : Int -> Int\nf n =\n",
+                "h : Int -> (Int -> Int)\nh k n =\n"
+            ],
+            [
+                "Lib.elm",
+                "        f (n - 1)\n",
+                "        h k (n - 1)\n"
+            ],
+            [
+                "Lib.elm",
+                "        n * 7\n",
+                "        k * n\n\n\nf : Int -> Int\nf =\n    if h 60 2 > 7 then\n        h 3\n\n    else\n        h 4\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "sret-chain": {
+        "why": "Rule 1. C3.f stops returning a tuple it builds, two modules from the caller that takes it apart.",
+        "edit": [
+            [
+                "C3.elm",
+                "module C3 exposing (..)\n",
+                "module C3 exposing (..)\n\n\nkeep : List ( Int, Int )\nkeep =\n    [ ( 1, 2 ), ( 3, 4 ) ]\n"
+            ],
+            [
+                "C3.elm",
+                "        ( a, n )\n",
+                "        case keep of\n            p :: _ ->\n                p\n\n            [] ->\n                ( a, n )\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "psplit-chain": {
+        "why": "Rule 1. C3.f stops taking its pair apart, two modules from the caller that builds it. No function here has a $psplit worker, since each also passes the pair whole to itself, and it must stay so.",
+        "edit": [
+            [
+                "C3.elm",
+                "module C3 exposing (..)\n",
+                "module C3 exposing (..)\n\n\nkeep : List ( Int, Int ) -> Int\nkeep xs =\n    List.length xs\n"
+            ],
+            [
+                "C3.elm",
+                "        Tuple.first p * Tuple.second p\n",
+                "        keep [ p, p ]\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "erase-pass": {
+        "why": "Rules 2 and 5, fault G. Box gets a second field and is no longer erased. Pass only passes a List Box on and must be redone, and a wrapper of List.cons loses its last user.",
+        "edit": [
+            [
+                "T.elm",
+                "    = Box String\n",
+                "    = Box String Int\n"
+            ],
+            [
+                "T.elm",
+                "    Box (String.fromInt n)\n",
+                "    Box (String.fromInt n) n\n"
+            ],
+            [
+                "T.elm",
+                "un (Box s) =\n",
+                "un (Box s _) =\n"
+            ]
+        ],
+        "parts": 6
+    },
+    "known-ctor": {
+        "why": "Rule 3. The constant behind a name becomes another constructor, which its user has a case on.",
+        "edit": [
+            [
+                "K.elm",
+                "    T.Zero\n",
+                "    T.One 7\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "inline-stops": {
+        "why": "Rule 3. A small function that was copied into its caller starts to call itself, so it must not be copied.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    x * 3 + 1\n",
+                "    if x > 9 then\n        f (x - 1)\n\n    else\n        x * 3 + 1\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "inlined-twice": {
+        "why": "Rule 3, fault B. As inlined-alone, for a function copied through two modules.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    x * 3 + 1\n",
+                "    x * 5 + 1\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "hoist-user-goes": {
+        "why": "Rule 5. One of two users of a constant list goes.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    [ 3, 1, 4, 1, 5 ]\n",
+                "    [ 3, 1, 4, 1, 5 ]\n\n\none : Int\none =\n    1\n"
+            ],
+            [
+                "Oth.elm",
+                "        String.fromInt (List.length Lib.nums * n)\n",
+                "        String.fromInt (n * 2 + Lib.one)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "const-changes": {
+        "why": "Rule 3. A constant changes that was copied into its user.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    17\n",
+                "    18\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-body": {
+        "why": "Rule 1. An encoder changes whose body was taken into the call of Bytes.Encode.encode in another module.",
+        "edit": [
+            [
+                "En.elm",
+                "module En exposing (..)\n\n",
+                "module En exposing (..)\n\nimport Bytes exposing (Endianness(..))\n"
+            ],
+            [
+                "En.elm",
+                "    BE.sequence [ BE.unsignedInt8 n, BE.unsignedInt8 (n + 1) ]\n",
+                "    BE.sequence [ BE.unsignedInt8 n, BE.unsignedInt16 BE (n + 1) ]\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "list-callback": {
+        "why": "Rule 1. The function given to List.foldr stops calling itself, so the template of the fold may take its body.",
+        "edit": [
+            [
+                "Lib.elm",
+                "    if n > 50 then\n        add a (n - 1)\n\n    else\n        a * 3 + n\n",
+                "    a + n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "prefix-fixed-map": {
+        "why": "Rule 4, fault I. As prefix-fixed, for a partial application given to List.map.",
+        "edit": [
+            [
+                "Lib.elm",
+                "sub : Int -> Int -> Int\n",
+                "sub : number -> Int -> Int\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "instance-dies": {
+        "why": "Rule 5. A function has two instances, and one loses its last use.",
+        "edit": [
+            [
+                "Lib.elm",
+                "        a\n",
+                "        a\n\n\nzero : Int\nzero =\n    0\n"
+            ],
+            [
+                "Oth.elm",
+                "        String.fromInt (Lib.pick n 1 2)\n",
+                "        String.fromInt (n * 3 + Lib.zero)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "debug-lambda": {
+        "why": "Front, aliases of Debug kernels. A lambda changes whose module uses Debug.todo.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "M.elm",
+                "        L.twice (\\x -> x + n) n\n",
+                "        L.twice (\\x -> x * n) n\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "debug-compose": {
+        "why": "Front, aliases of Debug kernels. A function changes that is made with << and gets a function from a module that uses Debug.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "L.elm",
+                "    f << f\n",
+                "    f << f << f\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "debug-alias-log": {
+        "why": "Front, aliases of Debug kernels. A bare alias of Debug.log becomes a function.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "L.elm",
+                "tell =\n    Debug.log\n",
+                "tell s =\n    Debug.log (\"> \" ++ s)\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "debug-to-alias": {
+        "why": "Front, aliases of Debug kernels. A definition made with << of two aliases becomes a bare alias of Debug.toString.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "M.elm",
+                "    L.show << L.tell \"t\"\n",
+                "    Debug.toString\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "debug-ctor": {
+        "why": "Front, aliases of Debug kernels. A type that Debug.toString shows gets a constructor.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "M.elm",
+                "    = P Int\n",
+                "    = P Int\n    | R\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "debug-alias-show": {
+        "why": "Front, aliases of Debug kernels. A bare alias of Debug.toString becomes a function. The output stays the same.",
+        "expect": "skip",
+        "sameOutput": true,
+        "debug": true,
+        "edit": [
+            [
+                "L.elm",
+                "show =\n    Debug.toString\n",
+                "show a =\n    Debug.toString a\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "random-1000": {
+        "why": "Rule 4, a lambda whose owner goes: its new symbol must reach the caller. A random program that a prototype got wrong.",
+        "expect": "skip",
+        "edit": [
+            [
+                "M2.elm",
+                "    if n <= 0 then\n        ( String.length (String.repeat (modBy 5 5) \"c\") + n, M1.f4 (\\z1 -> z1) n )\n",
+                "    if n <= 2 then\n        M0.f11\n            (M0.f0\n                [ case M0.f11 m n of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                , 2\n                ]\n            )\n            (M1.f13 (\\z1 -> 4) m)\n"
+            ],
+            [
+                "M2.elm",
+                "        ( M0.f0 [ 'c' ] * M1.f4 (\\z1 -> 6) m\n        , case M0.f11 5 n of\n            ( a1, b1 ) ->\n                a1 * 2 - b1\n        )\n",
+                "        M0.f11 (M0.f0 [ m, 2 ] - (m * m)) 2\n"
+            ],
+            [
+                "M2.elm",
+                "        ( case\n            M0.f11 (String.length (String.repeat (modBy 5 9) \"a\"))\n                (case M0.f11 8 9 of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n          of\n            ( a2, b2 ) ->\n                a2 * 2 - b2\n        , case M0.f11 n n of\n            ( a1, b1 ) ->\n                a1 * 2 - b1\n        )\n",
+                "        M0.f11 9\n            (case M0.f11 7 8 of\n                ( a1, b1 ) ->\n                    a1 * 2 - b1\n            )\n"
+            ]
+        ],
+        "parts": 6
+    },
+    "random-1188": {
+        "why": "Rule 4, a lambda whose owner goes: its new symbol must reach the caller. A random program that a prototype got wrong.",
+        "expect": "skip",
+        "edit": [
+            [
+                "M5.elm",
+                "    f (List.sum (List.map (\\w2 -> M2.f10 w2) (List.range 0 (modBy 4 (M3.f8 (\\z1 -> 4) 9))))) + M2.f10 (List.length (M2.f12 ( 1, 8 ) []))\n",
+                "    if n <= 1 then\n        f n\n\n    else\n        f5 f (n - 1) + f (M1.f11 (\\z2 -> n * n) (M1.f11 (\\z1 -> z1) n))\n"
+            ]
+        ],
+        "parts": 7
+    },
+    "random-chain-202": {
+        "why": "A random program and a chain of edits that a prototype got wrong.",
+        "edit": [
+            [
+                "A.elm",
+                "    , String.fromInt (M3.f0 (\\x -> x * n) n)\n    , String.fromInt (Tuple.first (M3.f8 n 3))\n    , String.fromInt (M3.f13 ( n, 4 ) n)\n",
+                "    , String.fromInt (M3.f0 (\\x -> x * n) n)\n"
+            ],
+            [
+                "M3.elm",
+                "    M1.f7 ( String.length (String.repeat (modBy 5 n) \"c\"), M1.f7 ( 4, n ) n ) (String.length (String.repeat (modBy 5 6) \"b\"))\n",
+                "    if n <= 2 then\n        case\n            f8\n                (case f8 n n of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n                (M1.f1 6)\n        of\n            ( a2, b2 ) ->\n                a2 * 2 - b2\n\n    else\n        f12 (n - 1)\n            + List.sum\n                (List.map\n                    (\\w2 ->\n                        case f8 n n of\n                            ( a1, b1 ) ->\n                                a1 * 2 - b1\n                    )\n                    (List.range 0 (modBy 4 4))\n                )\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "A.elm",
+                    "    , String.fromInt (M3.f0 (\\x -> x * n) n)\n",
+                    "    , String.fromInt (M3.f13 ( n, 4 ) n)\n"
+                ],
+                [
+                    "A.elm",
+                    "    , String.fromInt (Tuple.first (M5.f2 n 3))\n    , String.fromInt (M5.f10 [ n ])\n",
+                    "    , String.fromInt (Tuple.first (M5.f2 n 3))\n"
+                ],
+                [
+                    "M3.elm",
+                    "f4 f n =\n    if n <= 2 then\n",
+                    "f4 f n =\n    if n <= 1 then\n"
+                ],
+                [
+                    "M3.elm",
+                    "        f4 f (n - 1) + f (M1.f7 ( f0 (\\z1 -> z1) n, 8 - n ) (String.length (String.repeat (modBy 5 n) \"a\")))\n",
+                    "        f4 f (n - 1) + f (f0 (\\z2 -> List.sum (List.map (\\w1 -> n) (List.range 0 (modBy 4 1)))) (M1.f7 ( 4, n ) 4))\n"
+                ],
+                [
+                    "M3.elm",
+                    "f13 p n =\n    if n <= 2 then\n",
+                    "f13 p n =\n    if n <= 0 then\n"
+                ],
+                [
+                    "M3.elm",
+                    "                f13 p (n - 1)\n                    + M1.f7\n                        ( case f8 a a of\n                            ( a1, b1 ) ->\n                                a1 * 2 - b1\n                        , case f8 a a of\n                            ( a1, b1 ) ->\n                                a1 * 2 - b1\n                        )\n                        (M1.f7 ( b, 5 ) n)\n",
+                    "                M1.f11\n"
+                ]
+            ],
+            [
+                [
+                    "A.elm",
+                    "    [ String.fromInt (M0.f3 (\\x -> x * n) n)\n",
+                    "    [ String.fromInt (M0.f3 (\\x -> x * n) n)\n    , String.fromInt (M3.f0 (\\x -> x * n) n)\n"
+                ],
+                [
+                    "A.elm",
+                    "    , String.fromInt (Tuple.first (M5.f2 n 3))\n    , String.fromInt (M5.f15 (\\x -> x * n) n)\n",
+                    "    , String.fromInt (M5.f10 [ n ])\n"
+                ],
+                [
+                    "M4.elm",
+                    "    List.map\n        (\\x ->\n            M3.f13\n                ( M0.f3 (\\z1 -> 5) 4\n                , case M3.f8 x 9 of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n                (9 * 1)\n        )\n        (List.reverse xs)\n",
+                    "    List.map (\\x -> M3.f5 (List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 x))))) (List.reverse xs)\n"
+                ]
+            ]
+        ],
+        "parts": 8
+    },
+    "random-chain-212": {
+        "why": "A random program and a chain of edits that a prototype got wrong.",
+        "edit": [
+            [
+                "A.elm",
+                "    , String.fromInt (Tuple.first (M0.f12 n 3))\n    , String.fromInt (Tuple.first (M1.f3 n 3))\n",
+                "    , String.fromInt (Tuple.first (M0.f12 n 3))\n"
+            ],
+            [
+                "A.elm",
+                "    , String.fromInt (M4.f2 ( n, 4 ) n)\n    , String.fromInt (M4.f6 [ n ])\n    , String.fromInt (M5.f0 n)\n",
+                "    , String.fromInt (M4.f2 ( n, 4 ) n)\n"
+            ],
+            [
+                "M1.elm",
+                "    if n <= 0 then\n        ( M0.f11\n            ( n + 3\n            , case M0.f8 n n of\n                ( a1, b1 ) ->\n                    a1 * 2 - b1\n",
+                "    if n <= 1 then\n        M0.f8\n            (M0.f10 (\\z2 -> M0.f10 (\\z1 -> z2) m)\n                (case M0.f8 n 8 of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n"
+            ],
+            [
+                "M1.elm",
+                "            )\n            (case M0.f8 m m of\n                ( a1, b1 ) ->\n                    a1 * 2 - b1\n            )\n        , String.length (String.repeat (modBy 5 2) \"b\")\n        )\n",
+                "            )\n            (String.length (String.repeat (modBy 5 n) \"b\"))\n"
+            ],
+            [
+                "M1.elm",
+                "        ( M0.f11 ( List.sum (List.map (\\w1 -> 1) (List.range 0 (modBy 4 7))), m * m ) (m - m)\n        , case M0.f8 n 5 of\n            ( a1, b1 ) ->\n                a1 * 2 - b1\n",
+                "        ( case\n            M0.f12\n                (case M0.f12 m 2 of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n                (String.length (String.repeat (modBy 5 n) \"b\"))\n          of\n            ( a2, b2 ) ->\n                a2 * 2 - b2\n        , M0.f11 ( n, m ) 3\n"
+            ],
+            [
+                "M1.elm",
+                "        M0.f8 (M0.f11 ( String.length (String.repeat (modBy 5 m) \"b\"), M0.f11 ( m, n ) m ) (M0.f10 (\\z1 -> m) 4)) (M0.f11 ( m, n ) n)\n",
+                "        f3 (n - 1) (M0.f10 (\\z1 -> 4) m)\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "A.elm",
+                    "    , String.fromInt (Tuple.first (M0.f12 n 3))\n",
+                    "    , String.fromInt (Tuple.first (M0.f12 n 3))\n    , String.fromInt (Tuple.first (M1.f3 n 3))\n"
+                ],
+                [
+                    "A.elm",
+                    "    , String.fromInt (M2.f9 (\\x -> x * n) n)\n    , String.fromInt (M2.f13 (\\x -> x * n) n)\n",
+                    "    , String.fromInt (M2.f9 (\\x -> x * n) n)\n"
+                ],
+                [
+                    "A.elm",
+                    "    , String.fromInt (M4.f2 ( n, 4 ) n)\n",
+                    "    , String.fromInt (M4.f2 ( n, 4 ) n)\n    , String.fromInt (M4.f6 [ n ])\n    , String.fromInt (M5.f0 n)\n"
+                ],
+                [
+                    "M2.elm",
+                    "    if n <= 2 then\n        f4 (String.length (String.repeat (modBy 5 5) \"b\"))\n",
+                    "    if n <= 0 then\n        case\n            M0.f1 (f9 (\\z1 -> n) n)\n                (case M0.f12 9 n of\n                    ( a1, b1 ) ->\n                        a1 * 2 - b1\n                )\n        of\n            T0.Box p2 q2 ->\n                p2 + List.length q2\n"
+                ],
+                [
+                    "M2.elm",
+                    "        f14 (n - 1) + M1.f5 (String.length (String.repeat (modBy 5 4) \"a\"))\n",
+                    "        f14 (n - 2) + String.length (String.repeat (modBy 5 (M1.f5 5)) \"a\")\n"
+                ]
+            ]
+        ],
+        "parts": 8
+    },
+    "r1-hashed-forward": {
+        "why": "Rule 1, fault H. The only Hash.hashed of F.f comes. F.f returns the result of G.g, so both get a $hashed worker.",
+        "edit": [
+            [
+                "X.elm",
+                "    [ F.f pr n, F.f pr (n + 1) ]\n",
+                "    [ Hash.value (Hash.hashed (F.f pr n)), F.f pr (n + 1) ]\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r2-enum-in-record": {
+        "why": "Rule 2. An enumeration in a record gets a constructor. Pass only passes the record on and must stay as it is; Use has a case on it.",
+        "edit": [
+            [
+                "Bas.elm",
+                "        String.fromInt (Use.use (Pass.pass { kind = T.Green, size = n } n) n)\n",
+                "        String.fromInt (Use.use (Pass.pass { kind = T.Black, size = n } n) n)\n"
+            ],
+            [
+                "T.elm",
+                "    | Blue\n",
+                "    | Blue\n    | Black\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "r2-null-word": {
+        "why": "Rule 2. A small function builds Just s and has a case on it. Elsewhere a port starts to see Maybe String, which may change how Nothing is held.",
+        "edit": [
+            [
+                "A.elm",
+                "port out : String -> Cmd msg\n",
+                "port out : String -> Cmd msg\n\n\nport save : Maybe String -> Cmd msg\n"
+            ],
+            [
+                "A.elm",
+                "        { init = \\n -> ( n, out (String.join \",\" (results n)) )\n",
+                "        { init = \\n -> ( n, Cmd.batch [ out (String.join \",\" (results n)), save (Just \"x\") ] )\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "r3-kernel-alias": {
+        "why": "Rule 3. U starts to call H.h, which calls an alias of a kernel function. Then the alias is of another kernel function. The copied alias leaves no reference.",
+        "edit": [
+            [
+                "U.elm",
+                "        String.fromInt n\n",
+                "        H.h (String.fromInt n)\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "B.elm",
+                    "    String.toUpper\n",
+                    "    String.toLower\n"
+                ]
+            ]
+        ],
+        "parts": 2
+    },
+    "r3-cycle-closes": {
+        "why": "Rule 3. Lib.small stays as it is, and an edit of Lib.step closes a call cycle through it, so it may not be copied. Taken back, the cycle opens.",
+        "edit": [
+            [
+                "Lib.elm",
+                "        n * 3\n",
+                "        small (n - 40)\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "r3-chain-as-value": {
+        "why": "Rule 3. Three functions, each only used copied into the next. D starts to use the first as a value.",
+        "edit": [
+            [
+                "D.elm",
+                "        d (n - 1) + n\n",
+                "        d (n - 1) + List.sum (List.map F1.a (List.reverse [ n, 2 ]))\n"
+            ]
+        ],
+        "parts": 10
+    },
+    "r4-lambda-around": {
+        "why": "Rule 4. A lambda given to List.map gets another one before it, then one after it. Its number changes and it does not.",
+        "edit": [
+            [
+                "D.elm",
+                "        let\n",
+                "        let\n            before =\n                List.map (\\b -> b * 3) xs\n\n"
+            ],
+            [
+                "D.elm",
+                "        ys\n",
+                "        before ++ ys\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "D.elm",
+                    "                List.map (\\x -> x + n) xs\n",
+                    "                List.map (\\x -> x + n) xs\n\n            after =\n                List.map (\\a -> a - n) ys\n"
+                ],
+                [
+                    "D.elm",
+                    "        before ++ ys\n",
+                    "        before ++ ys ++ after\n"
+                ]
+            ]
+        ],
+        "parts": 4
+    },
+    "r5-const-users": {
+        "why": "Rule 5. Bas and Oth use a constant list of Lib. Lib is edited, then one user goes, then the other.",
+        "edit": [
+            [
+                "Lib.elm",
+                "        n * 2\n",
+                "        n * 7\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Oth.elm",
+                    "        String.fromInt (List.length Lib.nums * n)\n",
+                    "        String.fromInt (n * 2)\n"
+                ]
+            ],
+            [
+                [
+                    "Bas.elm",
+                    "        String.fromInt (List.length Lib.nums + n)\n",
+                    "        String.fromInt (n + 5)\n"
+                ]
+            ]
+        ],
+        "parts": 1
+    },
+    "end-comment": {
+        "why": "Ends at check 1. A comment is added, so only positions change.",
+        "expect": "check1",
+        "edit": [
+            [
+                "B.elm",
+                "    else\n",
+                "    else\n        -- twice\n"
+            ]
+        ]
+    },
+    "end-blank-lines": {
+        "why": "Ends at check 1. Blank lines are added at the top, so every position in the module changes.",
+        "expect": "check1",
+        "edit": [
+            [
+                "B.elm",
+                "module B exposing (b)\n",
+                "module B exposing (b)\n\n\n\n"
+            ]
+        ]
+    },
+    "end-unused-new": {
+        "why": "Ends at check 2. A function is added that nothing uses.",
+        "expect": "check2",
+        "edit": [
+            [
+                "B.elm",
+                "        n * 2\n\n\n",
+                "        n * 2\n\n\nextra : Int -> Int\nextra n =\n    n - 4\n\n\n"
+            ]
+        ]
+    },
+    "end-unused-changed": {
+        "why": "Ends at check 2. A function changes that nothing uses.",
+        "expect": "check2",
+        "edit": [
+            [
+                "B.elm",
+                "    n + 9\n",
+                "    n + 8\n"
+            ]
+        ]
+    },
+    "type-new": {
+        "why": "The type descriptors under one key. One module shows a list of a type that the program did not have, so their key is another one. Then that goes again, and the key is one of a build before.",
+        "debug": true,
+        "expect": "skip",
+        "edit": [
+            [
+                "Oth.elm",
+                "        Debug.toString ( T.size (T.Line n), n )\n",
+                "        Debug.toString ( T.size (T.Line n), { shape = T.Dot, more = [ n ] } )\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Oth.elm",
+                    "        Debug.toString ( T.size (T.Line n), { shape = T.Dot, more = [ n ] } )\n",
+                    "        Debug.toString ( T.size (T.Line n), n )\n"
+                ]
+            ]
+        ],
+        "parts": 2
+    },
+    "layout-elsewhere": {
+        "why": "The type descriptors under one key. A field of Item becomes a String, so its layout and its descriptor change under the same name. Show is not edited and prints an Item.",
+        "debug": true,
+        "expect": "skip",
+        "edit": [
+            [
+                "T.elm",
+                "    = Item Int Int\n",
+                "    = Item Int String\n"
+            ],
+            [
+                "Bas.elm",
+                "        T.Item n (n + 1)\n",
+                "        T.Item n (String.fromInt n)\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "growing-caller-gone": {
+        "why": "Mutual recursion that needs three types of D.f, each larger than the one before, and ends. C asks for all three itself; without C each leads to the next. Both programs compile, though the types grow twice.",
+        "edit": [
+            [
+                "C.elm",
+                "module C exposing (two)\n\nimport D\n",
+                "module C exposing (two)\n"
+            ],
+            [
+                "C.elm",
+                "    D.f n n n + D.f n [ n ] [ n ] + D.f n [ n ] [ [ n ] ]\n",
+                "    n + 5\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "growing-order": {
+        "why": "Only the order of two callers changes. Two calls in main change places, so that B's chain of D.f is followed first, in which the types grow twice and end. Whether the program compiles must not follow which specialization led to which.",
+        "edit": [
+            [
+                "A.elm",
+                "B.one 1 + C.two 2",
+                "C.two 2 + B.one 1"
+            ]
+        ],
+        "parts": 1
+    },
+    "growing-without-end": {
+        "why": "The types of D.f and D.g end in one program and grow for ever in the other. The error must come though the state file has specializations of both, and go again.",
+        "fails": true,
+        "edit": [
+            [
+                "D.elm",
+                "1 + g (n - 1) [ n ] [ a ]",
+                "1 + g (n - 1) [ b ] a"
+            ]
+        ]
+    },
+    "growing-two-circles": {
+        "why": "Two pairs of functions whose types grow for ever, of which E's come first in main and D's by name. The message must name the same one in a warm build and in a clean one.",
+        "fails": true,
+        "edit": [
+            [
+                "D.elm",
+                "1 + g (n - 1) [ n ] [ a ]",
+                "1 + g (n - 1) [ b ] a"
+            ],
+            [
+                "E.elm",
+                "1 + q (n - 1) x",
+                "1 + q (n - 1) (Just x)"
+            ]
+        ]
+    },
+    "growing-local": {
+        "why": "Two local functions that call each other: at one type, then at ever larger ones.",
+        "fails": true,
+        "edit": [
+            [
+                "B.elm",
+                "od (m - 1) x",
+                "od (m - 1) ( x, x )"
+            ]
+        ]
+    },
+    "unused-local-used": {
+        "why": "A local function that nothing uses leads to types that grow for ever. It is left out, so the program compiles; the edit uses it, and the error must come though the state file knows the others.",
+        "fails": true,
+        "edit": [
+            [
+                "B.elm",
+                "    n + 1\n",
+                "    n + spare n\n"
+            ]
+        ]
+    },
+    "unused-local-dropped": {
+        "why": "The only use of a local function goes, and with it all that only this function used.",
+        "edit": [
+            [
+                "C.elm",
+                "    n + spare n\n",
+                "    n + 1\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "growing-breadth-limit": {
+        "why": "The limit on specializations of one global stops the edited program, which is finite. Which global the message names follows the order of the work, and it must be that of a clean build.",
+        "fails": true,
+        "config": {
+            "mono": {
+                "limits": {
+                    "specBreadth": 3
+                }
+            }
+        },
+        "edit": [
+            [
+                "C.elm",
+                "    n + 5\n",
+                "    D.f n \"s\" n\n"
+            ]
+        ]
+    },
+    "hoisted-home": {
+        "why": "Full hoisting of constants. U1 gets the constant that U2 has. In which module's unit it goes must not follow the order of the specializations.",
+        "config": {
+            "cafMemo": {
+                "hoist": {
+                    "enabled": true
+                }
+            }
+        },
+        "edit": [
+            [
+                "U1.elm",
+                "u20 n =\n    E.encode 0 (Auto.encode (n))",
+                "u20 n =\n    case D.decodeString Auto.decoder \"1\" of\n        Ok q ->\n            always \"ok\" [ q, n ]\n\n        Err _ ->\n            \"err\""
+            ]
+        ]
+    },
+    "big-int-literal": {
+        "why": "The keys of the units. The two literals are above 2^53 and have one nearest Float, so a key that writes an Int as a Float is the same for both.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "9007199254740992",
+                "9007199254740993"
+            ]
+        ],
+        "parts": 1
+    },
+    "big-int-pattern": {
+        "why": "The keys of the units, as in big-int-literal, for a pattern of a case.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "9007199254740992",
+                "9007199254740993"
+            ]
+        ],
+        "parts": 1
+    },
+    "cse-names-swapped": {
+        "why": "The local function go has two variables from outside it, and the edit swaps their names. Its captures are put in the order of their names, so the code changes, and the key of its unit must change too. The names look like those the compiler once made for itself, and are ordinary names. LocalNumbersTest checks those the compiler makes.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "        mono_cse_1 =\n            String.repeat n \"a\"\n    in\n    let\n        mono_cse_2 =\n            String.fromInt (n * 7)\n    in\n    let\n        go k acc =\n            if k <= 0 then\n                acc\n\n            else if modBy 3 k == 0 then\n                go (k - 1) (mono_cse_1 :: acc)\n\n            else\n                go (k - 1) (mono_cse_2 :: acc)\n    in\n    if n > 10 then\n        show (n - 1) ++ String.concat (go n [])\n\n    else\n        String.concat (List.reverse (go n [])) ++ String.concat (go (n + 1) [ mono_cse_1 ])",
+                "        mono_cse_2 =\n            String.repeat n \"a\"\n    in\n    let\n        mono_cse_1 =\n            String.fromInt (n * 7)\n    in\n    let\n        go k acc =\n            if k <= 0 then\n                acc\n\n            else if modBy 3 k == 0 then\n                go (k - 1) (mono_cse_2 :: acc)\n\n            else\n                go (k - 1) (mono_cse_1 :: acc)\n    in\n    if n > 10 then\n        show (n - 1) ++ String.concat (go n [])\n\n    else\n        String.concat (List.reverse (go n [])) ++ String.concat (go (n + 1) [ mono_cse_2 ])"
+            ]
+        ],
+        "parts": 2
+    },
+    "cse-names-ninth-tenth": {
+        "why": "As cse-names-swapped, with the numbers 8 and 9 moved up by one: sorted as text, mono_cse_10 comes before mono_cse_9.",
+        "expect": "skip",
+        "edit": [
+            [
+                "B.elm",
+                "        mono_cse_8 =\n            String.repeat n \"a\"\n    in\n    let\n        mono_cse_9 =\n            String.fromInt (n * 7)\n    in\n    let\n        go k acc =\n            if k <= 0 then\n                acc\n\n            else if modBy 3 k == 0 then\n                go (k - 1) (mono_cse_8 :: acc)\n\n            else\n                go (k - 1) (mono_cse_9 :: acc)\n    in\n    if n > 10 then\n        show (n - 1) ++ String.concat (go n [])\n\n    else\n        String.concat (List.reverse (go n [])) ++ String.concat (go (n + 1) [ mono_cse_8 ])",
+                "        mono_cse_9 =\n            String.repeat n \"a\"\n    in\n    let\n        mono_cse_10 =\n            String.fromInt (n * 7)\n    in\n    let\n        go k acc =\n            if k <= 0 then\n                acc\n\n            else if modBy 3 k == 0 then\n                go (k - 1) (mono_cse_9 :: acc)\n\n            else\n                go (k - 1) (mono_cse_10 :: acc)\n    in\n    if n > 10 then\n        show (n - 1) ++ String.concat (go n [])\n\n    else\n        String.concat (List.reverse (go n [])) ++ String.concat (go (n + 1) [ mono_cse_9 ])"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-name-of-body": {
+        "why": "The keys of the units. Bytes fusion looks into C.wrap from B.show. The parameter of C.wrap gets the name that B.show gives another variable, so the key must tell which names of the two bodies are the same. The code itself is the same with any names, since the innermost binding of a name counts (BFUSE_007).",
+        "expect": "skip",
+        "sameOutput": true,
+        "debug": true,
+        "edit": [
+            [
+                "C.elm",
+                "module C exposing (wrap)\n\nimport Bytes.Encode as E\n\n\nwrap : E.Encoder -> E.Encoder\nwrap mono_cse_5 =\n    mono_cse_5\n",
+                "module C exposing (wrap)\n\nimport Bytes.Encode as E\n\n\nwrap : E.Encoder -> E.Encoder\nwrap mono_cse_1 =\n    mono_cse_1\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-name-of-caller": {
+        "why": "As fusion-name-of-body, with the name changed in B.show.",
+        "expect": "skip",
+        "sameOutput": true,
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "module B exposing (show)\n\nimport Bytes\nimport Bytes.Encode as E\nimport C\n\n\nshow : Int -> List E.Encoder -> String\nshow n items =\n    let\n        mono_cse_1 =\n            E.unsignedInt8 (n * 5)\n    in\n    Debug.toString (E.encode (E.sequence [ mono_cse_1, E.sequence (List.map C.wrap items), mono_cse_1 ]))\n",
+                "module B exposing (show)\n\nimport Bytes\nimport Bytes.Encode as E\nimport C\n\n\nshow : Int -> List E.Encoder -> String\nshow n items =\n    let\n        mono_cse_5 =\n            E.unsignedInt8 (n * 5)\n    in\n    Debug.toString (E.encode (E.sequence [ mono_cse_5, E.sequence (List.map C.wrap items), mono_cse_5 ]))\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-name-in-module": {
+        "why": "As fusion-name-of-body, with both functions in one module. The name is the same before the edit and not after it.",
+        "expect": "skip",
+        "sameOutput": true,
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "wrap mono_cse_1 =\n    mono_cse_1\n",
+                "wrap mono_cse_5 =\n    mono_cse_5\n"
+            ]
+        ],
+        "parts": 1
+    },
+    "open-type-instances": {
+        "why": "The closures of a local function whose types keep an open type variable (inner, with a function that returns Nothing). A call of one is matched with its closures by type. The number of the variable is not kept with the facts, so the match must not depend on it.",
+        "expect": "skip",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "String.fromInt (n + 1)",
+                "String.fromInt (n + 2)"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "B.elm",
+                    "a 3\n",
+                    "a 4\n"
+                ]
+            ]
+        ],
+        "parts": 2
+    },
+    "r1-constant-calls": {
+        "why": "Rule 1. A constant is worked out from a constant of another module with a function of Basics, which has no row of its own. That constant stops being one that is known at compile time.",
+        "edit": [
+            [
+                "Low.elm",
+                "    40\n",
+                "    String.length (String.repeat 8 \"abcde\")\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "r4-second-partial": {
+        "why": "Rule 4. One specialization fits the partial application that Bas gives to Mid.run. Oth starts to give another instance of the same function, which takes the same arguments still to come.",
+        "edit": [
+            [
+                "Oth.elm",
+                "module Oth exposing (go)\n\n",
+                "module Oth exposing (go)\n\nimport Lib\nimport Mid\n"
+            ],
+            [
+                "Oth.elm",
+                "String.fromInt (n + 4)",
+                "String.fromInt (Mid.run (Lib.tag \"x\" 3) n 0)"
+            ]
+        ],
+        "parts": 4
+    },
+    "r4-origin-gains": {
+        "why": "Rule 4, reads D4, D7 and D8. Mid.run knows Lib.tag only as what a member of its lambda set stands for. Oth calls Lib.tag at another type, so that global gets a specialization. No part refers to the new one but Oth.",
+        "edit": [
+            [
+                "Oth.elm",
+                "(Lib.tag n 1 4)",
+                "(Lib.tag \"x\" 1 4)"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Oth.elm",
+                    "(Lib.tag \"x\" 1 4)",
+                    "(Lib.tag (Just n) 1 4 + Lib.tag \"y\" 2 n)"
+                ]
+            ],
+            [
+                [
+                    "Oth.elm",
+                    "(Lib.tag (Just n) 1 4 + Lib.tag \"y\" 2 n)",
+                    "(n * 3)"
+                ]
+            ]
+        ],
+        "parts": 4
+    },
+    "r4-origin-arity": {
+        "why": "Rule 4, reads D4, D7 and D8. Lib.tag, which Bas gives to Mid.run and Mid and Bas know as a member, gets another number of parameters before it returns a function.",
+        "edit": [
+            [
+                "Lib.elm",
+                "tag x a b =\n    if a > 50 then\n        tag x (a - 9) b\n\n    else\n        b - a\n",
+                "tag x a =\n    if a > 50 then\n        tag x (a - 9)\n\n    else\n        \\b -> b - a\n"
+            ]
+        ],
+        "parts": 3
+    },
+    "r2-shape": {
+        "why": "Rule 2. A constructor gets a second field. Pass only passes a List (Maybe Shape) on; Use makes values and has a case on them.",
+        "edit": [
+            [
+                "T.elm",
+                "    | Box Int\n",
+                "    | Box Int Int\n"
+            ],
+            [
+                "T.elm",
+                "        Box n ->\n            n * n\n",
+                "        Box n m ->\n            n * m\n"
+            ]
+        ],
+        "parts": 4
+    },
+    "r2-opt": {
+        "why": "Rule 2. A type like Maybe gets a third constructor, so it can no longer hold the empty one as a null word. Pass only passes a list of it on.",
+        "edit": [
+            [
+                "T.elm",
+                "    | Some String\n",
+                "    | Some String\n    | Two String String\n"
+            ],
+            [
+                "T.elm",
+                "        Some s ->\n            s\n",
+                "        Some s ->\n            s\n\n        Two a b ->\n            a ++ b\n"
+            ]
+        ],
+        "parts": 6
+    },
+    "deep-sret-leaf-lost": {
+        "why": "Rule 1. The last of a chain of 7 functions that return one another's tuple stops building it, so all lose the $sret worker, over more modules than one round of asks reaches.",
+        "edit": [
+            [
+                "C0.elm",
+                "        ( m, n + 1 )\n",
+                "        pick (List.reverse [ ( m, n ), ( n, m ) ])\n"
+            ]
+        ],
+        "parts": 10
+    },
+    "deep-psplit-leaf-lost": {
+        "why": "Rule 1. The last of a chain of 7 functions that pass a pair on stops taking it apart, so all lose the $psplit worker.",
+        "edit": [
+            [
+                "C0.elm",
+                "    if n <= 0 then\n        Tuple.first p\n",
+                "    if n <= 0 then\n        List.length (List.repeat n p)\n"
+            ]
+        ],
+        "parts": 10
+    },
+    "deep-hashed-5": {
+        "why": "Rule 1. The only Hash.hashed of the first of a chain of 5 functions comes, which return one another's result, so all get a $hashed worker.",
+        "edit": [
+            [
+                "X.elm",
+                "    [ F5.f pr n, F5.f pr (n + 1) ]\n",
+                "    [ Hash.value (Hash.hashed (F5.f pr n)), F5.f pr (n + 1) ]\n"
+            ]
+        ],
+        "parts": 8
+    },
+    "hoist-elsewhere": {
+        "why": "Rule 5. A constant list is in a small function that is copied into two modules, so one unit has the constant and the other uses it. The first user goes, then it comes back.",
+        "edit": [
+            [
+                "Bas.elm",
+                "        if Lib.has n then\n",
+                "        if n == 3 then\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Bas.elm",
+                    "        if n == 3 then\n",
+                    "        if Lib.has (n - 1) then\n"
+                ]
+            ]
+        ],
+        "parts": 1
+    },
+    "random-20016": {
+        "why": "Whole-program steps. A specialization made for a lambda alone comes, in the module of the lambda, because a specialization in another module starts to hold it. A random program that the prediction got wrong.",
+        "edit": [
+            [
+                "A.elm",
+                "    [ String.fromInt M1.f2\n    , String.fromInt (Tuple.first (M4.f1 n 3))\n    , String.fromInt (M4.f4 (\\x -> x * n) n)\n    , String.fromInt (M5.f5 [ n ])",
+                "    [ String.fromInt (Tuple.first (M4.f1 n 3))\n    , String.fromInt (M4.f4 (\\x -> x * n) n)"
+            ],
+            [
+                "M4.elm",
+                "    if n <= 2 then\n        f n\n\n    else\n        f4 f (n - 1) - f (String.length (String.repeat (modBy 5 (4 + n)) \"b\"))",
+                "    if n <= 0 then\n        f n\n\n    else\n        f4 f (n - 1) - f ((1 - n) * ((\\( a1, b1 ) -> a1 * 2 - b1) (f1 4 5)))"
+            ]
+        ],
+        "parts": 7
+    },
+    "random-20087": {
+        "why": "Whole-program steps. The code of a specialization made for a lambda alone changes, and with it only a part that has no other change. A random program that the prediction got wrong.",
+        "edit": [
+            [
+                "A.elm",
+                "    , String.fromInt (Tuple.first (M0.f6 n 3))\n    , String.fromInt (M0.f8 n)\n    , String.fromInt (M0.f9 ( n, 4 ) n)",
+                "    , String.fromInt (M0.f8 n)"
+            ],
+            [
+                "M0.elm",
+                "        ( 7, List.sum (List.map (\\w1 -> 1) (List.range 0 (modBy 4 n))) )\n\n    else if modBy 3 m == 1 then\n        List.foldl (\\_ acc -> acc) ( n, m ) (List.range 0 (modBy 3 m))\n\n    else\n        f0 (n - 1) (m + 1)\n\n\nf1 : Int -> Int -> T0.Box\nf1 n m =\n    if n > 100 then\n        f1 (n - 7) m\n\n    else if m > 5 then\n        T0.Box n [ m ]\n\n    else\n        T0.Box (String.length (String.repeat (modBy 5 m) \"b\")) [ n, n - 6 ]\n\n\nf3 : List Int -> List Int\nf3 xs =\n    List.map (\\x -> (\\( a2, b2 ) -> a2 * 2 - b2) (f0 8 (String.length (String.repeat (modBy 5 3) \"b\")))) (List.reverse xs)\n\n\nf4 : (Int -> Int) -> Int -> Int\nf4 f n =\n    if n <= 2 then\n        f n\n\n    else\n        f4 f (n - 1) - f (List.sum (f3 [ n, (List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 n)))) ]))\n\n\nf5 : List Int -> List Int\nf5 xs =\n    List.map (\\x -> ((\\(T0.Box p1 q1) -> p1 + List.length q1) (f1 1 8)) + (x - 6)) (List.reverse xs)\n\n\nf6 : Int -> Int -> ( Int, Int )\nf6 n m =\n    if n <= 0 then\n        ( List.sum (f5 [ (String.length (String.repeat (modBy 5 n) \"c\")), (String.length (String.repeat (modBy 5 1) \"c\")) ]), List.sum (f5 [ n, n ]) )\n\n    else if modBy 3 m == 1 then\n        List.foldl (\\_ acc -> acc) ( n, m ) (List.range 0 (modBy 3 m))\n\n    else\n        f6 (n - 1) (f4 (\\z1 -> z1) m)\n\n\nf8 : Int -> Int\nf8 n =\n    (\\( a2, b2 ) -> a2 * 2 - b2) (f0 (9 * 8) (List.sum (f5 [ n, 7 ])))\n\n\nf9 : ( Int, Int ) -> Int -> Int\nf9 p n =\n    if n <= 0 then\n        Tuple.second p\n\n    else\n        case p of\n            ( a, b ) ->\n                f9 p (n - 1) + (List.sum (List.map (\\w2 -> (List.sum (f5 [ n, n ]))) (List.range 0 (modBy 4 (List.sum (List.map (\\w1 -> b) (List.range 0 (modBy 4 n))))))))",
+                "        ( 6 + 1, List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 m))) )\n\n    else if modBy 3 m == 1 then\n        List.foldl (\\_ acc -> acc) ( n, m ) (List.range 0 (modBy 3 m))\n\n    else\n        ( String.length (String.repeat (modBy 5 (List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 n))))) \"a\"), m )\n\n\nf1 : Int -> Int -> T0.Box\nf1 n m =\n    if n > 100 then\n        f1 (n - 7) m\n\n    else if m > 5 then\n        T0.Box n [ m ]\n\n    else\n        T0.Box (String.length (String.repeat (modBy 5 m) \"b\")) [ n, n - 6 ]\n\n\nf3 : List Int -> List Int\nf3 xs =\n    List.map (\\x -> (\\( a2, b2 ) -> a2 * 2 - b2) (f0 8 (String.length (String.repeat (modBy 5 3) \"b\")))) (List.reverse xs)\n\n\nf4 : (Int -> Int) -> Int -> Int\nf4 f n =\n    if n <= 2 then\n        f n\n\n    else\n        f4 f (n - 1) - f (List.sum (f3 [ n, (List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 n)))) ]))\n\n\nf5 : List Int -> List Int\nf5 xs =\n    List.map (\\x -> ((\\(T0.Box p1 q1) -> p1 + List.length q1) (f1 1 8)) + (x - 6)) (List.reverse xs)\n\n\nf6 : Int -> Int -> ( Int, Int )\nf6 n m =\n    if n <= 0 then\n        ( (\\( a2, b2 ) -> a2 * 2 - b2) (f0 ((\\( a1, b1 ) -> a1 * 2 - b1) (f0 m 4)) (n - 2)), (\\( a1, b1 ) -> a1 * 2 - b1) (f0 9 5) )\n\n    else if modBy 3 m == 1 then\n        f0 (f4 (\\z2 -> (z2 * z2)) (f4 (\\z1 -> 9) m)) ((\\(T0.Box p1 q1) -> p1 + List.length q1) (f1 n n))\n\n    else\n        f6 (n - 1) ((\\(T0.Box p1 q1) -> p1 + List.length q1) (f1 5 n))\n\n\nf8 : Int -> Int\nf8 n =\n    (\\( a2, b2 ) -> a2 * 2 - b2) (f0 (9 * 8) (List.sum (f5 [ n, 7 ])))\n\n\nf9 : ( Int, Int ) -> Int -> Int\nf9 p n =\n    if n <= 3 then\n        Tuple.first p\n\n    else\n        case p of\n            ( a, b ) ->\n                ((\\( a2, b2 ) -> a2 * 2 - b2) (f0 (n + n) ((\\( a1, b1 ) -> a1 * 2 - b1) (f6 n n))))"
+            ],
+            [
+                "M2.elm",
+                "\n\nunused : Int\nunused =\n    0\n\n\nf7 : (Int -> Int) -> Int -> Int\nf7 f n =\n    f 4 + (M0.f9 ( (M0.f9 ( 7, n ) n), ((\\( a1, b1 ) -> a1 * 2 - b1) (M0.f0 8 n)) ) ((\\( a1, b1 ) -> a1 * 2 - b1) (M0.f0 7 n)))",
+                "import T0\n\n\nunused : Int\nunused =\n    0\n\n\nf7 : (Int -> Int) -> Int -> Int\nf7 f n =\n    if n <= 1 then\n        f n\n\n    else\n        f7 f (n - 1) - f ((\\(T0.Box p2 q2) -> p2 + List.length q2) (M0.f1 n ((\\( a1, b1 ) -> a1 * 2 - b1) (M0.f0 5 n))))"
+            ]
+        ],
+        "parts": 6
+    },
+    "random-20093": {
+        "why": "Whole-program steps. A specialization made for a lambda alone is needed and no part that changed has it. A random program that the prediction got wrong.",
+        "edit": [
+            [
+                "M4.elm",
+                "    if n <= 2 then\n        M3.f4 (String.length (String.repeat (modBy 5 1) \"c\"))\n\n    else\n        f0 (n - 1) + (String.length (String.repeat (modBy 5 (M1.f2 ( 8, n ) n)) \"a\"))",
+                "    if n <= 3 then\n        M3.f4 (List.sum (List.map (\\w1 -> w1) (List.range 0 (modBy 4 n))))\n\n    else\n        f0 (n - 3) + (M1.f2 ( (List.sum (List.map (\\w1 -> 3) (List.range 0 (modBy 4 6)))), (M1.f2 ( 7, 4 ) n) ) (M1.f2 ( n, n ) 2))"
+            ],
+            [
+                "M5.elm",
+                "    List.reverse (a :: xs)",
+                "    List.concatMap (\\x -> [ x, a ]) xs"
+            ]
+        ],
+        "parts": 6
+    },
+    "random-20027": {
+        "why": "Whole-program steps. A specialization made for a lambda alone goes, and with it the only thing in its part. A random program that the prediction got wrong.",
+        "edit": [
+            [
+                "M0.elm",
+                "    if n <= 1 then\n        f1 ( (List.sum (List.map (\\w1 -> 4) (List.range 0 (modBy 4 5)))), (List.sum (List.map (\\w1 -> n) (List.range 0 (modBy 4 n)))) ) (String.length (String.repeat (modBy 5 n) \"c\"))\n\n    else\n        f6 (n - 3) + (f1 ( (List.sum (List.map (\\w1 -> n) (List.range 0 (modBy 4 9)))), (List.sum (List.map (\\w1 -> n) (List.range 0 (modBy 4 4)))) ) (4 * 1))",
+                "    if n <= 0 then\n        String.length (String.repeat (modBy 5 (f1 ( n, n ) 5)) \"b\")\n\n    else\n        f6 (n - 3) + (f1 ( (f1 ( 3, n ) n), (List.sum (List.map (\\w1 -> 2) (List.range 0 (modBy 4 n)))) ) (5 + n))"
+            ],
+            [
+                "M1.elm",
+                "    List.map (\\x -> List.sum (List.map (\\w2 -> (M0.f6 w2)) (List.range 0 (modBy 4 (M0.f1 ( 3, 1 ) 9))))) (List.reverse xs)",
+                "    List.map (\\x -> M0.f6 (M0.f1 ( 2, x ) x)) (List.reverse xs)"
+            ],
+            [
+                "M2.elm",
+                "    if n <= 3 then\n        List.sum (List.map (\\w2 -> (M0.f1 ( 5, 5 ) 9)) (List.range 0 (modBy 4 (List.sum (List.map (\\w1 -> 7) (List.range 0 (modBy 4 8)))))))\n\n    else\n        f5 (n - 3) + (M1.f2 (M0.f6 n))",
+                "    if n <= 0 then\n        String.length (String.repeat (modBy 5 (7 - 5)) \"b\")\n\n    else\n        f5 (n - 3) + (List.sum (M1.f3 [ (List.sum (M1.f3 [ n, 7 ])), (M0.f6 n) ]))"
+            ],
+            [
+                "M3.elm",
+                "import M0\nimport M2\nimport T0\n\n\nunused : Int\nunused =\n    0\n\n\nf0 : (Int -> Int) -> Int -> Int\nf0 f n =\n    if n <= 0 then\n        f n\n\n    else\n        f0 f (n - 1) - f (M0.f1 ( 9, ((\\(T0.Box p1 q1) -> p1 + List.length q1) (M2.f4 1 2)) ) ((\\(T0.Box p1 q1) -> p1 + List.length q1) (M2.f4 1 6)))",
+                "\n\nunused : Int\nunused =\n    0\n\n\nf0 : (Int -> Int) -> Int -> Int\nf0 f n =\n    if n <= 0 then\n        f n\n\n    else\n        f0 f (n - 1) + f 5"
+            ]
+        ],
+        "parts": 6
+    },
+    "fusion-two-steps": {
+        "why": "Rule 1. An encoder changes whose body bytes fusion takes in through the body of another one. The part with the call refers only to the one in between, which stays as it is.",
+        "edit": [
+            [
+                "Lo.elm",
+                "E.unsignedInt8 7",
+                "E.unsignedInt8 8"
+            ]
+        ],
+        "parts": 3
+    },
+    "fusion-three-steps": {
+        "why": "Rule 1. As fusion-two-steps, with one encoder more in between.",
+        "edit": [
+            [
+                "Lo.elm",
+                "E.unsignedInt8 7",
+                "E.unsignedInt8 8"
+            ]
+        ],
+        "parts": 3
+    },
+    "fusion-type-below": {
+        "why": "Rule 1. The layout of a type changes that only the body of an encoder has, which bytes fusion takes into another module over two steps.",
+        "edit": [
+            [
+                "Kind.elm",
+                "    | One Int\n",
+                "    | Zero String\n    | One Int\n"
+            ]
+        ],
+        "parts": 5
+    },
+    "fusion-decode-two-steps": {
+        "why": "Rule 1. A decoder changes whose body bytes fusion takes in through the body of another one.",
+        "edit": [
+            [
+                "Lo.elm",
+                "a + 7",
+                "a + 8"
+            ]
+        ],
+        "parts": 2
+    },
+    "open-types-counted": {
+        "why": "Open types. The types of a part differ only in the numbers of their type variables, and how many of them there are depends on what was read from the last build.",
+        "edit": [
+            [
+                "Top.elm",
+                "i + 5",
+                "i + 6"
+            ]
+        ],
+        "parts": 2
+    },
+    "end-then-edit": {
+        "why": "A function that nothing uses changes, and the build ends early with new files of the monomorphizer. The facts then name those files, and the build after it uses the facts.",
+        "expect": "check2",
+        "edit": [
+            [
+                "Lo.elm",
+                "    i * 3\n",
+                "    i * 4\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Lo.elm",
+                    "        i + 7\n",
+                    "        i + 8\n"
+                ]
+            ]
+        ]
+    },
+    "type-only-row": {
+        "why": "Types. Only a type inside a function changes, to another one without a layout: its row differs in the type and in nothing else, and the functions that take the body in have other code.",
+        "edit": [
+            [
+                "Lo.elm",
+                "List Int",
+                "List String"
+            ]
+        ],
+        "parts": 3
+    },
+    "blocked-gone": {
+        "why": "Rule 4. A function passes a closure around its argument to itself, so the closure stands for two in one set and is blocked from direct calls (lssBlockedMembers). After the edit it is not. With one member in a set, the default, no program was found that has one.",
+        "edit": [
+            [
+                "Loop.elm",
+                "loop (n - 1) g",
+                "loop (n - 1) f"
+            ]
+        ],
+        "config": {
+            "mono": {
+                "lss": {
+                    "maxSetSize": 0
+                }
+            }
+        },
+        "parts": 2
+    },
+    "instance-elsewhere": {
+        "why": "D4, D7, D8. D starts to call identity at a type that no one had. B has a value that stands for identity, at another type, so the new specialization is of no concern to it.",
+        "edit": [
+            [
+                "D.elm",
+                "    String.fromInt n",
+                "    identity (String.fromInt (n + 1))"
+            ]
+        ],
+        "parts": 3
+    },
+    "stamped-only": {
+        "why": "Rule 4. Lib.change calls Err.join only through a value whose lambda set has that one member, so no reference names it. Its body changes. The references of the function after it in the same part come after this name in the table of the part.",
+        "edit": [
+            [
+                "Err.elm",
+                "    ( name, v )",
+                "    ( name, v + 1 )"
+            ]
+        ],
+        "parts": 3
+    },
+    "import-moves-dead": {
+        "why": "An import is added, and with it Lib.twice for P.f belongs to P and not to Lib. All its users have inlined it, so nothing that is live asks for it, and only the monomorphizer can say where it went.",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "module P exposing (..)\n\n",
+                "module P exposing (..)\n\nimport Lib\n\n"
+            ]
+        ],
+        "sameOutput": true
+    },
+    "open-type-field": {
+        "why": "Pass.pick keeps the type variable of T.Id open. The type gets a second field, is no longer erased, and Pass is not found.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    = Id Int\n\n\nmk : Int -> Id a\nmk n =\n    if n > 100 then\n        mk (n - 1)\n\n    else\n        Id n\n\n\nun : Id a -> Int\nun i =\n    case i of\n        Id n ->\n",
+                "    = Id Int Int\n\n\nmk : Int -> Id a\nmk n =\n    if n > 100 then\n        mk (n - 1)\n\n    else\n        Id n 1\n\n\nun : Id a -> Int\nun i =\n    case i of\n        Id n _ ->\n"
+            ]
+        ]
+    },
+    "open-type-constructor": {
+        "why": "As open-type-field, with a second constructor.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "\n\nmk : Int -> Id a\nmk n =\n    if n > 100 then\n        mk (n - 1)\n\n    else\n        Id n\n\n\nun : Id a -> Int\nun i =\n    case i of\n        Id n ->\n            n\n",
+                "    | No\n\n\nmk : Int -> Id a\nmk n =\n    if n > 100 then\n        mk (n - 1)\n\n    else\n        Id n\n\n\nun : Id a -> Int\nun i =\n    case i of\n        Id n ->\n            n\n\n        No ->\n            0\n"
+            ]
+        ]
+    },
+    "open-type-in-list": {
+        "why": "A type with an open variable, in a list, gets a constructor. elm/core:List and a pool unit are not found.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    | Som a\n\n",
+                "    | Som a\n    | Oth Int a\n\n"
+            ]
+        ]
+    },
+    "function-in-type": {
+        "why": "Maybe (W (Int -> Int)): W changes its form, and the listed variant of the type has another lambda set than the one in elm/core:Maybe.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    = W a Int\n\n\nmk : a -> W a\nmk a =\n    W a 1\n\n\nun : W a -> a\nun b =\n    case b of\n        W a _ ->\n",
+                "    = W a\n\n\nmk : a -> W a\nmk a =\n    W a\n\n\nun : W a -> a\nun b =\n    case b of\n        W a ->\n"
+            ]
+        ]
+    },
+    "open-type-field-big": {
+        "why": "open-type-field in a program of 211 specializations, where the prediction does not give up.",
+        "debug": true,
+        "edit": [
+            [
+                "A.elm",
+                "    , String.fromInt (Pass.pick n (T.Id n) (T.Id (n + 1)) |> T.un)\n",
+                "    , String.fromInt (Pass.pick n (T.mk n) (T.mk (n + 1)) |> T.un)\n"
+            ],
+            [
+                "T.elm",
+                "    = Id Int\n\n\nun : Id a -> Int\nun (Id n) =\n    n\n",
+                "    = Id Int Int\n\n\nun : Id a -> Int\nun (Id n _) =\n    n\n\n\nmk : Int -> Id a\nmk n =\n    Id n n\n"
+            ]
+        ]
+    },
+    "layout-in-function-type": {
+        "why": "Msg gets a constructor. The other module has Msg only as the result of a function that it is given, as elm/time has with Time.every. The layout of Msg is in the key of its unit.",
+        "debug": true,
+        "edit": [
+            [
+                "A.elm",
+                "\n\nstep : Msg -> Int\nstep msg =\n    case msg of\n        Tick n ->\n            n\n\n        Stop ->\n            0\n",
+                "    | Reset\n\n\nstep : Msg -> Int\nstep msg =\n    case msg of\n        Tick n ->\n            n\n\n        Stop ->\n            0\n\n        Reset ->\n            1\n"
+            ]
+        ]
+    },
+    "member-with-late": {
+        "why": "Rule 4. addM gets a loop of its own. The step function in Zm3 knows it only as a member of a lambda set and asks code generation for it. `member` and `late` each find the part, and with both left out it is missed (fault 215216).",
+        "debug": true,
+        "edit": [
+            [
+                "Zm4.elm",
+                "    ( s + 1, acc + x )\n",
+                "    if List.isEmpty [ () ] then\n        addM acc x s\n\n    else\n        ( s + 1, acc + x )\n"
+            ]
+        ]
+    },
+    "buckets-one-half": {
+        "why": "A module goes from 257 to 256 specializations and so from two units to one. What changed is all in unit 0. `moved` and `buckets` each find unit 1, and with both left out it is missed (fault 201213).",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "\n\nf100 : Int -> Int\nf100 x =\n    if x > 100 then\n        f100 (x - 1)\n\n    else\n        x + 100\n\n\nf101 : Int -> Int\nf101 x =\n    if x > 101 then\n        f101 (x - 1)\n\n    else\n        x + 101\n\n\nf102 : Int -> Int\nf102 x =\n    if x > 102 then\n        f102 (x - 1)\n\n    else\n        x + 102\n\n\nf103 : Int -> Int\nf103 x =\n    if x > 103 then\n        f103 (x - 1)\n\n    else\n        x + 103\n\n\nf104 : Int -> Int\nf104 x =\n    if x > 104 then\n        f104 (x - 1)\n\n    else\n        x + 104\n\n\nf105 : Int -> Int\nf105 x =\n    if x > 105 then\n        f105 (x - 1)\n\n    else\n        x + 105\n\n\nf106 : Int -> Int\nf106 x =\n    if x > 106 then\n        f106 (x - 1)\n\n    else\n        x + 106\n\n\nf107 : Int -> Int\nf107 x =\n    if x > 107 then\n        f107 (x - 1)\n\n    else\n        x + 107\n\n\nf108 : Int -> Int\nf108 x =\n    if x > 108 then\n        f108 (x - 1)\n\n    else\n        x + 108\n\n\nf109 : Int -> Int\nf109 x =\n    if x > 109 then\n        f109 (x - 1)\n\n    else\n        x + 109\n\n\nf110 : Int -> Int\nf110 x =\n    if x > 110 then\n        f110 (x - 1)\n\n    else\n        x + 110\n\n\nf111 : Int -> Int\nf111 x =\n    if x > 111 then\n        f111 (x - 1)\n\n    else\n        x + 111\n\n\nf112 : Int -> Int\nf112 x =\n    if x > 112 then\n        f112 (x - 1)\n\n    else\n        x + 112\n\n\nf113 : Int -> Int\nf113 x =\n    if x > 113 then\n        f113 (x - 1)\n\n    else\n        x + 113\n\n\nf114 : Int -> Int\nf114 x =\n    if x > 114 then\n        f114 (x - 1)\n\n    else\n        x + 114\n\n\nf115 : Int -> Int\nf115 x =\n    if x > 115 then\n        f115 (x - 1)\n\n    else\n        x + 115\n\n\nf116 : Int -> Int\nf116 x =\n    if x > 116 then\n        f116 (x - 1)\n\n    else\n        x + 116\n\n\nf117 : Int -> Int\nf117 x =\n    if x > 117 then\n        f117 (x - 1)\n\n    else\n        x + 117\n\n\nf118 : Int -> Int\nf118 x =\n    if x > 118 then\n        f118 (x - 1)\n\n    else\n        x + 118\n\n\nf119 : Int -> Int\nf119 x =\n    if x > 119 then\n        f119 (x - 1)\n\n    else\n        x + 119\n\n\nf120 : Int -> Int\nf120 x =\n    if x > 120 then\n        f120 (x - 1)\n\n    else\n        x + 120\n\n\nf121 : Int -> Int\nf121 x =\n    if x > 121 then\n        f121 (x - 1)\n\n    else\n        x + 121\n\n\nf122 : Int -> Int\nf122 x =\n    if x > 122 then\n        f122 (x - 1)\n\n    else\n        x + 122\n\n\nf123 : Int -> Int\nf123 x =\n    if x > 123 then\n        f123 (x - 1)\n\n    else\n        x + 123\n\n\nf124 : Int -> Int\nf124 x =\n    if x > 124 then\n        f124 (x - 1)\n\n    else\n        x + 124\n\n\nf125 : Int -> Int\nf125 x =\n    if x > 125 then\n        f125 (x - 1)\n\n    else\n        x + 125\n\n\nf126 : Int -> Int\nf126 x =\n    if x > 126 then\n        f126 (x - 1)\n\n    else\n        x + 126\n\n\nf127 : Int -> Int\nf127 x =\n    if x > 127 then\n        f127 (x - 1)\n\n    else\n        x + 127\n\n\nf128 : Int -> Int\nf128 x =\n    if x > 128 then\n        f128 (x - 1)\n\n    else\n        x + 128\n\n\nf129 : Int -> Int\nf129 x =\n    if x > 129 then\n        f129 (x - 1)\n\n    else\n        x + 129\n\n\nf130 : Int -> Int\nf130 x =\n    if x > 130 then\n        f130 (x - 1)\n\n    else\n        x + 130\n\n\nf131 : Int -> Int\nf131 x =\n    if x > 131 then\n        f131 (x - 1)\n\n    else\n        x + 131\n\n\nf132 : Int -> Int\nf132 x =\n    if x > 132 then\n        f132 (x - 1)\n\n    else\n        x + 132\n\n\nf133 : Int -> Int\nf133 x =\n    if x > 133 then\n        f133 (x - 1)\n\n    else\n        x + 133\n\n\nf134 : Int -> Int\nf134 x =\n    if x > 134 then\n        f134 (x - 1)\n\n    else\n        x + 134\n\n\nf135 : Int -> Int\nf135 x =\n    if x > 135 then\n        f135 (x - 1)\n\n    else\n        x + 135\n\n\nf136 : Int -> Int\nf136 x =\n    if x > 136 then\n        f136 (x - 1)\n\n    else\n        x + 136\n\n\nf137 : Int -> Int\nf137 x =\n    if x > 137 then\n        f137 (x - 1)\n\n    else\n        x + 137\n\n\nf138 : Int -> Int\nf138 x =\n    if x > 138 then\n        f138 (x - 1)\n\n    else\n        x + 138\n\n\nf139 : Int -> Int\nf139 x =\n    if x > 139 then\n        f139 (x - 1)\n\n    else\n        x + 139\n\n\nf140 : Int -> Int\nf140 x =\n    if x > 140 then\n        f140 (x - 1)\n\n    else\n        x + 140\n\n\nf141 : Int -> Int\nf141 x =\n    if x > 141 then\n        f141 (x - 1)\n\n    else\n        x + 141\n\n\nf142 : Int -> Int\nf142 x =\n    if x > 142 then\n        f142 (x - 1)\n\n    else\n        x + 142\n\n\nf143 : Int -> Int\nf143 x =\n    if x > 143 then\n        f143 (x - 1)\n\n    else\n        x + 143\n\n\nf144 : Int -> Int\nf144 x =\n    if x > 144 then\n        f144 (x - 1)\n\n    else\n        x + 144\n\n\nf145 : Int -> Int\nf145 x =\n    if x > 145 then\n        f145 (x - 1)\n\n    else\n        x + 145\n\n\nf146 : Int -> Int\nf146 x =\n    if x > 146 then\n        f146 (x - 1)\n\n    else\n        x + 146\n\n\nf147 : Int -> Int\nf147 x =\n    if x > 147 then\n        f147 (x - 1)\n\n    else\n        x + 147\n\n\nf148 : Int -> Int\nf148 x =\n    if x > 148 then\n        f148 (x - 1)\n\n    else\n        x + 148\n\n\nf149 : Int -> Int\nf149 x =\n    if x > 149 then\n        f149 (x - 1)\n\n    else\n        x + 149\n\n\nf150 : Int -> Int\nf150 x =\n    if x > 150 then\n        f150 (x - 1)\n\n    else\n        x + 150\n\n\nf151 : Int -> Int\nf151 x =\n    if x > 151 then\n        f151 (x - 1)\n\n    else\n        x + 151\n\n\nf152 : Int -> Int\nf152 x =\n    if x > 152 then\n        f152 (x - 1)\n\n    else\n        x + 152\n\n\nf153 : Int -> Int\nf153 x =\n    if x > 153 then\n        f153 (x - 1)\n\n    else\n        x + 153\n\n\nf154 : Int -> Int\nf154 x =\n    if x > 154 then\n        f154 (x - 1)\n\n    else\n        x + 154\n\n\nf155 : Int -> Int\nf155 x =\n    if x > 155 then\n        f155 (x - 1)\n\n    else\n        x + 155\n\n\nf156 : Int -> Int\nf156 x =\n    if x > 156 then\n        f156 (x - 1)\n\n    else\n        x + 156\n\n\nf157 : Int -> Int\nf157 x =\n    if x > 157 then\n        f157 (x - 1)\n\n    else\n        x + 157\n\n\nf158 : Int -> Int\nf158 x =\n    if x > 158 then\n        f158 (x - 1)\n\n    else\n        x + 158\n\n\nf159 : Int -> Int\nf159 x =\n    if x > 159 then\n        f159 (x - 1)\n\n    else\n        x + 159\n\n\nf160 : Int -> Int\nf160 x =\n    if x > 160 then\n        f160 (x - 1)\n\n    else\n        x + 160\n\n\nf161 : Int -> Int\nf161 x =\n    if x > 161 then\n        f161 (x - 1)\n\n    else\n        x + 161\n\n\nf162 : Int -> Int\nf162 x =\n    if x > 162 then\n        f162 (x - 1)\n\n    else\n        x + 162\n\n\nf163 : Int -> Int\nf163 x =\n    if x > 163 then\n        f163 (x - 1)\n\n    else\n        x + 163\n\n\nf164 : Int -> Int\nf164 x =\n    if x > 164 then\n        f164 (x - 1)\n\n    else\n        x + 164\n\n\nf165 : Int -> Int\nf165 x =\n    if x > 165 then\n        f165 (x - 1)\n\n    else\n        x + 165\n\n\nf166 : Int -> Int\nf166 x =\n    if x > 166 then\n        f166 (x - 1)\n\n    else\n        x + 166\n\n\nf167 : Int -> Int\nf167 x =\n    if x > 167 then\n        f167 (x - 1)\n\n    else\n        x + 167\n\n\nf168 : Int -> Int\nf168 x =\n    if x > 168 then\n        f168 (x - 1)\n\n    else\n        x + 168\n\n\nf169 : Int -> Int\nf169 x =\n    if x > 169 then\n        f169 (x - 1)\n\n    else\n        x + 169\n\n\nf170 : Int -> Int\nf170 x =\n    if x > 170 then\n        f170 (x - 1)\n\n    else\n        x + 170\n\n\nf171 : Int -> Int\nf171 x =\n    if x > 171 then\n        f171 (x - 1)\n\n    else\n        x + 171\n\n\nf172 : Int -> Int\nf172 x =\n    if x > 172 then\n        f172 (x - 1)\n\n    else\n        x + 172\n\n\nf173 : Int -> Int\nf173 x =\n    if x > 173 then\n        f173 (x - 1)\n\n    else\n        x + 173\n\n\nf174 : Int -> Int\nf174 x =\n    if x > 174 then\n        f174 (x - 1)\n\n    else\n        x + 174\n\n\nf175 : Int -> Int\nf175 x =\n    if x > 175 then\n        f175 (x - 1)\n\n    else\n        x + 175\n\n\nf176 : Int -> Int\nf176 x =\n    if x > 176 then\n        f176 (x - 1)\n\n    else\n        x + 176\n\n\nf177 : Int -> Int\nf177 x =\n    if x > 177 then\n        f177 (x - 1)\n\n    else\n        x + 177\n\n\nf178 : Int -> Int\nf178 x =\n    if x > 178 then\n        f178 (x - 1)\n\n    else\n        x + 178\n\n\nf179 : Int -> Int\nf179 x =\n    if x > 179 then\n        f179 (x - 1)\n\n    else\n        x + 179\n\n\nf180 : Int -> Int\nf180 x =\n    if x > 180 then\n        f180 (x - 1)\n\n    else\n        x + 180\n\n\nf181 : Int -> Int\nf181 x =\n    if x > 181 then\n        f181 (x - 1)\n\n    else\n        x + 181\n\n\nf182 : Int -> Int\nf182 x =\n    if x > 182 then\n        f182 (x - 1)\n\n    else\n        x + 182\n\n\nf183 : Int -> Int\nf183 x =\n    if x > 183 then\n        f183 (x - 1)\n\n    else\n        x + 183\n\n\nf184 : Int -> Int\nf184 x =\n    if x > 184 then\n        f184 (x - 1)\n\n    else\n        x + 184\n\n\nf185 : Int -> Int\nf185 x =\n    if x > 185 then\n        f185 (x - 1)\n\n    else\n        x + 185\n\n\nf186 : Int -> Int\nf186 x =\n    if x > 186 then\n        f186 (x - 1)\n\n    else\n        x + 186\n\n\nf187 : Int -> Int\nf187 x =\n    if x > 187 then\n        f187 (x - 1)\n\n    else\n        x + 187\n\n\nf188 : Int -> Int\nf188 x =\n    if x > 188 then\n        f188 (x - 1)\n\n    else\n        x + 188\n\n\nf189 : Int -> Int\nf189 x =\n    if x > 189 then\n        f189 (x - 1)\n\n    else\n        x + 189\n\n\nf190 : Int -> Int\nf190 x =\n    if x > 190 then\n        f190 (x - 1)\n\n    else\n        x + 190\n\n\nf191 : Int -> Int\nf191 x =\n    if x > 191 then\n        f191 (x - 1)\n\n    else\n        x + 191\n\n\nf192 : Int -> Int\nf192 x =\n    if x > 192 then\n        f192 (x - 1)\n\n    else\n        x + 192\n\n\nf193 : Int -> Int\nf193 x =\n    if x > 193 then\n        f193 (x - 1)\n\n    else\n        x + 193\n\n\nf194 : Int -> Int\nf194 x =\n    if x > 194 then\n        f194 (x - 1)\n\n    else\n        x + 194\n\n\nf195 : Int -> Int\nf195 x =\n    if x > 195 then\n        f195 (x - 1)\n\n    else\n        x + 195\n\n\nf196 : Int -> Int\nf196 x =\n    if x > 196 then\n        f196 (x - 1)\n\n    else\n        x + 196\n\n\nf197 : Int -> Int\nf197 x =\n    if x > 197 then\n        f197 (x - 1)\n\n    else\n        x + 197\n\n\nf198 : Int -> Int\nf198 x =\n    if x > 198 then\n        f198 (x - 1)\n\n    else\n        x + 198\n\n\nf199 : Int -> Int\nf199 x =\n    if x > 199 then\n        f199 (x - 1)\n\n    else\n        x + 199\n\n\nf200 : Int -> Int\nf200 x =\n    if x > 200 then\n        f200 (x - 1)\n\n    else\n        x + 200\n\n\nf201 : Int -> Int\nf201 x =\n    if x > 201 then\n        f201 (x - 1)\n\n    else\n        x + 201\n\n\nf202 : Int -> Int\nf202 x =\n    if x > 202 then\n        f202 (x - 1)\n\n    else\n        x + 202\n\n\nf203 : Int -> Int\nf203 x =\n    if x > 203 then\n        f203 (x - 1)\n\n    else\n        x + 203\n\n\nf204 : Int -> Int\nf204 x =\n    if x > 204 then\n        f204 (x - 1)\n\n    else\n        x + 204\n\n\nf205 : Int -> Int\nf205 x =\n    if x > 205 then\n        f205 (x - 1)\n\n    else\n        x + 205\n\n\nf206 : Int -> Int\nf206 x =\n    if x > 206 then\n        f206 (x - 1)\n\n    else\n        x + 206\n\n\nf207 : Int -> Int\nf207 x =\n    if x > 207 then\n        f207 (x - 1)\n\n    else\n        x + 207\n\n\nf208 : Int -> Int\nf208 x =\n    if x > 208 then\n        f208 (x - 1)\n\n    else\n        x + 208\n\n\nf209 : Int -> Int\nf209 x =\n    if x > 209 then\n        f209 (x - 1)\n\n    else\n        x + 209\n\n\nf210 : Int -> Int\nf210 x =\n    if x > 210 then\n        f210 (x - 1)\n\n    else\n        x + 210\n\n\nf211 : Int -> Int\nf211 x =\n    if x > 211 then\n        f211 (x - 1)\n\n    else\n        x + 211\n\n\nf212 : Int -> Int\nf212 x =\n    if x > 212 then\n        f212 (x - 1)\n\n    else\n        x + 212\n\n\nf213 : Int -> Int\nf213 x =\n    if x > 213 then\n        f213 (x - 1)\n\n    else\n        x + 213\n\n\nf214 : Int -> Int\nf214 x =\n    if x > 214 then\n        f214 (x - 1)\n\n    else\n        x + 214\n\n\nf215 : Int -> Int\nf215 x =\n    if x > 215 then\n        f215 (x - 1)\n\n    else\n        x + 215\n\n\nf216 : Int -> Int\nf216 x =\n    if x > 216 then\n        f216 (x - 1)\n\n    else\n        x + 216\n\n\nf217 : Int -> Int\nf217 x =\n    if x > 217 then\n        f217 (x - 1)\n\n    else\n        x + 217\n\n\nf218 : Int -> Int\nf218 x =\n    if x > 218 then\n        f218 (x - 1)\n\n    else\n        x + 218\n\n\nf219 : Int -> Int\nf219 x =\n    if x > 219 then\n        f219 (x - 1)\n\n    else\n        x + 219\n\n\nf220 : Int -> Int\nf220 x =\n    if x > 220 then\n        f220 (x - 1)\n\n    else\n        x + 220\n\n\nf221 : Int -> Int\nf221 x =\n    if x > 221 then\n        f221 (x - 1)\n\n    else\n        x + 221\n\n\nf222 : Int -> Int\nf222 x =\n    if x > 222 then\n        f222 (x - 1)\n\n    else\n        x + 222\n\n\nf223 : Int -> Int\nf223 x =\n    if x > 223 then\n        f223 (x - 1)\n\n    else\n        x + 223\n\n\nf224 : Int -> Int\nf224 x =\n    if x > 224 then\n        f224 (x - 1)\n\n    else\n        x + 224\n\n\nf225 : Int -> Int\nf225 x =\n    if x > 225 then\n        f225 (x - 1)\n\n    else\n        x + 225\n\n\nf226 : Int -> Int\nf226 x =\n    if x > 226 then\n        f226 (x - 1)\n\n    else\n        x + 226\n\n\nf227 : Int -> Int\nf227 x =\n    if x > 227 then\n        f227 (x - 1)\n\n    else\n        x + 227\n\n\nf228 : Int -> Int\nf228 x =\n    if x > 228 then\n        f228 (x - 1)\n\n    else\n        x + 228\n\n\nf229 : Int -> Int\nf229 x =\n    if x > 229 then\n        f229 (x - 1)\n\n    else\n        x + 229\n\n\nf230 : Int -> Int\nf230 x =\n    if x > 230 then\n        f230 (x - 1)\n\n    else\n        x + 230\n\n\nf231 : Int -> Int\nf231 x =\n    if x > 231 then\n        f231 (x - 1)\n\n    else\n        x + 231\n\n\nf232 : Int -> Int\nf232 x =\n    if x > 232 then\n        f232 (x - 1)\n\n    else\n        x + 232\n\n\nf233 : Int -> Int\nf233 x =\n    if x > 233 then\n        f233 (x - 1)\n\n    else\n        x + 233\n\n\nf234 : Int -> Int\nf234 x =\n    if x > 234 then\n        f234 (x - 1)\n\n    else\n        x + 234\n\n\nf235 : Int -> Int\nf235 x =\n    if x > 235 then\n        f235 (x - 1)\n\n    else\n        x + 235\n\n\nf236 : Int -> Int\nf236 x =\n    if x > 236 then\n        f236 (x - 1)\n\n    else\n        x + 236\n\n\nf237 : Int -> Int\nf237 x =\n    if x > 237 then\n        f237 (x - 1)\n\n    else\n        x + 237\n\n\nf238 : Int -> Int\nf238 x =\n    if x > 238 then\n        f238 (x - 1)\n\n    else\n        x + 238\n\n\nf239 : Int -> Int\nf239 x =\n    if x > 239 then\n        f239 (x - 1)\n\n    else\n        x + 239\n\n\nf240 : Int -> Int\nf240 x =\n    if x > 240 then\n        f240 (x - 1)\n\n    else\n        x + 240\n\n\nf241 : Int -> Int\nf241 x =\n    if x > 241 then\n        f241 (x - 1)\n\n    else\n        x + 241\n\n\nf242 : Int -> Int\nf242 x =\n    if x > 242 then\n        f242 (x - 1)\n\n    else\n        x + 242\n\n\nf243 : Int -> Int\nf243 x =\n    if x > 243 then\n        f243 (x - 1)\n\n    else\n        x + 243\n\n\nf244 : Int -> Int\nf244 x =\n    if x > 244 then\n        f244 (x - 1)\n\n    else\n        x + 244\n\n\nf245 : Int -> Int\nf245 x =\n    if x > 245 then\n        f245 (x - 1)\n\n    else\n        x + 245\n\n\nf246 : Int -> Int\nf246 x =\n    if x > 246 then\n        f246 (x - 1)\n\n    else\n        x + 246\n\n\nf247 : Int -> Int\nf247 x =\n    if x > 247 then\n        f247 (x - 1)\n\n    else\n        x + 247\n\n\nf248 : Int -> Int\nf248 x =\n    if x > 248 then\n        f248 (x - 1)\n\n    else\n        x + 248\n\n\nf249 : Int -> Int\nf249 x =\n    if x > 249 then\n        f249 (x - 1)\n\n    else\n        x + 249\n\n\nf250 : Int -> Int\nf250 x =\n    if x > 250 then\n        f250 (x - 1)\n\n    else\n        x + 250\n\n\nf251 : Int -> Int\nf251 x =\n    if x > 251 then\n        f251 (x - 1)\n\n    else\n        x + 251\n\n\nf252 : Int -> Int\nf252 x =\n    if x > 252 then\n        f252 (x - 1)\n\n    else\n        x + 252\n\n\nf253 : Int -> Int\nf253 x =\n    if x > 253 then\n        f253 (x - 1)\n\n    else\n        x + 253\n\n\nf254 : Int -> Int\nf254 x =\n    if x > 254 then\n        f254 (x - 1)\n\n    else\n        x + 254\n\n\nf255 : Int -> Int\nf255 x =\n    if x > 255 then\n        f255 (x - 1)\n\n    else\n        x + 255\n\n\nf256 : Int -> Int\nf256 x =\n    if x > 256 then\n        f256 (x - 1)\n\n    else\n        x + 256\n\n\nall : Int -> Int\nall n =\n    if n > 9 then\n        all (n - 1)\n\n    else\n        f1 n\n            + f2 n\n            + f3 n\n            + f4 n\n            + f5 n\n            + f6 n\n            + f7 n\n            + f8 n\n            + f9 n\n            + f10 n\n            + f11 n\n            + f12 n\n            + f13 n\n            + f14 n\n            + f15 n\n            + f16 n\n            + f17 n\n            + f18 n\n            + f19 n\n            + f20 n\n            + f21 n\n            + f22 n\n            + f23 n\n            + f24 n\n            + f25 n\n            + f26 n\n            + f27 n\n            + f28 n\n            + f29 n\n            + f30 n\n            + f31 n\n            + f32 n\n            + f33 n\n            + f34 n\n            + f35 n\n            + f36 n\n            + f37 n\n            + f38 n\n            + f39 n\n            + f40 n\n            + f41 n\n            + f42 n\n            + f43 n\n            + f44 n\n            + f45 n\n            + f46 n\n            + f47 n\n            + f48 n\n            + f49 n\n            + f50 n\n            + f51 n\n            + f52 n\n            + f53 n\n            + f54 n\n            + f55 n\n            + f56 n\n            + f57 n\n            + f58 n\n            + f59 n\n            + f60 n\n            + f61 n\n            + f62 n\n            + f63 n\n            + f64 n\n            + f65 n\n            + f66 n\n            + f67 n\n            + f68 n\n            + f69 n\n            + f70 n\n            + f71 n\n            + f72 n\n            + f73 n\n            + f74 n\n            + f75 n\n            + f76 n\n            + f77 n\n            + f78 n\n            + f79 n\n            + f80 n\n            + f81 n\n            + f82 n\n            + f83 n\n            + f84 n\n            + f85 n\n            + f86 n\n            + f87 n\n            + f88 n\n            + f89 n\n            + f90 n\n            + f91 n\n            + f92 n\n            + f93 n\n            + f94 n\n            + f95 n\n            + f96 n\n            + f97 n\n            + f98 n\n            + f99 n\n            + f100 n\n",
+                "\n\nf101 : Int -> Int\nf101 x =\n    if x > 101 then\n        f101 (x - 1)\n\n    else\n        x + 101\n\n\nf102 : Int -> Int\nf102 x =\n    if x > 102 then\n        f102 (x - 1)\n\n    else\n        x + 102\n\n\nf103 : Int -> Int\nf103 x =\n    if x > 103 then\n        f103 (x - 1)\n\n    else\n        x + 103\n\n\nf104 : Int -> Int\nf104 x =\n    if x > 104 then\n        f104 (x - 1)\n\n    else\n        x + 104\n\n\nf105 : Int -> Int\nf105 x =\n    if x > 105 then\n        f105 (x - 1)\n\n    else\n        x + 105\n\n\nf106 : Int -> Int\nf106 x =\n    if x > 106 then\n        f106 (x - 1)\n\n    else\n        x + 106\n\n\nf107 : Int -> Int\nf107 x =\n    if x > 107 then\n        f107 (x - 1)\n\n    else\n        x + 107\n\n\nf108 : Int -> Int\nf108 x =\n    if x > 108 then\n        f108 (x - 1)\n\n    else\n        x + 108\n\n\nf109 : Int -> Int\nf109 x =\n    if x > 109 then\n        f109 (x - 1)\n\n    else\n        x + 109\n\n\nf110 : Int -> Int\nf110 x =\n    if x > 110 then\n        f110 (x - 1)\n\n    else\n        x + 110\n\n\nf111 : Int -> Int\nf111 x =\n    if x > 111 then\n        f111 (x - 1)\n\n    else\n        x + 111\n\n\nf112 : Int -> Int\nf112 x =\n    if x > 112 then\n        f112 (x - 1)\n\n    else\n        x + 112\n\n\nf113 : Int -> Int\nf113 x =\n    if x > 113 then\n        f113 (x - 1)\n\n    else\n        x + 113\n\n\nf114 : Int -> Int\nf114 x =\n    if x > 114 then\n        f114 (x - 1)\n\n    else\n        x + 114\n\n\nf115 : Int -> Int\nf115 x =\n    if x > 115 then\n        f115 (x - 1)\n\n    else\n        x + 115\n\n\nf116 : Int -> Int\nf116 x =\n    if x > 116 then\n        f116 (x - 1)\n\n    else\n        x + 116\n\n\nf117 : Int -> Int\nf117 x =\n    if x > 117 then\n        f117 (x - 1)\n\n    else\n        x + 117\n\n\nf118 : Int -> Int\nf118 x =\n    if x > 118 then\n        f118 (x - 1)\n\n    else\n        x + 118\n\n\nf119 : Int -> Int\nf119 x =\n    if x > 119 then\n        f119 (x - 1)\n\n    else\n        x + 119\n\n\nf120 : Int -> Int\nf120 x =\n    if x > 120 then\n        f120 (x - 1)\n\n    else\n        x + 120\n\n\nf121 : Int -> Int\nf121 x =\n    if x > 121 then\n        f121 (x - 1)\n\n    else\n        x + 121\n\n\nf122 : Int -> Int\nf122 x =\n    if x > 122 then\n        f122 (x - 1)\n\n    else\n        x + 122\n\n\nf123 : Int -> Int\nf123 x =\n    if x > 123 then\n        f123 (x - 1)\n\n    else\n        x + 123\n\n\nf124 : Int -> Int\nf124 x =\n    if x > 124 then\n        f124 (x - 1)\n\n    else\n        x + 124\n\n\nf125 : Int -> Int\nf125 x =\n    if x > 125 then\n        f125 (x - 1)\n\n    else\n        x + 125\n\n\nf126 : Int -> Int\nf126 x =\n    if x > 126 then\n        f126 (x - 1)\n\n    else\n        x + 126\n\n\nf127 : Int -> Int\nf127 x =\n    if x > 127 then\n        f127 (x - 1)\n\n    else\n        x + 127\n\n\nf128 : Int -> Int\nf128 x =\n    if x > 128 then\n        f128 (x - 1)\n\n    else\n        x + 128\n\n\nf129 : Int -> Int\nf129 x =\n    if x > 129 then\n        f129 (x - 1)\n\n    else\n        x + 129\n\n\nf130 : Int -> Int\nf130 x =\n    if x > 130 then\n        f130 (x - 1)\n\n    else\n        x + 130\n\n\nf131 : Int -> Int\nf131 x =\n    if x > 131 then\n        f131 (x - 1)\n\n    else\n        x + 131\n\n\nf132 : Int -> Int\nf132 x =\n    if x > 132 then\n        f132 (x - 1)\n\n    else\n        x + 132\n\n\nf133 : Int -> Int\nf133 x =\n    if x > 133 then\n        f133 (x - 1)\n\n    else\n        x + 133\n\n\nf134 : Int -> Int\nf134 x =\n    if x > 134 then\n        f134 (x - 1)\n\n    else\n        x + 134\n\n\nf135 : Int -> Int\nf135 x =\n    if x > 135 then\n        f135 (x - 1)\n\n    else\n        x + 135\n\n\nf136 : Int -> Int\nf136 x =\n    if x > 136 then\n        f136 (x - 1)\n\n    else\n        x + 136\n\n\nf137 : Int -> Int\nf137 x =\n    if x > 137 then\n        f137 (x - 1)\n\n    else\n        x + 137\n\n\nf138 : Int -> Int\nf138 x =\n    if x > 138 then\n        f138 (x - 1)\n\n    else\n        x + 138\n\n\nf139 : Int -> Int\nf139 x =\n    if x > 139 then\n        f139 (x - 1)\n\n    else\n        x + 139\n\n\nf140 : Int -> Int\nf140 x =\n    if x > 140 then\n        f140 (x - 1)\n\n    else\n        x + 140\n\n\nf141 : Int -> Int\nf141 x =\n    if x > 141 then\n        f141 (x - 1)\n\n    else\n        x + 141\n\n\nf142 : Int -> Int\nf142 x =\n    if x > 142 then\n        f142 (x - 1)\n\n    else\n        x + 142\n\n\nf143 : Int -> Int\nf143 x =\n    if x > 143 then\n        f143 (x - 1)\n\n    else\n        x + 143\n\n\nf144 : Int -> Int\nf144 x =\n    if x > 144 then\n        f144 (x - 1)\n\n    else\n        x + 144\n\n\nf145 : Int -> Int\nf145 x =\n    if x > 145 then\n        f145 (x - 1)\n\n    else\n        x + 145\n\n\nf146 : Int -> Int\nf146 x =\n    if x > 146 then\n        f146 (x - 1)\n\n    else\n        x + 146\n\n\nf147 : Int -> Int\nf147 x =\n    if x > 147 then\n        f147 (x - 1)\n\n    else\n        x + 147\n\n\nf148 : Int -> Int\nf148 x =\n    if x > 148 then\n        f148 (x - 1)\n\n    else\n        x + 148\n\n\nf149 : Int -> Int\nf149 x =\n    if x > 149 then\n        f149 (x - 1)\n\n    else\n        x + 149\n\n\nf150 : Int -> Int\nf150 x =\n    if x > 150 then\n        f150 (x - 1)\n\n    else\n        x + 150\n\n\nf151 : Int -> Int\nf151 x =\n    if x > 151 then\n        f151 (x - 1)\n\n    else\n        x + 151\n\n\nf152 : Int -> Int\nf152 x =\n    if x > 152 then\n        f152 (x - 1)\n\n    else\n        x + 152\n\n\nf153 : Int -> Int\nf153 x =\n    if x > 153 then\n        f153 (x - 1)\n\n    else\n        x + 153\n\n\nf154 : Int -> Int\nf154 x =\n    if x > 154 then\n        f154 (x - 1)\n\n    else\n        x + 154\n\n\nf155 : Int -> Int\nf155 x =\n    if x > 155 then\n        f155 (x - 1)\n\n    else\n        x + 155\n\n\nf156 : Int -> Int\nf156 x =\n    if x > 156 then\n        f156 (x - 1)\n\n    else\n        x + 156\n\n\nf157 : Int -> Int\nf157 x =\n    if x > 157 then\n        f157 (x - 1)\n\n    else\n        x + 157\n\n\nf158 : Int -> Int\nf158 x =\n    if x > 158 then\n        f158 (x - 1)\n\n    else\n        x + 158\n\n\nf159 : Int -> Int\nf159 x =\n    if x > 159 then\n        f159 (x - 1)\n\n    else\n        x + 159\n\n\nf160 : Int -> Int\nf160 x =\n    if x > 160 then\n        f160 (x - 1)\n\n    else\n        x + 160\n\n\nf161 : Int -> Int\nf161 x =\n    if x > 161 then\n        f161 (x - 1)\n\n    else\n        x + 161\n\n\nf162 : Int -> Int\nf162 x =\n    if x > 162 then\n        f162 (x - 1)\n\n    else\n        x + 162\n\n\nf163 : Int -> Int\nf163 x =\n    if x > 163 then\n        f163 (x - 1)\n\n    else\n        x + 163\n\n\nf164 : Int -> Int\nf164 x =\n    if x > 164 then\n        f164 (x - 1)\n\n    else\n        x + 164\n\n\nf165 : Int -> Int\nf165 x =\n    if x > 165 then\n        f165 (x - 1)\n\n    else\n        x + 165\n\n\nf166 : Int -> Int\nf166 x =\n    if x > 166 then\n        f166 (x - 1)\n\n    else\n        x + 166\n\n\nf167 : Int -> Int\nf167 x =\n    if x > 167 then\n        f167 (x - 1)\n\n    else\n        x + 167\n\n\nf168 : Int -> Int\nf168 x =\n    if x > 168 then\n        f168 (x - 1)\n\n    else\n        x + 168\n\n\nf169 : Int -> Int\nf169 x =\n    if x > 169 then\n        f169 (x - 1)\n\n    else\n        x + 169\n\n\nf170 : Int -> Int\nf170 x =\n    if x > 170 then\n        f170 (x - 1)\n\n    else\n        x + 170\n\n\nf171 : Int -> Int\nf171 x =\n    if x > 171 then\n        f171 (x - 1)\n\n    else\n        x + 171\n\n\nf172 : Int -> Int\nf172 x =\n    if x > 172 then\n        f172 (x - 1)\n\n    else\n        x + 172\n\n\nf173 : Int -> Int\nf173 x =\n    if x > 173 then\n        f173 (x - 1)\n\n    else\n        x + 173\n\n\nf174 : Int -> Int\nf174 x =\n    if x > 174 then\n        f174 (x - 1)\n\n    else\n        x + 174\n\n\nf175 : Int -> Int\nf175 x =\n    if x > 175 then\n        f175 (x - 1)\n\n    else\n        x + 175\n\n\nf176 : Int -> Int\nf176 x =\n    if x > 176 then\n        f176 (x - 1)\n\n    else\n        x + 176\n\n\nf177 : Int -> Int\nf177 x =\n    if x > 177 then\n        f177 (x - 1)\n\n    else\n        x + 177\n\n\nf178 : Int -> Int\nf178 x =\n    if x > 178 then\n        f178 (x - 1)\n\n    else\n        x + 178\n\n\nf179 : Int -> Int\nf179 x =\n    if x > 179 then\n        f179 (x - 1)\n\n    else\n        x + 179\n\n\nf180 : Int -> Int\nf180 x =\n    if x > 180 then\n        f180 (x - 1)\n\n    else\n        x + 180\n\n\nf181 : Int -> Int\nf181 x =\n    if x > 181 then\n        f181 (x - 1)\n\n    else\n        x + 181\n\n\nf182 : Int -> Int\nf182 x =\n    if x > 182 then\n        f182 (x - 1)\n\n    else\n        x + 182\n\n\nf183 : Int -> Int\nf183 x =\n    if x > 183 then\n        f183 (x - 1)\n\n    else\n        x + 183\n\n\nf184 : Int -> Int\nf184 x =\n    if x > 184 then\n        f184 (x - 1)\n\n    else\n        x + 184\n\n\nf185 : Int -> Int\nf185 x =\n    if x > 185 then\n        f185 (x - 1)\n\n    else\n        x + 185\n\n\nf186 : Int -> Int\nf186 x =\n    if x > 186 then\n        f186 (x - 1)\n\n    else\n        x + 186\n\n\nf187 : Int -> Int\nf187 x =\n    if x > 187 then\n        f187 (x - 1)\n\n    else\n        x + 187\n\n\nf188 : Int -> Int\nf188 x =\n    if x > 188 then\n        f188 (x - 1)\n\n    else\n        x + 188\n\n\nf189 : Int -> Int\nf189 x =\n    if x > 189 then\n        f189 (x - 1)\n\n    else\n        x + 189\n\n\nf190 : Int -> Int\nf190 x =\n    if x > 190 then\n        f190 (x - 1)\n\n    else\n        x + 190\n\n\nf191 : Int -> Int\nf191 x =\n    if x > 191 then\n        f191 (x - 1)\n\n    else\n        x + 191\n\n\nf192 : Int -> Int\nf192 x =\n    if x > 192 then\n        f192 (x - 1)\n\n    else\n        x + 192\n\n\nf193 : Int -> Int\nf193 x =\n    if x > 193 then\n        f193 (x - 1)\n\n    else\n        x + 193\n\n\nf194 : Int -> Int\nf194 x =\n    if x > 194 then\n        f194 (x - 1)\n\n    else\n        x + 194\n\n\nf195 : Int -> Int\nf195 x =\n    if x > 195 then\n        f195 (x - 1)\n\n    else\n        x + 195\n\n\nf196 : Int -> Int\nf196 x =\n    if x > 196 then\n        f196 (x - 1)\n\n    else\n        x + 196\n\n\nf197 : Int -> Int\nf197 x =\n    if x > 197 then\n        f197 (x - 1)\n\n    else\n        x + 197\n\n\nf198 : Int -> Int\nf198 x =\n    if x > 198 then\n        f198 (x - 1)\n\n    else\n        x + 198\n\n\nf199 : Int -> Int\nf199 x =\n    if x > 199 then\n        f199 (x - 1)\n\n    else\n        x + 199\n\n\nf200 : Int -> Int\nf200 x =\n    if x > 200 then\n        f200 (x - 1)\n\n    else\n        x + 200\n\n\nf201 : Int -> Int\nf201 x =\n    if x > 201 then\n        f201 (x - 1)\n\n    else\n        x + 201\n\n\nf202 : Int -> Int\nf202 x =\n    if x > 202 then\n        f202 (x - 1)\n\n    else\n        x + 202\n\n\nf203 : Int -> Int\nf203 x =\n    if x > 203 then\n        f203 (x - 1)\n\n    else\n        x + 203\n\n\nf204 : Int -> Int\nf204 x =\n    if x > 204 then\n        f204 (x - 1)\n\n    else\n        x + 204\n\n\nf205 : Int -> Int\nf205 x =\n    if x > 205 then\n        f205 (x - 1)\n\n    else\n        x + 205\n\n\nf206 : Int -> Int\nf206 x =\n    if x > 206 then\n        f206 (x - 1)\n\n    else\n        x + 206\n\n\nf207 : Int -> Int\nf207 x =\n    if x > 207 then\n        f207 (x - 1)\n\n    else\n        x + 207\n\n\nf208 : Int -> Int\nf208 x =\n    if x > 208 then\n        f208 (x - 1)\n\n    else\n        x + 208\n\n\nf209 : Int -> Int\nf209 x =\n    if x > 209 then\n        f209 (x - 1)\n\n    else\n        x + 209\n\n\nf210 : Int -> Int\nf210 x =\n    if x > 210 then\n        f210 (x - 1)\n\n    else\n        x + 210\n\n\nf211 : Int -> Int\nf211 x =\n    if x > 211 then\n        f211 (x - 1)\n\n    else\n        x + 211\n\n\nf212 : Int -> Int\nf212 x =\n    if x > 212 then\n        f212 (x - 1)\n\n    else\n        x + 212\n\n\nf213 : Int -> Int\nf213 x =\n    if x > 213 then\n        f213 (x - 1)\n\n    else\n        x + 213\n\n\nf214 : Int -> Int\nf214 x =\n    if x > 214 then\n        f214 (x - 1)\n\n    else\n        x + 214\n\n\nf215 : Int -> Int\nf215 x =\n    if x > 215 then\n        f215 (x - 1)\n\n    else\n        x + 215\n\n\nf216 : Int -> Int\nf216 x =\n    if x > 216 then\n        f216 (x - 1)\n\n    else\n        x + 216\n\n\nf217 : Int -> Int\nf217 x =\n    if x > 217 then\n        f217 (x - 1)\n\n    else\n        x + 217\n\n\nf218 : Int -> Int\nf218 x =\n    if x > 218 then\n        f218 (x - 1)\n\n    else\n        x + 218\n\n\nf219 : Int -> Int\nf219 x =\n    if x > 219 then\n        f219 (x - 1)\n\n    else\n        x + 219\n\n\nf220 : Int -> Int\nf220 x =\n    if x > 220 then\n        f220 (x - 1)\n\n    else\n        x + 220\n\n\nf221 : Int -> Int\nf221 x =\n    if x > 221 then\n        f221 (x - 1)\n\n    else\n        x + 221\n\n\nf222 : Int -> Int\nf222 x =\n    if x > 222 then\n        f222 (x - 1)\n\n    else\n        x + 222\n\n\nf223 : Int -> Int\nf223 x =\n    if x > 223 then\n        f223 (x - 1)\n\n    else\n        x + 223\n\n\nf224 : Int -> Int\nf224 x =\n    if x > 224 then\n        f224 (x - 1)\n\n    else\n        x + 224\n\n\nf225 : Int -> Int\nf225 x =\n    if x > 225 then\n        f225 (x - 1)\n\n    else\n        x + 225\n\n\nf226 : Int -> Int\nf226 x =\n    if x > 226 then\n        f226 (x - 1)\n\n    else\n        x + 226\n\n\nf227 : Int -> Int\nf227 x =\n    if x > 227 then\n        f227 (x - 1)\n\n    else\n        x + 227\n\n\nf228 : Int -> Int\nf228 x =\n    if x > 228 then\n        f228 (x - 1)\n\n    else\n        x + 228\n\n\nf229 : Int -> Int\nf229 x =\n    if x > 229 then\n        f229 (x - 1)\n\n    else\n        x + 229\n\n\nf230 : Int -> Int\nf230 x =\n    if x > 230 then\n        f230 (x - 1)\n\n    else\n        x + 230\n\n\nf231 : Int -> Int\nf231 x =\n    if x > 231 then\n        f231 (x - 1)\n\n    else\n        x + 231\n\n\nf232 : Int -> Int\nf232 x =\n    if x > 232 then\n        f232 (x - 1)\n\n    else\n        x + 232\n\n\nf233 : Int -> Int\nf233 x =\n    if x > 233 then\n        f233 (x - 1)\n\n    else\n        x + 233\n\n\nf234 : Int -> Int\nf234 x =\n    if x > 234 then\n        f234 (x - 1)\n\n    else\n        x + 234\n\n\nf235 : Int -> Int\nf235 x =\n    if x > 235 then\n        f235 (x - 1)\n\n    else\n        x + 235\n\n\nf236 : Int -> Int\nf236 x =\n    if x > 236 then\n        f236 (x - 1)\n\n    else\n        x + 236\n\n\nf237 : Int -> Int\nf237 x =\n    if x > 237 then\n        f237 (x - 1)\n\n    else\n        x + 237\n\n\nf238 : Int -> Int\nf238 x =\n    if x > 238 then\n        f238 (x - 1)\n\n    else\n        x + 238\n\n\nf239 : Int -> Int\nf239 x =\n    if x > 239 then\n        f239 (x - 1)\n\n    else\n        x + 239\n\n\nf240 : Int -> Int\nf240 x =\n    if x > 240 then\n        f240 (x - 1)\n\n    else\n        x + 240\n\n\nf241 : Int -> Int\nf241 x =\n    if x > 241 then\n        f241 (x - 1)\n\n    else\n        x + 241\n\n\nf242 : Int -> Int\nf242 x =\n    if x > 242 then\n        f242 (x - 1)\n\n    else\n        x + 242\n\n\nf243 : Int -> Int\nf243 x =\n    if x > 243 then\n        f243 (x - 1)\n\n    else\n        x + 243\n\n\nf244 : Int -> Int\nf244 x =\n    if x > 244 then\n        f244 (x - 1)\n\n    else\n        x + 244\n\n\nf245 : Int -> Int\nf245 x =\n    if x > 245 then\n        f245 (x - 1)\n\n    else\n        x + 245\n\n\nf246 : Int -> Int\nf246 x =\n    if x > 246 then\n        f246 (x - 1)\n\n    else\n        x + 246\n\n\nf247 : Int -> Int\nf247 x =\n    if x > 247 then\n        f247 (x - 1)\n\n    else\n        x + 247\n\n\nf248 : Int -> Int\nf248 x =\n    if x > 248 then\n        f248 (x - 1)\n\n    else\n        x + 248\n\n\nf249 : Int -> Int\nf249 x =\n    if x > 249 then\n        f249 (x - 1)\n\n    else\n        x + 249\n\n\nf250 : Int -> Int\nf250 x =\n    if x > 250 then\n        f250 (x - 1)\n\n    else\n        x + 250\n\n\nf251 : Int -> Int\nf251 x =\n    if x > 251 then\n        f251 (x - 1)\n\n    else\n        x + 251\n\n\nf252 : Int -> Int\nf252 x =\n    if x > 252 then\n        f252 (x - 1)\n\n    else\n        x + 252\n\n\nf253 : Int -> Int\nf253 x =\n    if x > 253 then\n        f253 (x - 1)\n\n    else\n        x + 253\n\n\nf254 : Int -> Int\nf254 x =\n    if x > 254 then\n        f254 (x - 1)\n\n    else\n        x + 254\n\n\nf255 : Int -> Int\nf255 x =\n    if x > 255 then\n        f255 (x - 1)\n\n    else\n        x + 255\n\n\nf256 : Int -> Int\nf256 x =\n    if x > 256 then\n        f256 (x - 1)\n\n    else\n        x + 256\n\n\nall : Int -> Int\nall n =\n    if n > 9 then\n        all (n - 1)\n\n    else\n        f1 n\n            + f2 n\n            + f3 n\n            + f4 n\n            + f5 n\n            + f6 n\n            + f7 n\n            + f8 n\n            + f9 n\n            + f10 n\n            + f11 n\n            + f12 n\n            + f13 n\n            + f14 n\n            + f15 n\n            + f16 n\n            + f17 n\n            + f18 n\n            + f19 n\n            + f20 n\n            + f21 n\n            + f22 n\n            + f23 n\n            + f24 n\n            + f25 n\n            + f26 n\n            + f27 n\n            + f28 n\n            + f29 n\n            + f30 n\n            + f31 n\n            + f32 n\n            + f33 n\n            + f34 n\n            + f35 n\n            + f36 n\n            + f37 n\n            + f38 n\n            + f39 n\n            + f40 n\n            + f41 n\n            + f42 n\n            + f43 n\n            + f44 n\n            + f45 n\n            + f46 n\n            + f47 n\n            + f48 n\n            + f49 n\n            + f50 n\n            + f51 n\n            + f52 n\n            + f53 n\n            + f54 n\n            + f55 n\n            + f56 n\n            + f57 n\n            + f58 n\n            + f59 n\n            + f60 n\n            + f61 n\n            + f62 n\n            + f63 n\n            + f64 n\n            + f65 n\n            + f66 n\n            + f67 n\n            + f68 n\n            + f69 n\n            + f70 n\n            + f71 n\n            + f72 n\n            + f73 n\n            + f74 n\n            + f75 n\n            + f76 n\n            + f77 n\n            + f78 n\n            + f79 n\n            + f80 n\n            + f81 n\n            + f82 n\n            + f83 n\n            + f84 n\n            + f85 n\n            + f86 n\n            + f87 n\n            + f88 n\n            + f89 n\n            + f90 n\n            + f91 n\n            + f92 n\n            + f93 n\n            + f94 n\n            + f95 n\n            + f96 n\n            + f97 n\n            + f98 n\n            + f99 n\n"
+            ]
+        ]
+    },
+    "import-moves-changed": {
+        "why": "P imports Q now, and a function of P has another body. Lib.apply for P.f and Q.f moves from the unit of Q to that of P, and both units join in one round, so only the part of the specialization says that A has to join (fault 231).",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "\n\nf : Int -> Int\nf x =\n    if x > 100 then\n        f (x - 1)\n\n    else\n        x + 80\n\n\ng : Int -> Int\ng x =\n    if x > 100 then\n        g (x - 1)\n\n    else\n        List.foldl (\\p q -> p * q + 3 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 1 (List.range 1 x)\n",
+                "import Q\n\n\nf : Int -> Int\nf x =\n    if x > 100 then\n        f (x - 1)\n\n    else\n        x + 80\n\n\ng : Int -> Int\ng x =\n    if x > 100 then\n        g (x - 1)\n\n    else\n        List.foldl (\\p q -> p * q + 3 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 2 (List.range 1 x)\n"
+            ]
+        ]
+    },
+    "unnamed-empty-list": {
+        "why": "P.keep only ever gets []. The functions in that list are none, so the arrow in the type is settled after the work loop, and the state file has no name for the specialization. Only `unnamed` finds the part (fault 203).",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "        List.foldl (\\p q -> p * q + 5 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 2 (List.range 1 x)\n",
+                "        List.foldl (\\p q -> p * q + 5 * p + p * p * 5 + q * 7 + q * 9 + 11 * p) 9 (List.range 1 x)\n"
+            ]
+        ]
+    },
+    "print-shape-of-field": {
+        "why": "A field of a constructor gets another wrapper type, which is erased to the same type. The other modules only pass the value on, or print it. What is left of the constructor after erasure is the same, and what it is printed with is not.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    = Box Id Int\n",
+                "    = Box Id2 Int\n"
+            ],
+            [
+                "T.elm",
+                "        Box (Id n) n\n",
+                "        Box (Id2 n) n\n"
+            ]
+        ]
+    },
+    "import-moves-dead-then-body": {
+        "why": "As import-moves-dead, and then the body of Lib.twice changes. Its specialization for P.f was moved to the part of P by the import, and A has inlined it. The second edit must find A through the specialization in its new part.",
+        "debug": true,
+        "edit": [
+            [
+                "P.elm",
+                "module P exposing (..)\n\n",
+                "module P exposing (..)\n\nimport Lib\n\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "Lib.elm",
+                    "    f n n\n",
+                    "    f n (n + 1)\n"
+                ]
+            ]
+        ],
+        "sameOutput": true
+    },
+    "null-word-depth": {
+        "why": "Rule 2, null words. Outer holds its empty constructor as a null word, and which word that is hangs on how deep it is nested: Inner is held the same way. Inner gets a third constructor and is no longer held so, and Outer gets another word. M has only a case on Outer, and nothing in it names Inner.",
+        "edit": [
+            [
+                "Inner.elm",
+                "    | ISome String\n",
+                "    | ISome String\n    | ITwo String String\n"
+            ],
+            [
+                "Inner.elm",
+                "        ISome s ->\n            s\n",
+                "        ISome s ->\n            s\n\n        ITwo a b ->\n            a ++ b\n"
+            ]
+        ]
+    },
+    "blocked-alone": {
+        "why": "Rule 4, a blocked lambda that becomes unblocked. Lib.mk passes a closure around its argument to itself, so the closure stands for two in one set and may not be called directly. After the edit it passes its argument on and the closure may. Use.use is specialized for that closure and belongs to Use, where nothing is edited.",
+        "edit": [
+            [
+                "Lib.elm",
+                "        mk (n - 1) g\n",
+                "        mk (n - 1) f\n"
+            ]
+        ],
+        "config": {
+            "mono": {
+                "lss": {
+                    "maxSetSize": 0
+                }
+            }
+        }
+    },
+    "hoist-other-unit": {
+        "why": "Rule 5, the content of a hoisted constant that another unit uses. B has two units. Six of its functions have the same constant list, which is one constant of B. It is named by its content and goes into the unit that its name says: unit 1, and k1 of unit 0 uses it from there. The edit changes the list in the five functions of unit 1. The new constant goes into unit 0, where nothing is edited, and taken back it goes from there. Then k1 follows.",
+        "edit": [
+            [
+                "B.elm",
+                "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 2\n",
+                "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 2\n"
+            ],
+            [
+                "B.elm",
+                "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 3\n",
+                "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 3\n"
+            ],
+            [
+                "B.elm",
+                "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 4\n",
+                "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 4\n"
+            ],
+            [
+                "B.elm",
+                "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 5\n",
+                "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 5\n"
+            ],
+            [
+                "B.elm",
+                "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 6\n",
+                "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 6\n"
+            ]
+        ],
+        "then": [
+            [
+                [
+                    "B.elm",
+                    "[ 3, 1, 4, 1, 5, 9, 2, 6 ]) + x + 1\n",
+                    "[ 3, 1, 4, 1, 5, 9, 2, 7 ]) + x + 1\n"
+                ]
+            ]
+        ]
+    },
+    "copies-through": {
+        "why": "The partial run, stored rows. A.main takes the body of B.wrap, which has taken the body of C.mark. Only A is edited, so what B.wrap copied is known from its stored row alone, and A must name C.mark among what it copied.",
+        "edit": [
+            [
+                "A.elm",
+                "++ \"1\"",
+                "++ \"2\""
+            ]
+        ],
+        "parts": 1
+    },
+    "fusion-loop-callback-cycle": {
+        "why": "The bodies that bytes fusion may copy. B.enc maps M.g over a list inside Bytes.Encode.sequence, so its loop is made from the body of M.g, unless M.g is in a cycle of the references after the inliner together with what a node keeps through the lambdas it calls (InlineRun.copyableBodies, AbiCloning.calledHomes). M.g hands a lambda of its own to X.h, which is recursive and so stays a call. The edit makes X.h call that lambda: X.h then keeps M.g, M.g is in a cycle, and B.enc calls List.map and the kernel instead of the loop. Neither M nor B is edited. Taken back, the cycle is gone and the loop is there again.",
+        "edit": [
+            [
+                "X.elm",
+                "        n + 3\n",
+                "        f n + 3\n"
+            ]
+        ],
+        "parts": 2,
+        "knownFailWith": {
+            "verify": "the second code generation of the value verify crashes with MONO_019 (two different lambdas under one name in two output units): a body with a lambda that the inliner copied into two units. In the stage 5 compiler too; not a fault of the facts"
+        }
+    },
+    "fusion-loop-callback-cycle-far": {
+        "why": "As fusion-loop-callback-cycle, with one function more in between: X.h hands the lambda of M.g on to Y.k, both recursive, and the edit makes Y.k call it. The part of B reads M.g and X.h, and neither changes: only whether M.g is in a cycle does, there and back.",
+        "edit": [
+            [
+                "Y.elm",
+                "        n + 4\n",
+                "        f n + 4\n"
+            ]
+        ],
+        "parts": 2,
+        "knownFailWith": {
+            "verify": "the second code generation of the value verify crashes with MONO_019 (two different lambdas under one name in two output units): a body with a lambda that the inliner copied into two units. In the stage 5 compiler too; not a fault of the facts"
+        }
+    },
+    "fusion-slice-callback-cycle": {
+        "why": "As fusion-loop-callback-cycle, with an encoder in B.enc that fusion makes no loop from: the code of B.enc is the same with and without the body of M.g, but its slice, and so the key of its unit, has the body or not.",
+        "edit": [
+            [
+                "X.elm",
+                "E.sequence [ E.unsignedInt8 n, E.unsignedInt8 3 ]",
+                "E.sequence [ f n, E.unsignedInt8 3 ]"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-slice-callback-cycle-far": {
+        "why": "As fusion-slice-callback-cycle, with Y.k in between as in fusion-loop-callback-cycle-far.",
+        "edit": [
+            [
+                "Y.elm",
+                "E.sequence [ E.unsignedInt8 n, E.unsignedInt8 4 ]",
+                "E.sequence [ f n, E.unsignedInt8 4 ]"
+            ]
+        ],
+        "parts": 2
+    },
+    "fusion-loop-callback-kept": {
+        "why": "As fusion-loop-callback-cycle, but X.h is not recursive. While it is small the inliner copies it into M.g, and the loop of B.enc is made from that body. The edit makes X.h too large to copy: it stays a call that calls the lambda of M.g, so M.g is in a cycle and B.enc gets no loop. Here the body of M.g changes too, so the part of B joins for that.",
+        "edit": [
+            [
+                "X.elm",
+                "    f n + 3\n",
+                "    f (n + 1) + f (n + 2) * f (n + 3) + f (n + 4) * f (n + 5) + f (n + 6) * f (n + 7) + f (n + 8) * f (n + 9) + f (n + 10) * f (n + 11) + f (n + 12) * f (n + 13) + 3\n"
+            ]
+        ],
+        "parts": 2
+    },
+    "annot-alias": {
+        "why": "An annotation is written without the alias that it had: N.toChars : Name -> List Char becomes String -> List Char, and Name is String. N and its user U are compiled again, and the definitions of U.show and U.count, which name N.toChars, have another hash. Their specializations are made again and are what they were, so nothing changes in the output (x13-e7 of the compiler's own source).",
+        "expect": "skip",
+        "sameOutput": true,
+        "edit": [
+            [
+                "N.elm",
+                "toChars : Name -> List Char\n",
+                "toChars : String -> List Char\n"
+            ]
+        ],
+        "parts": 0
+    },
+    "ctor-new-use-as-function": {
+        "why": "The partial run, rows that are read when asked for. U.go uses the constructor T.P as a function value for the first time, so its type there is another one than that of the constructor, and the two are compared (Compiler.Monomorphize.RepresentationMeets). T is not edited: what is known of T.P is what the index has of it, and what is known of T.total and T.mk is read from the part of T because U.go names them.",
+        "edit": [
+            [
+                "U.elm",
+                "        T.total (T.mk n)\n",
+                "        List.sum (List.map T.total (List.map2 T.P [ n, n + 2 ] [ n + 1, n + 3 ])) + T.total (T.mk n)\n"
+            ]
+        ],
+        "parts": 6
+    },
+    "form-add-constructor": {
+        "why": "A constructor is added to a type: no specialization has another record, but the form of the type is another one, and the code of List, Maybe, T and A changes.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    | Q (List Int)\n",
+                "    | Q (List Int)\n    | S\n"
+            ]
+        ]
+    },
+    "form-add-constructor-floats": {
+        "why": "A constructor is added to a type with two unboxed fields. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    = P Float Float\n",
+                "    = P Float Float\n    | Q Int\n"
+            ]
+        ]
+    },
+    "form-third-constructor": {
+        "why": "A third constructor with a boxed field is added. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    | Q Int\n",
+                "    | Q Int\n    | S (List Int)\n"
+            ]
+        ]
+    },
+    "form-char-fields": {
+        "why": "A constructor without fields is added to a type with a Char and an Int. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "T.elm",
+                "    = P Char Int\n",
+                "    = P Char Int\n    | Q\n"
+            ]
+        ]
+    },
+    "form-plain": {
+        "why": "The type is no longer a wrapper that is erased, and no specialization has a constructor of it. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "    = X Int\n\n",
+                "    = X Int\n    | Y\n\n"
+            ]
+        ]
+    },
+    "form-json-auto": {
+        "why": "As form-plain, and the values come from Json.Auto. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "    = X Int\n\n",
+                "    = X Int\n    | Y\n\n"
+            ]
+        ]
+    },
+    "form-below": {
+        "why": "The type whose form changes is only inside another type. No specialization has another record: with --facts partial the run must not say nothing-changed while units differ.",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "    = D Int\n\n",
+                "    = D Int\n    | E\n\n"
+            ]
+        ]
+    },
+    "pool-rename": {
+        "why": "A constructor is renamed that only the type descriptors name. No part changes, but the output does.",
+        "debug": true,
+        "edit": [
+            [
+                "B.elm",
+                "    | Y\n",
+                "    | Yy\n"
+            ]
+        ]
+    },
+    "dynamic-type-refused": {
+        "why": "A type three levels below a type that Json.Auto reads gets a function. The build must fail, though no part differs.",
+        "debug": true,
+        "fails": true,
+        "edit": [
+            [
+                "B.elm",
+                "    | C\n",
+                "    | E (Int -> Int)\n"
+            ]
+        ]
+    },
+    "home-types-gone": {
+        "why": "B.len only ever gets [], so the state file has no name for the specialization. It is inlined everywhere and loses its only user, and calls nothing: only `homeTypes` finds its part (fault 204 alone gives \"wrongly called unchanged\").",
+        "debug": true,
+        "edit": [
+            [
+                "C.elm",
+                "        B.len [] n\n",
+                "        n + 2\n"
+            ]
+        ]
+    },
+    "unit-second": {
+        "why": "A module gets a second unit because functions were added. Passes.",
+        "debug": true,
+        "edit": [
+            [
+                "F.elm",
+                "    else\n        n\n",
+                "    else\n        f250 (n + 5)\n\n\nf250 : Int -> Int\nf250 n =\n    if n > 9000 then\n        f250 (n - 251)\n\n    else\n        f251 (n + 6)\n\n\nf251 : Int -> Int\nf251 n =\n    if n > 9000 then\n        f251 (n - 252)\n\n    else\n        f252 (n + 7)\n\n\nf252 : Int -> Int\nf252 n =\n    if n > 9000 then\n        f252 (n - 253)\n\n    else\n        f253 (n + 1)\n\n\nf253 : Int -> Int\nf253 n =\n    if n > 9000 then\n        f253 (n - 254)\n\n    else\n        f254 (n + 2)\n\n\nf254 : Int -> Int\nf254 n =\n    if n > 9000 then\n        f254 (n - 255)\n\n    else\n        f255 (n + 3)\n\n\nf255 : Int -> Int\nf255 n =\n    if n > 9000 then\n        f255 (n - 256)\n\n    else\n        f256 (n + 4)\n\n\nf256 : Int -> Int\nf256 n =\n    if n > 9000 then\n        f256 (n - 257)\n\n    else\n        f257 (n + 5)\n\n\nf257 : Int -> Int\nf257 n =\n    if n > 9000 then\n        f257 (n - 258)\n\n    else\n        f258 (n + 6)\n\n\nf258 : Int -> Int\nf258 n =\n    if n > 9000 then\n        f258 (n - 259)\n\n    else\n        f259 (n + 7)\n\n\nf259 : Int -> Int\nf259 n =\n    if n > 9000 then\n        f259 (n - 260)\n\n    else\n        f260 (n + 1)\n\n\nf260 : Int -> Int\nf260 n =\n    if n > 9000 then\n        f260 (n - 261)\n\n    else\n        f261 (n + 2)\n\n\nf261 : Int -> Int\nf261 n =\n    if n > 9000 then\n        f261 (n - 262)\n\n    else\n        n\n"
+            ]
+        ]
+    },
+    "free-variable-number": {
+        "why": "One string changes in Z. A stored emit row in P holds the number of a type variable that nothing fixes, and a warm build numbers it otherwise than a clean one. Then predict and partial stop with \"wrongly called unchanged\" though nothing is wrong.",
+        "debug": true,
+        "edit": [
+            [
+                "Z.elm",
+                "        , end = P.Token \"]\" ExpectedEnd\n",
+                "        , end = P.Token \"z\" ExpectedEnd\n"
+            ]
+        ]
+    },
+    "null-word-1-empty": {
+        "why": "Rule 2, null words, 1 types deep, and nothing else is edited. A constructor without fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-1-list": {
+        "why": "Rule 2, null words, 1 types deep, and nothing else is edited. The field of the innermost type gets another type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S (List Int)\n"
+            ]
+        ]
+    },
+    "null-word-1-fields": {
+        "why": "Rule 2, null words, 1 types deep, and nothing else is edited. A constructor with two fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z Int String\n"
+            ]
+        ]
+    },
+    "null-word-1-list-empty": {
+        "why": "Rule 2, null words, 1 types deep, and nothing else is edited. A constructor without fields is added to the innermost type, whose field is a list. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S (List Int)\n",
+                "    | S (List Int)\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-2-empty": {
+        "why": "Rule 2, null words, 2 types deep, and nothing else is edited. A constructor without fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-2-list": {
+        "why": "Rule 2, null words, 2 types deep, and nothing else is edited. The field of the innermost type gets another type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S (List Int)\n"
+            ]
+        ]
+    },
+    "null-word-2-fields": {
+        "why": "Rule 2, null words, 2 types deep, and nothing else is edited. A constructor with two fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z Int String\n"
+            ]
+        ]
+    },
+    "null-word-2-list-empty": {
+        "why": "Rule 2, null words, 2 types deep, and nothing else is edited. A constructor without fields is added to the innermost type, whose field is a list. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S (List Int)\n",
+                "    | S (List Int)\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-3-empty": {
+        "why": "Rule 2, null words, 3 types deep, and nothing else is edited. A constructor without fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-3-list": {
+        "why": "Rule 2, null words, 3 types deep, and nothing else is edited. The field of the innermost type gets another type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S (List Int)\n"
+            ]
+        ]
+    },
+    "null-word-3-fields": {
+        "why": "Rule 2, null words, 3 types deep, and nothing else is edited. A constructor with two fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z Int String\n"
+            ]
+        ]
+    },
+    "null-word-3-list-empty": {
+        "why": "Rule 2, null words, 3 types deep, and nothing else is edited. A constructor without fields is added to the innermost type, whose field is a list. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S (List Int)\n",
+                "    | S (List Int)\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-4-empty": {
+        "why": "Rule 2, null words, 4 types deep, and nothing else is edited. A constructor without fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z\n"
+            ]
+        ]
+    },
+    "null-word-4-list": {
+        "why": "Rule 2, null words, 4 types deep, and nothing else is edited. The field of the innermost type gets another type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S (List Int)\n"
+            ]
+        ]
+    },
+    "null-word-4-fields": {
+        "why": "Rule 2, null words, 4 types deep, and nothing else is edited. A constructor with two fields is added to the innermost type. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S String\n",
+                "    | S String\n    | Z Int String\n"
+            ]
+        ]
+    },
+    "null-word-4-list-empty": {
+        "why": "Rule 2, null words, 4 types deep, and nothing else is edited. A constructor without fields is added to the innermost type, whose field is a list. No specialization has another record, and the null word of the outermost type hangs on the form of the innermost: the parts with the types and M must be made again.",
+        "debug": true,
+        "edit": [
+            [
+                "T0.elm",
+                "    | S (List Int)\n",
+                "    | S (List Int)\n    | Z\n"
+            ]
+        ]
+    },
+    "unit-second-root": {
+        "why": "A module gets a second unit because functions were added, and what the program starts from is in the second unit then. No new part asks for it, so the prediction finds where it is from the index that came with the new facts. It gave up with nothing-new before, and was not compared then.",
+        "debug": true,
+        "main": "FlipFunctionTest.elm",
+        "edit": [
+            [
+                "FlipFunctionTest.elm",
+                "zflipfunctiontestFil223 : Int -> Int\nzflipfunctiontestFil223 n =\n    ",
+                "zflipfunctiontestFil223 : Int -> Int\nzflipfunctiontestFil223 n =\n    if n > 9000 then\n        zflipfunctiontestFil223 (n - 224)\n\n    else\n        zflipfunctiontestFil224 n\n\n\nzflipfunctiontestFil224 : Int -> Int\nzflipfunctiontestFil224 n =\n    if n > 9000 then\n        zflipfunctiontestFil224 (n - 225)\n\n    else\n        zflipfunctiontestFil225 n\n\n\nzflipfunctiontestFil225 : Int -> Int\nzflipfunctiontestFil225 n =\n    if n > 9000 then\n        zflipfunctiontestFil225 (n - 226)\n\n    else\n        zflipfunctiontestFil226 n\n\n\nzflipfunctiontestFil226 : Int -> Int\nzflipfunctiontestFil226 n =\n    if n > 9000 then\n        zflipfunctiontestFil226 (n - 227)\n\n    else\n        zflipfunctiontestFil227 n\n\n\nzflipfunctiontestFil227 : Int -> Int\nzflipfunctiontestFil227 n =\n    if n > 9000 then\n        zflipfunctiontestFil227 (n - 228)\n\n    else\n        zflipfunctiontestFil228 n\n\n\nzflipfunctiontestFil228 : Int -> Int\nzflipfunctiontestFil228 n =\n    if n > 9000 then\n        zflipfunctiontestFil228 (n - 229)\n\n    else\n        zflipfunctiontestFil229 n\n\n\nzflipfunctiontestFil229 : Int -> Int\nzflipfunctiontestFil229 n =\n    if n > 9000 then\n        zflipfunctiontestFil229 (n - 230)\n\n    else\n        zflipfunctiontestFil230 n\n\n\nzflipfunctiontestFil230 : Int -> Int\nzflipfunctiontestFil230 n =\n    if n > 9000 then\n        zflipfunctiontestFil230 (n - 231)\n\n    else\n        zflipfunctiontestFil231 n\n\n\nzflipfunctiontestFil231 : Int -> Int\nzflipfunctiontestFil231 n =\n    if n > 9000 then\n        zflipfunctiontestFil231 (n - 232)\n\n    else\n        zflipfunctiontestFil232 n\n\n\nzflipfunctiontestFil232 : Int -> Int\nzflipfunctiontestFil232 n =\n    if n > 9000 then\n        zflipfunctiontestFil232 (n - 233)\n\n    else\n        zflipfunctiontestFil233 n\n\n\nzflipfunctiontestFil233 : Int -> Int\nzflipfunctiontestFil233 n =\n    if n > 9000 then\n        zflipfunctiontestFil233 (n - 234)\n\n    else\n        zflipfunctiontestFil234 n\n\n\nzflipfunctiontestFil234 : Int -> Int\nzflipfunctiontestFil234 n =\n    if n > 9000 then\n        zflipfunctiontestFil234 (n - 235)\n\n    else\n        zflipfunctiontestFil235 n\n\n\nzflipfunctiontestFil235 : Int -> Int\nzflipfunctiontestFil235 n =\n    if n > 9000 then\n        zflipfunctiontestFil235 (n - 236)\n\n    else\n        zflipfunctiontestFil236 n\n\n\nzflipfunctiontestFil236 : Int -> Int\nzflipfunctiontestFil236 n =\n    if n > 9000 then\n        zflipfunctiontestFil236 (n - 237)\n\n    else\n        zflipfunctiontestFil237 n\n\n\nzflipfunctiontestFil237 : Int -> Int\nzflipfunctiontestFil237 n =\n    if n > 9000 then\n        zflipfunctiontestFil237 (n - 238)\n\n    else\n        zflipfunctiontestFil238 n\n\n\nzflipfunctiontestFil238 : Int -> Int\nzflipfunctiontestFil238 n =\n    if n > 9000 then\n        zflipfunctiontestFil238 (n - 239)\n\n    else\n        zflipfunctiontestFil239 n\n\n\nzflipfunctiontestFil239 : Int -> Int\nzflipfunctiontestFil239 n =\n    if n > 9000 then\n        zflipfunctiontestFil239 (n - 240)\n\n    else\n        zflipfunctiontestFil240 n\n\n\nzflipfunctiontestFil240 : Int -> Int\nzflipfunctiontestFil240 n =\n    if n > 9000 then\n        zflipfunctiontestFil240 (n - 241)\n\n    else\n        zflipfunctiontestFil241 n\n\n\nzflipfunctiontestFil241 : Int -> Int\nzflipfunctiontestFil241 n =\n    if n > 9000 then\n        zflipfunctiontestFil241 (n - 242)\n\n    else\n        zflipfunctiontestFil242 n\n\n\nzflipfunctiontestFil242 : Int -> Int\nzflipfunctiontestFil242 n =\n    if n > 9000 then\n        zflipfunctiontestFil242 (n - 243)\n\n    else\n        zflipfunctiontestFil243 n\n\n\nzflipfunctiontestFil243 : Int -> Int\nzflipfunctiontestFil243 n =\n    if n > 9000 then\n        zflipfunctiontestFil243 (n - 244)\n\n    else\n        zflipfunctiontestFil244 n\n\n\nzflipfunctiontestFil244 : Int -> Int\nzflipfunctiontestFil244 n =\n    if n > 9000 then\n        zflipfunctiontestFil244 (n - 245)\n\n    else\n        zflipfunctiontestFil245 n\n\n\nzflipfunctiontestFil245 : Int -> Int\nzflipfunctiontestFil245 n =\n    if n > 9000 then\n        zflipfunctiontestFil245 (n - 246)\n\n    else\n        zflipfunctiontestFil246 n\n\n\nzflipfunctiontestFil246 : Int -> Int\nzflipfunctiontestFil246 n =\n    if n > 9000 then\n        zflipfunctiontestFil246 (n - 247)\n\n    else\n        zflipfunctiontestFil247 n\n\n\nzflipfunctiontestFil247 : Int -> Int\nzflipfunctiontestFil247 n =\n    if n > 9000 then\n        zflipfunctiontestFil247 (n - 248)\n\n    else\n        zflipfunctiontestFil248 n\n\n\nzflipfunctiontestFil248 : Int -> Int\nzflipfunctiontestFil248 n =\n    if n > 9000 then\n        zflipfunctiontestFil248 (n - 249)\n\n    else\n        zflipfunctiontestFil249 n\n\n\nzflipfunctiontestFil249 : Int -> Int\nzflipfunctiontestFil249 n =\n    if n > 9000 then\n        zflipfunctiontestFil249 (n - 250)\n\n    else\n        zflipfunctiontestFil250 n\n\n\nzflipfunctiontestFil250 : Int -> Int\nzflipfunctiontestFil250 n =\n    if n > 9000 then\n        zflipfunctiontestFil250 (n - 251)\n\n    else\n        zflipfunctiontestFil251 n\n\n\nzflipfunctiontestFil251 : Int -> Int\nzflipfunctiontestFil251 n =\n    if n > 9000 then\n        zflipfunctiontestFil251 (n - 252)\n\n    else\n        zflipfunctiontestFil252 n\n\n\nzflipfunctiontestFil252 : Int -> Int\nzflipfunctiontestFil252 n =\n    if n > 9000 then\n        zflipfunctiontestFil252 (n - 253)\n\n    else\n        zflipfunctiontestFil253 n\n\n\nzflipfunctiontestFil253 : Int -> Int\nzflipfunctiontestFil253 n =\n    if n > 9000 then\n        zflipfunctiontestFil253 (n - 254)\n\n    else\n        zflipfunctiontestFil254 n\n\n\nzflipfunctiontestFil254 : Int -> Int\nzflipfunctiontestFil254 n =\n    if n > 9000 then\n        zflipfunctiontestFil254 (n - 255)\n\n    else\n        zflipfunctiontestFil255 n\n\n\nzflipfunctiontestFil255 : Int -> Int\nzflipfunctiontestFil255 n =\n    if n > 9000 then\n        zflipfunctiontestFil255 (n - 256)\n\n    else\n        zflipfunctiontestFil256 n\n\n\nzflipfunctiontestFil256 : Int -> Int\nzflipfunctiontestFil256 n =\n    if n > 9000 then\n        zflipfunctiontestFil256 (n - 257)\n\n    else\n        zflipfunctiontestFil257 n\n\n\nzflipfunctiontestFil257 : Int -> Int\nzflipfunctiontestFil257 n =\n    if n > 9000 then\n        zflipfunctiontestFil257 (n - 258)\n\n    else\n        zflipfunctiontestFil258 n\n\n\nzflipfunctiontestFil258 : Int -> Int\nzflipfunctiontestFil258 n =\n    if n > 9000 then\n        zflipfunctiontestFil258 (n - 259)\n\n    else\n        zflipfunctiontestFil259 n\n\n\nzflipfunctiontestFil259 : Int -> Int\nzflipfunctiontestFil259 n =\n    if n > 9000 then\n        zflipfunctiontestFil259 (n - 260)\n\n    else\n        zflipfunctiontestFil260 n\n\n\nzflipfunctiontestFil260 : Int -> Int\nzflipfunctiontestFil260 n =\n    if n > 9000 then\n        zflipfunctiontestFil260 (n - 261)\n\n    else\n        zflipfunctiontestFil261 n\n\n\nzflipfunctiontestFil261 : Int -> Int\nzflipfunctiontestFil261 n =\n    if n > 9000 then\n        zflipfunctiontestFil261 (n - 262)\n\n    else\n        zflipfunctiontestFil262 n\n\n\nzflipfunctiontestFil262 : Int -> Int\nzflipfunctiontestFil262 n =\n    if n > 9000 then\n        zflipfunctiontestFil262 (n - 263)\n\n    else\n        zflipfunctiontestFil263 n\n\n\nzflipfunctiontestFil263 : Int -> Int\nzflipfunctiontestFil263 n =\n    "
+            ]
+        ]
+    },
+    "random-30011": {
+        "why": "Rows that cannot be read, found in the middle of a round. M0.f7 was `max 3`, and its body was copied into two specializations of M1.f11 that are in the part of M2. The edit makes f7 another function, so the specialization of max is gone and the rows of those two name a specialization that this build does not have. They are read only when global optimization asks for all closures of a member of a lambda set that they hold too. The part of M2 must then join; the run used to give up with nothing-new instead. A random program (seed 30011, --imports --pointfree).",
+        "edit": [
+            [
+                "M0.elm",
+                "    max 3\n",
+                "    f6 3 >> Tuple.second\n"
+            ]
+        ]
+    }
+}

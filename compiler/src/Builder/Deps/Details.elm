@@ -2,8 +2,8 @@ module Builder.Deps.Details exposing
     ( Details(..), DetailsData, ValidOutline(..)
     , Local(..), LocalData, Imported, AskedPart, Foreign(..), Status
     , Extras, Interfaces
-    , PackageTypedArtifacts, packageTypedArtifactsDecoder
-    , load, verifyInstall
+    , PackageTypedArtifacts, packageTypedArtifactsDecoder, hashTypedObjects
+    , load, verifyInstall, withoutStale, forget
     , loadObjects, loadTypedObjects, loadInterfaces
     , detailsEncoder, localEncoder, localDecoder
     )
@@ -31,9 +31,9 @@ listed. The fingerprint of a local package's _source_ is another thing: it tells
 whether the source has changed (`Builder.File.fingerprintPackageSource`).
 
 Stored details are reused only while they still describe the project; `load`
-lists the tests. Their entries for the project's own modules, which decide what
-is compiled again (see `LocalData`), are dropped when an earlier build was
-stopped before it stored its own.
+lists the tests. Their entries for the project's own modules decide what is
+compiled again (see `LocalData`). An entry of a module whose file turns out to be another
+than the entry describes is dropped by the build that finds this (`withoutStale`).
 
 There are two build paths, and they keep separate artifacts. The JavaScript
 path stores a package's untyped object graph in its `artifacts.dat`; the typed
@@ -74,12 +74,12 @@ functions of `Utils.Main`, which take them but do not use them.
 
 # Typed Artifacts
 
-@docs PackageTypedArtifacts, packageTypedArtifactsDecoder
+@docs PackageTypedArtifacts, packageTypedArtifactsDecoder, hashTypedObjects
 
 
 # Loading and Verification
 
-@docs load, verifyInstall
+@docs load, verifyInstall, withoutStale, forget
 
 
 # Artifact Loading
@@ -315,7 +315,10 @@ compilation that was saved in them.
 file with any other hash counts as changed. It is empty, which is no file's hash,
 when the file was edited between the crawl, which `deps` is from, and the
 compilation. Where the file was is not recorded. `interface` is the hash of the
-module's `.eci` file. `imports` has, for each import that is an Elm module of the
+module's `.eci` file. `artifact` is the hash of its `.ecot` file in details made for the
+typed path, and of its `.eco` file in others. It is empty in an entry that is not stored.
+Another build of the project may have written these files since, so a file with
+another hash is not the module's (BUILD\_006). `imports` has, for each import that is an Elm module of the
 project, what this module was compiled against.
 
 A module is out of date when what one of its `imports` records is not what that
@@ -329,6 +332,7 @@ type alias LocalData =
     , deps : List ModuleName.Raw
     , hasMain : Bool
     , interface : String
+    , artifact : String
     , imports : Dict ModuleName.Raw Imported
     }
 
@@ -475,6 +479,22 @@ loadPackageTypedArtifacts deps cache =
             )
 
 
+{-| Returns the `hash` that the artifacts of `loadTypedObjects` would have, without
+decoding a file, or `Nothing` when one of the files cannot be read. `locals` are as
+there.
+-}
+hashTypedObjects : List ( Pkg.Name, FilePath ) -> Details -> Task Never (Maybe String)
+hashTypedObjects locals (Details detailsData) =
+    Stuff.getPackageCache locals
+        |> Task.andThen
+            (\cache ->
+                Utils.dictTraverseWithKey
+                    (\pkg vsn -> File.hashFile (Stuff.typedPackageArtifacts cache pkg vsn))
+                    detailsData.deps
+            )
+        |> Task.map (Dict.foldl (\_ hash acc -> Maybe.map2 (++) acc hash) (Just ""))
+
+
 {-| Returns the typed object graph and type environment of one package, or the
 path of its `typed-artifacts.dat` if that file is missing or cannot be decoded.
 The file also holds fingerprints and interfaces, which are dropped here.
@@ -599,10 +619,10 @@ of the solution; and, when `maybeConfigHash` is `Just`, it equals the stored
 hash. With `Nothing` the configuration is not compared at all, and regenerated
 details store the default configuration's hash.
 
-They are reused without their local modules when the marker file
-(`Stuff.buildingWithBuildDir`) is there: a build was stopped after it may have
-written module files and before it stored the entries that describe them. The
-build of the project's own modules then compiles every one of them.
+The entries of the local modules are not compared with the module files here. A build
+that was stopped, or one running at the same time, may have written other files than
+the entries describe. The hashes in the entries tell when a file is read
+(`withoutStale`).
 
 Regenerating reads `elm.json`, solves the dependencies, brings into the package
 cache the packages whose source is not there, builds those without cached
@@ -654,15 +674,7 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
 
         reuse : DetailsData -> Task Never (Result Exit.Details Details)
         reuse detailsData =
-            File.exists (Stuff.buildingWithBuildDir root maybeBuildDir)
-                |> Task.map
-                    (\wasStopped ->
-                        if wasStopped then
-                            Ok (Details { detailsData | locals = Dict.empty })
-
-                        else
-                            Ok (Details detailsData)
-                    )
+            Task.succeed (Ok (Details detailsData))
     in
     case maybeDetails of
         Nothing ->
@@ -700,6 +712,42 @@ handleCachedDetailsWithFingerprint style scope root maybeBuildDir maybeConfigHas
 
             else
                 reuse detailsData
+
+
+{-| Performs `work`, and again when it fails because module files are not those that
+their entries describe. `staleIn` tells from the error which modules those are. The
+modules named so far are given to `work`, which must forget their entries (`forget`), so
+that they are compiled again. An error that names no further module is the result.
+
+A build only finds out when it reads a file, which can be after it has compiled other
+modules, since another build may replace a file at any time. A module that was compiled
+again is in memory, and its file is not read.
+
+-}
+withoutStale : (x -> List ModuleName.Raw) -> (List ModuleName.Raw -> Task x a) -> Task x a
+withoutStale staleIn work =
+    let
+        attempt : List ModuleName.Raw -> Task x a
+        attempt forgotten =
+            work forgotten
+                |> Task.onError
+                    (\problem ->
+                        case List.filter (\name -> not (List.member name forgotten)) (staleIn problem) of
+                            [] ->
+                                Task.throw problem
+
+                            stale ->
+                                attempt (stale ++ forgotten)
+                    )
+    in
+    attempt []
+
+
+{-| Returns the details without the entries of the project modules `names`.
+-}
+forget : List ModuleName.Raw -> Details -> Details
+forget names (Details detailsData) =
+    Details { detailsData | locals = List.foldl Dict.remove detailsData.locals names }
 
 
 {-| Returns whether the package cache holds a `typed-artifacts.dat` for every
@@ -1548,7 +1596,7 @@ checkArtifactCache ctx =
             |> Task.andThen (handleTypedArtifactCache ctx)
 
     else
-        File.readBinary artifactCacheDecoder (Stuff.package ctx.cache ctx.pkg ctx.vsn ++ "/artifacts.dat")
+        File.readBinaryOfVersion artifactsOfOtherVersion artifactCacheDecoder (Stuff.package ctx.cache ctx.pkg ctx.vsn ++ "/artifacts.dat")
             |> Task.andThen (handleArtifactCache ctx)
 
 
@@ -2797,11 +2845,12 @@ detailsDecoder =
 
 {-| The version of the format of `d.dat`, written as its first byte. It must
 change with any change to the layout of `Details`, so that details in an older
-layout fail to decode rather than decoding into the wrong values.
+layout fail to decode rather than decoding into the wrong values. It must change too when
+`Compiler.IR.Optimized.graphFormatVersion` does.
 -}
 detailsFormatVersion : Int
 detailsFormatVersion =
-    5
+    7
 
 
 {-| A decoder that reads the format-version byte and fails unless it is
@@ -2915,6 +2964,17 @@ artifactCacheDecoder =
     Bytes.Decode.map2 ArtifactCache
         (BD.everySet toComparableFingerprint fingerprintDecoder)
         artifactsDecoder
+
+
+{-| A decoder that tells whether another version of the compiler wrote an
+`artifacts.dat`, from the version that its graph begins with.
+-}
+artifactsOfOtherVersion : Bytes.Decode.Decoder Bool
+artifactsOfOtherVersion =
+    Bytes.Decode.map3 (\_ _ graph -> graph /= Opt.graphFormatVersion)
+        (BD.everySet toComparableFingerprint fingerprintDecoder)
+        (BD.stdDict ModuleName.rawDecoder I.dependencyInterfaceDecoder)
+        Bytes.Decode.unsignedInt8
 
 
 {-| Encodes the contents of `typed-artifacts.dat`.
@@ -3175,6 +3235,7 @@ localEncoder (Local localData) =
         , BE.list ModuleName.rawEncoder localData.deps
         , BE.bool localData.hasMain
         , BE.string localData.interface
+        , BE.string localData.artifact
         , BE.stdDict ModuleName.rawEncoder importedEncoder localData.imports
         ]
 
@@ -3184,10 +3245,11 @@ modules, in the format `localEncoder` writes.
 -}
 localDecoder : Bytes.Decode.Decoder Local
 localDecoder =
-    Bytes.Decode.map5 (\source deps hasMain interface imports -> Local { source = source, deps = deps, hasMain = hasMain, interface = interface, imports = imports })
+    BD.map6 (\source deps hasMain interface artifact imports -> Local { source = source, deps = deps, hasMain = hasMain, interface = interface, artifact = artifact, imports = imports })
         BD.string
         (BD.list ModuleName.rawDecoder)
         BD.bool
+        BD.string
         BD.string
         (BD.stdDict ModuleName.rawDecoder importedDecoder)
 

@@ -31,6 +31,7 @@ queued. Captures and parameters shadow a sibling of the same name.
 
 -}
 
+import Compiler.GenerateMlir.BytesFusion.Scope as Scope
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Expr as Expr
 import Compiler.GenerateMlir.LogicalTypes as LogicalTypes
@@ -288,7 +289,7 @@ has captures.
 
 The body is generated in a fresh scope: captures, parameters and sibling
 mappings are its variables, and the context's split parameters, `$sret` result
-layout, `localEvaluatorParams` and `decoderExprs` are cleared. `nextVar` starts
+layout, `localEvaluatorParams` and `fusionScope` are cleared. `nextVar` starts
 at the argument count or one past every numeric SSA name among the siblings,
 whichever is larger, so a fresh name cannot collide with one of them; it does
 not depend on the function generated before the lambda.
@@ -381,7 +382,7 @@ generateLambdaFuncNamed ctx lambda =
         ctxWithArgs : Ctx.Context
         ctxWithArgs =
             -- A new function: the enclosing function's split parameters and sret layout do not apply.
-            -- `localEvaluatorParams` and `decoderExprs` are keyed by local name. An entry left by
+            -- `localEvaluatorParams` and `fusionScope` are keyed by local name. An entry left by
             -- the lambda generated before this one would be taken for a local of this one with
             -- the same name, and could box an argument that a local tail function takes unboxed.
             { ctx
@@ -390,7 +391,7 @@ generateLambdaFuncNamed ctx lambda =
                 , splitAggParams = Dict.empty
                 , sretTailLayout = Nothing
                 , localEvaluatorParams = Dict.empty
-                , decoderExprs = Dict.empty
+                , fusionScope = Scope.empty
             }
 
         actualResultType : MlirType

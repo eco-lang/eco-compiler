@@ -119,6 +119,7 @@ import SourceIR.RecordCases as RecordCases
 import SourceIR.RecursiveTreeTraversalCases as RecursiveTreeTraversalCases
 import SourceIR.RecursiveTypeCases as RecursiveTypeCases
 import SourceIR.RejectionControlCases as RejectionControlCases
+import SourceIR.SiblingNameCases as SiblingNameCases
 import SourceIR.SpecializeAccessorCases as SpecializeAccessorCases
 import SourceIR.SpecializeConstructorCases as SpecializeConstructorCases
 import SourceIR.SpecializeCycleCases as SpecializeCycleCases
@@ -251,6 +252,7 @@ expectSuite expectFn condStr =
         , GroupBLiteralCases.expectSuite expectFn condStr
         , ImportResolutionCases.expectSuite expectFn condStr
         , LetPolyNameCases.expectSuite expectFn condStr
+        , SiblingNameCases.expectSuite expectFn condStr
         , LocalMultiEnrichCases.expectSuite expectFn condStr
         , NumberCompoundFieldCases.expectSuite expectFn condStr
         , PostSolveDeterminismCases.expectSuite expectFn condStr

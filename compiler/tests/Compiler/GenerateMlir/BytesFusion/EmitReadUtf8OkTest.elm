@@ -19,11 +19,11 @@ return `Nothing`; the emitted MLIR is not run.
 
 -}
 
-import Array
 import Compiler.GenerateMlir.BytesFusion.Emit as Emit
 import Compiler.GenerateMlir.BytesFusion.LoopIR as IR
 import Compiler.GenerateMlir.Context as Context exposing (Context)
 import Compiler.GenerateMlir.Ops as Ops
+import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Expect exposing (Expectation)
@@ -74,7 +74,7 @@ stubCompile _ ctx =
 -}
 freshContext : Context
 freshContext =
-    Context.initContext Registry.emptyRegistry Array.empty Mono.layoutMapEmpty
+    Context.initContext (TablesRun.ofRegistry Registry.emptyRegistry) Mono.layoutMapEmpty
 
 
 {-| Emits a fused decoder for `program` and passes if it contains at least one

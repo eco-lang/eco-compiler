@@ -12,7 +12,9 @@ Exercises chain-aware dead closure elimination from the HOF-elimination work
 compiler/src/Compiler/MonoOpt/InlineSimplify.elm: a let-bound lambda with no
 use anywhere is dropped, so its closure is never allocated. The CHECK-MLIR-NOT
 lines assert no `eco.papCreate` or `eco.papExtend` remains. Before this the
-simplifier never eliminated closure bindings.
+simplifier never eliminated closure bindings. Today `deadHelper` does not get
+that far: typed local optimization (compiler/src/Compiler/LocalOpt/Typed/Expression.elm)
+leaves out a local function that nothing uses in the source.
 
 -}
 

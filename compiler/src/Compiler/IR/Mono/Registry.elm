@@ -5,7 +5,7 @@ module Compiler.IR.Mono.Registry exposing
     , getOrCreateSpecIdExact, getOrCreateSpecIdKeyed, joinStored
     , lookupSpecKey, keyOf, foldlLive
     , updateRegistryType
-    , breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
+    , EndlessCheck(..), breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
     )
 
 {-| Monomorphization demands the same definition at the same type many times, and
@@ -50,7 +50,7 @@ an exceeded limit. It does not check the limits.
 
 # Specialization Budget
 
-@docs breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
+@docs EndlessCheck, breadthLimitMessage, createdCount, prettyGlobal, typeNodesLimitMessage
 
 -}
 
@@ -282,13 +282,27 @@ prettyGlobal global =
             "." ++ field
 
 
+{-| Whether the engine that exceeds a limit has a check of its own that finds
+specializations without end. The advice of the two messages follows from it.
+
+`NoEndlessCheck` is for an engine that has none, so the limit is what stops
+polymorphic recursion. With `EndlessCheckPassed` such a program is refused for
+that reason (`Compiler.Monomorphize.Solver.PolymorphicRecursion`), and the
+message is for a program that the check found nothing in.
+
+-}
+type EndlessCheck
+    = NoEndlessCheck
+    | EndlessCheckPassed
+
+
 {-| Builds the error message for `global` having more specializations than the
 breadth `limit` allows. It names the global, `count` as the number created,
 the limit and the `eco-config.json` key `mono.limits.specBreadth`, and ends with
 advice on the usual cause and the remedies.
 -}
-breadthLimitMessage : Global -> Int -> Int -> String
-breadthLimitMessage global count limit =
+breadthLimitMessage : EndlessCheck -> Global -> Int -> Int -> String
+breadthLimitMessage check global count limit =
     "specialization budget exceeded for "
         ++ prettyGlobal global
         ++ "\n  "
@@ -296,7 +310,7 @@ breadthLimitMessage global count limit =
         ++ " specializations created (limit "
         ++ String.fromInt limit
         ++ ", mono.limits.specBreadth)"
-        ++ watchdogAdvice
+        ++ watchdogAdvice check "more specializations of one definition" "mono.limits.specBreadth"
 
 
 {-| Builds the error message for a type demanded of `global` having more than
@@ -304,27 +318,39 @@ breadthLimitMessage global count limit =
 `mono.limits.specTypeNodes`, and ends with advice on the usual cause and
 the remedies.
 -}
-typeNodesLimitMessage : Global -> Int -> String
-typeNodesLimitMessage global limit =
+typeNodesLimitMessage : EndlessCheck -> Global -> Int -> String
+typeNodesLimitMessage check global limit =
     "specialization type too large for "
         ++ prettyGlobal global
         ++ "\n  a demanded type exceeds "
         ++ String.fromInt limit
         ++ " logical nodes (mono.limits.specTypeNodes)"
-        ++ watchdogAdvice
+        ++ watchdogAdvice check "a larger type" "mono.limits.specTypeNodes"
 
 
-{-| The advice that ends both budget messages: the usual cause, polymorphic
-recursion or unbounded type growth, two remedies, and how to get a report of
-the specializations per global.
+{-| The advice that ends both budget messages: the usual cause, the remedies, and
+how to get a report of the specializations per global. `what` is what the program
+needs beyond the limit, and `setting` the key of the limit.
 -}
-watchdogAdvice : String
-watchdogAdvice =
-    "\n  This usually means polymorphic recursion reached the monomorphizer — commonly an"
-        ++ "\n  ANNOTATED, MUTUALLY RECURSIVE cycle whose members call each other at growing"
-        ++ "\n  type instantiations — or unbounded type growth. Break the chain with a concrete"
-        ++ "\n  type annotation at the recursive call site, or raise the limit if the program"
-        ++ "\n  is legitimately this large."
+watchdogAdvice : EndlessCheck -> String -> String -> String
+watchdogAdvice check what setting =
+    (case check of
+        NoEndlessCheck ->
+            "\n  This usually means polymorphic recursion reached the monomorphizer — commonly an"
+                ++ "\n  ANNOTATED, MUTUALLY RECURSIVE cycle whose members call each other at growing"
+                ++ "\n  type instantiations — or unbounded type growth. Break the chain with a concrete"
+                ++ "\n  type annotation at the recursive call site, or raise the limit if the program"
+                ++ "\n  is legitimately this large."
+
+        EndlessCheckPassed ->
+            "\n  The program needs "
+                ++ what
+                ++ " than the limit allows. I looked"
+                ++ "\n  for polymorphic recursion without end, and found none."
+                ++ "\n  Raise "
+                ++ setting
+                ++ " in eco-config.json, or use the definition at fewer or smaller types."
+    )
         ++ "\n  Inspect with ECO_REPORT_LSS=1 (see \"top specs/global\")."
 
 

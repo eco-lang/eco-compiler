@@ -417,7 +417,7 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
     case expr of
         Can.VarLocal name ->
             -- The type of this use. That of a `let` name's definition can be more general.
-            Names.pure (TOpt.TrackedVarLocal region name { tipe = tipe, tvar = tvar })
+            Names.registerLocal name (TOpt.TrackedVarLocal region name { tipe = tipe, tvar = tvar })
 
         Can.VarTopLevel varHome name ->
             let
@@ -633,7 +633,15 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
+                |> Names.usesAny [ defName ]
+                |> Names.andThen
+                    (\( isUsed, obody ) ->
+                        if isUsed || not (isFunction def) then
+                            optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar obody
+
+                        else
+                            Names.pure obody
+                    )
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -643,23 +651,38 @@ optimizeExpr kernelEnv annotations exprTypes exprVars home cycle region tipe tva
             in
             case defs of
                 [ def ] ->
-                    Names.withVarTypes defBindings
-                        (optimizePotentialTailCallDef kernelEnv annotations exprTypes exprVars home cycle def)
-                        |> Names.andThen
-                            (\tailCallDef ->
-                                Names.withVarTypes defBindings
-                                    (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
+                    Names.beforeUses (nameOf def)
+                        (Names.withVarTypes defBindings (optimizePotentialTailCallDef kernelEnv annotations exprTypes exprVars home cycle def))
+                        (Names.withVarTypes defBindings
+                            (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
+                        )
+                        |> Names.map
+                            (\( maybeDef, obody ) ->
+                                case maybeDef of
+                                    Just tailCallDef ->
+                                        TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar }
+
+                                    Nothing ->
+                                        obody
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
-                        (List.foldl
-                            (\( grouping, def ) bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
-                            )
-                            (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            (groupings defs)
+                        (optimize kernelEnv annotations exprTypes exprVars home cycle (TCanBuild.toTypedExpr exprTypes exprVars body)
+                            |> Names.usesAny (List.map nameOf defs)
+                            |> Names.andThen
+                                (\( isUsed, obody ) ->
+                                    if isUsed then
+                                        List.foldl
+                                            (\( grouping, def ) bod ->
+                                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
+                                            )
+                                            (Names.pure obody)
+                                            (groupings defs)
+
+                                    else
+                                        Names.pure obody
+                                )
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -958,7 +981,15 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
             in
             Names.withVarTypes [ ( defName, defType ) ]
                 (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                |> Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar)
+                |> Names.usesAny [ defName ]
+                |> Names.andThen
+                    (\( isUsed, obody ) ->
+                        if isUsed || not (isFunction def) then
+                            optimizeDef kernelEnv annotations exprTypes exprVars home cycle TOpt.Alone def tipe defNodeTvar obody
+
+                        else
+                            Names.pure obody
+                    )
 
         Can.LetRec defs body ->
             -- Every name of the group is in scope in every definition and the body.
@@ -968,23 +999,38 @@ optimizeTailExpr kernelEnv annotations exprTypes exprVars home cycle rootName ar
             in
             case defs of
                 [ def ] ->
-                    Names.withVarTypes defBindings
-                        (optimizePotentialTailCallDef kernelEnv annotations exprTypes exprVars home cycle def)
-                        |> Names.andThen
-                            (\tailCallDef ->
-                                Names.withVarTypes defBindings
-                                    (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                                    |> Names.map (\obody -> TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar })
+                    Names.beforeUses (nameOf def)
+                        (Names.withVarTypes defBindings (optimizePotentialTailCallDef kernelEnv annotations exprTypes exprVars home cycle def))
+                        (Names.withVarTypes defBindings
+                            (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
+                        )
+                        |> Names.map
+                            (\( maybeDef, obody ) ->
+                                case maybeDef of
+                                    Just tailCallDef ->
+                                        TOpt.Let TOpt.Alone tailCallDef obody { tipe = tipe, tvar = tvar }
+
+                                    Nothing ->
+                                        obody
                             )
 
                 _ ->
                     Names.withVarTypes defBindings
-                        (List.foldl
-                            (\( grouping, def ) bod ->
-                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
-                            )
-                            (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body))
-                            (groupings defs)
+                        (optimizeTail kernelEnv annotations exprTypes exprVars home cycle rootName argNames resultType (TCanBuild.toTypedExpr exprTypes exprVars body)
+                            |> Names.usesAny (List.map nameOf defs)
+                            |> Names.andThen
+                                (\( isUsed, obody ) ->
+                                    if isUsed then
+                                        List.foldl
+                                            (\( grouping, def ) bod ->
+                                                Names.andThen (optimizeDef kernelEnv annotations exprTypes exprVars home cycle grouping def tipe Nothing) bod
+                                            )
+                                            (Names.pure obody)
+                                            (groupings defs)
+
+                                    else
+                                        Names.pure obody
+                                )
                         )
 
         Can.LetDestruct pattern boundExpr body ->
@@ -1101,6 +1147,45 @@ getDefNameAndType exprTypes def =
 
         Can.TypedDef (A.At _ name) _ typedArgs body _ ->
             fromNodes name (List.map Tuple.first typedArgs) body
+
+
+{-| Tells whether a definition is written as a function: with parameters or as a
+lambda. Nothing happens when such a definition is worked out, so it can be left
+out when nothing uses it. Any other definition is worked out even then, as Elm
+does it, and can crash or write to the console.
+-}
+isFunction : Can.Def -> Bool
+isFunction def =
+    let
+        fromParts args (A.At _ body) =
+            case ( args, body.node ) of
+                ( [], Can.Lambda _ _ ) ->
+                    True
+
+                ( [], _ ) ->
+                    False
+
+                _ ->
+                    True
+    in
+    case def of
+        Can.Def _ args body ->
+            fromParts args body
+
+        Can.TypedDef _ _ typedArgs body _ ->
+            fromParts (List.map Tuple.first typedArgs) body
+
+
+{-| Returns the name of a definition.
+-}
+nameOf : Can.Def -> Name
+nameOf def =
+    case def of
+        Can.Def (A.At _ name) _ _ ->
+            name
+
+        Can.TypedDef (A.At _ name) _ _ _ _ ->
+            name
 
 
 {-| Pairs each definition of a recursive group with the grouping of its `Let`. The

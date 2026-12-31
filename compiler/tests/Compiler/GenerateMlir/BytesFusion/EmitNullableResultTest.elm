@@ -13,11 +13,11 @@ program with an operation of each kind that can fail.
 
 -}
 
-import Array
 import Compiler.GenerateMlir.BytesFusion.Emit as Emit
 import Compiler.GenerateMlir.BytesFusion.LoopIR as IR
 import Compiler.GenerateMlir.Context as Context exposing (Context)
 import Compiler.GenerateMlir.Ops as Ops
+import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Expect
@@ -44,7 +44,7 @@ stubCompile _ ctx =
 -}
 freshContext : Context
 freshContext =
-    Context.initContext Registry.emptyRegistry Array.empty Mono.layoutMapEmpty
+    Context.initContext (TablesRun.ofRegistry Registry.emptyRegistry) Mono.layoutMapEmpty
 
 
 {-| Reads with a fixed and a computed length, both kinds of loop, and a `String` as the result.

@@ -1,7 +1,7 @@
 module TestLogic.GlobalOpt.MonoInlineSimplifyTest exposing (suite)
 
 {-| Tests for the post-monomorphization inliner,
-`Compiler.MonoOpt.InlineSimplify.optimize`, run on its own, outside a
+`Compiler.MonoOpt.InlineRun.optimize`, run on its own, outside a
 build: that over the standard catalogue its output keeps two structural
 invariants.
 
@@ -33,7 +33,7 @@ import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Expect
 import SourceIR.Suite.StandardTestSuites as StandardTestSuites
 import Test exposing (Test)
@@ -76,7 +76,7 @@ expectOptimizationPreservesValidity srcModule =
         Ok { monoGraph } ->
             let
                 ( optimizedGraph, _ ) =
-                    MonoInlineSimplify.optimize Config.default.inline monoGraph
+                    InlineRun.optimize Nothing Config.default.inline monoGraph
             in
             case graphIssues optimizedGraph of
                 [] ->

@@ -1,5 +1,6 @@
 module Compiler.MonoOpt.KnownCtorCase exposing
-    ( Stats, run, renderStats
+    ( KnownCtor, knownCtorOf, rewriteNode
+    , Stats, emptyStats, renderStats
     )
 
 {-| Inlining often leaves a `case` on a value that was built just above it, in the same function.
@@ -28,13 +29,18 @@ that `x` is bound to `C a` itself.
 The pass can also be run only to count the sites and how many meet each of the first two
 conditions.
 
-@docs Stats, run, renderStats
+All that this module can ask about another specialization is which constructor it is, through the table
+of `Env` (`Compiler.IR.Mono.Reads`). What it asked for and was not loaded comes back with the node.
+`Compiler.MonoOpt.KnownCtorRun` makes the table and runs the pass over the whole program.
+
+@docs KnownCtor, knownCtorOf, rewriteNode
+@docs Stats, emptyStats, renderStats
 
 -}
 
-import Array
 import Compiler.IR.DecisionTree.Test as Test
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as Traverse
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -95,60 +101,6 @@ type alias Known =
     { ctor : String, args : List MonoExpr }
 
 
-{-| Counts the sites in the graph, and with `fold` folds those it can. Without `fold` the graph
-is returned unchanged. With it, `callEdges` are computed again from the new nodes. The nodes are
-kept even when nothing was folded: the walk can have rewritten one in another way, and whether some
-other definition had a site must not decide about that.
-
-The bodies of ports are not looked at. The counts with and without `fold` can differ, because a site
-inside a branch that a fold discards is not met.
-
--}
-run : { fold : Bool } -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
-run opts (Mono.MonoGraph g) =
-    let
-        ctors : Dict Int KnownCtor
-        ctors =
-            Array.foldl
-                (\maybeNode ( acc, i ) ->
-                    case Maybe.andThen knownCtorOf maybeNode of
-                        Just ctor ->
-                            ( Dict.insert i ctor acc, i + 1 )
-
-                        Nothing ->
-                            ( acc, i + 1 )
-                )
-                ( Dict.empty, 0 )
-                g.nodes
-                |> Tuple.first
-
-        env0 =
-            { ctors = ctors, fold = opts.fold }
-
-        ( nodes1, stats ) =
-            Array.foldl
-                (\maybeNode ( acc, st ) ->
-                    case maybeNode of
-                        Just node ->
-                            let
-                                ( node1, st1 ) =
-                                    rewriteNode env0 node st
-                            in
-                            ( Array.push (Just node1) acc, st1 )
-
-                        Nothing ->
-                            ( Array.push Nothing acc, st )
-                )
-                ( Array.empty, emptyStats )
-                g.nodes
-    in
-    if opts.fold then
-        ( Mono.MonoGraph { g | nodes = nodes1, callEdges = Traverse.collectSpecEdges nodes1 }, stats )
-
-    else
-        ( Mono.MonoGraph g, stats )
-
-
 {-| Returns the constructor a node is, if it is one. This is all that the folding in
 another node reads of it.
 -}
@@ -169,51 +121,87 @@ knownCtorOf node =
 to fold.
 -}
 type alias Env =
-    { ctors : Dict Int KnownCtor, fold : Bool }
+    { ctors : Reads.SpecTable KnownCtor, fold : Bool }
+
+
+{-| What the walk carries along: the counts, and what it asked for and was not loaded.
+-}
+type alias State =
+    { stats : Stats, notes : Reads.Notes }
+
+
+{-| Returns `st` with a miss written down.
+-}
+noteMiss : Reads.Miss -> State -> State
+noteMiss miss st =
+    { st | notes = Reads.note miss st.notes }
 
 
 {-| Runs `walk` on the body of a `MonoDefine` or `MonoTailFunc` that can hold a site, and returns
-any other node unchanged. The counts are added to `st`.
+any other node unchanged, with what was asked for and not loaded. The counts are added to `stats`.
 -}
-rewriteNode : Env -> Mono.MonoNode -> Stats -> ( Mono.MonoNode, Stats )
-rewriteNode env node st =
+rewriteNode : Env -> Mono.MonoNode -> Stats -> Reads.Noted ( Mono.MonoNode, Stats )
+rewriteNode env node stats =
     case node of
         Mono.MonoDefine expr t ->
-            if hasCandidate env expr then
-                Tuple.mapFirst (\e -> Mono.MonoDefine e t) (walk env Dict.empty expr st)
-
-            else
-                ( node, st )
+            rewriteBody env node expr (\e -> Mono.MonoDefine e t) stats
 
         Mono.MonoTailFunc params expr t ->
-            if hasCandidate env expr then
-                Tuple.mapFirst (\e -> Mono.MonoTailFunc params e t) (walk env Dict.empty expr st)
-
-            else
-                ( node, st )
+            rewriteBody env node expr (\e -> Mono.MonoTailFunc params e t) stats
 
         _ ->
-            ( node, st )
+            Reads.noted Reads.noNotes ( node, stats )
+
+
+{-| Does what `rewriteNode` says for `node` with the body `expr`. `rebuild` gives the node with another
+body.
+-}
+rewriteBody : Env -> Mono.MonoNode -> MonoExpr -> (MonoExpr -> Mono.MonoNode) -> Stats -> Reads.Noted ( Mono.MonoNode, Stats )
+rewriteBody env node expr rebuild stats =
+    let
+        { found, notes } =
+            candidates env expr
+    in
+    if found then
+        let
+            ( expr1, st1 ) =
+                walk env Dict.empty expr { stats = stats, notes = notes }
+        in
+        Reads.noted st1.notes ( rebuild expr1, st1.stats )
+
+    else
+        Reads.noted notes ( node, stats )
 
 
 {-| Tells whether `expr` has a `let` that binds a local to a known constructor's value, directly or
 at the end of a chain of `let`s. Without one it holds no site. This only reads `expr`, so it is a
-cheap test to make before `walk`, which rebuilds what it visits.
+cheap test to make before `walk`, which rebuilds what it visits. `notes` has what was asked for and
+not loaded.
 -}
-hasCandidate : Env -> MonoExpr -> Bool
-hasCandidate env expr =
+candidates : Env -> MonoExpr -> { found : Bool, notes : Reads.Notes }
+candidates env expr =
     Traverse.foldExpr
-        (\sub found ->
-            found
-                || (case sub of
-                        MonoLet (Mono.MonoDef _ bound) _ _ ->
-                            knownOf env (chainEnd bound) /= Nothing
+        (\sub acc ->
+            if acc.found then
+                acc
 
-                        _ ->
-                            False
-                   )
+            else
+                case sub of
+                    MonoLet (Mono.MonoDef _ bound) _ _ ->
+                        case knownOf env (chainEnd bound) of
+                            Reads.Known _ ->
+                                { acc | found = True }
+
+                            Reads.Absent ->
+                                acc
+
+                            Reads.NotLoaded miss ->
+                                { acc | notes = Reads.note miss acc.notes }
+
+                    _ ->
+                        acc
         )
-        False
+        { found = False, notes = Reads.noNotes }
         expr
 
 
@@ -240,65 +228,80 @@ isTrivial e =
 
 
 {-| Returns the constructor and arguments of the value `e` builds, when `e` is a call that gives a
-constructor in `env.ctors` all its arguments, or is a constructor there that takes none.
+constructor in `env.ctors` all its arguments, or is a constructor there that takes none. Any other `e`
+gives `Absent`.
 -}
-knownOf : Env -> MonoExpr -> Maybe Known
+knownOf : Env -> MonoExpr -> Reads.Read Known
 knownOf env e =
     case e of
         MonoCall _ (MonoVarGlobal _ specId _) args _ _ ->
-            case Dict.get specId env.ctors of
-                Just c ->
+            case Reads.ofSpec specId env.ctors of
+                Reads.Known c ->
                     if c.arity == List.length args && c.arity > 0 then
-                        Just { ctor = c.name, args = args }
+                        Reads.Known { ctor = c.name, args = args }
 
                     else
-                        Nothing
+                        Reads.Absent
 
-                Nothing ->
-                    Nothing
+                Reads.Absent ->
+                    Reads.Absent
+
+                Reads.NotLoaded miss ->
+                    Reads.NotLoaded miss
 
         MonoVarGlobal _ specId _ ->
-            case Dict.get specId env.ctors of
-                Just c ->
+            case Reads.ofSpec specId env.ctors of
+                Reads.Known c ->
                     if c.arity == 0 then
-                        Just { ctor = c.name, args = [] }
+                        Reads.Known { ctor = c.name, args = [] }
 
                     else
-                        Nothing
+                        Reads.Absent
 
-                Nothing ->
-                    Nothing
+                Reads.Absent ->
+                    Reads.Absent
+
+                Reads.NotLoaded miss ->
+                    Reads.NotLoaded miss
 
         _ ->
-            Nothing
+            Reads.Absent
 
 
 {-| Returns what is known of the value of the local `name`, bound to `e`, where `knowns` are the known
 locals in scope: as `knownOf`, and for a reference to one of `knowns` what is known of that one. It is
-`Nothing` when `name` is also among the arguments, since they mean another local where `name` is in scope.
+`Absent` when `name` is also among the arguments, since they mean another local where `name` is in scope.
 -}
-knownBinding : Env -> Dict String Known -> String -> MonoExpr -> Maybe Known
+knownBinding : Env -> Dict String Known -> String -> MonoExpr -> Reads.Read Known
 knownBinding env knowns name e =
     let
-        value : Maybe Known
+        value : Reads.Read Known
         value =
             case e of
                 MonoVarLocal n _ ->
-                    Dict.get n knowns
+                    case Dict.get n knowns of
+                        Just k ->
+                            Reads.Known k
+
+                        Nothing ->
+                            Reads.Absent
 
                 _ ->
                     knownOf env e
     in
     case value of
-        Just k ->
+        Reads.Known k ->
             if List.member name (argNames k) then
-                Nothing
+                Reads.Absent
 
             else
                 value
 
-        Nothing ->
-            Nothing
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss
 
 
 {-| Returns the names of the local variables among the arguments of `known`.
@@ -337,23 +340,72 @@ shadow names knowns =
 `let inner = e in let name = rest in body`. The three expressions are evaluated in the same order in
 both.
 
-It returns `Nothing` when `bound` is not such a `let`, when `rest` does not end in a known
+It returns `Absent` when `bound` is not such a `let`, when `rest` does not end in a known
 constructor's value, or when moving `inner` out could change what a name means: `inner` is `name`,
-or `body` uses `inner`.
+or `body` uses `inner`. The definitions of a chain can also refer to later ones, as functions that call each other do. If `inner` leads
+to one that cannot be moved out, it stays too, since the later one would be out of its scope.
 
 -}
-floatOut : Env -> String -> MonoExpr -> MonoExpr -> Mono.MonoType -> Maybe MonoExpr
+floatOut : Env -> String -> MonoExpr -> MonoExpr -> Mono.MonoType -> Reads.Read MonoExpr
 floatOut env name bound body t =
     case bound of
         MonoLet (Mono.MonoDef inner innerBound) rest _ ->
-            if inner /= name && knownOf env (chainEnd rest) /= Nothing && not (usesName inner body) then
-                Just (MonoLet (Mono.MonoDef inner innerBound) (MonoLet (Mono.MonoDef name rest) body t) t)
+            if inner == name then
+                Reads.Absent
 
             else
-                Nothing
+                case knownOf env (chainEnd rest) of
+                    Reads.Known _ ->
+                        if usesName inner body || leadsToOneThatStays name body innerBound rest then
+                            Reads.Absent
+
+                        else
+                            Reads.Known (MonoLet (Mono.MonoDef inner innerBound) (MonoLet (Mono.MonoDef name rest) body t) t)
+
+                    Reads.Absent ->
+                        Reads.Absent
+
+                    Reads.NotLoaded miss ->
+                        Reads.NotLoaded miss
 
         _ ->
-            Nothing
+            Reads.Absent
+
+
+{-| Returns whether `bound`, a definition in front of the chain of `let`s at the head of `rest`, uses a definition of the chain
+that `floatOut` leaves where it is, itself or through other definitions of the chain. It leaves one that is called `name` or that `body` uses.
+Such a definition is the first of its name in the chain.
+-}
+leadsToOneThatStays : String -> MonoExpr -> MonoExpr -> MonoExpr -> Bool
+leadsToOneThatStays name body bound rest =
+    let
+        definitions : MonoExpr -> Dict String MonoExpr -> Dict String MonoExpr
+        definitions e acc =
+            case e of
+                MonoLet (Mono.MonoDef n b) more _ ->
+                    if Dict.member n acc then
+                        acc
+
+                    else
+                        definitions more (Dict.insert n b acc)
+
+                _ ->
+                    acc
+
+        follow : List MonoExpr -> Dict String MonoExpr -> Bool
+        follow exprs left =
+            case exprs of
+                [] ->
+                    False
+
+                e :: more ->
+                    let
+                        ( used, unused ) =
+                            Dict.partition (\n _ -> usesName n e) left
+                    in
+                    List.any (\n -> n == name || usesName n body) (Dict.keys used) || follow (Dict.values used ++ more) unused
+    in
+    follow [ bound ] (definitions rest Dict.empty)
 
 
 {-| Returns the expression under the chain of `let`s at the head of `e`, or `e` itself when there is
@@ -376,41 +428,19 @@ When folding, the `let` of a known local is dropped if a site in its body was fo
 the resulting body uses the local.
 
 -}
-walk : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
+walk : Env -> Dict String Known -> MonoExpr -> State -> ( MonoExpr, State )
 walk env knowns expr st =
     case expr of
         MonoLet (Mono.MonoDef name bound) body t ->
             case floatOut env name bound body t of
-                Just floated ->
+                Reads.Known floated ->
                     walk env knowns floated st
 
-                Nothing ->
-                    let
-                        ( bound1, st1 ) =
-                            walk env knowns bound st
+                Reads.Absent ->
+                    walkLet env knowns name bound body t st
 
-                        known : Maybe Known
-                        known =
-                            knownBinding env knowns name bound1
-
-                        knowns1 =
-                            shadow [ name ] knowns
-                                |> (case known of
-                                        Just k ->
-                                            Dict.insert name k
-
-                                        Nothing ->
-                                            identity
-                                   )
-
-                        ( body1, st2 ) =
-                            walk env knowns1 body st1
-                    in
-                    if env.fold && known /= Nothing && st2.folded > st1.folded && not (usesName name body1) then
-                        ( body1, { st2 | bindingsDropped = st2.bindingsDropped + 1 } )
-
-                    else
-                        ( MonoLet (Mono.MonoDef name bound1) body1 t, st2 )
+                Reads.NotLoaded miss ->
+                    walkLet env knowns name bound body t (noteMiss miss st)
 
         MonoLet (Mono.MonoTailDef name params bound) body t ->
             let
@@ -462,22 +492,31 @@ walk env knowns expr st =
                         decided =
                             evalDecider scrut known.ctor decider
 
-                        st1 =
-                            { st
-                                | sites = st.sites + 1
+                        stats : Stats
+                        stats =
+                            st.stats
+
+                        stats1 : Stats
+                        stats1 =
+                            { stats
+                                | sites = stats.sites + 1
                                 , trivialArgs =
                                     if trivial then
-                                        st.trivialArgs + 1
+                                        stats.trivialArgs + 1
 
                                     else
-                                        st.trivialArgs
+                                        stats.trivialArgs
                                 , rootOnly =
                                     if decided /= Nothing then
-                                        st.rootOnly + 1
+                                        stats.rootOnly + 1
 
                                     else
-                                        st.rootOnly
+                                        stats.rootOnly
                             }
+
+                        st1 : State
+                        st1 =
+                            { st | stats = stats1 }
                     in
                     case ( env.fold && trivial, decided ) of
                         ( True, Just choice ) ->
@@ -492,7 +531,7 @@ walk env knowns expr st =
                             in
                             case chosen of
                                 Just e ->
-                                    walk env knowns (bindFields scrut known e) { st1 | folded = st1.folded + 1 }
+                                    walk env knowns (bindFields scrut known e) { st | stats = { stats1 | folded = stats1.folded + 1 } }
 
                                 Nothing ->
                                     walkCaseChildren env knowns label scrut decider jumps t st1
@@ -507,10 +546,47 @@ walk env knowns expr st =
             walkChildren env knowns expr st
 
 
+{-| Walks `let name = bound in body` as it stands, where `floatOut` moves nothing out of `bound`.
+-}
+walkLet : Env -> Dict String Known -> String -> MonoExpr -> MonoExpr -> Mono.MonoType -> State -> ( MonoExpr, State )
+walkLet env knowns name bound body t st =
+    let
+        ( bound1, st1 ) =
+            walk env knowns bound st
+
+        shadowed : Dict String Known
+        shadowed =
+            shadow [ name ] knowns
+
+        ( isKnown, knowns1, st1a ) =
+            case knownBinding env knowns name bound1 of
+                Reads.Known k ->
+                    ( True, Dict.insert name k shadowed, st1 )
+
+                Reads.Absent ->
+                    ( False, shadowed, st1 )
+
+                Reads.NotLoaded miss ->
+                    ( False, shadowed, noteMiss miss st1 )
+
+        ( body1, st2 ) =
+            walk env knowns1 body st1a
+
+        stats2 : Stats
+        stats2 =
+            st2.stats
+    in
+    if env.fold && isKnown && stats2.folded > st1.stats.folded && not (usesName name body1) then
+        ( body1, { st2 | stats = { stats2 | bindingsDropped = stats2.bindingsDropped + 1 } } )
+
+    else
+        ( MonoLet (Mono.MonoDef name bound1) body1 t, st2 )
+
+
 {-| Walks the branches of a `case` that is not folded, both those inside its decision tree and those
 in its jump list.
 -}
-walkCaseChildren : Env -> Dict String Known -> String -> String -> Mono.Decider Mono.MonoChoice -> List ( Int, MonoExpr ) -> Mono.MonoType -> Stats -> ( MonoExpr, Stats )
+walkCaseChildren : Env -> Dict String Known -> String -> String -> Mono.Decider Mono.MonoChoice -> List ( Int, MonoExpr ) -> Mono.MonoType -> State -> ( MonoExpr, State )
 walkCaseChildren env knowns label scrut decider jumps t st =
     let
         ( decider1, st1 ) =
@@ -533,7 +609,7 @@ walkCaseChildren env knowns label scrut decider jumps t st =
 
 {-| Walks the branches held in the leaves of a decision tree, leaving its tests as they are.
 -}
-walkDecider : Env -> Dict String Known -> Mono.Decider Mono.MonoChoice -> Stats -> ( Mono.Decider Mono.MonoChoice, Stats )
+walkDecider : Env -> Dict String Known -> Mono.Decider Mono.MonoChoice -> State -> ( Mono.Decider Mono.MonoChoice, State )
 walkDecider env knowns decider st =
     case decider of
         Mono.Leaf (Mono.Inline e) ->
@@ -579,7 +655,7 @@ walkDecider env knowns decider st =
 
 {-| Walks the children of `expr` as `walkShallow` does.
 -}
-walkChildren : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
+walkChildren : Env -> Dict String Known -> MonoExpr -> State -> ( MonoExpr, State )
 walkChildren =
     walkShallow
 
@@ -588,7 +664,7 @@ walkChildren =
 for an expression that binds no names. `walk` handles the forms that do, and `case`, itself; given
 one of those, this returns it unchanged.
 -}
-walkShallow : Env -> Dict String Known -> MonoExpr -> Stats -> ( MonoExpr, Stats )
+walkShallow : Env -> Dict String Known -> MonoExpr -> State -> ( MonoExpr, State )
 walkShallow env knowns expr st =
     case expr of
         MonoCall r f args t ci ->
@@ -677,7 +753,7 @@ rebuildTuple shape es =
 {-| Walks each expression in a list with the same known locals. The list keeps its order, but the
 counts are threaded from the last expression to the first.
 -}
-walkList : Env -> Dict String Known -> List MonoExpr -> Stats -> ( List MonoExpr, Stats )
+walkList : Env -> Dict String Known -> List MonoExpr -> State -> ( List MonoExpr, State )
 walkList env knowns es st =
     List.foldr
         (\e ( acc, s ) ->

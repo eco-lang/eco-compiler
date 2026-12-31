@@ -1,0 +1,34 @@
+
+Running 322 tests. To reproduce these results later,
+run elm-test-rs with --seed 4269225424 and --fuzz 1
+
+↓ Compiler.GenerateMlir.BytesFusion.Scope
+↓ closing an expression
+✗ a long chain is not copied
+
+          ▼▼
+    Just 159
+    ╷
+    │ Expect.equal
+    ╵
+    Just 121
+          ▲▲
+
+↓ Compiler.IR.Mono.StableNames
+✗ legacy tail and lazy symbols
+
+                       ▼                                    
+    ("_tail_mono_inline$57_159282","_lazy2_M_view_$_7_4411")
+    ╷
+    │ Expect.equal
+    ╵
+    ("_tail_mono_inline_dollar_57_159282","_lazy2_M_view_$_7_4411")
+                       ▲▲▲▲▲▲▲▲                                    
+
+
+TEST RUN FAILED
+
+Duration: 19660 ms
+Passed:   320
+Failed:   2
+rc=2

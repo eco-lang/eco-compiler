@@ -14,15 +14,24 @@ What the tests establish:
 
   - Every setting of `subset` has a flag, every one of `diagnostics` has none,
     and every diagnostic's variable starts `ECO_REPORT_` or `ECO_VALIDATE_`.
+
   - No variable is read twice, and no variable of `retired` is read; each
     retired variable that names a replacement variable names one that is read.
+
   - `ECO_OPT_LEVEL` takes 0 and 3 and refuses 4, -1 and `two`;
     `ECO_SPLIT_CODEGEN` refuses -1; `ECO_PARALLEL_OPT` takes `Dev`, `none` and
     `cgu`, and refuses `o1`.
+
   - The switch `ECO_REPORT_GC` takes `1`, `TRUE`, `yes` and `on`, and `0`,
     `false`, `no` and `off`, and refuses `maybe`.
+
   - `ECO_REPORT_BORROW` and `ECO_VALIDATE_BORROW` also switch borrow inference
     on; `ECO_REPORT_CTOR` takes a path and `0` unsets it.
+
+  - A configuration file that sets `names.facts`, `names.unitCache` or
+    `names.specState` to a word that the setting does not take is found
+    (`unknownWords`): `Partial` is not `partial`. The build then fails, where it
+    once took the default and checked nothing.
 
 Among what is not tested: reading the environment itself, the warnings for
 refused values, and parsing the command line.
@@ -31,6 +40,7 @@ refused values, and parsing the command line.
 
 import Builder.Eco.Config as EcoConfig
 import Compiler.Config as Config
+import Compiler.Facts.Mode as FactsMode
 import Expect
 import Test exposing (Test, describe, test)
 
@@ -106,6 +116,63 @@ suite =
                     , applyEnv "ECO_REPORT_CTOR" "0" |> Maybe.map (.repr >> .census)
                     ]
                         |> Expect.equal [ Just (Just "out.tsv"), Just Nothing ]
+            ]
+        , describe "words in the configuration file"
+            [ test "a word of names.facts in another case is not one of its words" <|
+                \_ ->
+                    EcoConfig.unknownWords "{\"names\":{\"facts\":\"Partial\"}}"
+                        |> List.map (\( key, value, _ ) -> ( key, value ))
+                        |> Expect.equal [ ( "names.facts", "Partial" ) ]
+            , test "every word of names.facts, names.unitCache and names.specState is taken" <|
+                \_ ->
+                    List.concatMap
+                        (\word -> EcoConfig.unknownWords ("{\"names\":{\"facts\":\"" ++ word ++ "\"}}"))
+                        [ "off", "on", "predict", "verify", "partial", "skip" ]
+                        ++ List.concatMap
+                            (\word -> EcoConfig.unknownWords ("{\"names\":{\"unitCache\":\"" ++ word ++ "\",\"specState\":\"" ++ word ++ "\"}}"))
+                            [ "off", "on", "verify" ]
+                        |> Expect.equal []
+            , test "an unknown word of names.unitCache and of names.specState is found" <|
+                \_ ->
+                    EcoConfig.unknownWords "{\"names\":{\"unitCache\":\"On\",\"specState\":\"check\"}}"
+                        |> List.map (\( key, value, _ ) -> ( key, value ))
+                        |> Expect.equal [ ( "names.unitCache", "On" ), ( "names.specState", "check" ) ]
+            , test "a file that sets none of them has no unknown word" <|
+                \_ ->
+                    EcoConfig.unknownWords "{\"inline\":{\"postMono\":true}}"
+                        |> Expect.equal []
+            ]
+        , describe "the builds in which names.facts keeps no facts"
+            [ test "the value that leaves work out keeps no facts without caches" <|
+                \_ ->
+                    let
+                        optimized : Config.EcoConfig
+                        optimized =
+                            Config.default
+
+                        names : Config.NamesConfig
+                        names =
+                            optimized.names
+
+                        skipping : Config.EcoConfig
+                        skipping =
+                            { optimized | incremental = False, names = { names | facts = Config.FactsSkip } }
+                    in
+                    ( FactsMode.refusal skipping, FactsMode.modeFor skipping )
+                        |> Expect.equal ( Just "incremental-off", Config.FactsOff )
+            , test "the value off comes before every other reason" <|
+                \_ ->
+                    let
+                        optimized : Config.EcoConfig
+                        optimized =
+                            Config.default
+
+                        names : Config.NamesConfig
+                        names =
+                            optimized.names
+                    in
+                    FactsMode.refusal { optimized | incremental = True, names = { names | facts = Config.FactsOff } }
+                        |> Expect.equal (Just "facts-off")
             ]
         ]
 

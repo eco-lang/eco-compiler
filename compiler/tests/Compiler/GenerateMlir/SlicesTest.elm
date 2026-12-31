@@ -19,19 +19,34 @@ What the tests establish, each for all five changes:
   - "the digest of a type that contains T stays": a list, a tuple, a record and a custom type with `T`
     inside, and a function type that takes such a list. Code that opens the container mentions `T` too.
 
-The last test is that `List A` and `List B` differ, and so do a record's field names: a digest without
+One more test is that `List A` and `List B` differ, and so do a record's field names: a digest without
 layouts still holds the whole type.
+
+The key of the whole type descriptor pool, `Slices.poolKey`, must change with everything that a
+descriptor is made from, or a program would print and compare values by old descriptors. "the key of
+the type descriptor pool" checks that it does with the stamp, the types asked for and each of the five
+tables, in which `T` has its entry although no type asked for is `T`.
+
+"an Int is written exactly" looks at the bytes, since the tests run as JavaScript, which has no Int above 2^53 to tell from
+its neighbours. Below 2^53 in size an Int is its float, and from there on infinity and then its digits.
+
+"the numbered names that a body shares with its caller" checks `Slices.sharedNames`. A function and a body that bytes fusion looks
+into are hashed apart, each with its own numbers for names like `mono_cse$1`, so this alone says whether a name of the body
+is one of the caller's.
 
 Among what is not tested: that code generation reads no other layout, which `test.loopCheck` 256
 checks on real programs (`test/scripts/check-loop.sh`).
 
 -}
 
-import Array
+import Bytes
+import Bytes.Decode as BD
+import Bytes.Encode as BE
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Slices as Slices
+import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
 import Dict
@@ -71,7 +86,74 @@ suite =
                     |> Set.fromList
                     |> Set.size
                     |> Expect.equal 6
+        , test "the key of the type descriptor pool" <|
+            \_ ->
+                let
+                    keyIn : Ctx.Context -> String
+                    keyIn ctx =
+                        Slices.poolKey "a stamp" ctx Slices.emptyMemo (Set.fromList [ ( 1, 2 ), ( 3, 4 ) ])
+
+                    others : List String
+                    others =
+                        [ Slices.poolKey "another stamp" unchanged Slices.emptyMemo (Set.fromList [ ( 1, 2 ), ( 3, 4 ) ])
+                        , Slices.poolKey "a stamp" unchanged Slices.emptyMemo (Set.fromList [ ( 1, 2 ), ( 3, 5 ) ])
+                        , Slices.poolKey "a stamp" unchanged Slices.emptyMemo (Set.fromList [ ( 1, 2 ) ])
+                        , Slices.poolKey "a stamp" unchanged Slices.emptyMemo Set.empty
+                        ]
+                in
+                (keyIn unchanged :: others ++ List.map (Tuple.second >> keyIn) changes)
+                    |> Set.fromList
+                    |> Set.size
+                    |> Expect.equal 10
+        , describe "an Int is written exactly"
+            [ writes 0 "0000000000000000"
+            , writes 9007199254740991 "ffffffffffff3f43"
+            , writes -9007199254740991 "ffffffffffff3fc3"
+            , writes 9007199254740992 ("000000000000f07f" ++ "10000000" ++ "39303037313939323534373430393932")
+            , writes -9007199254740992 ("000000000000f07f" ++ "11000000" ++ "2d39303037313939323534373430393932")
+            ]
+        , test "the numbered names that a body shares with its caller" <|
+            \_ ->
+                let
+                    key : List String -> List ( String, List String ) -> String
+                    key own bodies =
+                        hexOf (BE.encode (BE.sequence (Slices.sharedNames own bodies)))
+                in
+                Expect.all
+                    [ \() -> key [ "mono_cse$1" ] [ ( "f", [ "mono_cse$5" ] ) ] |> Expect.notEqual (key [ "mono_cse$1" ] [ ( "f", [ "mono_cse$1" ] ) ])
+                    , \() -> key [] [ ( "f", [ "mono_cse$1" ] ), ( "g", [ "mono_cse$1" ] ) ] |> Expect.notEqual (key [] [ ( "f", [ "mono_cse$1" ] ), ( "g", [ "mono_cse$2" ] ) ])
+                    , \() -> key [ "mono_cse$1" ] [ ( "f", [ "mono_cse$5" ] ) ] |> Expect.equal (key [ "mono_cse$7" ] [ ( "f", [ "mono_cse$2" ] ) ])
+                    , \() -> key [ "mono_cse$1" ] [ ( "f", [] ) ] |> Expect.equal ""
+                    ]
+                    ()
         ]
+
+
+{-| A test that `Slices.int` writes `n` as the bytes `hex`.
+-}
+writes : Int -> String -> Test
+writes n hex =
+    test (String.fromInt n) <| \_ -> hexOf (BE.encode (Slices.int n)) |> Expect.equal hex
+
+
+{-| Returns the bytes as hex digits.
+-}
+hexOf : Bytes.Bytes -> String
+hexOf bytes =
+    let
+        digit : Int -> String
+        digit n =
+            String.slice n (n + 1) "0123456789abcdef"
+
+        step : ( Int, String ) -> BD.Decoder (BD.Step ( Int, String ) String)
+        step ( left, acc ) =
+            if left <= 0 then
+                BD.succeed (BD.Done acc)
+
+            else
+                BD.map (\b -> BD.Loop ( left - 1, acc ++ digit (b // 16) ++ digit (modBy 16 b) )) BD.unsignedInt8
+    in
+    BD.decode (BD.loop ( Bytes.width bytes, "" ) step) bytes |> Maybe.withDefault "?"
 
 
 {-| A test for each of `changes` that `expect` holds between the digest of `t` before the change and
@@ -117,7 +199,7 @@ shapesOfT field =
 
 contextWith : List Mono.CtorShape -> Mono.ReprInfo -> Ctx.Context
 contextWith shapes repr =
-    Ctx.initContext Registry.emptyRegistry Array.empty (forT shapes)
+    Ctx.initContext (TablesRun.ofRegistry Registry.emptyRegistry) (forT shapes)
         |> Ctx.withReprInfo repr
 
 

@@ -3,7 +3,7 @@ module Compiler.Elm.ModuleName exposing
     , toFilePath, toHyphenPath
     , encode, decoder
     , compareCanonical, toComparableCanonical
-    , basics, char, string, maybe, result, list, array, dict, tuple, platform, cmd, sub, debug
+    , basics, char, string, maybe, result, list, array, dict, tuple, platform, cmd, sub, debug, standIn
     , virtualDom
     , jsonDecode, jsonEncode
     , bytes
@@ -53,7 +53,7 @@ canonical names, and constants naming particular modules of `elm/core`,
 
 # Core Modules
 
-@docs basics, char, string, maybe, result, list, array, dict, tuple, platform, cmd, sub, debug
+@docs basics, char, string, maybe, result, list, array, dict, tuple, platform, cmd, sub, debug, standIn
 
 
 # HTML Modules
@@ -411,6 +411,14 @@ sub =
 debug : Canonical
 debug =
     Canonical Pkg.core Name.debug
+
+
+{-| The home of types that stand for a type variable where the monomorphizer needs a type without
+variables (`Compiler.Monomorphize.Solver.PolymorphicRecursion`). No module has this name.
+-}
+standIn : Canonical
+standIn =
+    Canonical ( "", "" ) "$type variables"
 
 
 

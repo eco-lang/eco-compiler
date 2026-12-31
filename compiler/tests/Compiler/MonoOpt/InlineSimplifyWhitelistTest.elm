@@ -25,6 +25,8 @@ import Array
 import Compiler.Config as Config
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as InlineSimplify
 import Data.BitSet as BitSet
 import Dict
@@ -70,7 +72,7 @@ suite =
                 in
                 Expect.equal
                     [ "inline: \"SeqDict.get\" names no definition of this program; did you mean \"eco/system:SeqDict.get\"?" ]
-                    (InlineSimplify.unmatchedBareNames cfg testGraph)
+                    (InlineRun.unmatchedBareNames cfg testGraph)
         ]
 
 
@@ -122,5 +124,6 @@ testGraph =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }

@@ -66,8 +66,10 @@ def compile_program(eco, out, mode, home, entry, inject=0):
 # classes of the variables of a finished node, and SpecCodec gives the fresh variables of a stored item their classes. The definitions file (DefFacts) hashes the kernels' aliases whole
 # into its header, writes the classes of the variables of a signature, and lists the kernels for its own guard.
 # Monomorphize also hands the free locals of the lambdas to MemberNames, which names the specs after the work loop.
+# SpecState also hashes the imports of the whole program (`StoredNames.importsHash`) for the header of the state file, when it writes
+# the file and when it compares the header of the last one: a guard on the whole file, and no fact of a translation.
 TABLES = r'\benv\.(nodesById|annotationsById|superStatic|kernelAliasArities|lambdaFreeLocals|globalTypeEnv)\b'
-UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 3, 'SpecState.elm': 1, 'SpecCodec.elm': 1, 'DefFacts.elm': 3}
+UNCHECKED = {'ReadSet.elm': 2, 'Store.elm': 2, 'Monomorphize.elm': 3, 'SpecState.elm': 3, 'SpecCodec.elm': 1, 'DefFacts.elm': 3}
 
 
 def raw_reads():

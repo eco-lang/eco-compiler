@@ -24,9 +24,9 @@ they did, a use of a type in one module would change how it is held in all other
 
 -}
 
-import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
 import Compiler.MonoOpt.KernelVisible as KernelVisible
@@ -82,7 +82,7 @@ type alias Choices =
 `ctorShapes`. `ctors` has, by `SpecId`, the constructors that are nodes. They decide nothing: the
 plan keeps those of the erased types.
 -}
-choose : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.LayoutMap (List Mono.CtorShape) -> Array (Maybe EraseWrappers.CtorSpec) -> Choices
+choose : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.LayoutMap (List Mono.CtorShape) -> Reads.SpecTable EraseWrappers.CtorSpec -> Choices
 choose config typeEnv ctorShapes ctors =
     let
         kernelVisible : KernelVisible.KvSet
@@ -92,14 +92,14 @@ choose config typeEnv ctorShapes ctors =
         plan : EraseWrappers.Plan
         plan =
             if config.repr.eraseWrappers then
-                EraseWrappers.planFrom
+                EraseWrappers.plan
                     { allowUnboxed = config.repr.eraseUnboxed }
                     kernelVisible
                     ctorShapes
                     ctors
 
             else
-                EraseWrappers.planNothing ctorShapes
+                EraseWrappers.planNothing ctorShapes ctors
 
         kernelVisibleErased : KernelVisible.KvSet
         kernelVisibleErased =

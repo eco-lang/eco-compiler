@@ -5,7 +5,7 @@ calls the function argument directly. `Compiler.MonoOpt.AbiCloning` names the co
 must be, in the `callbackStamp` of the kernel call. A stamp is trusted without a check at run time,
 so a wrong one would run the wrong function, and a missing one would only make the program slower.
 
-Each test runs `AbiCloning.abiCloningPass` over a graph whose one node is a list of expressions:
+Each test runs `AbiCloningRun.abiCloningPass` over a graph whose one node is a list of expressions:
 one or two closures of the lambda-set member `member`, each taking an `Int` called `x`, and a
 kernel call. Where the call has a callback, it is a local `f` whose type names that member alone.
 The graph is not a runnable program: the list is typed `List Int` whatever it holds, and nothing
@@ -33,7 +33,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -250,10 +252,9 @@ callbackStamps (Mono.MonoGraph g) =
 -}
 run : List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run exprs =
-    AbiCloning.abiCloningPass
-        False
-        False
-        False
+    AbiCloningRun.abiCloningPass
+        Nothing
+        { reverseWalk = False, census = False, report = False, stableKinds = False }
         (Mono.MonoGraph
             { nodes =
                 Array.fromList
@@ -289,6 +290,7 @@ run exprs =
             , listCallbacks = Dict.empty
             , memberHomes = Dict.singleton member 0
             , lambdaFacts = Mono.noLambdaFacts
+            , loaded = Loaded.everything
             , repr = Mono.emptyReprInfo
             }
         )

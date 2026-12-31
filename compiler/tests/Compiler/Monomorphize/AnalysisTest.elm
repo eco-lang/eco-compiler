@@ -21,6 +21,11 @@ build a `Point` from it, and the search for a function inside a type
     when the argument is the type variable with the first id. If the parameters
     were numbered from that id, the argument would be replaced by the type of the
     first parameter.
+  - A nested type, which holds itself at ever larger types, gets shapes at the types given
+    and at no other, whether the larger type is a field, in a record behind an alias, or reached through
+    another custom type. The other types in its fields get theirs, and so does a
+    nested type that only a field of another type mentions, at the type it has there.
+  - A type that holds itself with its parameters in another order has all its types.
   - Through the whole pipeline, an incoming port of `Shape` whose tagger never
     takes the value apart registers `Shape` as its payload type, and the
     graph's table has the shapes of `Point`.
@@ -32,8 +37,8 @@ field type whose declaration is missing (it is left out).
 
 import Compiler.Core.Annotation as A
 import Compiler.Core.Id as Id
-import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Interface.Basic as Basic
+import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
@@ -82,6 +87,20 @@ suite =
                     shapesOf env (Contribution.ofNode witnessNode).printed
                         |> ctorNames
                         |> Expect.equal [ "Circle", "Point" ]
+        , Test.describe "nested types"
+            (List.map
+                (\( name, types, expected ) ->
+                    Test.test name
+                        (withTypeEnv nested <|
+                            \env ->
+                                shapesOf env types
+                                    |> Mono.layoutMapFoldl (\t _ acc -> Mono.toComparableLayoutType t :: acc) []
+                                    |> List.sort
+                                    |> Expect.equal (List.sort (List.map Mono.toComparableLayoutType expected))
+                        )
+                )
+                nestedCases
+            )
         , Test.test "a printType is kept apart from the types of the node" <|
             \_ ->
                 (Contribution.ofNode witnessNode).customs
@@ -126,6 +145,72 @@ type Shape
 type Point
     = Point Int
 """
+
+
+{-| Declarations of nested types. `Swap` is none.
+-}
+nested : String
+nested =
+    """
+type Nested a
+    = Flat a
+    | Nest (Nested (List a))
+
+
+type alias Inner a =
+    { inner : Behind (Maybe a) }
+
+
+type Behind a
+    = Behind (Inner a) (Leaf a)
+
+
+type Leaf a
+    = Leaf a
+
+
+type Only a
+    = Only (Leaf (Only (List a)))
+
+
+type Holder
+    = Holder (Nested Int)
+
+
+type Swap a b
+    = Swap (Swap b a)
+    | End
+"""
+
+
+nestedCases : List ( String, List Mono.MonoType, List Mono.MonoType )
+nestedCases =
+    let
+        custom name args =
+            Mono.mCustom home name args
+
+        maybeInt =
+            Mono.mCustom ModuleName.maybe "Maybe" [ Mono.MInt ]
+    in
+    [ ( "the type given", [ custom "Nested" [ Mono.MInt ] ], [ custom "Nested" [ Mono.MInt ] ] )
+    , ( "the two types given"
+      , [ custom "Nested" [ Mono.MInt ], custom "Nested" [ Mono.mList Mono.MInt ] ]
+      , [ custom "Nested" [ Mono.MInt ], custom "Nested" [ Mono.mList Mono.MInt ] ]
+      )
+    , ( "a record behind an alias, and another field"
+      , [ custom "Behind" [ Mono.MInt ] ]
+      , [ custom "Behind" [ Mono.MInt ], custom "Leaf" [ Mono.MInt ], maybeInt ]
+      )
+    , ( "the larger type in another custom type"
+      , [ custom "Only" [ Mono.MInt ] ]
+      , [ custom "Only" [ Mono.MInt ], custom "Leaf" [ custom "Only" [ Mono.mList Mono.MInt ] ] ]
+      )
+    , ( "a nested type that only a field mentions", [ custom "Holder" [] ], [ custom "Holder" [], custom "Nested" [ Mono.MInt ] ] )
+    , ( "parameters in another order"
+      , [ custom "Swap" [ Mono.MInt, Mono.MChar ] ]
+      , [ custom "Swap" [ Mono.MInt, Mono.MChar ], custom "Swap" [ Mono.MChar, Mono.MInt ] ]
+      )
+    ]
 
 
 {-| A program with an incoming port of `Shape`, subscribed to by a tagger that

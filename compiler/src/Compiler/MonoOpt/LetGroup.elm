@@ -1,7 +1,7 @@
 module Compiler.MonoOpt.LetGroup exposing
     ( ClosureBinding, detectMutualRecGroup, splitMutualRecGroup
     , isSiblingCapture, siblingCapturesLast
-    , orderGroupCaptures
+    , orderNode
     )
 
 {-| Closures that capture one another cannot be built one after another, because
@@ -16,7 +16,7 @@ capture_ is a member's capture of a member of the group.
 Code generation builds a group with the op `eco.papCreateGroup`, which lays out
 each closure with its sibling captures after all its other captures. The list
 `ClosureInfo.captures` gives a closure's captures in the order of their slots,
-so a member's sibling captures must come last in it. `orderGroupCaptures`
+so a member's sibling captures must come last in it. `orderNode`
 arranges that. It has to run before `Compiler.MonoOpt.AbiCloning`, which
 records the types of captures in that order. `siblingCapturesLast` is the check
 that the order still holds.
@@ -33,7 +33,7 @@ definition of what a group is, for ordering captures and for generating code.
 # Capture order
 
 @docs isSiblingCapture, siblingCapturesLast
-@docs orderGroupCaptures
+@docs orderNode
 
 -}
 
@@ -201,7 +201,7 @@ detectMutualRecGroup def body =
                     splitLetChain body
 
                 ( closureWindow, tailAfterWindow ) =
-                    collectClosurePrefix (def :: followingDefs)
+                    collectClosurePrefix Set.empty (def :: followingDefs)
 
                 windowNames =
                     closureWindow |> List.map .name
@@ -274,19 +274,20 @@ detectMutualRecGroup def body =
 
 {-| Splits off a group of mutually recursive closures at the head of the let
 chain `def` / `body`, as `detectMutualRecGroup` finds it: returns the group
-alone, as a let chain ending in unit, and the rest of the chain. Returns
+alone, as a let chain ending in unit, the number of its members, and the rest of the chain. Returns
 `Nothing` when the chain does not start with such a group.
 
 It lets a chain that is otherwise taken one definition at a time keep the
 members of a group together.
 
 -}
-splitMutualRecGroup : Mono.MonoDef -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Mono.MonoExpr )
+splitMutualRecGroup : Mono.MonoDef -> Mono.MonoExpr -> Maybe ( Mono.MonoExpr, Int, Mono.MonoExpr )
 splitMutualRecGroup def body =
     detectMutualRecGroup def body
         |> Maybe.map
             (\( members, restBody ) ->
                 ( rebuildLetChainFromDefs (List.map closureBindingToDef members) Mono.MonoUnit
+                , List.length members
                 , restBody
                 )
             )
@@ -316,12 +317,14 @@ rebuildLetChainFromDefs defs finalBody =
 
 
 {-| Splits `defs` into the run of closure bindings at its head and the
-definitions from the first other binding onwards.
+definitions from the first other binding onwards. A binding of a name that is in `seen` or in the run already is another
+one, since the closures before it do not mean it by that name.
 -}
 collectClosurePrefix :
-    List Mono.MonoDef
+    Set.Set Name.Name
+    -> List Mono.MonoDef
     -> ( List ClosureBinding, List Mono.MonoDef )
-collectClosurePrefix defs =
+collectClosurePrefix seen defs =
     case defs of
         [] ->
             ( [], [] )
@@ -329,11 +332,15 @@ collectClosurePrefix defs =
         d :: rest ->
             case classifyClosureDef d of
                 Just c ->
-                    let
-                        ( prefix, tailRest ) =
-                            collectClosurePrefix rest
-                    in
-                    ( c :: prefix, tailRest )
+                    if Set.member c.name seen then
+                        ( [], defs )
+
+                    else
+                        let
+                            ( prefix, tailRest ) =
+                                collectClosurePrefix (Set.insert c.name seen) rest
+                        in
+                        ( c :: prefix, tailRest )
 
                 Nothing ->
                     ( [], d :: rest )
@@ -394,23 +401,15 @@ siblingCapturesLast memberNames captures =
         |> Tuple.second
 
 
-{-| Returns the graph with the sibling captures of each group member moved to the
+{-| Returns the node with the sibling captures of each group member in it moved to the
 end of its captures. The other captures keep their order, and so do the sibling
-captures among themselves.
+captures among themselves. A node that holds no expression is returned as it is.
 
 A group is looked for at each `let`, so one that starts further down a chain is
 found too. A closure can be in a group and also in a smaller one that starts
 further down. The smaller is ordered first, and ordering the larger afterwards
 leaves both in order.
 
--}
-orderGroupCaptures : Mono.MonoGraph -> Mono.MonoGraph
-orderGroupCaptures (Mono.MonoGraph mono0) =
-    Mono.MonoGraph { mono0 | nodes = Array.map (Maybe.map orderNode) mono0.nodes }
-
-
-{-| Returns the node with its group members' captures ordered. A node that holds
-no expression is returned as it is.
 -}
 orderNode : Mono.MonoNode -> Mono.MonoNode
 orderNode node =

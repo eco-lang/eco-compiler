@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.StructReturn exposing
-    ( Facts, noFacts, factsOf
-    , promoted
+    ( Row, Spine(..), LeafCall, rowOf
+    , Key, keyOf, spineFits, ctorLeafFits
     )
 
 {-| A function whose result is a small tuple normally allocates it, and its caller often
@@ -13,37 +13,31 @@ functions it calls. It does not depend on its callers: if it did, a new use of a
 in one module would change the code of the function and of its callers in others. A worker
 that nobody calls costs one more call, from the function to its worker.
 
-The decision is made in two parts. `factsOf` says what one node adds to it, from that
-node alone, and `promoted` decides from the facts of all the nodes, without seeing one.
-The facts of a node can therefore be kept from an earlier build.
+The decision is made in two parts. `rowOf` says what one node adds to it, from that node and
+the constructors of its result type alone. `Compiler.GenerateMlir.StructReturnRun` decides from
+the rows of all the nodes, without seeing one. It asks two things about the callee of a leaf:
+which constructor it is, and whether it is promoted with the same `Key`.
 
-@docs Facts, noFacts, factsOf
-@docs promoted
+A row can be kept from an earlier build, under the symbol of its specialization and with the
+symbols of the callees in place of their SpecIds.
+
+@docs Row, Spine, LeafCall, rowOf
+@docs Key, keyOf, spineFits, ctorLeafFits
 
 -}
 
-import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
 import Data.NonEmptyList as NE
-import Dict exposing (Dict)
 import Hash
-import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirType)
 
 
 
--- ====== FACTS ======
-
-
-{-| What a node adds to the decision: `Nothing` unless the node is a function with at
-least one parameter whose result has a type that can be promoted.
--}
-type alias Facts =
-    Maybe Candidate
+-- ====== ROWS ======
 
 
 {-| A function that could be promoted: whether it is a tail-recursive one, the layout and
@@ -53,7 +47,7 @@ The _result spine_ is the body, followed through the bodies of `let` and
 destructuring and into every branch of an `if` or `case`.
 
 -}
-type alias Candidate =
+type alias Row =
     { tailFunc : Bool
     , info : Ctx.SretInfo
     , spine : Spine
@@ -75,27 +69,21 @@ type alias LeafCall =
     { callee : Int, args : Int }
 
 
-{-| The facts of a node that adds nothing.
--}
-noFacts : Facts
-noFacts =
-    Nothing
-
-
-{-| Returns the facts of a node. `ctorShapes` gives the constructors of the result's type,
+{-| Returns the row of a node, or `Nothing` unless it is a function with at least one
+parameter whose result has a type that can be promoted. `ctorShapes` gives the constructors of the result's type,
 and `config.repr.sretCtors` says whether a type with one constructor of two or three
-fields can be promoted as a tuple can. There are no facts with `sretResults` off.
+fields can be promoted as a tuple can. There are no rows with `sretResults` off.
 -}
-factsOf : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoNode -> Facts
-factsOf config ctorShapes node =
+rowOf : Config.EcoConfig -> Mono.LayoutMap (List Mono.CtorShape) -> Mono.MonoNode -> Maybe Row
+rowOf config ctorShapes node =
     if not config.sretResults then
-        noFacts
+        Nothing
 
     else
         case node of
             Mono.MonoDefine (Mono.MonoClosure closureInfo body _) monoType ->
                 if List.isEmpty closureInfo.params then
-                    noFacts
+                    Nothing
 
                 else
                     candidateOf config ctorShapes False (Ctx.closureResultType monoType) body
@@ -105,13 +93,13 @@ factsOf config ctorShapes node =
                     candidateOf config ctorShapes True (Ctx.residualResultType (List.length params) monoType) body
 
                 else
-                    noFacts
+                    Nothing
 
             _ ->
-                noFacts
+                Nothing
 
 
-{-| Returns the candidate a function with this result type and body is, if any.
+{-| Returns the row of a function with this result type and body, if it has one.
 -}
 candidateOf :
     Config.EcoConfig
@@ -119,7 +107,7 @@ candidateOf :
     -> Bool
     -> Mono.MonoType
     -> Mono.MonoExpr
-    -> Maybe Candidate
+    -> Maybe Row
 candidateOf config ctorShapes tailFunc resultType body =
     infoOf config.repr.sretCtors ctorShapes resultType
         |> Maybe.map
@@ -278,60 +266,6 @@ tupleSlots monoType =
             Nothing
 
 
-
-
--- ====== THE DECISION ======
-
-
-{-| Returns the promoted specs by SpecId, each with the layout and slot types of its
-result, from the facts of the nodes, by SpecId. `ctorBySpec` gives the constructor of
-each constructor spec.
-
-A spec is a base member when it is a candidate and every leaf of its result spine fits:
-it is a tuple literal, or for a custom type a saturated call of the constructor, with the
-slot types of the result.
-
-When `sretFresh` is on, a leaf of a definition may also be a direct call to a member
-(itself included) with the same result (`greatest`).
-
--}
-promoted : Config.EcoConfig -> Kv Int Mono.CtorShape -> Array (Maybe Facts) -> Kv Int Ctx.SretInfo
-promoted config ctorBySpec facts =
-    let
-        candidates : List ( Int, Candidate )
-        candidates =
-            Array.foldl
-                (\maybeFacts ( specId, acc ) ->
-                    case Maybe.andThen identity maybeFacts of
-                        Just c ->
-                            ( specId + 1, ( specId, c ) :: acc )
-
-                        Nothing ->
-                            ( specId + 1, acc )
-                )
-                ( 0, [] )
-                facts
-                |> Tuple.second
-
-        base : Candidate -> Bool
-        base c =
-            spineFits (ctorLeafFits ctorBySpec (keyOf c.info)) c.spine
-
-        admitted : List ( Int, Candidate )
-        admitted =
-            List.filter (\( _, c ) -> (config.sretFresh && not c.tailFunc) || base c) candidates
-
-        table : Kv Int Ctx.SretInfo
-        table =
-            List.foldl (\( specId, c ) acc -> Kv.insert specId c.info acc) Kv.empty admitted
-    in
-    if config.sretFresh then
-        greatest ctorBySpec (List.filter (\( _, c ) -> not c.tailFunc) admitted) table
-
-    else
-        table
-
-
 {-| Tells whether a spine fits, given which of its calls do.
 -}
 spineFits : (LeafCall -> Bool) -> Spine -> Bool
@@ -345,11 +279,11 @@ spineFits callFits spine =
 
 
 {-| Tells whether a call is a saturated call of the constructor `key.ctor` whose fields
-have the slot types `key.slotTypes`.
+have the slot types `key.slotTypes`. `callee` is the constructor called, if it is one.
 -}
-ctorLeafFits : Kv Int Mono.CtorShape -> Key -> LeafCall -> Bool
-ctorLeafFits ctorBySpec key call =
-    case ( key.ctor, Kv.get call.callee ctorBySpec ) of
+ctorLeafFits : Key -> LeafCall -> Maybe Mono.CtorShape -> Bool
+ctorLeafFits key call callee =
+    case ( key.ctor, callee ) of
         ( Just ctorName, Just shape ) ->
             (shape.name == ctorName)
                 && (call.args == List.length shape.fieldTypes)
@@ -357,70 +291,3 @@ ctorLeafFits ctorBySpec key call =
 
         _ ->
             False
-
-
-{-| Returns the greatest fixpoint of the `sretFresh` rule, starting from `table`, by a
-worklist with no pass limit. `definitions` are the members that are not tail-recursive.
-
-Each of them is checked once; one with a leaf that is neither a fitting constructor call
-nor a call to a member of the current table with the same result is dropped, and the
-members that call it at a leaf are checked again. Whether a member passes is monotone in
-the table (a smaller table admits no more), so the greatest fixpoint is unique, the order
-of the checks does not matter, and each drop removes a member, so it ends. At the fixpoint
-a surviving definition's leaves are literals, constructor calls or calls to surviving
-members, which is the consistency code generation needs. Tail-recursive functions are not
-checked again, because their leaves do not depend on the table.
-
-A least fixpoint cannot admit a group of functions whose result leaves are
-calls to each other, as in a recursive descent where each case calls the next:
-each waits for another to be admitted first. Starting from every candidate and
-removing failures admits them. It also admits a cycle that has no literal
-anywhere in it, but such functions agree with each other, so the table
-is still consistent.
-
--}
-greatest : Kv Int Mono.CtorShape -> List ( Int, Candidate ) -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
-greatest ctorBySpec definitions table =
-    let
-        spines : Dict Int Spine
-        spines =
-            List.foldl (\( specId, c ) acc -> Dict.insert specId c.spine acc) Dict.empty definitions
-
-        -- For each member, the members whose result spine calls it at a leaf.
-        callersOf : Dict Int (List Int)
-        callersOf =
-            List.foldl
-                (\( specId, c ) acc ->
-                    case c.spine of
-                        Fit calls ->
-                            List.foldl (\call a -> Dict.update call.callee (\v -> Just (specId :: Maybe.withDefault [] v)) a) acc calls
-
-                        Unfit ->
-                            acc
-                )
-                Dict.empty
-                definitions
-
-        fits : Key -> Kv Int Ctx.SretInfo -> LeafCall -> Bool
-        fits key members call =
-            ctorLeafFits ctorBySpec key call || Maybe.map keyOf (Kv.get call.callee members) == Just key
-
-        go : List Int -> Kv Int Ctx.SretInfo -> Kv Int Ctx.SretInfo
-        go work members =
-            case work of
-                [] ->
-                    members
-
-                specId :: rest ->
-                    case ( Kv.get specId members, Dict.get specId spines ) of
-                        ( Just info, Just spine ) ->
-                            if spineFits (fits (keyOf info) members) spine then
-                                go rest members
-
-                            else
-                                go (Maybe.withDefault [] (Dict.get specId callersOf) ++ rest) (Kv.remove specId members)
-
-                        _ ->
-                            go rest members
-    in
-    go (List.map Tuple.first definitions) table

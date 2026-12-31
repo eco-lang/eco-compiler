@@ -1,8 +1,9 @@
 module Compiler.MonoOpt.InlineSimplify exposing
-    ( Metrics, emptyMetrics, optimize, aloneCounts, isCopyable, copyableBodies, countClosures, unmatchedBareNames
+    ( RewriteCtx, startCtx, optimizeNode
+    , Summary, Arity(..), InlineBody, LoopifyInfo, summaryOf, arityOf
+    , Metrics, emptyMetrics
     , InlineNameSet, resolveInlineNames, isWhitelisted
-    , functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
-    , View, viewsOf
+    , isCopyable, getInlinableBody, loopifyInfoOf, raiseOne, raisedExceedsStageArity, lambdaUid
     )
 
 {-| Removes higher-order plumbing from a monomorphized program, so that less of
@@ -26,7 +27,7 @@ residual closure is a new function, not a copy of a source lambda, so its
 belongs to no lambda set; building one is a _reshape_. With `preserveSets` on,
 partial beta reductions and partial inlines are declined.
 
-`optimize` takes each specialization with a body in turn and rewrites it in
+`optimizeNode` takes the node of one specialization and rewrites its body in
 rounds, until a round changes nothing or the configured number of rounds has
 run. A round is `rewriteExpr` followed by `simplifyLets`. `rewriteExpr` makes
 these rewrites:
@@ -51,14 +52,14 @@ out (closures, pure values or, with `kernelFactsDce`, calls of droppable
 kernels). It does not drop a local tail function for being unused.
 
 Which candidates, arities and loopifiable specializations exist is computed
-once, after the arity-raising pre-pass (when on) and before the rounds start.
+once (`startCtx`), after the arity-raising pre-pass (when on) and before the rounds start.
 So the body copied into a caller is the callee's body before any round of
 rewriting.
 
 Two rules run through the whole module. First, a body copied into a caller has
 its closures given fresh lambda ids. Its `let` names, its destructuring names
 and the parameters that get an argument are replaced by fresh
-`mono_inline_<n>` names, except in the copy of a callee with no parameters
+`mono_inline$<n>` names, except in the copy of a callee with no parameters
 called with arguments. The parameters of closures and local tail functions
 inside the body keep their names. Second, rewriting, freshening names and
 dropping dead definitions each take a chain of `let`s as a whole, because the
@@ -69,36 +70,35 @@ curried specializations: ones whose body is a closure literal, or a call that
 returns a function and whose callee is not a local variable. The settings are
 fields of `Compiler.Config.InlineConfig`.
 
-The module also exposes censuses, which count or list things in a graph and
-leave it unchanged: `countClosures`, `residualTaxonomy`, `functionResultCensus`,
-`reshapeCensus` and `reshapeReturnedUids`. `copyableBodies` gives a table of
-inlinable bodies.
+**What it reads of other specializations.** This module never sees the program. All it can ask about
+another specialization goes through the tables of `RewriteCtx` (`Compiler.IR.Mono.Reads`), and what it
+asked for and was not loaded comes back with the node. A question is asked where the context is
+returned on every path, so that no note of it is lost. `Compiler.MonoOpt.InlineRun` makes the tables and
+runs this over the whole program; `Compiler.MonoOpt.InlineCensus` has the censuses for the report.
 
-@docs Metrics, emptyMetrics, optimize, aloneCounts, isCopyable, copyableBodies, countClosures, unmatchedBareNames
+@docs RewriteCtx, startCtx, optimizeNode
+@docs Summary, Arity, InlineBody, LoopifyInfo, summaryOf, arityOf
+@docs Metrics, emptyMetrics
 @docs InlineNameSet, resolveInlineNames, isWhitelisted
-@docs functionResultCensus, reshapeCensus, reshapeReturnedUids, residualTaxonomy
-@docs View, viewsOf
+@docs isCopyable, getInlinableBody, loopifyInfoOf, raiseOne, raisedExceedsStageArity, lambdaUid
 
 -}
 
-import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A exposing (Region)
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
-import Compiler.IR.Mono as Mono exposing (MonoExpr(..), MonoGraph(..), MonoNode(..), SpecId)
+import Compiler.IR.Mono as Mono exposing (MonoExpr(..), MonoNode(..), SpecId)
 import Compiler.IR.Mono.Closure as Closure
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.HeapLimits as HeapLimits
-import Data.BitSet as BitSet exposing (BitSet)
-import Data.Graph as Graph
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash
-import Kv exposing (Kv)
 import Set
 
 
@@ -108,7 +108,7 @@ import Set
 -- ============================================================================
 
 
-{-| What `optimize` did, counted over the whole graph.
+{-| What `Compiler.MonoOpt.InlineRun.optimize` did, counted over the whole graph.
 
 `inlineCount` counts the calls inlined, loopified calls not included, and
 `inlinedByCallee` splits that count by callee, keyed by its qualified name
@@ -188,529 +188,6 @@ isCopyable node =
             False
 
 
-{-| Returns the parameters and body, as they are in the graph, of each specialization that
-is copyable and not recursive, by `SpecId`. `copyable` says for each node whether it is
-copyable (`isCopyable`), and decides with the graph's `callEdges` alone which
-specializations these are.
-
-A specialization is recursive when it lies on a cycle of `callEdges`, a self-edge
-included. When `callEdges` is empty, as `optimize` leaves it, none is.
-
--}
-copyableBodies : Array (Maybe Bool) -> MonoGraph -> Dict SpecId ( List ( Name, Mono.MonoType ), MonoExpr )
-copyableBodies copyable (MonoGraph { nodes, callEdges }) =
-    let
-        isRecursive : BitSet
-        isRecursive =
-            (buildCallGraph copyable callEdges).isRecursive
-
-        chosen : List SpecId
-        chosen =
-            Array.foldl
-                (\maybeCopyable ( specId, acc ) ->
-                    if maybeCopyable == Just True && not (BitSet.member specId isRecursive) then
-                        ( specId + 1, specId :: acc )
-
-                    else
-                        ( specId + 1, acc )
-                )
-                ( 0, [] )
-                copyable
-                |> Tuple.second
-    in
-    List.foldl
-        (\specId acc ->
-            case Array.get specId nodes |> Maybe.andThen identity |> Maybe.andThen getInlinableBody of
-                Just ( params, body, _ ) ->
-                    Dict.insert specId ( params, body ) acc
-
-                Nothing ->
-                    acc
-        )
-        Dict.empty
-        chosen
-
-
-{-| Returns the number of closure expressions in the bodies of the graph's
-`MonoDefine`, `MonoTailFunc` and port nodes, closures nested in other closures
-included. A closure that is a `MonoDefine`'s whole body is the function itself
-and is not counted, and neither are the expressions it captures.
--}
-countClosures : MonoGraph -> Int
-countClosures (MonoGraph { nodes }) =
-    let
-        countInExpr : MonoExpr -> Int
-        countInExpr e =
-            Traverse.foldExpr
-                (\sub acc ->
-                    case sub of
-                        MonoClosure _ _ _ ->
-                            acc + 1
-
-                        _ ->
-                            acc
-                )
-                0
-                e
-
-        countInNode : MonoNode -> Int
-        countInNode node =
-            case node of
-                MonoDefine (MonoClosure _ body _) _ ->
-                    countInExpr body
-
-                MonoDefine expr _ ->
-                    countInExpr expr
-
-                MonoTailFunc _ expr _ ->
-                    countInExpr expr
-
-                MonoPortIncoming expr _ ->
-                    countInExpr expr
-
-                MonoPortOutgoing expr _ ->
-                    countInExpr expr
-
-                _ ->
-                    0
-    in
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just node ->
-                    acc + countInNode node
-
-                Nothing ->
-                    acc
-        )
-        0
-        nodes
-
-
-{-| Returns the closure expressions left in the graph, counted by where each is
-used, largest count first.
-
-The closures counted are those `countClosures` counts, except closures under a
-record access. Each is put in a bucket by its position:
-
-  - an argument of a call to a specialization: `arg-to-loopifiable` when the
-    callee is a tail function that `inlineConfig` would let loopification copy,
-    `arg-to-tailfunc` for any other tail function, `arg-to-ctor` for a
-    constructor, `arg-to-global` for a `MonoDefine`, and `arg-to-other-spec`
-    otherwise;
-  - `arg-to-kernel` for an argument of a kernel, and `arg-to-local` for an
-    argument of any other callee;
-  - `stored-data` for an element of a list or tuple, or a field of a record or
-    a record update;
-  - `let-bound` for the bound expression of a `let` definition;
-  - `captured` for a value another closure captures;
-  - `callee` for the callee of a call;
-  - `tailcall-arg` for an argument of a tail call;
-  - `value` for the body of a node or of a closure, or the bound expression of
-    a local tail function;
-  - `other` for an `if` condition, or the record of a record update.
-
-The body of a `let` or a destructuring, and the branches of an `if` or a case,
-are counted in the bucket of the expression they belong to. The inside of a
-record access is not walked.
-
--}
-residualTaxonomy : Config.InlineConfig -> MonoGraph -> List ( String, Int )
-residualTaxonomy inlineConfig (MonoGraph { nodes }) =
-    let
-        loopifiable : Array Bool
-        loopifiable =
-            Array.indexedMap (\specId node -> Maybe.andThen (loopifyInfoOf inlineConfig specId) node |> Maybe.map (\_ -> True) |> Maybe.withDefault False) nodes
-
-        specKind : Int -> String
-        specKind specId =
-            case Array.get specId nodes of
-                Just (Just (MonoTailFunc _ _ _)) ->
-                    if Array.get specId loopifiable == Just True then
-                        "arg-to-loopifiable"
-
-                    else
-                        "arg-to-tailfunc"
-
-                Just (Just (MonoCtor _ _ _)) ->
-                    "arg-to-ctor"
-
-                Just (Just (MonoDefine _ _)) ->
-                    "arg-to-global"
-
-                _ ->
-                    "arg-to-other-spec"
-
-        bump bucket acc =
-            Dict.insert bucket (1 + Maybe.withDefault 0 (Dict.get bucket acc)) acc
-
-        -- `here` is the bucket a closure at this position is counted in.
-        taxExpr : String -> MonoExpr -> Dict String Int -> Dict String Int
-        taxExpr here expr acc =
-            case expr of
-                MonoClosure info body _ ->
-                    let
-                        acc1 =
-                            bump here acc
-
-                        acc2 =
-                            List.foldl (\( _, ce, _ ) a -> taxExpr "captured" ce a) acc1 info.captures
-                    in
-                    taxExpr "value" body acc2
-
-                MonoCall _ func args _ _ ->
-                    let
-                        argBucket =
-                            case func of
-                                MonoVarGlobal _ specId _ ->
-                                    specKind specId
-
-                                MonoVarKernel _ _ _ _ _ ->
-                                    "arg-to-kernel"
-
-                                _ ->
-                                    "arg-to-local"
-
-                        acc1 =
-                            taxExpr "callee" func acc
-                    in
-                    List.foldl (taxExpr argBucket) acc1 args
-
-                MonoLet def body _ ->
-                    let
-                        acc1 =
-                            case def of
-                                Mono.MonoDef _ bound ->
-                                    taxExpr "let-bound" bound acc
-
-                                Mono.MonoTailDef _ _ bound ->
-                                    taxExpr "value" bound acc
-                    in
-                    taxExpr here body acc1
-
-                MonoIf branches final _ ->
-                    let
-                        acc1 =
-                            List.foldl (\( c, t ) a -> taxExpr "other" c (taxExpr here t a)) acc branches
-                    in
-                    taxExpr here final acc1
-
-                MonoCase _ _ decider branches _ ->
-                    let
-                        acc1 =
-                            taxDecider here decider acc
-                    in
-                    List.foldl (\( _, e ) a -> taxExpr here e a) acc1 branches
-
-                MonoDestruct _ inner _ ->
-                    taxExpr here inner acc
-
-                MonoList _ items _ ->
-                    List.foldl (taxExpr "stored-data") acc items
-
-                MonoRecordCreate fields _ ->
-                    List.foldl (\( _, e ) a -> taxExpr "stored-data" e a) acc fields
-
-                MonoRecordUpdate inner updates _ ->
-                    List.foldl (\( _, e ) a -> taxExpr "stored-data" e a) (taxExpr "other" inner acc) updates
-
-                MonoTupleCreate _ items _ ->
-                    List.foldl (taxExpr "stored-data") acc (Mono.tupleToList items)
-
-                MonoTailCall _ entries _ ->
-                    List.foldl (\( _, e ) a -> taxExpr "tailcall-arg" e a) acc entries
-
-                _ ->
-                    acc
-
-        taxDecider here decider acc =
-            case decider of
-                Mono.Leaf (Mono.Inline e) ->
-                    taxExpr here e acc
-
-                Mono.Leaf (Mono.Jump _) ->
-                    acc
-
-                Mono.Chain _ success failure ->
-                    taxDecider here failure (taxDecider here success acc)
-
-                Mono.FanOut _ tests fallback ->
-                    taxDecider here fallback (List.foldl (\( _, d ) a -> taxDecider here d a) acc (NE.toList tests))
-
-        taxNode node acc =
-            case node of
-                MonoDefine (MonoClosure _ body _) _ ->
-                    taxExpr "value" body acc
-
-                MonoDefine expr _ ->
-                    taxExpr "value" expr acc
-
-                MonoTailFunc _ expr _ ->
-                    taxExpr "value" expr acc
-
-                MonoPortIncoming expr _ ->
-                    taxExpr "value" expr acc
-
-                MonoPortOutgoing expr _ ->
-                    taxExpr "value" expr acc
-
-                _ ->
-                    acc
-    in
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just node ->
-                    taxNode node acc
-
-                Nothing ->
-                    acc
-        )
-        Dict.empty
-        nodes
-        |> Dict.toList
-        |> List.sortBy (\( _, n ) -> negate n)
-
-
-{-| Returns, for each function-result specialization of `nodes`, how its
-calls are used, as the bucket counts `functionResultCensus` describes. Every
-function-result specialization has an entry, an empty one when it has no
-counted calls.
--}
-fnResultSiteCensus : Array (Maybe MonoNode) -> Dict Int (Dict String Int)
-fnResultSiteCensus nodes =
-    let
-        fnResultSpecs : Dict Int Int
-        fnResultSpecs =
-            Array.foldl
-                (\maybeNode ( acc, specId ) ->
-                    case maybeNode of
-                        Just (MonoDefine (MonoClosure info body _) _) ->
-                            case Mono.typeOf body of
-                                Mono.MFunction _ _ _ ->
-                                    ( Dict.insert specId (List.length info.params) acc, specId + 1 )
-
-                                _ ->
-                                    ( acc, specId + 1 )
-
-                        _ ->
-                            ( acc, specId + 1 )
-                )
-                ( Dict.empty, 0 )
-                nodes
-                |> Tuple.first
-
-        -- Every function-result spec gets an entry, possibly empty, so that the
-        -- report can count them.
-        emptyCensus : Dict Int (Dict String Int)
-        emptyCensus =
-            Dict.map (\_ _ -> Dict.empty) fnResultSpecs
-
-        bump specId bucket acc =
-            Dict.update specId
-                (Maybe.map
-                    (\d -> Dict.insert bucket (1 + Maybe.withDefault 0 (Dict.get bucket d)) d)
-                )
-                acc
-
-        siteBucket here =
-            case here of
-                "callee" ->
-                    "fnres-applied"
-
-                "let-bound" ->
-                    "fnres-let-bound"
-
-                "arg" ->
-                    "fnres-arg"
-
-                "stored" ->
-                    "fnres-stored"
-
-                "value" ->
-                    "fnres-returned"
-
-                _ ->
-                    "fnres-other"
-
-        cenExpr : String -> MonoExpr -> Dict Int (Dict String Int) -> Dict Int (Dict String Int)
-        cenExpr here expr acc =
-            case expr of
-                MonoCall _ func args _ _ ->
-                    let
-                        acc1 =
-                            case func of
-                                MonoVarGlobal _ specId _ ->
-                                    case Dict.get specId fnResultSpecs of
-                                        Just nParams ->
-                                            if List.length args == nParams then
-                                                bump specId (siteBucket here) acc
-
-                                            else
-                                                acc
-
-                                        Nothing ->
-                                            acc
-
-                                _ ->
-                                    acc
-
-                        acc2 =
-                            cenExpr "callee" func acc1
-                    in
-                    List.foldl (cenExpr "arg") acc2 args
-
-                MonoClosure _ body _ ->
-                    cenExpr "value" body acc
-
-                MonoLet def body _ ->
-                    let
-                        acc1 =
-                            case def of
-                                Mono.MonoDef _ bound ->
-                                    cenExpr "let-bound" bound acc
-
-                                Mono.MonoTailDef _ _ bound ->
-                                    cenExpr "value" bound acc
-                    in
-                    cenExpr here body acc1
-
-                MonoIf branches final _ ->
-                    let
-                        acc1 =
-                            List.foldl (\( c, t ) a -> cenExpr "other" c (cenExpr here t a)) acc branches
-                    in
-                    cenExpr here final acc1
-
-                MonoCase _ _ decider branches _ ->
-                    let
-                        acc1 =
-                            cenDecider here decider acc
-                    in
-                    List.foldl (\( _, e ) a -> cenExpr here e a) acc1 branches
-
-                MonoDestruct _ inner _ ->
-                    cenExpr here inner acc
-
-                MonoList _ items _ ->
-                    List.foldl (cenExpr "stored") acc items
-
-                MonoRecordCreate fields _ ->
-                    List.foldl (\( _, e ) a -> cenExpr "stored" e a) acc fields
-
-                MonoRecordUpdate inner updates _ ->
-                    List.foldl (\( _, e ) a -> cenExpr "stored" e a) (cenExpr "other" inner acc) updates
-
-                MonoTupleCreate _ items _ ->
-                    List.foldl (cenExpr "stored") acc (Mono.tupleToList items)
-
-                MonoTailCall _ entries _ ->
-                    List.foldl (\( _, e ) a -> cenExpr "arg" e a) acc entries
-
-                _ ->
-                    acc
-
-        cenDecider here decider acc =
-            case decider of
-                Mono.Leaf (Mono.Inline e) ->
-                    cenExpr here e acc
-
-                Mono.Leaf (Mono.Jump _) ->
-                    acc
-
-                Mono.Chain _ success failure ->
-                    cenDecider here failure (cenDecider here success acc)
-
-                Mono.FanOut _ tests fallback ->
-                    cenDecider here fallback (List.foldl (\( _, d ) a -> cenDecider here d a) acc (NE.toList tests))
-
-        cenNode node acc =
-            case node of
-                MonoDefine (MonoClosure _ body _) _ ->
-                    cenExpr "value" body acc
-
-                MonoDefine expr _ ->
-                    cenExpr "value" expr acc
-
-                MonoTailFunc _ expr _ ->
-                    cenExpr "value" expr acc
-
-                _ ->
-                    acc
-    in
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just node ->
-                    cenNode node acc
-
-                Nothing ->
-                    acc
-        )
-        emptyCensus
-        nodes
-
-
-{-| Returns how the results of calls to function-result specializations are
-used, counted over the whole graph, largest count first.
-
-A _function-result specialization_ is a `MonoDefine` closure whose body has a
-function type, `f : a -> (s -> r)`. A call to one counts when it passes exactly
-as many arguments as the closure has parameters. Its result is counted in
-`fnres-applied` when the call is itself called, `fnres-let-bound` when it is
-bound by a `let`, `fnres-arg` when it is an argument of a call or tail call,
-`fnres-stored` when it is an element of a list, tuple or record, or a field of
-a record update, and `fnres-returned` when it is the body of a node, a closure
-or a local tail function. A call in tail position of such an expression, under
-a `let`, a destructuring, an `if` or a case, counts as that expression would.
-Any other call counts in `fnres-other`. `fnres-specs` is the number of
-function-result specializations.
-
-Only the bodies of `MonoDefine` and `MonoTailFunc` nodes are walked, and not
-the inside of a record access, nor the expressions a closure captures.
-
--}
-functionResultCensus : MonoGraph -> List ( String, Int )
-functionResultCensus (MonoGraph { nodes }) =
-    let
-        perSpec =
-            fnResultSiteCensus nodes
-    in
-    Dict.foldl
-        (\_ buckets acc ->
-            Dict.foldl
-                (\bucket n a -> Dict.insert bucket (n + Maybe.withDefault 0 (Dict.get bucket a)) a)
-                acc
-                buckets
-        )
-        (Dict.singleton "fnres-specs" (Dict.size perSpec))
-        perSpec
-        |> Dict.toList
-        |> List.sortBy (\( _, n ) -> negate n)
-
-
-{-| Returns whether specialization `specId` has enough applied calls in
-`census` to be raised: at least one `fnres-applied` call, and `fnres-applied`
-at least `minPercent` percent of its counted calls. A specialization with no
-entry in `census` is refused.
--}
-raiseAllowedBySites : Int -> Dict Int (Dict String Int) -> Int -> Bool
-raiseAllowedBySites minPercent census specId =
-    case Dict.get specId census of
-        Nothing ->
-            False
-
-        Just buckets ->
-            let
-                applied =
-                    Maybe.withDefault 0 (Dict.get "fnres-applied" buckets)
-
-                total =
-                    Dict.foldl (\_ n s -> s + n) 0 buckets
-            in
-            applied > 0 && applied * 100 >= total * minPercent
-
-
 {-| Returns how many arguments a node takes in one call.
 
 A closure `MonoDefine` or a `MonoTailFunc` takes its parameter count. A
@@ -747,81 +224,31 @@ arityOf node =
 
 
 {-| Returns the number of arguments that `arity` stands for, following a chain of at
-most `fuel` aliases. Running out of fuel gives `Nothing`.
+most `fuel` aliases. `Absent` means that it is not known, which running out of fuel gives too.
 -}
-arityFrom : Array (Maybe Summary) -> Int -> Arity -> Maybe Int
+arityFrom : Reads.SpecTable Summary -> Int -> Arity -> Reads.Read Int
 arityFrom summaries fuel arity =
     case arity of
         Takes n ->
-            Just n
+            Reads.Known n
 
         AliasOf target ->
             if fuel <= 0 then
-                Nothing
+                Reads.Absent
 
             else
-                case Array.get target summaries of
-                    Just (Just summary) ->
+                case Reads.ofSpec target summaries of
+                    Reads.Known summary ->
                         arityFrom summaries (fuel - 1) summary.arity
 
-                    _ ->
-                        Nothing
+                    Reads.Absent ->
+                        Reads.Absent
+
+                    Reads.NotLoaded miss ->
+                        Reads.NotLoaded miss
 
         UnknownArity ->
-            Nothing
-
-
-{-| Returns `nodes` with the specializations that are raised replaced by their
-raised forms (`raiseOne`), and the counts of specializations raised and of
-those refused.
-
-A specialization with a raisable shape is refused, and left as it is, when
-`allowSpec` refuses it or when its raised closure would have more parameters
-plus captures than `HeapLimits.maxStageArity` allows. The order of `nodes`, and
-so every `SpecId`, is unchanged.
-
--}
-raiseStagedSpecs : (Int -> Bool) -> (Int -> String) -> Array (Maybe MonoNode) -> ( Array (Maybe MonoNode), ( Int, Int ) )
-raiseStagedSpecs allowSpec specTag nodes =
-    Array.foldl
-        (\maybeNode ( acc, specId, ( nRaised, nSkipped ) ) ->
-            case maybeNode of
-                Just (MonoDefine (MonoClosure info body cty) defTy) ->
-                    case raiseOne (specTag specId) info body cty defTy of
-                        Just raised ->
-                            if allowSpec specId && not (raisedExceedsStageArity raised) then
-                                ( Array.push (Just raised) acc, specId + 1, ( nRaised + 1, nSkipped ) )
-
-                            else
-                                ( Array.push maybeNode acc, specId + 1, ( nRaised, nSkipped + 1 ) )
-
-                        Nothing ->
-                            ( Array.push maybeNode acc, specId + 1, ( nRaised, nSkipped ) )
-
-                _ ->
-                    ( Array.push maybeNode acc, specId + 1, ( nRaised, nSkipped ) )
-        )
-        ( Array.empty, 0, ( 0, 0 ) )
-        nodes
-        |> (\( acc, _, counters ) -> ( acc, counters ))
-
-
-{-| Returns the tag of specialization `specId` in the names of the parameters
-arity raising adds (`raiseOne`): what follows the last `_$_` of its symbol
-(`StableNames.symbolOf`), or the whole symbol, sanitized, when it has none.
--}
-raiseTag : Mono.SpecializationRegistry -> Int -> String
-raiseTag registry specId =
-    let
-        sym =
-            StableNames.symbolOf registry specId
-    in
-    case List.reverse (String.split "_$_" sym) of
-        last :: _ :: _ ->
-            last
-
-        _ ->
-            StableNames.sanitizeName sym
+            Reads.Absent
 
 
 {-| Returns whether a raised node's closure has more parameters plus captures
@@ -946,395 +373,6 @@ flattenArrowOnce ty =
 
         _ ->
             Nothing
-
-
-{-| Returns `graph` with the body of every specialization rewritten under
-`inlineConfig`, and the counts of what was done.
-
-Each `MonoDefine`, `MonoTailFunc` and port node is rewritten on its own, in
-rounds of rewriting and `let` simplification, until a round leaves its body
-unchanged (`==`) or `postMonoFixpointIterations` rounds have run. Other nodes
-are kept as they are.
-
-With `arityRaise` on, some staged specializations are raised first
-(`raiseStagedSpecs`), and then the lambda-set annotations of the types that
-`Traverse.mapNodeTypes` reaches in the nodes are widened to ⊤
-(`Mono.widenSets`), because raising removes closures that annotations elsewhere
-can still name.
-
-The result's `callEdges`, `specHasEffects`, `specValueUsed`, `listCallbacks` and
-`lambdaFacts` are empty. Its `nextLambdaIndex` is past every lambda id given to a
-copied closure. Every other field of the graph is passed through.
-
--}
-optimize : Config.InlineConfig -> MonoGraph -> ( MonoGraph, Metrics )
-optimize inlineConfig graph =
-    let
-        (MonoGraph { nodes, main, registry, ctorShapes, nextLambdaIndex, callEdges, ports, flagsDecoder, flagsType, lssMemberOrigins, lssMemberKinds, lssBlockedMembers, lssMemberHashes, nameCensus, repr }) =
-            graph
-
-        ( raisedNodes, raiseCounters ) =
-            if inlineConfig.arityRaise then
-                let
-                    allowSpec =
-                        if inlineConfig.raiseAppliedShareMin <= 0 then
-                            \_ -> True
-
-                        else
-                            raiseAllowedBySites inlineConfig.raiseAppliedShareMin
-                                (fnResultSiteCensus nodes)
-                in
-                raiseStagedSpecs allowSpec (raiseTag registry) nodes
-
-            else
-                ( nodes, ( 0, 0 ) )
-
-        rNodes =
-            if inlineConfig.arityRaise then
-                -- Raising removes inner closures that annotations on other
-                -- types can still name as lambda-set members.
-                Array.map
-                    (Maybe.map (Traverse.mapNodeTypes Mono.widenSets))
-                    raisedNodes
-
-            else
-                raisedNodes
-
-        callGraph =
-            buildCallGraph rNodes callEdges
-
-        ctx =
-            initRewriteCtx inlineConfig (rootPackageOf registry main) (Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) rNodes) registry callGraph nextLambdaIndex
-
-        -- A list, so that the part of the input already folded over can be
-        -- freed while the output is built.
-        nodesList =
-            Array.toList rNodes
-    in
-    -- A separate function, so that the input array is out of scope while the
-    -- nodes are rewritten.
-    optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers ( lssMemberHashes, nameCensus ) repr
-        |> Tuple.mapSecond
-            (\m ->
-                { m
-                    | arityRaised = Tuple.first raiseCounters
-                    , arityRaiseSkipped = Tuple.second raiseCounters
-                }
-            )
-
-
-{-| What the rewrite of another specialization can read of one: its body if it is `copied`,
-and what `rest` writes, which holds all else.
--}
-type alias View =
-    { copied : Bool
-    , rest : String
-    }
-
-
-{-| Returns the views of the specializations of a graph, by `SpecId`, as `optimize` with
-`inlineConfig` and `arityRaise` off would see them.
--}
-viewsOf : Config.InlineConfig -> MonoGraph -> Array (Maybe View)
-viewsOf inlineConfig (MonoGraph g) =
-    let
-        ctx : RewriteCtx
-        ctx =
-            initRewriteCtx inlineConfig
-                (rootPackageOf g.registry g.main)
-                (Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) g.nodes)
-                g.registry
-                (buildCallGraph g.nodes g.callEdges)
-                g.nextLambdaIndex
-
-        viewOf : SpecId -> MonoNode -> View
-        viewOf specId node =
-            let
-                candidate : Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
-                candidate =
-                    Array.get specId ctx.inlineCandidates |> Maybe.andThen identity
-
-                loopifiable : Bool
-                loopifiable =
-                    Kv.get specId ctx.loopifiables /= Nothing
-            in
-            { copied = candidate /= Nothing || loopifiable
-            , rest =
-                String.join " "
-                    [ case candidate of
-                        Just ( _, _, ( True, _ ) ) ->
-                            "exact"
-
-                        Just _ ->
-                            "any"
-
-                        Nothing ->
-                            "none"
-                    , if loopifiable then
-                        "loop"
-
-                      else
-                        "-"
-                    , Array.get specId ctx.specArities |> Maybe.andThen identity |> Maybe.map String.fromInt |> Maybe.withDefault "-"
-                    , case node of
-                        MonoCtor _ shape _ ->
-                            shape.name ++ " " ++ String.fromInt (List.length shape.fieldTypes)
-
-                        MonoEnum _ name _ _ ->
-                            name
-
-                        _ ->
-                            "-"
-                    ]
-            }
-    in
-    Array.indexedMap (\specId -> Maybe.map (viewOf specId)) g.nodes
-
-
-{-| Checks what the rewrite of a specialization depends on. `before` is a graph,
-`after` what `optimize` made of it, and `metrics` its metrics, made with `report` on.
-
-Besides the specialization's own node it should be the bodies copied into it
-(`Metrics.copies`), and the summaries, without their bodies unless those are bare
-kernel references, of the specializations that it or a copied body references, or that those are aliases of. So each
-specialization is rewritten again in a context that has no more than that for a
-sixty-fourth of the program, itself included, and with its fresh lambda ids
-numbered anew. The result must be the node in `after`, but for the lambda ids.
-
-`lcTableInlined` counts the specializations compared, and `lcTableInlinedBad` those
-that differ. With `arityRaise` on nothing is checked, since that changes the
-nodes first.
-
--}
-aloneCounts : Config.InlineConfig -> MonoGraph -> MonoGraph -> Metrics -> List ( String, Int )
-aloneCounts inlineConfig (MonoGraph before) (MonoGraph after) metrics =
-    if inlineConfig.arityRaise then
-        []
-
-    else
-        let
-            groups : Int
-            groups =
-                64
-
-            summaries : Array (Maybe Summary)
-            summaries =
-                Array.indexedMap (\specId -> Maybe.map (summaryOf inlineConfig specId)) before.nodes
-
-            callGraph : CallGraph
-            callGraph =
-                buildCallGraph before.nodes before.callEdges
-
-            copied : Dict SpecId (List SpecId)
-            copied =
-                Dict.foldl (\( into, from ) () acc -> Dict.insert into (from :: Maybe.withDefault [] (Dict.get into acc)) acc) Dict.empty metrics.copies
-
-            referencesOf : SpecId -> List SpecId
-            referencesOf specId =
-                Array.get specId before.nodes |> Maybe.andThen identity |> Maybe.map Traverse.specEdgesOfNode |> Maybe.withDefault []
-
-            withAliased : Int -> SpecId -> BitSet -> BitSet
-            withAliased fuel specId acc =
-                case ( fuel > 0, Array.get specId summaries |> Maybe.andThen identity |> Maybe.map .arity ) of
-                    ( True, Just (AliasOf target) ) ->
-                        withAliased (fuel - 1) target (BitSet.insertGrowing specId acc)
-
-                    _ ->
-                        BitSet.insertGrowing specId acc
-
-            members : Int -> List ( SpecId, MonoNode )
-            members group =
-                Array.foldl
-                    (\maybeNode ( acc, specId ) ->
-                        case ( modBy groups specId == group, maybeNode ) of
-                            ( True, Just node ) ->
-                                ( ( specId, node ) :: acc, specId + 1 )
-
-                            _ ->
-                                ( acc, specId + 1 )
-                    )
-                    ( [], 0 )
-                    before.nodes
-                    |> Tuple.first
-
-            -- A body that is a bare kernel reference decides whether a call is inlined.
-            kernelOnly : MonoExpr -> MonoExpr
-            kernelOnly body =
-                case body of
-                    MonoVarKernel _ _ _ _ _ ->
-                        body
-
-                    _ ->
-                        MonoUnit
-
-            withoutBody : Summary -> Summary
-            withoutBody summary =
-                { summary
-                    | inline = Maybe.map (\found -> { found | body = kernelOnly found.body }) summary.inline
-                    , loopify = Maybe.map (\info -> { info | body = MonoUnit }) summary.loopify
-                }
-
-            differing : Int -> ( Int, Int ) -> ( Int, Int )
-            differing group counts =
-                let
-                    here : List ( SpecId, MonoNode )
-                    here =
-                        members group
-
-                    copies : List SpecId
-                    copies =
-                        List.concatMap (\( specId, _ ) -> Dict.get specId copied |> Maybe.withDefault []) here
-
-                    withBody : BitSet
-                    withBody =
-                        List.foldl BitSet.insertGrowing BitSet.empty copies
-
-                    named : BitSet
-                    named =
-                        List.foldl (\specId acc -> List.foldl (withAliased 5) acc (referencesOf specId))
-                            BitSet.empty
-                            (copies ++ List.map Tuple.first here)
-
-                    shown : SpecId -> Maybe Summary -> Maybe Summary
-                    shown specId summary =
-                        if BitSet.member specId withBody then
-                            summary
-
-                        else if BitSet.member specId named then
-                            Maybe.map withoutBody summary
-
-                        else
-                            Nothing
-
-                    ctx : RewriteCtx
-                    ctx =
-                        initRewriteCtx inlineConfig (rootPackageOf before.registry before.main) (Array.indexedMap shown summaries) before.registry callGraph before.nextLambdaIndex
-
-                    compareOne : ( SpecId, MonoNode ) -> ( Int, Int ) -> ( Int, Int )
-                    compareOne ( specId, node ) ( total, bad ) =
-                        let
-                            again : MonoNode
-                            again =
-                                Tuple.first (optimizeNode { ctx | currentSpec = specId } node)
-                        in
-                        if Just (withoutLambdaIds again) == (Array.get specId after.nodes |> Maybe.andThen identity |> Maybe.map withoutLambdaIds) then
-                            ( total + 1, bad )
-
-                        else
-                            ( total + 1, bad + 1 )
-                in
-                List.foldl compareOne counts here
-
-            ( checked, different ) =
-                List.foldl differing ( 0, 0 ) (List.range 0 (groups - 1))
-        in
-        [ ( "lcTableInlined", checked ), ( "lcTableInlinedBad", different ) ]
-
-
-{-| Returns `node` with every closure in it given the lambda id 0 of its module.
--}
-withoutLambdaIds : MonoNode -> MonoNode
-withoutLambdaIds node =
-    let
-        clear : MonoExpr -> MonoExpr
-        clear =
-            Traverse.mapExpr
-                (\expr ->
-                    case expr of
-                        MonoClosure info body tipe ->
-                            case info.lambdaId of
-                                Mono.AnonymousLambda home _ ->
-                                    Just (MonoClosure { info | lambdaId = Mono.AnonymousLambda home 0 } body tipe)
-
-                        _ ->
-                            Nothing
-                )
-    in
-    case node of
-        MonoDefine expr tipe ->
-            MonoDefine (clear expr) tipe
-
-        MonoTailFunc params expr tipe ->
-            MonoTailFunc params (clear expr) tipe
-
-        MonoPortIncoming expr tipe ->
-            MonoPortIncoming (clear expr) tipe
-
-        MonoPortOutgoing expr tipe ->
-            MonoPortOutgoing (clear expr) tipe
-
-        _ ->
-            node
-
-
-{-| Returns the graph built from `nodesList`, each node rewritten under `ctx`,
-and the passed-through fields, with the metrics of the context after the last
-node. Node order, and so every `SpecId`, is kept.
--}
-optimizeNodes :
-    List (Maybe MonoNode)
-    -> RewriteCtx
-    -> Mono.MainInfo
-    -> Mono.SpecializationRegistry
-    -> Mono.LayoutMap (List Mono.CtorShape)
-    -> List Mono.PortRegistration
-    -> Maybe Mono.SpecId
-    -> Maybe Mono.MonoType
-    -> Dict Int Mono.MemberOrigin
-    -> Dict Int String
-    -> Dict Int ()
-    -> ( Dict Int Int, Dict String Int )
-    -> Mono.ReprInfo
-    -> ( MonoGraph, Metrics )
-optimizeNodes nodesList ctx main registry ctorShapes ports flagsDecoder flagsType lssMemberOrigins lssMemberKinds lssBlockedMembers ( lssMemberHashes, nameCensus ) repr =
-    let
-        ( optimizedNodesList, finalCtx, _ ) =
-            List.foldl
-                (\maybeNode ( accList, accCtx, specId ) ->
-                    case maybeNode of
-                        Nothing ->
-                            ( Nothing :: accList, accCtx, specId + 1 )
-
-                        Just node ->
-                            let
-                                ( optimizedNode, newCtx ) =
-                                    optimizeNode { accCtx | currentSpec = specId } node
-                            in
-                            ( Just optimizedNode :: accList, newCtx, specId + 1 )
-                )
-                ( [], ctx, 0 )
-                nodesList
-
-        optimizedNodes =
-            Array.fromList (List.reverse optimizedNodesList)
-
-        metrics =
-            finalCtx.metrics
-    in
-    ( MonoGraph
-        { nodes = optimizedNodes
-        , main = main
-        , registry = registry
-        , ctorShapes = ctorShapes
-        , nextLambdaIndex = finalCtx.lambdaCounter
-        , callEdges = Array.empty
-        , specHasEffects = BitSet.empty
-        , specValueUsed = BitSet.empty
-        , ports = ports
-        , flagsDecoder = flagsDecoder
-        , flagsType = flagsType
-        , lssMemberOrigins = lssMemberOrigins
-        , lssMemberKinds = lssMemberKinds
-        , lssBlockedMembers = lssBlockedMembers
-        , lssMemberHashes = lssMemberHashes
-        , nameCensus = nameCensus
-        , listCallbacks = Dict.empty
-        , memberHomes = Dict.empty
-        , lambdaFacts = Mono.noLambdaFacts
-        , repr = repr
-        }
-    , metrics
-    )
 
 
 
@@ -1510,233 +548,10 @@ resolveInlineNames rootPackage entries =
         entries
 
 
-{-| Returns the package (`author/project`) of the program's `main`, the package a
-bare whitelist or blacklist name means: `author/project` for an application.
--}
-rootPackageOf : Mono.SpecializationRegistry -> Mono.MainInfo -> String
-rootPackageOf registry (Mono.StaticMain mainId) =
-    case Array.get mainId registry.reverseMapping |> Maybe.andThen identity of
-        Just ( Mono.Global (ModuleName.Canonical ( author, project ) _) _, _ ) ->
-            author ++ "/" ++ project
-
-        _ ->
-            "author/project"
-
-
-{-| Returns a warning for each bare `inline.whitelist` or `inline.blacklist` name
-in `inlineConfig` that names no specialization of the program's own package but
-names one of another package in the graph, suggesting the qualified form. A
-bare name means the program's own package only, so such an entry matches
-nothing in the graph.
--}
-unmatchedBareNames : Config.InlineConfig -> MonoGraph -> List String
-unmatchedBareNames inlineConfig (MonoGraph { main, registry }) =
-    let
-        root =
-            rootPackageOf registry main
-
-        -- every ( package, Module, name ) the graph has a specialization of
-        known =
-            Array.foldl
-                (\entry acc ->
-                    case entry of
-                        Just ( Mono.Global (ModuleName.Canonical ( author, project ) moduleName) name, _ ) ->
-                            Set.insert ( author ++ "/" ++ project, moduleName, name ) acc
-
-                        _ ->
-                            acc
-                )
-                Set.empty
-                registry.reverseMapping
-
-        otherPackages moduleName name =
-            Set.foldl
-                (\( pkg, m, n ) acc ->
-                    if m == moduleName && n == name && pkg /= root then
-                        pkg :: acc
-
-                    else
-                        acc
-                )
-                []
-                known
-    in
-    List.filterMap
-        (\entry ->
-            case Config.parseInlineName entry of
-                Just { package, moduleName, name } ->
-                    if package == Nothing && not (Set.member ( root, moduleName, name ) known) then
-                        case otherPackages moduleName name of
-                            pkg :: _ ->
-                                Just ("inline: \"" ++ entry ++ "\" names no definition of this program; did you mean \"" ++ pkg ++ ":" ++ entry ++ "\"?")
-
-                            [] ->
-                                Nothing
-
-                    else
-                        Nothing
-
-                Nothing ->
-                    Nothing
-        )
-        (inlineConfig.whitelist ++ inlineConfig.blacklist)
-
-
 
 -- ============================================================================
 -- ====== CALL GRAPH ======
 -- ============================================================================
-
-
-{-| The call edges between specializations, with which of them are recursive.
-
-A specialization is recursive when it lies on a cycle of the edges, a self-edge
-included. `isRecursive` is the set of the recursive ones; a `SpecId` beyond its
-capacity is not recursive.
-
--}
-type alias CallGraph =
-    { edges : Array (Maybe (List SpecId))
-    , isRecursive : BitSet
-    }
-
-
-{-| Returns the call graph of `nodes` with `edges` kept as given. Recursion is
-decided on the edges between live specializations, those whose node is not
-`Nothing`; an edge to any other is ignored.
--}
-buildCallGraph : Array (Maybe a) -> Array (Maybe (List SpecId)) -> CallGraph
-buildCallGraph nodes edges =
-    let
-        specIds : List SpecId
-        specIds =
-            Array.foldl
-                (\maybeNode ( specId, acc ) ->
-                    case maybeNode of
-                        Just _ ->
-                            ( specId + 1, specId :: acc )
-
-                        Nothing ->
-                            ( specId + 1, acc )
-                )
-                ( 0, [] )
-                nodes
-                |> Tuple.second
-                |> List.reverse
-
-        n : Int
-        n =
-            List.length specIds
-
-        indexToSpecId : Array SpecId
-        indexToSpecId =
-            Array.fromList specIds
-
-        idToIndex : Dict SpecId Int
-        idToIndex =
-            List.foldl
-                (\( idx, specId ) acc -> Dict.insert specId idx acc)
-                Dict.empty
-                (List.indexedMap Tuple.pair specIds)
-
-        -- Live nodes are numbered densely in order, as in `idToIndex`, so
-        -- `idx` is the running count of live nodes before this one.
-        buildResult =
-            Array.foldl
-                (\maybeNode ( specId, idx, acc ) ->
-                    case maybeNode of
-                        Nothing ->
-                            ( specId + 1, idx, acc )
-
-                        Just _ ->
-                            let
-                                neighborSpecIds =
-                                    Array.get specId edges
-                                        |> Maybe.andThen identity
-                                        |> Maybe.withDefault []
-
-                                neighborIdxs =
-                                    List.filterMap
-                                        (\sid -> Dict.get sid idToIndex)
-                                        neighborSpecIds
-
-                                hasSelfLoop =
-                                    List.member idx neighborIdxs
-
-                                newFwd =
-                                    Dict.insert idx neighborIdxs acc.fwd
-
-                                newTrans =
-                                    List.foldl
-                                        (\target t ->
-                                            let
-                                                existing =
-                                                    Dict.get target t |> Maybe.withDefault []
-                                            in
-                                            Dict.insert target (idx :: existing) t
-                                        )
-                                        acc.trans
-                                        neighborIdxs
-
-                                newSelfLoops =
-                                    if hasSelfLoop then
-                                        BitSet.insert idx acc.selfLoops
-
-                                    else
-                                        acc.selfLoops
-                            in
-                            ( specId + 1, idx + 1, { fwd = newFwd, trans = newTrans, selfLoops = newSelfLoops } )
-                )
-                ( 0, 0, { fwd = Dict.empty, trans = Dict.empty, selfLoops = BitSet.emptyWithSize n } )
-                nodes
-                |> (\( _, _, result ) -> result)
-
-        fwdArray : Array (List Int)
-        fwdArray =
-            Array.initialize n (\i -> Dict.get i buildResult.fwd |> Maybe.withDefault [])
-
-        transArray : Array (List Int)
-        transArray =
-            Array.initialize n (\i -> Dict.get i buildResult.trans |> Maybe.withDefault [])
-
-        sccsInt : List (Graph.SCC Int)
-        sccsInt =
-            Graph.stronglyConnCompInt
-                { fwd = fwdArray
-                , trans = transArray
-                , selfLoops = buildResult.selfLoops
-                , size = n
-                }
-
-        isRecursiveFromSCC =
-            List.foldl
-                (\scc acc ->
-                    case scc of
-                        Graph.AcyclicSCC _ ->
-                            acc
-
-                        Graph.CyclicSCC idx0 idxs ->
-                            List.foldl
-                                (\idx innerAcc ->
-                                    case Array.get idx indexToSpecId of
-                                        Just sid ->
-                                            BitSet.insertGrowing sid innerAcc
-
-                                        Nothing ->
-                                            innerAcc
-                                )
-                                acc
-                                (idx0 :: idxs)
-                )
-                BitSet.empty
-                sccsInt
-    in
-    { edges = edges
-    , isRecursive = isRecursiveFromSCC
-    }
-
-
-
 -- ============================================================================
 -- ====== COST MODEL ======
 -- ============================================================================
@@ -1940,7 +755,11 @@ callee's own partial application. `specArities` holds, at a specialization's
 application merging and forwarding read it. `loopifiables` holds what
 `loopifyInfoOf` accepted.
 
-`varCounter` numbers the fresh `mono_inline_<n>` names. It is per node:
+`names` has the registry's row of each specialization: its global and its type. These four tables are
+all that the rewrite can ask about another specialization. `notes` holds what it asked them for in the
+current node and they had not loaded.
+
+`varCounter` numbers the fresh `mono_inline$<n>` names. It is per node:
 `optimizeNode` starts it past every such name already in the node and keeps it
 across the node's rounds, so no two binders it makes in a node are equal and a
 node's names do not depend on the nodes rewritten before it. `lambdaCounter` numbers fresh
@@ -1950,14 +769,15 @@ current node, against `maxInlinesPerFunction`.
 
 -}
 type alias RewriteCtx =
-    { inlineCandidates : Array (Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) ))
-    , specArities : Array (Maybe Int) -- recursive specs included
-    , loopifiables : Kv Int LoopifyInfo
+    { inlineCandidates : Reads.SpecTable ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+    , specArities : Reads.SpecTable Int -- recursive specs included
+    , loopifiables : Reads.SpecTable LoopifyInfo
     , loopifyEnabled : Bool
     , reportOn : Bool -- `report`: fill the metrics that `Metrics` says it fills
     , kernelFactsDce : Bool
     , preserveSets : Bool
-    , registry : Mono.SpecializationRegistry
+    , names : Reads.SpecTable ( Mono.Global, Mono.MonoType )
+    , notes : Reads.Notes
     , maxInlinesPerFunction : Int
     , maxIterations : Int
     , inlineCountThisFunction : Int
@@ -1969,7 +789,8 @@ type alias RewriteCtx =
 
 
 {-| The counts the rewrite context accumulates. It is the same record type as
-`Metrics`, field for field. `optimize` fills in the two arity-raising counts.
+`Metrics`, field for field. `Compiler.MonoOpt.InlineRun` fills in `loopifiable` and the two arity-raising
+counts.
 -}
 type alias InternalMetrics =
     { inlineCount : Int
@@ -1993,6 +814,13 @@ type alias InternalMetrics =
     , inlineSourceSites : Dict String Int
     , copies : Dict ( Int, Int ) ()
     }
+
+
+{-| Returns `ctx` with a miss written down.
+-}
+noteMiss : Reads.Miss -> RewriteCtx -> RewriteCtx
+noteMiss miss ctx =
+    { ctx | notes = Reads.note miss ctx.notes }
 
 
 {-| Returns `ctx` with `hofLoopified` raised by one.
@@ -2228,19 +1056,29 @@ recordInlineAt region specId ctx0 =
         ctx
 
     else
-        let
-            m =
-                ctx.metrics
-        in
-        { ctx
-            | metrics =
-                { m
-                    | inlineSourceSites =
-                        Dict.update (calleeKeyFor specId ctx ++ "|" ++ regionKey region)
-                            (\v -> Just (1 + Maybe.withDefault 0 v))
-                            m.inlineSourceSites
-                }
-        }
+        case calleeKeyFor specId ctx of
+            Reads.Known calleeKey ->
+                countSourceSite (calleeKey ++ "|" ++ regionKey region) ctx
+
+            Reads.Absent ->
+                countSourceSite (unnamedKey specId ++ "|" ++ regionKey region) ctx
+
+            Reads.NotLoaded miss ->
+                noteMiss miss ctx
+
+
+{-| Returns `ctx` with an inline counted in `inlineSourceSites` under `key`.
+-}
+countSourceSite : String -> RewriteCtx -> RewriteCtx
+countSourceSite key ctx =
+    let
+        m =
+            ctx.metrics
+    in
+    { ctx
+        | metrics =
+            { m | inlineSourceSites = Dict.update key (\v -> Just (1 + Maybe.withDefault 0 v)) m.inlineSourceSites }
+    }
 
 
 {-| Returns `ctx` with an inline of `specId` counted: in `inlineCount`, against
@@ -2254,28 +1092,37 @@ recordInline specId ctx =
         m =
             ctx.metrics
 
+        counted : RewriteCtx
         counted =
-            { m | inlineCount = m.inlineCount + 1 }
+            { ctx
+                | metrics = { m | inlineCount = m.inlineCount + 1 }
+                , inlineCountThisFunction = ctx.inlineCountThisFunction + 1
+            }
     in
-    { ctx
-        | metrics =
-            if not ctx.reportOn then
-                counted
+    if not ctx.reportOn then
+        counted
 
-            else
-                let
-                    calleeKey =
-                        calleeKeyFor specId ctx
-                in
-                { counted
-                    | inlinedByCallee =
-                        Dict.insert calleeKey
-                            (1 + Maybe.withDefault 0 (Dict.get calleeKey m.inlinedByCallee))
-                            m.inlinedByCallee
-                    , copies = Dict.insert ( ctx.currentSpec, specId ) () m.copies
-                }
-        , inlineCountThisFunction = ctx.inlineCountThisFunction + 1
-    }
+    else
+        case calleeKeyFor specId ctx of
+            Reads.Known calleeKey ->
+                recordCopy specId (countCallee calleeKey counted)
+
+            Reads.Absent ->
+                recordCopy specId (countCallee (unnamedKey specId) counted)
+
+            Reads.NotLoaded miss ->
+                recordCopy specId (noteMiss miss counted)
+
+
+{-| Returns `ctx` with an inline counted in `inlinedByCallee` under `key`.
+-}
+countCallee : String -> RewriteCtx -> RewriteCtx
+countCallee key ctx =
+    let
+        m =
+            ctx.metrics
+    in
+    { ctx | metrics = { m | inlinedByCallee = Dict.insert key (1 + Maybe.withDefault 0 (Dict.get key m.inlinedByCallee)) m.inlinedByCallee } }
 
 
 {-| Returns `ctx` with the body of `specId` recorded in `Metrics.copies` as copied
@@ -2295,14 +1142,31 @@ recordCopy specId ctx =
 
 
 {-| Returns the report key of the callee `specId`: its qualified name
-(`Module.name`), or `spec:<id>` when the registry gives none.
+(`Module.name`). `Absent` means that the registry gives none (`unnamedKey`).
 -}
-calleeKeyFor : SpecId -> RewriteCtx -> String
+calleeKeyFor : SpecId -> RewriteCtx -> Reads.Read String
 calleeKeyFor specId ctx =
-    Array.get specId ctx.registry.reverseMapping
-        |> Maybe.andThen identity
-        |> Maybe.andThen (\( g, _ ) -> globalToQualifiedName g)
-        |> Maybe.withDefault ("spec:" ++ String.fromInt specId)
+    case Reads.ofSpec specId ctx.names of
+        Reads.Known ( global, _ ) ->
+            case globalToQualifiedName global of
+                Just name ->
+                    Reads.Known name
+
+                Nothing ->
+                    Reads.Absent
+
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss
+
+
+{-| Returns the report key of a callee that has no qualified name, `spec:<id>`.
+-}
+unnamedKey : SpecId -> String
+unnamedKey specId =
+    "spec:" ++ String.fromInt specId
 
 
 {-| Returns whether some parameter of function type is the callee of a call in
@@ -2597,7 +1461,7 @@ paramLoopifiable p arity body =
 
 
 {-| Returns the loopified form of the call of `specId` with `args`, or
-`Nothing` when the call does not qualify.
+`Nothing` when the call does not qualify, with the context.
 
 It does not when loopification is off, the current node's inline budget is
 spent, `specId` is not loopifiable, `args` does not match its parameters in
@@ -2606,19 +1470,22 @@ is that position's flat arity and whose captures are all local variables. A
 loopification counts against the node's inline budget.
 
 -}
-tryLoopify : RewriteCtx -> Region -> Int -> List MonoExpr -> Mono.MonoType -> Maybe ( MonoExpr, RewriteCtx )
+tryLoopify : RewriteCtx -> Region -> Int -> List MonoExpr -> Mono.MonoType -> ( Maybe MonoExpr, RewriteCtx )
 tryLoopify ctx region specId args resultType =
     if not ctx.loopifyEnabled || ctx.inlineCountThisFunction >= ctx.maxInlinesPerFunction then
-        Nothing
+        ( Nothing, ctx )
 
     else
-        case Kv.get specId ctx.loopifiables of
-            Nothing ->
-                Nothing
+        case Reads.ofSpec specId ctx.loopifiables of
+            Reads.Absent ->
+                ( Nothing, ctx )
 
-            Just info ->
+            Reads.NotLoaded miss ->
+                ( Nothing, noteMiss miss ctx )
+
+            Reads.Known info ->
                 if List.length args /= List.length info.params then
-                    Nothing
+                    ( Nothing, ctx )
 
                 else
                     let
@@ -2644,10 +1511,10 @@ tryLoopify ctx region specId args resultType =
                                     )
                     in
                     if List.isEmpty qualifying then
-                        Nothing
+                        ( Nothing, ctx )
 
                     else
-                        Just (loopifyCall (recordCopy specId ctx) region info qualifying args resultType)
+                        Tuple.mapFirst Just (loopifyCall (recordCopy specId ctx) region info qualifying args resultType)
 
 
 {-| A closure literal that loopification moves into the loop: the argument
@@ -3084,10 +1951,13 @@ summaryOf inlineConfig specId node =
     }
 
 
-{-| Returns the context to start rewriting `nodes` with: the inline
+{-| Returns the context to start rewriting nodes with: the inline
 candidates, spec arities and loopifiable specializations computed once from
-`nodes`, the settings of `inlineConfig`, metrics in which only `loopifiable` is
-filled in, and lambda ids numbered from `nextLambdaIndex`.
+the tables given, the settings of `inlineConfig`, metrics with every count zero,
+and lambda ids numbered from `nextLambdaIndex`.
+
+`summaries` has the summary of each specialization, `recursive` the set of those on a
+call cycle, and `names` the registry's rows.
 
 A specialization is an inline candidate when its node is a `MonoDefine`, it is
 neither recursive nor blacklisted, and one of three things holds: its body
@@ -3100,8 +1970,13 @@ the configured names, less the blacklisted ones, resolved against
 `rootPackage`, the package a bare name means.
 
 -}
-initRewriteCtx : Config.InlineConfig -> String -> Array (Maybe Summary) -> Mono.SpecializationRegistry -> CallGraph -> Int -> RewriteCtx
-initRewriteCtx inlineConfig rootPackage summaries registry callGraph nextLambdaIndex =
+startCtx :
+    Config.InlineConfig
+    -> String
+    -> { summaries : Reads.SpecTable Summary, recursive : Reads.SpecSet, names : Reads.SpecTable ( Mono.Global, Mono.MonoType ) }
+    -> Int
+    -> RewriteCtx
+startCtx inlineConfig rootPackage { summaries, recursive, names } nextLambdaIndex =
     let
         -- Effective whitelist: built-in defaults plus config additions, minus
         -- the config blacklist (see Compiler.Config.InlineConfig), resolved
@@ -3115,98 +1990,80 @@ initRewriteCtx inlineConfig rootPackage summaries registry callGraph nextLambdaI
         blacklistNames =
             resolveInlineNames rootPackage inlineConfig.blacklist
 
-        nameOf : SpecId -> Maybe Mono.Global
-        nameOf specId =
-            Array.get specId registry.reverseMapping
-                |> Maybe.andThen identity
-                |> Maybe.map Tuple.first
+        candidateOf : SpecId -> Summary -> Reads.Read ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+        candidateOf specId summary =
+            case summary.inline of
+                Nothing ->
+                    Reads.Absent
+
+                Just found ->
+                    case Reads.has specId recursive of
+                        Reads.Known () ->
+                            Reads.Absent
+
+                        Reads.NotLoaded miss ->
+                            Reads.NotLoaded miss
+
+                        Reads.Absent ->
+                            case Reads.ofSpec specId names of
+                                Reads.Known ( global, _ ) ->
+                                    admit found (\list -> isWhitelisted list global)
+
+                                Reads.Absent ->
+                                    admit found (\_ -> False)
+
+                                Reads.NotLoaded miss ->
+                                    Reads.NotLoaded miss
 
         -- A blacklisted global is no candidate at all, not merely off the whitelist.
-        candidateOf : SpecId -> InlineBody -> Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
-        candidateOf specId found =
+        admit : InlineBody -> (InlineNameSet -> Bool) -> Reads.Read ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+        admit found named =
             let
-                named : InlineNameSet -> Bool
-                named names =
-                    nameOf specId |> Maybe.map (isWhitelisted names) |> Maybe.withDefault False
-
                 small =
                     found.cost <= inlineConfig.postMonoThreshold
 
                 whitelisted =
                     named effectiveWhitelist
             in
-            if BitSet.member specId callGraph.isRecursive || not (small || found.hofAdmitted || whitelisted) || named blacklistNames then
-                Nothing
+            if not (small || found.hofAdmitted || whitelisted) || named blacklistNames then
+                Reads.Absent
 
             else
-                Just
+                Reads.Known
                     ( found.params
                     , found.body
                     , ( not small && not whitelisted && not (inlineConfig.partialHof && found.hofAdmitted), found.member )
                     )
 
-        candidates =
-            Array.indexedMap (\specId summary -> summary |> Maybe.andThen .inline |> Maybe.andThen (candidateOf specId)) summaries
+        loopifiableOf : SpecId -> Summary -> Reads.Read LoopifyInfo
+        loopifiableOf _ summary =
+            case summary.loopify of
+                Just info ->
+                    Reads.Known info
 
-        specArities =
-            Array.map (Maybe.andThen (\summary -> arityFrom summaries 4 summary.arity)) summaries
-
-        loopifiables =
-            Array.foldl
-                (\summary ( acc, specId ) ->
-                    case summary |> Maybe.andThen .loopify of
-                        Just info ->
-                            ( Kv.insert specId info acc, specId + 1 )
-
-                        Nothing ->
-                            ( acc, specId + 1 )
-                )
-                ( Kv.empty, 0 )
-                summaries
-                |> Tuple.first
+                Nothing ->
+                    Reads.Absent
     in
-    { inlineCandidates = candidates
-    , specArities = specArities
-    , loopifiables = loopifiables
+    { inlineCandidates = Reads.derive candidateOf summaries
+    , specArities = Reads.derive (\_ summary -> arityFrom summaries 4 summary.arity) summaries
+    , loopifiables = Reads.derive loopifiableOf summaries
     , loopifyEnabled = inlineConfig.loopify
     , reportOn = inlineConfig.report
     , kernelFactsDce = inlineConfig.kernelFactsDce
     , preserveSets = inlineConfig.preserveSets
-    , registry = registry
+    , names = names
+    , notes = Reads.noNotes
     , maxInlinesPerFunction = inlineConfig.maxPerFunction
     , maxIterations = inlineConfig.postMonoFixpointIterations
     , inlineCountThisFunction = 0
     , currentSpec = -1
     , varCounter = 0
     , lambdaCounter = nextLambdaIndex
-    , metrics =
-        { inlineCount = 0
-        , betaReductions = 0
-        , betaForwards = 0
-        , partialMerges = 0
-        , hofLoopified = 0
-        , loopifiable = Kv.size loopifiables
-        , letEliminations = 0
-        , kernelLetDCE = 0
-        , deadLets = 0
-        , deadBareKernelVar = 0
-        , deadDroppableKernelLets = 0
-        , closureDCE = 0
-
-        -- Overwritten by `optimize` from the raise pre-pass counters.
-        , arityRaised = 0
-        , arityRaiseSkipped = 0
-        , inlinedByCallee = Dict.empty
-        , declinedPreserveSets = 0
-        , declinedArityCap = 0
-        , clearedMembers = Dict.empty
-        , inlineSourceSites = Dict.empty
-        , copies = Dict.empty
-        }
+    , metrics = emptyMetrics
     }
 
 
-{-| Returns the largest `n` of the `mono_inline_<n>` names in `node`, or -1 when
+{-| Returns the largest `n` of the `mono_inline$<n>` names in `node`, or -1 when
 it holds none. The names looked at are those of variables, of captures, and of
 what a `let`, a destructuring, a closure or a tail function binds.
 -}
@@ -3215,8 +2072,8 @@ maxInlineIndexInNode node =
     let
         ofName : Name -> Int -> Int
         ofName n acc =
-            if String.startsWith "mono_inline_" n then
-                case String.toInt (String.dropLeft 12 n) of
+            if StableNames.isInlineName n then
+                case String.toInt (String.dropLeft (String.length StableNames.inlinePrefix) n) of
                     Just i ->
                         max i acc
 
@@ -3253,7 +2110,7 @@ maxInlineIndexInNode node =
 
         ofBody : MonoExpr -> Int
         ofBody =
-            Traverse.foldExpr ofExpr (-1)
+            Traverse.foldExpr ofExpr -1
     in
     case node of
         MonoDefine expr _ ->
@@ -3272,12 +2129,12 @@ maxInlineIndexInNode node =
             -1
 
 
-{-| Returns a fresh local name, `mono_inline_<n>`, and the context with the
+{-| Returns a fresh local name, `mono_inline$<n>`, and the context with the
 counter advanced.
 -}
 freshVar : RewriteCtx -> ( Name, RewriteCtx )
 freshVar ctx =
-    ( "mono_inline_" ++ String.fromInt ctx.varCounter
+    ( StableNames.inlinePrefix ++ String.fromInt ctx.varCounter
     , { ctx | varCounter = ctx.varCounter + 1 }
     )
 
@@ -3290,27 +2147,6 @@ freshLambdaId ctx home =
     ( Mono.AnonymousLambda home ctx.lambdaCounter
     , { ctx | lambdaCounter = ctx.lambdaCounter + 1 }
     )
-
-
-{-| Returns a fresh lambda id in the home module of specialization `specId`,
-or in a module with empty names when it has none: a record accessor, or a
-specialization the registry does not know.
--}
-freshLambdaIdForSpec : RewriteCtx -> Mono.SpecId -> ( Mono.LambdaId, RewriteCtx )
-freshLambdaIdForSpec ctx specId =
-    let
-        home =
-            case Array.get specId ctx.registry.reverseMapping |> Maybe.andThen identity of
-                Just ( Mono.Global h _, _ ) ->
-                    h
-
-                Just ( Mono.Accessor _, _ ) ->
-                    ModuleName.Canonical ( "", "" ) ""
-
-                Nothing ->
-                    ModuleName.Canonical ( "", "" ) ""
-    in
-    freshLambdaId ctx home
 
 
 {-| Returns `expr` with a fresh lambda id in the same module when it is a
@@ -3366,52 +2202,48 @@ type alias Binding =
 -- ============================================================================
 
 
-{-| Returns `node` with its body rewritten in rounds (`fixpoint`), and the
-context. Each node has an inline budget of its own. A node with no body to
-rewrite is returned as it is.
+{-| Returns the node of specialization `specId` with its body rewritten in rounds (`fixpoint`), with what
+was asked for and not loaded, and the context, which counts only with the node. Each node has an inline budget of its own. A node with no
+body to rewrite is returned as it is.
 -}
-optimizeNode : RewriteCtx -> MonoNode -> ( MonoNode, RewriteCtx )
-optimizeNode ctx node =
+optimizeNode : SpecId -> MonoNode -> RewriteCtx -> Reads.Noted ( MonoNode, RewriteCtx )
+optimizeNode specId node ctx =
     let
         -- The fresh-name counter is per node and kept across the node's rounds,
         -- so that a node's names do not depend on the nodes rewritten before it.
-        -- It starts past every `mono_inline_<n>` the node already holds, so no
+        -- It starts past every `mono_inline$<n>` the node already holds, so no
         -- fresh binder equals one in the node.
-        ctxForNode =
-            { ctx | inlineCountThisFunction = 0, varCounter = 1 + maxInlineIndexInNode node }
+        body : MonoExpr -> (MonoExpr -> MonoNode) -> Reads.Noted ( MonoNode, RewriteCtx )
+        body expr rebuild =
+            let
+                ( optimized, newCtx ) =
+                    fixpoint
+                        { ctx
+                            | currentSpec = specId
+                            , inlineCountThisFunction = 0
+                            , varCounter = 1 + maxInlineIndexInNode node
+                            , notes = Reads.noNotes
+                        }
+                        expr
+            in
+            Reads.noted newCtx.notes ( rebuild optimized, newCtx )
     in
     case node of
         MonoDefine expr tipe ->
-            let
-                ( optimized, newCtx ) =
-                    fixpoint ctxForNode expr
-            in
-            ( MonoDefine optimized tipe, newCtx )
+            body expr (\e -> MonoDefine e tipe)
 
         MonoTailFunc params expr tipe ->
-            let
-                ( optimized, newCtx ) =
-                    fixpoint ctxForNode expr
-            in
-            ( MonoTailFunc params optimized tipe, newCtx )
+            body expr (\e -> MonoTailFunc params e tipe)
 
         MonoPortIncoming expr tipe ->
-            let
-                ( optimized, newCtx ) =
-                    fixpoint ctxForNode expr
-            in
-            ( MonoPortIncoming optimized tipe, newCtx )
+            body expr (\e -> MonoPortIncoming e tipe)
 
         MonoPortOutgoing expr tipe ->
-            let
-                ( optimized, newCtx ) =
-                    fixpoint ctxForNode expr
-            in
-            ( MonoPortOutgoing optimized tipe, newCtx )
+            body expr (\e -> MonoPortOutgoing e tipe)
 
         -- MonoCtor, MonoEnum, MonoExtern, MonoManagerLeaf pass through unchanged
         _ ->
-            ( node, ctx )
+            Reads.noted Reads.noNotes ( node, ctx )
 
 
 
@@ -3533,13 +2365,13 @@ rewriteExpr ctx expr =
             -- returned as it is; a later round, if one runs, reduces the
             -- literal in it.
             case tryLoopify ctx region specId args resultType of
-                Just ( loopified, ctxL ) ->
+                ( Just loopified, ctxL ) ->
                     ( loopified, ctxL )
 
-                Nothing ->
+                ( Nothing, ctxL ) ->
                     let
                         ( maybeInlined, ctx1 ) =
-                            tryInlineCall region ctx specId args resultType
+                            tryInlineCall region ctxL specId args resultType
                     in
                     case maybeInlined of
                         Just inlinedExpr ->
@@ -3556,22 +2388,25 @@ rewriteExpr ctx expr =
         -- partial inner application runs no code, so evaluation order is kept.
         MonoCall region ((MonoCall _ innerFunc innerArgs _ _) as innerCall) outerArgs resultType callInfo ->
             let
-                mergeable =
+                ( mergeable, ctx0 ) =
                     case calleeArity ctx innerFunc of
-                        Just arity ->
-                            List.length innerArgs + List.length outerArgs <= arity
+                        Reads.Known arity ->
+                            ( List.length innerArgs + List.length outerArgs <= arity, ctx )
 
-                        Nothing ->
-                            False
+                        Reads.Absent ->
+                            ( False, ctx )
+
+                        Reads.NotLoaded miss ->
+                            ( False, noteMiss miss ctx )
             in
             if mergeable then
-                rewriteExpr (bumpPartialMerges ctx)
+                rewriteExpr (bumpPartialMerges ctx0)
                     (MonoCall region innerFunc (innerArgs ++ outerArgs) resultType Mono.defaultCallInfo)
 
             else
                 let
                     ( rewrittenFunc, ctx1 ) =
-                        rewriteExpr ctx innerCall
+                        rewriteExpr ctx0 innerCall
 
                     ( rewrittenArgs, ctx2 ) =
                         rewriteExprs ctx1 outerArgs
@@ -4399,7 +3234,7 @@ type ForwardPayload
 
 {-| Returns a `let` chain with every bound expression and the final body
 rewritten, then each definition that binds a `let` chain ending in a closure
-split up (`flattenClosureDef`), and let-callee forwarding applied over the
+split up (`flattenClosureDefs`), and let-callee forwarding applied over the
 whole chain (`forwardInChain`).
 -}
 rewriteLetChain : RewriteCtx -> MonoExpr -> ( MonoExpr, RewriteCtx )
@@ -4432,43 +3267,159 @@ rewriteLetChain ctx chainExpr =
         ( finalBody1, ctx2 ) =
             rewriteExpr ctx1 finalBody0
 
-        spineFlattened =
-            List.concatMap flattenClosureDef (List.reverse spineRev)
+        ( spineFlattened, ctxFlat ) =
+            flattenClosureDefs ctx2 (List.reverse spineRev) finalBody1
 
         ( spine2, finalBody2, ctx3 ) =
-            forwardInChain ctx2 spineFlattened finalBody1
+            forwardInChain ctxFlat spineFlattened finalBody1
     in
     ( List.foldr (\( d, t ) acc -> MonoLet d acc t) finalBody2 spine2, ctx3 )
 
 
-{-| Returns a chain entry split in two when its bound expression is a `let`
+{-| Returns the entries of a chain with the body `finalBody`, with an entry split in two when its bound expression is a `let`
 chain ending in a closure literal: `f = (let a = e in \x -> b)` becomes `a = e`
-followed by `f = \x -> b`. Any other entry is returned alone.
+followed by `f = \x -> b`.
 
 A partial inline leaves this shape, the residual closure under the argument
 `let`s, and splitting it lets forwarding see the literal. The order of
 evaluation is kept. Each moved definition takes the outer entry's type, because
 it now stands above the same rest of the chain.
 
+A moved definition is in scope in the whole chain, where before it was in scope in its entry alone. Two entries can each have
+an `a` of their own, which is not shadowing in the source. So when another part of the chain has one of the moved names,
+the names of the entry are first replaced by fresh ones.
+
 -}
-flattenClosureDef : ( Mono.MonoDef, Mono.MonoType ) -> List ( Mono.MonoDef, Mono.MonoType )
-flattenClosureDef (( d, t ) as entry) =
-    case d of
-        Mono.MonoDef name ((MonoLet _ _ _) as bound) ->
+flattenClosureDefs : RewriteCtx -> List ( Mono.MonoDef, Mono.MonoType ) -> MonoExpr -> ( List ( Mono.MonoDef, Mono.MonoType ), RewriteCtx )
+flattenClosureDefs ctx0 spine finalBody =
+    let
+        endsInClosure : MonoExpr -> Bool
+        endsInClosure bound =
+            case Tuple.second (splitLetSpine bound) of
+                MonoClosure _ _ _ ->
+                    True
+
+                _ ->
+                    False
+
+        split : Name -> MonoExpr -> Mono.MonoType -> List ( Mono.MonoDef, Mono.MonoType ) -> List ( Mono.MonoDef, Mono.MonoType )
+        split name bound t doneRev =
             let
                 ( innerSpine, innerFinal ) =
                     splitLetSpine bound
             in
-            case innerFinal of
-                MonoClosure _ _ _ ->
-                    List.map (\( d2, _ ) -> ( d2, t )) innerSpine
-                        ++ [ ( Mono.MonoDef name innerFinal, t ) ]
+            ( Mono.MonoDef name innerFinal, t ) :: List.foldl (\( d, _ ) acc -> ( d, t ) :: acc) doneRev innerSpine
 
-                _ ->
-                    [ entry ]
+        go : List ( Mono.MonoDef, Mono.MonoType ) -> List ( Mono.MonoDef, Mono.MonoType ) -> RewriteCtx -> ( List ( Mono.MonoDef, Mono.MonoType ), RewriteCtx )
+        go left doneRev ctx =
+            case left of
+                [] ->
+                    ( List.reverse doneRev, ctx )
 
-        _ ->
-            [ entry ]
+                (( d, t ) as entry) :: rest ->
+                    case d of
+                        Mono.MonoDef name ((MonoLet _ _ _) as bound) ->
+                            if not (endsInClosure bound) then
+                                go rest (entry :: doneRev) ctx
+
+                            else
+                                let
+                                    moved : Set.Set Name
+                                    moved =
+                                        Tuple.first (splitLetSpine bound)
+                                            |> List.map (\( inner, _ ) -> boundName inner)
+                                            |> List.filter (\n -> not (StableNames.isInlineName n))
+                                            |> Set.fromList
+
+                                    inEntry : ( Mono.MonoDef, Mono.MonoType ) -> Bool
+                                    inEntry ( other, _ ) =
+                                        hasNameInDef moved other
+
+                                    clashes : Bool
+                                    clashes =
+                                        not (Set.isEmpty moved)
+                                            && (Set.member name moved || List.any inEntry doneRev || List.any inEntry rest || hasName moved finalBody)
+                                in
+                                if clashes then
+                                    let
+                                        ( fresh, ctx1 ) =
+                                            freshenLetBoundNames ctx bound
+                                    in
+                                    go rest (split name fresh t doneRev) ctx1
+
+                                else
+                                    go rest (split name bound t doneRev) ctx
+
+                        _ ->
+                            go rest (entry :: doneRev) ctx
+    in
+    go spine [] ctx0
+
+
+{-| Returns the name that a definition binds.
+-}
+boundName : Mono.MonoDef -> Name
+boundName def =
+    case def of
+        Mono.MonoDef name _ ->
+            name
+
+        Mono.MonoTailDef name _ _ ->
+            name
+
+
+{-| Returns whether a definition binds one of `names`, or `hasName` holds for its bound expression.
+-}
+hasNameInDef : Set.Set Name -> Mono.MonoDef -> Bool
+hasNameInDef names def =
+    case def of
+        Mono.MonoDef name bound ->
+            Set.member name names || hasName names bound
+
+        Mono.MonoTailDef name params bound ->
+            Set.member name names || List.any (\( p, _ ) -> Set.member p names) params || hasName names bound
+
+
+{-| Returns whether `expr` binds or refers to a local with one of `names` anywhere.
+-}
+hasName : Set.Set Name -> MonoExpr -> Bool
+hasName names expr =
+    let
+        is : Name -> Bool
+        is n =
+            Set.member n names
+    in
+    Traverse.foldExpr
+        (\e found ->
+            found
+                || (case e of
+                        MonoVarLocal n _ ->
+                            is n
+
+                        MonoLet (Mono.MonoDef n _) _ _ ->
+                            is n
+
+                        MonoLet (Mono.MonoTailDef n params _) _ _ ->
+                            is n || List.any (\( p, _ ) -> is p) params
+
+                        MonoDestruct (Mono.MonoDestructor n path _) _ _ ->
+                            is n || is (Traverse.pathRoot path)
+
+                        MonoCase label root _ _ _ ->
+                            is label || is root
+
+                        MonoClosure info _ _ ->
+                            List.any (\( n, _ ) -> is n) info.params || List.any (\( n, _, _ ) -> is n) info.captures
+
+                        MonoTailCall n _ _ ->
+                            is n
+
+                        _ ->
+                            False
+                   )
+        )
+        False
+        expr
 
 
 {-| Returns the definitions of a `let` chain, outermost first, each with its
@@ -4531,16 +3482,17 @@ forwardInChain ctx spine finalBody =
             -> List ( Mono.MonoDef, Mono.MonoType )
             -> MonoExpr
             -> RewriteCtx
-            -> Maybe ( List ( Mono.MonoDef, Mono.MonoType ), MonoExpr, RewriteCtx )
+            -> ( Maybe ( List ( Mono.MonoDef, Mono.MonoType ), MonoExpr ), RewriteCtx )
         tryAt beforeRev after fb c =
             case after of
                 [] ->
-                    Nothing
+                    ( Nothing, c )
 
                 (( d, _ ) as entry) :: rest ->
                     let
-                        skip () =
-                            tryAt (entry :: beforeRev) rest fb c
+                        skip : RewriteCtx -> ( Maybe ( List ( Mono.MonoDef, Mono.MonoType ), MonoExpr ), RewriteCtx )
+                        skip c0 =
+                            tryAt (entry :: beforeRev) rest fb c0
 
                         -- The later definitions and the final body are rebuilt
                         -- as one expression, so that `forwardGo` can find the
@@ -4564,13 +3516,13 @@ forwardInChain ctx spine finalBody =
                                             ( rest1, fb1 ) =
                                                 splitSpine tail1 []
                                         in
-                                        Just ( List.reverse beforeRev ++ rest1, fb1, bumper c1 )
+                                        ( Just ( List.reverse beforeRev ++ rest1, fb1 ), bumper c1 )
 
                                     Nothing ->
-                                        skip ()
+                                        skip c
 
                             else
-                                skip ()
+                                skip c
                     in
                     case d of
                         Mono.MonoDef name ((MonoClosure cinfo cbody _) as closureExpr) ->
@@ -4580,7 +3532,7 @@ forwardInChain ctx spine finalBody =
                             -- A partial application runs no code when bound, and
                             -- pure arguments can be moved.
                             case calleeArity c funcExpr of
-                                Just arity ->
+                                Reads.Known arity ->
                                     if
                                         List.length boundArgs
                                             < arity
@@ -4589,10 +3541,13 @@ forwardInChain ctx spine finalBody =
                                         attempt name boundCall (ForwardPartialCall funcExpr boundArgs arity) bumpPartialMerges
 
                                     else
-                                        skip ()
+                                        skip c
 
-                                Nothing ->
-                                    skip ()
+                                Reads.Absent ->
+                                    skip c
+
+                                Reads.NotLoaded miss ->
+                                    skip (noteMiss miss c)
 
                         Mono.MonoDef name ((MonoCall _ ((MonoVarKernel _ _ _ _ kernelType) as funcExpr) boundArgs _ _) as boundCall) ->
                             -- The same rule for a partial call of a kernel,
@@ -4609,18 +3564,18 @@ forwardInChain ctx spine finalBody =
                                 attempt name boundCall (ForwardPartialCall funcExpr boundArgs arity) bumpPartialMerges
 
                             else
-                                skip ()
+                                skip c
 
                         _ ->
-                            skip ()
+                            skip c
 
         loop sp fb c =
             case tryAt [] sp fb c of
-                Just ( sp1, fb1, c1 ) ->
+                ( Just ( sp1, fb1 ), c1 ) ->
                     loop sp1 fb1 c1
 
-                Nothing ->
-                    ( sp, fb, c )
+                ( Nothing, c1 ) ->
+                    ( sp, fb, c1 )
     in
     loop spine finalBody ctx
 
@@ -4640,6 +3595,8 @@ definition or destructuring that binds `name`, at a case whose root or label is
 `name`, and at a tail call to `name`. A use that is not the callee of a call is
 not taken. Branches of an `if` or a case are entered: a branch runs at most
 once each time the body is evaluated.
+
+It asks nothing about another specialization, so with `Nothing` no note is lost.
 
 -}
 forwardGo : RewriteCtx -> Name -> ForwardPayload -> MonoExpr -> Maybe ( MonoExpr, RewriteCtx )
@@ -4813,24 +3770,24 @@ forwardGo ctx name payload expr =
 {-| Returns how many arguments a callee takes in one call, when that is known
 statically: a closure literal's parameter count, a global's entry in
 `specArities`, or a kernel's flat arity (`flatArrowArity`). Any other callee
-gives `Nothing`.
+gives `Absent`.
 -}
-calleeArity : RewriteCtx -> MonoExpr -> Maybe Int
+calleeArity : RewriteCtx -> MonoExpr -> Reads.Read Int
 calleeArity ctx funcExpr =
     case funcExpr of
         MonoClosure info _ _ ->
-            Just (List.length info.params)
+            Reads.Known (List.length info.params)
 
         MonoVarGlobal _ specId _ ->
-            Array.get specId ctx.specArities |> Maybe.andThen identity
+            Reads.ofSpec specId ctx.specArities
 
         MonoVarKernel _ _ _ _ kernelType ->
             -- A kernel's type is staged (`Int -> (Int -> Int)`), but its
             -- arity here is the flat one, over every stage.
-            Just (flatArrowArity kernelType)
+            Reads.Known (flatArrowArity kernelType)
 
         _ ->
-            Nothing
+            Reads.Absent
 
 
 {-| Returns the list with `forwardGo` applied to the first element where it
@@ -5580,11 +4537,14 @@ tryInlineCall callRegion ctx specId args resultType =
         ( Nothing, ctx )
 
     else
-        case Array.get specId ctx.inlineCandidates |> Maybe.andThen identity of
-            Nothing ->
+        case Reads.ofSpec specId ctx.inlineCandidates of
+            Reads.Absent ->
                 ( Nothing, ctx )
 
-            Just ( params, body, ( exactOnly, calleeMember ) ) ->
+            Reads.NotLoaded miss ->
+                ( Nothing, noteMiss miss ctx )
+
+            Reads.Known ( params, body, ( exactOnly, calleeMember ) ) ->
                 let
                     numParams =
                         List.length params
@@ -5652,53 +4612,18 @@ tryInlineCall callRegion ctx specId args resultType =
                     ( Nothing, bumpDeclinedPreserveSets ctx )
 
                 else if numArgs < numParams then
-                    let
-                        ( remappedBody, ctx1 ) =
-                            remapLambdaIds ctx body
+                    case Reads.ofSpec specId ctx.names of
+                        Reads.Known ( Mono.Global home _, _ ) ->
+                            inlinePartially home specId params body calleeMember args resultType ctx
 
-                        ( usedParams, remainingParams ) =
-                            ( List.take numArgs params, List.drop numArgs params )
+                        Reads.Known ( Mono.Accessor _, _ ) ->
+                            inlinePartially noHome specId params body calleeMember args resultType ctx
 
-                        ( bindings, ctx2 ) =
-                            createBindings ctx1 usedParams args
+                        Reads.Absent ->
+                            inlinePartially noHome specId params body calleeMember args resultType ctx
 
-                        ( substituted, ctx2a ) =
-                            freshenLetBoundNames ctx2 (substituteAllForInline bindings remappedBody)
-
-                        ( newLambdaId, ctx3 ) =
-                            freshLambdaIdForSpec ctx2a specId
-
-                        newClosureType =
-                            residualClosureType remainingParams resultType
-
-                        newCaptures =
-                            Closure.computeClosureCaptures remainingParams substituted
-
-                        newClosureInfo =
-                            { lambdaId = newLambdaId
-                            , srcLambda = Nothing
-                            , lssMember = Nothing
-                            , params = remainingParams
-                            , captures = newCaptures
-                            , closureKind = Nothing
-                            , captureAbi = Nothing
-                            }
-
-                        newClosure =
-                            MonoClosure newClosureInfo substituted newClosureType
-
-                        inlined =
-                            wrapInLetsForInline bindings newClosure newClosureType
-                    in
-                    if exceedsStageArity remainingParams newCaptures then
-                        -- Declined for what its body captures, so the body counts as read.
-                        ( Nothing, recordCopy specId (bumpDeclinedArityCap ctx) )
-
-                    else
-                        ( Just inlined
-                        , recordInline specId
-                            (bumpClearedMember (lambdaUid newLambdaId) calleeMember "tryInline" ctx3)
-                        )
+                        Reads.NotLoaded miss ->
+                            ( Nothing, noteMiss miss ctx )
 
                 else if numArgs > numParams then
                     let
@@ -5742,6 +4667,69 @@ tryInlineCall callRegion ctx specId args resultType =
                     ( Just inlined
                     , recordInlineAt callRegion specId ctx3
                     )
+
+
+{-| Returns the call of inline candidate `specId`, with `params` and `body`, with fewer arguments than
+parameters inlined as `tryInlineCall` says. The residual closure gets a fresh lambda id in the module
+`home`. `calleeMember` is the lambda-set member of the callee's closure.
+-}
+inlinePartially : ModuleName.Canonical -> SpecId -> List ( Name, Mono.MonoType ) -> MonoExpr -> Maybe Int -> List MonoExpr -> Mono.MonoType -> RewriteCtx -> ( Maybe MonoExpr, RewriteCtx )
+inlinePartially home specId params body calleeMember args resultType ctx =
+    let
+        ( remappedBody, ctx1 ) =
+            remapLambdaIds ctx body
+
+        ( usedParams, remainingParams ) =
+            ( List.take (List.length args) params, List.drop (List.length args) params )
+
+        ( bindings, ctx2 ) =
+            createBindings ctx1 usedParams args
+
+        ( substituted, ctx2a ) =
+            freshenLetBoundNames ctx2 (substituteAllForInline bindings remappedBody)
+
+        ( newLambdaId, ctx3 ) =
+            freshLambdaId ctx2a home
+
+        newClosureType =
+            residualClosureType remainingParams resultType
+
+        newCaptures =
+            Closure.computeClosureCaptures remainingParams substituted
+
+        newClosureInfo =
+            { lambdaId = newLambdaId
+            , srcLambda = Nothing
+            , lssMember = Nothing
+            , params = remainingParams
+            , captures = newCaptures
+            , closureKind = Nothing
+            , captureAbi = Nothing
+            }
+
+        newClosure =
+            MonoClosure newClosureInfo substituted newClosureType
+
+        inlined =
+            wrapInLetsForInline bindings newClosure newClosureType
+    in
+    if exceedsStageArity remainingParams newCaptures then
+        -- Declined for what its body captures, so the body counts as read.
+        ( Nothing, recordCopy specId (bumpDeclinedArityCap ctx) )
+
+    else
+        ( Just inlined
+        , recordInline specId
+            (bumpClearedMember (lambdaUid newLambdaId) calleeMember "tryInline" ctx3)
+        )
+
+
+{-| The module of a lambda id whose specialization has none: a record accessor, or one that the registry
+does not have.
+-}
+noHome : ModuleName.Canonical
+noHome =
+    ModuleName.Canonical ( "", "" ) ""
 
 
 {-| Returns the parameters, body and lambda-set member of a node that can be
@@ -6609,202 +5597,3 @@ countUsagesInDecider name decider =
         Mono.FanOut _ edges fallback ->
             sumBy (\( _, d ) -> countUsagesInDecider name d) (NE.toList edges)
                 + countUsagesInDecider name fallback
-
-
-{-| Returns, in ascending order, the lambda uid of each residual closure
-recorded in `cleared` (a `clearedMembers` table) that `graph` holds in tail
-position: as the value a node's or closure's body returns. A uid appears once
-for each such closure found.
-
-Only residuals whose source closure had a lambda-set member are looked for, and
-the walk is the one `reshapeCensus` describes.
-
--}
-reshapeReturnedUids : Dict String Int -> Mono.MonoGraph -> List Int
-reshapeReturnedUids cleared graph =
-    reshapeCensusGo cleared graph
-        |> Tuple.second
-        |> List.sort
-
-
-{-| Returns the residual closures recorded in `cleared` (a `clearedMembers`
-table) that `graph` still holds, counted by where each is:
-
-  - `appliedSameFn`: the callee of a call;
-  - `returned`: in tail position of a node's or closure's body, so that it is
-    the value returned;
-  - `storedOrMulti`: anywhere else, such as an argument, an element of data,
-    a `let`'s bound expression, or an `if` condition.
-
-Only residuals whose source closure had a lambda-set member are looked for:
-the `RESHAPES|` keys are skipped. The bodies of `MonoDefine` and
-`MonoTailFunc` nodes are walked, but not the expressions closures capture, nor
-the inside of a residual found as a callee.
-
--}
-reshapeCensus : Dict String Int -> Mono.MonoGraph -> Dict String Int
-reshapeCensus cleared graph =
-    Tuple.first (reshapeCensusGo cleared graph)
-
-
-{-| Returns the counts `reshapeCensus` gives and the uids
-`reshapeReturnedUids` gives, from one walk.
--}
-reshapeCensusGo : Dict String Int -> Mono.MonoGraph -> ( Dict String Int, List Int )
-reshapeCensusGo cleared (Mono.MonoGraph record) =
-    let
-        uids =
-            Dict.foldl
-                (\k _ acc ->
-                    if String.startsWith "RESHAPES|" k then
-                        acc
-
-                    else
-                        case String.split "|" k of
-                            u :: _ ->
-                                case String.toInt u of
-                                    Just n ->
-                                        Set.insert n acc
-
-                                    Nothing ->
-                                        acc
-
-                            [] ->
-                                acc
-                )
-                Set.empty
-                cleared
-
-        residualUid e =
-            case e of
-                MonoClosure info _ _ ->
-                    if Set.member (lambdaUid info.lambdaId) uids then
-                        Just (lambdaUid info.lambdaId)
-
-                    else
-                        Nothing
-
-                _ ->
-                    Nothing
-
-        bump k ( d, us ) =
-            ( Dict.update k (\v -> Just (1 + Maybe.withDefault 0 v)) d, us )
-
-        -- A `returned` residual also has its uid recorded.
-        bumpAt tail uid acc =
-            case bump (posKey tail) acc of
-                ( d, us ) ->
-                    ( d
-                    , if tail then
-                        uid :: us
-
-                      else
-                        us
-                    )
-
-        goDef def acc =
-            case def of
-                Mono.MonoDef _ bound ->
-                    go False bound acc
-
-                Mono.MonoTailDef _ _ bound ->
-                    go False bound acc
-
-        goDecider tail d acc =
-            case d of
-                Mono.Leaf (Mono.Inline e) ->
-                    go tail e acc
-
-                Mono.Leaf (Mono.Jump _) ->
-                    acc
-
-                Mono.Chain _ ok no ->
-                    goDecider tail no (goDecider tail ok acc)
-
-                Mono.FanOut _ tests fb ->
-                    goDecider tail
-                        fb
-                        (List.foldl (\( _, dd ) a -> goDecider tail dd a) acc (NE.toList tests))
-
-        -- `tail`: this expression's value is the value of the enclosing node
-        -- or closure body.
-        go tail e acc =
-            case e of
-                MonoCall _ func args _ _ ->
-                    let
-                        accF =
-                            case residualUid func of
-                                Just _ ->
-                                    bump "appliedSameFn" acc
-
-                                Nothing ->
-                                    go False func acc
-                    in
-                    List.foldl (go False) accF args
-
-                MonoClosure info body _ ->
-                    go True
-                        body
-                        (if Set.member (lambdaUid info.lambdaId) uids then
-                            bumpAt tail (lambdaUid info.lambdaId) acc
-
-                         else
-                            acc
-                        )
-
-                MonoLet def body _ ->
-                    go tail body (goDef def acc)
-
-                MonoDestruct _ inner _ ->
-                    go tail inner acc
-
-                MonoIf branches final _ ->
-                    go tail
-                        final
-                        (List.foldl (\( c, t ) a -> go tail t (go False c a)) acc branches)
-
-                MonoCase _ _ decider branches _ ->
-                    List.foldl (\( _, b ) a -> go tail b a) (goDecider tail decider acc) branches
-
-                MonoList _ items _ ->
-                    List.foldl (go False) acc items
-
-                MonoTupleCreate _ items _ ->
-                    List.foldl (go False) acc (Mono.tupleToList items)
-
-                MonoRecordCreate fields _ ->
-                    List.foldl (\( _, v ) a -> go False v a) acc fields
-
-                MonoRecordAccess inner _ _ ->
-                    go False inner acc
-
-                MonoRecordUpdate inner ups _ ->
-                    List.foldl (\( _, v ) a -> go False v a) (go False inner acc) ups
-
-                MonoTailCall _ args _ ->
-                    List.foldl (\( _, v ) a -> go False v a) acc args
-
-                _ ->
-                    acc
-
-        posKey tail =
-            if tail then
-                "returned"
-
-            else
-                "storedOrMulti"
-    in
-    Array.foldl
-        (\maybeNode acc ->
-            case maybeNode of
-                Just (MonoDefine expr _) ->
-                    go True expr acc
-
-                Just (MonoTailFunc _ expr _) ->
-                    go True expr acc
-
-                _ ->
-                    acc
-        )
-        ( Dict.empty, [] )
-        record.nodes

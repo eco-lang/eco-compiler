@@ -3,7 +3,7 @@ module Compiler.GenerateMlir.Expr exposing
     , generateExpr, unscopedTailCallError
     , coerceResultToType
     , createDummyValue
-    , collectLetBoundNames, addPlaceholderMappings
+    , enterLetChain
     , lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
     , fastRefBaseName
     )
@@ -92,21 +92,22 @@ after the case.
 
 # Let-binding Helpers
 
-@docs collectLetBoundNames, addPlaceholderMappings
+@docs enterLetChain
 @docs lambdaSymbolOf, SplitNeeds, paramSplitAdmissible, paramSplitNeeds, splitNeedsMet, promotableCtorCall, scanChainForwardRefs, tupleBinderPromotable
 @docs fastRefBaseName
 
 -}
 
 import Array exposing (Array)
+import Compiler.Config as Config
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.Core.Name as Name
-import Compiler.Config as Config
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BytesFusion.Emit as BFEmit
 import Compiler.GenerateMlir.BytesFusion.Reify as BFReify
+import Compiler.GenerateMlir.BytesFusion.Scope as Scope exposing (Scope)
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
@@ -121,16 +122,15 @@ import Compiler.IR.Kernel.Abi as KernelAbiTable
 import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
-import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as MonoTraverse
-import Compiler.MonoOpt.LetGroup as LetGroup exposing (ClosureBinding)
 import Compiler.IR.Source.StringLiteral as StringLiteral
 import Compiler.LocalOpt.Typed.DecisionTree as DT
+import Compiler.MonoOpt.LetGroup as LetGroup exposing (ClosureBinding)
 import Data.NonEmptyList as NE
 import Dict
 import Hash exposing (Hashed)
-import Kv
 import List.Extra as ListX
 import Mlir.Mlir exposing (MlirAttr(..), MlirBlock, MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
@@ -353,20 +353,10 @@ fastRefBaseName : Ctx.Context -> FastRef -> String
 fastRefBaseName ctx ( lambdaId, maybeSpec ) =
     case maybeSpec of
         Just specId ->
-            specIdToFuncName ctx.registry specId
+            Ctx.symbolOf specId ctx
 
         Nothing ->
             lambdaSymbolOf ctx lambdaId
-
-
-{-| Returns the MLIR function name of a specialization (`StableNames.symbolOf`):
-the symbol the registry holds for it, or, when the registry holds none, a name
-made from its global and its specialization id. In the second case an id missing
-from the registry crashes.
--}
-specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName =
-    StableNames.symbolOf
 
 
 {-| Creates a placeholder value of `mlirType`, for a place that needs a value
@@ -731,7 +721,7 @@ place of a call to it, coerced to the ABI type of `sig`'s return type, so that
 the value is the one the call would have returned.
 
 A constant thunk is a zero-argument global listed, with its body, in the
-context's `arity0BySpec` table (`Ctx.ConstThunkRef`). Emitting the body lets
+context's `constants` table (`Ctx.ConstThunkRef`). Emitting the body lets
 later passes fold the constant.
 
 The body is generated in a fresh lexical scope: the variable mappings and the
@@ -747,9 +737,11 @@ generateConstThunkRef ctx sig body =
             { ctx
                 | varMappings = Dict.empty
                 , currentLetSiblings = Dict.empty
+                , leftLets = Dict.empty
+                , letChain = []
                 , localEvaluatorParams = Dict.empty
                 , splitAggParams = Dict.empty
-                , decoderExprs = Dict.empty
+                , fusionScope = Scope.empty
                 , fwdRefdLetNames = Set.empty
                 , tailRecLetBody = Nothing
                 , sretTailLayout = Nothing
@@ -771,9 +763,11 @@ generateConstThunkRef ctx sig body =
         { ctxC
             | varMappings = ctx.varMappings
             , currentLetSiblings = ctx.currentLetSiblings
+            , leftLets = ctx.leftLets
+            , letChain = ctx.letChain
             , localEvaluatorParams = ctx.localEvaluatorParams
             , splitAggParams = ctx.splitAggParams
-            , decoderExprs = ctx.decoderExprs
+            , fusionScope = ctx.fusionScope
             , fwdRefdLetNames = ctx.fwdRefdLetNames
             , tailRecLetBody = ctx.tailRecLetBody
             , sretTailLayout = ctx.sretTailLayout
@@ -786,7 +780,7 @@ generateConstThunkRef ctx sig body =
 The arity comes from the specialization's signature, because `monoType` can be
 a type variable even when the global is a function. A global with parameters
 becomes an `eco.papCreate` with no captures. A global with none is looked up in
-the context's `arity0BySpec` table, which can say that its value is the null word
+the context's `constants` table, which can say that its value is the null word
 of a nullable type, a null-cons word or the embedded `Nothing` constant, and it
 then becomes that constant. The table can also give a constant thunk's body,
 which is emitted in place (`generateConstThunkRef`). A global that is not in the
@@ -802,7 +796,7 @@ generateVarGlobal ctx specId monoType =
 
         funcName : String
         funcName =
-            specIdToFuncName ctx.registry specId
+            Ctx.symbolOf specId ctx
 
         sig : Ctx.FuncSignature
         sig =
@@ -813,7 +807,7 @@ generateVarGlobal ctx specId monoType =
             List.length sig.paramTypes
     in
     if arity == 0 then
-        case Kv.get specId ctx.arity0BySpec of
+        case Reads.inSlice specId ctx.tables.constants of
             Just (Ctx.NullWordRef nullWord) ->
                 let
                     ( ctx2, constOp ) =
@@ -1305,28 +1299,31 @@ generateClosure ctx closureInfo body monoType =
 
 
 {-| Returns the MLIR function name of an anonymous lambda: its stable symbol
-(`StableNames.lambdaSymbols`) when `Ctx.lambdaSymbols` has one, and otherwise its legacy
+(`StableNames.lambdaSymbols`) when closures have stable names, and otherwise its legacy
 symbol `<home>_lambda_<uid>` (`StableNames.legacyLambdaSymbol`).
 
 The uid in a legacy symbol comes from a counter that runs over the whole
-program, so with `names.stable` on a lambda missing from the table crashes the
-compiler. Two cases keep the legacy symbol even then: a negative uid, which is
-that of a closure code generation makes itself, and an empty table, as for a graph
-with no closures.
+program, so a closure missing from the table of stable names crashes the compiler. One
+with a negative uid, which code generation makes itself, keeps the legacy symbol even then.
 
 -}
 lambdaSymbolOf : Ctx.Context -> Mono.LambdaId -> String
 lambdaSymbolOf ctx ((Mono.AnonymousLambda _ uid) as lambdaId) =
-    case Dict.get uid ctx.lambdaSymbols of
-        Just sym ->
-            sym
-
+    case ctx.tables.lambdaSymbols of
         Nothing ->
-            if ctx.ecoConfig.names.stable && uid >= 0 && not (Dict.isEmpty ctx.lambdaSymbols) then
-                crash ("stable names: closure " ++ StableNames.legacyLambdaSymbol lambdaId ++ " has no stable symbol (legacyLambdaSymbols, NAME_001)")
+            StableNames.legacyLambdaSymbol lambdaId
+
+        Just symbols ->
+            if uid < 0 then
+                StableNames.legacyLambdaSymbol lambdaId
 
             else
-                StableNames.legacyLambdaSymbol lambdaId
+                case Reads.lambdaInSlice uid symbols of
+                    Just sym ->
+                        sym
+
+                    Nothing ->
+                        crash ("stable names: closure " ++ StableNames.legacyLambdaSymbol lambdaId ++ " has no stable symbol (legacyLambdaSymbols, NAME_001)")
 
 
 
@@ -2953,7 +2950,7 @@ generateClosureApplication ctx kind func args resultType callInfo =
                 }
 
 
-{-| Boxes the Bool (`i1`) values among `argsWithTypes` and leaves every other
+{-| Boxes the Bool (`i1`) values among `argsWithTypes`, puts the value aggregates on the heap, and leaves every other
 value, including Int, Float and Char, as it is. This is the preparation for
 passing values into a closure when nothing is known about what it takes.
 -}
@@ -2963,7 +2960,7 @@ boxArgsForClosureBoundary ctx argsWithTypes =
         ( opsReversed, argsReversed, ctxFinal ) =
             List.foldl
                 (\( var, mlirTy ) ( opsAcc, argsAcc, ctxAcc ) ->
-                    if mlirTy == I1 then
+                    if mlirTy == I1 || Types.isAggValueType mlirTy then
                         let
                             ( boxOps, boxedVar, ctx1 ) =
                                 boxToEcoValue ctxAcc var mlirTy
@@ -3084,161 +3081,90 @@ tryInlinedDecodeFusion ctx def body =
     else
         case def of
             Mono.MonoDef defName decoderExpr ->
-                tryDecodeFusionWithBindings ctx [ ( defName, decoderExpr ) ] body
+                tryDecodeFusionWithBindings { ctx | letChain = [] } [ ( defName, decoderExpr ) ] body
 
             Mono.MonoTailDef _ _ _ ->
                 Nothing
 
 
-{-| Produces the callback bytes fusion uses to compile an ordinary expression
-left inside a fused encoder or decoder.
-
-Reification walks past let bindings without compiling them, so such an
-expression can name a variable that was never given an SSA value. Before
-compiling, such a variable is replaced by the expression `fusedLets` binds it to,
-as `resolveFusedLets` describes.
-A variable that is in `varMappings` is left alone.
-
+{-| Compiles an ordinary expression left inside a fused encoder or decoder. Reification has made it one that means what it says at
+the place of the fused code. What it binds inside itself is out of scope afterwards.
 -}
-bfExprCompiler : Dict.Dict Name.Name Mono.MonoExpr -> BFEmit.ExprCompiler
-bfExprCompiler fusedLets monoExpr compilerCtx =
+bfExprCompiler : BFEmit.ExprCompiler
+bfExprCompiler monoExpr ctx =
     let
         result =
-            generateExpr compilerCtx (resolveFusedLets fusedLets compilerCtx monoExpr)
+            generateExpr ctx monoExpr
     in
     { ops = result.ops
     , resultVar = result.resultVar
     , resultType = result.resultType
-    , ctx = result.ctx
+    , ctx = Ctx.leaveInPlace ctx result.ctx
     }
 
 
-{-| Returns `expr` with each variable expression whose name has no entry in
-`varMappings`, and that nothing inside `expr` binds (a destructuring, a `let` or a
-closure parameter), replaced by the expression it is bound to in `fusedLets`,
-recursively. A variable not found there is left as it is.
+{-| Returns the names of the `let`s inside `exprs` whose values are there to use after `exprs` have been compiled, which took the
+context from `before` to `after`.
+
+A fused decoder is found by looking into expressions that have been compiled as well, such as the decoder argument of
+`decode`. What a `let` in one of them bound must not be computed again, if it is certain which value the name had: compiling them
+mapped the name anew or left the `let` (`Ctx.leaveLet`), and nothing else in them, nor among `others`, binds the same name. A
+`let` in a lambda or a branch leaves no value. `Ctx.reuseLets` gives the names their values for the fused code.
+
 -}
-resolveFusedLets : Dict.Dict Name.Name Mono.MonoExpr -> Ctx.Context -> Mono.MonoExpr -> Mono.MonoExpr
-resolveFusedLets fusedLets ctx expr =
+compiledLets : Ctx.Context -> Ctx.Context -> List Name.Name -> List Mono.MonoExpr -> Set.Set Name.Name
+compiledLets before after others exprs =
     let
-        -- A name bound inside `expr` is defined where it is used, so it is not
-        -- looked up elsewhere: a let of the same name in some inlined body is
-        -- a different variable. Leaving it also keeps a closure inside `expr`
-        -- exactly as written: a lambda compiled both here and from its own
-        -- binding must be the same code, since both have one name.
-        destructured : Set.Set Name.Name
-        destructured =
+        count : Name.Name -> Dict.Dict Name.Name Int -> Dict.Dict Name.Name Int
+        count name tally =
+            Dict.insert name (1 + Maybe.withDefault 0 (Dict.get name tally)) tally
+
+        countBinders : Mono.MonoExpr -> Dict.Dict Name.Name Int -> Dict.Dict Name.Name Int
+        countBinders expr start =
             MonoTraverse.foldExpr
                 (\e acc ->
                     case e of
-                        Mono.MonoDestruct (Mono.MonoDestructor n _ _) _ _ ->
-                            Set.insert n acc
-
                         Mono.MonoLet (Mono.MonoDef n _) _ _ ->
-                            Set.insert n acc
+                            count n acc
 
                         Mono.MonoLet (Mono.MonoTailDef n params _) _ _ ->
-                            List.foldl (\( p, _ ) a -> Set.insert p a) (Set.insert n acc) params
+                            List.foldl (\( p, _ ) a -> count p a) (count n acc) params
+
+                        Mono.MonoDestruct (Mono.MonoDestructor n _ _) _ _ ->
+                            count n acc
 
                         Mono.MonoClosure info _ _ ->
-                            List.foldl (\( p, _ ) a -> Set.insert p a) acc info.params
+                            List.foldl (\( p, _ ) a -> count p a) acc info.params
 
                         _ ->
                             acc
                 )
-                Set.empty
+                start
                 expr
+
+        counts : Dict.Dict Name.Name Int
+        counts =
+            List.foldl countBinders (List.foldl count Dict.empty others) exprs
+
+        ssaVarIn : Ctx.Context -> Name.Name -> Maybe String
+        ssaVarIn ctx name =
+            Dict.get name ctx.varMappings |> Maybe.map .ssaVar
+
+        mappedAnew : Name.Name -> Bool
+        mappedAnew name =
+            (ssaVarIn after name /= Nothing && ssaVarIn after name /= ssaVarIn before name)
+                || (Dict.member name after.leftLets && Dict.get name after.leftLets /= Dict.get name before.leftLets)
     in
-    MonoTraverse.mapExpr
-        (\e ->
-            case e of
-                Mono.MonoVarLocal name _ ->
-                    if Dict.member name ctx.varMappings || Set.member name destructured then
-                        Nothing
+    Dict.foldl
+        (\name n acc ->
+            if n == 1 && mappedAnew name then
+                Set.insert name acc
 
-                    else
-                        case Dict.get name fusedLets of
-                            Just bound ->
-                                Just (resolveFusedLets fusedLets ctx bound)
-
-                            Nothing ->
-                                Nothing
-
-                _ ->
-                    Nothing
+            else
+                acc
         )
-        expr
-
-
-{-| Returns the let bindings anywhere in `expr`, by name, leaving out tail-recursive
-definitions. Where a name is bound twice, the binding the fold visits last wins.
--}
-collectFusedLets : Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
-collectFusedLets expr =
-    MonoTraverse.foldExpr
-        (\e acc ->
-            case e of
-                Mono.MonoLet (Mono.MonoDef n b) _ _ ->
-                    Dict.insert n b acc
-
-                _ ->
-                    acc
-        )
-        Dict.empty
-        expr
-
-
-{-| Returns, by name, the bindings of `chain` and those that `collectFusedLets`
-finds inside their bound expressions and inside `body`, for `bfExprCompiler`.
--}
-fusedLetsFromChain : List ( Name.Name, Mono.MonoExpr ) -> Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
-fusedLetsFromChain chain body =
-    List.foldl
-        (\( n, b ) acc -> Dict.union (collectFusedLets b) (Dict.insert n b acc))
-        (collectFusedLets body)
-        chain
-
-
-{-| Returns the let bindings inside the decoder `expr` is, leaving out tail-recursive
-definitions, for the expressions a fused decoder leaves to `bfExprCompiler`. A local
-variable is followed through the context's decoder expressions (`decoderExprs`) to
-the expression it names, for a few steps at most.
-
-A decoder that reached fusion inlined keeps the arguments of its combinators in
-`let`s of its own body (`map`'s function, `succeed`'s value). When the decoder is
-passed to `decode` through a variable, that body was compiled as the variable's
-value, not here, so those names are not in scope where the fused decoder is
-emitted; `resolveFusedLets` takes them from here.
-
--}
-decoderLets : Ctx.Context -> Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
-decoderLets ctx expr =
-    let
-        follow fuel e =
-            case e of
-                Mono.MonoVarLocal name _ ->
-                    if fuel <= 0 then
-                        Dict.empty
-
-                    else
-                        case Dict.get name ctx.decoderExprs of
-                            Just bound ->
-                                follow (fuel - 1) bound
-
-                            Nothing ->
-                                Dict.empty
-
-                _ ->
-                    collectFusedLets e
-    in
-    follow 8 expr
-
-
-{-| Returns the let bindings inside any of `exprs`, by name, as `collectFusedLets` does.
--}
-fusedLetsFromExprs : List Mono.MonoExpr -> Dict.Dict Name.Name Mono.MonoExpr
-fusedLetsFromExprs exprs =
-    List.foldl (\e acc -> Dict.union (collectFusedLets e) acc) Dict.empty exprs
+        Set.empty
+        counts
 
 
 {-| Looks through a chain of lets, collecting their bindings in `bindings`
@@ -3255,14 +3181,32 @@ normally.
 tryDecodeFusionWithBindings : Ctx.Context -> List ( Name.Name, Mono.MonoExpr ) -> Mono.MonoExpr -> Maybe ExprResult
 tryDecodeFusionWithBindings ctx bindings body =
     case body of
-        Mono.MonoDestruct _ innerBody _ ->
-            case findKernelDecodeCall innerBody of
+        Mono.MonoDestruct (Mono.MonoDestructor runName path _) innerBody _ ->
+            case findKernelDecodeCall runName innerBody of
                 Just bytesExpr ->
-                    case resolveDecoderExpr ctx.registry ctx.decoderExprs bindings of
-                        Just decoderNode ->
+                    let
+                        scope : Scope
+                        scope =
+                            List.foldr (\( name, expr ) -> Scope.bindLet name expr) ctx.fusionScope bindings
+
+                        -- The variable that holds the decoder which `decode` was given.
+                        decoderExpr : Mono.MonoExpr
+                        decoderExpr =
+                            Mono.MonoVarLocal (MonoTraverse.pathRoot path) Mono.MUnit
+                    in
+                    case BFReify.reifyDecoder ctx.tables.keys Set.empty scope decoderExpr of
+                        Just foundNode ->
                             let
                                 ( bindingOps, ctx0 ) =
                                     compileSkippedBindings ctx (List.reverse bindings)
+
+                                compiled : Set.Set Name.Name
+                                compiled =
+                                    compiledLets ctx ctx0 (List.map Tuple.first bindings) (List.map Tuple.second bindings)
+
+                                decoderNode =
+                                    BFReify.reifyDecoder ctx.tables.keys compiled scope decoderExpr
+                                        |> Maybe.withDefault foundNode
 
                                 ( bytesOps, bytesArgsWithTypes, ctx1 ) =
                                     generateExprListTyped ctx0 [ bytesExpr ]
@@ -3279,18 +3223,15 @@ tryDecodeFusionWithBindings ctx bindings body =
                                 decoderOps =
                                     BFReify.decoderNodeToOps decoderNode
 
-                                exprCompiler : BFEmit.ExprCompiler
-                                exprCompiler =
-                                    bfExprCompiler (fusedLetsFromChain bindings body)
-
+                                -- Names of the bytes argument are not in scope in the decoder.
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder (nullWordOf ctx (Mono.typeOf innerBody)) exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx (Mono.typeOf innerBody)) bfExprCompiler (Ctx.reuseLets compiled (Ctx.leaveInPlace ctx0 ctx1)) bytesVar decoderOps
                             in
                             Just
                                 { ops = bindingOps ++ bytesOps ++ mlirOps
                                 , resultVar = resultVar
                                 , resultType = Types.ecoValue
-                                , ctx = ctx2
+                                , ctx = Ctx.leaveInPlace ctx ctx2
                                 }
 
                         Nothing ->
@@ -3306,82 +3247,29 @@ tryDecodeFusionWithBindings ctx bindings body =
             Nothing
 
 
-{-| Returns the first of `bindings` (innermost first) whose expression reifies
-as a decoder. A binding that is a variable can be followed to the expression it
-names, in the context's cache of decoder expressions or in an outer binding of
-the chain (`resolveDecoderByName`).
+{-| Returns `decoderExpr` reified as a decoder, if it can be. It is an argument of a saturated `Bytes.decode` call whose arguments
+`args` have been compiled, which took the context from `before` to `after`. Reification can see
+through a variable to the decoder a `let` around the call bound it to. The context returned is the one to emit the decoder with. While `bytesFusion.decode` is off nothing is reified, so the
+call stays a kernel call.
 -}
-resolveDecoderExpr : Mono.SpecializationRegistry -> Dict.Dict String Mono.MonoExpr -> List ( Name.Name, Mono.MonoExpr ) -> Maybe BFReify.DecoderNode
-resolveDecoderExpr registry decoderExprs bindings =
-    case bindings of
-        [] ->
-            Nothing
+resolveDecoderNode : Ctx.Context -> Ctx.Context -> List Mono.MonoExpr -> Mono.MonoExpr -> Maybe ( BFReify.DecoderNode, Ctx.Context )
+resolveDecoderNode before after args decoderExpr =
+    if before.ecoConfig.bytesFusion.decode then
+        case BFReify.reifyDecoder before.tables.keys Set.empty before.fusionScope decoderExpr of
+            Just node ->
+                let
+                    compiled : Set.Set Name.Name
+                    compiled =
+                        compiledLets before after [] args
+                in
+                Just
+                    ( BFReify.reifyDecoder before.tables.keys compiled before.fusionScope decoderExpr
+                        |> Maybe.withDefault node
+                    , Ctx.reuseLets compiled after
+                    )
 
-        ( _, expr ) :: rest ->
-            case BFReify.reifyDecoder registry decoderExprs expr of
-                Just node ->
-                    Just node
-
-                Nothing ->
-                    case expr of
-                        Mono.MonoVarLocal name _ ->
-                            case resolveDecoderByName registry decoderExprs name rest of
-                                Just node ->
-                                    Just node
-
-                                Nothing ->
-                                    case Dict.get name decoderExprs of
-                                        Just outerExpr ->
-                                            case BFReify.reifyDecoder registry decoderExprs outerExpr of
-                                                Just node ->
-                                                    Just node
-
-                                                Nothing ->
-                                                    resolveDecoderExpr registry decoderExprs rest
-
-                                        Nothing ->
-                                            resolveDecoderExpr registry decoderExprs rest
-
-                        _ ->
-                            resolveDecoderExpr registry decoderExprs rest
-
-
-{-| Returns the decoder that the binding of `targetName` in `bindings`
-reifies to, following a chain of variable-to-variable bindings outwards.
--}
-resolveDecoderByName : Mono.SpecializationRegistry -> Dict.Dict String Mono.MonoExpr -> Name.Name -> List ( Name.Name, Mono.MonoExpr ) -> Maybe BFReify.DecoderNode
-resolveDecoderByName registry decoderExprs targetName bindings =
-    case bindings of
-        [] ->
-            Nothing
-
-        ( name, expr ) :: rest ->
-            if name == targetName then
-                case BFReify.reifyDecoder registry decoderExprs expr of
-                    Just node ->
-                        Just node
-
-                    Nothing ->
-                        case expr of
-                            Mono.MonoVarLocal innerName _ ->
-                                resolveDecoderByName registry decoderExprs innerName rest
-
-                            _ ->
-                                Nothing
-
-            else
-                resolveDecoderByName registry decoderExprs targetName rest
-
-
-{-| Returns `expr` reified as a decoder, if it can be. Reification can see
-through a variable to a decoder expression recorded in the context's
-`decoderExprs`. While `bytesFusion.decode` is off nothing is reified, so the
-saturated `Bytes.decode` calls that use this stay kernel calls.
--}
-resolveDecoderNode : Ctx.Context -> Mono.MonoExpr -> Maybe BFReify.DecoderNode
-resolveDecoderNode ctx expr =
-    if ctx.ecoConfig.bytesFusion.decode then
-        BFReify.reifyDecoder ctx.registry ctx.decoderExprs expr
+            Nothing ->
+                Nothing
 
     else
         Nothing
@@ -3488,16 +3376,13 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
 
         _ ->
             let
-                localCache : Dict.Dict String Mono.MonoExpr
-                localCache =
-                    List.foldl
-                        (\( n, e ) acc -> Dict.insert n e acc)
-                        ctx.decoderExprs
-                        accumulated
+                scope : Scope
+                scope =
+                    List.foldr (\( name, expr ) -> Scope.bindLet name expr) ctx.fusionScope accumulated
             in
             case
                 if ctx.ecoConfig.bytesFusion.enabled then
-                    BFReify.reifyEncoderWith ctx.inlineBodies ctx.registry localCache encoderExpr
+                    BFReify.reifyEncoderWith ctx.tables.inlineBodies ctx.tables.keys scope encoderExpr
 
                 else
                     Nothing
@@ -3510,10 +3395,6 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
                         loopOps =
                             BFReify.nodesToOps nodes
 
-                        exprCompiler : BFEmit.ExprCompiler
-                        exprCompiler =
-                            bfExprCompiler (fusedLetsFromChain accumulated encoderExpr)
-
                         ( bindingOps, ctxAfterBindings ) =
                             compileSkippedBindings ctx (liveBindings (BFReify.nodeExprs reifiedNodes) accumulated)
 
@@ -3523,7 +3404,7 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
                                 (\( name, listExpr ) ( opsAcc, ctxAcc ) ->
                                     let
                                         listResult =
-                                            exprCompiler listExpr ctxAcc
+                                            bfExprCompiler listExpr ctxAcc
                                     in
                                     ( opsAcc ++ listResult.ops
                                     , Ctx.addVarMapping name listResult.resultVar listResult.resultType listResult.ctx
@@ -3533,13 +3414,15 @@ tryEncoderFusionWithBindings ctx accumulated encoderExpr =
                                 loopLists
 
                         ( mlirOps, bufferVar, ctx2 ) =
-                            BFEmit.emitFusedEncoder exprCompiler ctxAfterLists loopOps
+                            BFEmit.emitFusedEncoder bfExprCompiler ctxAfterLists loopOps
                     in
                     Just
                         { ops = bindingOps ++ loopListOps ++ mlirOps
                         , resultVar = bufferVar
                         , resultType = Types.ecoValue
-                        , ctx = queueSkippedLambdas (encoderExpr :: List.map Tuple.second accumulated) ctx2
+                        , ctx =
+                            -- The names of the lists are the same in every fused encoder, and this one can be inside another.
+                            queueSkippedLambdas (encoderExpr :: List.map Tuple.second accumulated) (Ctx.leaveInPlace ctx ctx2)
                         }
 
                 Nothing ->
@@ -3636,7 +3519,7 @@ tryBytesEncodeFusion ctx func args =
 -}
 globalBytesFunction : Ctx.Context -> Int -> Maybe String
 globalBytesFunction ctx specId =
-    case Registry.lookupSpecKey specId ctx.registry of
+    case Reads.inSlice specId ctx.tables.keys of
         Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
             if pkg == Pkg.bytes && moduleName == "Bytes.Encode" && name == "encode" then
                 Just "encode"
@@ -3686,21 +3569,48 @@ decodeCall ctx resVar args resultType =
 
 
 {-| Returns the bytes argument of a two-argument kernel `Bytes.decode` call,
-found at `expr` or under any number of lets.
+found at `expr` or under any number of lets, when its first argument is the variable `runName`, the function inside the decoder. A
+`let` that the bytes argument reads is put around it.
 -}
-findKernelDecodeCall : Mono.MonoExpr -> Maybe Mono.MonoExpr
-findKernelDecodeCall expr =
+findKernelDecodeCall : Name.Name -> Mono.MonoExpr -> Maybe Mono.MonoExpr
+findKernelDecodeCall runName expr =
+    let
+        reads : Name.Name -> Mono.MonoExpr -> Bool
+        reads name e =
+            List.member name (Closure.findFreeLocals Set.empty e)
+    in
     case expr of
-        Mono.MonoCall _ (Mono.MonoVarKernel _ _ "Bytes" "decode" _) args _ _ ->
-            case args of
-                [ _, bytesExpr ] ->
-                    Just bytesExpr
+        Mono.MonoCall _ (Mono.MonoVarKernel _ _ "Bytes" "decode" _) [ Mono.MonoVarLocal name _, bytesExpr ] _ _ ->
+            if name == runName && not (reads runName bytesExpr) then
+                Just bytesExpr
 
-                _ ->
-                    Nothing
+            else
+                Nothing
 
-        Mono.MonoLet _ innerBody _ ->
-            findKernelDecodeCall innerBody
+        Mono.MonoLet def innerBody _ ->
+            let
+                name : Name.Name
+                name =
+                    case def of
+                        Mono.MonoDef n _ ->
+                            n
+
+                        Mono.MonoTailDef n _ _ ->
+                            n
+            in
+            if name == runName then
+                Nothing
+
+            else
+                findKernelDecodeCall runName innerBody
+                    |> Maybe.map
+                        (\bytesExpr ->
+                            if reads name bytesExpr then
+                                Mono.MonoLet def bytesExpr (Mono.typeOf bytesExpr)
+
+                            else
+                                bytesExpr
+                        )
 
         _ ->
             Nothing
@@ -3755,56 +3665,52 @@ ordinary function, which takes the boxed values, is called.
 -}
 tryPsplitCall : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe ExprResult
 tryPsplitCall ctx func args =
-    if Dict.isEmpty ctx.psplitPromoted then
-        Nothing
+    case func of
+        Mono.MonoVarGlobal _ specId _ ->
+            case Reads.inSlice specId ctx.tables.paramSplit of
+                Just info ->
+                    if List.length args == List.length info.paramPlans then
+                        let
+                            callArgs : List PsplitCallArg
+                            callArgs =
+                                List.map2
+                                    (\mPlan arg ->
+                                        case mPlan of
+                                            Just plan ->
+                                                PsplitPromoted plan (Maybe.withDefault (PsplitBoxed arg) (psplitArg ctx plan arg))
 
-    else
-        case func of
-            Mono.MonoVarGlobal _ specId _ ->
-                case Dict.get specId ctx.psplitPromoted of
-                    Just info ->
-                        if List.length args == List.length info.paramPlans then
-                            let
-                                callArgs : List PsplitCallArg
-                                callArgs =
-                                    List.map2
-                                        (\mPlan arg ->
-                                            case mPlan of
-                                                Just plan ->
-                                                    PsplitPromoted plan (Maybe.withDefault (PsplitBoxed arg) (psplitArg ctx plan arg))
+                                            Nothing ->
+                                                PsplitPlain arg
+                                    )
+                                    info.paramPlans
+                                    args
 
-                                                Nothing ->
-                                                    PsplitPlain arg
-                                        )
-                                        info.paramPlans
-                                        args
+                            inPieces : PsplitCallArg -> Bool
+                            inPieces callArg =
+                                case callArg of
+                                    PsplitPromoted _ (PsplitBoxed _) ->
+                                        False
 
-                                inPieces : PsplitCallArg -> Bool
-                                inPieces callArg =
-                                    case callArg of
-                                        PsplitPromoted _ (PsplitBoxed _) ->
-                                            False
+                                    PsplitPromoted _ _ ->
+                                        True
 
-                                        PsplitPromoted _ _ ->
-                                            True
-
-                                        PsplitPlain _ ->
-                                            False
-                            in
-                            if List.any inPieces callArgs then
-                                Just (emitPsplitCall ctx specId callArgs)
-
-                            else
-                                Nothing
+                                    PsplitPlain _ ->
+                                        False
+                        in
+                        if List.any inPieces callArgs then
+                            Just (emitPsplitCall ctx specId callArgs)
 
                         else
                             Nothing
 
-                    Nothing ->
+                    else
                         Nothing
 
-            _ ->
-                Nothing
+                Nothing ->
+                    Nothing
+
+        _ ->
+            Nothing
 
 
 {-| One argument of a call to a `$psplit` worker: an argument passed as it is,
@@ -3854,7 +3760,7 @@ psplitArg ctx plan arg =
                     Nothing
 
         Mono.MonoCall _ (Mono.MonoVarGlobal _ sid _) cargs _ _ ->
-            case ( plan.spec, Kv.get sid ctx.ctorBySpec ) of
+            case ( plan.spec, Reads.inSlice sid ctx.tables.constructors ) of
                 ( Ctx.SplitCtor clayout, Just shape ) ->
                     if shape.name == clayout.name && List.length cargs == List.length clayout.fields then
                         Just (PsplitElements cargs)
@@ -3863,7 +3769,7 @@ psplitArg ctx plan arg =
                         Nothing
 
                 _ ->
-                    case ( plan.spec, Kv.get sid ctx.sretPromoted ) of
+                    case ( plan.spec, Reads.inSlice sid ctx.tables.structReturn ) of
                         ( Ctx.SplitTuple _, Just sinfo ) ->
                             if Mono.tupleToList sinfo.slotTypes == plan.slotTypes then
                                 Just (PsplitSretCall sid cargs sinfo)
@@ -3921,7 +3827,7 @@ emitPsplitCall : Ctx.Context -> Int -> List PsplitCallArg -> ExprResult
 emitPsplitCall ctx specId callArgs =
     let
         funcName =
-            specIdToFuncName ctx.registry specId
+            Ctx.symbolOf specId ctx
 
         sig =
             Ctx.signatureOf specId ctx
@@ -4119,7 +4025,7 @@ nullableValueCall ctx func args resultType =
     -- The type lookup last: most calls are not of a one-field constructor.
     case ( func, args ) of
         ( Mono.MonoVarGlobal _ specId _, [ arg ] ) ->
-            case Kv.get specId ctx.ctorBySpec of
+            case Reads.inSlice specId ctx.tables.constructors of
                 Just shape ->
                     case Ctx.nullableInfo "Expr.nullableValueCall" ctx resultType of
                         Just info ->
@@ -4179,7 +4085,7 @@ tryCtorInlineHeap ctx func args resultType =
     else
         case func of
             Mono.MonoVarGlobal _ specId _ ->
-                case Kv.get specId ctx.ctorBySpec of
+                case Reads.inSlice specId ctx.tables.constructors of
                     Just shape ->
                         if
                             (List.length args == List.length shape.fieldTypes)
@@ -4233,12 +4139,12 @@ tryHashedSpineCall ctx func args resultType callInfo =
     if ctx.ecoConfig.hashIntrinsic && ctx.ecoConfig.hashedSpine then
         case ( func, args ) of
             ( Mono.MonoVarKernel region _ "FNV" "hashed" _, [ arg ] ) ->
-                case ( HashedSpine.promotedCallee ctx.hashedPromoted arg, arg ) of
+                case ( HashedSpine.promotedCallee ctx.tables.hashed arg, arg ) of
                     ( Just specId, Mono.MonoCall _ _ calleeArgs _ _ ) ->
                         Just (generateHashedWorkerCall ctx specId calleeArgs)
 
                     _ ->
-                        if HashedSpine.worthPushing ctx.ctorBySpec ctx.hashedPromoted arg then
+                        if HashedSpine.worthPushing ctx.tables.constructors ctx.tables.hashed arg then
                             Just
                                 (generateExpr ctx
                                     (HashedSpine.push
@@ -4278,7 +4184,7 @@ generateHashedWorkerCall ctx specId args =
             Ctx.freshVar ctx2
 
         ( ctx4, callOp ) =
-            Ops.ecoCallNamed ctx3 resultVar (specIdToFuncName ctx.registry specId ++ "$hashed") argVarPairs Types.ecoValue
+            Ops.ecoCallNamed ctx3 resultVar (Ctx.symbolOf specId ctx ++ "$hashed") argVarPairs Types.ecoValue
     in
     { ops = argOps ++ boxOps ++ [ callOp ]
     , resultVar = resultVar
@@ -4348,7 +4254,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                 maybeCoreInfo : Maybe ( String, String )
                 maybeCoreInfo =
-                    case Registry.lookupSpecKey specId ctx.registry of
+                    case Reads.inSlice specId ctx.tables.keys of
                         Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ) ->
                             if pkg == Pkg.core then
                                 Just ( coreIntrinsicHome moduleName, name )
@@ -4392,23 +4298,19 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                     }
 
                 ( Just "decode", [ ( decoderExpr, decoderArg ), ( _, bytesArg ) ] ) ->
-                    case resolveDecoderNode ctx decoderExpr of
-                        Just decoderNode ->
+                    case resolveDecoderNode ctx ctx1 args decoderExpr of
+                        Just ( decoderNode, fusionCtx ) ->
                             let
                                 decoderOps =
                                     BFReify.decoderNodeToOps decoderNode
 
-                                exprCompiler : BFEmit.ExprCompiler
-                                exprCompiler =
-                                    bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
-
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 (Tuple.first bytesArg) decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) bfExprCompiler fusionCtx (Tuple.first bytesArg) decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
                             , resultType = Types.ecoValue
-                            , ctx = ctx2
+                            , ctx = Ctx.leaveInPlace ctx1 ctx2
                             }
 
                         Nothing ->
@@ -4470,7 +4372,7 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                                     let
                                         funcName : String
                                         funcName =
-                                            specIdToFuncName ctx.registry specId
+                                            Ctx.symbolOf specId ctx
 
                                         sig : Ctx.FuncSignature
                                         sig =
@@ -4828,23 +4730,19 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
                     }
 
                 ( "Bytes", "decode", [ ( decoderExpr, _ ), ( _, ( bytesVar, _ ) ) ] ) ->
-                    case resolveDecoderNode ctx decoderExpr of
-                        Just decoderNode ->
+                    case resolveDecoderNode ctx ctx1 args decoderExpr of
+                        Just ( decoderNode, fusionCtx ) ->
                             let
                                 decoderOps =
                                     BFReify.decoderNodeToOps decoderNode
 
-                                exprCompiler : BFEmit.ExprCompiler
-                                exprCompiler =
-                                    bfExprCompiler (Dict.union (fusedLetsFromExprs args) (decoderLets ctx decoderExpr))
-
                                 ( mlirOps, resultVar, ctx2 ) =
-                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) exprCompiler ctx1 bytesVar decoderOps
+                                    BFEmit.emitFusedDecoder (nullWordOf ctx resultType) bfExprCompiler fusionCtx bytesVar decoderOps
                             in
                             { ops = argOps ++ mlirOps
                             , resultVar = resultVar
                             , resultType = Types.ecoValue
-                            , ctx = ctx2
+                            , ctx = Ctx.leaveInPlace ctx1 ctx2
                             }
 
                         Nothing ->
@@ -4883,7 +4781,6 @@ generateSaturatedCallPlain ctx kind func args resultType callInfo =
 
                         Nothing ->
                             genericKernelCall ()
-
 
         Mono.MonoVarLocal name _ ->
             let
@@ -5385,26 +5282,95 @@ mlirTypeToApproxMonoType mlirType =
             Mono.MUnit
 
 
+{-| Returns the names of the chain of lets that `def` belongs to from `def` on, and the context to generate `def` in.
+
+A _chain_ is a run of lets, each the body of the one before, that bind different names. Its definitions can refer to later ones.
+It is worked out once, at its first let, the _head_, which gives every name of it a placeholder. From then on `letChain` alone says what
+belongs to it: a let that binds the next name of `letChain` is in the chain, and any other let is the head of another one. So a
+let that binds a name of the chain again gets its placeholder only when all definitions before it have been generated, and those
+that read the name still find the first binding.
+
+The names returned are the current siblings (`currentLetSiblings`), and no others are, since a closure that took an outer
+variable for a sibling would refer to an SSA value of another function. `letChain` is set to them. Whoever generates the definition
+empties it for that, and gives the names after `def` to the body.
+
+-}
+enterLetChain : Ctx.Context -> Mono.MonoDef -> Mono.MonoExpr -> ( List Name.Name, Ctx.Context )
+enterLetChain ctx def body =
+    let
+        ( names, ctx1 ) =
+            if isInLetChain ctx def then
+                ( ctx.letChain, ctx )
+
+            else
+                let
+                    chain : List Name.Name
+                    chain =
+                        collectLetBoundNames (Mono.MonoLet def body Mono.MUnit)
+                in
+                ( chain, addPlaceholderMappings chain ctx )
+
+        siblings : Dict.Dict Name.Name Ctx.VarInfo
+        siblings =
+            List.foldl
+                (\name acc ->
+                    case Dict.get name ctx1.varMappings of
+                        Just info ->
+                            Dict.insert name info acc
+
+                        Nothing ->
+                            acc
+                )
+                Dict.empty
+                names
+    in
+    ( names, { ctx1 | currentLetSiblings = siblings, letChain = names } )
+
+
+{-| Returns whether `def` is the next definition of the chain of lets being generated.
+-}
+isInLetChain : Ctx.Context -> Mono.MonoDef -> Bool
+isInLetChain ctx def =
+    List.head ctx.letChain == Just (boundName def)
+
+
 {-| Returns the names bound by the chain of lets at the head of `expr`, outermost
-first, stopping at the first expression that is not a let.
+first, stopping at the first expression that is not a let. A let that binds a name again ends the chain
+too, and starts another one, since the bindings before it do not mean it by that name.
 -}
 collectLetBoundNames : Mono.MonoExpr -> List Name.Name
 collectLetBoundNames expr =
-    case expr of
-        Mono.MonoLet def body _ ->
-            let
-                defName =
-                    case def of
-                        Mono.MonoDef name _ ->
-                            name
+    let
+        go : Mono.MonoExpr -> Set.Set Name.Name -> List Name.Name -> List Name.Name
+        go e seen namesRev =
+            case e of
+                Mono.MonoLet def body _ ->
+                    let
+                        name =
+                            boundName def
+                    in
+                    if Set.member name seen then
+                        List.reverse namesRev
 
-                        Mono.MonoTailDef name _ _ ->
-                            name
-            in
-            defName :: collectLetBoundNames body
+                    else
+                        go body (Set.insert name seen) (name :: namesRev)
 
-        _ ->
-            []
+                _ ->
+                    List.reverse namesRev
+    in
+    go expr Set.empty []
+
+
+{-| Returns the name that a let definition binds.
+-}
+boundName : Mono.MonoDef -> Name.Name
+boundName def =
+    case def of
+        Mono.MonoDef name _ ->
+            name
+
+        Mono.MonoTailDef name _ _ ->
+            name
 
 
 {-| Returns the context with a _placeholder_ for each of `names`: a fresh SSA
@@ -5413,29 +5379,18 @@ that a closure in a let chain can capture a binding that comes later in the
 chain. The placeholder is defined only if the binding's value is later given
 that SSA name.
 
-A name that already has an entry in `currentLetSiblings`, because an enclosing
-call made placeholders for the whole chain, keeps that entry and gets no new
-placeholder. Other existing mappings of the name, such as a parameter of the
-same name, are overridden.
+Any other binding of the name, such as a parameter, is hidden from here on.
 
 -}
 addPlaceholderMappings : List Name.Name -> Ctx.Context -> Ctx.Context
 addPlaceholderMappings names ctx =
     List.foldl
         (\name acc ->
-            case Dict.get name acc.currentLetSiblings of
-                Just _ ->
-                    acc
-
-                Nothing ->
-                    let
-                        ( ssaVar, acc1 ) =
-                            Ctx.freshVar acc
-
-                        acc2 =
-                            Ctx.addVarMapping name ssaVar Types.ecoValue acc1
-                    in
-                    acc2
+            let
+                ( ssaVar, acc1 ) =
+                    Ctx.freshVar acc
+            in
+            Ctx.addVarMapping name ssaVar Types.ecoValue acc1
         )
         ctx
         names
@@ -5443,27 +5398,22 @@ addPlaceholderMappings names ctx =
 
 {-| Generates a let and its body.
 
-At the head of a let chain (a binding not already among `currentLetSiblings`),
+At the head of a let chain (a binding that is not the next of `letChain`),
 and when the configuration's `aggPromote` flag is on, the chain is scanned once
 for forward references (`scanChainForwardRefs`), and the result is kept in the
 context's `fwdRefdLetNames` while the chain is generated, then restored. A
 group of mutually recursive closures at the head goes to `generateLetGroup`;
 anything else to `generateLetSingle`.
 
+The names bound are out of scope in the returned context, unless the body is Unit, the stand-in for
+a loop body that is generated later from that context.
+
 -}
 generateLet : Ctx.Context -> Mono.MonoDef -> Mono.MonoExpr -> ExprResult
 generateLet ctx def body =
     let
-        headName =
-            case def of
-                Mono.MonoDef n _ ->
-                    n
-
-                Mono.MonoTailDef n _ _ ->
-                    n
-
         isChainHead =
-            not (Dict.member headName ctx.currentLetSiblings)
+            not (isInLetChain ctx def)
 
         ctxScanned =
             if ctx.ecoConfig.aggPromote && isChainHead then
@@ -5475,15 +5425,24 @@ generateLet ctx def body =
         result =
             case LetGroup.detectMutualRecGroup def body of
                 Just ( members, restBody ) ->
-                    generateLetGroup ctxScanned members restBody
+                    generateLetGroup ctxScanned def body members restBody
 
                 Nothing ->
                     generateLetSingle ctxScanned def body
 
         resCtx =
             result.ctx
+
+        ctxOut =
+            { resCtx | fwdRefdLetNames = ctx.fwdRefdLetNames, letChain = ctx.letChain }
     in
-    { result | ctx = { resCtx | fwdRefdLetNames = ctx.fwdRefdLetNames } }
+    case body of
+        Mono.MonoUnit ->
+            -- The binding stays, for a loop body generated from this context.
+            { result | ctx = Ctx.leaveScope ctx ctxOut }
+
+        _ ->
+            { result | ctx = Ctx.leaveLet [ boundName def ] ctx ctxOut }
 
 
 {-| Returns the names bound by the let chain that starts with `def` and
@@ -5508,7 +5467,7 @@ scanChainForwardRefs ctx def body =
                     True
 
                 Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) _ _ _ ->
-                    Kv.member specId ctx.ctorBySpec
+                    Reads.inSlice specId ctx.tables.constructors /= Nothing
 
                 _ ->
                     False
@@ -5630,36 +5589,23 @@ boxed, and a free local with no mapping is left out.
 generateLetSingle : Ctx.Context -> Mono.MonoDef -> Mono.MonoExpr -> ExprResult
 generateLetSingle ctx def body =
     let
-        boundNames =
-            collectLetBoundNames (Mono.MonoLet def body Mono.MUnit)
-
         outerSiblings =
             ctx.currentLetSiblings
 
-        groupVarMappings =
-            addPlaceholderMappings boundNames ctx
+        ( boundNames, ctxInChain ) =
+            enterLetChain ctx def body
 
-        letBoundSiblings =
-            List.foldl
-                (\name acc ->
-                    case Dict.get name groupVarMappings.varMappings of
-                        Just info ->
-                            Dict.insert name info acc
-
-                        Nothing ->
-                            acc
-                )
-                Dict.empty
-                boundNames
+        restOfChain =
+            List.drop 1 boundNames
 
         ctxWithPlaceholders =
             -- tailRecLetBody belongs to this binding only, so lets nested in
             -- the bound expression must not see it.
-            { groupVarMappings | currentLetSiblings = letBoundSiblings, tailRecLetBody = Nothing, sretTailLayout = Nothing }
+            { ctxInChain | letChain = [], tailRecLetBody = Nothing, sretTailLayout = Nothing }
     in
     case def of
         Mono.MonoDef name expr ->
-            case trySretLetBinding ctx ctxWithPlaceholders name expr body of
+            case trySretLetBinding ctx ctxWithPlaceholders restOfChain name expr body of
                 Just sretResult ->
                     sretResult
 
@@ -5695,7 +5641,7 @@ generateLetSingle ctx def body =
                                     if
                                         ctx.ecoConfig.aggPromote
                                             && chainHeadSafe
-                                            && tupleBinderPromotable ctx.splitAggParams ctx.psplitPromoted ctx.fwdRefdLetNames name (Mono.tupleContainerKind elements) analysisBody
+                                            && tupleBinderPromotable ctx.splitAggParams ctx.tables.paramSplit ctx.fwdRefdLetNames name (Mono.tupleContainerKind elements) analysisBody
                                     then
                                         generateTupleCreateValue ctxWithPlaceholders elements monoType
 
@@ -5762,34 +5708,10 @@ generateLetSingle ctx def body =
                             else
                                 ( forceResultVar placeholderVar fixedResult, placeholderVar )
 
-                        -- Names bound only inside the bound expression go out of scope.
+                        -- Names bound inside the bound expression go out of scope.
                         scopedCtx : Ctx.Context
                         scopedCtx =
-                            let
-                                exprCtx =
-                                    exprResult.ctx
-
-                                innerOnly =
-                                    Dict.foldl
-                                        (\k v acc ->
-                                            if Dict.member k ctxWithPlaceholders.varMappings then
-                                                acc
-
-                                            else
-                                                ( k, v.ssaVar ) :: acc
-                                        )
-                                        []
-                                        exprCtx.varMappings
-                            in
-                            case innerOnly of
-                                [] ->
-                                    exprCtx
-
-                                _ ->
-                                    { exprCtx
-                                        | varMappings =
-                                            List.foldl (\( k, _ ) acc -> Dict.remove k acc) exprCtx.varMappings innerOnly
-                                    }
+                            Ctx.leaveInPlace ctxWithPlaceholders exprResult.ctx
 
                         ctx1 : Ctx.Context
                         ctx1 =
@@ -5799,7 +5721,7 @@ generateLetSingle ctx def body =
 
                         bodyResult : ExprResult
                         bodyResult =
-                            generateExpr { ctx1 | sretTailLayout = ctx.sretTailLayout } body
+                            generateExpr { ctx1 | letChain = restOfChain, sretTailLayout = ctx.sretTailLayout } body
 
                         bodyCtx : Ctx.Context
                         bodyCtx =
@@ -5833,8 +5755,7 @@ generateLetSingle ctx def body =
                     List.filter
                         (\n -> not (Dict.member n ctxWithPlaceholders.currentLetSiblings))
                         freeVarNames
-                        |> Set.fromList
-                        |> Set.toList
+                        |> StableNames.sortLocals
 
                 -- A name held as scalar slots has no var mapping, so it is
                 -- rebuilt from its slots, as a whole-value use of it would be.
@@ -5985,7 +5906,7 @@ generateLetSingle ctx def body =
                     Ctx.addVarMapping name placeholderVar exprResult.resultType exprResult.ctx
 
                 bodyResult =
-                    generateExpr { ctx4 | sretTailLayout = ctx.sretTailLayout } body
+                    generateExpr { ctx4 | letChain = restOfChain, sretTailLayout = ctx.sretTailLayout } body
 
                 bodyCtx =
                     bodyResult.ctx
@@ -6001,7 +5922,7 @@ generateLetSingle ctx def body =
 
 
 {-| Generates a group of mutually recursive closures, `members`, as one
-`eco.papCreateGroup` op, and then `body`.
+`eco.papCreateGroup` op, and then `body`. `firstDef` and `chainBody` are the let the group starts with.
 
 Separate `eco.papCreate` ops cannot express closures that capture each other,
 because whichever is built first would capture a value not yet defined. The
@@ -6010,7 +5931,7 @@ given as cross edges rather than as operands. Each member's capture slots
 hold its other captures first, which may be unboxed, then its captures of
 members, which are boxed; each capture of a member is a _cross edge_
 (producer, consumer, slot). That is the order of its `captures`, which
-`Compiler.MonoOpt.LetGroup.orderGroupCaptures` set before the calls to it were
+`Compiler.MonoOpt.LetGroup.orderNode` set before the calls to it were
 stamped, so it is checked here and not changed. Each member is
 created under the name of its `$cap` clone, defines its own placeholder, and
 is queued as a `PendingLambda` whose captures follow the same order.
@@ -6021,38 +5942,24 @@ after the group, and the body is generated with the caller's spine flag.
 -}
 generateLetGroup :
     Ctx.Context
+    -> Mono.MonoDef
+    -> Mono.MonoExpr
     -> List ClosureBinding
     -> Mono.MonoExpr
     -> ExprResult
-generateLetGroup ctx members body =
+generateLetGroup ctx firstDef chainBody members body =
     let
         memberNames =
             List.map .name members
 
-        boundNames =
-            collectLetBoundNames (wrapDefsIntoLet members body)
-
         outerSiblings =
             ctx.currentLetSiblings
 
-        groupVarMappings =
-            addPlaceholderMappings boundNames ctx
-
-        letBoundSiblings =
-            List.foldl
-                (\n acc ->
-                    case Dict.get n groupVarMappings.varMappings of
-                        Just info ->
-                            Dict.insert n info acc
-
-                        Nothing ->
-                            acc
-                )
-                Dict.empty
-                boundNames
+        ( boundNames, ctxInChain ) =
+            enterLetChain ctx firstDef chainBody
 
         ctxWithPlaceholders =
-            { groupVarMappings | currentLetSiblings = letBoundSiblings, sretTailLayout = Nothing }
+            { ctxInChain | letChain = [], sretTailLayout = Nothing }
 
         memberNameSet =
             Set.fromList memberNames
@@ -6207,7 +6114,7 @@ generateLetGroup ctx members body =
                     , params = closureInfo.params
                     , body = member.lambdaBody
                     , returnType = Mono.typeOf member.lambdaBody
-                    , siblingMappings = letBoundSiblings
+                    , siblingMappings = ctxInChain.currentLetSiblings
                     , tailRecSelf = Nothing
                     }
                 )
@@ -6232,7 +6139,7 @@ generateLetGroup ctx members body =
                 members
 
         bodyResult =
-            generateExpr { ctxReady | sretTailLayout = ctx.sretTailLayout } body
+            generateExpr { ctxReady | letChain = List.drop (List.length members) boundNames, sretTailLayout = ctx.sretTailLayout } body
 
         bodyCtx =
             bodyResult.ctx
@@ -6248,7 +6155,7 @@ generateLetGroup ctx members body =
 
 
 {-| Returns the member's closure information when its captures of `memberNames`
-come last, as `Compiler.MonoOpt.LetGroup.orderGroupCaptures` put them, and
+come last, as `Compiler.MonoOpt.LetGroup.orderNode` put them, and
 crashes otherwise, since a later pass must then have changed the group.
 -}
 checkSiblingCapturesLast : Set.Set Name.Name -> ClosureBinding -> Mono.ClosureInfo
@@ -6265,24 +6172,6 @@ checkSiblingCapturesLast memberNames member =
             )
 
 
-{-| Returns a chain of lets binding the closure `members` in order around
-`tail`, every let given the type of `tail`.
--}
-wrapDefsIntoLet : List ClosureBinding -> Mono.MonoExpr -> Mono.MonoExpr
-wrapDefsIntoLet members tail =
-    case members of
-        [] ->
-            tail
-
-        m :: rest ->
-            Mono.MonoLet
-                (Mono.MonoDef m.name
-                    (Mono.MonoClosure m.closureInfo m.lambdaBody m.monoType)
-                )
-                (wrapDefsIntoLet rest tail)
-                (Mono.typeOf tail)
-
-
 
 -- ====== DESTRUCT GENERATION ======
 
@@ -6294,8 +6183,7 @@ The value is read at the ABI type of the path's result type
 (`Patterns.resolvePathResultType`), which is the type computed from the
 containers along the path. The destructor's own type is used instead only
 when the path's type still contains a type variable and the destructor's does
-not. The binding of `name` lasts for `body` only: afterwards any earlier
-mapping of the name is restored.
+not. The binding of `name` lasts for `body` only.
 
 -}
 generateDestruct : Ctx.Context -> Mono.MonoDestructor -> Mono.MonoExpr -> ExprResult
@@ -6320,9 +6208,6 @@ generateDestruct ctx (Mono.MonoDestructor name path destructorMonoType) body =
         ( pathOps, pathVar, ctx1 ) =
             Patterns.generateMonoPath ctx path targetType
 
-        previousMapping =
-            Dict.get name ctx1.varMappings
-
         ctx2 : Ctx.Context
         ctx2 =
             Ctx.addVarMapping name pathVar targetType ctx1
@@ -6330,22 +6215,11 @@ generateDestruct ctx (Mono.MonoDestructor name path destructorMonoType) body =
         bodyResult : ExprResult
         bodyResult =
             generateExpr ctx2 body
-
-        bodyCtx =
-            bodyResult.ctx
-
-        restoredCtx =
-            case previousMapping of
-                Just oldInfo ->
-                    { bodyCtx | varMappings = Dict.insert name oldInfo bodyCtx.varMappings }
-
-                Nothing ->
-                    { bodyCtx | varMappings = Dict.remove name bodyCtx.varMappings }
     in
     { ops = pathOps ++ bodyResult.ops
     , resultVar = bodyResult.resultVar
     , resultType = bodyResult.resultType
-    , ctx = restoredCtx
+    , ctx = Ctx.leaveLet [] ctx bodyResult.ctx
     }
 
 
@@ -7131,17 +7005,17 @@ whose uses are then checked too, unless the alias is in `fwdRefd`;
 the value passed whole at a tail call position whose
 loop parameter is held as slots of the same shape (`splitParams`); or the
 value passed whole to a `$psplit` worker at a position split the same way
-(`psplitTable`). Any other use, such as passing it to another function, capturing it in a
+(`workers`). Any other use, such as passing it to another function, capturing it in a
 closure expression, returning it or binding the name again, makes the answer `False`.
 
 -}
-tupleBinderPromotable : Dict.Dict Name.Name Ctx.SplitParamInfo -> Dict.Dict Int Ctx.PsplitInfo -> Set.Set Name.Name -> Name.Name -> Mono.ContainerKind -> Mono.MonoExpr -> Bool
-tupleBinderPromotable splitParams psplitTable fwdRefd name kind body =
+tupleBinderPromotable : Dict.Dict Name.Name Ctx.SplitParamInfo -> Reads.SpecTable Ctx.PsplitInfo -> Set.Set Name.Name -> Name.Name -> Mono.ContainerKind -> Mono.MonoExpr -> Bool
+tupleBinderPromotable splitParams workers fwdRefd name kind body =
     walkPromo { kind = kind, fwdRefd = fwdRefd, tailSplitOk = tailSplitAllowSet kind splitParams, callSplits = True }
         (Set.singleton name)
         body
         Set.empty
-        |> splitNeedsMet kind psplitTable
+        |> splitNeedsMet kind (\specId -> Reads.inSlice specId workers)
 
 
 {-| Returns the constructor's shape when the call bound to `name` is to be built
@@ -7186,12 +7060,12 @@ promotableCtorCall ctx name specId cargs resultType callInfo body =
         Nothing
 
     else
-        case Kv.get specId ctx.ctorBySpec of
+        case Reads.inSlice specId ctx.tables.constructors of
             Just shape ->
                 if
                     (List.length cargs == List.length shape.fieldTypes)
                         && not (List.isEmpty cargs)
-                        && tupleBinderPromotable ctx.splitAggParams ctx.psplitPromoted ctx.fwdRefdLetNames name (Mono.CustomContainer shape.name) body
+                        && tupleBinderPromotable ctx.splitAggParams ctx.tables.paramSplit ctx.fwdRefdLetNames name (Mono.CustomContainer shape.name) body
                 then
                     Just shape
 
@@ -7354,7 +7228,7 @@ trySretFreshLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe E
 trySretFreshLeaf ctx0 func args =
     case ( ctx0.sretTailLayout, func ) of
         ( Just layout, Mono.MonoVarGlobal _ sid _ ) ->
-            case Kv.get sid ctx0.sretPromoted of
+            case Reads.inSlice sid ctx0.tables.structReturn of
                 Just info ->
                     if info.slotTypes == Types.tupleSlotTypes layout && Maybe.map .name info.ctor == ctx0.sretTailCtor then
                         let
@@ -7397,7 +7271,7 @@ trySretCtorLeaf : Ctx.Context -> Mono.MonoExpr -> List Mono.MonoExpr -> Maybe Ex
 trySretCtorLeaf ctx0 func args =
     case ( ctx0.sretTailLayout, ctx0.sretTailCtor, func ) of
         ( Just layout, Just ctorName, Mono.MonoVarGlobal _ sid _ ) ->
-            case Kv.get sid ctx0.ctorBySpec of
+            case Reads.inSlice sid ctx0.tables.constructors of
                 Just shape ->
                     let
                         asTuple =
@@ -7452,7 +7326,7 @@ emitSretCallMulti ctx specId cargs info =
             generateExprListTyped ctx cargs
 
         funcName =
-            specIdToFuncName ctx.registry specId
+            Ctx.symbolOf specId ctx
 
         ( boxOps, argVarPairs, ctxB ) =
             boxToMatchSignatureTyped ctxA argsWithTypes (Ctx.signatureOf specId ctx).paramTypes
@@ -7475,61 +7349,58 @@ when `expr` is a saturated direct call to a global that has one, `name` is not
 in `fwdRefdLetNames`, and `tupleBinderPromotable` admits the uses of `name`.
 A Unit body stands for a loop body held in
 `tailRecLetBody`, and without one the binding is refused.
+`restOfChain` is the names that the let chain binds after `name`.
 
 -}
-trySretLetBinding : Ctx.Context -> Ctx.Context -> Name.Name -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe ExprResult
-trySretLetBinding ctx ctxWithPlaceholders name expr body =
-    if Kv.isEmpty ctx.sretPromoted then
-        Nothing
+trySretLetBinding : Ctx.Context -> Ctx.Context -> List Name.Name -> Name.Name -> Mono.MonoExpr -> Mono.MonoExpr -> Maybe ExprResult
+trySretLetBinding ctx ctxWithPlaceholders restOfChain name expr body =
+    case expr of
+        Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs callResultType callInfo ->
+            case Reads.inSlice specId ctx.tables.structReturn of
+                Just info ->
+                    let
+                        saturatedDirect =
+                            case callInfo.callKind of
+                                Mono.CallDirectFlat ->
+                                    not (isFunctionMonoType callResultType)
 
-    else
-        case expr of
-            Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs callResultType callInfo ->
-                case Kv.get specId ctx.sretPromoted of
-                    Just info ->
-                        let
-                            saturatedDirect =
-                                case callInfo.callKind of
-                                    Mono.CallDirectFlat ->
-                                        not (isFunctionMonoType callResultType)
+                                Mono.CallDirectKnownSegmentation ->
+                                    callInfo.isSingleStageSaturated
 
-                                    Mono.CallDirectKnownSegmentation ->
-                                        callInfo.isSingleStageSaturated
+                                _ ->
+                                    False
 
-                                    _ ->
-                                        False
+                        ( analysisBody, promotionBodyOk ) =
+                            case body of
+                                Mono.MonoUnit ->
+                                    case ctx.tailRecLetBody of
+                                        Just realBody ->
+                                            ( realBody, True )
 
-                            ( analysisBody, promotionBodyOk ) =
-                                case body of
-                                    Mono.MonoUnit ->
-                                        case ctx.tailRecLetBody of
-                                            Just realBody ->
-                                                ( realBody, True )
+                                        Nothing ->
+                                            ( body, False )
 
-                                            Nothing ->
-                                                ( body, False )
+                                _ ->
+                                    ( body, True )
 
-                                    _ ->
-                                        ( body, True )
+                        chainHeadSafe =
+                            promotionBodyOk && not (Set.member name ctx.fwdRefdLetNames)
+                    in
+                    if
+                        saturatedDirect
+                            && chainHeadSafe
+                            && tupleBinderPromotable ctx.splitAggParams ctx.tables.paramSplit ctx.fwdRefdLetNames name (sretContainerKind info) analysisBody
+                    then
+                        Just (emitSretLetBinding ctx ctxWithPlaceholders restOfChain name specId cargs info body)
 
-                            chainHeadSafe =
-                                promotionBodyOk && not (Set.member name ctx.fwdRefdLetNames)
-                        in
-                        if
-                            saturatedDirect
-                                && chainHeadSafe
-                                && tupleBinderPromotable ctx.splitAggParams ctx.psplitPromoted ctx.fwdRefdLetNames name (sretContainerKind info) analysisBody
-                        then
-                            Just (emitSretLetBinding ctx ctxWithPlaceholders name specId cargs info body)
-
-                        else
-                            Nothing
-
-                    Nothing ->
+                    else
                         Nothing
 
-            _ ->
-                Nothing
+                Nothing ->
+                    Nothing
+
+        _ ->
+            Nothing
 
 
 {-| Returns the container kind through which the uses of a `$sret` call's
@@ -7552,8 +7423,8 @@ sretContainerKind info =
 removed again, except when the body is Unit, the stand-in for a loop body
 generated later from the returned context, in which case it is kept.
 -}
-emitSretLetBinding : Ctx.Context -> Ctx.Context -> Name.Name -> Int -> List Mono.MonoExpr -> Ctx.SretInfo -> Mono.MonoExpr -> ExprResult
-emitSretLetBinding ctx ctxWithPlaceholders name specId cargs info body =
+emitSretLetBinding : Ctx.Context -> Ctx.Context -> List Name.Name -> Name.Name -> Int -> List Mono.MonoExpr -> Ctx.SretInfo -> Mono.MonoExpr -> ExprResult
+emitSretLetBinding ctx ctxWithPlaceholders restOfChain name specId cargs info body =
     let
         outerSiblings =
             ctx.currentLetSiblings
@@ -7567,6 +7438,7 @@ emitSretLetBinding ctx ctxWithPlaceholders name specId cargs info body =
         ctxBody =
             { ctxD
                 | varMappings = Dict.remove name ctxD.varMappings
+                , letChain = restOfChain
                 , splitAggParams =
                     Dict.insert name
                         { slots = Mono.tupleToList resultPairs
@@ -7614,9 +7486,9 @@ to the same parameter in a tail call, or to a `$psplit` worker at a position spl
 same way. A use of the whole value would have to rebuild it, allocating inside the
 loop.
 -}
-paramSplitAdmissible : Dict.Dict Int Ctx.PsplitInfo -> Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Bool
-paramSplitAdmissible psplitTable kind name body =
-    splitNeedsMet kind psplitTable (paramSplitNeeds kind name body)
+paramSplitAdmissible : Reads.SpecTable Ctx.PsplitInfo -> Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Bool
+paramSplitAdmissible workers kind name body =
+    splitNeedsMet kind (\specId -> Reads.inSlice specId workers) (paramSplitNeeds kind name body)
 
 
 {-| What the uses of a value ask of other functions if the value is to be held as
@@ -7629,7 +7501,7 @@ type alias SplitNeeds =
 
 {-| Returns what must hold of other functions for the parameter `name`, a container of
 `kind`, to be held as scalar slots in `body`, or `Nothing` when a use rules it out
-whatever they do. It is `paramSplitAdmissible` without the table, and depends on
+whatever they do. It is `paramSplitAdmissible` without the workers, and depends on
 `body` alone.
 -}
 paramSplitNeeds : Mono.ContainerKind -> Name.Name -> Mono.MonoExpr -> Maybe SplitNeeds
@@ -7640,15 +7512,15 @@ paramSplitNeeds kind name body =
         Set.empty
 
 
-{-| Tells whether there are needs, and `psplitTable` meets them all: every position is
+{-| Tells whether there are needs, and the workers that `psplitOf` gives meet them all: every position is
 one that a worker splits as a container of `kind`.
 -}
-splitNeedsMet : Mono.ContainerKind -> Dict.Dict Int Ctx.PsplitInfo -> Maybe SplitNeeds -> Bool
-splitNeedsMet kind psplitTable maybeNeeds =
+splitNeedsMet : Mono.ContainerKind -> (Mono.SpecId -> Maybe Ctx.PsplitInfo) -> Maybe SplitNeeds -> Bool
+splitNeedsMet kind psplitOf maybeNeeds =
     let
         met : ( Int, Int ) -> Bool
         met ( specId, position ) =
-            case Dict.get specId psplitTable |> Maybe.andThen (\info -> List.head (List.drop position info.paramPlans)) of
+            case psplitOf specId |> Maybe.andThen (\info -> List.head (List.drop position info.paramPlans)) of
                 Just (Just plan) ->
                     specMatchesKind kind plan.spec
 
@@ -9273,10 +9145,10 @@ generateArrayTemplateOp ctx argOps sh params ret callInfo =
                     )
 
                 Just (Mono.CallbackSpec specId) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry specId) ) ], [] )
+                    ( [ ( "callee", SymbolRefAttr (Ctx.symbolOf specId ctx) ) ], [] )
 
                 Just (Mono.CallbackPap specId bound) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry specId) ) ], List.map Types.monoTypeToAbi bound )
+                    ( [ ( "callee", SymbolRefAttr (Ctx.symbolOf specId ctx) ) ], List.map Types.monoTypeToAbi bound )
 
                 Nothing ->
                     ( [], [] )

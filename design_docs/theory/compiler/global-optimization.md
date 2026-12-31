@@ -74,7 +74,7 @@ Eco has no solver that groups closures into classes, votes on one staging per cl
 
 ### One callee, proved
 
-This phase stamps calls and devirtualizes them. Despite its home in `AbiCloning.elm`, it clones nothing. It indexes every closure instance by its lambda-set member and its memory layout. Then, for each call whose callee's lambda set has a single member, it takes one of three outcomes and leaves every other call alone:
+This phase stamps calls and devirtualizes them. Despite its home in `AbiCloning.elm`, it clones nothing. It first indexes every closure instance by its lambda-set member and its memory layout. Each node says alone which closures it holds, and `AbiCloningRun.elm` puts that together. Then, for each call whose callee's lambda set has a single member, it takes one of three outcomes and leaves every other call alone:
 
 - It stamps the call with the closure instance in the lambda's _home_, so that code generation can call that closure's fast entry point directly. This needs one source lambda at one layout, the same capture layout in every instance, and identical body fingerprints across the copies.
 - When a call passes all its arguments to a local whose single member is a top-level function or constructor without a closure, it turns the call into a direct call of the one specialization that matches. This is devirtualization.
@@ -110,33 +110,21 @@ type alias CallInfo =
 
 Notice the two sources. The stage fields and the call kind come from this phase. The closure kind, capture layout and fast evaluator are the stamps from the previous phase, and annotation carries them over when it computes the record. MLIR generation's check of how many arguments a closure still needs reads `initialRemaining`. Monomorphization gives every call a default record that says "generic apply, no stages", so until global optimization proves something, a call is generic.
 
-A call to a kernel, an external function, a constructor or an effect-manager entry point is a flat direct call. Every other call is staged and curried, and its kind depends on what the phase can see of the callee. The first stage's arity comes, where possible, from a producer it can see: a top-level function, a closure bound by `let` or captured, or a tail-recursive definition. The later stages come from the callee's body. Failing that, the arity comes only from the type. The order of the tests is the policy, so the code itself is shown here, from `computeCallInfo` in `MonoGlobalOptimize.elm`:
+A call to a kernel, an external function, a constructor or an effect-manager entry point is a flat direct call. Every other call is staged and curried, and its kind depends on what the phase can see of the callee. The first stage's arity comes, where possible, from a producer it can see: a top-level function, a closure bound by `let` or captured, or a tail-recursive definition. The later stages come from the callee's body. Failing that, the arity comes only from the type. The order of the tests is the policy, so the code itself is shown here, from `CallStaging.elm`:
 
 ```elm
 callKind =
-    case sourceArityInfo of
-        FromProducer _ ->
-            if isDynamicCallee env func then
-                Mono.CallGenericApply
+    if isDynamicCallee env func || calleeHasPolymorphicReturn env func then
+        Mono.CallGenericApply
 
-            else if calleeHasPolymorphicReturn env func then
-                Mono.CallGenericApply
+    else if producer == Nothing || hasUnknownExcessArgs then
+        Mono.CallSegmentationUnknown
 
-            else if hasUnknownExcessArgs then
-                Mono.CallSegmentationUnknown
-
-            else
-                Mono.CallDirectKnownSegmentation
-
-        FromType _ ->
-            if isDynamicCallee env func || calleeHasPolymorphicReturn env func then
-                Mono.CallGenericApply
-
-            else
-                Mono.CallSegmentationUnknown
+    else
+        Mono.CallDirectKnownSegmentation
 ```
 
-Notice that a known segmentation needs every test to pass, and an arity read only from the type never claims one. Each fallback is a call the runtime can execute from the closure header: with unknown segmentation the runtime splits the arguments by the header, and a generic apply does all of it at run time. A dynamic callee is a function-typed parameter of the enclosing tail-recursive function. These are the only places a whole-program staging analysis would mark dynamic, so a direct test on the callee does that analysis's job. A callee that traces back to a partial application with a polymorphic return is generic too, because what the producer shows does not describe the function that comes back.
+`producer` is the source arity where the code shows it. Notice that a known segmentation needs every test to pass, and an arity read only from the type never claims one. Each fallback is a call the runtime can execute from the closure header: with unknown segmentation the runtime splits the arguments by the header, and a generic apply does all of it at run time. A dynamic callee is a function-typed parameter of the enclosing tail-recursive function. These are the only places a whole-program staging analysis would mark dynamic, so a direct test on the callee does that analysis's job. A callee that traces back to a partial application with a polymorphic return is generic too, because what the producer shows does not describe the function that comes back.
 
 A generic call also records `setArity`: the first-stage arity on which every member of its callee's complete lambda set agrees. The members' arities are read from closures, from the nodes of globals and from kernels' flattened types (`Compiler.MonoOpt.MemberArity`), before the lambda-set tables are emptied. The call kind does not change. A wrong `setArity` costs only speed, since code generation uses it only as a hint behind the run-time guards of the fast edge (CGEN_094, and see `closures-and-calls.md`). Trusting it as a producer would make the lambda set a fourth source of known staging; that step is deferred (plans/staging-from-lambda-sets.md, part B).
 
@@ -198,13 +186,19 @@ Code:
 - `compiler/src/Compiler/PreMono/InlineSimplify.elm`: the inliner before monomorphization, off.
 - `compiler/src/Compiler/MonoOpt/InlineSimplify.elm`: `optimize`, `initRewriteCtx` (candidates), `tryInlineCall` and `loopify`.
 - `compiler/src/Compiler/Monomorphize/Prune.elm`: `pruneAfterInline`.
-- `compiler/src/Compiler/MonoOpt/GlobalOptimize.elm`: `globalOptimizeWithStats`, `wrapTopLevelCallables`, `annotateCallStaging`, `computeCallInfo` and `closureBodyStageArities`.
-- `compiler/src/Compiler/MonoOpt/Staging.elm`: `regroup`.
-- `compiler/src/Compiler/MonoOpt/AbiCloning.elm`: `abiCloningPass`, `stampCall` and `postSettleTarget`.
+- `compiler/src/Compiler/MonoOpt/GlobalOptimize.elm`: `globalOptimizeWithStats`, `wrapTopLevelCallables` and `annotateCallStaging`, which run the next two on the whole program.
+- `compiler/src/Compiler/MonoOpt/WrapCallables.elm`: `wrapNode` and `redirect`.
+- `compiler/src/Compiler/MonoOpt/CallStaging.elm`: `annotateNode`, `computeCallInfo` and `closureBodyStageArities`.
+- `compiler/src/Compiler/MonoOpt/Staging.elm`: `regroupNode`.
+- `compiler/src/Compiler/MonoOpt/AbiCloningRun.elm`: `abiCloningPass`, which makes the index and runs the next two on the whole program.
+- `compiler/src/Compiler/MonoOpt/AbiCloning.elm`: `stampNode`, `stampCall` and `postSettleTarget`.
+- `compiler/src/Compiler/MonoOpt/Instances.elm`: `factsOfNode`, the closures that one node holds, and `checkCopy`.
 - `compiler/src/Compiler/IR/Mono.elm`: `CallInfo` and `CallKind`.
 - `compiler/src/Compiler/IR/Kernel/Facts.elm`: the kernel table and `validationErrors`.
-- `compiler/src/Compiler/MonoOpt/CsePurity.elm`, `MapTemplate.elm`, `MonoReturnArity.elm` and `ListCombinators.elm`: read-only analyses.
-- `compiler/src/Compiler/MonoOpt/Cse.elm`, `CafHoist.elm`, `CafDedupe.elm` and `Borrow.elm`: off by default.
+- `compiler/src/Compiler/MonoOpt/LambdaHomeRun.elm`: `settle`, and `LambdaHome.elm`: `heldBy`, what one node says of its lambdas.
+- `compiler/src/Compiler/MonoOpt/CsePurityRun.elm`, `MapTemplate.elm`, `MonoReturnArity.elm` and `ListCombinators.elm`: read-only analyses.
+- `compiler/src/Compiler/MonoOpt/CafHoist.elm`: `hoistNode`, on by default for constant data only. `CafHoistRun.elm`: `run`, which gives equal constants one place.
+- `compiler/src/Compiler/MonoOpt/Cse.elm`, `CafDedupeRun.elm` and `Borrow.elm`: off by default.
 - `compiler/src/Compiler/MonoOpt/CafCensus.elm`, `CseCensus.elm` and `GenCallCensus.elm`: counting passes.
 - `test/elm/src/CombinatorRefIdentityBugTest.elm`: the devirtualization miscompile as a test.
 
@@ -213,7 +207,7 @@ Invariants (`design_docs/invariants.csv`):
 - GOPT_001: closure staging after regrouping.
 - GOPT_003: a join has known stages only when every branch agrees.
 - GOPT_010 to GOPT_016: the fields of the call record.
-- LSS_008, LSS_017, LSS_018, LSS_025: the lambda-set facts and licenses the stamp phase reads. The fingerprint fence itself is stated in `compiler/src/Compiler/MonoOpt/AbiCloning.elm`.
+- LSS_008, LSS_017, LSS_018, LSS_025: the lambda-set facts and licenses the stamp phase reads. The fingerprint fence itself is stated in `compiler/src/Compiler/MonoOpt/AbiCloning.elm` and made in `Instances.elm`.
 - LSS_047: the home of a lambda.
 - MONO_029: layouts agree across views of a value.
 - CGEN_052, CGEN_060, CGEN_069: the remaining-arity check, the generic fallback, and call records after code motion.

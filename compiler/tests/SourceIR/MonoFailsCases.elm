@@ -29,9 +29,13 @@ The cases, by group:
     specializations would grow without end, which the solver engine reports as
     polymorphic recursion: a mutually recursive pair over a non-regular type
     (one whose constructor holds the type at a different argument), a function
-    calling its partner twice at growing types, and growth through a pair, a
-    record, a `Maybe` and a function. The first two cases check which function
-    the report names; the other four check only that it names one in `Test`.
+    calling its partner twice at growing types, growth through a pair, a
+    record, a `Maybe` and a function, growth on one edge of three, growth by way of
+    two variables that change places, a call at the same type beside one at a
+    larger type, a larger type in a branch that never runs, in a lambda and in a
+    local function, a type argument without a value, and local functions
+    that call each other. Each case checks which function the report names: of
+    the functions on the cycle the first by name.
   - "Closure stage limit" (`STAGE ARITY LIMIT`): two closures that each capture
     700 local polymorphic functions, within the limit when canonicalization
     counts them but holding 2,100 captured specializations each after
@@ -146,10 +150,17 @@ polymorphicRecursionCases =
         ++ List.map
             (\( shape, source ) ->
                 fromSource ("growth through " ++ shape)
-                    (rejectedWithFragment "MONOMORPHIZATION ERROR" "polymorphic recursion cannot be monomorphized: Test.")
+                    (rejectedWithFragment "MONOMORPHIZATION ERROR" "polymorphic recursion cannot be monomorphized: Test.back")
                     source
             )
             growingShapes
+        ++ List.map
+            (\( label, named, source ) ->
+                fromSource label
+                    (rejectedWithFragment "MONOMORPHIZATION ERROR" ("polymorphic recursion cannot be monomorphized: " ++ named))
+                    source
+            )
+            growingCycles
 
 
 {-| A module `Test` whose demands for specializations never end. As Elm, it
@@ -309,6 +320,266 @@ testValue =
     , ( "a record", program "{ v : a }" "{ v = x }" )
     , ( "a Maybe", program "Maybe a" "Just x" )
     , ( "a function", program "(Int -> a)" "\\_ -> x" )
+    ]
+
+
+{-| More programs whose types grow without end, each with its label and the
+function that the report names.
+-}
+growingCycles : List ( String, String, String )
+growingCycles =
+    [ ( "growth on one edge of three"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) x
+
+
+g : Int -> a -> Int
+g n x =
+    h n [ x ]
+
+
+h : Int -> a -> Int
+h n x =
+    f n x
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "growth by way of two variables that change places"
+      , "Test.f"
+      , """
+f : Int -> a -> b -> Int
+f n a b =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) [ b ] a
+
+
+g : Int -> a -> b -> Int
+g n a b =
+    f n a b
+
+
+testValue : Int
+testValue =
+    f 3 1 2
+"""
+      )
+    , ( "a call at the same type beside one at a larger type"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        g (n - 1) x + h (n - 1) x
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+h : Int -> a -> Int
+h n x =
+    f n [ x ]
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "a larger type in a branch that never runs"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        if n > n + 1 then
+            g n [ x ]
+
+        else
+            f (n - 1) x
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "a larger type in a lambda"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + (\\y -> g (n - 1) [ y ]) x
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "a larger type in a local function"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        let
+            same y =
+                g (n - 1) y
+        in
+        1 + same [ x ]
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "a larger type argument without a value"
+      , "Test.f"
+      , """
+type Tag a
+    = Tag
+
+
+tagOf : a -> Tag a
+tagOf _ =
+    Tag
+
+
+retag : Tag a -> Tag (List a)
+retag _ =
+    Tag
+
+
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) (retag (tagOf x))
+
+
+g : Int -> a -> Int
+g n y =
+    f n y
+
+
+testValue : Int
+testValue =
+    f 3 1
+"""
+      )
+    , ( "two cycles that grow"
+      , "Test.f"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        g (n - 1) [ x ] + p (n - 1) x
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+p : Int -> a -> Int
+p n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + q (n - 1) (Just x)
+
+
+q : Int -> a -> Int
+q n x =
+    p n x
+
+
+testValue : Int
+testValue =
+    f 3 1 + p 3 'c'
+"""
+      )
+    , ( "local functions that call each other"
+      , "the local function ev in Test.use"
+      , """
+use : Int -> Int
+use k =
+    let
+        ev : Int -> a -> Int
+        ev n x =
+            if n <= 0 then
+                0
+
+            else
+                1 + od (n - 1) ( x, x )
+
+        od : Int -> a -> Int
+        od n x =
+            if n <= 0 then
+                0
+
+            else
+                1 + ev (n - 1) x
+    in
+    ev k 1
+
+
+testValue : Int
+testValue =
+    use 3
+"""
+      )
     ]
 
 

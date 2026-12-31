@@ -13,8 +13,11 @@ compiled in this build with its graphs in memory, or _cached_, unchanged since
 an earlier build, so that what code generation needs must be read back from
 the files that build wrote. Both paths here start the same way: they gather
 the modules' graphs, from memory or from disk, and merge them with the
-dependencies' graph into one global graph. A module's file that is needed and
-cannot be read fails generation with `GenerateCannotLoadArtifacts`.
+dependencies' graph into one global graph. A module's file that is needed and is
+missing, or has another hash than the module's entry in the details records
+(BUILD\_006), fails generation with `GenerateCannotLoadArtifacts`, which names the
+module. The caller then builds again without the entry
+(`Builder.Deps.Details.withoutStale`).
 
 The JavaScript path (`dev`, `debug`, `prod`) works on the untyped optimized
 graph. It reads each cached module's `.eco` file on a thread of its own, finds
@@ -34,6 +37,11 @@ The MLIR path is written to keep peak memory low. Cached modules' typed data is
 read and merged one `.ecot` file at a time. The work is cut into steps chained
 with `Task.andThen`, many of them top-level functions, so that a step's input
 graph can be collected once nothing later needs it.
+
+A build that keeps caches also keeps its bytecode, and one after it that finds the
+program unchanged writes that and stops (`Compiler.Pipeline.KeptOutput`): before it
+loads anything when no input changed (`lookForKept`), and else after the solver's
+work loop (`monomorphizeWithState`).
 
 
 # Code Generation Backends
@@ -61,9 +69,11 @@ import Array
 import Builder.Build as Build
 import Builder.Deps.Details as Details
 import Builder.Eco.FEStats as FEStats
+import Builder.Eco.IncrementalStats as IncrementalStats
 import Builder.Elm.Outline as Outline
 import Builder.File as File
 import Builder.GraphAssembly as GA
+import Builder.MovedModule as MovedModule
 import Builder.Reporting.Exit as Exit
 import Builder.Stuff as Stuff
 import Bytes exposing (Bytes)
@@ -74,6 +84,16 @@ import Compiler.Core.Name as N exposing (Name)
 import Compiler.Docs.Type.Extract as Extract
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
+import Compiler.Facts.Assemble as Assemble
+import Compiler.Facts.Files as FactFiles
+import Compiler.Facts.Gather as Gather
+import Compiler.Facts.GivenRows as GivenRows
+import Compiler.Facts.Load as Load
+import Compiler.Facts.Mode as FactsMode
+import Compiler.Facts.PartialRun as PartialRun
+import Compiler.Facts.Parts as FactParts
+import Compiler.Facts.PredictRun as PredictRun
+import Compiler.Facts.Sound as FactsSound
 import Compiler.GenerateJs as JavaScript
 import Compiler.GenerateJs.CodeGen as CodeGen
 import Compiler.GenerateJs.Mode as Mode
@@ -96,22 +116,26 @@ import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.Borrow as Borrow
 import Compiler.MonoOpt.CafCensus as CafCensus
-import Compiler.MonoOpt.CafDedupe as CafDedupe
+import Compiler.MonoOpt.CafDedupeRun as CafDedupeRun
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Compiler.MonoOpt.Cse as MonoCse
 import Compiler.MonoOpt.CseCensus as CseCensus
 import Compiler.MonoOpt.GenCallCensus as GenCallCensus
 import Compiler.MonoOpt.GlobalOptimize as MonoGlobalOptimize
+import Compiler.MonoOpt.InlineCensus as InlineCensus
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
-import Compiler.MonoOpt.ListCombinators as ListCombinators
-import Compiler.MonoOpt.ListTemplate as ListTemplate
+import Compiler.MonoOpt.ListCombinatorsRun as ListCombinatorsRun
+import Compiler.MonoOpt.ListTemplateRun as ListTemplateRun
 import Compiler.Monomorphize.Diff as MonoDiff
+import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.Solver.DefFacts as DefFacts
 import Compiler.Monomorphize.Solver.Monomorphize as MonoSolver
 import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Nitpick.Debug as Nitpick
+import Compiler.Pipeline.KeptOutput as KeptOutput
 import Compiler.Pipeline.StageDump as StageDump
 import Compiler.Pipeline.Steps as Steps
 import Compiler.PreMono.AliasForward as AliasForward
@@ -387,7 +411,7 @@ loadModuleObjects root maybeBuildDir kernels modules mvar =
                         Build.Fresh name _ graph _ ->
                             partitionModules rest ( ( name, graph ) :: freshAcc, cachedAcc )
 
-                        Build.Cached _ _ _ ->
+                        Build.Cached _ _ _ _ ->
                             partitionModules rest ( freshAcc, modul :: cachedAcc )
 
         ( freshPairs, needLoading ) =
@@ -407,30 +431,30 @@ returns a filled MVar holding an empty graph.
 loadCachedObject : FilePath -> Maybe String -> Build.Module -> Task Never ( ModuleName.Raw, MVar (Maybe Opt.LocalGraph) )
 loadCachedObject root maybeBuildDir modul =
     case modul of
-        Build.Cached name _ _ ->
+        Build.Cached name _ recorded _ ->
             Utils.newEmptyMVar
-                |> Task.andThen (forkLoadCachedObject root maybeBuildDir name)
+                |> Task.andThen (forkLoadCachedObject root maybeBuildDir name recorded)
 
         Build.Fresh name _ _ _ ->
             Utils.newMVar (Utils.maybeEncoder Opt.localGraphEncoder) (Just (Opt.LocalGraph Nothing Data.Map.empty Dict.empty))
                 |> Task.map (\mv -> ( name, mv ))
 
 
-{-| Forks a thread that fills `mvar` from module `name`'s `.eco` file, and returns the
-name and `mvar` without waiting for it.
+{-| Forks a thread that fills `mvar` from module `name`'s `.eco` file, which must have the
+hash `recorded`, and returns the name and `mvar` without waiting for it.
 -}
-forkLoadCachedObject : FilePath -> Maybe String -> ModuleName.Raw -> MVar (Maybe Opt.LocalGraph) -> Task Never ( ModuleName.Raw, MVar (Maybe Opt.LocalGraph) )
-forkLoadCachedObject root maybeBuildDir name mvar =
-    Utils.forkIO (readAndStoreCachedObject root maybeBuildDir name mvar)
+forkLoadCachedObject : FilePath -> Maybe String -> ModuleName.Raw -> String -> MVar (Maybe Opt.LocalGraph) -> Task Never ( ModuleName.Raw, MVar (Maybe Opt.LocalGraph) )
+forkLoadCachedObject root maybeBuildDir name recorded mvar =
+    Utils.forkIO (readAndStoreCachedObject root maybeBuildDir name recorded mvar)
         |> Task.map (\_ -> ( name, mvar ))
 
 
 {-| Reads module `name`'s `.eco` file into `mvar`, storing `Nothing` when it is
-missing or cannot be decoded.
+missing, has another hash than `recorded` or cannot be decoded.
 -}
-readAndStoreCachedObject : FilePath -> Maybe String -> ModuleName.Raw -> MVar (Maybe Opt.LocalGraph) -> Task Never ()
-readAndStoreCachedObject root maybeBuildDir name mvar =
-    File.readBinary Opt.localGraphDecoder (Stuff.ecoWithBuildDir root maybeBuildDir name)
+readAndStoreCachedObject : FilePath -> Maybe String -> ModuleName.Raw -> String -> MVar (Maybe Opt.LocalGraph) -> Task Never ()
+readAndStoreCachedObject root maybeBuildDir name recorded mvar =
+    File.readRecorded recorded Opt.localGraphDecoder (Stuff.ecoWithBuildDir root maybeBuildDir name)
         |> Task.andThen (Utils.putMVar (Utils.maybeEncoder Opt.localGraphEncoder) mvar)
 
 
@@ -485,7 +509,7 @@ combineGlobalAndLocalObjects globalResult freshModules cachedResults =
             Ok (Objects globals (Dict.union cachedLocals freshModules))
 
         _ ->
-            Err Exit.GenerateCannotLoadArtifacts
+            Err (Exit.GenerateCannotLoadArtifacts (Dict.keys (Dict.filter (\_ graph -> not (isJust graph)) cachedResults)))
 
 
 {-| Merges every local graph into the dependencies' graph. Where a module and the
@@ -503,7 +527,7 @@ objectsToGlobalGraph (Objects globals locals) =
 {-| Returns the types of every module: those of the dependency interfaces
 `ifaces`, of the fresh modules' interfaces, and of each cached module's
 interface. Fails with `GenerateCannotLoadArtifacts` when a cached module's
-interface is corrupt or its `.eci` file cannot be read.
+interface is corrupt or its `.eci` file cannot be read or is not the recorded one.
 -}
 loadTypes : FilePath -> Maybe String -> Data.Map.Dict String ModuleName.Canonical I.DependencyInterface -> List Build.Module -> Task Exit.Generate Extract.Types
 loadTypes root maybeBuildDir ifaces modules =
@@ -519,7 +543,7 @@ loadTypes root maybeBuildDir ifaces modules =
                         Build.Fresh name iface _ _ ->
                             partitionTypes rest ( Extract.fromInterface name iface :: freshAcc, cachedAcc )
 
-                        Build.Cached _ _ _ ->
+                        Build.Cached _ _ _ _ ->
                             partitionTypes rest ( freshAcc, modul :: cachedAcc )
 
         ( freshTypes, needLoading ) =
@@ -534,44 +558,46 @@ loadTypes root maybeBuildDir ifaces modules =
 {-| Waits for each cached module's types and merges them with `freshTypes` and the
 types of the dependency interfaces `ifaces`.
 -}
-collectAndMergeTypes : Data.Map.Dict String ModuleName.Canonical I.DependencyInterface -> List Extract.Types -> List (MVar (Maybe Extract.Types)) -> Task Never (Result Exit.Generate Extract.Types)
+collectAndMergeTypes : Data.Map.Dict String ModuleName.Canonical I.DependencyInterface -> List Extract.Types -> List ( ModuleName.Raw, MVar (Maybe Extract.Types) ) -> Task Never (Result Exit.Generate Extract.Types)
 collectAndMergeTypes ifaces freshTypes mvars =
     let
         foreigns : Extract.Types
         foreigns =
             Extract.mergeMany (Data.Map.values (Data.Map.map Extract.fromDependencyInterface ifaces))
     in
-    Utils.listTraverse (Utils.takeMVar (BD.maybe Extract.typesDecoder)) mvars
+    Utils.listTraverse (\( name, mvar ) -> Utils.takeMVar (BD.maybe Extract.typesDecoder) mvar |> Task.map (Tuple.pair name)) mvars
         |> Task.map (mergeLoadedTypes foreigns freshTypes)
 
 
 {-| Merges `foreigns`, `freshTypes` and the cached modules' types, or fails with
 `GenerateCannotLoadArtifacts` when any cached module's types are missing.
 -}
-mergeLoadedTypes : Extract.Types -> List Extract.Types -> List (Maybe Extract.Types) -> Result Exit.Generate Extract.Types
+mergeLoadedTypes : Extract.Types -> List Extract.Types -> List ( ModuleName.Raw, Maybe Extract.Types ) -> Result Exit.Generate Extract.Types
 mergeLoadedTypes foreigns freshTypes cachedResults =
-    case Utils.sequenceListMaybe cachedResults of
+    case Utils.sequenceListMaybe (List.map Tuple.second cachedResults) of
         Just ts ->
             Ok (Extract.merge foreigns (Extract.mergeMany (freshTypes ++ ts)))
 
         Nothing ->
-            Err Exit.GenerateCannotLoadArtifacts
+            Err (Exit.GenerateCannotLoadArtifacts (List.map Tuple.first (List.filter (\( _, types ) -> not (isJust types)) cachedResults)))
 
 
-{-| Returns an MVar that holds a cached module's types or will hold them, depending on
+{-| Returns a cached module's name with an MVar that holds its types or will hold them, depending on
 what the build did with its interface (`handleCachedInterfaceForTypes`). Given a
 fresh module, which the caller has already set aside, it returns the types of its
 interface.
 -}
-loadTypesFromCached : FilePath -> Maybe String -> Build.Module -> Task Never (MVar (Maybe Extract.Types))
+loadTypesFromCached : FilePath -> Maybe String -> Build.Module -> Task Never ( ModuleName.Raw, MVar (Maybe Extract.Types) )
 loadTypesFromCached root maybeBuildDir modul =
     case modul of
-        Build.Cached name _ ciMVar ->
+        Build.Cached name _ _ ciMVar ->
             Utils.readMVar Build.cachedInterfaceDecoder ciMVar
                 |> Task.andThen (handleCachedInterfaceForTypes root maybeBuildDir name)
+                |> Task.map (Tuple.pair name)
 
         Build.Fresh name iface _ _ ->
             Utils.newMVar (Utils.maybeEncoder Extract.typesEncoder) (Just (Extract.fromInterface name iface))
+                |> Task.map (Tuple.pair name)
 
 
 {-| Returns an MVar for module `name`'s types, according to what the build did with
@@ -582,9 +608,9 @@ later.
 handleCachedInterfaceForTypes : FilePath -> Maybe String -> ModuleName.Raw -> Build.CachedInterface -> Task Never (MVar (Maybe Extract.Types))
 handleCachedInterfaceForTypes root maybeBuildDir name cachedInterface =
     case cachedInterface of
-        Build.Unneeded ->
+        Build.Unneeded recorded ->
             Utils.newEmptyMVar
-                |> Task.andThen (forkLoadInterfaceTypes root maybeBuildDir name)
+                |> Task.andThen (forkLoadInterfaceTypes root maybeBuildDir name recorded)
 
         Build.Loaded iface ->
             Utils.newMVar (Utils.maybeEncoder Extract.typesEncoder) (Just (Extract.fromInterface name iface))
@@ -593,21 +619,21 @@ handleCachedInterfaceForTypes root maybeBuildDir name cachedInterface =
             Utils.newMVar (Utils.maybeEncoder Extract.typesEncoder) Nothing
 
 
-{-| Forks a thread that fills `mvar` from module `name`'s `.eci` file, and returns
-`mvar` without waiting for it.
+{-| Forks a thread that fills `mvar` from module `name`'s `.eci` file, which must have
+the hash `recorded`, and returns `mvar` without waiting for it.
 -}
-forkLoadInterfaceTypes : FilePath -> Maybe String -> ModuleName.Raw -> MVar (Maybe Extract.Types) -> Task Never (MVar (Maybe Extract.Types))
-forkLoadInterfaceTypes root maybeBuildDir name mvar =
-    Utils.forkIO (loadAndStoreInterfaceTypes root maybeBuildDir name mvar)
+forkLoadInterfaceTypes : FilePath -> Maybe String -> ModuleName.Raw -> String -> MVar (Maybe Extract.Types) -> Task Never (MVar (Maybe Extract.Types))
+forkLoadInterfaceTypes root maybeBuildDir name recorded mvar =
+    Utils.forkIO (loadAndStoreInterfaceTypes root maybeBuildDir name recorded mvar)
         |> Task.map (\_ -> mvar)
 
 
 {-| Reads module `name`'s `.eci` file and stores its types in `mvar`, or `Nothing`
-when it is missing or cannot be decoded.
+when it is missing, has another hash than `recorded` or cannot be decoded.
 -}
-loadAndStoreInterfaceTypes : FilePath -> Maybe String -> ModuleName.Raw -> MVar (Maybe Extract.Types) -> Task Never ()
-loadAndStoreInterfaceTypes root maybeBuildDir name mvar =
-    File.readBinary I.interfaceDecoder (Stuff.eciWithBuildDir root maybeBuildDir name)
+loadAndStoreInterfaceTypes : FilePath -> Maybe String -> ModuleName.Raw -> String -> MVar (Maybe Extract.Types) -> Task Never ()
+loadAndStoreInterfaceTypes root maybeBuildDir name recorded mvar =
+    File.readRecorded recorded I.interfaceDecoder (Stuff.eciWithBuildDir root maybeBuildDir name)
         |> Task.andThen (\maybeIface -> Utils.putMVar (Utils.maybeEncoder Extract.typesEncoder) mvar (Maybe.map (Extract.fromInterface name) maybeIface))
 
 
@@ -619,12 +645,12 @@ loadAndStoreInterfaceTypes root maybeBuildDir name mvar =
 
 It holds an MVar for the dependencies' typed artifacts, whose `Err` lists the
 files that could not be read; the names of the modules whose `.ecot` file must
-be read; the typed data of the fresh modules already in memory; and the root
+be read, each with the hash that the file must have; the typed data of the fresh modules already in memory; and the root
 and build directory those files are under.
 
 -}
 type TypedLoadingObjects
-    = TypedLoadingObjects (MVar (Result (List FilePath) Details.PackageTypedArtifacts)) (List ModuleName.Raw) (Dict ModuleName.Raw ModuleTyped) FilePath (Maybe String)
+    = TypedLoadingObjects (MVar (Result (List FilePath) Details.PackageTypedArtifacts)) (List ( ModuleName.Raw, String )) (Dict ModuleName.Raw ModuleTyped) FilePath (Maybe String)
 
 
 {-| Starts reading the dependencies' typed artifacts and sorts `modules` into those
@@ -641,12 +667,13 @@ loadTypedObjects root maybeBuildDir localPackages details modules =
 
 {-| Returns the typed loading state for `modules`. A fresh module that carries
 its typed graph and type env is kept in memory; every other module is listed to
-be read from its `.ecot` file.
+be read from its `.ecot` file. A fresh module without them has no such file, and
+the empty hash that it gets is that of none.
 -}
 loadTypedModuleObjects : FilePath -> Maybe String -> List Build.Module -> MVar (Result (List FilePath) Details.PackageTypedArtifacts) -> Task Never TypedLoadingObjects
 loadTypedModuleObjects root maybeBuildDir modules mvar =
     let
-        partition : List Build.Module -> ( List ( ModuleName.Raw, ModuleTyped ), List ModuleName.Raw ) -> ( List ( ModuleName.Raw, ModuleTyped ), List ModuleName.Raw )
+        partition : List Build.Module -> ( List ( ModuleName.Raw, ModuleTyped ), List ( ModuleName.Raw, String ) ) -> ( List ( ModuleName.Raw, ModuleTyped ), List ( ModuleName.Raw, String ) )
         partition mods acc =
             case mods of
                 [] ->
@@ -671,17 +698,17 @@ loadTypedModuleObjects root maybeBuildDir modules mvar =
                             in
                             partition rest
                                 ( fresh
-                                , name :: cached
+                                , ( name, "" ) :: cached
                                 )
 
-                        Build.Cached name _ _ ->
+                        Build.Cached name _ recorded _ ->
                             let
                                 ( fresh, cached ) =
                                     acc
                             in
                             partition rest
                                 ( fresh
-                                , name :: cached
+                                , ( name, recorded ) :: cached
                                 )
 
         ( freshPairs, cachedNames ) =
@@ -746,14 +773,14 @@ graph and type env into them.
 Cached modules are read from their `.ecot` files and merged one at a time. Fails
 with `GenerateCannotLoadPackageArtifacts` when a dependency's typed artifacts
 could not be read, and with `GenerateCannotLoadArtifacts` when an `.ecot` file
-could not.
+could not or is not the recorded one. `hashed` and `encoded` are as in `streamLoadAndMerge`.
 
 -}
-finalizeAndMergeTypedObjects : Bool -> TypedLoadingObjects -> Task Exit.Generate MergedTypedData
-finalizeAndMergeTypedObjects hashed (TypedLoadingObjects mvar cachedModulesList freshModules root maybeBuildDir) =
+finalizeAndMergeTypedObjects : Bool -> Dict ModuleName.Raw Bytes -> TypedLoadingObjects -> Task Exit.Generate MergedTypedData
+finalizeAndMergeTypedObjects hashed encoded (TypedLoadingObjects mvar cachedModulesList freshModules root maybeBuildDir) =
     Task.eio identity
         (Utils.takeMVar (BD.result (BD.list BD.string) Details.packageTypedArtifactsDecoder) mvar
-            |> Task.andThen (streamLoadAndMerge hashed cachedModulesList freshModules root maybeBuildDir)
+            |> Task.andThen (streamLoadAndMerge hashed encoded cachedModulesList freshModules root maybeBuildDir)
         )
 
 
@@ -763,7 +790,8 @@ then the cached modules' data one `.ecot` file at a time.
 A fresh module's data is encoded as its `.ecot` file would be and read back, so that
 its types are shared like those of a cached module, and the rest of the build gets
 the same graph whether a module was compiled now or before (ECOT\_001). The bytes are
-made here because a build does not always write the file.
+made here because a build does not always write the file. `encoded` has those that
+`lookForKept` made already, and with `hashed` their hashes are returned.
 
 When the dependencies' artifacts are an `Err`, fails with
 `GenerateCannotLoadPackageArtifacts` naming the unreadable files.
@@ -771,13 +799,14 @@ When the dependencies' artifacts are an `Err`, fails with
 -}
 streamLoadAndMerge :
     Bool
-    -> List ModuleName.Raw
+    -> Dict ModuleName.Raw Bytes
+    -> List ( ModuleName.Raw, String )
     -> Dict ModuleName.Raw ModuleTyped
     -> FilePath
     -> Maybe String
     -> Result (List FilePath) Details.PackageTypedArtifacts
     -> Task Never (Result Exit.Generate MergedTypedData)
-streamLoadAndMerge hashed cachedNames freshModules root maybeBuildDir loadedGlobalArtifacts =
+streamLoadAndMerge hashed encoded cachedNames freshModules root maybeBuildDir loadedGlobalArtifacts =
     case loadedGlobalArtifacts of
         Err unreadablePaths ->
             Task.succeed (Err (Exit.GenerateCannotLoadPackageArtifacts unreadablePaths))
@@ -790,7 +819,12 @@ streamLoadAndMerge hashed cachedNames freshModules root maybeBuildDir loadedGlob
                             let
                                 bytes : Bytes
                                 bytes =
-                                    Bytes.Encode.encode (TMod.typedModuleArtifactEncoder { typedGraph = typed.graph, typeEnv = typed.env })
+                                    case Dict.get name encoded of
+                                        Just made ->
+                                            made
+
+                                        Nothing ->
+                                            encodeTyped typed
 
                                 artifact : TMod.SharedModuleArtifact
                                 artifact =
@@ -812,6 +846,13 @@ streamLoadAndMerge hashed cachedNames freshModules root maybeBuildDir loadedGlob
             streamLoadAndMergeCached cachedNames root maybeBuildDir mergedGraph mergedEnv { packages = globalArtifacts.hash, modules = freshHashes }
 
 
+{-| Returns the bytes that the `.ecot` file of a module has.
+-}
+encodeTyped : ModuleTyped -> Bytes
+encodeTyped typed =
+    Bytes.Encode.encode (TMod.typedModuleArtifactEncoder { typedGraph = typed.graph, typeEnv = typed.env })
+
+
 {-| Decodes the typed artifact of the module `name`, which was encoded just before.
 Crashes if it cannot be decoded, which is a fault of the encoder or the decoder.
 -}
@@ -825,12 +866,13 @@ readBack name bytes =
             crash ("Builder.Generate: the typed artifact of module " ++ name ++ " cannot be read back")
 
 
-{-| Reads each module in `remaining` from its `.ecot` file and merges it into
-`graph` and `env`, one at a time. Fails with `GenerateCannotLoadArtifacts` at the
-first file that cannot be read.
+{-| Reads each module in `remaining` from its `.ecot` file, which must have the hash that
+goes with the name, and merges it into `graph` and `env`, one at a time. At the first file
+that cannot be read or has another hash it looks at the hashes of the rest, and fails with
+`GenerateCannotLoadArtifacts` naming all such modules.
 -}
 streamLoadAndMergeCached :
-    List ModuleName.Raw
+    List ( ModuleName.Raw, String )
     -> FilePath
     -> Maybe String
     -> TOpt.GlobalGraph SharedType.Var
@@ -842,15 +884,16 @@ streamLoadAndMergeCached remaining root maybeBuildDir graph env artefacts =
         [] ->
             Task.succeed (Ok (MergedTypedData graph env artefacts))
 
-        name :: rest ->
-            File.readBinaryHashed TMod.sharedModuleArtifactDecoder (Stuff.ecotWithBuildDir root maybeBuildDir name)
+        ( name, recorded ) :: rest ->
+            File.readRecorded recorded TMod.sharedModuleArtifactDecoder (Stuff.ecotWithBuildDir root maybeBuildDir name)
                 |> Task.andThen
                     (\maybeArtifact ->
                         case maybeArtifact of
                             Nothing ->
-                                Task.succeed (Err Exit.GenerateCannotLoadArtifacts)
+                                Utils.filterM (hasOtherArtifact root maybeBuildDir) rest
+                                    |> Task.map (\others -> Err (Exit.GenerateCannotLoadArtifacts (name :: List.map Tuple.first others)))
 
-                            Just ( hash, artifact ) ->
+                            Just artifact ->
                                 let
                                     graph2 =
                                         GA.addTypedLocalGraph artifact.typedGraph graph
@@ -858,8 +901,17 @@ streamLoadAndMergeCached remaining root maybeBuildDir graph env artefacts =
                                     env2 =
                                         Data.Map.insert ModuleName.toComparableCanonical artifact.typeEnv.home artifact.typeEnv env
                                 in
-                                streamLoadAndMergeCached rest root maybeBuildDir graph2 env2 { artefacts | modules = Dict.insert (DefFacts.moduleKey artifact.typeEnv.home) hash artefacts.modules }
+                                streamLoadAndMergeCached rest root maybeBuildDir graph2 env2 { artefacts | modules = Dict.insert (DefFacts.moduleKey artifact.typeEnv.home) recorded artefacts.modules }
                     )
+
+
+{-| Tells whether a module's `.ecot` file is missing or has another hash than the given
+one.
+-}
+hasOtherArtifact : FilePath -> Maybe String -> ( ModuleName.Raw, String ) -> Task Never Bool
+hasOtherArtifact root maybeBuildDir ( name, recorded ) =
+    File.hashFile (Stuff.ecotWithBuildDir root maybeBuildDir name)
+        |> Task.map (\hash -> hash /= Just recorded)
 
 
 
@@ -870,25 +922,98 @@ streamLoadAndMergeCached remaining root maybeBuildDir graph env artefacts =
 
 `namesRows` are the rows the monomorphizer gives for the names dump
 (`names.dump`); there are none when it is off. `entryHome` is the module whose `main` the
-program starts from.
+program starts from. `reuse` is what the build did with the state of the last one. `partial` is what the
+partial run made, in a build that has one.
 
 -}
 type alias MonoBuildResult =
     { monoGraph : Mono.MonoGraph
+    , facts : Maybe Gather.Gathered
+    , files : Maybe Assemble.StateFiles
+    , before : Maybe PredictRun.Before
+    , again : Maybe Again
+    , partial : Maybe Partial
     , namesRows : List String
     , entryHome : ModuleName.Canonical
+    , reuse : Reuse
     }
+
+
+{-| What `names.facts` with the value `partial` made before the build made everything (`Compiler.Facts.PartialRun`), or why it made nothing.
+-}
+type alias Partial =
+    Result String ( PartialRun.Start, PartialRun.Ended )
+
+
+{-| What a build did with the state file of the last build. `identity` says which
+program it is of, for the build that keeps its output, and is `Nothing` when the output
+is not kept or no state file was written. `fallback` and `work` are as in `IncrementalStats.Stats`.
+-}
+type alias Reuse =
+    { identity : Maybe Identity
+    , fallback : Maybe String
+    , work : SpecState.Work
+    }
+
+
+{-| The hashes that the kept output of a build is written with, but for that of the
+settings (`KeptOutput.Entry`).
+-}
+type alias Identity =
+    { inputs : String
+    , state : String
+    , program : String
+    }
+
+
+{-| What a step of the middle end gives: its result, or the kept output, when the
+program is found to be the one that the output was made from. The `inputs` of the kept
+output are then those of this build.
+-}
+type OrKept a
+    = Built a
+    | SameProgram KeptOutput.Entry
+    | FromParts Skipped
+
+
+{-| What a build has that made only the parts of the program that the edit concerns (`names.facts` with the value `skip`,
+`Compiler.Facts.PartialRun`): the whole output, the facts for the next build, and what the build that keeps the output is identified by.
+The steps after the monomorphizer were not run on the program.
+-}
+type alias Skipped =
+    { output : PartialRun.Output
+    , facts : PartialRun.Facts
+    , entryHome : ModuleName.Canonical
+    , reuse : Reuse
+    }
+
+
+{-| Goes on with `next` from a result, and past it from the kept output.
+-}
+andThenBuilt : (a -> Task x (OrKept b)) -> OrKept a -> Task x (OrKept b)
+andThenBuilt next step =
+    case step of
+        Built a ->
+            next a
+
+        SameProgram entry ->
+            Task.succeed (SameProgram entry)
+
+        FromParts made ->
+            Task.succeed (FromParts made)
 
 
 {-| Returns the monomorphized and optimized program for the build's artifacts.
 
 It drops the build's cached-interface MVars, clears the fresh modules' untyped
 graphs, merges every module's typed data with the dependencies', and runs the
-middle end with its validators and census lines.
+middle end with its validators and census lines. With the kept output in `look`, it
+may find that the program is the same and return that output.
 
 -}
 buildMonoGraph :
-    DebugPolicy
+    Look
+    -> DebugPolicy
     -> Config.EcoConfig
     -> FEStats.Handle
     -> FilePath
@@ -896,8 +1021,8 @@ buildMonoGraph :
     -> List ( Pkg.Name, FilePath )
     -> Details.Details
     -> Build.Artifacts
-    -> Task Exit.Generate MonoBuildResult
-buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details (Build.Artifacts artifacts) =
+    -> Task Exit.Generate (OrKept MonoBuildResult)
+buildMonoGraph look debugPolicy ecoConfig stats root maybeBuildDir localPackages details (Build.Artifacts artifacts) =
     let
         roots =
             artifacts.roots
@@ -913,9 +1038,9 @@ buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages deta
         (\() ->
             Task.io (Utils.listTraverse_ dropCachedInterfaceMVar artifacts.modules)
                 |> Task.andThen (\_ -> loadTypedObjects root maybeBuildDir localPackages details modules)
-                |> Task.andThen (finalizeAndMergeTypedObjects (SpecState.modeFor ecoConfig /= Config.CacheOff))
+                |> Task.andThen (finalizeAndMergeTypedObjects (SpecState.modeFor ecoConfig /= Config.CacheOff) look.encoded)
         )
-        |> Task.andThen (buildMonoGraphFromMerged debugPolicy ecoConfig stats (Stuff.unitCacheWithBuildDir root maybeBuildDir) artifacts.pkg roots)
+        |> Task.andThen (buildMonoGraphFromMerged { look | encoded = Dict.empty } debugPolicy ecoConfig stats (Stuff.unitCacheWithBuildDir root maybeBuildDir) artifacts.pkg roots)
 
 
 {-| Drops a cached module's interface MVar, and does nothing for a fresh module.
@@ -923,7 +1048,7 @@ buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages deta
 dropCachedInterfaceMVar : Build.Module -> Task Never ()
 dropCachedInterfaceMVar modul =
     case modul of
-        Build.Cached _ _ mvar ->
+        Build.Cached _ _ _ mvar ->
             Utils.dropMVar mvar
 
         Build.Fresh _ _ _ _ ->
@@ -939,7 +1064,7 @@ stripUntypedGraph modul =
         Build.Fresh name iface _ typed ->
             Build.Fresh name iface (Opt.LocalGraph Nothing Data.Map.empty Dict.empty) typed
 
-        Build.Cached _ _ _ ->
+        Build.Cached _ _ _ _ ->
             modul
 
 
@@ -979,12 +1104,27 @@ checkTypedDebugUses debugPolicy pkg graph =
 it. `cacheRoot` is the directory of the MLIR fragment cache, which also holds the
 state file (`names.specState`).
 -}
-buildMonoGraphFromMerged : DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> FilePath -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate MonoBuildResult
-buildMonoGraphFromMerged debugPolicy ecoConfig stats cacheRoot pkg roots ((MergedTypedData _ _ artefacts) as merged) =
+buildMonoGraphFromMerged : Look -> DebugPolicy -> Config.EcoConfig -> FEStats.Handle -> FilePath -> Pkg.Name -> NE.Nonempty Build.Root -> MergedTypedData -> Task Exit.Generate (OrKept MonoBuildResult)
+buildMonoGraphFromMerged look debugPolicy ecoConfig stats cacheRoot pkg roots ((MergedTypedData _ _ artefacts) as merged) =
     FEStats.withPhaseLazy stats
         FEStats.PhaseIds
         (\() -> assignIds debugPolicy ecoConfig pkg roots merged)
-        |> Task.andThen (\( a, env ) -> runMonoOptPipeline ecoConfig stats cacheRoot (artefactOf pkg artefacts) env a)
+        |> Task.andThen (\assigned -> Task.io (countedArtefacts look artefacts) |> Task.map (Tuple.pair assigned))
+        |> Task.andThen (\( ( a, env ), counted ) -> runMonoOptPipeline { kept = look.kept, counted = counted } ecoConfig stats cacheRoot (artefactOf pkg artefacts) env a)
+
+
+{-| Returns the artefacts with the hashes that the project's modules count as
+(`MovedModule`), as `hashModules` gives them. That is needed only when the output is kept.
+-}
+countedArtefacts : Look -> Artefacts -> Task Never Artefacts
+countedArtefacts look artefacts =
+    case look.kept of
+        Just _ ->
+            look.countAs artefacts.modules
+                |> Task.map (\modules -> { artefacts | modules = modules })
+
+        Nothing ->
+            Task.succeed artefacts
 
 
 {-| Returns the program with its ids assigned (`Compiler.Pipeline.Steps.prepareRoot`)
@@ -1010,12 +1150,21 @@ assignIds debugPolicy ecoConfig pkg roots (MergedTypedData typedGraph globalType
 
 {-| Runs the pre-monomorphization passes and monomorphizes and optimizes the result.
 -}
-runMonoOptPipeline : Config.EcoConfig -> FEStats.Handle -> FilePath -> (String -> String) -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
-runMonoOptPipeline ecoConfig stats cacheRoot artefact globalTypeEnv assignedRaw =
+runMonoOptPipeline : Inputs -> Config.EcoConfig -> FEStats.Handle -> FilePath -> (String -> String) -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> Task Exit.Generate (OrKept MonoBuildResult)
+runMonoOptPipeline inputs ecoConfig stats cacheRoot artefact globalTypeEnv assignedRaw =
     FEStats.withPhaseLazy stats
         FEStats.PhasePreMono
         (\() -> runPreMono ecoConfig artefact assignedRaw)
-        |> Task.andThen (\( assigned, source ) -> monoPipelineFrom ecoConfig stats cacheRoot globalTypeEnv source assigned)
+        |> Task.andThen (\( assigned, source ) -> monoPipelineFrom inputs ecoConfig stats cacheRoot globalTypeEnv source assigned)
+
+
+{-| What check 2 compares, and what a build is identified by: the kept output, if this
+build may use one, and the artefacts it is made from, each with the hash it counts as.
+-}
+type alias Inputs =
+    { kept : Maybe Kept
+    , counted : Artefacts
+    }
 
 
 {-| Runs the pre-monomorphization passes (`Compiler.Pipeline.Steps.preMono`), writes
@@ -1134,61 +1283,421 @@ arity is checked again, whatever `mono.validate` says, and closure staging under
 `mono.validate`. A failed check fails with `GenerateMonomorphizationError`.
 
 -}
-monoPipelineFrom : Config.EcoConfig -> FEStats.Handle -> FilePath -> TypeEnv.GlobalTypeEnv -> Maybe DefFacts.Source -> EntryPrep.Assigned -> Task Exit.Generate MonoBuildResult
-monoPipelineFrom ecoConfig stats cacheRoot globalTypeEnv source assigned =
+monoPipelineFrom : Inputs -> Config.EcoConfig -> FEStats.Handle -> FilePath -> TypeEnv.GlobalTypeEnv -> Maybe DefFacts.Source -> EntryPrep.Assigned -> Task Exit.Generate (OrKept MonoBuildResult)
+monoPipelineFrom inputs ecoConfig stats cacheRoot globalTypeEnv source assigned =
     FEStats.withPhaseLazy stats
         FEStats.PhaseMono
         (\() ->
-            Task.io (openStateFile ecoConfig cacheRoot source assigned.entryHome)
-                |> Task.andThen (monomorphizeWithState ecoConfig stats globalTypeEnv assigned)
+            Task.io (openStateFile (isJust inputs.kept) ecoConfig cacheRoot source assigned.entryHome)
+                |> Task.andThen (\stateFile -> checkLastFacts ecoConfig stats assigned.entryHome stateFile |> Task.map (\_ -> stateFile))
+                |> Task.andThen (monomorphizeWithState inputs ecoConfig stats globalTypeEnv assigned)
         )
         |> Task.andThen
-            (\( g, namesRows ) ->
-                runRepresentationPhase ecoConfig stats globalTypeEnv g
-                    -- A separate function, so that the monomorphizer's inputs can be collected.
-                    |> Task.andThen (runInlineSimplifyPhase ecoConfig stats)
-                    |> Task.map (\result -> { result | namesRows = namesRows, entryHome = assigned.entryHome })
-            )
-        |> Task.andThen
-            (\result ->
-                validateStageArityLimit result.monoGraph
-                    |> Task.map (\_ -> result)
-            )
-        |> Task.andThen
-            (\result ->
-                case Steps.checkClosureStaging ecoConfig result.monoGraph |> Result.andThen (Steps.checkForms ecoConfig) of
-                    Ok _ ->
-                        Task.succeed result
+            (andThenBuilt
+                (\{ graph, namesRows, reuse, files, before } ->
+                    let
+                        skips : Bool
+                        skips =
+                            FactsMode.modeFor ecoConfig == Config.FactsSkip
 
-                    Err message ->
-                        Task.throw (Exit.GenerateMonomorphizationError message)
+                        -- Makes everything. `partial` is what a run before it made, for the build that compares the two.
+                        full : Maybe Partial -> Task Exit.Generate (OrKept MonoBuildResult)
+                        full partial =
+                            runRepresentationPhase Nothing ecoConfig stats globalTypeEnv graph
+                                -- A separate function, so that the monomorphizer's inputs can be collected.
+                                |> Task.andThen (runInlineSimplifyPhase Nothing ecoConfig stats)
+                                |> Task.map
+                                    (\result ->
+                                        { result
+                                            | namesRows = namesRows
+                                            , entryHome = assigned.entryHome
+                                            , reuse = reuse
+                                            , files = files
+                                            , before =
+                                                -- A build that skips has no prediction to check.
+                                                if skips then
+                                                    Nothing
+
+                                                else
+                                                    before
+                                            , partial = partial
+                                            , again = againFrom ecoConfig globalTypeEnv graph
+                                        }
+                                    )
+                                |> Task.andThen
+                                    (\result ->
+                                        validateStageArityLimit result.monoGraph
+                                            |> Task.map (\_ -> result)
+                                    )
+                                |> Task.andThen
+                                    (\result ->
+                                        case Steps.checkClosureStaging ecoConfig result.monoGraph |> Result.andThen (Steps.checkForms ecoConfig) of
+                                            Ok _ ->
+                                                Task.succeed (Built result)
+
+                                            Err message ->
+                                                Task.throw (Exit.GenerateMonomorphizationError message)
+                                    )
+
+                        lines : List String -> Task Exit.Generate ()
+                        lines =
+                            List.foldl (\line -> Task.andThen (\_ -> factsLine stats line)) (Task.succeed ())
+                    in
+                    -- The partial run comes first, so that it cannot see anything that the steps below make.
+                    partialRun ecoConfig stats cacheRoot (isJust inputs.kept) assigned.entryHome globalTypeEnv files before graph
+                        |> Task.andThen
+                            (\partial ->
+                                if not skips then
+                                    full partial
+
+                                else
+                                    -- A run that came to its end stands for the build. After any other the build makes everything, and says why.
+                                    case partial of
+                                        Just (Ok ( begun, run )) ->
+                                            case ( run.gaveUp, run.output, run.facts ) of
+                                                ( Nothing, Just output, Just facts ) ->
+                                                    lines (PartialRun.summaryOf begun run ++ [ "skipped=1" ])
+                                                        |> Task.map (\_ -> FromParts { output = output, facts = facts, entryHome = assigned.entryHome, reuse = reuse })
+
+                                                _ ->
+                                                    lines (PartialRun.summaryOf begun run ++ [ "skipped=0 reason=" ++ Maybe.withDefault "no-output" run.gaveUp ])
+                                                        |> Task.andThen (\_ -> full Nothing)
+
+                                        Just (Err reason) ->
+                                            lines [ "skipped=0 reason=" ++ reason ]
+                                                |> Task.andThen (\_ -> full Nothing)
+
+                                        Nothing ->
+                                            lines
+                                                [ "skipped=0 reason="
+                                                    ++ (if isJust inputs.kept then
+                                                            "no-state-file"
+
+                                                        else
+                                                            "output-not-kept"
+                                                       )
+                                                ]
+                                                |> Task.andThen (\_ -> full Nothing)
+                            )
+                )
             )
+
+
+{-| Makes the parts that the edit concerns from their own nodes and the facts of the last build, when `names.facts` is `partial` or `skip`
+(`Compiler.Facts.PartialRun`), and from them and the fragment cache the whole output. With `partial` it reads the store and writes nothing. With `skip`
+it writes the units that it generates to the fragment cache, as the build would that it stands for; `keeps` says whether this build keeps its output,
+and one that does not is no build that may skip.
+-}
+partialRun : Config.EcoConfig -> FEStats.Handle -> FilePath -> Bool -> ModuleName.Canonical -> TypeEnv.GlobalTypeEnv -> Maybe Assemble.StateFiles -> Maybe PredictRun.Before -> Mono.MonoGraph -> Task x (Maybe Partial)
+partialRun ecoConfig stats cacheRoot keeps entryHome typeEnv maybeFiles maybeBefore graph =
+    let
+        mode : Config.FactsUse
+        mode =
+            FactsMode.modeFor ecoConfig
+    in
+    case ( mode == Config.FactsPartial || (mode == Config.FactsSkip && keeps), maybeFiles, maybeBefore ) of
+        ( True, Just files, Just before ) ->
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseFacts
+                (\() ->
+                    Task.io
+                        (Store.open cacheRoot (Slices.stamp ecoConfig)
+                            |> Task.andThen
+                                (\maybeStore ->
+                                    case maybeStore of
+                                        Just store ->
+                                            PartialRun.start ecoConfig typeEnv store { cacheRoot = cacheRoot, entry = entryKey entryHome, write = mode == Config.FactsSkip } files before graph
+                                                |> Task.andThen
+                                                    (\started ->
+                                                        case started of
+                                                            Ok begun ->
+                                                                PartialRun.run begun |> Task.map (\run -> Just (Ok ( begun, run )))
+
+                                                            Err reason ->
+                                                                Task.succeed (Just (Err reason))
+                                                    )
+
+                                        Nothing ->
+                                            Task.succeed (Just (Err "no-store"))
+                                )
+                        )
+                )
+
+        _ ->
+            Task.succeed Nothing
+
+
+{-| What the steps after the monomorphizer start from, which `names.facts` with the value `verify` runs a second time.
+-}
+type alias Again =
+    { graph : Mono.MonoGraph
+    , typeEnv : TypeEnv.GlobalTypeEnv
+    }
+
+
+againFrom : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Maybe Again
+againFrom ecoConfig typeEnv graph =
+    if FactsMode.modeFor ecoConfig == Config.FactsVerify then
+        Just { graph = graph, typeEnv = typeEnv }
+
+    else
+        Nothing
+
+
+{-| The graph of the monomorphizer, checked, with its rows for the names dump.
+-}
+type alias Monomorphized =
+    { graph : Mono.MonoGraph
+    , namesRows : List String
+    , reuse : Reuse
+    , files : Maybe Assemble.StateFiles
+    , before : Maybe PredictRun.Before
+    }
 
 
 {-| Runs the engine and the checks of `monoChecks` with the state file. With
 `names.specState` at `CacheOn`, a build that had the last build's file and fails
 is run once more without it: a node taken from the file has no source positions,
 which the message of a failed check may name.
+
+The engine is stopped after its work loop when the program is that of the kept output
+(check 2). That is so when the engine finds no section of the state file changed, the file
+it read is the one the kept output was made with, and the hash of what else the later steps
+read is the same. The settings are compared before (`Kept.last`). Only then is the kept
+output read, and the engine goes on if it is no longer the one that was found.
+
 -}
-monomorphizeWithState : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> StateFile -> Task Exit.Generate ( Mono.MonoGraph, List String )
-monomorphizeWithState ecoConfig stats globalTypeEnv assigned stateFile =
+monomorphizeWithState : Inputs -> Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> StateFile -> Task Exit.Generate (OrKept Monomorphized)
+monomorphizeWithState inputs ecoConfig stats globalTypeEnv assigned stateFile =
     let
         input : SpecState.Input
         input =
             stateFile.input
 
-        run : SpecState.Input -> Task Exit.Generate ( Mono.MonoGraph, List String )
-        run state =
-            runMonoStages stats (Steps.monomorphizeStaged state ecoConfig globalTypeEnv assigned)
-                |> Task.andThen (writeStateFile stats stateFile)
-                |> Task.andThen (monoChecks ecoConfig stats)
+        last : Maybe KeptOutput.Hashes
+        last =
+            Maybe.andThen .last inputs.kept
+
+        isLast : SpecState.Output -> Task Never (Maybe KeptOutput.Entry)
+        isLast output =
+            case ( inputs.kept, last, input.bytes ) of
+                ( Just kept, Just hashes, Just bytes ) ->
+                    if output.program == Just hashes.program && Slices.hashBytes bytes == hashes.state then
+                        readLast kept assigned.entryHome hashes
+
+                    else
+                        Task.succeed Nothing
+
+                _ ->
+                    Task.succeed Nothing
+
+        run : Maybe String -> SpecState.Input -> Task Exit.Generate (OrKept Monomorphized)
+        run failed state =
+            runMonoStages stats isLast (Steps.monomorphizeStaged state ecoConfig globalTypeEnv assigned)
+                |> Task.andThen
+                    (\( ended, timings ) ->
+                        case ended of
+                            Stopped output entry ->
+                                writeStateFile stats stateFile output
+                                    |> Task.andThen (\_ -> renameFacts ecoConfig stats assigned.entryHome stateFile output)
+                                    |> Task.andThen (\_ -> FEStats.recordDetails stats FEStats.PhaseMono timings |> Task.mapError never)
+                                    |> Task.map (\_ -> SameProgram (KeptOutput.withInputs (inputsOf inputs entry.hashes.settings) entry))
+
+                            Ran (Err err) ->
+                                Task.throw (Exit.GenerateMonomorphizationError err)
+
+                            Ran (Ok ( graph, report, dumps )) ->
+                                writeStateFile stats stateFile dumps.state
+                                    |> Task.andThen
+                                        (\written ->
+                                            let
+                                                reuse : Reuse
+                                                reuse =
+                                                    { identity = identityOf inputs state dumps.state written
+                                                    , fallback = firstJust failed (stateFallback last state dumps.state)
+                                                    , work = dumps.state.work
+                                                    }
+
+                                                files : Maybe Assemble.StateFiles
+                                                files =
+                                                    if FactsMode.modeFor ecoConfig == Config.FactsOff then
+                                                        Nothing
+
+                                                    else
+                                                        stateFilesOf state dumps.state
+                                            in
+                                            -- Without the files' bytes, which nothing after this needs.
+                                            monoChecks ecoConfig stats ( graph, report, { dumps | state = SpecState.noOutput } ) timings
+                                                |> Task.andThen
+                                                    (\( checked, rows ) ->
+                                                        lastFacts ecoConfig stats assigned.entryHome stateFile state dumps.state checked
+                                                            |> Task.map (\before -> Built { graph = checked, namesRows = rows, reuse = reuse, files = files, before = before })
+                                                    )
+                                        )
+                    )
     in
     case ( input.mode, input.bytes ) of
         ( Config.CacheOn, Just _ ) ->
-            run input |> Task.onError (\_ -> run { input | bytes = Nothing, definitions = Maybe.map (\source -> { source | bytes = Nothing }) input.definitions })
+            run Nothing input
+                |> Task.onError
+                    (\_ ->
+                        run (Just "failed-with-state-file")
+                            { input
+                                | bytes = Nothing
+                                , definitions = Maybe.map (\source -> { source | bytes = Nothing }) input.definitions
+                            }
+                    )
 
         _ ->
-            run input
+            run Nothing input
+
+
+isJust : Maybe a -> Bool
+isJust maybe =
+    case maybe of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+firstJust : Maybe a -> Maybe a -> Maybe a
+firstJust a b =
+    case a of
+        Just _ ->
+            a
+
+        Nothing ->
+            b
+
+
+{-| Reads the kept output again, or gives `Nothing` when it does not have `hashes`: another
+build may have written its own, or removed it, since they were read.
+-}
+readLast : Kept -> ModuleName.Canonical -> KeptOutput.Hashes -> Task Never (Maybe KeptOutput.Entry)
+readLast kept entryHome hashes =
+    Store.readEntry kept.store Store.OutputEntry (keptKey entryHome) KeptOutput.decode
+        |> Task.map
+            (\found ->
+                case found of
+                    Store.Found entry ->
+                        if entry.hashes == hashes then
+                            Just entry
+
+                        else
+                            Nothing
+
+                    Store.Missing ->
+                        Nothing
+
+                    Store.Damaged ->
+                        Nothing
+            )
+
+
+inputsOf : Inputs -> String -> String
+inputsOf inputs settings =
+    KeptOutput.inputsHash settings inputs.counted.packages inputs.counted.modules
+
+
+{-| Returns the hashes of the program just monomorphized, when the output is to be kept.
+`written` says whether the new state file was written. When there was none to write, the file
+is the one that was read. When it could not be written there is no identity, since the next
+build will read another file.
+-}
+identityOf : Inputs -> SpecState.Input -> SpecState.Output -> Bool -> Maybe Identity
+identityOf inputs state output written =
+    let
+        stateNow : Maybe Bytes
+        stateNow =
+            case output.bytes of
+                Just bytes ->
+                    if written then
+                        Just bytes
+
+                    else
+                        Nothing
+
+                Nothing ->
+                    state.bytes
+    in
+    Maybe.map3
+        (\kept bytes program ->
+            { inputs = inputsOf inputs kept.settings
+            , state = Slices.hashBytes bytes
+            , program = program
+            }
+        )
+        inputs.kept
+        stateNow
+        output.program
+
+
+{-| Returns the hashes of the state file and the definitions file that the build leaves, which are those it read when it wrote none.
+-}
+stateFilesOf : SpecState.Input -> SpecState.Output -> Maybe Assemble.StateFiles
+stateFilesOf state output =
+    let
+        now : Maybe Bytes -> Maybe Bytes -> Maybe Bytes
+        now written read =
+            case written of
+                Just _ ->
+                    written
+
+                Nothing ->
+                    read
+    in
+    Maybe.map2
+        (\bytes definitions ->
+            { state = Slices.hashBytes bytes
+            , definitions = Slices.hashBytes definitions
+            , sections =
+                case SpecState.parse bytes of
+                    Just file ->
+                        Dict.fromList (List.map (\section -> ( unitHome section.home, Slices.hashBytes section.records )) file.sections)
+
+                    Nothing ->
+                        Dict.empty
+            }
+        )
+        (now output.bytes state.bytes)
+        (now output.definitions (Maybe.andThen .bytes state.definitions))
+
+
+{-| Returns the name that a unit has for the home of a section (`Compiler.GenerateMlir.UnitsRun.homeOfUnit`), which is written
+`author/project/Module`.
+-}
+unitHome : String -> String
+unitHome home =
+    case String.split "/" home of
+        [ author, project, moduleName ] ->
+            author ++ "/" ++ project ++ ":" ++ moduleName
+
+        _ ->
+            home
+
+
+{-| Returns why the state file was not used, or why check 2 did not hold although the
+program is the same: the kept output was made with another state file, which happens when
+a build failed in between, or it was replaced while this build ran.
+-}
+stateFallback : Maybe KeptOutput.Hashes -> SpecState.Input -> SpecState.Output -> Maybe String
+stateFallback last state output =
+    if state.mode /= Config.CacheOn then
+        Nothing
+
+    else if not (isJust state.bytes) then
+        Just "no-state-file"
+
+    else if List.any (\( name, _ ) -> name == "duplicateKeys") output.counts then
+        Just "state-file-refused"
+
+    else if not (isJust output.bytes) && isJust last && output.program == Maybe.map .program last then
+        Just "other-state-file"
+
+    else
+        Nothing
 
 
 {-| The state file of the monomorphizer (`SpecState`) and where it is kept: an
@@ -1217,6 +1726,21 @@ definitionsKey =
     keyFor "definitions"
 
 
+{-| Returns the key of the index of the facts of an entry point.
+-}
+factsKey : ModuleName.Canonical -> String
+factsKey =
+    keyFor "facts"
+
+
+{-| The name under which the store keeps an entry point's output
+(`Compiler.Pipeline.KeptOutput`).
+-}
+keptKey : ModuleName.Canonical -> String
+keptKey =
+    keyFor "kept-output"
+
+
 keyFor : String -> ModuleName.Canonical -> String
 keyFor what (ModuleName.Canonical ( author, project ) moduleName) =
     Slices.hashBytes (Bytes.Encode.encode (Bytes.Encode.string (String.join " " [ what, author, project, moduleName ])))
@@ -1225,10 +1749,11 @@ keyFor what (ModuleName.Canonical ( author, project ) moduleName) =
 {-| Once the output is written, records what this build used of the store of the
 MLIR fragment cache, which the state file is kept in too, and removes what no
 build needs any more (`StoreSweep.sweep`). Under `--stats` it writes the counts
-as the `SWEEP` line. Nothing happens when neither is on.
+as the `SWEEP` line. Nothing happens when neither is on. With `keeps` the kept output
+counts as used too.
 -}
-sweepStore : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> MLIR.TypeCensus -> Task x MLIR.TypeCensus
-sweepStore ecoConfig stats cacheRoot entryHome census =
+sweepStore : Bool -> Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> MLIR.TypeCensus -> Task x MLIR.TypeCensus
+sweepStore keeps ecoConfig stats cacheRoot entryHome census =
     let
         stateOn : Bool
         stateOn =
@@ -1237,7 +1762,17 @@ sweepStore ecoConfig stats cacheRoot entryHome census =
         withState : StoreSweep.Use -> StoreSweep.Use
         withState use =
             if stateOn then
-                { use | entries = entryKey entryHome :: definitionsKey entryHome :: use.entries }
+                { use
+                    | entries =
+                        entryKey entryHome
+                            :: definitionsKey entryHome
+                            :: (if keeps then
+                                    keptKey entryHome :: use.entries
+
+                                else
+                                    use.entries
+                               )
+                }
 
             else
                 use
@@ -1279,10 +1814,10 @@ sweepStore ecoConfig stats cacheRoot entryHome census =
 
 {-| Reads the state file of the last build, unless `SpecState.modeFor` says that this
 build uses none or the store cannot be opened. A file that is missing or damaged
-counts as no file.
+counts as no file. `identify` is as in `SpecState.Input`.
 -}
-openStateFile : Config.EcoConfig -> FilePath -> Maybe DefFacts.Source -> ModuleName.Canonical -> Task Never StateFile
-openStateFile ecoConfig cacheRoot source entryHome =
+openStateFile : Bool -> Config.EcoConfig -> FilePath -> Maybe DefFacts.Source -> ModuleName.Canonical -> Task Never StateFile
+openStateFile identify ecoConfig cacheRoot source entryHome =
     let
         none : StateFile
         none =
@@ -1321,6 +1856,7 @@ openStateFile ecoConfig cacheRoot source entryHome =
                                             { mode = mode
                                             , bytes = state
                                             , definitions = Maybe.map (\s -> { s | bytes = definitions }) source
+                                            , identify = identify
                                             }
                                         , place = Just { store = store, state = entryKey entryHome, definitions = definitionsKey entryHome }
                                         }
@@ -1332,14 +1868,13 @@ openStateFile ecoConfig cacheRoot source entryHome =
 
 {-| Writes the state file and the definitions file the monomorphizer made, each if
 it made one, and under
-`--stats` the `STATE` line with its counts. A write that fails is not an error.
-The outcome is returned without the files' bytes. When no state file is in use,
-or monomorphization failed, it writes nothing and returns the outcome as it is.
+`--stats` the `STATE` line with its counts. Returns whether a state file was written: a
+write that fails is not an error. When no state file is in use it writes nothing.
 -}
-writeStateFile : FEStats.Handle -> StateFile -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
-writeStateFile stats stateFile ( outcome, timings ) =
-    case ( outcome, stateFile.place ) of
-        ( Ok ( graph, report, dumps ), Just place ) ->
+writeStateFile : FEStats.Handle -> StateFile -> SpecState.Output -> Task Exit.Generate Bool
+writeStateFile stats stateFile output =
+    case stateFile.place of
+        Just place ->
             let
                 write : String -> Maybe Bytes -> Task Exit.Generate Bool
                 write key maybeBytes =
@@ -1350,33 +1885,66 @@ writeStateFile stats stateFile ( outcome, timings ) =
                         Nothing ->
                             Task.succeed False
             in
-            write place.definitions dumps.state.definitions
-                |> Task.andThen (\_ -> write place.state dumps.state.bytes)
+            write place.definitions output.definitions
+                |> Task.andThen (\_ -> write place.state output.bytes)
                 |> Task.andThen
                     (\written ->
-                        if FEStats.isEnabled stats then
+                        (if FEStats.isEnabled stats then
                             Task.io
                                 (System.IO.writeLn System.IO.stderr
                                     ("STATE "
-                                        ++ SpecState.outputLine dumps.state
+                                        ++ SpecState.outputLine output
                                         ++ (if written then
                                                 " written=1"
 
                                             else
                                                 " written=0"
                                            )
-                                        ++ Maybe.withDefault "" (Maybe.map ((++) "\n") (SpecState.computedLine dumps.state))
+                                        ++ Maybe.withDefault "" (Maybe.map ((++) "\n") (SpecState.computedLine output))
                                     )
                                 )
 
-                        else
+                         else
                             Task.succeed ()
+                        )
+                            |> Task.map (\_ -> written)
                     )
-                -- Without the file's bytes, which nothing after this needs.
-                |> Task.map (\_ -> ( Ok ( graph, report, { dumps | state = SpecState.noOutput } ), timings ))
 
-        _ ->
-            Task.succeed ( outcome, timings )
+        Nothing ->
+            Task.succeed False
+
+
+{-| Has the facts of the last build name the files that this build wrote, when it ends at check 2. It does so only when they are the facts for
+the files that this build read. The build that left those can have left no facts, and then the index is that of an older program.
+-}
+renameFacts : Config.EcoConfig -> FEStats.Handle -> ModuleName.Canonical -> StateFile -> SpecState.Output -> Task Exit.Generate ()
+renameFacts ecoConfig stats entryHome stateFile output =
+    case ( FactsMode.modeFor ecoConfig, stateFile.place ) of
+        ( Config.FactsOff, _ ) ->
+            Task.succeed ()
+
+        ( _, Nothing ) ->
+            Task.succeed ()
+
+        ( _, Just place ) ->
+            let
+                hashOf : Maybe Bytes -> String
+                hashOf maybeBytes =
+                    Maybe.withDefault "" (Maybe.map Slices.hashBytes maybeBytes)
+
+                read : FactParts.FileHashes
+                read =
+                    { state = hashOf stateFile.input.bytes, definitions = hashOf (Maybe.andThen .bytes stateFile.input.definitions) }
+            in
+            case ( isJust output.bytes || isJust output.definitions, stateFilesOf stateFile.input output ) of
+                ( True, Just files ) ->
+                    FEStats.withPhaseLazy stats
+                        FEStats.PhaseFacts
+                        (\() -> Task.io (FactFiles.renamed { from = read, to = { state = files.state, definitions = files.definitions } } (factsKey entryHome) place.store))
+                        |> Task.map (\_ -> ())
+
+                _ ->
+                    Task.succeed ()
 
 
 {-| Writes the LSS census and the `keys` and `loop` dumps, where the engine returned
@@ -1384,39 +1952,34 @@ them, runs the checks of the monomorphized graph, and returns the graph with the
 rows for the names dump.
 
 Stage arity, Dynamic types and port types are checked in every build, and layout
-and the homes of lambdas under `mono.validate`. An error of the engine and a failed check both fail with
+and the homes of lambdas under `mono.validate`. A failed check fails with
 `GenerateMonomorphizationError`. `timings` are the engine's stages, to which the
 checks' times are added for `--stats`.
 
 -}
-monoChecks : Config.EcoConfig -> FEStats.Handle -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( Mono.MonoGraph, List String )
-monoChecks ecoConfig stats ( outcome, timings0 ) =
-    case outcome of
-        Err err ->
-            Task.throw (Exit.GenerateMonomorphizationError err)
+monoChecks : Config.EcoConfig -> FEStats.Handle -> ( Mono.MonoGraph, Maybe String, MonoSolver.Dumps ) -> List ( String, Int ) -> Task Exit.Generate ( Mono.MonoGraph, List String )
+monoChecks ecoConfig stats ( monoGraph0, maybeLssReport, dumps ) timings0 =
+    (case maybeLssReport of
+        Just report ->
+            Task.io (System.IO.writeLn System.IO.stderr report)
 
-        Ok ( monoGraph0, maybeLssReport, dumps ) ->
-            (case maybeLssReport of
-                Just report ->
-                    Task.io (System.IO.writeLn System.IO.stderr report)
-
-                Nothing ->
-                    Task.succeed ()
+        Nothing ->
+            Task.succeed ()
+    )
+        |> Task.andThen (\_ -> writeOptionalDump ecoConfig.names.monoKeysDump dumps.keys)
+        |> Task.andThen (\_ -> writeOptionalDump ecoConfig.test.loopDump dumps.loop)
+        |> Task.andThen (\_ -> timedCheck stats "check: stage arity" Steps.checkStageArity ( monoGraph0, timings0 ))
+        |> Task.andThen (timedCheck stats "check: Dynamic" Steps.checkDynamic)
+        |> Task.andThen (timedCheck stats "check: port types" Steps.checkPortTypes)
+        |> Task.andThen (timedCheck stats "check: kernels and managers" Steps.checkNatives)
+        |> Task.andThen (timedCheck stats "check: layout" (Steps.checkLayout ecoConfig))
+        |> Task.andThen (timedCheck stats "check: lambda homes" (Steps.checkLambdaHomes ecoConfig))
+        |> Task.andThen
+            (\( g, timings ) ->
+                FEStats.recordDetails stats FEStats.PhaseMono timings
+                    |> Task.mapError never
+                    |> Task.map (\_ -> ( g, dumps.names ))
             )
-                |> Task.andThen (\_ -> writeOptionalDump ecoConfig.names.monoKeysDump dumps.keys)
-                |> Task.andThen (\_ -> writeOptionalDump ecoConfig.test.loopDump dumps.loop)
-                |> Task.andThen (\_ -> timedCheck stats "check: stage arity" Steps.checkStageArity ( monoGraph0, timings0 ))
-                |> Task.andThen (timedCheck stats "check: Dynamic" Steps.checkDynamic)
-                |> Task.andThen (timedCheck stats "check: port types" Steps.checkPortTypes)
-                |> Task.andThen (timedCheck stats "check: kernels and managers" Steps.checkNatives)
-                |> Task.andThen (timedCheck stats "check: layout" (Steps.checkLayout ecoConfig))
-                |> Task.andThen (timedCheck stats "check: lambda homes" (Steps.checkLambdaHomes ecoConfig))
-                |> Task.andThen
-                    (\( g, timings ) ->
-                        FEStats.recordDetails stats FEStats.PhaseMono timings
-                            |> Task.mapError never
-                            |> Task.map (\_ -> ( g, dumps.names ))
-                    )
 
 
 {-| Writes the text to the file `path`, when there is a text.
@@ -1459,18 +2022,51 @@ timedCheck stats label check ( g, timings ) =
                 Task.throw (Exit.GenerateMonomorphizationError message)
 
 
-{-| Runs the stages of the monomorphizer (`MonoSolver.Staged`) and returns its
-outcome with, under `--stats`, the milliseconds of each stage in order. The
-work items `test.itemTimes` makes stages of are summed up (`itemLines`).
+{-| How a run of the monomorphizer ended: with an outcome, or stopped after the work
+loop because the program is that of the kept output.
 -}
-runMonoStages : FEStats.Handle -> MonoSolver.Staged -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
-runMonoStages stats staged =
+type StagesEnd
+    = Ran MonoSolver.Outcome
+    | Stopped SpecState.Output KeptOutput.Entry
+
+
+{-| Runs the stages of the monomorphizer (`MonoSolver.Staged`) and returns how it
+ended with, under `--stats`, the milliseconds of each stage in order. The
+work items `test.itemTimes` makes stages of are summed up (`itemLines`). The run stops
+where it can when `isLast` gives the kept output for what it has found.
+-}
+runMonoStages : FEStats.Handle -> (SpecState.Output -> Task Never (Maybe KeptOutput.Entry)) -> MonoSolver.Staged -> Task Exit.Generate ( StagesEnd, List ( String, Int ) )
+runMonoStages stats isLast staged =
     if FEStats.isEnabled stats then
         Task.io Time.now
-            |> Task.andThen (\t0 -> runMonoStagesTimed { stages = [], items = Dict.empty, histogram = Dict.empty } (Time.posixToMillis t0) staged)
+            |> Task.andThen (\t0 -> runMonoStagesTimed isLast { stages = [], items = Dict.empty, histogram = Dict.empty } (Time.posixToMillis t0) staged)
 
     else
-        Task.succeed () |> Task.map (\_ -> ( MonoSolver.runStaged staged, [] ))
+        Task.succeed ()
+            |> Task.andThen (\_ -> Task.io (runMonoStagesPlain isLast staged))
+            |> Task.map (\ended -> ( ended, [] ))
+
+
+runMonoStagesPlain : (SpecState.Output -> Task Never (Maybe KeptOutput.Entry)) -> MonoSolver.Staged -> Task Never StagesEnd
+runMonoStagesPlain isLast staged =
+    case staged of
+        MonoSolver.Finished outcome ->
+            Task.succeed (Ran outcome)
+
+        MonoSolver.Unchanged output rest ->
+            isLast output
+                |> Task.andThen
+                    (\maybeEntry ->
+                        case maybeEntry of
+                            Just entry ->
+                                Task.succeed (Stopped output entry)
+
+                            Nothing ->
+                                runMonoStagesPlain isLast (rest ())
+                    )
+
+        MonoSolver.Stage _ work ->
+            runMonoStagesPlain isLast (work ())
 
 
 {-| What `runMonoStagesTimed` gathers: the stages, newest first; the count, sum
@@ -1484,16 +2080,28 @@ type alias StageTimes =
     }
 
 
-{-| Runs `staged` to its end, reading the clock after each stage. Returns the outcome
+{-| Runs `staged` as `runMonoStages` does, reading the clock after each stage. Returns the end
 with the times in `acc` and those of the stages run here, in order, followed by
 `itemLines`. `before` is when the last stage ended, in milliseconds since the
 epoch.
 -}
-runMonoStagesTimed : StageTimes -> Int -> MonoSolver.Staged -> Task Exit.Generate ( MonoSolver.Outcome, List ( String, Int ) )
-runMonoStagesTimed acc before staged =
+runMonoStagesTimed : (SpecState.Output -> Task Never (Maybe KeptOutput.Entry)) -> StageTimes -> Int -> MonoSolver.Staged -> Task Exit.Generate ( StagesEnd, List ( String, Int ) )
+runMonoStagesTimed isLast acc before staged =
     case staged of
         MonoSolver.Finished outcome ->
-            Task.succeed ( outcome, List.reverse acc.stages ++ itemLines acc )
+            Task.succeed ( Ran outcome, List.reverse acc.stages ++ itemLines acc )
+
+        MonoSolver.Unchanged output rest ->
+            Task.io (isLast output)
+                |> Task.andThen
+                    (\maybeEntry ->
+                        case maybeEntry of
+                            Just entry ->
+                                Task.succeed ( Stopped output entry, List.reverse acc.stages ++ itemLines acc )
+
+                            Nothing ->
+                                runMonoStagesTimed isLast acc before (rest ())
+                    )
 
         MonoSolver.Stage label work ->
             Task.succeed ()
@@ -1508,7 +2116,7 @@ runMonoStagesTimed acc before staged =
                                         after =
                                             Time.posixToMillis t1
                                     in
-                                    runMonoStagesTimed (addStageTime label (after - before) acc) after next
+                                    runMonoStagesTimed isLast (addStageTime label (after - before) acc) after next
                                 )
                     )
 
@@ -1587,12 +2195,43 @@ as their own `--stats` phase, writing their report lines to stderr under
 `inline.report`. Fails with `GenerateMonomorphizationError` when the step returns
 an error.
 -}
-runRepresentationPhase : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Task Exit.Generate Mono.MonoGraph
-runRepresentationPhase ecoConfig stats globalTypeEnv g =
+runRepresentationPhase : Maybe Load.Given -> Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Task Exit.Generate ( Mono.MonoGraph, Maybe Gather.Gathered )
+runRepresentationPhase given ecoConfig stats globalTypeEnv g =
+    startFacts ecoConfig stats g
+        |> Task.andThen (\facts -> runRepresentation given ecoConfig stats globalTypeEnv g |> Task.map (\g1 -> ( g1, facts )))
+
+
+{-| Starts to collect the facts for the next build, if this build keeps some.
+-}
+startFacts : Config.EcoConfig -> FEStats.Handle -> Mono.MonoGraph -> Task x (Maybe Gather.Gathered)
+startFacts ecoConfig stats g =
+    if FactsMode.modeFor ecoConfig == Config.FactsOff then
+        Task.succeed Nothing
+
+    else
+        FEStats.withPhaseLazy stats
+            FEStats.PhaseFacts
+            (\() -> Task.io (Gather.timed "rows: source" (\() -> Gather.source (LambdaFacts.markComplete g)) |> Task.map Just))
+
+
+{-| Adds a step to the facts, if this build collects some. The time is the step's own and that of the phase it is in.
+-}
+addFacts : String -> (Gather.Gathered -> Gather.Gathered) -> Maybe Gather.Gathered -> Task x (Maybe Gather.Gathered)
+addFacts label step maybeFacts =
+    case maybeFacts of
+        Just facts ->
+            Task.io (Gather.timed label (\() -> step facts) |> Task.map Just)
+
+        Nothing ->
+            Task.succeed Nothing
+
+
+runRepresentation : Maybe Load.Given -> Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Task Exit.Generate Mono.MonoGraph
+runRepresentation given ecoConfig stats globalTypeEnv g =
     FEStats.withPhaseLazy stats
         FEStats.PhaseRepresentation
         (\() ->
-            case Steps.representation ecoConfig globalTypeEnv g of
+            case Steps.representationWith (Maybe.map .source given) ecoConfig globalTypeEnv g of
                 Ok ( g1, reports ) ->
                     (if ecoConfig.inline.report && not (List.isEmpty reports) then
                         Task.io (System.IO.writeLn System.IO.stderr (String.join "\n" reports))
@@ -1658,17 +2297,21 @@ It also writes the known-constructor census, under `inline.report`, and the file
 of `copiesDump`.
 
 -}
-runInlineSimplifyPhase : Config.EcoConfig -> FEStats.Handle -> Mono.MonoGraph -> Task Exit.Generate MonoBuildResult
-runInlineSimplifyPhase ecoConfig stats monoGraph0 =
+runInlineSimplifyPhase : Maybe GivenRows.Rows -> Config.EcoConfig -> FEStats.Handle -> ( Mono.MonoGraph, Maybe Gather.Gathered ) -> Task Exit.Generate MonoBuildResult
+runInlineSimplifyPhase rows ecoConfig stats ( monoGraph0, facts0 ) =
     FEStats.withPhaseLazy stats
         FEStats.PhaseInlineSimplify
         (\() ->
             let
+                input : Steps.InlineInput
+                input =
+                    Steps.prepareInline rows monoGraph0
+
                 ( inlinedGraph0, inlineMetrics ) =
-                    Steps.inline ecoConfig monoGraph0
+                    Steps.inlinePrepared rows ecoConfig input
 
                 ( inlinedGraph, knownCtorReport ) =
-                    Steps.knownCtorCase ecoConfig inlinedGraph0
+                    Steps.knownCtorCase rows ecoConfig inlinedGraph0
             in
             -- The prune runs in the next step: this callback captures
             -- `monoGraph0`, which stays alive until the callback returns.
@@ -1680,10 +2323,23 @@ runInlineSimplifyPhase ecoConfig stats monoGraph0 =
             )
                 |> Task.andThen (\_ -> writeOptionalDump (ecoConfig.test.loopDump ++ ".copies") (copiesDump ecoConfig inlinedGraph inlineMetrics))
                 |> Task.andThen (\_ -> stageRows ecoConfig ".seen" (\() -> StageDump.summaries ecoConfig.inline monoGraph0))
-                |> Task.map (\_ -> ( inlinedGraph, inlineMetrics ))
-                |> Task.andThen (pruneAndReportInline ecoConfig)
+                |> Task.andThen
+                    (\_ ->
+                        addFacts "rows: inliner"
+                            (Gather.inlined (Steps.inlineConfigOf ecoConfig)
+                                { before = input.graph, given = specCount monoGraph0, after = inlinedGraph, copies = inlineMetrics.copies, loops = Nothing }
+                            )
+                            facts0
+                    )
+                |> Task.map (\facts -> ( ( inlinedGraph, inlineMetrics ), facts ))
+                |> Task.andThen (\( inlined, facts ) -> pruneAndReportInline ecoConfig inlined |> Task.map (\pruned -> ( pruned, facts )))
         )
-        |> Task.andThen (runGlobalOptPhase ecoConfig ecoConfig.mono.lss.report ecoConfig.list.report ecoConfig.borrow ecoConfig.cafMemo ecoConfig.cse stats)
+        |> Task.andThen (runGlobalOptPhase rows ecoConfig ecoConfig.mono.lss.report ecoConfig.list.report ecoConfig.borrow ecoConfig.cafMemo ecoConfig.cse stats)
+
+
+specCount : Mono.MonoGraph -> Int
+specCount (Mono.MonoGraph g) =
+    Array.length g.nodes
 
 
 {-| Returns the text of the inliner's copies when `test.loopCheck` has the bit of
@@ -1709,7 +2365,7 @@ otherwise. It checks the result with `validatePruned`.
 
 Under `inline.report` it writes, before the check, the inline and prune census
 lines and a warning for each bare whitelist or blacklist name that matches only
-another package's definition (`MonoInlineSimplify.unmatchedBareNames`).
+another package's definition (`InlineRun.unmatchedBareNames`).
 
 -}
 pruneAndReportInline : Config.EcoConfig -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics ) -> Task Exit.Generate Mono.MonoGraph
@@ -1726,7 +2382,7 @@ pruneAndReportInline ecoConfig ( inlinedGraph, inlineMetrics ) =
                     ++ renderPruneReport inlinedGraph simplifiedGraph
                     ++ String.concat
                         (List.map (\w -> "\n" ++ w)
-                            (MonoInlineSimplify.unmatchedBareNames ecoConfig.inline inlinedGraph)
+                            (InlineRun.unmatchedBareNames ecoConfig.inline inlinedGraph)
                         )
                 )
             )
@@ -2082,12 +2738,12 @@ renderInlineReportWith inlineConfig m graph =
                 |> String.join " "
 
         taxonomy =
-            MonoInlineSimplify.residualTaxonomy inlineConfig graph
+            InlineCensus.residualTaxonomy inlineConfig graph
                 |> List.map (\( bucket, n ) -> bucket ++ "=" ++ String.fromInt n)
                 |> String.join " "
 
         fnResults =
-            MonoInlineSimplify.functionResultCensus graph
+            InlineCensus.functionResultCensus graph
                 |> List.map (\( bucket, n ) -> bucket ++ "=" ++ String.fromInt n)
                 |> String.join " "
     in
@@ -2131,7 +2787,7 @@ renderInlineReportWith inlineConfig m graph =
             ++ " declinedArityCap="
             ++ String.fromInt m.declinedArityCap
             ++ " closuresRemaining="
-            ++ String.fromInt (MonoInlineSimplify.countClosures graph)
+            ++ String.fromInt (InlineCensus.countClosures graph)
         , "inline reshapes (P0 axis 1: identity-clearing reshapes; axis 2: residual use shape): cleared="
             ++ String.fromInt
                 (Dict.foldl
@@ -2167,7 +2823,7 @@ renderInlineReportWith inlineConfig m graph =
             ++ " | "
             ++ (let
                     axis2 =
-                        MonoInlineSimplify.reshapeCensus m.clearedMembers graph
+                        InlineCensus.reshapeCensus m.clearedMembers graph
 
                     shown =
                         Dict.toList axis2
@@ -2183,7 +2839,7 @@ renderInlineReportWith inlineConfig m graph =
         , "inline reshapes RETURNED uids (P0 §7.3 join key for ECO_DISPATCH_STATS): "
             ++ (let
                     us =
-                        MonoInlineSimplify.reshapeReturnedUids m.clearedMembers graph
+                        InlineCensus.reshapeReturnedUids m.clearedMembers graph
                 in
                 if List.isEmpty us then
                     "(none)"
@@ -2231,8 +2887,8 @@ the last step. `mapTemplateCfg` is the whole build configuration; the other
 configuration arguments are parts of it.
 
 -}
-runGlobalOptPhase : Config.EcoConfig -> Bool -> Bool -> Config.BorrowConfig -> Config.CafMemoConfig -> Config.CseConfig -> FEStats.Handle -> Mono.MonoGraph -> Task Exit.Generate MonoBuildResult
-runGlobalOptPhase mapTemplateCfg lssReport listReport borrowCfg cafMemo cseCfg stats simplifiedGraph =
+runGlobalOptPhase : Maybe GivenRows.Rows -> Config.EcoConfig -> Bool -> Bool -> Config.BorrowConfig -> Config.CafMemoConfig -> Config.CseConfig -> FEStats.Handle -> ( Mono.MonoGraph, Maybe Gather.Gathered ) -> Task Exit.Generate MonoBuildResult
+runGlobalOptPhase rows mapTemplateCfg lssReport listReport borrowCfg cafMemo cseCfg stats ( simplifiedGraph, facts0 ) =
     let
         cfg : GlobalOptCfg
         cfg =
@@ -2248,12 +2904,26 @@ runGlobalOptPhase mapTemplateCfg lssReport listReport borrowCfg cafMemo cseCfg s
         FEStats.PhaseGlobalOpt
         (\() ->
             stageRows mapTemplateCfg ".results" (\() -> StageDump.results simplifiedGraph)
-                |> Task.map (\_ -> Steps.globalOptCore mapTemplateCfg simplifiedGraph)
-                |> Task.andThen (globalOptCseStep cfg)
-                |> Task.andThen (globalOptDedupeStep cfg)
-                |> Task.andThen (globalOptHoistStep cfg)
-                |> Task.andThen (globalOptReportStep cfg)
+                |> Task.andThen (\_ -> globalOptCoreStep rows mapTemplateCfg simplifiedGraph facts0)
+                |> Task.andThen
+                    (\( optimized, facts ) ->
+                        globalOptCseStep cfg optimized
+                            |> Task.andThen (globalOptDedupeStep cfg)
+                            |> Task.andThen (globalOptHoistStep cfg)
+                            |> Task.andThen (globalOptReportStep cfg)
+                            |> Task.map (\result -> { result | facts = facts })
+                    )
         )
+
+
+{-| Runs the core of global optimization as a step, with its rows of the facts.
+-}
+globalOptCoreStep : Maybe GivenRows.Rows -> Config.EcoConfig -> Mono.MonoGraph -> Maybe Gather.Gathered -> Task x ( ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats ), Maybe Gather.Gathered )
+globalOptCoreStep rows ecoConfig graph facts0 =
+    case Steps.globalOptCoreWithStages rows ecoConfig graph of
+        ( optimized, goStats, stages ) ->
+            addFacts "rows: optimizer" (Gather.optimized { given = graph, before = stages.before, stamped = stages.stamped }) facts0
+                |> Task.map (\facts -> ( ( optimized, goStats ), facts ))
 
 
 {-| The configuration the global optimization steps read, kept apart from any graph
@@ -2328,7 +2998,13 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
             { monoGraph = hoistedGraph
 
             -- `monoPipelineFrom` sets these two.
+            , facts = Nothing
+            , files = Nothing
+            , before = Nothing
+            , again = Nothing
+            , partial = Nothing
             , namesRows = []
+            , reuse = { identity = Nothing, fallback = Nothing, work = SpecState.noWork }
             , entryHome = ModuleName.Canonical ( "", "" ) ""
             }
 
@@ -2350,7 +3026,7 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
             carry.cafCensusPre
     in
     (if cafMemo.dedupe then
-        writeLnErr (CafDedupe.renderStats dedupeStats)
+        writeLnErr (CafDedupeRun.renderStats dedupeStats)
 
      else
         Task.succeed ()
@@ -2384,7 +3060,7 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
         |> Task.andThen
             (\_ ->
                 if listReport then
-                    writeLnErr (ListCombinators.report hoistedGraph)
+                    writeLnErr (ListCombinatorsRun.report hoistedGraph)
 
                 else
                     Task.succeed ()
@@ -2395,9 +3071,7 @@ globalOptReportStep cfg ( hoistedGraph, carry ) =
                     -- Derived here from the final graph rather than taken
                     -- from the backend, which derives it again for emission.
                     writeLnErr
-                        (ListTemplate.report
-                            (ListTemplate.derive mapTemplateCfg hoistedGraph)
-                        )
+                        (ListTemplateRun.report mapTemplateCfg hoistedGraph)
                         |> Task.andThen (\_ -> writeLnErr (AbiCloning.renderCallbackCensus goStats.abiCloning))
 
                 else
@@ -2772,31 +3446,13 @@ writeMonoMlirStreaming :
     -> Build.Artifacts
     -> FilePath
     -> Task Exit.Generate ()
-writeMonoMlirStreaming debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
-    buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
-        |> Task.andThen
-            (\{ monoGraph, namesRows } ->
-                postOptCensus ecoConfig stats monoGraph
-                    |> Task.andThen
-                        (\( namesLine, dumpGraphRows ) ->
-                            FEStats.withPhaseLazy stats
-                                FEStats.PhaseMlir
-                                (\() ->
-                                    File.withStreamingWriter target
-                                        (\writeChunk ->
-                                            MLIR.streamMlirToWriter ecoConfig monoGraph writeChunk
-                                        )
-                                        |> Task.mapError never
-                                )
-                                |> Task.andThen (writeCodegenReports ecoConfig stats)
-                                |> Task.andThen (writeNamesDump ecoConfig namesRows dumpGraphRows)
-                                |> Task.andThen (writeNamesCensus namesLine)
-                        )
-            )
+writeMonoMlirStreaming =
+    writeProgram Text
 
 
 {-| Builds the program as `writeMonoMlirStreaming` does and writes it to `target`
-as MLIR bytecode.
+as MLIR bytecode. When nothing has changed since the last build that kept its output,
+that output is written instead.
 -}
 writeMonoMlirStreamingBytecode :
     DebugPolicy
@@ -2809,25 +3465,854 @@ writeMonoMlirStreamingBytecode :
     -> Build.Artifacts
     -> FilePath
     -> Task Exit.Generate ()
-writeMonoMlirStreamingBytecode debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts target =
-    buildMonoGraph debugPolicy ecoConfig stats root maybeBuildDir localPackages details artifacts
+writeMonoMlirStreamingBytecode =
+    writeProgram Bytecode
+
+
+{-| The form MLIR is written in. Only bytecode uses the fragment cache and is kept for
+the next build.
+-}
+type Form
+    = Text
+    | Bytecode
+
+
+writeProgram :
+    Form
+    -> DebugPolicy
+    -> Config.EcoConfig
+    -> FEStats.Handle
+    -> FilePath
+    -> Maybe String
+    -> List ( Pkg.Name, FilePath )
+    -> Details.Details
+    -> Build.Artifacts
+    -> FilePath
+    -> Task Exit.Generate ()
+writeProgram form debugPolicy ecoConfig stats root maybeBuildDir localPackages details ((Build.Artifacts { pkg, roots, modules }) as artifacts) target =
+    let
+        cacheRoot : FilePath
+        cacheRoot =
+            Stuff.unitCacheWithBuildDir root maybeBuildDir
+
+        program : KeptOutput.Program
+        program =
+            { config = ecoConfig
+            , debugAllowed = debugPolicy == AllowDebug
+            , entryHome = ModuleName.Canonical pkg (rootModuleName (firstRoot roots))
+            , roots = List.map rootModuleName (NE.toList roots)
+            }
+
+        -- Computed only from the list of modules, so that the closures below do not hold the modules.
+        ( moduleCount, compiledCount ) =
+            ( List.length modules, List.length (List.filter isFresh modules) )
+
+        printStats : IncrementalStats.EndedAt -> Maybe String -> SpecState.Work -> Int -> { u | replayed : Int, built : Int, pool : MLIR.PoolLookup } -> Task Exit.Generate ()
+        printStats endedAt fallback work decoded units =
+            if FEStats.isEnabled stats then
+                Task.io
+                    (System.IO.writeLn System.IO.stderr
+                        (IncrementalStats.line
+                            { endedAt = endedAt
+                            , fallback = fallback
+                            , modulesCompiled = compiledCount
+                            , modulesDecoded = decoded
+                            , unitsReplayed = units.replayed
+                            , unitsBuilt = units.built
+                            , descriptorPool = units.pool
+                            , work = work
+                            }
+                        )
+                    )
+
+            else
+                Task.succeed ()
+
+        noUnits : { replayed : Int, built : Int, pool : MLIR.PoolLookup }
+        noUnits =
+            { replayed = 0, built = 0, pool = MLIR.PoolNotAsked }
+    in
+    lookForKept form stats cacheRoot root maybeBuildDir localPackages details program modules
         |> Task.andThen
-            (\{ monoGraph, namesRows, entryHome } ->
-                postOptCensus ecoConfig stats monoGraph
-                    |> Task.andThen
-                        (\( namesLine, dumpGraphRows ) ->
-                            FEStats.withPhaseLazy stats
-                                FEStats.PhaseMlir
-                                (\() ->
-                                    MLIR.streamMlirBytecode ecoConfig monoGraph (Stuff.unitCacheWithBuildDir root maybeBuildDir) (entryKey entryHome) target
-                                        |> Task.mapError never
+            (\looked ->
+                case looked of
+                    SameInputs kept entry ->
+                        endAtCheck1 stats kept entry program.entryHome target
+                            |> Task.andThen (\_ -> printStats IncrementalStats.Check1 Nothing SpecState.noWork 0 noUnits)
+
+                    OtherInputs look ->
+                        let
+                            -- Not `look` itself, which has the artefacts of the compiled modules.
+                            ( maybeKept, fallback ) =
+                                ( look.kept, look.fallback )
+
+                            -- A build that leaves work out goes by the output that the last one kept, and keeps its own for the next. One that keeps none
+                            -- makes everything, and its facts would be of no use to the next build, which makes everything too. So it writes none.
+                            withoutFacts : Bool
+                            withoutFacts =
+                                FactsMode.modeFor ecoConfig == Config.FactsSkip && not (isJust maybeKept)
+
+                            config : Config.EcoConfig
+                            config =
+                                if withoutFacts then
+                                    let
+                                        names : Config.NamesConfig
+                                        names =
+                                            ecoConfig.names
+                                    in
+                                    { ecoConfig | names = { names | facts = Config.FactsOff } }
+
+                                else
+                                    ecoConfig
+                        in
+                        (if withoutFacts then
+                            factsLine stats "written=0 reason=output-not-kept"
+
+                         else
+                            Task.succeed ()
+                        )
+                            |> Task.andThen (\_ -> buildMonoGraph look debugPolicy config stats root maybeBuildDir localPackages details artifacts)
+                            |> Task.andThen
+                                (\step ->
+                                    case step of
+                                        SameProgram entry ->
+                                            endAtCheck2 stats maybeKept entry program.entryHome target
+                                                |> Task.andThen (\_ -> printStats IncrementalStats.Check2 Nothing SpecState.noWork moduleCount noUnits)
+
+                                        Built result ->
+                                            writeBuilt form config stats cacheRoot (isJust maybeKept) result target
+                                                |> Task.andThen
+                                                    (\written ->
+                                                        keepOutput stats maybeKept program.entryHome result.reuse.identity written.output
+                                                            |> Task.andThen (\_ -> printStats IncrementalStats.NotEarly (firstJust fallback result.reuse.fallback) result.reuse.work moduleCount written)
+                                                    )
+
+                                        FromParts made ->
+                                            writeSkipped config stats cacheRoot (isJust maybeKept) made target
+                                                |> Task.andThen
+                                                    (\written ->
+                                                        keepOutput stats maybeKept program.entryHome made.reuse.identity written.output
+                                                            |> Task.andThen (\_ -> printStats IncrementalStats.NotEarly (firstJust fallback made.reuse.fallback) made.reuse.work moduleCount written)
+                                                    )
                                 )
-                                |> Task.andThen (writeCodegenReports ecoConfig stats)
-                                |> Task.andThen (sweepStore ecoConfig stats (Stuff.unitCacheWithBuildDir root maybeBuildDir) entryHome)
+            )
+
+
+{-| Generates the MLIR of a program and writes it to `target`, with the reports and dumps
+that belong to it. In bytecode, the store is swept too; `keeps` is as in `sweepStore`, and
+with it the bytes that were written are returned in `output`.
+-}
+writeBuilt : Form -> Config.EcoConfig -> FEStats.Handle -> FilePath -> Bool -> MonoBuildResult -> FilePath -> Task Exit.Generate { replayed : Int, built : Int, pool : MLIR.PoolLookup, output : Maybe Bytes }
+writeBuilt form ecoConfig stats cacheRoot keeps { monoGraph, facts, files, before, again, partial, namesRows, entryHome } target =
+    postOptCensus ecoConfig stats monoGraph
+        |> Task.andThen
+            (\( namesLine, dumpGraphRows ) ->
+                FEStats.withPhaseLazy stats
+                    FEStats.PhaseMlir
+                    (\() ->
+                        case form of
+                            Text ->
+                                File.withStreamingWriter target
+                                    (\writeChunk ->
+                                        MLIR.streamMlirToWriter ecoConfig monoGraph writeChunk
+                                    )
+                                    |> Task.map (Tuple.pair Nothing)
+                                    |> Task.mapError never
+
+                            Bytecode ->
+                                MLIR.streamMlirBytecode ecoConfig (Maybe.withDefault MLIR.WithoutFacts (Maybe.map MLIR.CollectFacts facts)) monoGraph cacheRoot (entryKey entryHome) target
+                                    |> Task.map (Tuple.mapFirst Just)
+                                    |> Task.mapError never
+                    )
+                    |> Task.andThen
+                        (\( output, generated ) ->
+                            writeFacts ecoConfig stats cacheRoot entryHome files before generated.facts
+                                |> Task.andThen (\( names, predicted ) -> checkPartial ecoConfig stats cacheRoot entryHome target partial predicted output |> Task.map (\_ -> names))
+                                |> Task.andThen (\names -> verifyFacts ecoConfig stats cacheRoot entryHome target again generated.facts names output |> Task.map (\_ -> names))
+                                |> Task.map (\names -> ( Maybe.andThen (keptIf keeps) output, { generated | facts = Nothing, cacheUse = Maybe.map (withEntries names) generated.cacheUse } ))
+                        )
+                    |> Task.andThen
+                        (\( output, generated ) ->
+                            writeCodegenReports ecoConfig stats generated
+                                |> Task.andThen
+                                    (\census ->
+                                        case form of
+                                            Text ->
+                                                Task.succeed census
+
+                                            Bytecode ->
+                                                sweepStore keeps ecoConfig stats cacheRoot entryHome census
+                                    )
                                 |> Task.andThen (writeNamesDump ecoConfig namesRows dumpGraphRows)
-                                |> Task.andThen (writeNamesCensus namesLine)
+                                |> Task.andThen
+                                    (\census ->
+                                        writeNamesCensus namesLine census
+                                            |> Task.map (\_ -> { replayed = census.replayed, built = census.built, pool = census.pool, output = output })
+                                    )
                         )
             )
+
+
+{-| Writes what a build made that left out the parts that the edit does not concern (`Skipped`): the output to `target`, then the facts, and then the
+manifest of the store with a sweep, as `writeBuilt` does for a build that makes everything. The units that were generated are in the fragment cache
+already. When the facts cannot be written the store has those of the last build, which name another state file than this build wrote, so the next
+build makes everything.
+-}
+writeSkipped : Config.EcoConfig -> FEStats.Handle -> FilePath -> Bool -> Skipped -> FilePath -> Task Exit.Generate { replayed : Int, built : Int, pool : MLIR.PoolLookup, output : Maybe Bytes }
+writeSkipped ecoConfig stats cacheRoot keeps made target =
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseMlir
+        (\() -> MLIR.writeWhole target made.output.census made.output.bytes |> Task.mapError never)
+        |> Task.andThen
+            (\generated ->
+                FEStats.withPhaseLazy stats
+                    FEStats.PhaseFacts
+                    (\() ->
+                        Task.io
+                            (Store.open cacheRoot (Slices.stamp ecoConfig)
+                                |> Task.andThen
+                                    (\maybeStore ->
+                                        case maybeStore of
+                                            Just store ->
+                                                FactFiles.writeBack store
+                                                    (factsKey made.entryHome)
+                                                    { parts = List.map (.part >> FactParts.encodePart) made.facts.parts, readers = made.facts.readers, index = made.facts.index }
+                                                    |> Task.map Just
+
+                                            Nothing ->
+                                                Task.succeed Nothing
+                                    )
+                            )
+                            |> Task.andThen
+                                (\maybeDone ->
+                                    case maybeDone of
+                                        Just done ->
+                                            FEStats.recordDetails stats FEStats.PhaseFacts done.times
+                                                |> Task.mapError never
+                                                |> Task.andThen (\_ -> factsLine stats done.line)
+                                                |> Task.map (\_ -> done.entries)
+
+                                        Nothing ->
+                                            factsLine stats "written=0 reason=no-store" |> Task.map (\_ -> [])
+                                )
+                    )
+                    |> Task.map (\names -> { generated | cacheUse = Maybe.map (withEntries names) generated.cacheUse })
+            )
+        |> Task.andThen (writeCodegenReports ecoConfig stats)
+        |> Task.andThen (sweepStore keeps ecoConfig stats cacheRoot made.entryHome)
+        |> Task.map (\census -> { replayed = census.replayed, built = census.built, pool = census.pool, output = keptIf keeps made.output.bytes })
+
+
+withEntries : List String -> StoreSweep.Use -> StoreSweep.Use
+withEntries names use =
+    { use | entries = names ++ use.entries, wrote = use.wrote || not (List.isEmpty names) }
+
+
+{-| Writes the facts for the next build, if this build collected some: a file for each part, but for those that are there
+from an earlier build, and then the index, which names them all. Returns the names of the files, and the parts that the prediction
+joined, if the build made one (`checkPrediction`).
+-}
+writeFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.StateFiles -> Maybe PredictRun.Before -> Maybe Gather.Gathered -> Task Exit.Generate ( List String, Maybe (Dict String ( Int, String )) )
+writeFacts ecoConfig stats cacheRoot entryHome maybeFiles maybeBefore maybeFacts =
+    case ( maybeFiles, maybeFacts ) of
+        ( Just files, Just facts ) ->
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseFacts
+                (\() ->
+                    Task.io (Store.open cacheRoot (Slices.stamp ecoConfig) |> Task.andThen (FactFiles.write files facts (factsKey entryHome)))
+                        |> Task.andThen
+                            (\done ->
+                                FEStats.recordDetails stats FEStats.PhaseFacts (List.reverse facts.times ++ done.times)
+                                    |> Task.mapError never
+                                    |> Task.andThen (\_ -> factsLine stats done.line)
+                                    |> Task.andThen (\_ -> checkPrediction ecoConfig stats cacheRoot entryHome done.whole maybeBefore)
+                                    |> Task.map (\predicted -> ( done.entries, predicted ))
+                            )
+                )
+
+        _ ->
+            (case ( ecoConfig.names.facts, FactsMode.refusal ecoConfig ) of
+                ( Config.FactsOff, _ ) ->
+                    Task.succeed ()
+
+                ( _, Just "incremental-off" ) ->
+                    -- A build that keeps nothing for the next one has nothing to say of facts.
+                    Task.succeed ()
+
+                ( _, Just reason ) ->
+                    factsLine stats ("written=0 reason=" ++ reason)
+
+                ( _, Nothing ) ->
+                    factsLine stats "written=0 reason=no-state-file"
+            )
+                |> Task.map (\_ -> ( [], Nothing ))
+
+
+{-| Works out what the edit can have changed, from the facts of the last build, and fails when this build made something else for a part that was
+called unchanged.
+-}
+checkPrediction : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> Maybe Assemble.Whole -> Maybe PredictRun.Before -> Task Exit.Generate (Maybe (Dict String ( Int, String )))
+checkPrediction ecoConfig stats cacheRoot entryHome maybeWhole maybeBefore =
+    case ( maybeWhole, maybeBefore ) of
+        ( Just whole, Just before ) ->
+            Task.io (Store.open cacheRoot (Slices.stamp ecoConfig))
+                |> Task.andThen
+                    (\maybeStore ->
+                        case maybeStore of
+                            Just store ->
+                                Task.io (PredictRun.run ecoConfig store (factsKey entryHome) whole before)
+                                    |> Task.andThen
+                                        (\report ->
+                                            factsLine stats report.line
+                                                |> Task.andThen
+                                                    (\_ ->
+                                                        case report.wrong of
+                                                            Just what ->
+                                                                -- The facts of a build whose check failed do not serve the next build.
+                                                                Task.io (FactFiles.spoil store (factsKey entryHome))
+                                                                    |> Task.andThen (\_ -> Task.throw (Exit.GenerateMonomorphizationError ("names.facts: " ++ what)))
+
+                                                            Nothing ->
+                                                                Task.succeed report.joined
+                                                    )
+                                        )
+
+                            Nothing ->
+                                Task.succeed Nothing
+                    )
+
+        _ ->
+            Task.succeed Nothing
+
+
+{-| Compares what the partial run made with what the build made and wrote, and fails when it is not the same. `output` has the bytes of the output that the
+build wrote, if it wrote bytecode. What the run read and made is written to a file next to `target`.
+-}
+checkPartial : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Partial -> Maybe (Dict String ( Int, String )) -> Maybe Bytes -> Task Exit.Generate ()
+checkPartial ecoConfig stats cacheRoot entryHome target maybePartial predicted output =
+    case maybePartial of
+        Nothing ->
+            Task.succeed ()
+
+        Just (Err reason) ->
+            factsLine stats ("partial=0 reason=" ++ reason)
+
+        Just (Ok ( begun, run )) ->
+            Task.io (Store.open cacheRoot (Slices.stamp ecoConfig))
+                |> Task.andThen
+                    (\maybeStore ->
+                        case maybeStore of
+                            Just store ->
+                                Task.io (PartialRun.check store (factsKey entryHome) begun run predicted output) |> Task.map (Tuple.pair maybeStore)
+
+                            Nothing ->
+                                Task.succeed ( maybeStore, { lines = [ "partial=1 compared=0 reason=no-store" ], compared = False, wrong = Nothing, files = [] } )
+                    )
+                |> Task.andThen
+                    (\( maybeStore, report ) ->
+                        List.foldl (\line -> Task.andThen (\_ -> factsLine stats line)) (Task.succeed ()) report.lines
+                            |> Task.andThen (\_ -> writeOptionalDump (target ++ ".partial") (Just (PartialRun.logOf run predicted)))
+                            |> Task.andThen
+                                (\_ ->
+                                    -- The parts that differ, as the partial run made them, for `test/scripts/partial_parts.py`.
+                                    List.foldl
+                                        (\( i, ( _, bytes ) ) ->
+                                            Task.andThen (\_ -> File.writeBinary Bytes.Encode.bytes (target ++ ".partial." ++ String.fromInt i) bytes |> Task.mapError never)
+                                        )
+                                        (Task.succeed ())
+                                        (List.indexedMap Tuple.pair report.files)
+                                )
+                            |> Task.andThen
+                                (\_ ->
+                                    case report.wrong of
+                                        Just what ->
+                                            -- The facts of a build whose check failed do not serve the next build.
+                                            (case maybeStore of
+                                                Just store ->
+                                                    Task.io (FactFiles.spoil store (factsKey entryHome)) |> Task.map (\_ -> ())
+
+                                                Nothing ->
+                                                    Task.succeed ()
+                                            )
+                                                |> Task.andThen (\_ -> Task.throw (Exit.GenerateMonomorphizationError ("names.facts: " ++ what)))
+
+                                        Nothing ->
+                                            if report.compared then
+                                                factsLine stats "partial=1 compared=1 same=1"
+
+                                            else
+                                                Task.succeed ()
+                                )
+                    )
+
+
+{-| Reads what the last build left of the facts, when `names.facts` is `predict`, `verify`, `partial` or `skip`, before this build writes its own.
+-}
+lastFacts : Config.EcoConfig -> FEStats.Handle -> ModuleName.Canonical -> StateFile -> SpecState.Input -> SpecState.Output -> Mono.MonoGraph -> Task x (Maybe PredictRun.Before)
+lastFacts ecoConfig stats entryHome stateFile state output graph =
+    case ( List.member (FactsMode.modeFor ecoConfig) [ Config.FactsPredict, Config.FactsVerify, Config.FactsPartial, Config.FactsSkip ], stateFile.place ) of
+        ( True, Just { store } ) ->
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseFacts
+                (\() ->
+                    Task.io
+                        (PredictRun.before store
+                            (factsKey entryHome)
+                            { state = state.bytes
+                            , definitions = Maybe.andThen .bytes state.definitions
+                            , now = firstJust output.bytes state.bytes
+                            }
+                            graph
+                            |> Task.map Just
+                        )
+                )
+
+        _ ->
+            Task.succeed Nothing
+
+
+{-| Reads the facts that this build has written and makes the output again, with the tables of every step after the monomorphizer made from
+them, and fails when it is not the same. The other output stays next to `target` then.
+-}
+verifyFacts : Config.EcoConfig -> FEStats.Handle -> FilePath -> ModuleName.Canonical -> FilePath -> Maybe Again -> Maybe Gather.Gathered -> List String -> Maybe Bytes -> Task Exit.Generate ()
+verifyFacts ecoConfig stats cacheRoot entryHome target maybeAgain maybeFacts names maybeOutput =
+    case ( ( maybeAgain, maybeFacts ), ( names, maybeOutput ) ) of
+        ( ( Just again, Just gathered ), ( _ :: _, Just output ) ) ->
+            let
+                settings : Config.NamesConfig
+                settings =
+                    ecoConfig.names
+
+                config : Config.EcoConfig
+                config =
+                    { ecoConfig | names = { settings | facts = Config.FactsOff, unitCache = Config.CacheOff } }
+
+                other : FilePath
+                other =
+                    target ++ ".facts"
+
+                wrong : String -> Task Exit.Generate a
+                wrong message =
+                    Task.throw (Exit.GenerateMonomorphizationError ("names.facts: " ++ message))
+
+                numbers : Load.Numbers
+                numbers =
+                    Load.numbersOf gathered
+
+                clock : Task Never Int
+                clock =
+                    Time.now |> Task.map Time.posixToMillis
+
+                read : Task Never (Result String FactFiles.Facts)
+                read =
+                    Store.open cacheRoot (Slices.stamp ecoConfig)
+                        |> Task.andThen
+                            (\maybeStore ->
+                                case maybeStore of
+                                    Just store ->
+                                        FactFiles.read store (factsKey entryHome)
+
+                                    Nothing ->
+                                        Task.succeed (Err "no-store")
+                            )
+            in
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseFacts
+                (\() ->
+                    Task.io (Task.map3 (\t0 found t1 -> ( found, t0, t1 )) clock read clock)
+                        |> Task.andThen
+                            (\( found, t0, t1 ) ->
+                                Task.succeed ()
+                                    |> Task.map
+                                        (\_ ->
+                                            Result.andThen
+                                                (\facts ->
+                                                    case FactsSound.problem facts of
+                                                        Just what ->
+                                                            Err what
+
+                                                        Nothing ->
+                                                            Load.rowsOf numbers facts
+                                                                |> Result.andThen
+                                                                    (\rows ->
+                                                                        case FactsSound.sameRows gathered rows facts of
+                                                                            Just what ->
+                                                                                Err what
+
+                                                                            Nothing ->
+                                                                                Ok ( Load.givenOf GivenRows.Whole numbers.count rows, facts.index )
+                                                                    )
+                                                )
+                                                found
+                                        )
+                                    |> Task.andThen (\loaded -> Task.io clock |> Task.map (\t2 -> ( loaded, String.concat [ "readMs=", String.fromInt (t1 - t0), " rowsMs=", String.fromInt (t2 - t1) ] )))
+                            )
+                        |> Task.andThen
+                            (\( loaded, times ) ->
+                                case loaded of
+                                    Err reason ->
+                                        wrong ("the facts cannot be read: " ++ reason)
+
+                                    Ok ( given, index ) ->
+                                        runRepresentationPhase (Just given) config FEStats.disabled again.typeEnv again.graph
+                                            |> Task.andThen (runInlineSimplifyPhase (Just given.rows) config FEStats.disabled)
+                                            |> Task.andThen
+                                                (\result ->
+                                                    let
+                                                        (Mono.MonoGraph again1) =
+                                                            result.monoGraph
+                                                    in
+                                                    if FactsSound.sameForms gathered again1.repr index then
+                                                        MLIR.streamMlirBytecode config (MLIR.FromFacts given) result.monoGraph cacheRoot (entryKey entryHome) other
+                                                            |> Task.mapError never
+
+                                                    else
+                                                        wrong "the representations chosen from the facts are not those in the index"
+                                                )
+                                            |> Task.andThen
+                                                (\( bytes, _ ) ->
+                                                    if Slices.hashBytes bytes == Slices.hashBytes output then
+                                                        Task.io (Utils.dirRemoveFileIfPossible other)
+                                                            |> Task.andThen (\_ -> factsLine stats ("verified=1 " ++ times))
+
+                                                    else
+                                                        wrong ("the output made from the facts differs, see " ++ other)
+                                                )
+                            )
+                )
+
+        _ ->
+            Task.succeed ()
+
+
+{-| Reads the facts of the last build, when `names.facts` is `verify`, and prints whether a build could use them: `last=ok`, or why not. They are of no
+use when they were made with other files of the monomorphizer than there are now.
+-}
+checkLastFacts : Config.EcoConfig -> FEStats.Handle -> ModuleName.Canonical -> StateFile -> Task x ()
+checkLastFacts ecoConfig stats entryHome { input, place } =
+    let
+        sameHash : String -> Maybe Bytes -> Bool
+        sameHash hash maybeBytes =
+            Maybe.map Slices.hashBytes maybeBytes == Just hash
+
+        verdict : Result String FactFiles.Facts -> String
+        verdict found =
+            case found of
+                Err reason ->
+                    reason
+
+                Ok { index } ->
+                    if not (sameHash index.state input.bytes) then
+                        "other-state-file"
+
+                    else if not (sameHash index.definitions (Maybe.andThen .bytes input.definitions)) then
+                        "other-definitions-file"
+
+                    else
+                        "ok"
+    in
+    case ( FactsMode.modeFor ecoConfig, place ) of
+        ( Config.FactsVerify, Just { store } ) ->
+            Task.io (FactFiles.read store (factsKey entryHome))
+                |> Task.andThen (\found -> factsLine stats ("last=" ++ verdict found))
+
+        _ ->
+            Task.succeed ()
+
+
+{-| Prints under `--stats` what became of the facts.
+-}
+factsLine : FEStats.Handle -> String -> Task x ()
+factsLine stats line =
+    if FEStats.isEnabled stats then
+        Task.io (System.IO.writeLn System.IO.stderr ("FACTS " ++ line))
+
+    else
+        Task.succeed ()
+
+
+{-| Gives the output when it is to be kept, so that it is not held in memory otherwise.
+-}
+keptIf : Bool -> Bytes -> Maybe Bytes
+keptIf keeps output =
+    if keeps then
+        Just output
+
+    else
+        Nothing
+
+
+
+-- ====== THE KEPT OUTPUT ======
+
+
+{-| Where this build's output is to be kept, under the hash `settings`, and in `last` the
+hashes of what the last build kept there, if it had the same settings. The kept output
+itself is not here, since this is held for the whole build: check 2 reads it again
+(`readLast`).
+-}
+type alias Kept =
+    { store : Store.Store
+    , settings : String
+    , last : Maybe KeptOutput.Hashes
+    }
+
+
+{-| What was found before anything was loaded. `kept` is `Nothing` for a build that
+neither ends early nor keeps its output, and `fallback` says why check 1 was not made.
+`encoded` has the typed artefacts of fresh modules that were made for their hashes, and
+`countAs` gives the hashes of the project's modules, by `DefFacts.moduleKey`, that they count
+as (`MovedModule`).
+-}
+type alias Look =
+    { kept : Maybe Kept
+    , fallback : Maybe String
+    , encoded : Dict ModuleName.Raw Bytes
+    , countAs : Dict String String -> Task Never (Dict String String)
+    }
+
+
+type Looked
+    = SameInputs Kept KeptOutput.Entry
+    | OtherInputs Look
+
+
+{-| Makes check 1: looks whether the last build kept its output and had the same
+inputs as this one. A module compiled in this build is hashed as it is in memory. Of any
+other the entry in the details has the hash of what its source was compiled to, so its file
+is not read here. If that is another now, the output of this check does not depend on it, and
+a load finds out.
+
+Without a kept output nothing is hashed. A file of a package that cannot be read makes the
+inputs differ, and the load then reports it.
+
+-}
+lookForKept : Form -> FEStats.Handle -> FilePath -> FilePath -> Maybe String -> List ( Pkg.Name, FilePath ) -> Details.Details -> KeptOutput.Program -> List Build.Module -> Task x Looked
+lookForKept form stats cacheRoot root maybeBuildDir localPackages details program modules =
+    let
+        neither : String -> Looked
+        neither reason =
+            OtherInputs { kept = Nothing, fallback = Just reason, encoded = Dict.empty, countAs = Task.succeed }
+    in
+    case ( form, KeptOutput.refusal program.config ) of
+        ( Text, _ ) ->
+            Task.succeed (neither "text")
+
+        ( Bytecode, Just reason ) ->
+            Task.succeed (neither reason)
+
+        ( Bytecode, Nothing ) ->
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseEndEarly
+                (\() ->
+                    Task.io (Store.open cacheRoot (Slices.stamp program.config))
+                        |> Task.andThen
+                            (\maybeStore ->
+                                case maybeStore of
+                                    Nothing ->
+                                        Task.succeed (neither "no-store")
+
+                                    Just store ->
+                                        Task.io (Store.readEntry store Store.OutputEntry (keptKey program.entryHome) KeptOutput.decode)
+                                            |> Task.andThen (compareInputs root maybeBuildDir localPackages details program modules store)
+                            )
+                )
+
+
+compareInputs : FilePath -> Maybe String -> List ( Pkg.Name, FilePath ) -> Details.Details -> KeptOutput.Program -> List Build.Module -> Store.Store -> Store.Found KeptOutput.Entry -> Task x Looked
+compareInputs root maybeBuildDir localPackages details program modules store found =
+    let
+        settings : String
+        settings =
+            KeptOutput.settingsHash program
+
+        without : String -> Task x Looked
+        without reason =
+            Task.succeed (OtherInputs { kept = Just { store = store, settings = settings, last = Nothing }, fallback = Just reason, encoded = Dict.empty, countAs = countAs })
+
+        (ModuleName.Canonical pkg _) =
+            program.entryHome
+
+        keyOf : ModuleName.Raw -> String
+        keyOf name =
+            DefFacts.moduleKey (ModuleName.Canonical pkg name)
+
+        names : Dict String ModuleName.Raw
+        names =
+            Dict.fromList (List.map (\modul -> ( keyOf (nameOf modul), nameOf modul )) modules)
+
+        countAs : Dict String String -> Task Never (Dict String String)
+        countAs hashes =
+            Utils.dictTraverseWithKey
+                (\key hash ->
+                    case Dict.get key names of
+                        Just name ->
+                            MovedModule.countedAs root maybeBuildDir name hash
+
+                        Nothing ->
+                            Task.succeed hash
+                )
+                hashes
+    in
+    case found of
+        Store.Missing ->
+            without "no-kept-output"
+
+        Store.Damaged ->
+            without "damaged-kept-output"
+
+        Store.Found entry ->
+            if entry.hashes.settings /= settings then
+                without "settings"
+
+            else
+                let
+                    kept : Kept
+                    kept =
+                        { store = store, settings = settings, last = Just entry.hashes }
+                in
+                Task.io (Task.map2 Tuple.pair (Details.hashTypedObjects localPackages details) (hashModules keyOf countAs modules))
+                    |> Task.map
+                        (\( packages, hashed ) ->
+                            if Maybe.map2 (KeptOutput.inputsHash settings) packages hashed.hashes == Just entry.hashes.inputs then
+                                SameInputs kept entry
+
+                            else
+                                OtherInputs { kept = Just kept, fallback = Nothing, encoded = hashed.encoded, countAs = countAs }
+                        )
+
+
+{-| Returns the hash that each module's typed artefact counts as, by `keyOf` of its name, or
+`Nothing` when there is none for a module, and the bytes made for those that were compiled in
+this build.
+-}
+hashModules : (ModuleName.Raw -> String) -> (Dict String String -> Task Never (Dict String String)) -> List Build.Module -> Task Never { hashes : Maybe (Dict String String), encoded : Dict ModuleName.Raw Bytes }
+hashModules keyOf countAs modules =
+    let
+        hashOne : Build.Module -> Task Never ( String, Maybe String, Maybe ( ModuleName.Raw, Bytes ) )
+        hashOne modul =
+            case modul of
+                Build.Fresh name _ _ (Just typed) ->
+                    Task.succeed { graph = typed.typedGraph, env = typed.typeEnv }
+                        |> Task.map
+                            (\moduleTyped ->
+                                let
+                                    bytes : Bytes
+                                    bytes =
+                                        encodeTyped moduleTyped
+                                in
+                                ( keyOf name, Just (Slices.hashBytes bytes), Just ( name, bytes ) )
+                            )
+
+                Build.Fresh name _ _ Nothing ->
+                    Task.succeed ( keyOf name, Nothing, Nothing )
+
+                Build.Cached name _ recorded _ ->
+                    Task.succeed ( keyOf name, Just recorded, Nothing )
+    in
+    Utils.listTraverse hashOne modules
+        |> Task.andThen
+            (\results ->
+                (case List.foldl (\( key, hash, _ ) acc -> Maybe.map2 (Dict.insert key) hash acc) (Just Dict.empty) results of
+                    Just hashes ->
+                        Task.map Just (countAs hashes)
+
+                    Nothing ->
+                        Task.succeed Nothing
+                )
+                    |> Task.map
+                        (\counted ->
+                            { hashes = counted
+                            , encoded = Dict.fromList (List.filterMap (\( _, _, made ) -> made) results)
+                            }
+                        )
+            )
+
+
+nameOf : Build.Module -> ModuleName.Raw
+nameOf modul =
+    case modul of
+        Build.Fresh name _ _ _ ->
+            name
+
+        Build.Cached name _ _ _ ->
+            name
+
+
+isFresh : Build.Module -> Bool
+isFresh modul =
+    case modul of
+        Build.Fresh _ _ _ _ ->
+            True
+
+        Build.Cached _ _ _ _ ->
+            False
+
+
+{-| Ends a build at check 1: writes the kept output to `target`, and marks it and the
+manifest of the entry point as used, so that no sweep takes the project for one that is
+not built any more.
+-}
+endAtCheck1 : FEStats.Handle -> Kept -> KeptOutput.Entry -> ModuleName.Canonical -> FilePath -> Task x ()
+endAtCheck1 stats kept entry entryHome target =
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseKeep
+        (\() ->
+            Task.io
+                (File.writeOutput target entry.output
+                    |> Task.andThen (\_ -> Store.touchEntry kept.store Store.OutputEntry (keptKey entryHome))
+                    |> Task.andThen (\_ -> Store.touchEntry kept.store Store.ManifestEntry (entryKey entryHome))
+                )
+        )
+
+
+{-| Ends a build at check 2: writes the kept output to `target`, and then the entry again
+with the inputs of this build, so that the next one can end at check 1.
+-}
+endAtCheck2 : FEStats.Handle -> Maybe Kept -> KeptOutput.Entry -> ModuleName.Canonical -> FilePath -> Task x ()
+endAtCheck2 stats maybeKept entry entryHome target =
+    FEStats.withPhaseLazy stats
+        FEStats.PhaseKeep
+        (\() ->
+            Task.io
+                (File.writeOutput target entry.output
+                    |> Task.andThen
+                        (\_ ->
+                            case maybeKept of
+                                Just kept ->
+                                    Store.writeEntry kept.store Store.OutputEntry (keptKey entryHome) (KeptOutput.encode entry)
+                                        |> Task.andThen (\_ -> Store.touchEntry kept.store Store.ManifestEntry (entryKey entryHome))
+
+                                Nothing ->
+                                    Task.succeed ()
+                        )
+                )
+        )
+
+
+{-| Keeps the output of a build that is done, `maybeOutput`, which are the bytes that were
+generated and not what the target file holds. This is the last thing
+a build writes. When it keeps nothing, because the build has no identity, the entry of an
+earlier build stays; its hashes still say which one it belongs to.
+-}
+keepOutput : FEStats.Handle -> Maybe Kept -> ModuleName.Canonical -> Maybe Identity -> Maybe Bytes -> Task x ()
+keepOutput stats maybeKept entryHome maybeIdentity maybeOutput =
+    case Maybe.map3 (\kept identity output -> ( kept, identity, output )) maybeKept maybeIdentity maybeOutput of
+        Just ( kept, identity, output ) ->
+            FEStats.withPhaseLazy stats
+                FEStats.PhaseKeep
+                (\() ->
+                    { hashes = { inputs = identity.inputs, settings = kept.settings, state = identity.state, program = identity.program }
+                    , output = output
+                    }
+                        |> KeptOutput.encode
+                        |> Store.writeEntry kept.store Store.OutputEntry (keptKey entryHome)
+                        |> Task.map (\_ -> ())
+                        |> Task.io
+                )
+
+        Nothing ->
+            Task.succeed ()
 
 
 {-| Writes the reports that `constThunkCensus` writes of the final graph, and returns
@@ -2878,6 +4363,12 @@ writeCodegenReports ecoConfig stats census =
 
                                     else
                                         "\nLAYOUTS " ++ census.guardLine
+                                   )
+                                ++ (if String.isEmpty census.readsLine then
+                                        ""
+
+                                    else
+                                        "\nREADS " ++ census.readsLine
                                    )
                             )
                         )

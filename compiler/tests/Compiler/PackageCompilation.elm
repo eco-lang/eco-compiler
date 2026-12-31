@@ -690,7 +690,7 @@ generateMLIR monoGraph =
             Pipeline.productionConfig
 
         simplified =
-            Steps.prune cfg (Tuple.first (Steps.knownCtorCase cfg (Tuple.first (Steps.inline cfg monoGraph))))
+            Steps.prune cfg (Tuple.first (Steps.knownCtorCase Nothing cfg (Tuple.first (Steps.inline cfg monoGraph))))
     in
     MLIR.generateProgram cfg (Tuple.first (Pipeline.globalOpt cfg simplified))
 

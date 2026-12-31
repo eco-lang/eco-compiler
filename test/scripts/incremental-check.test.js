@@ -228,21 +228,20 @@ test("(d) nor when the edit it was compiling is taken back", async () => {
   fs.rmSync(dir, { recursive: true });
 });
 
-test("the marker is there only when module files may be ahead of d.dat, and then every module is compiled", () => {
+test("only the modules whose files a killed build replaced are compiled again", () => {
   const dir = project(CHAIN);
-  const marker = () => fs.existsSync(stuff(dir, "d.building"));
   passes(build(dir), "build 1");
-  assert.ok(!marker(), "a build that succeeded left the marker");
-  write(dir, "Util", UTIL_FLOAT);
-  failsWithTypeMismatch(build(dir), "build 2");
-  assert.ok(!marker(), "a build with a type error left the marker");
-  write(dir, "Util", UTIL_INT);
-  passes(build(dir), "build 3");
+  const details = fs.readFileSync(stuff(dir, "d.dat"));
+  write(dir, "Util", CHAIN.Util.replace("module Util", "-- a comment\nmodule Util"));
+  passes(build(dir), "build 2");
+  // The kill came after Util.ecot was written, and then the edit was taken back.
+  fs.writeFileSync(stuff(dir, "d.dat"), details);
+  write(dir, "Util", CHAIN.Util);
   const before = ecots(dir);
-  fs.writeFileSync(stuff(dir, "d.building"), "");
-  passes(build(dir), "build 4");
-  assert.deepStrictEqual(written(before, ecots(dir)), ["Kk", "Main", "Mid", "Util"]);
-  assert.ok(!marker(), "the build that found the marker left it");
+  // Another output has to be made, so that the files are read.
+  const r = build(dir, { args: ["--text-mlir"] });
+  assertAsClean(dir, r, "build 3", { args: ["--text-mlir"] });
+  assert.deepStrictEqual(written(before, ecots(dir)), ["Util"]);
   fs.rmSync(dir, { recursive: true });
 });
 
@@ -586,18 +585,15 @@ function behindLib() {
   return { dir, eci: stuff(dir, "Lib.eci"), before: ecots(dir) };
 }
 
-test("(n) an interface that must be looked into and cannot be read is not taken for unchanged", () => {
+test("(n) an interface that must be looked into and cannot be read is made again", () => {
   const { dir, eci, before } = behindLib();
   const good = fs.readFileSync(eci);
   fs.writeFileSync(eci, "garbage");
   const r = build(dir);
-  assert.notStrictEqual(r.status, 0, "build 3, of Main, does not see that Lib.eci is corrupt");
-  assert.match(r.out, /CORRUPT CACHE/);
-  fs.writeFileSync(eci, good);
-  const again = build(dir);
-  passes(again, "build 4");
-  assert.deepStrictEqual(written(before, ecots(dir)), []);
-  assertAsClean(dir, again, "build 4");
+  passes(r, "build 3, of Main, with a corrupt Lib.eci");
+  assert.deepStrictEqual(written(before, ecots(dir)), ["Lib"]);
+  assert.deepStrictEqual(fs.readFileSync(eci), good);
+  assertAsClean(dir, r, "build 3");
   fs.rmSync(dir, { recursive: true });
 });
 

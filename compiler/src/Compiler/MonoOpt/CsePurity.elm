@@ -1,5 +1,5 @@
 module Compiler.MonoOpt.CsePurity exposing
-    ( Oracle, analyze, safeSpecCount
+    ( Facts(..), factsOf
     , isSafeCall, isSafeExpr
     , costOf, countLocalUses
     )
@@ -17,71 +17,44 @@ is judged by its row in `Compiler.IR.Kernel.Facts`: it is accepted only if
 
 A global spec, one specialization of a top-level Elm definition, is judged
 transitively, because a function that calls `Debug.log` somewhere inside it
-looks as innocent at its call site as one that does not. `analyze` therefore
-works over the whole spec graph. A spec with a body starts as safe if the body
-mentions no `Debug` kernel, and the global specs the body mentions, called or
-not, are its callees. `analyze` then repeatedly marks unsafe any spec with an
-unsafe callee, until nothing changes. Unsafety travels from callee to caller,
-and a spec only ever moves from safe to unsafe, so this terminates.
+looks as innocent at its call site as one that does not. `factsOf` says what the spec's own
+node tells, and `Compiler.MonoOpt.CsePurityRun` puts these facts of the whole program together
+to the set of specs that `isSafeExpr` asks.
 
 Some things are not seen. A spec whose body mentions a kernel with effects
 outside `Debug` is not made unsafe by it. The expressions a closure captures are
 not looked at, though its body is. And a call of a function value that is not
 named at the call, such as a parameter, is accepted whatever function it holds.
 
-`analyze` finds the callees itself from the spec bodies and does not read the
-graph's `callEdges`, `specHasEffects` or `specValueUsed`.
-
 The rest of the module is a cost measure, `costOf`, and a use counter,
 `countLocalUses`.
 
-@docs Oracle, analyze, safeSpecCount
+@docs Facts, factsOf
 @docs isSafeCall, isSafeExpr
 @docs costOf, countLocalUses
 
 -}
 
-import Array
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
-import Data.BitSet as BitSet exposing (BitSet)
+import Compiler.IR.Mono.Reads as Reads
 import Data.NonEmptyList as NE
-import Dict
 
 
-{-| The answers `analyze` computes for one graph: two sets of spec ids, for two
-different questions.
+{-| What one spec's node says about whether equal calls of the spec may be merged, before the specs it mentions are
+looked at.
 
-A spec in `safeSpecs` is one in which no `Debug` kernel was found, directly or
-through the global specs it mentions. Constructor and enumeration specs are in
-the set. It is not proof that a call reaches no `Debug` kernel: the captured
-expressions of a closure are not looked at, and neither is a function the spec
-gets as an argument or reads out of a value.
-
-`mergeableSpecs` holds the specs two structurally equal calls of which may
-become one value. It is computed in the same way but leaves out constructor
-and enumeration specs, and so also the specs found to mention one, directly or
-through other specs. For constructors the reason is that one value can be told
-from two: a value that holds a `NaN` can compare equal to itself, and two built
-separately need not. Values built by a tuple, record or list expression are not left out.
-
-A spec id absent from a set is unsafe for that question. The id of a `MonoExtern`
-or `MonoManagerLeaf` spec is in neither, nor is that of a spec found to mention
-one.
+  - `Computes`: the spec has a body. The body mentions no `Debug` kernel when the flag is `True`, and mentions the specs of the
+    list, each once per mention. The list can be incomplete when the flag is `False`.
+  - `Constructs`: the spec is a constructor or a value of an enumeration. It does nothing but build a value.
+  - `Unknown`: any other spec. Nothing is known of what it does.
 
 -}
-type alias Oracle =
-    { safeSpecs : BitSet
-    , mergeableSpecs : BitSet
-    }
-
-
-{-| Returns the number of specs in `safeSpecs`.
--}
-safeSpecCount : Oracle -> Int
-safeSpecCount oracle =
-    BitSet.count oracle.safeSpecs
+type Facts
+    = Computes Bool (List Mono.SpecId)
+    | Constructs
+    | Unknown
 
 
 
@@ -101,92 +74,24 @@ kernelCseSafe prefix home name =
 -- GLOBAL SPECS
 
 
-{-| Builds the `Oracle` for a graph.
-
-A spec with a body starts in both sets when its body mentions no `Debug`
-kernel, not counting the expressions its closures capture. A constructor or
-enumeration spec starts in `safeSpecs` only. Any other spec, and an empty slot in
-the graph, starts in neither. Each set is then reduced separately: a spec with a
-body is removed when a spec its body mentions, again not counting captures, is
-absent, until a full pass removes nothing.
-
+{-| Returns what `node` itself says of its spec. The expressions a closure captures are not looked at.
 -}
-analyze : Mono.MonoGraph -> Oracle
-analyze (Mono.MonoGraph g) =
-    let
-        noSpecs =
-            BitSet.fromSize (Array.length g.nodes)
-
-        scan =
-            Array.foldl
-                (\maybeNode ( sid, acc ) ->
-                    case maybeNode of
-                        Nothing ->
-                            ( sid + 1, acc )
-
-                        Just node ->
-                            case bodyOf node of
-                                Nothing ->
-                                    ( sid + 1
-                                    , if isPureConstruction node then
-                                        { acc | safeSeed = BitSet.insert sid acc.safeSeed }
-
-                                      else
-                                        acc
-                                    )
-
-                                Just body ->
-                                    let
-                                        ( direct, callees ) =
-                                            scanBody body
-                                    in
-                                    ( sid + 1
-                                    , { acc
-                                        | safeSeed = insertIf direct sid acc.safeSeed
-                                        , mergeSeed = insertIf direct sid acc.mergeSeed
-                                        , edges = Dict.insert sid callees acc.edges
-                                      }
-                                    )
-                )
-                ( 0, { safeSeed = noSpecs, mergeSeed = noSpecs, edges = Dict.empty } )
-                g.nodes
-                |> Tuple.second
-
-        settle safe =
+factsOf : Mono.MonoNode -> Facts
+factsOf node =
+    case bodyOf node of
+        Just body ->
             let
-                ( next, changed ) =
-                    Dict.foldl
-                        (\sid callees ( acc, dirty ) ->
-                            if BitSet.member sid acc && List.any (\c -> not (BitSet.member c acc)) callees then
-                                ( BitSet.remove sid acc, True )
-
-                            else
-                                ( acc, dirty )
-                        )
-                        ( safe, False )
-                        scan.edges
+                ( direct, callees ) =
+                    scanBody body
             in
-            if changed then
-                settle next
+            Computes direct callees
+
+        Nothing ->
+            if isPureConstruction node then
+                Constructs
 
             else
-                next
-    in
-    { safeSpecs = settle scan.safeSeed
-    , mergeableSpecs = settle scan.mergeSeed
-    }
-
-
-{-| Returns `set` with `sid` added when `cond` is `True`, and `set` unchanged
-otherwise.
--}
-insertIf : Bool -> Int -> BitSet -> BitSet
-insertIf cond sid set =
-    if cond then
-        BitSet.insert sid set
-
-    else
-        set
+                Unknown
 
 
 {-| Returns whether a node is a `MonoCtor` or a `MonoEnum`, the specs that build
@@ -236,7 +141,7 @@ list can be incomplete. The expressions a closure captures are not visited, as
 `foldChildren` describes, so what they mention is in neither answer.
 
 -}
-scanBody : MonoExpr -> ( Bool, List Int )
+scanBody : MonoExpr -> ( Bool, List Mono.SpecId )
 scanBody root =
     let
         go expr ( ok, callees ) =
@@ -260,54 +165,80 @@ scanBody root =
     go root ( True, [] )
 
 
-{-| Returns whether an expression may be merged with a structurally equal one.
+{-| Returns whether an expression may be merged with a structurally equal one: `Known ()` or `Absent`.
 
 Each kernel it mentions must pass `KernelFacts.hoistableFor`, each global spec
-it mentions must be in the oracle's `mergeableSpecs`, and it must contain no
+it mentions must be in `mergeable`, the `mergeableSpecs` of `CsePurityRun.analyze`, and it must contain no
 closure and no tail call. Kernels inside a mentioned global spec are not checked
 here; that spec's place in `mergeableSpecs` stands for them, and it says nothing
 about kernels outside `Debug`. A call through a local variable is accepted
 whatever function the variable holds.
 
 -}
-isSafeExpr : Oracle -> MonoExpr -> Bool
-isSafeExpr oracle root =
+isSafeExpr : Reads.SpecSet -> MonoExpr -> Reads.Read ()
+isSafeExpr mergeable root =
     let
-        go expr ok =
-            if not ok then
-                False
+        ifSafe : Bool -> Reads.Read ()
+        ifSafe safe =
+            if safe then
+                Reads.Known ()
 
             else
-                case expr of
-                    MonoVarKernel _ prefix home name _ ->
-                        kernelCseSafe prefix home name
+                Reads.Absent
 
-                    MonoVarGlobal _ sid _ ->
-                        BitSet.member sid oracle.mergeableSpecs
+        go : MonoExpr -> Reads.Read () -> Reads.Read ()
+        go expr sofar =
+            case sofar of
+                Reads.Absent ->
+                    Reads.Absent
 
-                    MonoClosure _ _ _ ->
-                        False
+                Reads.Known () ->
+                    one expr
 
-                    MonoTailCall _ _ _ ->
-                        False
+                Reads.NotLoaded miss ->
+                    -- What follows can still say no without the specialization that is missing.
+                    case one expr of
+                        Reads.Absent ->
+                            Reads.Absent
 
-                    _ ->
-                        foldChildren go ok expr
+                        Reads.Known () ->
+                            Reads.NotLoaded miss
+
+                        Reads.NotLoaded another ->
+                            Reads.NotLoaded (Reads.both miss another)
+
+        one : MonoExpr -> Reads.Read ()
+        one expr =
+            case expr of
+                MonoVarKernel _ prefix home name _ ->
+                    ifSafe (kernelCseSafe prefix home name)
+
+                MonoVarGlobal _ sid _ ->
+                    Reads.has sid mergeable
+
+                MonoClosure _ _ _ ->
+                    Reads.Absent
+
+                MonoTailCall _ _ _ ->
+                    Reads.Absent
+
+                _ ->
+                    foldChildren go (Reads.Known ()) expr
     in
-    go root True
+    one root
 
 
-{-| Returns `isSafeExpr` for a `MonoCall`, and `False` for any other
+{-| Returns `isSafeExpr` for a `MonoCall`, and `Absent` for any other
 expression.
 -}
-isSafeCall : Oracle -> MonoExpr -> Bool
-isSafeCall oracle expr =
+isSafeCall : Reads.SpecSet -> MonoExpr -> Reads.Read ()
+isSafeCall mergeable expr =
     case expr of
         MonoCall _ _ _ _ _ ->
-            isSafeExpr oracle expr
+            isSafeExpr mergeable expr
 
         _ ->
-            False
+            Reads.Absent
 
 
 

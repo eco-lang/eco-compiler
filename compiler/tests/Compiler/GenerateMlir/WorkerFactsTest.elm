@@ -29,16 +29,18 @@ is right, which the end-to-end tests check.
 
 -}
 
-import Array exposing (Array)
+import Array
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.ParamSplit as ParamSplit
+import Compiler.GenerateMlir.ParamSplitRun as ParamSplitRun
 import Compiler.GenerateMlir.StructReturn as StructReturn
+import Compiler.GenerateMlir.StructReturnRun as StructReturnRun
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Dict
 import Expect
-import Kv
 import Test exposing (Test)
 
 
@@ -88,8 +90,9 @@ splitSpecs nodes =
         default =
             Config.default
     in
-    ParamSplit.promoted (table (ParamSplit.factsOf { default | psplitParams = True } Mono.layoutMapEmpty) nodes)
-        |> Dict.keys
+    ParamSplitRun.promoted (table (ParamSplit.rowOf { default | psplitParams = True } Mono.layoutMapEmpty) nodes)
+        |> Reads.wholeRows
+        |> List.map Tuple.first
 
 
 {-| Returns the specs that get a `$sret` worker in a program with these nodes, with
@@ -104,16 +107,16 @@ returnSpecs fresh nodes =
         config =
             { default | sretResults = True, sretFresh = fresh }
     in
-    StructReturn.promoted config Kv.empty (table (StructReturn.factsOf config Mono.layoutMapEmpty) nodes)
-        |> Kv.foldUnordered (\specId _ acc -> specId :: acc) []
-        |> List.sort
+    StructReturnRun.promoted config (table (\_ -> Nothing) nodes) (table (StructReturn.rowOf config Mono.layoutMapEmpty) nodes)
+        |> Reads.wholeRows
+        |> List.map Tuple.first
 
 
-{-| Returns the facts of the nodes, by SpecId.
+{-| Returns the table of the rows of the nodes, by SpecId.
 -}
-table : (Mono.MonoNode -> facts) -> List Mono.MonoNode -> Array (Maybe facts)
-table factsOf nodes =
-    Array.fromList (List.map (\node -> Just (factsOf node)) nodes)
+table : (Mono.MonoNode -> Maybe row) -> List Mono.MonoNode -> Reads.SpecTable row
+table rowOf nodes =
+    Reads.fromAll (Reads.everything 0) "row" (Array.fromList (List.map rowOf nodes))
 
 
 

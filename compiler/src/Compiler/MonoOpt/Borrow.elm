@@ -37,7 +37,7 @@ function value counts as consuming its arguments.
 A function value reached through a lambda set is named by its lambda-set
 member id, not a `SpecId`, and needs a signature of its own, its _lambda
 signature_. One member can have several closure instances. When it has one, or
-all of them have the same `Compiler.MonoOpt.AbiCloning.instanceFingerprint`,
+all of them have the same `Compiler.MonoOpt.Instances.instanceFingerprint`,
 the first instance's signature is used; otherwise the instances' signatures are
 combined with `Compiler.MonoOpt.Borrow.LssFacts.meetSig`, which is safe for
 whichever instance is called.
@@ -78,7 +78,6 @@ import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
-import Compiler.MonoOpt.AbiCloning as AbiCloning
 import Compiler.MonoOpt.Borrow.Constrain as C
 import Compiler.MonoOpt.Borrow.Dsu as Dsu
 import Compiler.MonoOpt.Borrow.Lifetime as L exposing (Life(..), Lifetime(..))
@@ -87,6 +86,7 @@ import Compiler.MonoOpt.Borrow.Mode exposing (Mode(..))
 import Compiler.MonoOpt.Borrow.Rty as Rty exposing (ResVar)
 import Compiler.MonoOpt.Borrow.Sig as Sig exposing (BorrowSig)
 import Compiler.MonoOpt.Borrow.Solve as Solve
+import Compiler.MonoOpt.Instances as Instances
 import Data.BitSet as BitSet
 import Data.Graph as Graph
 import Dict exposing (Dict)
@@ -260,7 +260,7 @@ runCensus graph =
 number of members whose signature is a meet.
 
 A member with one instance, or whose instances all have the same
-`AbiCloning.instanceFingerprint`, gets the first instance's signature. Any
+`Instances.instanceFingerprint`, gets the first instance's signature. Any
 other member gets the `LssFacts.meetSig` of all its instances' signatures:
 instances that share a member id can still behave differently, and the meet is
 safe for whichever one is called. Fingerprints are computed only for members
@@ -310,15 +310,15 @@ memberInstanceSig table ref =
 
 
 {-| Tells whether every instance in `rest` has the same
-`AbiCloning.instanceFingerprint` as `ref`.
+`Instances.instanceFingerprint` as `ref`.
 -}
 fpUnanimousRefs : LssFacts.LambdaRef -> List LssFacts.LambdaRef -> Bool
 fpUnanimousRefs ref rest =
     let
         fp0 =
-            AbiCloning.instanceFingerprint ref.closureInfo ref.body
+            Instances.instanceFingerprint ref.closureInfo ref.body
     in
-    List.all (\r -> AbiCloning.instanceFingerprint r.closureInfo r.body == fp0) rest
+    List.all (\r -> Instances.instanceFingerprint r.closureInfo r.body == fp0) rest
 
 
 {-| A signature table: the signature of each specialization, indexed by

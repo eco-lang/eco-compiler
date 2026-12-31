@@ -36,8 +36,8 @@ to a ground type. Those bindings are substituted into the copy. A call that does
 not determine its candidate is left as it is, while other calls to the same
 candidate may still be inlined.
 
-The copy is spliced in as `let p1_piN = arg1 in ... body`, where every local
-name of the body, binders and uses alike, gets the suffix `_piN` with an `N` that
+The copy is spliced in as `let p1$piN = arg1 in ... body`, where every local
+name of the body, binders and uses alike, gets the suffix `$piN` with an `N` that
 differs between the copies in one definition. Binding the arguments, rather than
 substituting them into the body, evaluates each argument once and keeps it outside
 the scope of the body's own binders. The suffix keeps two copies in one caller
@@ -65,6 +65,7 @@ import Compiler.Core.Id as Id
 import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Canonical as Can
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.PreMono.AssignMVarIds as AssignMVarIds
 import Compiler.PreMono.Fresh as Fresh
@@ -178,7 +179,7 @@ rewritten, and is kept only while `censusOn`.
 type alias Ctx =
     { candidates : CoreDict.Dict String Candidate
     , metrics : Metrics
-    , fresh : Int -- the N of the next copy's `_piN` suffix
+    , fresh : Int -- the N of the next copy's `$piN` suffix
     , perDefFresh : Maybe (CoreDict.Dict String Int) -- `perDefinition`: next N by node, across rounds
     , fuel : Int -- rounds left
     , state : AssignMVarIds.GlobalMVarState
@@ -219,7 +220,7 @@ past every id minted for the copies, and the metrics of the run.
 The configuration supplies the cost threshold, the maximum number of rounds
 (at least one is always run) and whether the census is on. The switch for the pass
 itself, `preMono`, is not read here: the pass runs whatever it says. The copies'
-`_piN` suffixes are numbered through the whole run.
+`$piN` suffixes are numbered through the whole run.
 
 -}
 optimize : Config.InlineConfig -> AssignMVarIds.GlobalMVarState -> TOpt.GlobalGraph TypeIds.MVarId -> ( TOpt.GlobalGraph TypeIds.MVarId, AssignMVarIds.GlobalMVarState, Metrics )
@@ -227,7 +228,7 @@ optimize =
     optimizeWith False
 
 
-{-| Does what `optimize` does, but numbers the `_piN` suffixes separately for
+{-| Does what `optimize` does, but numbers the `$piN` suffixes separately for
 each node when `perDefinition` is set. A node goes on from the number its own
 earlier rounds reached, so two copies spliced into one definition still get two
 suffixes, and a copy's names do not depend on how many copies the definitions
@@ -1862,7 +1863,7 @@ The types are freshened by `PreMono.Fresh`: `freshenCopy` for the body and
 types. Because `determines` has accepted the call, every type variable in
 `typeVars` is substituted.
 
-Every local name, in the body and in the parameters, gets the suffix `_piN`,
+Every local name, in the body and in the parameters, gets the suffix `$piN`,
 where `N` is this copy's number. Global names are untouched. Because the same
 suffix is added to every local name, two names are equal after the rename
 exactly when they were before, so shadowing within the body is unchanged.
@@ -1872,7 +1873,7 @@ freshenBody : Ctx -> Subst -> Candidate -> ( TOpt.Expr TypeIds.MVarId, List ( Na
 freshenBody ctx subst cand =
     let
         suffix =
-            "_pi" ++ String.fromInt ctx.fresh
+            StableNames.copySuffix ++ String.fromInt ctx.fresh
 
         ( freshBody, state1 ) =
             Fresh.freshenCopy subst ctx.state cand.body

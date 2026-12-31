@@ -83,7 +83,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -575,7 +577,7 @@ calleeIsLocal g =
             False
 
 
-{-| Runs `AbiCloning.abiCloningPass`, census switched on, and returns the graph
+{-| Runs `AbiCloningRun.abiCloningPass`, census switched on, and returns the graph
 and its stats. Node 0 defines a list of `exprs`, and `specNodes` follow from
 node 1. The pass reads node i as the spec at registry entry i, so each spec
 node sits at the index of its entry and the registry passed in must leave entry
@@ -584,7 +586,8 @@ the other tables are empty.
 -}
 run : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 run memberOrigins registry specNodes exprs =
-    AbiCloning.abiCloningPass False True True
+    AbiCloningRun.abiCloningPass Nothing
+        { reverseWalk = False, census = True, report = True, stableKinds = False }
         (Mono.MonoGraph
             { nodes =
                 Array.fromList
@@ -613,6 +616,7 @@ run memberOrigins registry specNodes exprs =
             , listCallbacks = Dict.empty
             , memberHomes = Dict.empty
             , lambdaFacts = Mono.noLambdaFacts
+            , loaded = Loaded.everything
             , repr = Mono.emptyReprInfo
             }
         )

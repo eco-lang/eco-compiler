@@ -122,11 +122,25 @@ the entry module. So a later build can write another state under the same key.
 (`Compiler.GenerateMlir.StoreSweep`). It has the same key as the state of that entry
 point, and a folder of its own.
 
+`OutputEntry` is the kept output of an entry point
+(`Compiler.Pipeline.KeptOutput`), found like its state.
+
+`PoolEntry` is the record of all units of type descriptors together
+(`Compiler.GenerateMlir.UnitRecord.PoolRecord`), found by a hash of what the
+descriptors are made from (`Compiler.GenerateMlir.Slices.poolKey`).
+
+`PartEntry` has the facts about a part of a program (`Compiler.Facts.Parts.Part`), found by the hash of its own bytes, and
+`IndexEntry` the index of the parts of an entry point, found like its state.
+
 -}
 type Kind
     = UnitEntry
     | StateEntry
     | ManifestEntry
+    | OutputEntry
+    | PoolEntry
+    | PartEntry
+    | IndexEntry
 
 
 {-| Returns the number that stands for `kind` in an entry's header. Each kind
@@ -144,6 +158,18 @@ kindTag kind =
 
         ManifestEntry ->
             3
+
+        OutputEntry ->
+            4
+
+        PoolEntry ->
+            5
+
+        PartEntry ->
+            6
+
+        IndexEntry ->
+            7
 
 
 {-| The version of the directory layout and of the entry header. An entry whose

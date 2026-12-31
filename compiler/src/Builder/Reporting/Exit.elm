@@ -3,7 +3,7 @@ module Builder.Reporting.Exit exposing
     , Init(..), initToReport
     , Install(..), installToReport
     , Uninstall(..), uninstallToReport
-    , Make(..), makeToReport
+    , Make(..), makeToReport, staleModules
     , Diff(..), diffToReport
     , Bump(..), bumpToReport
     , BuildProblem(..), BuildProjectProblem(..)
@@ -63,7 +63,7 @@ Several distinct failures end in the same report. `GenerateCannotLoadArtifacts`,
 
 # Make Errors
 
-@docs Make, makeToReport
+@docs Make, makeToReport, staleModules
 
 
 # Diff Errors
@@ -139,8 +139,8 @@ import Compiler.Reporting.Doc as D
 import Compiler.Reporting.Render.Code as Code
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
-import System.IOError as IOErr exposing (IOError)
 import System.IO exposing (FilePath)
+import System.IOError as IOErr exposing (IOError)
 import Task exposing (Task)
 import Utils.Bytes.Decode as BD
 import Utils.Bytes.Encode as BE
@@ -2057,6 +2057,8 @@ its report speaks of a JS file.
 
 `MakeConfigNotFound` carries the configuration path that does not exist, and
 `MakeBadConfig` the path of a configuration file that could not be decoded.
+`MakeBadConfigValue` carries the path of a configuration file, the key of a setting
+in it, its value, which is none of the words that the setting knows, and these words.
 `MakeFileIO` is a file system failure, reported under the title `FILE ERROR`
 except where its kind has a title of its own.
 
@@ -2081,9 +2083,24 @@ type Make
     | MakeBadGenerate Generate
     | MakeConfigNotFound FilePath
     | MakeBadConfig FilePath (Decode.Error Never)
+    | MakeBadConfigValue FilePath String String String
     | MakeFileIO IOError
     | MakeRunNoMain ModuleName.Raw
     | MakeCannotRun FilePath String
+
+
+{-| Returns the modules of the project that must be compiled again before the output can be
+made, because their files are not those that their entries describe
+(`Builder.Deps.Details.withoutStale`). For any other failure there are none.
+-}
+staleModules : Make -> List ModuleName.Raw
+staleModules make =
+    case make of
+        MakeBadGenerate (GenerateCannotLoadArtifacts names) ->
+            names
+
+        _ ->
+            []
 
 
 {-| Builds the report for a `Make` failure.
@@ -2360,6 +2377,14 @@ makeToReport make =
             Json.ExplicitReason ("I ran into a problem with your " ++ path ++ " file.")
                 |> Json.toReport path (Json.FailureToReport (\_ _ _ _ -> never)) err
 
+        MakeBadConfigValue path key value expects ->
+            Help.report "BAD CONFIG VALUE"
+                Nothing
+                ("The configuration file " ++ path ++ " sets " ++ key ++ " to a value that I do not know:")
+                [ D.fromChars value |> D.red |> D.indent 4
+                , ("It must be " ++ expects ++ ". A value that I do not know is not taken for the default, so that a typing mistake does not turn the setting off.") |> D.reflow
+                ]
+
         MakeFileIO ioError ->
             ioErrorToReport "FILE ERROR" ioError
 
@@ -2426,15 +2451,17 @@ ioErrorToReport title ioError =
 
 `BuildBadModules` carries the project root and the modules with compile errors,
 at least one. `BuildProjectProblem` wraps a problem that is reported apart from
-the errors of modules. `BuildCorruptCache` is a cached module interface in
-`eco-stuff/` that is missing or cannot be decoded, which leaves the modules that
-import it uncompiled; it is reported as a corrupt cache.
+the errors of modules. `BuildCorruptCache` carries the modules whose `.eci` file in
+`eco-stuff/` is missing or is not the one that the module's entry describes, which
+leaves the modules that import them uncompiled. They are then compiled again
+(`Builder.Deps.Details.withoutStale`); if that does not help, it is reported as a
+corrupt cache.
 
 -}
 type BuildProblem
     = BuildBadModules FilePath ModuleError.Module (List ModuleError.Module)
     | BuildProjectProblem BuildProjectProblem
-    | BuildCorruptCache
+    | BuildCorruptCache (List ModuleName.Raw)
 
 
 {-| A reason a compile failed that is reported apart from the errors of modules.
@@ -2482,7 +2509,7 @@ toBuildProblemReport problem =
         BuildProjectProblem projectProblem ->
             toProjectProblemReport projectProblem
 
-        BuildCorruptCache ->
+        BuildCorruptCache _ ->
             corruptCacheReport
 
 
@@ -2708,7 +2735,9 @@ toModuleNameConventionTable srcDir names =
 
 {-| A reason the compiled program could not be turned into output.
 
-`GenerateCannotLoadArtifacts` is reported as a corrupt cache in `eco-stuff/`.
+`GenerateCannotLoadArtifacts` carries the modules of the project whose file in
+`eco-stuff/` is missing or is not the one that the module's entry describes. They are then
+compiled again (`staleModules`); if that does not help, it is reported as a corrupt cache.
 `GenerateCannotLoadPackageArtifacts` carries the cached dependency artifact
 files that could not be read. `GenerateCannotOptimizeDebugValues` carries the
 modules that use `Debug`, which `--optimize` forbids.
@@ -2722,7 +2751,7 @@ the MLIR to a native binary and from lowering it to a jar.
 
 -}
 type Generate
-    = GenerateCannotLoadArtifacts
+    = GenerateCannotLoadArtifacts (List ModuleName.Raw)
     | GenerateCannotLoadPackageArtifacts (List String)
     | GenerateCannotOptimizeDebugValues ModuleName.Raw (List ModuleName.Raw)
     | GenerateNativeOptimizeDebugValues ModuleName.Raw (List ModuleName.Raw)
@@ -2761,7 +2790,7 @@ followed by a request to report a likely compiler bug unless
 toGenerateReport : Generate -> Help.Report
 toGenerateReport problem =
     case problem of
-        GenerateCannotLoadArtifacts ->
+        GenerateCannotLoadArtifacts _ ->
             corruptCacheReport
 
         GenerateCannotLoadPackageArtifacts paths ->
@@ -2881,7 +2910,6 @@ toGenerateReport problem =
                         ++ "rc=-1 \"native driver unavailable\" error."
                 ]
 
-
         GenerateJvmDriverError errorMessage ->
             Help.report "JVM LOWERING ERROR"
                 Nothing
@@ -2889,14 +2917,16 @@ toGenerateReport problem =
                 [ D.fromChars errorMessage |> D.red |> D.indent 4
                 , D.reflow <|
                     "The JVM lowering (eco-jvmc) rejected the program, or could not be found or "
-                        ++ "run. The MLIR it was given is kept in the build directory's build/ "
-                        ++ "folder, so `eco-jvmc <that file> -o app.jar` reproduces the failure."
+                        ++ "run. To reproduce the failure by hand, write the MLIR with "
+                        ++ "--output=app.mlir and the JVM profile as --config (docs/jvm-backend.md), "
+                        ++ "and run `eco-jvmc app.mlir -o app.jar`."
                 , D.toSimpleNote <|
                     "eco-jvmc is found through the ECO_JVMC environment variable, beside the "
                         ++ "compiler, or on PATH, and the JVM runtime jar through "
                         ++ "ECO_JVM_RUNTIME_JAR or the installation's lib/eco-runtime/jvm/. An "
                         ++ "`eco` built without the JVM backend reports rc=-1 here."
                 ]
+
 
 
 -- ====== CORRUPT CACHE ======
@@ -2997,8 +3027,11 @@ buildProblemEncoder buildProblem =
                 , buildProjectProblemEncoder problem
                 ]
 
-        BuildCorruptCache ->
-            Bytes.Encode.unsignedInt8 2
+        BuildCorruptCache names ->
+            Bytes.Encode.sequence
+                [ Bytes.Encode.unsignedInt8 2
+                , BE.list ModuleName.rawEncoder names
+                ]
 
 
 {-| A decoder for a compile failure written by `buildProblemEncoder`.
@@ -3019,7 +3052,7 @@ buildProblemDecoder =
                         Bytes.Decode.map BuildProjectProblem buildProjectProblemDecoder
 
                     2 ->
-                        Bytes.Decode.succeed BuildCorruptCache
+                        Bytes.Decode.map BuildCorruptCache (BD.list ModuleName.rawDecoder)
 
                     _ ->
                         Bytes.Decode.fail

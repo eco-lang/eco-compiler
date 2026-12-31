@@ -175,7 +175,7 @@ A free local is what `findFreeLocals` finds, with every name in `params` bound.
 
 The type of a capture is looked up by name, not by scope. It is the type of the
 first `MonoVarLocal` of that name, or destructuring or decision-tree path
-starting at it, met anywhere in `body`, nested closures included. So where another
+starting at it, met anywhere in `body`, nested closures and their captures included. So where another
 variable of the same name is met first, the capture gets that variable's type.
 Failing that, for a name that is the root of a `MonoCase` outside any nested
 closure, it is `MUnit`. A free name with none of these crashes the compiler.
@@ -238,7 +238,8 @@ function's parameters, and every name defined by a chain of directly nested
 `MonoLet`s. A name defined anywhere in such a chain is bound throughout it, in
 every definition and in the final body, so definitions that refer to each other
 are not free. The free locals of a nested closure's body are free here too, unless
-bound; the captures already recorded in the nested closure are not looked at.
+bound. So are those of the captures already recorded in the nested closure: it can have one that its body has stopped using,
+and building the closure reads it all the same.
 
 -}
 findFreeLocals :
@@ -274,8 +275,26 @@ findFreeLocalsAcc bound expr acc =
 
                 newBound =
                     List.foldl (\name a -> Set.insert name a) bound closureParams
+
+                ofBody =
+                    findFreeLocalsAcc newBound body []
+
+                unusedByBody : List Name
+                unusedByBody =
+                    case closureInfo.captures of
+                        [] ->
+                            []
+
+                        captures ->
+                            let
+                                used : Set String
+                                used =
+                                    Set.fromList ofBody
+                            in
+                            List.foldl (\( _, e, _ ) a -> findFreeLocalsAcc bound e a) [] captures
+                                |> List.filter (\n -> not (Set.member n used))
             in
-            findFreeLocalsAcc newBound body acc
+            unusedByBody ++ ofBody ++ acc
 
         Mono.MonoLet _ _ _ ->
             let
@@ -512,7 +531,7 @@ dedupeNames names =
 
 {-| Returns a type for each local variable name that `expr` reads with one: the
 type on the first `MonoVarLocal` of it, or destructuring or decision-tree path
-starting at it, met anywhere in `expr`, nested closures included. A name read only
+starting at it, met anywhere in `expr`, nested closures and their captures included. A name read only
 as the root of a `MonoCase` is left out.
 
 Names are not scoped: where two variables share a name, the first occurrence
@@ -537,8 +556,10 @@ collectVarTypesHelper expr acc =
             else
                 Dict.insert name monoType acc
 
-        Mono.MonoClosure _ body _ ->
-            collectVarTypesHelper body acc
+        Mono.MonoClosure closureInfo body _ ->
+            -- The body first, so that its types are the ones taken. A capture that the body no longer reads is a free local
+            -- too (`findFreeLocals`), and its type is only here.
+            List.foldl (\( _, e, _ ) a -> collectVarTypesHelper e a) (collectVarTypesHelper body acc) closureInfo.captures
 
         Mono.MonoLet def body _ ->
             let

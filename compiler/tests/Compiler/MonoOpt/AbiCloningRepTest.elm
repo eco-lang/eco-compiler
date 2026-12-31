@@ -34,8 +34,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.Monomorphize.Shuffle as Shuffle
-import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict exposing (Dict)
 import Expect
@@ -54,7 +55,7 @@ suite =
                     |> Expect.equal (allWith "M_b_$_3")
         , Test.test "no site is stamped when the member has no home" <|
             \() ->
-                stampOwners (Tuple.first (AbiCloning.abiCloningPass False False False (graph Dict.empty)))
+                stampOwners (Tuple.first (AbiCloningRun.abiCloningPass Nothing { reverseWalk = False, census = False, report = False, stableKinds = False } (graph Dict.empty)))
                     |> Expect.equal (allWith "unstamped")
         , Test.test "the stamps do not change when SpecIds and closures are renumbered" <|
             \() ->
@@ -131,7 +132,7 @@ renumbers nothing.
 -}
 run : Int -> Mono.MonoGraph
 run seed =
-    Tuple.first (AbiCloning.abiCloningPass False False False (Shuffle.shuffleGraph seed (graph (Dict.singleton m 2))))
+    Tuple.first (AbiCloningRun.abiCloningPass Nothing { reverseWalk = False, census = False, report = False, stableKinds = True } (Shuffle.shuffleGraph seed (graph (Dict.singleton m 2))))
 
 
 {-| The three definitions, with the home of the member. The registry has no other entries.
@@ -166,6 +167,7 @@ graph homes =
         , listCallbacks = Dict.empty
         , memberHomes = homes
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 

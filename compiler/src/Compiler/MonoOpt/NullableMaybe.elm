@@ -1,8 +1,8 @@
 module Compiler.MonoOpt.NullableMaybe exposing
     ( admissiblePayload, censusClass
     , isMaybeType
-    , NullStats, run, renderStats
-    , Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
+    , NullStats, renderStats
+    , Info, Choice, choose, rewriteNode, rewriteStep, touchesNode, chosenInfos
     )
 
 {-| `Just x` needs no heap object of its own where `x` can never be mistaken for
@@ -16,21 +16,20 @@ constant word, the type's _null word_, that no value of the payload's type can
 be. `Mono.NullWord` describes the kinds of null word.
 
 The work has two parts. `choose` picks the nullable types and their null words,
-and `recordNullable` puts them in the graph, where code generation finds how to
+and `Compiler.MonoOpt.Representation` puts them in the graph, where code generation finds how to
 build and read the values. `rewriteStep` changes the decision trees of `case`
 expressions: a bare payload has no constructor tag to test, so a test for the
 constructor with the field becomes a test for the null word with its two
-outcomes exchanged. `run` does all of this in a pass of its own, while the
-separate functions let another pass do the rewriting in its own traversal.
+outcomes exchanged. `rewriteNode` does that for one node, while `rewriteStep` lets
+another pass do the rewriting in its own traversal.
 
 @docs admissiblePayload, censusClass
 @docs isMaybeType
-@docs NullStats, run, renderStats
-@docs Info, Choice, choose, rewriteStep, touchesNode, recordNullable, chosenInfos
+@docs NullStats, renderStats
+@docs Info, Choice, choose, rewriteNode, rewriteStep, touchesNode, chosenInfos
 
 -}
 
-import Array
 import Compiler.Core.Index as Index
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
@@ -54,6 +53,7 @@ isMaybeType t =
 
         _ ->
             False
+
 
 
 -- ====== NULL WORDS (plans/constructor-representation-followups.md F2) ======
@@ -211,6 +211,7 @@ censusClass t =
         "inadm"
 
 
+
 -- ====== THE PASS ======
 
 
@@ -287,49 +288,6 @@ indexOf n =
     List.foldl (\_ i -> Index.next i) Index.first (List.range 1 n)
 
 
-{-| Chooses the nullable types of a graph, as `choose` does, records them in it,
-and rewrites its decision trees, as `rewriteStep` does.
-
-The expressions that build a value or read its payload are left as they are. They
-take the nullable form in code generation, from the graph's `repr.nullable`. The
-types in `kv` must be written as this graph has them.
-
--}
-run : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullStats )
-run opts kv (Mono.MonoGraph g) =
-    let
-        choice =
-            choose opts kv g.ctorShapes
-
-        ( nodes1, rewritten ) =
-            if Mono.layoutMapIsEmpty choice.nullable then
-                ( g.nodes, 0 )
-
-            else
-                Array.foldl
-                    (\maybeNode ( acc, n ) ->
-                        case maybeNode of
-                            Just node ->
-                                let
-                                    ( node1, n1 ) =
-                                        rewriteNode choice.nullable node n
-                                in
-                                ( Array.push (Just node1) acc, n1 )
-
-                            Nothing ->
-                                ( Array.push Nothing acc, n )
-                    )
-                    ( Array.empty, 0 )
-                    g.nodes
-
-        stats =
-            choice.stats
-    in
-    ( recordNullable choice (Mono.MonoGraph { g | nodes = nodes1 })
-    , { stats | testsRewritten = rewritten }
-    )
-
-
 {-| The nullable types chosen for a graph, with the counts of the choice, in which
 `testsRewritten` is still 0.
 -}
@@ -337,18 +295,6 @@ type alias Choice =
     { nullable : Mono.LayoutMap Info
     , stats : NullStats
     }
-
-
-{-| Records the chosen nullable types in the graph's `repr.nullable`, which code
-generation reads, in place of what was there.
--}
-recordNullable : Choice -> Mono.MonoGraph -> Mono.MonoGraph
-recordNullable choice (Mono.MonoGraph g) =
-    let
-        repr =
-            g.repr
-    in
-    Mono.MonoGraph { g | repr = { repr | nullable = chosenInfos choice } }
 
 
 {-| Returns the chosen nullable types, as `repr.nullable` holds them.

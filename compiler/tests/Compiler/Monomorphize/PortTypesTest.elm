@@ -18,7 +18,9 @@ registry, where it finds the module of a port.
     values only a kernel makes; a `Kv`, whose constructor holds eco/system's
     `JsArray`; a custom type with a function in the constructor of a type it holds
     only as a field (`Shape = Circle Point`, `Point = Point (Int -> Int)`); and a
-    custom type with no constructors in the table.
+    custom type with no constructors in the table; and one that is not in the table, as an
+    instance of a nested type is not that the program does not name, whose message says that the
+    type holds itself at larger and larger types.
   - The message for a rejected port names it as `Module.port`.
   - A `Task` as the host flags' type is rejected, and the message names
     `the flags`. A graph with a flags init but no `flagsType`, as a program that takes
@@ -34,6 +36,7 @@ import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.Monomorphize.PortTypes as PortTypes
 import Data.BitSet as BitSet
@@ -66,6 +69,8 @@ suite =
             , rejects "a Kv, through its eco/system JsArray" kv "JsArray.JsArray"
             , rejects "a function in a nested-only constructor" shape "->"
             , rejects "a custom type with no constructors" noCtors "Main.Empty"
+            , rejects "a custom type that is not in the table" (nested (Mono.mList Mono.MInt)) "holds itself at larger and larger types"
+            , rejects "a nested type, for the instance in its field" (nested Mono.MInt) "Main.Nested (List Int)"
             ]
         , Test.test "names the port by module and name" <|
             \_ ->
@@ -213,7 +218,15 @@ idOf a =
     Mono.mCustom mainHome "Id" [ a ]
 
 
-{-| A custom type the table has no constructors for.
+{-| Returns the type `Nested a` for `type Nested a = Nest (Nested (List a))`. `shapes` has only
+`Nested Int`.
+-}
+nested : Mono.MonoType -> Mono.MonoType
+nested a =
+    Mono.mCustom mainHome "Nested" [ a ]
+
+
+{-| A custom type whose entry in the table has no constructors.
 -}
 noCtors : Mono.MonoType
 noCtors =
@@ -225,6 +238,8 @@ noCtors =
 shapes : Mono.LayoutMap (List Mono.CtorShape)
 shapes =
     Mono.layoutMapEmpty
+        |> Mono.layoutMapInsert noCtors []
+        |> Mono.layoutMapInsert (nested Mono.MInt) [ { name = "Nest", tag = 0, fieldTypes = [ nested (Mono.mList Mono.MInt) ] } ]
         |> Mono.layoutMapInsert circle [ { name = "Circle", tag = 0, fieldTypes = [ Mono.MInt ] } ]
         |> Mono.layoutMapInsert shape [ { name = "Circle", tag = 0, fieldTypes = [ point ] } ]
         |> Mono.layoutMapInsert point [ { name = "Point", tag = 0, fieldTypes = [ Mono.mFunction Mono.topPoison [ Mono.MInt ] Mono.MInt ] } ]
@@ -305,6 +320,7 @@ graphWith ports flagsType =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 

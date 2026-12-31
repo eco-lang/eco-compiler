@@ -59,12 +59,12 @@ import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.DecisionTree.Test as Test
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.LocalOpt.Typed.DecisionTree as DT
 import Compiler.MonoOpt.LetGroup as LetGroup
 import Data.NonEmptyList as NE
 import Dict
 import Hash
-import Kv
 import Mlir.Mlir exposing (MlirOp, MlirRegion(..), MlirType(..))
 import OrderedDict
 import Set
@@ -465,7 +465,7 @@ planParamGroups ctx paramPairs paramMonoTypes body =
 
                 gated kind spec slotTys =
                     if
-                        Expr.paramSplitAdmissible ctx.psplitPromoted kind elmName body
+                        Expr.paramSplitAdmissible ctx.tables.paramSplit kind elmName body
                             && splitArgPolicy ctx spec elmName body
                     then
                         Split
@@ -541,7 +541,7 @@ freshConstructElements ctx spec e =
                 Nothing
 
         ( Ctx.SplitCtor clayout, Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs _ _ ) ->
-            case Kv.get specId ctx.ctorBySpec of
+            case Reads.inSlice specId ctx.tables.constructors of
                 Just shape ->
                     if shape.name == clayout.name && List.length cargs == List.length clayout.fields then
                         Just cargs
@@ -1097,6 +1097,7 @@ compileBaseReturnStep ctx loopSpec expr =
     }
 
 
+
 -- ============================================================================
 -- ====== CASE STEP ======
 -- ============================================================================
@@ -1560,11 +1561,8 @@ compileIfStep ctx loopSpec branches final =
 `Expr.generateExpr`, as a `let` with an empty body, and `body` is then compiled
 as a step, so that a tail call in it still continues the loop.
 
-Before the definition is generated, every name bound from here to the end of
-the chain of `let`s is made a current sibling, with a placeholder mapping if it
-is not one already, as `Expr.generateLet` does, so that closures defined in the chain can
-refer to themselves and to each other. Only those names are siblings, not every
-variable in scope. The outer siblings are restored for the body. A group of
+The chain of `let`s that the definition belongs to is that of `Expr.enterLetChain`, as in `Expr.generateLet`, and goes on in the
+steps of the body. The outer siblings are restored for the body. A group of
 mutually recursive closures at the head of the chain
 (`Compiler.MonoOpt.LetGroup.splitMutualRecGroup`) is generated as one `let` chain, as
 `Expr.generateLet` generates it, and the rest of the chain is then compiled as
@@ -1585,35 +1583,18 @@ compileLetStep :
     -> StepResult
 compileLetStep ctx loopSpec def body =
     let
-        boundNames =
-            Expr.collectLetBoundNames (Mono.MonoLet def body Mono.MUnit)
-
         outerSiblings =
             ctx.currentLetSiblings
 
-        ctxWithPlaceholders =
-            Expr.addPlaceholderMappings boundNames ctx
+        ( boundNames, ctxReady ) =
+            Expr.enterLetChain ctx def body
 
-        -- Outer variables in the siblings would let a closure refer to an SSA
-        -- value of another function.
-        letBoundSiblings =
-            List.foldl
-                (\name acc ->
-                    case Dict.get name ctxWithPlaceholders.varMappings of
-                        Just info ->
-                            Dict.insert name info acc
-
-                        Nothing ->
-                            acc
-                )
-                Dict.empty
-                boundNames
-
-        ctxReady =
-            { ctxWithPlaceholders | currentLetSiblings = letBoundSiblings }
+        -- What the chain binds after `def`.
+        restOfChain =
+            List.drop 1 boundNames
     in
     case ( def, LetGroup.splitMutualRecGroup def body ) of
-        ( Mono.MonoDef _ _, Just ( groupSetupExpr, restBody ) ) ->
+        ( Mono.MonoDef _ _, Just ( groupSetupExpr, memberCount, restBody ) ) ->
             -- Mutually recursive closures are generated together, so that
             -- each captures its siblings' values, not their placeholders.
             let
@@ -1624,16 +1605,16 @@ compileLetStep ctx loopSpec def body =
                     groupResult.ctx
 
                 bodyStep =
-                    compileStep { ctxAfterGroup | currentLetSiblings = outerSiblings } loopSpec restBody
+                    compileStep { ctxAfterGroup | currentLetSiblings = outerSiblings, letChain = List.drop memberCount boundNames } loopSpec restBody
             in
             { ops = groupResult.ops ++ bodyStep.ops
             , nextParams = bodyStep.nextParams
             , doneVar = bodyStep.doneVar
             , results = bodyStep.results
-            , ctx = bodyStep.ctx
+            , ctx = Ctx.leaveInPlace ctx bodyStep.ctx
             }
 
-        ( Mono.MonoDef _ _, Nothing ) ->
+        ( Mono.MonoDef name expr, Nothing ) ->
             let
                 defSetupExpr =
                     Mono.MonoLet def Mono.MonoUnit Mono.MUnit
@@ -1656,7 +1637,8 @@ compileLetStep ctx loopSpec def body =
                     defSetupResult.ctx
 
                 ctxForBody =
-                    { ctxAfterDef | currentLetSiblings = outerSiblings, tailRecLetBody = Nothing }
+                    { ctxAfterDef | currentLetSiblings = outerSiblings, letChain = restOfChain, tailRecLetBody = Nothing }
+                        |> Ctx.addDecoderExpr name expr
 
                 bodyStep =
                     compileStep ctxForBody loopSpec body
@@ -1668,7 +1650,7 @@ compileLetStep ctx loopSpec def body =
             , nextParams = bodyStep.nextParams
             , doneVar = bodyStep.doneVar
             , results = bodyStep.results
-            , ctx = { stepCtx | fwdRefdLetNames = ctx.fwdRefdLetNames }
+            , ctx = Ctx.leaveInPlace ctx { stepCtx | fwdRefdLetNames = ctx.fwdRefdLetNames }
             }
 
         ( Mono.MonoTailDef _ _ _, _ ) ->
@@ -1683,7 +1665,7 @@ compileLetStep ctx loopSpec def body =
                     defSetupResult.ctx
 
                 ctxForBody =
-                    { ctxAfterDef | currentLetSiblings = outerSiblings }
+                    { ctxAfterDef | currentLetSiblings = outerSiblings, letChain = restOfChain }
 
                 bodyStep =
                     compileStep ctxForBody loopSpec body
@@ -1692,13 +1674,13 @@ compileLetStep ctx loopSpec def body =
             , nextParams = bodyStep.nextParams
             , doneVar = bodyStep.doneVar
             , results = bodyStep.results
-            , ctx = bodyStep.ctx
+            , ctx = Ctx.leaveInPlace ctx bodyStep.ctx
             }
 
 
 {-| Compiles a destructuring as a step: the value at the destructor's path is
 bound to its name, and `body` is compiled as a step. It is the counterpart of
-`Expr.generateDestruct`, but leaves the name bound in the returned context.
+`Expr.generateDestruct`.
 
 The bound value's type is the type the path resolves to. When that type still
 has a type variable and the destructor's own type has none, the destructor's
@@ -1744,7 +1726,7 @@ compileDestructStep ctx loopSpec (Mono.MonoDestructor name path destructorMonoTy
     , nextParams = bodyStep.nextParams
     , doneVar = bodyStep.doneVar
     , results = bodyStep.results
-    , ctx = bodyStep.ctx
+    , ctx = Ctx.leaveInPlace ctx bodyStep.ctx
     }
 
 

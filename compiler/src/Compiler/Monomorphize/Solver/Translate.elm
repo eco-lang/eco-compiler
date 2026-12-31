@@ -81,6 +81,7 @@ import Compiler.IR.Kernel.Abi as KernelAbiFacts
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source.Shader as Shader
 import Compiler.IR.Typed.FreeLocals as FreeLocals
@@ -94,6 +95,7 @@ import Compiler.Monomorphize.ResolveAccessorValues as ResolveAccessorValues
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (Failure(..), Step)
 import Compiler.Monomorphize.Solver.KernelSetFacts as KernelSetFacts
 import Compiler.Monomorphize.Solver.LssInfer as LssInfer
+import Compiler.Monomorphize.Solver.PolymorphicRecursion as PolymorphicRecursion
 import Compiler.Monomorphize.Solver.Store as Store
 import Compiler.Monomorphize.Solver.Zonk as Zonk
 import Compiler.Monomorphize.State as State
@@ -932,6 +934,7 @@ translateDispatch expr s0 =
             -- Same type to the type checker, but the two occurrences can have separate set slots;
             -- see the Destruct arm.
             translateLet grouping def body meta.tipe (connectTypes (TOpt.typeOf body) meta.tipe s0)
+                |> Tuple.mapSecond (Engine.closeBinding s0)
 
         TOpt.Case label root decider jumps meta ->
             case classifyAs Mono.tkClassCase meta.tipe s0 of
@@ -967,7 +970,7 @@ translateDispatch expr s0 =
             -- `specializeNumberDestruct`, so its uses decide the root's instances. The slot may be a scalar or a
             -- compound with a `number` variable (a tuple, list, record or custom field); a compound slot is then a
             -- number root itself for the names destructured from it, or read from it, below.
-            case connectTypes (TOpt.typeOf body) meta.tipe s0 of
+            (case connectTypes (TOpt.typeOf body) meta.tipe s0 of
                 s0d ->
                     case Engine.numberMultiRootType (pathRootName path) s0d of
                         ( maybeRootType, s1 ) ->
@@ -1003,6 +1006,8 @@ translateDispatch expr s0 =
 
                                 Nothing ->
                                     generalDestruct destructor body meta s1
+            )
+                |> Tuple.mapSecond (Engine.closeBinding s0)
 
         TOpt.Accessor region fieldName meta ->
             case classifyAs Mono.tkClassMisc meta.tipe s0 of
@@ -1774,10 +1779,10 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
                                         s4 ->
                                             case Store.zonkToMono funcVar s4 of
                                                 ( funcMonoType, s5 ) ->
-                                                    case callResultType argCount funcMonoType callCanType s5 of
-                                                        ( resultMonoType, s6 ) ->
-                                                            case Engine.recordLocalInstance name funcMonoType s6 |> publishLocalMultiCall name funcVar of
-                                                                ( ( freshName, instType, _ ), s7 ) ->
+                                                    case Engine.recordLocalInstance name funcMonoType s5 |> publishLocalMultiCall name funcVar of
+                                                        ( ( freshName, instType, _ ), s6 ) ->
+                                                            case localMultiResultType funcVar argCount funcMonoType callCanType s6 of
+                                                                ( resultMonoType, s7 ) ->
                                                                     ( Mono.MonoCall region
                                                                         (Mono.MonoVarLocal freshName instType)
                                                                         monoArgs
@@ -1785,6 +1790,26 @@ translateLocalMultiCall region name funcCanType args callCanType s0 =
                                                                         Mono.defaultCallInfo
                                                                     , s7
                                                                     )
+
+
+{-| Returns the type of a call to a let-bound function (`callResultType`). `funcVar` is the
+function's type in the store, and `funcMonoType` that type as it was read before the function's
+member was written into it.
+
+A result with functions in it is read again after that write. A partial application shares its
+slots with other values of its type, such as the arguments of other calls to the same function, and
+until its own member is written it would be given their members alone (LSS\_045).
+
+-}
+localMultiResultType : Vars.Variable -> Int -> Mono.MonoType -> Can.Type TypeIds.MVarId -> Step Mono.MonoType
+localMultiResultType funcVar argCount funcMonoType callCanType s0 =
+    if s0.env.lss.enabled && LssInfer.canTypeMentionsArrow callCanType then
+        case Store.zonkToMono funcVar s0 of
+            ( published, s1 ) ->
+                callResultType argCount published callCanType s1
+
+    else
+        callResultType argCount funcMonoType callCanType s0
 
 
 {-| Translates a call whose callee has no translation of its own in
@@ -3795,7 +3820,9 @@ where `arity` is the right-hand side lambda's parameter count.
 
 The member is minted under the instance's own tag, the same tag its
 right-hand side is translated under, so the id written here is the one that
-translation mints for the lambda. A right-hand side that is not a lambda goes
+translation mints for the lambda. That tag comes from the place of the `let`
+(`NumberMultiEntry.homeTag`), not from the place of the use, which can be inside an
+instance of another local function. A right-hand side that is not a lambda goes
 to `injectLocalMultiUsePap`.
 
 -}
@@ -3805,19 +3832,23 @@ injectLocalMultiUseMember localName ord v s0 =
         s0
 
     else
-        case List.head (List.filter (\e -> e.defName == localName) s0.localMulti) |> Maybe.andThen .rhsLam of
+        case List.head (List.filter (\e -> e.defName == localName) s0.localMulti) |> Maybe.andThen (\e -> Maybe.map (Tuple.pair e.homeTag) e.rhsLam) of
             Nothing ->
                 injectLocalMultiUsePap localName v s0
 
-            Just ( lam, arity ) ->
-                case Engine.localInstanceTagFor ord s0 of
+            Just ( homeTag, ( lam, arity ) ) ->
+                let
+                    aux0 =
+                        s0.itemAux
+
+                    outerTag =
+                        aux0.currentLocalInstance
+                in
+                case Engine.localInstanceTagFor ord { s0 | itemAux = { aux0 | currentLocalInstance = homeTag } } of
                     ( instTag, s1 ) ->
                         let
                             aux1 =
                                 s1.itemAux
-
-                            outerTag =
-                                aux1.currentLocalInstance
                         in
                         case LssInfer.injectLambdaMemberQualified arity (Just lam) v { s1 | itemAux = { aux1 | currentLocalInstance = instTag } } of
                             s2 ->
@@ -4846,7 +4877,8 @@ instantiate canType =
     Store.loadTypeIsolated canType
 
 
-{-| Notes the type that the `let`-bound name `name` has where it is bound (see `instantiateUse`).
+{-| Notes the type that the `let`-bound name `name` has where it is bound (see `instantiateUse`),
+until that `let` ends (`Engine.closeBinding`).
 -}
 withBoundType : Name -> Can.Type TypeIds.MVarId -> Engine.S -> Engine.S
 withBoundType name tipe s =
@@ -5358,6 +5390,7 @@ translateGroup members body letCanType s0 =
             , instances = Mono.specMapEmpty
             , rhsLam = rhsLamOf rhs
             , rhsPap = Nothing
+            , homeTag = s0.itemAux.currentLocalInstance
             , grouped = True
             , pendingEnrich = Dict.empty
             }
@@ -5410,74 +5443,68 @@ translateGroup members body letCanType s0 =
         allInstances st =
             List.concatMap (\member -> List.map (Tuple.pair member) (instancesOf (Tuple.first member) st)) members
 
-        -- `parents` gives for each copy the copy that asked for it, with that one's function and type.
-        go parents built defs st =
-            let
-                before =
-                    allInstances st
-            in
-            case List.filter (\( _, inst ) -> not (Dict.member inst.freshName built)) before of
+        go built defs st =
+            case List.filter (\( _, inst ) -> not (Dict.member inst.freshName built)) (allInstances st) of
                 [] ->
                     ( defs, st )
 
-                ( ( name, _ ) as member, inst ) :: _ ->
-                    if growsWithoutEnd name inst parents then
-                        ( defs
-                        , Engine.notePendingFailure
-                            (Engine.LimitExceeded
-                                ("polymorphic recursion cannot be monomorphized: the local function "
-                                    ++ name
-                                    ++ " calls itself, through other local functions, at ever larger types."
-                                )
-                            )
-                            st
-                        )
+                ( member, inst ) :: _ ->
+                    case
+                        if Dict.size built == copiesBeforeAsking then
+                            PolymorphicRecursion.growingCycle (uses st)
 
-                    else
-                        case copy member inst st of
-                            ( d, st1 ) ->
-                                go
-                                    (List.foldl
-                                        (\( _, i ) acc ->
-                                            if List.any (\( _, o ) -> o.freshName == i.freshName) before then
-                                                acc
-
-                                            else
-                                                Dict.insert i.freshName ( name, inst ) acc
-                                        )
-                                        parents
-                                        (allInstances st1)
-                                    )
-                                    (Dict.insert inst.freshName () built)
-                                    (d :: defs)
-                                    st1
-
-        growsWithoutEnd name inst parents =
-            let
-                ancestors i acc =
-                    case Dict.get i.freshName parents of
-                        Just ( n, p ) ->
-                            ancestors p
-                                (if n == name then
-                                    p.monoType :: acc
-
-                                 else
-                                    acc
-                                )
+                        else
+                            Nothing
+                    of
+                        Just cycle ->
+                            ( defs, noteLocalGrowth cycle st )
 
                         Nothing ->
+                            case copy member inst st of
+                                ( d, st1 ) ->
+                                    go (Dict.insert inst.freshName () built) (d :: defs) st1
+
+        -- The uses that the members make of each other, for `PolymorphicRecursion`,
+        -- starting from those that have a copy to make. The state of these translations is dropped.
+        uses st =
+            let
+                opened =
+                    List.map (\( name, rhs ) -> ( ( name, rhs ), openLocal name (TOpt.typeOf rhs) st )) members
+
+                without =
+                    { st
+                        | localMulti =
+                            List.map (\e -> { e | instances = Mono.specMapEmpty }) (List.take count st.localMulti)
+                                ++ List.drop count st.localMulti
+                    }
+
+                -- The uses that one member makes, each with the member used.
+                usesOf member own =
+                    case copy member { freshName = own.name, monoType = own.tipe, ordinal = 0 } without of
+                        ( _, st1 ) ->
+                            List.concatMap
+                                (\( _, used ) -> List.map (Tuple.pair used) (instancesOf used.name st1))
+                                opened
+
+                walk seen pending acc =
+                    case List.filter (\( _, own ) -> List.member own.name pending && not (List.member own.name seen)) opened of
+                        [] ->
                             acc
 
-                above =
-                    ancestors inst []
+                        ( member, own ) :: _ ->
+                            let
+                                made =
+                                    usesOf member own
+                            in
+                            walk (own.name :: seen)
+                                (List.map (\( used, _ ) -> used.name) made ++ pending)
+                                (List.concatMap (\( used, inst ) -> PolymorphicRecursion.uses used inst.monoType) made ++ acc)
             in
-            List.any
-                (\t1 -> Engine.strictlyContains t1 inst.monoType && List.any (\t0 -> Engine.strictlyContains t0 t1) above)
-                above
+            walk [] (List.map (\( ( name, _ ), _ ) -> name) (allInstances st)) []
     in
     case Engine.scoped (\sx -> translate body (withNames sx)) sA of
         ( monoBody, s1 ) ->
-            case go Dict.empty Dict.empty [] s1 of
+            case go Dict.empty [] s1 of
                 ( defs, s2 ) ->
                     let
                         entries =
@@ -5488,6 +5515,7 @@ translateGroup members body letCanType s0 =
                             , instances = Mono.specMapEmpty
                             , rhsLam = Nothing
                             , rhsPap = Nothing
+                            , homeTag = s0.itemAux.currentLocalInstance
                             , grouped = True
                             , pendingEnrich = List.foldl (\e acc -> Dict.union e.pendingEnrich acc) Dict.empty entries
                             }
@@ -5512,6 +5540,55 @@ translateGroup members body letCanType s0 =
                                         expr
                                     , s4
                                     )
+
+
+{-| How many copies of a group of local functions are made before `translateGroup` finds out whether they
+end. The number is only the occasion to ask: the answer does not depend on it.
+-}
+copiesBeforeAsking : Int
+copiesBeforeAsking =
+    8
+
+
+{-| Returns the type of a local function with stand-ins for its own type variables
+(`PolymorphicRecursion.open`). Those of the definitions around it have one type in this item.
+-}
+openLocal : Name -> Can.Type TypeIds.MVarId -> Engine.S -> PolymorphicRecursion.Opened
+openLocal name canType s =
+    let
+        known =
+            List.foldl
+                (\var acc ->
+                    if Dict.member (Engine.mvarIdKey var) s.itemAux.enclosing then
+                        Dict.insert (Id.toComparable var) (Tuple.first (classifyAs Mono.tkClassMisc (Can.TVar var) s)) acc
+
+                    else
+                        acc
+                )
+                Dict.empty
+                (TypeSubst.collectMVarIds canType [])
+    in
+    PolymorphicRecursion.open (\var -> Engine.classOf var s.env == Just Vars.Number) known name canType
+
+
+{-| Records that local functions of the current item call each other at ever larger types, which ends
+the loop.
+-}
+noteLocalGrowth : PolymorphicRecursion.Cycle -> Engine.S -> Engine.S
+noteLocalGrowth cycle s =
+    let
+        growth =
+            s.growth
+
+        text =
+            PolymorphicRecursion.message
+                (s.itemAux.currentSpecId
+                    |> Maybe.andThen (\specId -> Registry.lookupSpecKey specId s.registry)
+                    |> Maybe.map (\( global, _ ) -> Registry.prettyGlobal global)
+                )
+                cycle
+    in
+    Engine.notePendingFailure (Engine.LimitExceeded text) { s | growth = { growth | local = text :: growth.local } }
 
 
 {-| Orders the copies of a group so that each one comes after the ones it mentions, with those that
@@ -6569,13 +6646,18 @@ encloses canType s =
 
 {-| Returns what the item's store knows of the type variables of the enclosing definitions and of
 the extensions of records, for a scratch store to start from (`seedVariables`).
+
+A variable that is only known to be a number is among them. It will be an `Int` at the end, but in
+the scratch store it would be a variable of an unknown type, and one value of the inner definition
+could then be an `Int` in one place and a boxed value in another.
+
 -}
 knownVariables : Engine.S -> ( List ( TypeIds.MVarId, Mono.MonoType ), Engine.S )
 knownVariables s0 =
     Dict.foldl
         (\key var ( acc, s ) ->
             case classifyAs Mono.tkClassMisc (Can.TVar var) s of
-                ( Mono.MVar _ _, s1 ) ->
+                ( Mono.MVar _ Mono.CEcoValue, s1 ) ->
                     ( acc, s1 )
 
                 ( Mono.MRecord fields, s1 ) ->
@@ -6801,7 +6883,8 @@ genericAccess record fieldName meta s0 =
 
 {-| Translates a destructuring that binds one name.
 
-The destructor's canonical type is remembered under the bound name. Where the
+The destructor's canonical type is remembered under the bound name, until the
+destructuring ends (`Engine.closeBinding`). Where the
 root is bound by a `let` that `translateLocalMultiLet` handles and the path is of
 tuple elements and record fields, it is also connected to the type of the slot it
 reads. A later call of a function bound this way (`appShapeConnect`) can then
@@ -6883,6 +6966,21 @@ recorded on the root, and a destructor reading from that root instance is emitte
 under the instance's name. The destructor for the bare name is emitted only when
 the body still refers to it.
 
+The type of the bound name is noted (`withBoundType`), so that a use as an argument keeps
+the type variables that belong to an enclosing definition. In
+
+    f x o =
+        let
+            ( p, q ) =
+                ( x, o )
+
+            g w =
+                2
+        in
+        g q + x
+
+the call `g q` does not say what `q` is, but a use of `f` does.
+
 -}
 specializeNumberDestruct : Name -> TOpt.Path -> TOpt.Meta TypeIds.MVarId -> Name -> Mono.MonoType -> TOpt.Expr TypeIds.MVarId -> Step Mono.MonoExpr
 specializeNumberDestruct dname path dmeta rootName eagerRootType body s0 =
@@ -6895,7 +6993,7 @@ specializeNumberDestruct dname path dmeta rootName eagerRootType body s0 =
                             ( _, s2 ) ->
                                 Engine.scoped (\sx -> translate body (Engine.insertVar dname eagerLeaf sx)) s2
                     )
-                    s1
+                    (withBoundType dname dmeta.tipe s1)
             of
                 ( ( monoBody, entry ), s4 ) ->
                     let
@@ -8400,8 +8498,9 @@ enrichCensusGo groups depth expr st =
 
 {-| Returns the definitions of a let-bound function's instances, each
 translated at its type under the instance's position in recording order
-(`retranslateAtInstance`). An unused function gets one definition under its
-own name, translated once in the item's store.
+(`retranslateAtInstance`). A function without instances gets one definition under its
+own name, translated once in the item's store. A function that
+nothing uses does not get here, since it is not in the typed graph.
 -}
 buildLocalDefs : Name -> TOpt.Expr TypeIds.MVarId -> Engine.NumberMultiEntry -> Step (List Mono.MonoDef)
 buildLocalDefs name defBody entry s0 =

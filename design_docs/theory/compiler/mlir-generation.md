@@ -32,6 +32,8 @@ coerceResultToType ctx var actualTy expectedTy =
 
 From `compiler/src/Compiler/GenerateMlir/Expr.elm`. The only conversions it knows are between a primitive and a boxed eco value, and between a boxed tuple and its value-only form. A 64-bit integer meeting a 64-bit float reaches the final `crash`, because two primitive types that disagree mean monomorphization produced a wrong type, and converting here would hide that.
 
+What code generation knows of a function other than the one it is generating comes from the tables in its context, and it may read them only where the slice of the output unit has asked for the same entry. The slice is computed before the unit is generated. It names everything the unit depends on, so its hash can be the key of the unit in the fragment cache, and a build that has loaded only a part of the program knows from it what else to load. A read that the slice does not ask for would escape both, so it crashes with the table and the key (`Compiler.IR.Mono.Reads.inSlice`, CGEN_124).
+
 Code generation does make a few choices about the form of the output, such as emitting a constant's body in place of a call or giving a function a faster calling form. Each changes only what one reference or one function body emits, and none changes what the program computes.
 
 ## One pass over the graph
@@ -198,6 +200,7 @@ A change fits when it carries a decision in from upstream, converts representati
 
 ### Examples of changes that would break the theory
 - Working out a call kind, parameter grouping, closure kind or layout inside expression generation. It duplicates a fact upstream already proves, and the two will drift. Carry it on the call, closure or constructor shape from global optimization or monomorphization.
+- Reading something new about another function without asking for it in the slice (`Compiler.GenerateMlir.Slices`). An ordinary build has every entry and shows nothing, while the fragment cache would keep the unit's old code after that function has changed. Ask in the slice, put the answer into its hash unless the hash covers it already, and run the check that restricts the tables (`test.loopCheck` 512).
 - Boxing one kind of argument at one call form because a callee disagrees. The next kind of argument fails the same way. Box to the callee's registered parameter types at every call site, and add a verifier rule so the next mismatch fails in MLIR.
 - Reading a stored Bool, or any stored boxed value, directly at the primitive type wanted. That reads part of a pointer and inverts Bool tests. Read the field as an eco value and then unbox it.
 - Repairing types in C++ after the fact, or letting the lowering infer a kernel's types from its uses. Both hide the bug that produced the wrong type. Emit the right type and let the verifier reject the wrong one.
@@ -221,7 +224,7 @@ Parent: [compiler.md](compiler.md). Related: [bytes-fusion.md](bytes-fusion.md),
 Code:
 
 - `compiler/src/Compiler/GenerateMlir/Backend.elm`: entry points (`streamMlirBytecode`, `streamMlirToWriter`, the test-side `generateMlirModule`), `buildContext`, and the batched streaming loop.
-- `compiler/src/Compiler/GenerateMlir/SpecFacts.elm`: what the whole-program choices need of each spec. Worker selection is in `StructReturn.elm`, `ParamSplit.elm` and `HashedSpine.elm`.
+- `compiler/src/Compiler/GenerateMlir/SpecFacts.elm`: what the whole-program choices need of each spec. `StructReturn.elm`, `ParamSplit.elm`, `HashedSpine.elm` and `ConstThunks.elm` make the row of one spec, and the module of the same name with `Run` decides from the rows of the whole program. `TablesRun.elm` makes all the tables of `Context.Tables`.
 - `compiler/src/Compiler/GenerateMlir/Context.elm`: generation state, scope fields and accumulators, kernel registration (`registerKernelInstance`, `insertKernelDecl`).
 - `compiler/src/Compiler/GenerateMlir/Types.elm`, `compiler/src/Compiler/IR/Mono/Abi.elm`: the ABI, SSA and heap rules (`monoTypeToAbi`, `canUnbox`, `computeCtorLayout`).
 - `compiler/src/Compiler/GenerateMlir/Expr.elm`: calls (`generateCall`), closures (`generateClosure`), case (`generateCase`), the boxing helpers (`coerceResultToType`, `boxArgsToEvaluatorParams`, `boxArgsForClosureBoundary`) and constant folding at a reference (`generateVarGlobal`, `generateConstThunkRef`).

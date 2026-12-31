@@ -13,8 +13,8 @@ classes, each named after the plan step meant to remove it:
 
     B2:ssa        only numeric SSA names differ (a lifted lambda's SSA base continuing the function
                   generated before it)
-    B2:locals     names from a counter over the whole run (mono_inline_N, mono_cse_N, _kv/_eta/_pi,
-                  $kaN, _h62ar...)
+    B2:locals     names from a counter over the whole run (mono_inline$N, mono_cse$N, a copy's x$piN,
+                  _kvN, _etaN, $kaN, _h62ar...; Compiler.IR.Mono.StableNames)
     B3:fe         a `_fast_evaluator` target (AbiCloning's layout-group representative)
     B3:cb-lambda  a list/array template's callback lambda (the same representative)
     B4:cb-fwd     a list/array template's callback spec (the kernel forwarder, smallest SpecId)
@@ -40,7 +40,7 @@ from collections import Counter
 SYM = re.compile(r'sym_name = "([^"]+)"')
 OPNAME = re.compile(r'^  "([^"]+)"')
 SSA = re.compile(r'%[0-9]+\b')
-LOCALNAME = re.compile(r'%(?:mono_inline_|mono_cse_|_kv|_eta|_pi|_h62ar|\$ka)[0-9_]*[A-Za-z0-9_$]*')
+LOCALNAME = re.compile(r'%(?:(?:mono_inline\$|mono_cse\$|_kv|_eta|_h62ar|\$ka)[0-9_]*[A-Za-z0-9_$]*|[A-Za-z0-9_$]+\$pi[0-9]+[A-Za-z0-9_$]*)')
 FE = re.compile(r'_fast_evaluator = @[^,}\s]+')
 TEMPLATE_LAMBDA = re.compile(r'(callee = @)[A-Za-z0-9_$]*_lambda_w?[0-9_]+(?:\$cap)?')
 TEMPLATE_SPEC = re.compile(r'("eco\.(?:list|array)\.[a-z_0-9]+"\([^)]*\) <\{.*?callee = @)[A-Za-z0-9_]+_\$_[0-9]+')

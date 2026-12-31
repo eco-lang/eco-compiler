@@ -46,7 +46,7 @@ The tuple tests take the function's first `let` whose value is a tuple and ask
 The constructor tests take the function's first `let` whose value is a call to
 a constructor, and ask `promotableCtorCall` whether it returns the
 constructor's shape. Its context is `Context.initContext` with the graph's
-constructor specializations as `ctorBySpec`: the default configuration, whose
+constructor specializations as `tables.constructors`: the default configuration, whose
 `aggPromote` flag is on, and no forward references, split parameters or
 `$psplit` workers.
 
@@ -74,11 +74,12 @@ import Array
 import Compiler.AST.SourceBuilder as B
 import Compiler.GenerateMlir.Context as Context
 import Compiler.GenerateMlir.Expr as Expr
+import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Source as Src
 import Dict
 import Expect
-import Kv
 import Set
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -144,23 +145,24 @@ expectCtorVerdict defName expected =
                 (Mono.MonoGraph { nodes, registry, ctorShapes }) =
                     optimizedMonoGraph
 
-                ctorBySpec =
-                    Array.foldl
-                        (\maybeNode ( specId, acc ) ->
-                            case maybeNode of
-                                Just (Mono.MonoCtor _ shape _) ->
-                                    ( specId + 1, Kv.insert specId shape acc )
+                shapeOf maybeNode =
+                    case maybeNode of
+                        Just (Mono.MonoCtor _ shape _) ->
+                            Just shape
 
-                                _ ->
-                                    ( specId + 1, acc )
-                        )
-                        ( 0, Kv.empty )
-                        nodes
-                        |> Tuple.second
+                        _ ->
+                            Nothing
+
+                tables =
+                    TablesRun.ofRegistry registry
 
                 ctx =
-                    Context.initContext registry Array.empty ctorShapes
-                        |> Context.withCtorBySpec ctorBySpec
+                    Context.initContext
+                        { tables
+                            | constructors = Reads.fromAll (Reads.everything 0) "constructor" (Array.map shapeOf nodes)
+                            , paramSplit = Reads.fromAll (Reads.everything 0) "parameter-split worker" Array.empty
+                        }
+                        ctorShapes
 
                 verdict =
                     Array.foldl
@@ -205,7 +207,7 @@ nodeCtorVerdict ctx node =
 
 
 {-| Returns whether `Expr.promotableCtorCall` returns a shape for the first
-`let` in `expr` that binds a call to a global which the context's `ctorBySpec`
+`let` in `expr` that binds a call to a global which the context's `constructors`
 maps to a constructor shape, or `Nothing` if there is none.
 
 The search goes down through closures and through the bodies of `let`s and
@@ -220,7 +222,7 @@ findCtorLet ctx expr =
             findCtorLet ctx inner
 
         Mono.MonoLet (Mono.MonoDef x (Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) cargs callTy callInfo)) body _ ->
-            if Kv.member specId ctx.ctorBySpec then
+            if Reads.wholeAnswer (Reads.ofSpec specId ctx.tables.constructors) /= Nothing then
                 Just (Expr.promotableCtorCall ctx x specId cargs callTy callInfo body /= Nothing)
 
             else
@@ -343,7 +345,7 @@ findTupleLet expr =
             findTupleLet inner
 
         Mono.MonoLet (Mono.MonoDef x (Mono.MonoTupleCreate _ elements _)) body _ ->
-            Just (Expr.tupleBinderPromotable Dict.empty Dict.empty Set.empty x (Mono.tupleContainerKind elements) body)
+            Just (Expr.tupleBinderPromotable Dict.empty (Reads.fromAll (Reads.everything 0) "parameter-split worker" Array.empty) Set.empty x (Mono.tupleContainerKind elements) body)
 
         Mono.MonoLet _ body _ ->
             findTupleLet body

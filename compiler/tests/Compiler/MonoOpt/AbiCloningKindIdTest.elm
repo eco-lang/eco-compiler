@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.AbiCloningKindIdTest exposing (suite)
 
-{-| `AbiCloning.abiCloningPass` stamps a call that only one lambda-set member can reach with that
+{-| `AbiCloningRun.abiCloningPass` stamps a call that only one lambda-set member can reach with that
 member's `ClosureKindId`. With `names.stable` on, the number must be the member's own hash and not
 depend on the order in which the pass meets the members. A number that did would make the
 compiler's output change with the order of the graph's nodes.
@@ -25,9 +25,10 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.Monomorphize.Solver.MemberNames as MemberNames
-import Compiler.MonoOpt.AbiCloning as AbiCloning
-import Compiler.MonoOpt.LambdaHome as LambdaHome
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
+import Compiler.MonoOpt.LambdaHomeRun as LambdaHomeRun
 import Data.BitSet as BitSet
 import Data.Map
 import Dict exposing (Dict)
@@ -189,7 +190,7 @@ kinds (Mono.MonoGraph g) =
 -}
 run : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 run hashes nodes =
-    Tuple.first (AbiCloning.abiCloningPass False False False (graph hashes nodes))
+    Tuple.first (AbiCloningRun.abiCloningPass Nothing { reverseWalk = False, census = False, report = False, stableKinds = not (Dict.isEmpty hashes) } (graph hashes nodes))
 
 
 {-| Builds a graph of `nodes`, in that order, with `hashes` as its `lssMemberHashes`, an empty
@@ -197,7 +198,7 @@ registry, and the home of each member where its closure is.
 -}
 graph : Dict Int Int -> List Mono.MonoNode -> Mono.MonoGraph
 graph hashes nodes =
-    case LambdaHome.settle (withoutHomes hashes nodes) of
+    case LambdaHomeRun.settle Nothing (withoutHomes hashes nodes) of
         ( Mono.MonoGraph g, homes ) ->
             Mono.MonoGraph { g | memberHomes = homes }
 
@@ -232,5 +233,6 @@ withoutHomes hashes nodes =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }

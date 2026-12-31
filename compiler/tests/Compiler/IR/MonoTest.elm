@@ -74,6 +74,7 @@ suite : Test
 suite =
     Test.describe "Compiler.IR.Mono"
         [ eqLayoutKeys
+        , eqLayoutVariables
         , elmText
         , specKeyTypes
         , mapKeys
@@ -140,6 +141,34 @@ eqLayoutKeys =
                 else
                     Expect.pass
         ]
+
+
+{-| `eqLayout` takes boxed type variables for the same whatever their ids, and no other leaves.
+-}
+eqLayoutVariables : Test
+eqLayoutVariables =
+    let
+        first : Mono.Constraint -> Mono.MonoType
+        first =
+            Mono.MVar TypeIds.firstMVarId
+
+        second : Mono.Constraint -> Mono.MonoType
+        second =
+            Mono.MVar (Id.succ TypeIds.firstMVarId)
+
+        same : Mono.MonoType -> Mono.MonoType -> Bool
+        same a b =
+            Mono.eqLayout (Mono.mFunction Mono.topSynth [ Mono.mList a ] Mono.MInt) (Mono.mFunction Mono.topSynth [ Mono.mList b ] Mono.MInt)
+    in
+    Test.test "Mono.eqLayout ignores the id of a boxed type variable" <|
+        \() ->
+            [ same (first Mono.CEcoValue) (second Mono.CEcoValue)
+            , same (first Mono.CNumber) (second Mono.CNumber)
+            , same (first Mono.CEcoValue) (second Mono.CNumber)
+            , same (first Mono.CNumber) Mono.MInt
+            , same (first Mono.CEcoValue) Mono.MString
+            ]
+                |> Expect.equal [ True, False, False, False, False ]
 
 
 {-| `specKeyType` representatives are `==` exactly when the spec-key strings are

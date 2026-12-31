@@ -24,8 +24,8 @@ annotations, so two types are _layout-equal_ when they differ at most in
 those. How the pass chooses a specialization is stated in `AbiCloning`; these
 tests check its outcomes.
 
-Each test runs `AbiCloning.abiCloningPass False True True` over a graph built by
-`run` or `runNodes`. The two `True`s switch on the pass's census and its report
+Each test runs `AbiCloningRun.abiCloningPass` over a graph built by
+`run` or `runNodes`. It switches on the pass's census and its report
 tallies, extra diagnostic tallies that none of the counters asserted here
 depends on. The graph's first node is a `MonoDefine` whose body is a list
 holding one call; in the kernel tests, forwarders follow it. The callee is the
@@ -90,7 +90,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -528,7 +530,7 @@ forwarder name =
         intFn2
 
 
-{-| Runs `AbiCloning.abiCloningPass`, with the census on, over a graph whose one
+{-| Runs `AbiCloningRun.abiCloningPass`, with the census on, over a graph whose one
 node is a `MonoDefine` with a list of `exprs` as its body, carrying
 `memberOrigins` and `registry`. Returns the rewritten graph and the pass's
 statistics. The graph has no blocked members and no member kinds.
@@ -543,7 +545,8 @@ and so on.
 -}
 runNodes : Dict.Dict Int Mono.MemberOrigin -> Mono.SpecializationRegistry -> List Mono.MonoNode -> List Mono.MonoExpr -> ( Mono.MonoGraph, AbiCloning.AbiCloningStats )
 runNodes memberOrigins registry extra exprs =
-    AbiCloning.abiCloningPass False True True
+    AbiCloningRun.abiCloningPass Nothing
+        { reverseWalk = False, census = True, report = True, stableKinds = False }
         (Mono.MonoGraph
             { nodes =
                 Array.fromList
@@ -572,6 +575,7 @@ runNodes memberOrigins registry extra exprs =
             , listCallbacks = Dict.empty
             , memberHomes = Dict.empty
             , lambdaFacts = Mono.noLambdaFacts
+            , loaded = Loaded.everything
             , repr = Mono.emptyReprInfo
             }
         )

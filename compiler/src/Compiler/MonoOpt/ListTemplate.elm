@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.ListTemplate exposing
-    ( Op(..), Info, Templates
-    , Facts, factsOf, derive, deriveFrom, empty, lookup, report, blacklist
+    ( Op(..), Info, opName
+    , Row, Hint(..), rowOf, Tables, templates, blacklist
     )
 
 {-| For some of elm/core's `List` functions, code generation can replace the whole body by one
@@ -19,22 +19,23 @@ _stamps_. The stamp the graph's `listCallbacks` holds for the specialization is 
 is none, the specialization's body is searched for a stamp on a use of the callback. If neither
 gives one, the op applies the callback as a function value.
 
-The templates are decided from facts, not from the graph's nodes (`deriveFrom`). `factsOf` finds the
-facts of one node from that node alone, so that they can be kept from an earlier build.
+The templates are decided from a row for each function, not from the graph's nodes (`templates`). `rowOf`
+finds the row of one node from that node alone. It can be kept from an earlier build, under the
+symbol of its specialization, with the symbols of other specializations in place of their SpecIds and the
+symbols of closures in place of their numbers.
 
-@docs Op, Info, Templates
-@docs Facts, factsOf, derive, deriveFrom, empty, lookup, report, blacklist
+@docs Op, Info, opName
+@docs Row, Hint, rowOf, Tables, templates, blacklist
 
 -}
 
-import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
 import Compiler.IR.Mono.Abi as MonoAbi
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.MonoOpt.ListCombinators as ListCombinators
-import Dict exposing (Dict)
 import Hash
 
 
@@ -78,32 +79,6 @@ type alias Info =
     }
 
 
-{-| The templates of a graph.
-
-`bySpec` is keyed by SpecId. `counts` is keyed by the name of the `List` function, and holds the
-number of templates and, second, how many of those have a `callee`.
-
--}
-type alias Templates =
-    { bySpec : Dict Int Info
-    , counts : Dict String ( Int, Int )
-    }
-
-
-{-| The table with no templates.
--}
-empty : Templates
-empty =
-    { bySpec = Dict.empty, counts = Dict.empty }
-
-
-{-| Returns the template for the specialization `specId`, if it has one.
--}
-lookup : Int -> Templates -> Maybe Info
-lookup specId t =
-    Dict.get specId t.bySpec
-
-
 {-| Returns the names, as `elm/core:List.map`, of the functions whose specializations can get a
 template. Inlining must leave them alone, because a body copied into a caller is not replaced by the
 op. The list is empty when `list.chunks` is off.
@@ -118,23 +93,11 @@ blacklist cfg =
         []
 
 
-{-| Renders the counts as one line: for each op that has templates, `name=n/direct`, where `n` is
-the number of templates and `direct` how many of them have a known callback.
--}
-report : Templates -> String
-report t =
-    "[list-template] "
-        ++ String.join " "
-            (List.map (\( k, ( n, direct ) ) -> k ++ "=" ++ String.fromInt n ++ "/" ++ String.fromInt direct)
-                (Dict.toList t.counts)
-            )
-
-
 {-| What the templates need of a function's node: the types of its parameters, the slot kind of the
 elements of its result, 0 when that is not a list, and for each parameter that is a function what
 the body says of the code it can be. A parameter of another type has no hints.
 -}
-type alias Facts =
+type alias Row =
     { params : List Mono.MonoType
     , resultElem : Int
     , hints : List (List Hint)
@@ -152,12 +115,12 @@ type Hint
     | Into Mono.SpecId (List Int)
 
 
-{-| Returns the facts of a node, or `Nothing` when it is not a function or `list.chunks` is off.
+{-| Returns the row of a node, or `Nothing` when it is not a function or `list.chunks` is off.
 -}
-factsOf : Config.EcoConfig -> Mono.MonoNode -> Maybe Facts
-factsOf cfg node =
+rowOf : Config.EcoConfig -> Mono.MonoNode -> Maybe Row
+rowOf cfg node =
     let
-        function : Mono.MonoType -> List ( Name, Mono.MonoType ) -> MonoExpr -> Maybe Facts
+        function : Mono.MonoType -> List ( Name, Mono.MonoType ) -> MonoExpr -> Maybe Row
         function monoType params body =
             Just
                 { params = List.map Tuple.second params
@@ -190,68 +153,42 @@ factsOf cfg node =
                 Nothing
 
 
-{-| Finds the templates of `graph`. There are none when `list.chunks` is off in `cfg`.
+{-| What a template is decided from: the global of each specialization, the stamp that
+`Compiler.MonoOpt.AbiCloning` left for its callback, and the rows of the nodes.
 -}
-derive : Config.EcoConfig -> Mono.MonoGraph -> Templates
-derive cfg (Mono.MonoGraph g) =
-    deriveFrom cfg g.registry g.listCallbacks (Array.map (Maybe.andThen (factsOf cfg)) g.nodes)
+type alias Tables =
+    { globals : Reads.SpecTable Mono.Global
+    , stamps : Reads.SpecTable Mono.CallbackStamp
+    , rows : Reads.SpecTable Row
+    }
 
 
-{-| Finds the templates of a graph from its registry, its `listCallbacks` and the facts of its
-nodes, by SpecId.
+{-| Returns the template of each specialization that has a row and gets one. The answer for one is made from
+its own entries in the tables and, for a callback without a stamp, from the rows of the specializations that it
+passes the callback to and of those that these pass it to. Where one of these is not loaded, the template is
+not either.
 -}
-deriveFrom :
-    Config.EcoConfig
-    -> Mono.SpecializationRegistry
-    -> Dict Int Mono.CallbackStamp
-    -> Array (Maybe Facts)
-    -> Templates
-deriveFrom cfg registry listCallbacks facts =
-    if not cfg.list.chunks then
-        empty
-
-    else
-        ListCombinators.recognize registry
-            |> Dict.foldl
-                (\specId comb acc ->
-                    case ( opOf comb, factsAt specId facts ) of
-                        ( Just op, Just f ) ->
-                            case infoOf facts op (Dict.get specId listCallbacks) f of
-                                Just info ->
-                                    { bySpec = Dict.insert specId info acc.bySpec
-                                    , counts =
-                                        Dict.update (opName op)
-                                            (\c ->
-                                                let
-                                                    ( n, d ) =
-                                                        Maybe.withDefault ( 0, 0 ) c
-                                                in
-                                                Just
-                                                    ( n + 1
-                                                    , if info.callee == Nothing then
-                                                        d
-
-                                                      else
-                                                        d + 1
-                                                    )
-                                            )
-                                            acc.counts
-                                    }
-
-                                Nothing ->
-                                    acc
-
-                        _ ->
-                            acc
-                )
-                empty
+templates : Tables -> Reads.SpecTable Info
+templates tables =
+    Reads.derive (templateOf tables) tables.rows
 
 
-{-| Returns the facts of a specialization, if it has any.
--}
-factsAt : Mono.SpecId -> Array (Maybe Facts) -> Maybe Facts
-factsAt specId facts =
-    Array.get specId facts |> Maybe.andThen identity
+templateOf : Tables -> Mono.SpecId -> Row -> Reads.Read Info
+templateOf tables specId row =
+    case Reads.ofSpec specId tables.globals of
+        Reads.Known global ->
+            case ListCombinators.ofGlobal global |> Maybe.andThen opOf of
+                Just op ->
+                    infoOf tables op specId row
+
+                Nothing ->
+                    Reads.Absent
+
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss
 
 
 {-| Returns the template op for a recognized `List` function, or `Nothing` when it has none.
@@ -356,34 +293,48 @@ opName op =
             "drop"
 
 
-{-| Returns the `Info` of a specialization of `op`, or `Nothing` when it does not have the parameters
-the op takes.
+{-| Returns the `Info` of the specialization `specId` of `op`, which has the row `f`. It is absent when the
+specialization does not have the parameters the op takes.
 
-For an op with a callback, the callee is `stamp`, or what `stampOf` finds from the hints of the first
-parameter when `stamp` is `Nothing`.
+For an op with a callback, the callee is the stamp of the specialization, or, when it has none, what `stampOf`
+finds from the hints of the first parameter.
 
 -}
-infoOf : Array (Maybe Facts) -> Op -> Maybe Mono.CallbackStamp -> Facts -> Maybe Info
-infoOf facts op stamp f =
+infoOf : Tables -> Op -> Mono.SpecId -> Row -> Reads.Read Info
+infoOf tables op specId f =
     let
-        callbackInfo : Int -> Mono.MonoType -> Int -> Maybe Info
+        callbackInfo : Int -> Mono.MonoType -> Int -> Reads.Read Info
         callbackInfo arity listTy resultKind =
-            Just
-                { op = op
-                , callee =
-                    case stamp of
-                        Just _ ->
-                            stamp
+            let
+                info : Maybe Mono.CallbackStamp -> Info
+                info callee =
+                    { op = op, callee = callee, elemKind = elemKindOf listTy, resultKind = resultKind }
 
-                        Nothing ->
-                            List.head f.hints |> Maybe.andThen (stampOf facts 2 arity)
-                , elemKind = elemKindOf listTy
-                , resultKind = resultKind
-                }
+                stamp : Reads.Read Mono.CallbackStamp
+                stamp =
+                    case Reads.ofSpec specId tables.stamps of
+                        Reads.Known known ->
+                            Reads.Known known
 
-        copyInfo : Mono.MonoType -> Maybe Info
+                        Reads.Absent ->
+                            stampOf tables.rows 2 arity (Maybe.withDefault [] (List.head f.hints))
+
+                        Reads.NotLoaded miss ->
+                            Reads.NotLoaded miss
+            in
+            case stamp of
+                Reads.Known callee ->
+                    Reads.Known (info (Just callee))
+
+                Reads.Absent ->
+                    Reads.Known (info Nothing)
+
+                Reads.NotLoaded miss ->
+                    Reads.NotLoaded miss
+
+        copyInfo : Mono.MonoType -> Reads.Read Info
         copyInfo listTy =
-            Just { op = op, callee = Nothing, elemKind = elemKindOf listTy, resultKind = 0 }
+            Reads.Known { op = op, callee = Nothing, elemKind = elemKindOf listTy, resultKind = 0 }
     in
     case ( op, f.params ) of
         ( TMap, [ _, xs ] ) ->
@@ -425,7 +376,7 @@ infoOf facts op stamp f =
                     copyInfo (Hash.value inner)
 
                 _ ->
-                    Nothing
+                    Reads.Absent
 
         ( TTake, [ _, xs ] ) ->
             copyInfo xs
@@ -434,7 +385,7 @@ infoOf facts op stamp f =
             copyInfo xs
 
         _ ->
-            Nothing
+            Reads.Absent
 
 
 {-| Returns the result of a function type after all its stages, or the type itself when it is not a
@@ -542,53 +493,67 @@ hintsOf fName root =
 
 
 {-| Returns the code that a parameter with these hints can only be, when it is applied to `arity`
-arguments, from the first hint that says so, or `Nothing`. It follows at most `depth` `Into` hints,
+arguments, from the first hint that says so. It follows at most `depth` `Into` hints,
 one after the other.
 -}
-stampOf : Array (Maybe Facts) -> Int -> Int -> List Hint -> Maybe Mono.CallbackStamp
-stampOf facts depth arity hints =
+stampOf : Reads.SpecTable Row -> Int -> Int -> List Hint -> Reads.Read Mono.CallbackStamp
+stampOf rows depth arity hints =
     let
-        fromHint : Hint -> Maybe Mono.CallbackStamp
+        fromHint : Hint -> Reads.Read Mono.CallbackStamp
         fromHint hint =
             case hint of
                 Applied argCount stamp ->
                     if argCount == arity then
-                        Just stamp
+                        Reads.Known stamp
 
                     else
-                        Nothing
+                        Reads.Absent
 
                 Passed stamp ->
-                    Just stamp
+                    Reads.Known stamp
 
                 Into specId positions ->
                     if depth <= 0 then
-                        Nothing
+                        Reads.Absent
 
                     else
-                        factsAt specId facts
-                            |> Maybe.andThen
-                                (\f ->
-                                    firstJust
-                                        (\i -> List.head (List.drop i f.hints) |> Maybe.andThen (stampOf facts (depth - 1) arity))
-                                        positions
-                                )
+                        case Reads.ofSpec specId rows of
+                            Reads.Known row ->
+                                firstKnown (\i -> stampOf rows (depth - 1) arity (Maybe.withDefault [] (List.head (List.drop i row.hints)))) positions
+
+                            Reads.Absent ->
+                                Reads.Absent
+
+                            Reads.NotLoaded miss ->
+                                Reads.NotLoaded miss
     in
-    firstJust fromHint hints
+    firstKnown fromHint hints
 
 
-{-| Returns the first `Just` that `f` gives for one of the items, not calling it after that.
+{-| Returns the first `Known` that `f` gives for one of the items, not calling it after that. When something is not
+loaded for an item before that one, the answer is that, since the item could have been the first.
 -}
-firstJust : (a -> Maybe b) -> List a -> Maybe b
-firstJust f items =
+firstKnown : (a -> Reads.Read b) -> List a -> Reads.Read b
+firstKnown f items =
     case items of
         [] ->
-            Nothing
+            Reads.Absent
 
         item :: rest ->
             case f item of
-                Just x ->
-                    Just x
+                Reads.Known x ->
+                    Reads.Known x
 
-                Nothing ->
-                    firstJust f rest
+                Reads.Absent ->
+                    firstKnown f rest
+
+                Reads.NotLoaded miss ->
+                    case firstKnown f rest of
+                        Reads.Known _ ->
+                            Reads.NotLoaded miss
+
+                        Reads.Absent ->
+                            Reads.NotLoaded miss
+
+                        Reads.NotLoaded other ->
+                            Reads.NotLoaded (Reads.both miss other)

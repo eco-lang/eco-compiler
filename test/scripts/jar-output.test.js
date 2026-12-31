@@ -97,7 +97,7 @@ test("the profile file is the JSON the compiler embeds", () => {
   assert.deepStrictEqual(JSON.parse(m[1]), JSON.parse(fs.readFileSync(PROFILE, "utf8")));
 });
 
-test("without eco-jvmc the build fails with the JVM lowering report and keeps the MLIR", () => {
+test("without eco-jvmc the build fails with the JVM lowering report and leaves no MLIR", () => {
   const p = project("nojvmc");
   const r = make(p, ["src/AddTest.elm", "--output=app.jar"], NO_JVMC, isolatedGuida());
   assert.notStrictEqual(r.status, 0);
@@ -105,7 +105,16 @@ test("without eco-jvmc the build fails with the JVM lowering report and keeps th
   assert.match(all, /-- JVM LOWERING ERROR/);
   assert.match(all, /Eco\.NativeDriver\.lowerToJar: eco-jvmc not found \(set ECO_JVMC\)/);
   assert.ok(!fs.existsSync(path.join(p, "app.jar")));
-  assert.ok(fs.existsSync(path.join(stuffDir(p), "jvm/build/eco-app.jar.mlir")), "the temporary MLIR is kept");
+  const temporary = () => fs.readdirSync(path.join(stuffDir(p), "jvm/build"));
+  assert.deepStrictEqual(temporary(), [], "the temporary MLIR is removed");
+  // Those of builds that were killed: one of two days ago goes, one of now may be in use.
+  const old = path.join(stuffDir(p), "jvm/build/eco-app.jar-1.mlir");
+  const twoDaysAgo = Date.now() / 1000 - 2 * 24 * 60 * 60;
+  fs.writeFileSync(old, "");
+  fs.utimesSync(old, twoDaysAgo, twoDaysAgo);
+  fs.writeFileSync(path.join(stuffDir(p), "jvm/build/eco-app.jar-2.mlir"), "");
+  assert.notStrictEqual(make(p, ["src/AddTest.elm", "--output=app.jar"], NO_JVMC, isolatedGuida()).status, 0);
+  assert.deepStrictEqual(temporary(), ["eco-app.jar-2.mlir"]);
 });
 
 test("a profile key set the other way in eco-config.json is a warning, not an error", () => {

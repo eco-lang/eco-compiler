@@ -39,6 +39,7 @@ import time
 os.environ["ECO_INCREMENTAL"] = "1"
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+# A build that ends early sweeps nothing, so the builds here have that off (`endEarly`); check-end-early.py is about it.
 CACHES = {"unitCache": "on", "specState": "on"}
 NO_CACHES = {"unitCache": "off", "specState": "off"}
 HOUR = 3600
@@ -87,7 +88,7 @@ class Project:
         tag = f"{self.name}-{self.n:02d}-{edit}-{config}"
         cfg = os.path.join(self.gate.out, tag + ".json")
         names = {**CACHES, **(self.limits if limits is None else limits)} if caches else NO_CACHES
-        write(cfg, json.dumps({**CONFIGS[config], "names": names}).encode())
+        write(cfg, json.dumps({**CONFIGS[config], "names": names, "endEarly": False}).encode())
         out = os.path.join(self.gate.out, tag + ".mlir")
         main = self.gate.edits.get(edit, {}).get("main", "Main.elm")
         flags = ["--optimize", "--debug"] if self.gate.mode == "optimized" else []
@@ -342,7 +343,9 @@ class Gate:
         only = {f for f in other - here("body", "union", "signature") if p.is_unit(f)}
         self.check("limit order: the test has files of each kind", bool(unnamed and older and only), f"{len(unnamed)} {len(older)} {len(only)}")
         self.check("limit order: the second entry point's files are the oldest", max((p.time(f) for f in only), default=0) < min((p.time(f) for f in older), default=0))
-        max_kb = (p.size() - size(unnamed) - size(older) // 2) // 1024
+        # A quarter of the older stamp has to go. Its files have one time, that of its manifest, so they go in the order of their names, which are
+        # hashes, and one of them (the definitions file) is half of the stamp's bytes: with a half to go, all went whenever that file came last.
+        max_kb = (p.size() - size(unnamed) - size(older) // 4) // 1024
         # `union` was used before, but not last, so the manifest changes and the sweep runs.
         sweep = self.build("limit order", p, "union", limits={**lim, "cacheMaxKB": max_kb})["SWEEP"]
         have = p.files()

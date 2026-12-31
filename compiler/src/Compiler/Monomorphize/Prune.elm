@@ -1,4 +1,7 @@
-module Compiler.Monomorphize.Prune exposing (pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges)
+module Compiler.Monomorphize.Prune exposing
+    ( pruneUnreachableSpecs, pruneAfterInline, pruneBeside, restrictToSccEdges
+    , liveSpecs, addCustomTypes, Kept, pruneTo
+    )
 
 {-| Some specializations in a monomorphized graph are reached by no code: ones that
 monomorphization made without a use for them in the end, and ones whose uses inlining
@@ -23,11 +26,20 @@ been rewritten. It collects the edges again from the current bodies, does no clo
 and leaves the graph's `callEdges` holding only the edges inside a strongly
 connected component (`restrictToSccEdges`).
 
-@docs pruneUnreachableSpecs, pruneAfterInline, restrictToSccEdges
+@docs pruneUnreachableSpecs, pruneAfterInline, pruneBeside, restrictToSccEdges
+
+
+# In steps
+
+The solver engine knows of many specs what they contribute without their part, and makes
+`pruneUnreachableSpecs` of these.
+
+@docs liveSpecs, addCustomTypes, Kept, pruneTo
 
 -}
 
 import Array exposing (Array)
+import Compiler.Core.TypeIds as TypeIds
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
@@ -108,15 +120,16 @@ markReachable callEdges stack visited =
 
 {-| What a prune does to the entries it keeps: `node` and `tipe` transform a
 kept node and a kept `reverseMapping` type, `hasResidual` says whether a type
-needs `tipe` at all, and `ctorShapes` produces the new constructor-shape map
-from the old one and the set of kept specs. `pruneUnreachableSpecs` closes residual number
+needs `tipe` at all, `mayHaveVariables` whether a spec needs either, and `ctorShapes`
+produces the new constructor-shape map from the old one. `pruneTo` closes residual number
 variables through it; `pruneAfterInline` passes functions that change nothing.
 -}
 type alias Closer =
     { node : Mono.MonoNode -> Mono.MonoNode
     , tipe : Mono.MonoType -> Mono.MonoType
     , hasResidual : Mono.MonoType -> Bool
-    , ctorShapes : Mono.LayoutMap (List Mono.CtorShape) -> BitSet -> Mono.LayoutMap (List Mono.CtorShape)
+    , mayHaveVariables : Mono.SpecId -> Bool
+    , ctorShapes : Mono.LayoutMap (List Mono.CtorShape) -> Mono.LayoutMap (List Mono.CtorShape)
     }
 
 
@@ -158,7 +171,47 @@ pruneAfterInline alsoNeeds ((Mono.MonoGraph record) as graph) =
             { node = identity
             , tipe = identity
             , hasResidual = always False
-            , ctorShapes = \shapes _ -> shapes
+            , mayHaveVariables = always False
+            , ctorShapes = identity
+            }
+            graph
+    of
+        Mono.MonoGraph pruned ->
+            Mono.MonoGraph { pruned | callEdges = restrictToSccEdges pruned.callEdges }
+
+
+{-| Does what `pruneAfterInline` does for a graph that has the nodes of a part of the program. The references of the build's own specializations (`isOwn`)
+are collected from their bodies. `others` has those of all other specializations of the whole program, by SpecId, and `Nothing` for one that the program has not.
+
+What `others` gives may be the references of the final program, with those that a later pass makes. Such a reference only leads to a specialization that the
+final program has, so the same specializations are live.
+
+-}
+pruneBeside : (Mono.SpecId -> Bool) -> Array (Maybe (List Mono.SpecId)) -> (Mono.SpecId -> List Mono.SpecId) -> Mono.MonoGraph -> Mono.MonoGraph
+pruneBeside isOwn others alsoNeeds ((Mono.MonoGraph record) as graph) =
+    let
+        own : Array (Maybe (List Mono.SpecId))
+        own =
+            Traverse.collectSpecEdges record.nodes
+
+        edges : Array (Maybe (List Mono.SpecId))
+        edges =
+            Array.initialize record.registry.nextId
+                (\specId ->
+                    if isOwn specId then
+                        Array.get specId own |> Maybe.andThen identity |> Maybe.map (\es -> alsoNeeds specId ++ es)
+
+                    else
+                        Array.get specId others |> Maybe.andThen identity
+                )
+    in
+    case
+        pruneUnreachableWith edges
+            { node = identity
+            , tipe = identity
+            , hasResidual = always False
+            , mayHaveVariables = always False
+            , ctorShapes = identity
             }
             graph
     of
@@ -255,22 +308,103 @@ restrictToSccEdges edges =
 
 
 {-| Returns the graph with every spec unreachable from the roots over its
-`callEdges` removed, and the kept entries closed.
+`callEdges` removed, and the kept entries closed (`pruneTo`). `parts` holds the part of
+each node of the graph, from which the custom types are taken.
+-}
+pruneUnreachableSpecs : State.MVarEnv -> TypeEnv.GlobalTypeEnv -> Array (Maybe Contribution.Part) -> Mono.MonoGraph -> Mono.MonoGraph
+pruneUnreachableSpecs mvarEnv globalTypeEnv parts graph =
+    let
+        live : BitSet
+        live =
+            liveSpecs graph
+
+        addPart : Maybe Contribution.Part -> ( Int, Analysis.CustomTypes ) -> ( Int, Analysis.CustomTypes )
+        addPart entry ( specId, acc ) =
+            ( specId + 1
+            , case entry of
+                Just part ->
+                    if BitSet.member specId live then
+                        addCustomTypes mvarEnv part acc
+
+                    else
+                        acc
+
+                Nothing ->
+                    acc
+            )
+    in
+    pruneTo mvarEnv
+        globalTypeEnv
+        { live = live
+        , mayHaveVariables = always True
+        , customTypes = Tuple.second (Array.foldl addPart ( 0, Analysis.noCustomTypes ) parts)
+        }
+        graph
+
+
+{-| Returns the specs that the roots reach over the graph's `callEdges`, the roots
+included.
+-}
+liveSpecs : Mono.MonoGraph -> BitSet
+liveSpecs ((Mono.MonoGraph record) as graph) =
+    reachableFromMain record.callEdges graph
+
+
+{-| Adds the custom types that a spec's part names. Its `customs` are closed first, as
+its node is, and its `printed` types are not, so the layout keys and field types agree
+with the types in the closed node.
+-}
+addCustomTypes : State.MVarEnv -> Contribution.Part -> Analysis.CustomTypes -> Analysis.CustomTypes
+addCustomTypes mvarEnv part acc =
+    let
+        isNum : TypeIds.MVarId -> Bool
+        isNum mvarId =
+            State.isNumberVar mvarId mvarEnv
+
+        addClosed : Mono.MonoType -> Analysis.CustomTypes -> Analysis.CustomTypes
+        addClosed t acc1 =
+            Analysis.collectCustomTypesFromMonoType
+                (if Mono.typeHasResidualNumber isNum t then
+                    Mono.resolveNumberType isNum t
+
+                 else
+                    t
+                )
+                acc1
+    in
+    List.foldl Analysis.collectCustomTypesFromMonoType
+        (List.foldl addClosed acc part.customs)
+        part.printed
+
+
+{-| What a prune is told of the graph's specs.
+
+`live` are the specs to keep (`liveSpecs`), and `customTypes` what `addCustomTypes`
+gives for them. `mayHaveVariables` is false only for a spec with no type variable in its
+node and its type, so that neither needs to be looked at.
+
+-}
+type alias Kept =
+    { live : BitSet
+    , mayHaveVariables : Mono.SpecId -> Bool
+    , customTypes : Analysis.CustomTypes
+    }
+
+
+{-| Returns the graph with only the live specs, closed.
 
 Closing replaces every `MVar _ CNumber`, and every variable `mvarEnv` marks as
 a number, with `MInt`. It covers each kept `reverseMapping` type and the types in each
 kept node that `Compiler.IR.Mono.Traverse.mapNodeTypes` maps, which leaves out a call's
-`printType` and `callbackStamp`. `ctorShapes` is computed from the custom types in the
-`parts` of the kept specs and in the port and flags types. A part's `customs` are closed
-first, as the nodes are, and its `printed` types are not, so the layout keys and field
-types agree with the types in the closed nodes.
+`printType` and `callbackStamp`. `ctorShapes` is computed from the custom types of the
+live specs and of the port and flags types.
 
-`parts` holds the part of each node of the graph. No node is read, only rewritten: a spec
-whose node is missing keeps its place, and its part counts.
+No node decides anything here, it is only rewritten: a spec whose node is missing keeps
+its place.
 
 -}
-pruneUnreachableSpecs : State.MVarEnv -> TypeEnv.GlobalTypeEnv -> Array (Maybe Contribution.Part) -> Mono.MonoGraph -> Mono.MonoGraph
-pruneUnreachableSpecs mvarEnv globalTypeEnv parts ((Mono.MonoGraph record) as graph) =
+pruneTo : State.MVarEnv -> TypeEnv.GlobalTypeEnv -> Kept -> Mono.MonoGraph -> Mono.MonoGraph
+pruneTo mvarEnv globalTypeEnv kept ((Mono.MonoGraph record) as graph) =
     let
         isNum mvarId =
             State.isNumberVar mvarId mvarEnv
@@ -294,46 +428,18 @@ pruneUnreachableSpecs mvarEnv globalTypeEnv parts ((Mono.MonoGraph record) as gr
             else
                 node
 
-        addClosed : Mono.MonoType -> Analysis.CustomTypes -> Analysis.CustomTypes
-        addClosed t acc =
-            Analysis.collectCustomTypesFromMonoType
-                (if hasResidualType t then
-                    closeType t
-
-                 else
-                    t
-                )
-                acc
-
-        addPart : BitSet -> Maybe Contribution.Part -> ( Int, Analysis.CustomTypes ) -> ( Int, Analysis.CustomTypes )
-        addPart live entry ( specId, acc ) =
-            ( specId + 1
-            , case entry of
-                Just part ->
-                    if BitSet.member specId live then
-                        List.foldl Analysis.collectCustomTypesFromMonoType
-                            (List.foldl addClosed acc part.customs)
-                            part.printed
-
-                    else
-                        acc
-
-                Nothing ->
-                    acc
-            )
-
         -- Port payloads and host flags have no type variables, so they need no closing.
-        customTypes : BitSet -> Analysis.CustomTypes
-        customTypes live =
-            List.foldl Analysis.collectCustomTypesFromMonoType
-                (Tuple.second (Array.foldl (addPart live) ( 0, Analysis.noCustomTypes ) parts))
-                (runtimeRootTypes record)
+        customTypes : Analysis.CustomTypes
+        customTypes =
+            List.foldl Analysis.collectCustomTypesFromMonoType kept.customTypes (runtimeRootTypes record)
     in
-    pruneUnreachableWith record.callEdges
+    rebuild kept.live
+        record.callEdges
         { node = closeNode
         , tipe = closeType
         , hasResidual = hasResidualType
-        , ctorShapes = \_ live -> Analysis.computeCtorShapes globalTypeEnv (customTypes live)
+        , mayHaveVariables = kept.mayHaveVariables
+        , ctorShapes = \_ -> Analysis.computeCtorShapes globalTypeEnv customTypes
         }
         graph
 
@@ -363,11 +469,14 @@ rebuild live edges closer (Mono.MonoGraph record) =
         nodes1 =
             Array.indexedMap
                 (\specId entry ->
-                    if BitSet.member specId live then
+                    if not (BitSet.member specId live) then
+                        Nothing
+
+                    else if closer.mayHaveVariables specId then
                         Maybe.map closeNode entry
 
                     else
-                        Nothing
+                        entry
                 )
                 record.nodes
 
@@ -390,7 +499,10 @@ rebuild live edges closer (Mono.MonoGraph record) =
         reverseMapping1 =
             Array.indexedMap
                 (\i entry ->
-                    if BitSet.member i live then
+                    if not (BitSet.member i live) then
+                        Nothing
+
+                    else if closer.mayHaveVariables i then
                         Maybe.map
                             (\pair ->
                                 let
@@ -406,7 +518,7 @@ rebuild live edges closer (Mono.MonoGraph record) =
                             entry
 
                     else
-                        Nothing
+                        entry
                 )
                 oldReg.reverseMapping
 
@@ -423,7 +535,7 @@ rebuild live edges closer (Mono.MonoGraph record) =
 
         ctorShapes1 : Mono.LayoutMap (List Mono.CtorShape)
         ctorShapes1 =
-            closer.ctorShapes record.ctorShapes live
+            closer.ctorShapes record.ctorShapes
     in
     Mono.MonoGraph
         { nodes = nodes1
@@ -447,5 +559,6 @@ rebuild live edges closer (Mono.MonoGraph record) =
         , listCallbacks = record.listCallbacks
         , memberHomes = record.memberHomes
         , lambdaFacts = record.lambdaFacts
+        , loaded = record.loaded
         , repr = record.repr
         }

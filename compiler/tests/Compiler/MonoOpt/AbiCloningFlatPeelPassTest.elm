@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.AbiCloningFlatPeelPassTest exposing (suite)
 
-{-| Tests that `AbiCloning.abiCloningPass` stamps a call passing several
+{-| Tests that `AbiCloningRun.abiCloningPass` stamps a call passing several
 arguments at once through a curried callee type with a closure instance that
 takes exactly those arguments in one stage, and not with one that takes more.
 Without them, a change to the pass could stop it stamping such calls, leaving
@@ -59,7 +59,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -242,7 +244,7 @@ exactSite =
         Mono.defaultCallInfo
 
 
-{-| Runs `AbiCloning.abiCloningPass`, with its census and report switches on, over a graph
+{-| Runs `AbiCloningRun.abiCloningPass`, with its census and report switches on, over a graph
 whose one node is a `MonoDefine` of a list holding `exprs`, and returns the
 pass's counters. The graph's registry and lambda-set tables are empty, so no
 member is blocked through `lssBlockedMembers`.
@@ -250,7 +252,8 @@ member is blocked through `lssBlockedMembers`.
 statsOf : List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsOf exprs =
     Tuple.second
-        (AbiCloning.abiCloningPass False True True
+        (AbiCloningRun.abiCloningPass Nothing
+            { reverseWalk = False, census = True, report = True, stableKinds = False }
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList
@@ -286,6 +289,7 @@ statsOf exprs =
                 , listCallbacks = Dict.empty
                 , memberHomes = Dict.singleton member 0
                 , lambdaFacts = Mono.noLambdaFacts
+                , loaded = Loaded.everything
                 , repr = Mono.emptyReprInfo
                 }
             )

@@ -48,6 +48,7 @@ The count reads the graph and changes nothing.
 import Array
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.MonoOpt.MemberArity as MemberArity
 import Dict exposing (Dict)
@@ -93,7 +94,7 @@ calleeTag params callee =
 docstring lists. A key that no call produced is absent rather than zero.
 
 `arities` holds the arity of each lambda-set member, as
-`Compiler.MonoOpt.MemberArity.memberArities` finds it.
+`Compiler.MonoOpt.MemberArityRun.memberArities` finds it.
 
 Only nodes with a body are walked: definitions, tail functions and ports. The
 parameter names used for the `param` tag are collected once per node, from its
@@ -102,7 +103,7 @@ tail-recursive definition inside it, so they are not scoped to the function
 that contains the call.
 
 -}
-census : Dict Int MemberArity.MemberArity -> Mono.MonoGraph -> Dict String Int
+census : Reads.MemberTable MemberArity.MemberArity -> Mono.MonoGraph -> Dict String Int
 census arities (Mono.MonoGraph mono) =
     let
         paramNames acc e =
@@ -175,32 +176,32 @@ census arities (Mono.MonoGraph mono) =
 `argCount` arguments is counted under for the lambda set on the callee's type,
 as the module docstring describes.
 -}
-lssKeys : Dict Int MemberArity.MemberArity -> String -> Mono.MonoExpr -> Int -> List String
+lssKeys : Reads.MemberTable MemberArity.MemberArity -> String -> Mono.MonoExpr -> Int -> List String
 lssKeys arities tag callee argCount =
     let
         keyed cls =
             [ cls ++ ":" ++ tag ]
     in
-    case MemberArity.classify arities (Mono.typeOf callee) of
-        MemberArity.SetTop label ->
+    case Reads.wholeAnswer (MemberArity.classify arities (Mono.typeOf callee)) of
+        Just (MemberArity.SetTop label) ->
             ("lssTopWhy+" ++ label) :: keyed "lssTop"
 
-        MemberArity.SetVar ->
+        Just MemberArity.SetVar ->
             keyed "lssVar"
 
-        MemberArity.SetPartial ->
+        Just MemberArity.SetPartial ->
             keyed "lssPartial"
 
-        MemberArity.SetUnresolved why ->
+        Just (MemberArity.SetUnresolved why) ->
             ("lssUnresolvedWhy+" ++ why) :: keyed "lssUnresolved"
 
-        MemberArity.SetEmpty ->
+        Just MemberArity.SetEmpty ->
             keyed "lssEmpty"
 
-        MemberArity.SetDisagree ->
+        Just MemberArity.SetDisagree ->
             keyed "lssDisagree"
 
-        MemberArity.SetAgree arity ->
+        Just (MemberArity.SetAgree arity) ->
             if argCount == arity then
                 keyed "lssExact"
 
@@ -209,6 +210,9 @@ lssKeys arities tag callee argCount =
 
             else
                 keyed "lssUnder"
+
+        Nothing ->
+            []
 
 
 {-| Renders the counts as `key=count` pairs in key order, separated by single

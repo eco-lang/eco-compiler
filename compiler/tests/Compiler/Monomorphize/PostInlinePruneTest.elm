@@ -26,7 +26,7 @@ shows here as dangling.
 Each graph test builds a module with `Compiler.AST.SourceBuilder` and runs it
 through `withGraphs`: `TestPipeline.runToMono`, the production pipeline, which
 adds a `main` that uses `testValue`, then
-`MonoInlineSimplify.optimize` with the default inline configuration, then the
+`InlineRun.optimize` with the default inline configuration, then the
 prune. The three modules are:
 
   - `inlineAwayModule`, where `testValue` makes the only call to a small
@@ -46,7 +46,7 @@ What the tests establish:
     vertices have an edge entry, and that it keeps exactly the edges whose
     two ends reach each other, in their order, dropping every edge between
     components. The cyclic sets are the use the edges are kept for:
-    `MonoInlineSimplify.copyableBodies` decides from them whether a spec is
+    `InlineRun.copyableBodies` decides from them whether a spec is
     recursive, over the nodes the graph holds when it runs.
   - T1, on `inlineAwayModule`: the prune does not increase the number of live
     specs, it does reduce it, and it leaves no dangling reference.
@@ -89,7 +89,7 @@ import Compiler.AST.SourceBuilder
 import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.Monomorphize.Prune as Prune
 import Data.BitSet as BitSet
 import Data.Graph as Graph
@@ -237,7 +237,7 @@ suite =
                         Ok artifacts ->
                             let
                                 inlined =
-                                    Tuple.first (MonoInlineSimplify.optimize pruneConfig artifacts.monoGraph)
+                                    Tuple.first (InlineRun.optimize Nothing pruneConfig artifacts.monoGraph)
                             in
                             Expect.equal (liveCount artifacts.monoGraph) (liveCount inlined)
             ]
@@ -379,7 +379,7 @@ withGraphs srcModule check =
         Ok artifacts ->
             let
                 inlined =
-                    Tuple.first (MonoInlineSimplify.optimize pruneConfig artifacts.monoGraph)
+                    Tuple.first (InlineRun.optimize Nothing pruneConfig artifacts.monoGraph)
             in
             check inlined (Prune.pruneAfterInline (always []) inlined)
 

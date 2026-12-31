@@ -1,6 +1,7 @@
 module Builder.Eco.Config exposing
     ( load, loadForJar, Source
     , Setting, CliFlag, subset, diagnostics, retired
+    , unknownWords
     )
 
 {-| The compiler's tuning settings can be set per project, in a file, per run, in
@@ -29,6 +30,7 @@ off for `0`, `false`, `no` or `off`.
 
 @docs load, loadForJar, Source
 @docs Setting, CliFlag, subset, diagnostics, retired
+@docs unknownWords
 
 -}
 
@@ -131,6 +133,54 @@ loadWithFile modeDefaults source root =
             )
 
 
+{-| The settings of a configuration file that take one of a few words and that decide what a build keeps for the next one and what it checks of it:
+the dotted key, the words in a sentence, and whether a value is one of them. A value that is none of them fails the build (`Exit.MakeBadConfigValue`):
+with the default in its place, a build that was asked to check something would check nothing and say nothing.
+-}
+wordSettings : List ( String, String, String -> Bool )
+wordSettings =
+    [ ( "names.facts", "off, on, predict, verify, partial or skip", \value -> Config.factsUseFromString value /= Nothing )
+    , ( "names.unitCache", "off, on or verify", \value -> Config.unitCacheFromString value /= Nothing )
+    , ( "names.specState", "off, on or verify", \value -> Config.unitCacheFromString value /= Nothing )
+    ]
+
+
+{-| Returns each setting that takes one of a few words and that the configuration file with these contents sets to none of them: the dotted key, the
+value in the file, and the words that the setting takes. `load` fails the build for the first of them (`Exit.MakeBadConfigValue`).
+-}
+unknownWords : String -> List ( String, String, String )
+unknownWords contents =
+    List.filterMap (unknownWord contents) wordSettings
+
+
+{-| Returns the key, the value and the words of a setting of `wordSettings` that the configuration file with these contents sets to none of its words.
+-}
+unknownWord : String -> ( String, String, String -> Bool ) -> Maybe ( String, String, String )
+unknownWord contents ( key, expects, known ) =
+    case D.fromByteString (wordProbe (String.split "." key)) contents of
+        Ok (Just value) ->
+            if known value then
+                Nothing
+
+            else
+                Just ( key, value, expects )
+
+        _ ->
+            Nothing
+
+
+{-| Produces a decoder for the string at the path of object keys `names`, which gives `Nothing` when a key on the way is missing.
+-}
+wordProbe : List String -> D.Decoder Never (Maybe String)
+wordProbe names =
+    case names of
+        [] ->
+            D.map Just D.string
+
+        name :: rest ->
+            D.optionalField name (wordProbe rest) Nothing
+
+
 {-| Produces a decoder for the Bool at the dotted `key` of a configuration file,
 which gives `Nothing` when the file does not set it.
 -}
@@ -192,8 +242,13 @@ loadBase modeDefaults maybeExplicit root =
                             (\contents ->
                                 case D.fromByteString (Config.decoderWith modeDefaults) contents of
                                     Ok cfg ->
-                                        finishWithWarnings cfg
-                                            |> Task.map (\clamped -> ( clamped, Just ( path, contents ) ))
+                                        case unknownWords contents of
+                                            ( key, value, expects ) :: _ ->
+                                                Task.throw (Exit.MakeBadConfigValue path key value expects)
+
+                                            [] ->
+                                                finishWithWarnings cfg
+                                                    |> Task.map (\clamped -> ( clamped, Just ( path, contents ) ))
 
                                     Err err ->
                                         Task.throw (Exit.MakeBadConfig path err)

@@ -23,7 +23,10 @@ A type is rejected when it holds:
     eco/system's `JsArray` is one, and the nodes of a `Kv` hold it. elm/core's
     `Elm.JsArray` is one too, but this rule does not look into the constructors
     of an `Array`, only at its element type;
-  - a custom type with no constructors in `ctorShapes`.
+  - a custom type with no constructors in `ctorShapes`;
+  - a custom type that is not in `ctorShapes`, since it is an instantiation of a nested
+    type (`Compiler.Monomorphize.NestedTypes`) that the program does not name. A value
+    that comes in could go on to any depth.
 
 A type argument that no field uses is a _phantom_, such as the `Regex` of
 `Id Regex` for `type Id a = Id Int`. The last two rules look into a custom type
@@ -129,7 +132,7 @@ rejection shapes t =
 
 
 {-| Looks through the types in `stack` for an opaque type or a custom type with no
-constructors in `shapes`. Returns text that names the first one found, or
+constructors in `shapes` or no entry there. Returns text that names the first one found, or
 `Nothing`.
 
 A custom type is searched through its constructors' fields and not its
@@ -166,11 +169,14 @@ findUnbuildable shapes stack seen =
                         findUnbuildable shapes rest seen
 
                     else
-                        case Mono.layoutMapGet t shapes |> Maybe.withDefault [] of
-                            [] ->
+                        case Mono.layoutMapGet t shapes of
+                            Nothing ->
+                                Just ("it contains " ++ DynamicTypes.typeName t ++ ", and so on: a type that holds itself at larger and larger types, which I cannot describe to the runtime")
+
+                            Just [] ->
                                 Just ("it contains " ++ DynamicTypes.typeName t ++ ", a type with no constructors")
 
-                            ctors ->
+                            Just ctors ->
                                 -- Not the arguments: a phantom one is in no value.
                                 findUnbuildable shapes
                                     (List.concatMap .fieldTypes ctors ++ rest)

@@ -1,9 +1,9 @@
 module Compiler.Monomorphize.Solver.LssInfer exposing
     ( signatureFor, signatureForRef, instantiateWithSignature
     , signatureOf, globalsOfNode, unitOf, inferAgain
-    , sealProduced, topProduced, publishValue, connectRefSignature, joinArrowSets
     , injectLambdaMemberQualified, injectLambdaMemberQualifiedId, injectSpineMemberId
     , injectPapSuccessors, injectPapSuccessorsFrom, papMemberKey
+    , sealProduced, topProduced, publishValue, connectRefSignature, joinArrowSets
     , noteApplied, declaredArityOf, declaredArityOfRef, kernelAliasOf
     , kernelAliasArities, kernelDeclaredArity
     , canTypeArrowDepth, canTypeMentionsArrow
@@ -1146,7 +1146,11 @@ that meets an empty fact writes no member there, and other values it joins there
 would read as the whole set.
 
 A fact stays empty when its slot is unified with that of an arrow the member
-does not produce, or with one of those first `arity` arrows. `root` and `slots`
+does not produce, or with one of those first `arity` arrows, unless a function that
+the walk knows nothing about flows into the slot (`awaitsUnwritten`). In
+`h : (Int -> Int) -> Int -> Int`, `h g = (\p q -> p) 2`, the parameter and the result can
+share a slot, because of how the module uses `h`, and an empty fact would tell a
+caller that the result is the argument. `root` and `slots`
 are the member's type `sigType` as loaded and its arrow slots, in ordinal order,
 in the store the signature was read from.
 
@@ -1177,7 +1181,8 @@ sealSignature arity sigType root slots s sig =
                 && List.isEmpty fact.sources
                 && (case Array.get i slots of
                         Just slot ->
-                            CoreDict.member (reprKey slot) produced && not (CoreDict.member (reprKey slot) other)
+                            CoreDict.member (reprKey slot) produced
+                                && (not (CoreDict.member (reprKey slot) other) || awaitsUnwritten slot s)
 
                         Nothing ->
                             False
@@ -1200,6 +1205,19 @@ sealSignature arity sigType root slots s sig =
 
     else
         { sig | arrows = arrows, trivial = sig.trivial && not (List.any .top (Array.toList arrows)) }
+
+
+{-| Tells whether a set slot has deferred edges. When the fact read from such a slot is empty
+(`sigResolveEdges`), an edge comes from a slot that no one wrote.
+-}
+awaitsUnwritten : Vars.Variable -> Engine.S -> Bool
+awaitsUnwritten slot s =
+    case (Tuple.second (UF.get slot s.store)).content of
+        Vars.Structure (Vars.LambdaSet1 (Vars.LsFrom _ _)) ->
+            True
+
+        _ ->
+            False
 
 
 {-| Loads each member's signature type through the shared memo, returning, in
@@ -2272,8 +2290,8 @@ The result is `WpOpaque`, except that it is `WpNone` when the callee is inert
 
 A member of the unit being inferred is loaded through the shared memo, so the
 call unifies with that member's own signature slots. When that unification
-makes the member's type infinite, as a polymorphically recursive call can
-(the member called at `List a` from inside its own unit), it is dropped and
+makes the member's type infinite, or would have no end because of that, as with a
+polymorphically recursive call (the member called at `List a` from inside its own unit), it is dropped and
 the call is poisoned instead (`poisonCallBoundary`, with the member's own
 arrows ⊤ too). Any other global that is not inert is loaded as a fresh
 instantiation with its signature applied.
@@ -2289,8 +2307,14 @@ applyCalleeAt g funcFallbackType args meta s0 =
         case Store.loadTypeS srcType s0 of
             ( funcVar, s1 ) ->
                 case unifyCallShape funcVar args meta s1 of
-                    ( callVar, s2 ) ->
-                        case Engine.liftIO (Occurs.occurs funcVar) s2 of
+                    ( callVar, endless, s2 ) ->
+                        case
+                            if endless then
+                                ( True, s2 )
+
+                            else
+                                Engine.liftIO (Occurs.occurs funcVar) s2
+                        of
                             ( False, s3 ) ->
                                 injectPapMemberInfer g (List.length args) callVar s3
 
@@ -2308,7 +2332,7 @@ applyCalleeAt g funcFallbackType args meta s0 =
                     case instantiateWithSig g sig srcType (Engine.bumpArgFlowCensus "callee|instantiated" s1) of
                         ( funcVar, s2 ) ->
                             case unifyCallShape funcVar args meta s2 of
-                                ( callVar, s3 ) ->
+                                ( callVar, _, s3 ) ->
                                     injectPapMemberInfer g (List.length args) callVar s3
 
 
@@ -2354,23 +2378,23 @@ injectPapMemberInfer g argCount callVar s0 =
 
 {-| Unifies the parameters of the callee type `funcVar` with the arguments'
 types, and the rest of the callee type with the call's own type, returning the
-call's loaded type. The unifications are best effort, so a mismatch is
-discarded.
+call's loaded type and whether one of the unifications would have had no end. The
+unifications are best effort, so a mismatch is discarded, and so is one without end.
 
 The callee type is unified whole, so where it shares type variables or set slots
 with other uses, those uses' types change too. `applyCalleeAt` relies on this for
 a member of the unit being inferred, which it loads through the shared memos.
 
 -}
-unifyCallShape : Vars.Variable -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Engine.S )
+unifyCallShape : Vars.Variable -> List (TOpt.Expr TypeIds.MVarId) -> TOpt.Meta TypeIds.MVarId -> Engine.S -> ( Vars.Variable, Bool, Engine.S )
 unifyCallShape funcVar args meta s0 =
-    case unifyParamsBestEffort funcVar args s0 of
-        ( restVar, s1 ) ->
+    case unifyParamsBestEffort funcVar args False s0 of
+        ( restVar, endlessArg, s1 ) ->
             case Store.loadTypeS meta.tipe s1 of
                 ( callVar, s2 ) ->
-                    case Store.unifyBestEffortStoreS restVar callVar s2 of
-                        s3 ->
-                            ( callVar, s3 )
+                    case Store.unifyBestEffortEndlessS restVar callVar s2 of
+                        ( endlessRest, s3 ) ->
+                            ( callVar, endlessArg || endlessRest, s3 )
 
 
 {-| Counts an application of the arrow whose content is `content`, when
@@ -2416,18 +2440,19 @@ noteApplied content s =
 
 {-| Unifies each argument's type with the parameter of the next arrow of
 `funcVar`, best effort, and returns what is left of the callee type after the
-last argument, or where it stops being an arrow.
+last argument, or where it stops being an arrow. It also returns `True` when
+`endless` is, or when one of the unifications would have had no end.
 
 Each argument's type is loaded again from the argument expression's type, not
 taken from the argument's walk, so members that walk wrote need not reach the
 parameter; a signature can then be empty at a position an argument did feed.
 
 -}
-unifyParamsBestEffort : Vars.Variable -> List (TOpt.Expr TypeIds.MVarId) -> Engine.S -> ( Vars.Variable, Engine.S )
-unifyParamsBestEffort funcVar args s0 =
+unifyParamsBestEffort : Vars.Variable -> List (TOpt.Expr TypeIds.MVarId) -> Bool -> Engine.S -> ( Vars.Variable, Bool, Engine.S )
+unifyParamsBestEffort funcVar args endless s0 =
     case args of
         [] ->
-            ( funcVar, s0 )
+            ( funcVar, endless, s0 )
 
         arg :: rest ->
             let
@@ -2441,12 +2466,12 @@ unifyParamsBestEffort funcVar args s0 =
                 Just ( pParam, pRest ) ->
                     case Store.loadTypeS (TOpt.typeOf arg) (noteApplied desc.content s1) of
                         ( argVar, s2 ) ->
-                            case Store.unifyBestEffortStoreS pParam argVar s2 of
-                                s3 ->
-                                    unifyParamsBestEffort pRest rest s3
+                            case Store.unifyBestEffortEndlessS pParam argVar s2 of
+                                ( endlessHere, s3 ) ->
+                                    unifyParamsBestEffort pRest rest (endless || endlessHere) s3
 
                 Nothing ->
-                    ( funcVar, s1 )
+                    ( funcVar, endless, s1 )
 
 
 {-| Applies a let-bound or parameter name to `args`: each argument's value flows
@@ -2573,7 +2598,7 @@ kernelCallBoundary prefix home name funcMeta args meta s0 =
                         case Store.loadTypeIsolated funcMeta.tipe s0 of
                             ( funcVar, s1 ) ->
                                 case unifyCallShape funcVar args meta s1 of
-                                    ( callVar, s2 ) ->
+                                    ( callVar, _, s2 ) ->
                                         ( WpOpaque callVar, Engine.bumpKernelLicensed s2 )
 
         Just (KernelSetFacts.Positional plan) ->

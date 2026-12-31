@@ -1,4 +1,4 @@
-module Compiler.Type.Occurs exposing (occurs)
+module Compiler.Type.Occurs exposing (occurs, isInfinite)
 
 {-| An infinite type is one that contains itself, such as a variable `a` that
 has been solved to `List a`. Such a type cannot be written down. This module
@@ -11,19 +11,20 @@ and reports whether it ever reaches a variable a second time along the same
 path.
 
 The check is a separate walk over the store; nothing in this module runs it
-automatically.
+automatically. It takes time in proportion to the size of the type in the store,
+where a part that several others share counts once.
 
 
 # Occurs Check
 
-@docs occurs
+@docs occurs, isInfinite
 
 -}
 
 import Compiler.IR.Typed.TypeVars as Vars
 import Compiler.Type.State.IO as IO exposing (IO)
 import Compiler.Type.UnionFind as UF
-import Dict
+import Dict exposing (Dict)
 import Maybe.Extra as Maybe
 
 
@@ -34,81 +35,167 @@ import Maybe.Extra as Maybe
 {-| Returns `True` when the type reachable from `var` contains a cycle, that is,
 when some variable is reached again while following references from `var`.
 
-The variables remembered are those on the current path only, so substructure
-shared between two branches is walked once for each branch and is not a cycle.
-For an alias, only the alias's arguments are followed, not the type it stands
-for. A lambda set is not followed into: its members are not type structure, so
-no infinite type can arise through them.
+Substructure shared between two branches is not a cycle. For an alias, only the
+alias's arguments are followed, not the type it stands for. A lambda set is not
+followed into: its members are not type structure, so no infinite type can arise
+through them.
 
 -}
 occurs : Vars.Variable -> IO Bool
-occurs var =
-    occursHelp [] var False
+occurs var s =
+    let
+        left : Int
+        left =
+            occursHelp s [] var plainSteps
+    in
+    ( s, left == cycleFound || (left == stepsUsedUp && isInfinite var s) )
 
 
-{-| Returns `True` when a variable on the path `seen` is reached again from
-`var`, and otherwise `foundCycle`.
+{-| The number of variables that `occurs` visits in the plain way, which is the
+fastest one for small types. A variable that is shared is then visited once for
+each path to it, and there can be endlessly many paths for a large type.
 -}
-occursHelp : List Vars.Variable -> Vars.Variable -> Bool -> IO Bool
-occursHelp seen var foundCycle =
-    if List.member var seen then
-        IO.pure True
+plainSteps : Int
+plainSteps =
+    1000
+
+
+{-| What `occursHelp` returns when it has met a cycle.
+-}
+cycleFound : Int
+cycleFound =
+    -1
+
+
+{-| What `occursHelp` returns when it has made all its steps.
+-}
+stepsUsedUp : Int
+stepsUsedUp =
+    0
+
+
+{-| Returns `cycleFound` when a variable on the path `seen` is reached again from
+`var`, and otherwise what is left of `steps` after one for each variable
+visited. It does nothing when `steps` is one of the two final results already.
+-}
+occursHelp : IO.State -> List Vars.Variable -> Vars.Variable -> Int -> Int
+occursHelp s seen var steps =
+    if steps <= stepsUsedUp then
+        steps
+
+    else if List.member var seen then
+        cycleFound
 
     else
-        UF.get var
-            |> IO.andThen
-                (\props ->
-                    case props.content of
-                        Vars.FlexVar _ ->
-                            IO.pure foundCycle
+        case partsOf (Tuple.first (UF.getS s var)).content of
+            [] ->
+                steps - 1
 
-                        Vars.FlexSuper _ _ ->
-                            IO.pure foundCycle
+            parts ->
+                occursParts s (var :: seen) parts (steps - 1)
 
-                        Vars.RigidVar _ ->
-                            IO.pure foundCycle
 
-                        Vars.RigidSuper _ _ ->
-                            IO.pure foundCycle
+{-| Runs `occursHelp` on each of `parts`, one after the other.
+-}
+occursParts : IO.State -> List Vars.Variable -> List Vars.Variable -> Int -> Int
+occursParts s seen parts steps =
+    case parts of
+        [] ->
+            steps
 
-                        Vars.Structure term ->
-                            let
-                                newSeen : List Vars.Variable
-                                newSeen =
-                                    var :: seen
-                            in
-                            case term of
-                                Vars.App1 _ _ args ->
-                                    IO.foldrM (occursHelp newSeen) foundCycle args
+        part :: rest ->
+            occursParts s seen rest (occursHelp s seen part steps)
 
-                                Vars.Fun1 a b ->
-                                    occursHelp newSeen b foundCycle |> IO.andThen (occursHelp newSeen a)
 
-                                Vars.FunL a b s ->
-                                    occursHelp newSeen s foundCycle
-                                        |> IO.andThen (occursHelp newSeen b)
-                                        |> IO.andThen (occursHelp newSeen a)
+{-| Returns the variables that `content` is made of. A lambda set has none, and
+an alias has its arguments.
+-}
+partsOf : Vars.Content -> List Vars.Variable
+partsOf content =
+    case content of
+        Vars.Structure term ->
+            case term of
+                Vars.App1 _ _ args ->
+                    args
 
-                                Vars.LambdaSet1 _ ->
-                                    -- Inclusion edges between lambda sets are not type
-                                    -- structure, so no infinite type arises through them.
-                                    IO.pure foundCycle
+                Vars.Fun1 a b ->
+                    [ a, b ]
 
-                                Vars.EmptyRecord1 ->
-                                    IO.pure foundCycle
+                Vars.FunL a b _ ->
+                    [ a, b ]
 
-                                Vars.Record1 fields ext ->
-                                    IO.foldrM (occursHelp newSeen) foundCycle (Dict.values fields) |> IO.andThen (occursHelp newSeen ext)
+                Vars.LambdaSet1 _ ->
+                    -- Inclusion edges between lambda sets are not type
+                    -- structure, so no infinite type arises through them.
+                    []
 
-                                Vars.Unit1 ->
-                                    IO.pure foundCycle
+                Vars.EmptyRecord1 ->
+                    []
 
-                                Vars.Tuple1 a b cs ->
-                                    IO.foldrM (occursHelp newSeen) foundCycle (Maybe.toList cs) |> IO.andThen (occursHelp newSeen b) |> IO.andThen (occursHelp newSeen a)
+                Vars.Record1 fields ext ->
+                    ext :: Dict.values fields
 
-                        Vars.Alias _ _ args _ ->
-                            IO.foldrM (occursHelp (var :: seen)) foundCycle (List.map Tuple.second args)
+                Vars.Unit1 ->
+                    []
 
-                        Vars.Error ->
-                            IO.pure foundCycle
-                )
+                Vars.Tuple1 a b cs ->
+                    a :: b :: Maybe.toList cs
+
+        Vars.Alias _ _ args _ ->
+            List.map Tuple.second args
+
+        _ ->
+            []
+
+
+{-| Returns what `occurs` does, whatever the size and depth of the type: it
+visits each class of variables once and does not use the stack.
+-}
+isInfinite : Vars.Variable -> IO.State -> Bool
+isInfinite var s =
+    walk s [ Enter var ] Dict.empty
+
+
+{-| What `walk` has to do next: visit a variable, or note that all that the class
+with this key is made of has been visited.
+-}
+type Task
+    = Enter Vars.Variable
+    | Leave Int
+
+
+{-| Returns `True` when a class is reached again before it has been left.
+`classes` has each class visited, by the key of its root, with `True` until it
+has been left.
+-}
+walk : IO.State -> List Task -> Dict Int Bool -> Bool
+walk s tasks classes =
+    case tasks of
+        [] ->
+            False
+
+        (Leave key) :: rest ->
+            walk s rest (Dict.insert key False classes)
+
+        (Enter var) :: rest ->
+            let
+                key : Int
+                key =
+                    IO.pointKey (Tuple.second (UF.repr var s))
+            in
+            case Dict.get key classes of
+                Just True ->
+                    True
+
+                Just False ->
+                    walk s rest classes
+
+                Nothing ->
+                    case partsOf (Tuple.first (UF.getS s var)).content of
+                        [] ->
+                            walk s rest (Dict.insert key False classes)
+
+                        parts ->
+                            walk s
+                                (List.foldl (\part acc -> Enter part :: acc) (Leave key :: rest) parts)
+                                (Dict.insert key True classes)

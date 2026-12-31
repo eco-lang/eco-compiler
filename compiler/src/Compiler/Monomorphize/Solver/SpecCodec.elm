@@ -1,10 +1,13 @@
 module Compiler.Monomorphize.Solver.SpecCodec exposing
-    ( Row(..), Ctx, Tables, emptyTables, badRow
+    ( Row(..), Ctx, Tables, emptyTables, tablesOf, badRow
     , addRow, addString, filingRow, memberRows
     , Item, encodeItem
-    , Val(..), importRow, importRowsFor
+    , Val(..), importRow, importRowsFor, isOpenRow, plainRow
     , Env, Decoded, decodeItem
-    , rowEncoder, rowDecoder, u, listE, listD, tok
+    , Acc, encodeWith, typeE, memberE, specE, lambdaE, nodeE, exprE, paramE, containerE, stampE, homeE, str, int, bool, lst, may
+    , typeD, memberD, specD, lambdaD, nodeD, exprD, paramD, containerD, stampD, homeD, strD, intD, boolD, mayD
+    , rowEncoder, rowDecoder, u, listE, listD, tok, stringE, stringD, wideE, wideD
+    , globalIn, isMember, memberHashOf
     )
 
 {-| Lets a build take a specialized node from the state file of an earlier build
@@ -48,7 +51,7 @@ layout needs a new `SpecState.formatVersion`.
 
 # Tables
 
-@docs Row, Ctx, Tables, emptyTables, badRow
+@docs Row, Ctx, Tables, emptyTables, tablesOf, badRow
 @docs addRow, addString, filingRow, memberRows
 
 
@@ -59,13 +62,26 @@ layout needs a new `SpecState.formatVersion`.
 
 # Reading rows and items
 
-@docs Val, importRow, importRowsFor
+@docs Val, importRow, importRowsFor, isOpenRow, plainRow
 @docs Env, Decoded, decodeItem
+
+
+# Parts of an item
+
+For a module that stores something else than a node in the same form (`Compiler.Facts.Rows`).
+
+@docs Acc, encodeWith, typeE, memberE, specE, lambdaE, nodeE, exprE, paramE, containerE, stampE, homeE, str, int, bool, lst, may
+@docs typeD, memberD, specD, lambdaD, nodeD, exprD, paramD, containerD, stampD, homeD, strD, intD, boolD, mayD
 
 
 # Bytes
 
-@docs rowEncoder, rowDecoder, u, listE, listD, tok
+@docs rowEncoder, rowDecoder, u, listE, listD, tok, stringE, stringD, wideE, wideD
+
+
+# What a row names
+
+@docs globalIn, isMember, memberHashOf
 
 -}
 
@@ -81,14 +97,17 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.DecisionTree.Test as DTest
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.TypeVars as Vars
+import Compiler.Monomorphize.Contribution as Contribution
 import Compiler.Monomorphize.Solver.Engine as Engine exposing (MonoKeys, S)
 import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Hash exposing (Hashed)
 import Kv exposing (Kv)
+import Set
 import Utils.Bytes.Decode as UD
 import Utils.Bytes.Encode as UE
 
@@ -118,6 +137,8 @@ what it is, then its numbers, its strings (by index) and the rows it is made of
     26       KeyLambda                            numbers: the signature's shape (SigParts)
                                                   strings: its names; rows: family, members
     27       a source lambda's own id             strings: holder
+    28       a member by its hash                 numbers: the upper and lower half of its hash
+                                                  (`Ctx.memberHashes`)
     30       a family                             numbers: tag; strings: holder
                                                   rows: the qualifier type
     31       something with no stable form        read as `VBad`
@@ -139,11 +160,24 @@ type Row
 
 {-| What the encoder reads of the run: the registry, the recorded sources of
 members and the recorded classes of type variables.
+
+After the solver has ended, the keys of members are gone and only the hashes of them are left
+(`lssMemberHashes` of the graph). With `memberHashes` a member is written by its hash.
+
+A type variable that is left then is fixed by nothing. One that stands for any value is a boxed
+value whatever its number, and which two of them are the same variable depends on how the build
+came by its records: a build that reads two records from the state file gives each its own
+variables, where a build that makes them shares one. So with `memberHashes` every such variable
+is written as the one that stands for them all (`TypeIds.boxedMVarId`), as it is in the name of a
+specialization (`Mono.specKeyType`) and in the types of a unit
+(`Compiler.GenerateMlir.UnitRecord`).
+
 -}
 type alias Ctx =
     { reg : Mono.SpecializationRegistry
     , sources : Kv Int Engine.MemberSource
     , classes : Dict Int Vars.SuperType
+    , memberHashes : Maybe (Dict Int Int)
     }
 
 
@@ -175,6 +209,21 @@ emptyTables keys =
     List.foldl (\tag t -> Tuple.second (addRow (Row tag [] [] []) t))
         { rowOf = Kv.empty, rows = [], rowCount = 0, stringOf = Dict.empty, strings = [], stringCount = 0, typeOf = Kv.empty, memberOf = Dict.empty, familyOf = Dict.empty, keys = keys }
         [ 0, 1, 2, 3, 4, 5 ]
+
+
+{-| Returns tables with these strings and rows, at the indexes they have in the lists. A
+type that is added gets the row it has there, if it has one.
+-}
+tablesOf : List String -> List Row -> MonoKeys -> Tables
+tablesOf strings rows keys =
+    let
+        withStrings : Tables
+        withStrings =
+            List.foldl (\s t -> Tuple.second (addString s t))
+                { rowOf = Kv.empty, rows = [], rowCount = 0, stringOf = Dict.empty, strings = [], stringCount = 0, typeOf = Kv.empty, memberOf = Dict.empty, familyOf = Dict.empty, keys = keys }
+                strings
+    in
+    List.foldl (\row t -> Tuple.second (addRow row t)) withStrings rows
 
 
 {-| The row of something that has no stable form. It imports as `VBad`, and so
@@ -331,8 +380,8 @@ hashedRow ctx ht sc =
 {-| Returns the row of a type variable, and whether it is the one that stands in
 a filing type for the boxed variables (`Mono.specKeyType`). That one has an id
 that no variable of the program has (`TypeIds.boxedMVarId`), so its row gives no
-class, and it is not numbered in the item.
-
+class, and it is not numbered in the item. After the solver has ended, every
+variable that stands for any value is written as that one (`Ctx`).
 -}
 varRow : Ctx -> Int -> Mono.Constraint -> Scope -> ( Int, Bool, Scope )
 varRow ctx raw constraint sc =
@@ -368,7 +417,7 @@ varRow ctx raw constraint sc =
         done ground ( ( i, t ), sc1 ) =
             ( i, ground, { sc1 | t = t } )
     in
-    if raw == Id.toComparable TypeIds.boxedMVarId && c == 0 then
+    if c == 0 && (raw == Id.toComparable TypeIds.boxedMVarId || (ctx.memberHashes /= Nothing && class == 0)) then
         done True ( addRow (Row 6 [ 0, 2, 0 ] [] []) sc.t, sc )
 
     else
@@ -474,10 +523,19 @@ memberRows ctx ms t0 =
 
         _ ->
             let
+                keyOf : Int -> MonoKeys -> ( ( Int, Int ), MonoKeys )
+                keyOf m ks =
+                    case ctx.memberHashes of
+                        Just hashes ->
+                            ( ( Maybe.withDefault 0 (Dict.get m hashes), 0 ), ks )
+
+                        Nothing ->
+                            MonoKeys.memberKey ctx.reg m ks
+
                 ( keyed, keys1 ) =
                     List.foldl
                         (\m ( acc, ks ) ->
-                            case MonoKeys.memberKey ctx.reg m ks of
+                            case keyOf m ks of
                                 ( k, ks1 ) ->
                                     ( ( k, m ) :: acc, ks1 )
                         )
@@ -526,6 +584,21 @@ id and is written by its holder. The row of a member with no stable form is
 -}
 memberRowNew : Ctx -> Int -> Tables -> ( Int, Tables )
 memberRowNew ctx mid t0 =
+    case ctx.memberHashes of
+        Just hashes ->
+            case Dict.get mid hashes of
+                Just h ->
+                    addRow (Row 28 [ h // 67108864, modBy 67108864 h ] [] []) t0
+
+                Nothing ->
+                    addRow badRow t0
+
+        Nothing ->
+            memberRowByKey ctx mid t0
+
+
+memberRowByKey : Ctx -> Int -> Tables -> ( Int, Tables )
+memberRowByKey ctx mid t0 =
     case Dict.get mid t0.keys.keyOf of
         Nothing ->
             case Dict.get mid t0.keys.holders of
@@ -756,6 +829,8 @@ unzigzag z =
 {-| A finished work item, encoded. `rows`, `strings` and `specs` lead from the
 numbers in `blob` to the tables and to the run's `SpecId`s.
 
+`completed` is the row of the type the spec ended with, which `rows` has too.
+`refs` are the numbers in `specs` of those that the node refers to, in the order in which it does.
 `lambdas` is how many closures the item numbers and `uids` has the run's numbers
 of them in that order. `vars` is how many type variables it numbers.
 
@@ -764,6 +839,8 @@ type alias Item =
     { rows : List Int
     , strings : List Int
     , specs : List Int
+    , refs : List Int
+    , completed : Int
     , lambdas : Int
     , uids : List Int
     , vars : Int
@@ -838,9 +915,8 @@ encodeItem ctx node completed writes t0 =
         ( writes1, keys1 ) =
             canonicalWrites ctx writes w2.sc.t.keys
 
-        sc2 : Scope
-        sc2 =
-            w2.sc
+        ( completedRow, _, sc2 ) =
+            typeRow ctx completed w2.sc
 
         t2 : Tables
         t2 =
@@ -855,6 +931,8 @@ encodeItem ctx node completed writes t0 =
     ( { rows = List.reverse w.rows.rev
       , strings = strings
       , specs = List.reverse w.specs.rev
+      , refs = refsOf node w.specs
+      , completed = completedRow
       , lambdas = w.lambdas.count
       , uids = List.reverse w.lambdas.rev
       , vars = w.sc.varCount
@@ -862,6 +940,55 @@ encodeItem ctx node completed writes t0 =
       }
     , tables
     )
+
+
+{-| Encodes what `write` adds to an empty blob. The item's `completed` and `refs` say nothing.
+-}
+encodeWith : (Acc -> Acc) -> Tables -> ( Item, Tables )
+encodeWith write t0 =
+    let
+        (Acc out w) =
+            write (Acc [] { sc = { t = t0, vars = Dict.empty, varCount = 0 }, rows = noLinks, strings = Dict.empty, stringsRev = [], stringCount = 0, specs = noLinks, lambdas = noLinks })
+
+        ( strings, tables ) =
+            addStrings (List.reverse w.stringsRev) w.sc.t
+    in
+    ( { rows = List.reverse w.rows.rev
+      , strings = strings
+      , specs = List.reverse w.specs.rev
+      , refs = []
+      , completed = 0
+      , lambdas = w.lambdas.count
+      , uids = List.reverse w.lambdas.rev
+      , vars = w.sc.varCount
+      , blob = BE.encode (BE.sequence (List.reverse out))
+      }
+    , tables
+    )
+
+
+{-| Returns the numbers of the specs that the node refers to, in the order in which it does,
+without repeats.
+-}
+refsOf : Mono.MonoNode -> Links -> List Int
+refsOf node specs =
+    List.foldl
+        (\specId (( seen, acc ) as same) ->
+            if Set.member specId seen then
+                same
+
+            else
+                case Dict.get specId specs.of_ of
+                    Just i ->
+                        ( Set.insert specId seen, i :: acc )
+
+                    Nothing ->
+                        same
+        )
+        ( Set.empty, [] )
+        (Contribution.refsInOrder node)
+        |> Tuple.second
+        |> List.reverse
 
 
 {-| Returns the writes without repeats: tied members in the order of their stable
@@ -1717,6 +1844,140 @@ importClosed rawOf strings vals (Row tag nums ss kids) s =
             ( VBad, s )
 
 
+{-| Tells whether a row is a type with a type variable that is written by its number in the item, given what the rows it names are.
+-}
+isOpenRow : (Int -> Maybe Val) -> Row -> Bool
+isOpenRow vals (Row tag nums _ kids) =
+    if tag == 6 then
+        List.take 1 (List.drop 1 nums) /= [ 2 ]
+
+    else
+        tag >= 7 && tag <= 12 && List.any (\i -> vals i == Just VOpen) kids
+
+
+{-| Returns what a row is, without a run of the solver. So a member is looked up by its hash, which it is written with when
+`Ctx.memberHashes` is there, and must exist. The type variables of an item get the numbers from `firstVar` on.
+-}
+plainRow : (Int -> Maybe Int) -> Int -> Array String -> (Int -> Maybe Val) -> Row -> Val
+plainRow memberOf firstVar strings vals (Row tag nums ss kids) =
+    let
+        types : Maybe (List Mono.MonoType)
+        types =
+            mapAll (typeAt vals) kids
+
+        names : Maybe (List String)
+        names =
+            mapAll (\i -> Array.get i strings) ss
+
+        found : (a -> Val) -> Maybe a -> Val
+        found toVal maybe =
+            Maybe.withDefault VBad (Maybe.map toVal maybe)
+    in
+    case ( tag, nums, names ) of
+        ( 0, _, _ ) ->
+            VType Mono.MInt
+
+        ( 1, _, _ ) ->
+            VType Mono.MFloat
+
+        ( 2, _, _ ) ->
+            VType Mono.MBool
+
+        ( 3, _, _ ) ->
+            VType Mono.MChar
+
+        ( 4, _, _ ) ->
+            VType Mono.MString
+
+        ( 5, _, _ ) ->
+            VType Mono.MUnit
+
+        ( 6, [ _, 2, _ ], _ ) ->
+            VType (Mono.MVar TypeIds.boxedMVarId Mono.CEcoValue)
+
+        ( 6, [ ordinal, constraint, _ ], _ ) ->
+            VType
+                (Mono.MVar (Id.fromComparable (firstVar + ordinal))
+                    (if constraint == 1 then
+                        Mono.CNumber
+
+                     else
+                        Mono.CEcoValue
+                    )
+                )
+
+        ( 7, _, _ ) ->
+            found (Mono.mList >> VType) (Maybe.andThen List.head types)
+
+        ( 8, _, _ ) ->
+            case types of
+                Just [ a, b ] ->
+                    VType (Mono.mTuple (Mono.T2 a b))
+
+                Just [ a, b, c ] ->
+                    VType (Mono.mTuple (Mono.T3 a b c))
+
+                _ ->
+                    VBad
+
+        ( 10, _, Just fields ) ->
+            found (\ts -> VType (Mono.mRecord (Dict.fromList (List.map2 Tuple.pair fields ts)))) types
+
+        ( 11, _, Just [ author, project, moduleName, name ] ) ->
+            found (Mono.mCustom (ModuleName.Canonical ( author, project ) moduleName) name >> VType) types
+
+        ( 12, [ kind, n ], _ ) ->
+            found VType (importFunction vals kind n kids)
+
+        ( 28, [ high, low ], _ ) ->
+            found VMember (memberOf (high * 67108864 + low))
+
+        _ ->
+            VBad
+
+
+{-| Returns the name (`BodyHash.globalName`) of the global that a member row stands for,
+or that has the source lambda of a member or family row in it, or `Nothing` for another
+row. `strings` has the strings of the row's section.
+-}
+globalIn : Array String -> Row -> Maybe String
+globalIn strings (Row tag _ names _) =
+    if tag == 20 || tag == 21 || tag == 22 || tag == 25 then
+        case List.filterMap (\i -> Array.get i strings) names of
+            [ author, project, moduleName, name ] ->
+                Just (author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name)
+
+            _ ->
+                Nothing
+
+    else if tag == 27 || tag == 30 then
+        List.head names
+            |> Maybe.andThen (\i -> Array.get i strings)
+            |> Maybe.map FreeLocals.holderGlobalName
+
+    else
+        Nothing
+
+
+{-| Tells whether a row can be a lambda-set member that has a key: one of the tags 20 to 26.
+-}
+isMember : Row -> Bool
+isMember (Row tag _ _ _) =
+    (tag >= 20 && tag <= 26) || tag == 28
+
+
+{-| Returns the hash of the member that a row stands for, if it was written by its hash (`Ctx.memberHashes`).
+-}
+memberHashOf : Row -> Maybe Int
+memberHashOf row =
+    case row of
+        Row 28 [ high, low ] _ _ ->
+            Just (high * 67108864 + low)
+
+        _ ->
+            Nothing
+
+
 {-| Returns a new type variable of the class that `varRow` writes as `class`. A
 class other than 0 is recorded in `superStatic`.
 -}
@@ -2062,6 +2323,35 @@ listD d =
 listE : (a -> BE.Encoder) -> List a -> BE.Encoder
 listE f xs =
     BE.sequence (UE.uintV (List.length xs) :: List.map f xs)
+
+
+{-| Writes a string as its length in bytes and its UTF-8 bytes.
+-}
+stringE : String -> BE.Encoder
+stringE s =
+    BE.sequence [ UE.uintV (BE.getStringWidth s), BE.string s ]
+
+
+{-| A decoder for a string written by `stringE`.
+-}
+stringD : BD.Decoder String
+stringD =
+    tok |> BD.andThen BD.string
+
+
+{-| Writes the two parts of a hash as floats. Each part is below 2^52, so a
+float holds it exactly.
+-}
+wideE : ( Int, Int ) -> BE.Encoder
+wideE ( a, b ) =
+    BE.sequence [ BE.float64 Bytes.LE (toFloat a), BE.float64 Bytes.LE (toFloat b) ]
+
+
+{-| A decoder for a hash written by `wideE`.
+-}
+wideD : BD.Decoder ( Int, Int )
+wideD =
+    BD.map2 (\a b -> ( floor a, floor b )) (BD.float64 Bytes.LE) (BD.float64 Bytes.LE)
 
 
 {-| Writes a row.

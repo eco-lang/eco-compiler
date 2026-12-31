@@ -1,12 +1,13 @@
 module Compiler.GenerateMlir.Context exposing
     ( Context, FuncSignature, PendingLambda, TypeRegistry, VarInfo
-    , initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
-    , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
-    , getOrCreateTypeIdForMonoType, collectUsedTypes, usedTypes, typeInfosResolved, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
-    , extractNodeSignature, signatureOf, kernelFuncSignatureFromType
+    , Tables, onlyAsked, initContext, withEcoConfig, withEntryMain
+    , freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, leaveScope, leaveInPlace, leaveLet, reuseLets, ctxForSiblingRegion, ctxAfterBranchOp
+    , getOrCreateTypeIdForMonoType, collectUsedTypes, usedTypes, typeDescsOn, typeDescSymbolOf, typeIdAttr, registerKernelCall
+    , extractNodeSignature, signatureOf, symbolOf, kernelFuncSignatureFromType
     , KernelDeclInfo
     , registerKernelInstance
-    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted, withHashedPromoted
+    , PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec(..), SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref(..), withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged
+    , typeInfosResolved
     )
 
 {-| MLIR code generation is written as pure functions, so the state it needs
@@ -26,14 +27,11 @@ Most of the state is of four kinds.
   - Accumulators, collected as code is generated: lambdas and functions to emit
     later, the kernel functions used, the eco/system effect managers reached,
     and the types to describe to the runtime.
-  - Tables made before code is generated: among them the function signatures,
-    the inlinable bodies, the constructor shapes, what a reference to a constant
-    emits (`Arity0Ref`), the functions that get workers, and the project
-    configuration. `initContext` takes the signatures and the constructor
-    shapes; `with*` functions install the others.
-
-A _signature table_ is an `Array` indexed by SpecId, holding the parameter and
-result types of each specialization's node (`extractNodeSignature`).
+  - What is fixed before code is generated: the project configuration, the
+    layouts of the types, and the tables that say what code generation reads of
+    other specializations (`Tables`), such as their signatures. `initContext`
+    takes the tables and the constructor shapes; `with*` functions install the
+    rest.
 
 A _worker_ is a second function made for a specialization, with another calling
 convention. A `$sret` worker returns the fields of its result as separate
@@ -59,12 +57,12 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Building a context
 
-@docs initContext, withInlineBodies, withLambdaSymbols, withEcoConfig, withCtorBySpec, withListTemplates, withEntryMain
+@docs Tables, onlyAsked, initContext, withEcoConfig, withEntryMain
 
 
 # Names and scope
 
-@docs freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, ctxForSiblingRegion, ctxAfterBranchOp
+@docs freshVar, freshOpId, lookupVar, addVarMapping, addDecoderExpr, leaveScope, leaveInPlace, leaveLet, reuseLets, ctxForSiblingRegion, ctxAfterBranchOp
 
 
 # Type graph and kernel calls
@@ -74,7 +72,7 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Signatures
 
-@docs extractNodeSignature, signatureOf, kernelFuncSignatureFromType
+@docs extractNodeSignature, signatureOf, symbolOf, kernelFuncSignatureFromType
 
 
 # Kernel declarations
@@ -89,26 +87,26 @@ descriptions. How the output refers to a type depends on the configuration;
 
 # Promotions and constant tables
 
-@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withArity0BySpec, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged, withPsplitPromoted, withSretPromoted
+@docs PsplitInfo, SlotPlan, SplitParamInfo, SplitSpec, SretInfo, freshSlotVars, residualResultType, closureResultType, Arity0Ref, withCtorCensus, withReprInfo, withLayoutGuard, printShapesOf, hasLayout, nullableInfo, nullableOfPrintType, taggedOfPrintType, tagFormOf, isTagged
 
 -}
 
-import Array exposing (Array)
 import Bitwise
 import Compiler.Config as Config
+import Compiler.Core.Name as Name
+import Compiler.GenerateMlir.BytesFusion.Scope as Scope exposing (Scope)
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
-import Compiler.Core.Name as Name
 import Compiler.GenerateMlir.KernelAbi as KernelAbi
 import Compiler.GenerateMlir.Layouts as Layouts exposing (Layouts)
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
-import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirType)
 import Set
 import System.Crash exposing (crash)
@@ -218,23 +216,6 @@ freshSlotVars ctx slots =
         slots
 
 
-{-| Returns the context with the `$sret` result promotions installed, keyed
-by SpecId.
--}
-withSretPromoted : Kv Int SretInfo -> Context -> Context
-withSretPromoted d ctx =
-    { ctx | sretPromoted = d }
-
-
-{-| Returns the context with the `$hashed` workers installed: for each SpecId
-that has one, the `Hash.hashed` template its result leaves are hashed with
-(`Compiler.GenerateMlir.HashedSpine.promote`).
--}
-withHashedPromoted : Kv Int HashedSpine.Template -> Context -> Context
-withHashedPromoted d ctx =
-    { ctx | hashedPromoted = d }
-
-
 {-| The parameter promotion of one function that has a `$psplit` worker: a
 version of the function that takes some boxed parameters as their fields.
 
@@ -254,14 +235,6 @@ type alias SlotPlan =
     { spec : SplitSpec
     , slotTypes : List MlirType
     }
-
-
-{-| Returns the context with the `$psplit` parameter promotions installed,
-keyed by SpecId.
--}
-withPsplitPromoted : Dict.Dict Int PsplitInfo -> Context -> Context
-withPsplitPromoted d ctx =
-    { ctx | psplitPromoted = d }
 
 
 {-| Returns the signature of a kernel function of type `funcType`: every
@@ -288,13 +261,68 @@ type alias VarInfo =
     }
 
 
+{-| What code generation reads of the specializations, its own and others.
+
+  - `keys` has the global and the type of each specialization.
+  - `symbols` has the name of its function (`StableNames.symbolOf`).
+  - `signatures` has the types of its parameters and result (`extractNodeSignature`).
+  - `constructors` has the shape of a constructor.
+  - `constants` says what a reference to a value without parameters emits in place of a
+    call. The function of the value is still emitted.
+  - `structReturn`, `paramSplit` and `hashed` have those that get a `$sret`, `$psplit`
+    and `$hashed` worker. For the last it is the call of `Hash.hashed` that the leaves of the
+    result are hashed with (`Compiler.GenerateMlir.HashedSpine`).
+  - `listTemplates` has the elm/core `List` functions that are compiled as one
+    `eco.list.*` op (`Compiler.MonoOpt.ListTemplate`).
+  - `inlineBodies` has the parameters and the body of a function that the fusion of
+    bytes encoders may look into.
+  - `lambdaSymbols` has the name of each closure (`StableNames.lambdaSymbols`). It is
+    `Nothing` where closures have no stable names.
+
+-}
+type alias Tables =
+    { keys : Reads.SpecTable ( Mono.Global, Mono.MonoType )
+    , symbols : Reads.SpecTable String
+    , signatures : Reads.SpecTable FuncSignature
+    , constructors : Reads.SpecTable Mono.CtorShape
+    , constants : Reads.SpecTable Arity0Ref
+    , structReturn : Reads.SpecTable SretInfo
+    , paramSplit : Reads.SpecTable PsplitInfo
+    , hashed : Reads.SpecTable HashedSpine.Template
+    , listTemplates : Reads.SpecTable ListTemplate.Info
+    , inlineBodies : Reads.SpecTable ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
+    , lambdaSymbols : Maybe (Reads.LambdaTable String)
+    }
+
+
+{-| Returns the tables as the unit with the label `unit` may read them when its slice has asked for `asks`
+(`Compiler.GenerateMlir.Slices.asksOf`).
+-}
+onlyAsked : String -> Reads.Asks -> Tables -> Tables
+onlyAsked unit asks tables =
+    { keys = Reads.onlyAsked unit asks tables.keys
+    , symbols = Reads.onlyAsked unit asks tables.symbols
+    , signatures = Reads.onlyAsked unit asks tables.signatures
+    , constructors = Reads.onlyAsked unit asks tables.constructors
+    , constants = Reads.onlyAsked unit asks tables.constants
+    , structReturn = Reads.onlyAsked unit asks tables.structReturn
+    , paramSplit = Reads.onlyAsked unit asks tables.paramSplit
+    , hashed = Reads.onlyAsked unit asks tables.hashed
+    , listTemplates = Reads.onlyAsked unit asks tables.listTemplates
+    , inlineBodies = Reads.onlyAsked unit asks tables.inlineBodies
+    , lambdaSymbols = Maybe.map (Reads.lambdasOnlyAsked "closure symbol" unit asks) tables.lambdaSymbols
+    }
+
+
 {-| The state threaded through code generation; the module docstring
 describes its main kinds of field.
 
-Several fields mean more than their names say. `signatures` is the signature
-table. `currentLetSiblings` maps the names bound by the let chain being
+Several fields mean more than their names say. `currentLetSiblings` maps the names bound by the let chain being
 generated to their placeholder SSA variables, so that its bindings can refer
-to one another. `fwdRefdLetNames` holds names of that chain referred to by an
+to one another. `letChain` holds the names of that chain that are still to be bound, first the next one. It is empty while
+a bound expression is generated, so that a `let` inside one starts a chain of its own even when it binds a name that the chain
+around it binds too. `leftLets` has the values of the `let`s that have been left, for a decoder that is compiled a second time, fused
+(`leaveLet`). `fwdRefdLetNames` holds names of that chain referred to by an
 earlier binding of it, which must not be held as value aggregates; it is
 gathered only when `aggPromote` is on and the chain has a candidate for that.
 `tailRecLetBody` can hold the real body of a let in a tail-recursive loop, while
@@ -303,13 +331,6 @@ scalar-split values in scope, by name: tail-loop parameters, `$psplit` worker
 parameters and let-bound results of `$sret` workers. `sretTailLayout` is `Just`
 while an expression whose value a `$sret` worker returns is generated, and
 `sretTailCtor` is then the constructor of `SretInfo.ctor`, if there is one.
-
-`arity0BySpec` lets a reference to an arity-0 specialization emit its constant
-value, or a constant thunk's body, in place of a call; the specialization's own
-function is still emitted.
-
-`listTemplates` holds the elm/core `List` specializations compiled as one
-`eco.list.*` template op (`Compiler.MonoOpt.ListTemplate`).
 
 `entryMainSpec` is the SpecId of the program's `main` (`Mono.MainInfo`); a `main`
 of any other module is an ordinary top-level value.
@@ -321,33 +342,26 @@ of any other module is an ordinary top-level value.
 type alias Context =
     { nextVar : Int
     , nextOpId : Int
-    , registry : Mono.SpecializationRegistry
+    , tables : Tables
     , pendingLambdas : List PendingLambda
     , pendingFuncOps : List MlirOp
-    , signatures : Array (Maybe FuncSignature)
     , varMappings : Dict.Dict String VarInfo
     , currentLetSiblings : Dict.Dict String VarInfo
     , kernelDecls : Dict.Dict String KernelDeclInfo -- by symbol name
     , ecoSystemManagers : Set.Set String -- home modules of the eco/system effect-manager leaves reached
     , typeRegistry : TypeRegistry
-    , decoderExprs : Dict.Dict String Mono.MonoExpr -- let-bound expressions, by name, for bytes fusion
+    , fusionScope : Scope -- the bindings around the place being generated, for bytes fusion
     , currentFuncName : String -- for crash messages, and the enclosing symbol of stable `_tail_`/`_lazy` names
     , localFnOrdinal : Int -- the next ordinal of a `_tail_`/`_lazy` name in `currentFuncName`
     , localEvaluatorParams : Dict.Dict String (List MlirType) -- of the function a local names
-    , inlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr )
-    , lambdaSymbols : Dict.Dict Int String -- LambdaId uid -> stable lambda symbol
-    , ctorBySpec : Kv Int Mono.CtorShape
-    , arity0BySpec : Kv Int Arity0Ref
+    , leftLets : Dict.Dict String VarInfo -- the values of `let`s that have been left, in the region being generated
+    , letChain : List String -- what the chain of lets being generated has still to bind, in order
     , fwdRefdLetNames : Set.Set String
     , tailRecLetBody : Maybe Mono.MonoExpr
     , splitAggParams : Dict.Dict String SplitParamInfo
-    , sretPromoted : Kv Int SretInfo
-    , psplitPromoted : Dict.Dict Int PsplitInfo
-    , hashedPromoted : Kv Int HashedSpine.Template -- the specs with a `$hashed` worker (Compiler.GenerateMlir.HashedSpine)
     , sretTailLayout : Maybe Types.TupleLayout
     , sretTailCtor : Maybe Name.Name -- goes with `sretTailLayout`
     , ecoConfig : Config.EcoConfig
-    , listTemplates : ListTemplate.Templates
     , entryMainSpec : Maybe Mono.SpecId
     , ctorCensus : CtorCensus.Table
     , layouts : Layouts
@@ -457,12 +471,11 @@ type alias PendingLambda =
 
 
 {-| Creates a context with zeroed counters, empty scope and accumulators, the
-given registry of specializations and signature table, and the layouts made from
-the given constructor shapes. The other tables are empty and `ecoConfig` is
-`Config.default`, until a `with*` function installs them.
+given tables, and the layouts made from the given constructor shapes. `ecoConfig` is
+`Config.default` until `withEcoConfig` installs another.
 -}
-initContext : Mono.SpecializationRegistry -> Array (Maybe FuncSignature) -> Mono.LayoutMap (List Mono.CtorShape) -> Context
-initContext registry signatures initialCtorShapes =
+initContext : Tables -> Mono.LayoutMap (List Mono.CtorShape) -> Context
+initContext tables initialCtorShapes =
     let
         layouts : Layouts
         layouts =
@@ -470,54 +483,30 @@ initContext registry signatures initialCtorShapes =
     in
     { nextVar = 0
     , nextOpId = 0
-    , registry = registry
+    , tables = tables
     , pendingLambdas = []
     , pendingFuncOps = []
-    , signatures = signatures
     , varMappings = Dict.empty
     , currentLetSiblings = Dict.empty
+    , leftLets = Dict.empty
+    , letChain = []
     , kernelDecls = Dict.empty
     , ecoSystemManagers = Set.empty
     , typeRegistry = { emptyTypeRegistry | layouts = layouts }
-    , decoderExprs = Dict.empty
+    , fusionScope = Scope.empty
     , currentFuncName = ""
     , localFnOrdinal = 0
     , localEvaluatorParams = Dict.empty
-    , inlineBodies = Dict.empty
-    , lambdaSymbols = Dict.empty
-    , ctorBySpec = Kv.empty
-    , arity0BySpec = Kv.empty
     , fwdRefdLetNames = Set.empty
     , tailRecLetBody = Nothing
     , splitAggParams = Dict.empty
-    , sretPromoted = Kv.empty
-    , psplitPromoted = Dict.empty
-    , hashedPromoted = Kv.empty
     , sretTailLayout = Nothing
     , sretTailCtor = Nothing
     , ecoConfig = Config.default
-    , listTemplates = ListTemplate.empty
     , entryMainSpec = Nothing
     , ctorCensus = CtorCensus.empty
     , layouts = layouts
     }
-
-
-{-| Returns the context with the table of inlinable bodies installed: the
-parameters and body of a specialization, by SpecId. Bytes encoder fusion reads it
-to see into the functions an encoder calls.
--}
-withInlineBodies : Dict.Dict Int ( List ( Name.Name, Mono.MonoType ), Mono.MonoExpr ) -> Context -> Context
-withInlineBodies bodies ctx =
-    { ctx | inlineBodies = bodies }
-
-
-{-| Returns the context with the stable lambda symbols installed, keyed by
-LambdaId uid (`Compiler.IR.Mono.StableNames.lambdaSymbols`).
--}
-withLambdaSymbols : Dict.Dict Int String -> Context -> Context
-withLambdaSymbols symbols ctx =
-    { ctx | lambdaSymbols = symbols }
 
 
 {-| Returns the context with the constructor census table installed
@@ -528,35 +517,11 @@ withCtorCensus table ctx =
     { ctx | ctorCensus = table }
 
 
-{-| Returns the context with the constructor shapes of the `MonoCtor` nodes
-installed, keyed by SpecId.
--}
-withCtorBySpec : Kv Int Mono.CtorShape -> Context -> Context
-withCtorBySpec d ctx =
-    { ctx | ctorBySpec = d }
-
-
-{-| Returns the context with the arity-0 constant table installed
-(`Arity0Ref`), keyed by SpecId.
--}
-withArity0BySpec : Kv Int Arity0Ref -> Context -> Context
-withArity0BySpec d ctx =
-    { ctx | arity0BySpec = d }
-
-
 {-| Returns the context with the project configuration installed.
 -}
 withEcoConfig : Config.EcoConfig -> Context -> Context
 withEcoConfig cfg ctx =
     { ctx | ecoConfig = cfg }
-
-
-{-| Returns the context with the table of `List` templates installed
-(`Compiler.MonoOpt.ListTemplate`).
--}
-withListTemplates : ListTemplate.Templates -> Context -> Context
-withListTemplates t ctx =
-    { ctx | listTemplates = t }
 
 
 {-| Returns the context knowing the SpecId of the program's `main`.
@@ -921,17 +886,17 @@ collectUsedTypes ctx =
 `collectUsedTypes`. A type registered only because one asked for refers to it is
 left out. The list is empty when types are not being collected.
 
-They are in the order of their descriptor keys, which does not depend on what
-else was registered. That order needs type descriptors to be on (`typeDescsOn`).
+Each comes with its descriptor key (`StableNames.typeKeyPair`), and they are in the order
+of those, which does not depend on what else was registered. So type descriptors must be
+on (`typeDescsOn`).
 
 -}
-usedTypes : Context -> List Mono.MonoType
+usedTypes : Context -> List ( ( Int, Int ), Mono.MonoType )
 usedTypes ctx =
     ctx.typeRegistry.used
         |> Maybe.withDefault Dict.empty
-        |> Dict.foldl (\typeId t acc -> ( Dict.get typeId ctx.typeRegistry.typeDescPairs |> Maybe.withDefault ( 0, 0 ), t ) :: acc) []
+        |> Dict.foldl (\typeId t acc -> ( descPairOf ctx typeId, t ) :: acc) []
         |> List.sortBy Tuple.first
-        |> List.map Tuple.second
 
 
 {-| Returns whether the output describes types by type descriptors, one op per
@@ -948,12 +913,20 @@ typeDescsOn ctx =
 -}
 typeDescSymbolOf : Context -> Int -> String
 typeDescSymbolOf ctx typeId =
+    StableNames.typeDescSymbol (descPairOf ctx typeId)
+
+
+{-| Returns the descriptor key of the type whose TypeId is `typeId`. Crashes where
+`typeDescSymbolOf` does.
+-}
+descPairOf : Context -> Int -> ( Int, Int )
+descPairOf ctx typeId =
     case Dict.get typeId ctx.typeRegistry.typeDescPairs of
         Just pair ->
-            StableNames.typeDescSymbol pair
+            pair
 
         Nothing ->
-            crash ("Context.typeDescSymbolOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_114)")
+            crash ("Context.descPairOf: type id " ++ String.fromInt typeId ++ " has no type descriptor (CGEN_114)")
 
 
 {-| Returns the attribute that names the type whose TypeId is `typeId`: a reference
@@ -971,7 +944,7 @@ typeIdAttr ctx typeId =
 
 {-| Returns the context in which to generate the next alternative region of
 a branch op: `afterPrevious`, the context after the previous alternative,
-with `varMappings` and `localEvaluatorParams` taken from `base`, the context
+with `varMappings`, `localEvaluatorParams`, `fusionScope` and `leftLets` taken from `base`, the context
 before the branch op.
 -}
 ctxForSiblingRegion : Context -> Context -> Context
@@ -979,11 +952,13 @@ ctxForSiblingRegion base afterPrevious =
     { afterPrevious
         | varMappings = base.varMappings
         , localEvaluatorParams = base.localEvaluatorParams
+        , fusionScope = base.fusionScope
+        , leftLets = base.leftLets
     }
 
 
 {-| Returns the context in which to continue after a branch op: `afterBranch`,
-the context after its last alternative, with `varMappings` taken from `base`,
+the context after its last alternative, with `varMappings`, `fusionScope` and `leftLets` taken from `base`,
 the context before the op. `localEvaluatorParams` is left as `afterBranch` has
 it.
 -}
@@ -991,6 +966,8 @@ ctxAfterBranchOp : Context -> Context -> Context
 ctxAfterBranchOp base afterBranch =
     { afterBranch
         | varMappings = base.varMappings
+        , fusionScope = base.fusionScope
+        , leftLets = base.leftLets
     }
 
 
@@ -1039,6 +1016,11 @@ lookupVar ctx name =
 
 
 {-| Returns the context with `name` bound to `ssaVar` of type `mlirTy`.
+
+What every other table keyed by local name says of a variable of the same name is hidden: `splitAggParams` and
+`localEvaluatorParams` lose the entry. In `fusionScope` the name is entered as one that bytes fusion cannot look through.
+`addDecoderExpr` can then say what a `let` bound it to.
+
 -}
 addVarMapping : String -> String -> MlirType -> Context -> Context
 addVarMapping name ssaVar mlirTy ctx =
@@ -1049,16 +1031,87 @@ addVarMapping name ssaVar mlirTy ctx =
             , mlirType = mlirTy
             }
     in
-    { ctx | varMappings = Dict.insert name info ctx.varMappings }
+    { ctx
+        | varMappings = Dict.insert name info ctx.varMappings
+        , fusionScope = Scope.bindOther name ctx.fusionScope
+        , splitAggParams = Dict.remove name ctx.splitAggParams
+        , localEvaluatorParams = Dict.remove name ctx.localEvaluatorParams
+    }
 
 
-{-| Returns the context with `expr` recorded as the expression bound to
-`name`, so that bytes decoder fusion can see through a variable to the
-decoder it names.
+{-| Returns the context with `expr` recorded as the expression a `let` bound to
+`name`, so that bytes fusion can see through a variable to the
+encoder or decoder it names. It holds until the scope of the `let` is left (`leaveScope`).
 -}
 addDecoderExpr : String -> Mono.MonoExpr -> Context -> Context
 addDecoderExpr name expr ctx =
-    { ctx | decoderExprs = Dict.insert name expr ctx.decoderExprs }
+    { ctx | fusionScope = Scope.bindLet name expr ctx.fusionScope }
+
+
+{-| Returns `ctx`, the context after an expression that binds names, with `fusionScope` as it was in `outer`, the context
+from before it.
+-}
+leaveScope : Context -> Context -> Context
+leaveScope outer ctx =
+    { ctx | fusionScope = outer.fusionScope }
+
+
+{-| Returns `ctx` with every table keyed by local name as it was in `outer`. It is for code that has been compiled in place, such as the body
+of a lambda, whose names can be those of variables around it.
+-}
+leaveInPlace : Context -> Context -> Context
+leaveInPlace outer ctx =
+    { ctx
+        | varMappings = outer.varMappings
+        , fusionScope = outer.fusionScope
+        , localEvaluatorParams = outer.localEvaluatorParams
+        , splitAggParams = outer.splitAggParams
+        , leftLets = outer.leftLets
+    }
+
+
+{-| As `leaveInPlace`, after an expression that binds `names`, whose code always runs before what follows. Their values, and those of
+the `let`s inside it, are still computed before the code that follows, so
+`leftLets` keeps them for `reuseLets`.
+-}
+leaveLet : List String -> Context -> Context -> Context
+leaveLet names outer ctx =
+    let
+        left : Context
+        left =
+            leaveInPlace outer ctx
+    in
+    { left
+        | leftLets =
+            List.foldl
+                (\name acc ->
+                    case Dict.get name ctx.varMappings of
+                        Just info ->
+                            Dict.insert name info acc
+
+                        Nothing ->
+                            acc
+                )
+                ctx.leftLets
+                names
+    }
+
+
+{-| Brings `names` back into scope, each with the value that `leaveLet` kept for it.
+-}
+reuseLets : Set.Set String -> Context -> Context
+reuseLets names ctx =
+    Set.foldl
+        (\name acc ->
+            case Dict.get name ctx.leftLets of
+                Just info ->
+                    addVarMapping name info.ssaVar info.mlirType acc
+
+                Nothing ->
+                    acc
+        )
+        ctx
+        names
 
 
 
@@ -1306,9 +1359,22 @@ the compile.
 -}
 signatureOf : Int -> Context -> FuncSignature
 signatureOf specId ctx =
-    case Array.get specId ctx.signatures of
-        Just (Just sig) ->
+    case Reads.inSlice specId ctx.tables.signatures of
+        Just sig ->
             sig
 
-        _ ->
+        Nothing ->
             crash ("Context.signatureOf: MONO_011 no node for SpecId " ++ String.fromInt specId)
+
+
+{-| Returns the name of the function of `specId`, which references and the function use alike.
+A SpecId without a registry entry crashes the compile.
+-}
+symbolOf : Int -> Context -> String
+symbolOf specId ctx =
+    case Reads.inSlice specId ctx.tables.symbols of
+        Just symbol ->
+            symbol
+
+        Nothing ->
+            crash ("Context.symbolOf: MONO_005 no registry entry for SpecId " ++ String.fromInt specId)

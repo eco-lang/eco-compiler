@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Solver.Store exposing
     ( loadType, unifyStep, zonkToMono
     , rezonkSettled
-    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+    , LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortEndlessS, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
     )
 
 {-| The solver engine specializes a definition by unifying types in a union-find
@@ -65,7 +65,7 @@ statistics.
 
 @docs loadType, unifyStep, zonkToMono
 @docs rezonkSettled
-@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
+@docs LoadCtx, LssZonkAcc, SetWriteCtx, ZonkCtx, addSlotSource, aliasBodyEligible, aliasKeyOf, arrowParts, arrowSetSlot, classifyDirect, foldSetWrites, groundNoArrowWith, isGroundNoArrow, loadTypeC, loadTypeOfUse, loadTypeIsolated, loadTypeIsolatedWithArrows, loadTypeS, loadTypeWithArrows, monoTypeToVarS, poisonArrowSets, qInferenceCensus, qOnFor, qShadowCensus, resolveSlotMembers, resolveSlotMembersWith, setWriteCtx, unifyBestEffortEndlessS, unifyBestEffortStoreS, unifySlotWithSet, unifySlotWithSetC, unifyStrict, unifyStrictS
 
 -}
 
@@ -1018,10 +1018,10 @@ instead.
 unifyStep : Vars.Variable -> Vars.Variable -> Engine.S -> ( Bool, Engine.S )
 unifyStep v1 v2 s0 =
     let
-        ( ok, store1 ) =
-            Unify.unifyBoolS v1 v2 s0.store
+        ( outcome, store1 ) =
+            Unify.unifyOutcomeS v1 v2 s0.store
     in
-    ( ok, { s0 | store = store1 } )
+    ( outcome == Unify.Unified, { s0 | store = store1 } )
 
 
 {-| Unifies two store Points as a `Step`, aborting the process with a
@@ -1084,6 +1084,19 @@ unifyStrictS ctx v1 v2 s0 =
                            )
                     )
                 )
+
+
+{-| Unifies two Points as `unifyBestEffortStoreS` does, and tells whether the attempt
+was given up because it would have had no end (`Unify.Endless`).
+-}
+unifyBestEffortEndlessS : Vars.Variable -> Vars.Variable -> Engine.S -> ( Bool, Engine.S )
+unifyBestEffortEndlessS v1 v2 s =
+    case Unify.unifyOutcomeS v1 v2 s.store of
+        ( Unify.Unified, store1 ) ->
+            ( False, { s | store = store1 } )
+
+        ( outcome, _ ) ->
+            ( outcome == Unify.Endless, s )
 
 
 {-| Unifies two Points, keeping the result on success. On a mismatch the store

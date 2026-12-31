@@ -61,6 +61,7 @@ import Compiler.IR.Canonical.Interface as I
 import Compiler.Json.Encode as E
 import Data.NonEmptyList as NE
 import Dict
+import Maybe.Extra as Maybe
 import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Utils.Main as Utils
@@ -75,13 +76,24 @@ import Utils.Task.Extra as Task
 `outputFile`, for the project at `root` built in the build dir
 `maybeBuildDir`.
 
-Fails with `GenerateCannotLoadArtifacts`, and writes nothing, when the interface
-of a cached root cannot be read. The MVar that holds the interface of a cached
+Fails with `GenerateCannotLoadArtifacts`, which names the roots, and writes nothing, when
+the interface of a cached root cannot be read. The MVar that holds the interface of a cached
 root must not have been dropped yet, or the program crashes.
 
 -}
 write : FilePath -> Maybe String -> FilePath -> Build.Artifacts -> Task Exit.Make ()
 write root maybeBuildDir outputFile (Build.Artifacts artifacts) =
+    let
+        names : List ModuleName.Raw
+        names =
+            NE.toList (Build.getRootNames (Build.Artifacts artifacts))
+
+        unread : List (Maybe a) -> List ModuleName.Raw
+        unread found =
+            List.map2 Tuple.pair names found
+                |> List.filter (Tuple.second >> Maybe.isNothing)
+                |> List.map Tuple.first
+    in
     Task.mapM (rootInterface root maybeBuildDir artifacts.modules) (NE.toList artifacts.roots)
         |> Task.andThen
             (\found ->
@@ -90,7 +102,7 @@ write root maybeBuildDir outputFile (Build.Artifacts artifacts) =
                         Task.io (E.write outputFile (encode modules))
 
                     Nothing ->
-                        Task.throw (Exit.MakeBadGenerate Exit.GenerateCannotLoadArtifacts)
+                        Task.throw (Exit.MakeBadGenerate (Exit.GenerateCannotLoadArtifacts (unread found)))
             )
 
 
@@ -108,7 +120,7 @@ rootInterface root maybeBuildDir modules buildRoot =
                 Just (Build.Fresh _ iface _ _) ->
                     Task.succeed (Just ( name, iface ))
 
-                Just (Build.Cached _ _ ciMVar) ->
+                Just (Build.Cached _ _ _ ciMVar) ->
                     Task.io (Utils.readMVar Build.cachedInterfaceDecoder ciMVar)
                         |> Task.andThen
                             (\cached ->
@@ -116,8 +128,8 @@ rootInterface root maybeBuildDir modules buildRoot =
                                     Build.Loaded iface ->
                                         Task.succeed (Just ( name, iface ))
 
-                                    Build.Unneeded ->
-                                        Task.io (File.readBinary I.interfaceDecoder (Stuff.eciWithBuildDir root maybeBuildDir name))
+                                    Build.Unneeded recorded ->
+                                        Task.io (File.readRecorded recorded I.interfaceDecoder (Stuff.eciWithBuildDir root maybeBuildDir name))
                                             |> Task.map (Maybe.map (\iface -> ( name, iface )))
 
                                     Build.Corrupted ->
@@ -145,7 +157,7 @@ findModule name modules =
                         Build.Fresh n _ _ _ ->
                             n
 
-                        Build.Cached n _ _ ->
+                        Build.Cached n _ _ _ ->
                             n
             in
             if moduleName == name then

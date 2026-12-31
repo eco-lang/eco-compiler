@@ -1,11 +1,12 @@
 module Compiler.IR.Mono.StableNames exposing
-    ( specSymbol, legacySpecSymbol, symbolOf, insertCafTag
-    , assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
+    ( specSymbol, legacySpecSymbol, symbolOf, symbolsOf, insertCafTag
+    , assignSpecSymbols, setSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
     , setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
     , lambdaSymbol, madeLambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
     , tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
     , typeKey, typeKeyPair, typeDescSymbol
     , displayName, canonicalToMLIRName, sanitizeName
+    , inlinePrefix, isInlineName, csePrefix, copySuffix, numberedPrefix, sortLocals
     )
 
 {-| An edit to one function of a program should not rename the code of unrelated
@@ -52,13 +53,14 @@ A specialization's symbol is `registry.symbols[specId]` when that is set
 not import `Compiler.GenerateMlir`; `Compiler.GenerateMlir.Names` exposes them
 to the back end.
 
-@docs specSymbol, legacySpecSymbol, symbolOf, insertCafTag
-@docs assignSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
+@docs specSymbol, legacySpecSymbol, symbolOf, symbolsOf, insertCafTag
+@docs assignSpecSymbols, setSpecSymbols, SpecNaming, TypeHasher, typeToken, childToken, walkType, walkGlobal, hashSpecKey, renderSpecKey
 @docs setSymbol, derivedSymbol, cafSymbols, checkUnique, legacySymbolCount
 @docs lambdaSymbol, madeLambdaSymbol, legacyLambdaSymbol, LambdaNaming, closureUids, lambdaSymbols, lambdaSymbolsOf, lambdaCensus
 @docs tailSymbol, lazySymbol, legacyTailSymbol, legacyLazySymbol
 @docs typeKey, typeKeyPair, typeDescSymbol
 @docs displayName, canonicalToMLIRName, sanitizeName
+@docs inlinePrefix, isInlineName, csePrefix, copySuffix, numberedPrefix, sortLocals
 
 -}
 
@@ -120,6 +122,25 @@ symbolOf registry specId =
             legacySpecSymbol registry specId
 
 
+{-| Returns the symbol (`symbolOf`) of every specialization of the registry, by SpecId, and `Nothing` for a
+SpecId that has none because its entry was cleared.
+-}
+symbolsOf : SpecializationRegistry -> Array (Maybe String)
+symbolsOf registry =
+    Array.initialize (max (Array.length registry.symbols) (Array.length registry.reverseMapping))
+        (\specId ->
+            case ( Array.get specId registry.symbols, Registry.lookupSpecKey specId registry ) of
+                ( Just "", Nothing ) ->
+                    Nothing
+
+                ( Nothing, Nothing ) ->
+                    Nothing
+
+                _ ->
+                    Just (symbolOf registry specId)
+        )
+
+
 {-| Inserts `_caf` before the last `_$_` of a specialization symbol, so
 `M_x_$_123` becomes `M_x_caf_$_123`. A symbol with no `_$_` gets `_caf` at its
 end.
@@ -132,7 +153,6 @@ insertCafTag sym =
 
         [] ->
             sym ++ "_caf"
-
 
 
 
@@ -502,29 +522,70 @@ appended.
 assignSpecSymbols : SpecNaming c -> c -> Array (Maybe ( Global, MonoType )) -> (Int -> Bool) -> SpecializationRegistry -> ( SpecializationRegistry, c, Int )
 assignSpecSymbols naming c0 keys isLive registry =
     let
-        ( named, c1 ) =
+        ( hashes, _, c1 ) =
             Array.foldl
-                (\entry ( i, acc, c ) ->
+                (\entry ( acc, i, c ) ->
                     case entry of
                         Just ( global, mt ) ->
                             if isLive i then
                                 case hashSpecKey naming.keyToken global mt c of
                                     ( h, c2 ) ->
-                                        ( i + 1, ( i, specSymbol global h ) :: acc, c2 )
+                                        ( ( i, h ) :: acc, i + 1, c2 )
 
                             else
-                                ( i + 1, acc, c )
+                                ( acc, i + 1, c )
 
                         Nothing ->
-                            ( i + 1, acc, c )
+                            ( acc, i + 1, c )
                 )
-                ( 0, [], c0 )
+                ( [], 0, c0 )
                 keys
-                |> (\( _, acc, c ) -> ( acc, c ))
+
+        ( registry1, clashes ) =
+            setSpecSymbols naming.fullMember keys hashes registry
+    in
+    ( registry1, c1, clashes )
+
+
+{-| Returns the registry with the symbols of the specs in `hashes`, which has the
+`hashSpecKey` of each, and how many symbols more than one of them would get. `keys` has the
+global and the type of each spec. The other arguments are those of `assignSpecSymbols`.
+-}
+setSpecSymbols : (Int -> String) -> Array (Maybe ( Global, MonoType )) -> List ( Int, Int ) -> SpecializationRegistry -> ( SpecializationRegistry, Int )
+setSpecSymbols fullMember keys hashes registry =
+    let
+        hashed : List ( ( Int, Int ), String )
+        hashed =
+            List.filterMap
+                (\( i, h ) ->
+                    Array.get i keys
+                        |> Maybe.andThen identity
+                        |> Maybe.map (\( global, _ ) -> ( ( i, h ), specSymbol global h ))
+                )
+                hashes
+
+        -- A symbol ends with the hash, so only specs with one hash can have one symbol.
+        shared : Dict Int Int
+        shared =
+            List.foldl (\( _, h ) d -> Dict.update h (\n -> Just (1 + Maybe.withDefault 0 n)) d) Dict.empty hashes
+                |> Dict.filter (\_ n -> n > 1)
 
         bySymbol : Dict String (List Int)
         bySymbol =
-            List.foldl (\( i, sym ) d -> Dict.update sym (\v -> Just (i :: Maybe.withDefault [] v)) d) Dict.empty named
+            if Dict.isEmpty shared then
+                Dict.empty
+
+            else
+                List.foldl
+                    (\( ( i, h ), sym ) d ->
+                        if Dict.member h shared then
+                            Dict.update sym (\v -> Just (i :: Maybe.withDefault [] v)) d
+
+                        else
+                            d
+                    )
+                    Dict.empty
+                    hashed
 
         clashes : List ( String, List Int )
         clashes =
@@ -549,7 +610,7 @@ assignSpecSymbols naming c0 keys isLive registry =
                             (\i ->
                                 case Array.get i keys |> Maybe.andThen identity of
                                     Just ( g, t ) ->
-                                        ( renderSpecKey naming.fullMember g t, i )
+                                        ( renderSpecKey fullMember g t, i )
 
                                     Nothing ->
                                         ( "", i )
@@ -572,13 +633,13 @@ assignSpecSymbols naming c0 keys isLive registry =
 
         symbols =
             List.foldl
-                (\( i, sym ) arr ->
+                (\( ( i, _ ), sym ) arr ->
                     Array.set i (Maybe.withDefault sym (Dict.get i renamed)) arr
                 )
                 (Array.repeat (max registry.nextId (Array.length keys)) "")
-                named
+                hashed
     in
-    ( { registry | symbols = symbols }, c1, List.length clashes )
+    ( { registry | symbols = symbols }, List.length clashes )
 
 
 {-| Returns `symbols` with `sym` at index `i`, padded with `""` first when it
@@ -626,7 +687,6 @@ owner's symbol (`derivedSymbol`).
 cafSymbols : SpecializationRegistry -> List ( SpecId, SpecId ) -> Array String -> Array String
 cafSymbols registry pairs symbols =
     List.foldl (\( owner, cafId ) acc -> setSymbol cafId (derivedSymbol registry owner insertCafTag) acc) symbols pairs
-
 
 
 {-| Returns `registry` when the symbols (`symbolOf`) of the specs that have a
@@ -691,6 +751,7 @@ legacySymbolCount nodes registry =
         ( 0, 0 )
         nodes
         |> Tuple.second
+
 
 
 -- ====== LAMBDAS ======
@@ -1122,7 +1183,7 @@ legacyLazySymbol arity enclosing opId =
 
 {-| Returns `name` as it appears inside a stable symbol: without its trailing
 digits and then without one trailing `_`, then passed through `sanitizeName`.
-So `mono_inline_57` becomes `mono_inline` and `go_pi3` becomes `go_pi`: the
+So `mono_inline$57` becomes `mono_inline` and `go$pi3` becomes `go_pi`: the
 digits of an inliner's run-wide counter are not needed, since the ordinal of the
 symbol keeps it unique. The result contains no `$`.
 -}
@@ -1135,13 +1196,100 @@ displayName name =
 
         noUnderscore : String
         noUnderscore =
-            if String.endsWith "_" noDigits then
+            if String.endsWith "_" noDigits || noDigits == inlinePrefix || noDigits == csePrefix then
                 String.dropRight 1 noDigits
+
+            else if String.endsWith copySuffix noDigits then
+                String.dropRight (String.length copySuffix) noDigits ++ "_pi"
 
             else
                 noDigits
     in
     sanitizeName noUnderscore
+
+
+{-| What the fresh names of `Compiler.MonoOpt.InlineSimplify` start with, before a number. Like every name the compiler makes for a
+local, they cannot be written in Elm: those have a `$` in them or start with a `_`. So none is ever the name of a
+variable of the program.
+-}
+inlinePrefix : String
+inlinePrefix =
+    "mono_inline$"
+
+
+{-| Returns whether `Compiler.MonoOpt.InlineSimplify` made the name.
+-}
+isInlineName : Name -> Bool
+isInlineName =
+    String.startsWith inlinePrefix
+
+
+{-| What the names of `Compiler.MonoOpt.Cse` start with, before a number.
+-}
+csePrefix : String
+csePrefix =
+    "mono_cse$"
+
+
+{-| What `Compiler.PreMono.InlineSimplify` puts after a name in a copied body, before a number.
+-}
+copySuffix : String
+copySuffix =
+    "$pi"
+
+
+{-| Returns the part before the number of a local name of the form `$ka<n>` or `mono_cse$<n>`, and `Nothing` for
+any other name. The solver engine makes names of the first form for arguments of a kernel call, and common subexpression
+elimination those of the second. The number comes from a counter, so an edit elsewhere can shift it.
+-}
+numberedPrefix : Name -> Maybe String
+numberedPrefix name =
+    let
+        after : String -> Maybe String
+        after prefix =
+            String.toInt (String.dropLeft (String.length prefix) name) |> Maybe.map (\_ -> prefix)
+    in
+    if String.startsWith "$ka" name then
+        after "$ka"
+
+    else if String.startsWith csePrefix name then
+        after csePrefix
+
+    else
+        Nothing
+
+
+{-| Returns the names of a list, each once, in an order that does not change when the numbers of the names with a
+`numberedPrefix` change. They are ordered as text, but names with one such prefix are ordered by where they first
+stand in the list.
+-}
+sortLocals : List Name -> List Name
+sortLocals names =
+    let
+        firstPlaces : Dict Name Int
+        firstPlaces =
+            List.foldl
+                (\name places ->
+                    if Dict.member name places then
+                        places
+
+                    else
+                        Dict.insert name (Dict.size places) places
+                )
+                Dict.empty
+                names
+    in
+    Dict.toList firstPlaces
+        |> List.sortBy
+            (\( name, place ) ->
+                case numberedPrefix name of
+                    Just prefix ->
+                        ( prefix, place )
+
+                    Nothing ->
+                        ( name, -1 )
+            )
+        |> List.map Tuple.first
 
 
 {-| Returns `s` without the digits it ends in.

@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.SpecFacts exposing
-    ( Facts, factsOfNode, collect, countsRow
-    , CtorTables, ctorTables
+    ( Facts, Constructor(..), factsOfNode, countsRow
+    , shapeOf, isConstant, constantOf
     )
 
 {-| Before code is generated for any function, some choices are made for the whole program:
@@ -13,14 +13,13 @@ So they are made from _facts_. The facts of a specialization are all that the ch
 need of its node. They are found from the node alone (`factsOfNode`), given the settings
 and the constructors of the types it mentions, so they can be kept from an earlier build.
 What depends on another specialization is left open in them, and is settled when the
-choice is made from the facts of all.
+choice is made from the facts of all (`Compiler.GenerateMlir.TablesRun`).
 
-@docs Facts, factsOfNode, collect, countsRow
-@docs CtorTables, ctorTables
+@docs Facts, Constructor, factsOfNode, countsRow
+@docs shapeOf, isConstant, constantOf
 
 -}
 
-import Array exposing (Array)
 import Compiler.Config as Config
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
@@ -34,7 +33,6 @@ import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Runtime.CtorTag as CtorTag
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.ListTemplate as ListTemplate
-import Kv exposing (Kv)
 
 
 {-| The facts of one specialization.
@@ -43,7 +41,8 @@ import Kv exposing (Kv)
   - `constructor` says which constructor it is, if it is one.
   - `structReturn`, `paramSplit` and `hashed` are for the choice of the functions with a
     `$sret`, `$psplit` and `$hashed` worker.
-  - `thunk` is its body, if it is a value that may be a constant thunk.
+  - `thunk` is what it asks of others and its body, if it is a value that may be a constant
+    thunk.
   - `listTemplate` is for the choice of the `List` functions that become one op.
   - `closures` are its closures as `StableNames.closureUids` gives them, for their
     symbols.
@@ -53,11 +52,11 @@ import Kv exposing (Kv)
 type alias Facts =
     { signature : Ctx.FuncSignature
     , constructor : Maybe Constructor
-    , structReturn : StructReturn.Facts
-    , paramSplit : ParamSplit.Facts
-    , thunk : Maybe Mono.MonoExpr
-    , hashed : HashedSpine.Facts
-    , listTemplate : Maybe ListTemplate.Facts
+    , structReturn : Maybe StructReturn.Row
+    , paramSplit : Maybe ParamSplit.Row
+    , thunk : Maybe ConstThunks.Thunk
+    , hashed : Maybe HashedSpine.Row
+    , listTemplate : Maybe ListTemplate.Row
     , closures : List ( Int, Maybe Int )
     , copyable : Bool
     }
@@ -87,11 +86,11 @@ factsOfNode config ctorShapes node =
 
             _ ->
                 Nothing
-    , structReturn = StructReturn.factsOf config ctorShapes node
-    , paramSplit = ParamSplit.factsOf config ctorShapes node
-    , thunk = ConstThunks.factsOf config.constThunks node
-    , hashed = HashedSpine.factsOf config node
-    , listTemplate = ListTemplate.factsOf config node
+    , structReturn = StructReturn.rowOf config ctorShapes node
+    , paramSplit = ParamSplit.rowOf config ctorShapes node
+    , thunk = ConstThunks.thunkOf config.constThunks node
+    , hashed = HashedSpine.rowOf config node
+    , listTemplate = ListTemplate.rowOf config node
     , closures =
         if config.names.stable then
             StableNames.closureUids node
@@ -100,14 +99,6 @@ factsOfNode config ctorShapes node =
             []
     , copyable = MonoInlineSimplify.isCopyable node
     }
-
-
-{-| Returns the facts of each node of a graph, by SpecId.
--}
-collect : Config.EcoConfig -> Mono.MonoGraph -> Array (Maybe Facts)
-collect config (Mono.MonoGraph { nodes, ctorShapes }) =
-    Array.map (Maybe.map (factsOfNode config ctorShapes)) nodes
-
 
 
 {-| Returns a row `workers <spec> <counts>` with how much there is of each kind of fact for the
@@ -135,9 +126,9 @@ countsRow config ctorShapes specId node =
             :: String.fromInt specId
             :: List.map String.fromInt
                 [ one facts.structReturn
-                , List.length (List.filterMap identity facts.paramSplit)
-                , List.length facts.hashed.seeds
-                , one facts.hashed.eligible
+                , List.length (List.filterMap identity (Maybe.withDefault [] facts.paramSplit))
+                , List.length (Maybe.withDefault [] (Maybe.map .seeds facts.hashed))
+                , one (Maybe.andThen .eligible facts.hashed)
                 , one facts.thunk
                 , one facts.listTemplate
                 ]
@@ -148,100 +139,71 @@ countsRow config ctorShapes specId node =
 -- ====== CONSTRUCTORS ======
 
 
-{-| Four tables of constructor specs, by SpecId.
+{-| Returns the shape of the constructor that the spec is, if it is one and its type is no enum.
+-}
+shapeOf : { a | constructor : Maybe Constructor } -> Maybe Mono.CtorShape
+shapeOf facts =
+    case facts.constructor of
+        Just (Ctor _ shape _) ->
+            Just shape
 
-`ctorBySpec` is the constructor's shape. Enum constructors are not in it.
+        _ ->
+            Nothing
 
-`nullConsBySpec` is the tag of a constructor that is a null-cons constant: each
-nullary one that `CtorTag.embedsAsNullCons` accepts, and each enum one (no enum is one
-of the embedded constants, see `Functions.generateEnum`). Whether the tag fits in a
-null-cons constant is not checked here.
 
-`constCtorBySpec` has the specs of `Maybe`'s `Nothing`, each with the name `"Nothing"`.
-`Nothing` is not a null-cons constructor (see `Compiler.IR.Runtime.CtorTag`), but its
-spec's whole body is a constant all the same. It is never an enum, as `Maybe` has
-`Just a`.
+{-| Tells whether the spec is a constant by itself: a constructor without fields that is a null-cons constant
+or `Maybe`'s `Nothing`.
 
-`nullWordBySpec` is the null word of a nullable type's nullary constructor.
-
-A reference to a spec in one of the last three can be emitted as the constant instead of
-a call.
+The null-cons constants are the constructors that `CtorTag.embedsAsNullCons` accepts and those of an enum
+(no enum is one of the embedded constants, see `Functions.generateEnum`). `Nothing` is not a null-cons
+constructor (see `Compiler.IR.Runtime.CtorTag`), but its spec's whole body is a constant all the same. It is
+never an enum, as `Maybe` has `Just a`.
 
 -}
-type alias CtorTables =
-    { ctorBySpec : Kv Int Mono.CtorShape
-    , nullConsBySpec : Kv Int Int
-    , constCtorBySpec : Kv Int String
-    , nullWordBySpec : Kv Int Mono.NullWord
-    }
+isConstant : { a | constructor : Maybe Constructor } -> Bool
+isConstant facts =
+    case facts.constructor of
+        Just (Ctor home shape _) ->
+            List.isEmpty shape.fieldTypes && (CtorTag.embedsAsNullCons home shape.name || isMaybeNothing home shape.name)
+
+        Just (Enum _) ->
+            True
+
+        Nothing ->
+            False
 
 
-{-| Builds the constructor tables from the facts of the nodes, by SpecId, and the nullable
-types.
+{-| Returns what a reference to the spec emits in place of a call, if it is a constructor without fields that has a
+constant: the null word of a nullable type, given those types, or what `isConstant` accepts. Whether the tag of a
+null-cons constant fits is not checked here.
 -}
-ctorTables : Mono.LayoutMap Mono.NullableInfo -> Array (Maybe Facts) -> CtorTables
-ctorTables nullable facts =
-    let
-        add : Int -> Constructor -> CtorTables -> CtorTables
-        add specId constructor acc =
-            case constructor of
-                Ctor home shape t ->
-                    let
-                        shaped : CtorTables
-                        shaped =
-                            { acc | ctorBySpec = Kv.insert specId shape acc.ctorBySpec }
-                    in
-                    if List.isEmpty shape.fieldTypes then
-                        addNullary specId home shape t shaped
+constantOf : Mono.LayoutMap Mono.NullableInfo -> { a | constructor : Maybe Constructor } -> Maybe Ctx.Arity0Ref
+constantOf nullable facts =
+    case facts.constructor of
+        Just (Ctor home shape t) ->
+            if not (List.isEmpty shape.fieldTypes) then
+                Nothing
 
-                    else
-                        shaped
+            else
+                case Mono.layoutMapGet t nullable of
+                    Just info ->
+                        Just (Ctx.NullWordRef info.nullWord)
 
-                Enum tag ->
-                    { acc | nullConsBySpec = Kv.insert specId tag acc.nullConsBySpec }
+                    Nothing ->
+                        if CtorTag.embedsAsNullCons home shape.name then
+                            Just (Ctx.NullConsRef shape.tag)
 
-        addNullary : Int -> ModuleName.Canonical -> Mono.CtorShape -> Mono.MonoType -> CtorTables -> CtorTables
-        addNullary specId home shape t acc =
-            { acc
-                | nullConsBySpec =
-                    if CtorTag.embedsAsNullCons home shape.name then
-                        Kv.insert specId shape.tag acc.nullConsBySpec
+                        else if isMaybeNothing home shape.name then
+                            Just Ctx.ConstCtorRef
 
-                    else
-                        acc.nullConsBySpec
-                , constCtorBySpec =
-                    if isMaybeNothing home shape.name then
-                        Kv.insert specId "Nothing" acc.constCtorBySpec
+                        else
+                            Nothing
 
-                    else
-                        acc.constCtorBySpec
-                , nullWordBySpec =
-                    case Mono.layoutMapGet t nullable of
-                        Just info ->
-                            Kv.insert specId info.nullWord acc.nullWordBySpec
+        Just (Enum tag) ->
+            Just (Ctx.NullConsRef tag)
 
-                        Nothing ->
-                            acc.nullWordBySpec
-            }
-    in
-    Array.foldl
-        (\maybeFacts ( specId, acc ) ->
-            case Maybe.andThen .constructor maybeFacts of
-                Just constructor ->
-                    ( specId + 1, add specId constructor acc )
-
-                Nothing ->
-                    ( specId + 1, acc )
-        )
-        ( 0
-        , { ctorBySpec = Kv.empty
-          , nullConsBySpec = Kv.empty
-          , constCtorBySpec = Kv.empty
-          , nullWordBySpec = Kv.empty
-          }
-        )
-        facts
-        |> Tuple.second
+        Nothing ->
+            Nothing
 
 
 {-| Tells whether the constructor `ctorName` of module `home` is `Maybe`'s

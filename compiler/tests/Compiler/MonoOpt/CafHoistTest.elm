@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.CafHoistTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.CafHoist.run`, without which a change to
+{-| Tests for `Compiler.MonoOpt.CafHoistRun.run`, without which a change to
 which subexpressions the pass moves, to how it shares one new definition
 between equal ones, or to how it adds that definition to the graph would go
 unnoticed.
@@ -64,11 +64,12 @@ The tests establish:
   - In data-only mode the number of hoists has no limit: with room for none the list
     is hoisted all the same.
 
+A call that specs of two modules share belongs to the module of the spec with the least symbol, which names it.
+
 Among what is not tested: candidates that contain a closure, which are minted
 once per site rather than shared; the exclusions for function-typed and
 `elm/bytes` candidates; tail-function bodies and closure capture expressions;
-an eligible subexpression inside a closed one that an exclusion rejects; the
-names given to new specs in `reverseMapping`; the crash on a registry whose
+an eligible subexpression inside a closed one that an exclusion rejects; the crash on a registry whose
 size does not match the node count; and the `origNodes` counter.
 
 -}
@@ -77,7 +78,8 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
-import Compiler.MonoOpt.CafHoist as CafHoist
+import Compiler.IR.Mono.Loaded as Loaded
+import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -95,7 +97,7 @@ suite =
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
+                        CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 stats.hoisted
@@ -121,28 +123,59 @@ suite =
                                 Expect.fail "expected node 0 body arg replaced by MonoVarGlobal 3"
                     ]
                     ()
+        , Test.test "a call that two modules share belongs to the module of the spec that names it" <|
+            \_ ->
+                let
+                    other : ModuleName.Canonical
+                    other =
+                        ModuleName.Canonical ( "author", "proj" ) "Other"
+
+                    -- The hoist of `closedCall` when these are the symbols of spec 0, in `home`, and spec 1, in `other`.
+                    hoistWith : String -> String -> ( Maybe Mono.Global, Maybe String )
+                    hoistWith first second =
+                        let
+                            (Mono.MonoGraph g) =
+                                withSymbols [ first, second, "M_n_$_7" ] testGraph
+
+                            reg =
+                                g.registry
+
+                            shared : Mono.MonoGraph
+                            shared =
+                                Mono.MonoGraph { g | registry = { reg | reverseMapping = Array.set 1 (Just ( Mono.Global other "h", fnTy )) reg.reverseMapping } }
+
+                            ( Mono.MonoGraph g1, _ ) =
+                                CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = False } shared
+                        in
+                        ( Array.get 3 g1.registry.reverseMapping |> Maybe.andThen identity |> Maybe.map Tuple.first, Array.get 3 g1.registry.symbols )
+                in
+                ( hoistWith "A_f_$_1" "B_h_$_2", hoistWith "C_f_$_1" "B_h_$_2" )
+                    |> Expect.equal
+                        ( ( Just (Mono.Global home "hoist$0"), Just "A_f_$_1_hoist_0" )
+                        , ( Just (Mono.Global other "hoist$0"), Just "B_h_$_2_hoist_0" )
+                        )
         , Test.test "re-running on the hoisted graph mints nothing (stability)" <|
             \_ ->
                 let
                     ( g1, _ ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
+                        CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = False } testGraph
 
                     ( _, stats2 ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } g1
+                        CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = False } g1
                 in
                 Expect.equal ( 0, 0 ) ( stats2.hoisted, stats2.sites )
         , Test.test "minNodes floor excludes small candidates" <|
             \_ ->
                 let
                     ( _, stats ) =
-                        CafHoist.run { minNodes = 10, maxHoists = 100, dataOnly = False } testGraph
+                        CafHoistRun.run { minNodes = 10, maxHoists = 100, dataOnly = False } testGraph
                 in
                 Expect.equal ( 0, 0 ) ( stats.hoisted, stats.sites )
         , Test.test "maxHoists budget stops minting and counts overflow" <|
             \_ ->
                 let
                     ( _, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 0, dataOnly = False } testGraph
+                        CafHoistRun.run { minNodes = 3, maxHoists = 0, dataOnly = False } testGraph
                 in
                 Expect.all
                     [ \_ -> Expect.equal 0 stats.hoisted
@@ -159,7 +192,7 @@ suite =
                         Just (funcNode 1 "y" (repeated "cd"))
 
                     ( Mono.MonoGraph g1, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 1, dataOnly = False }
+                        CafHoistRun.run { minNodes = 3, maxHoists = 1, dataOnly = False }
                             (Mono.MonoGraph
                                 { g
                                     | nodes =
@@ -178,7 +211,7 @@ suite =
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = False } debugGraph
+                        CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = False } debugGraph
 
                     unchanged sid =
                         \_ ->
@@ -226,7 +259,7 @@ strTy =
 the references to the three `String` kernels.
 
 That is not the real type of any of the three kernels. It does not matter
-here, because `CafHoist.run` judges a call by the result type recorded on the
+here, because `CafHoistRun.run` judges a call by the result type recorded on the
 call itself, not by the type of the function it calls.
 
 -}
@@ -319,7 +352,7 @@ floor and the hoist budget. The other fixtures are updates of it. Spec 0 (`f`) a
 both contain `closedCall`, and spec 2 (`n`) contains `closedScalarCall`.
 
 `registry.nextId` is 3 and `registry.reverseMapping` has three entries, one
-per node. `CafHoist.run` crashes unless both match the node count.
+per node. `CafHoistRun.run` crashes unless both match the node count.
 
 -}
 testGraph : Mono.MonoGraph
@@ -362,6 +395,7 @@ testGraph =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 
@@ -501,7 +535,7 @@ dataOnlyTests : Test
 dataOnlyTests =
     let
         runData closed =
-            CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } (dataGraph closed)
+            CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = True } (dataGraph closed)
 
         bodyOf (Mono.MonoGraph g) =
             case Array.get 2 g.nodes of
@@ -559,7 +593,7 @@ contentNameTests : Test
 contentNameTests =
     let
         hoistSymbol graph =
-            case CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
+            case CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
                 ( Mono.MonoGraph g1, _ ) ->
                     Array.get (Array.length g1.nodes - 1) g1.registry.symbols
 
@@ -590,7 +624,7 @@ contentNameTests =
                 )
 
         hoistSymbols specs graph =
-            case CafHoist.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
+            case CafHoistRun.run { minNodes = 3, maxHoists = 100, dataOnly = True } graph of
                 ( Mono.MonoGraph g1, _ ) ->
                     List.drop specs (Array.toList g1.registry.symbols)
 
@@ -623,7 +657,7 @@ contentNameTests =
                         Expect.fail ("not one hoist and two: " ++ Debug.toString other)
         , Test.test "constant data is hoisted without a limit" <|
             \_ ->
-                CafHoist.run { minNodes = 3, maxHoists = 0, dataOnly = True } (dataGraph wordGapList)
+                CafHoistRun.run { minNodes = 3, maxHoists = 0, dataOnly = True } (dataGraph wordGapList)
                     |> Tuple.second
                     |> (\stats -> ( stats.hoisted, stats.skippedBudget ))
                     |> Expect.equal ( 1, 0 )

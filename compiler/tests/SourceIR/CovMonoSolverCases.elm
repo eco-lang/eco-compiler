@@ -35,8 +35,8 @@ The cases, by label:
     different fields, and records of accessors), applied with more arguments
     than one, and put in a list.
   - "unused local tail-recursive function": A `let` binds a tail-recursive `go`
-    that the body never calls, next to a used one, so one local tail-recursive
-    function is translated with no recorded instance.
+    that the body never calls, next to a used one. Typed local optimization
+    leaves it out, so only the used one is translated.
   - "literals typed by aliases": List, record and tuple literals annotated
     through aliases, plain and parameterized (`Ints`, `R`, `P`, `Pair a`, `Box
     a`), nested in each other.

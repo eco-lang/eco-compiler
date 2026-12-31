@@ -1,4 +1,7 @@
-module Compiler.GenerateMlir.ConstThunks exposing (factsOf, build, report)
+module Compiler.GenerateMlir.ConstThunks exposing
+    ( Thunk, thunkOf
+    , Class, Ask(..), classify, nullaryBody, refuseReason, isPureCall
+    )
 
 {-| A top-level value that is not a function is compiled as a _thunk_: a function
 of no parameters, which a reference to the value normally calls. Behind a call, the value
@@ -7,12 +10,15 @@ that uses it. This module decides which thunks are simple and pure enough that t
 back end may emit the thunk's own body at a reference instead of the call. Such a
 thunk is a _constant thunk_.
 
-`build` returns the bodies of the admitted thunks by SpecId, for the
-`ConstThunkRef` entries of `Compiler.GenerateMlir.Context`'s `arity0BySpec`. It is not
-given the program's nodes, but the bodies that may be admitted, which `factsOf` finds one
-node at a time, so that they can be kept from an earlier build.
+Whether a thunk is one depends on its body, and on other specs where the body refers to
+them. `classify` looks at a body alone, and gives what must hold of the others (`Ask`) for it to
+be admitted. `Compiler.GenerateMlir.ConstThunksRun` decides which thunks are, from what each one
+asks and without the bodies. So what a thunk asks can be kept from an earlier build, under
+its symbol and with the symbols of the specs asked about in place of their SpecIds, and
+its body is needed only where it is emitted.
+
 The graph is not changed, and the thunk's own function is still emitted, as
-`Context` describes for that table.
+`Compiler.GenerateMlir.Context.Tables` describes for `constants`.
 
 A _candidate_ is a `MonoDefine` whose signature has no parameters, other than
 the program's static `main`. Which candidates are admitted depends on the
@@ -21,8 +27,7 @@ _phase_, an integer that turns the analysis on in steps.
 At phase 1 or above, a candidate is admitted when its body is a literal other
 than a String, `()`, a kernel float constant (`pi` or `e`), or a reference to
 another nullary spec that is a null-cons constant, a well-known constant such
-as `Nothing` (the `nullCons` and `constCtor` maps `build` is given), or itself
-an admitted thunk.
+as `Nothing`, or itself an admitted thunk.
 
 At phase 2 or above, a candidate is also admitted when its body is _closed_:
 built from those phase-1 shapes, references to locals its own `let`s bind,
@@ -33,56 +38,49 @@ arguments, that `Compiler.IR.Kernel.Intrinsics` maps to an operation this module
 counts as pure arithmetic, or kernel `Basics.logBase` with two arguments.
 Integer power is among the operations that are not counted.
 
-A thunk whose classification leads back to itself crashes the compile.
-
-`report` runs the same analysis to produce a census of it.
-
-@docs factsOf, build, report
+@docs Thunk, thunkOf
+@docs Class, Ask, classify, nullaryBody, refuseReason, isPureCall
 
 -}
 
-import Array exposing (Array)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
-import Compiler.GenerateMlir.Context as Ctx
 import Compiler.IR.Kernel.Intrinsics as KernelIntrinsics
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Registry as Registry
-import Dict
-import Kv exposing (Kv)
-import Set
-import System.Crash
+import Set exposing (Set)
 
 
-{-| What the analysis asks about the program, and the phase it runs at.
-
-`candidateBody` is the body of a spec that is a candidate. `isNullary` tells whether a
-spec has no parameters, and `isConstant` whether it is a null-cons or a well-known
-constant. `isPureCall` tells whether a call of a spec, with arguments and a result of
-these types, lowers to pure arithmetic.
-
+{-| A thunk that may be admitted: what must hold of other specs for that, and its body.
 -}
-type alias Env =
-    { phase : Int
-    , candidateBody : Int -> Maybe Mono.MonoExpr
-    , isNullary : Int -> Bool
-    , isConstant : Int -> Bool
-    , isPureCall : Int -> List Mono.MonoType -> Mono.MonoType -> Bool
+type alias Thunk =
+    { asks : List Ask
+    , body : Mono.MonoExpr
     }
 
 
-{-| The outcome of classifying one spec: admitted as a constant thunk or not.
+{-| Something that must hold of another spec for a thunk to be admitted. `Constant` is that the
+spec has no parameters and is a null-cons or a well-known constant, or an admitted thunk.
+`PureCall` is that a call of it with arguments and a result of these types is pure
+arithmetic (`isPureCall`).
+-}
+type Ask
+    = Constant Mono.SpecId
+    | PureCall Mono.SpecId (List Mono.MonoType) Mono.MonoType
 
-`Admit` carries the shape that admitted it: `"literal"`, `"unit"`, `"kconst"`
-(a kernel float constant), `"alias"` or `"closed"`, and the admitted body.
 
-`Refuse` carries the reason, a short word such as `"str"`, `"size"` or
-`"notThunk"`.
+{-| What a body alone says.
+
+`shape` is the shape that admits it: `"literal"`, `"unit"`, `"kconst"` (a kernel float
+constant), `"alias"` or `"closed"`. `tooBig` is set for a closed body with more than `maxNodes`
+nodes, which is not admitted. `asks` is what must hold of other specs, in the order that the body
+refers to them.
 
 -}
-type Verdict
-    = Admit String Mono.MonoExpr
-    | Refuse String
+type alias Class =
+    { shape : String
+    , tooBig : Bool
+    , asks : List Ask
+    }
 
 
 {-| The largest number of nodes a closed body may have and still be admitted.
@@ -92,36 +90,30 @@ maxNodes =
     24
 
 
-{-| Returns the body of a node that may be admitted, judged as if every other spec it
-refers to were what admits it, and `Nothing` for a node that cannot be. The result
-depends on the phase and the node alone.
+{-| Returns the thunk that a node may be, at this phase, or `Nothing` for a node that cannot be admitted
+whatever holds of other specs.
 -}
-factsOf : Int -> Mono.MonoNode -> Maybe Mono.MonoExpr
-factsOf phase node =
+thunkOf : Int -> Mono.MonoNode -> Maybe Thunk
+thunkOf phase node =
     if phase <= 0 then
         Nothing
 
     else
-        let
-            obliging : Env
-            obliging =
-                { phase = phase
-                , candidateBody = \_ -> Nothing
-                , isNullary = \_ -> True
-                , isConstant = \_ -> True
-                , isPureCall = \_ _ _ -> True
-                }
+        case nullaryBody node of
+            Just body ->
+                case classify phase body of
+                    Just class ->
+                        if class.tooBig then
+                            Nothing
 
-            admissible : Mono.MonoExpr -> Maybe Mono.MonoExpr
-            admissible body =
-                case classifyBody obliging Set.empty body Dict.empty of
-                    ( Admit _ _, _ ) ->
-                        Just body
+                        else
+                            Just { asks = class.asks, body = body }
 
-                    ( Refuse _, _ ) ->
+                    Nothing ->
                         Nothing
-        in
-        Maybe.andThen admissible (nullaryBody node)
+
+            Nothing ->
+                Nothing
 
 
 {-| Returns the body of a definition that has no parameters.
@@ -143,299 +135,138 @@ nullaryBody node =
             Nothing
 
 
-{-| Returns the body of every admitted constant thunk, keyed by its SpecId,
-given the phase, the program's specs, the bodies that may be admitted (`factsOf`), the
-static main, and the null-cons and well-known-constant maps. At phase 0 or below the
-result is empty.
+{-| Returns what a body says at this phase: a phase-1 shape, or at phase 2 or above a closed body. The result is
+`Nothing` when the body is neither, whatever holds of other specs.
 -}
-build :
-    Int
-    -> Mono.SpecializationRegistry
-    -> Array (Maybe Ctx.FuncSignature)
-    -> Array (Maybe Mono.MonoExpr)
-    -> Mono.MainInfo
-    -> Kv Int Int
-    -> Kv Int String
-    -> Kv Int Mono.MonoExpr
-build phase registry signatures bodies main nullCons constCtor =
-    if phase <= 0 then
-        Kv.empty
+classify : Int -> Mono.MonoExpr -> Maybe Class
+classify phase body =
+    case phase1Shape body of
+        Just ( shape, asks ) ->
+            Just { shape = shape, tooBig = False, asks = asks }
 
-    else
-        Dict.foldl
-            (\specId v acc ->
-                case v of
-                    Admit _ body ->
-                        Kv.insert specId body acc
-
-                    Refuse _ ->
-                        acc
-            )
-            Kv.empty
-            (classifyAll (mkEnv phase registry signatures bodies main nullCons constCtor) bodies)
-
-
-{-| Builds the analysis environment from `build`'s arguments. The static `main` is never
-a candidate.
--}
-mkEnv :
-    Int
-    -> Mono.SpecializationRegistry
-    -> Array (Maybe Ctx.FuncSignature)
-    -> Array (Maybe Mono.MonoExpr)
-    -> Mono.MainInfo
-    -> Kv Int Int
-    -> Kv Int String
-    -> Env
-mkEnv phase registry signatures bodies (Mono.StaticMain mainSpec) nullCons constCtor =
-    { phase = phase
-    , candidateBody =
-        \specId ->
-            if specId == mainSpec then
+        Nothing ->
+            if phase < 2 then
                 Nothing
 
             else
-                Array.get specId bodies |> Maybe.andThen identity
-    , isNullary =
-        \specId ->
-            case Array.get specId signatures of
-                Just (Just sig) ->
-                    List.isEmpty sig.paramTypes
-
-                _ ->
-                    False
-    , isConstant = \specId -> Kv.member specId nullCons || Kv.member specId constCtor
-    , isPureCall =
-        \specId argTypes resultType ->
-            case ( Registry.lookupSpecKey specId registry, Array.get specId signatures ) of
-                ( Just ( Mono.Global (ModuleName.Canonical pkg moduleName) name, _ ), Just (Just sig) ) ->
-                    pkg
-                        == Pkg.core
-                        && List.length sig.paramTypes
-                        == List.length argTypes
-                        && pureIntrinsic (KernelIntrinsics.kernelIntrinsic moduleName name argTypes resultType)
-
-                _ ->
-                    False
-    }
+                closed Set.empty body { size = 0, asks = [] }
+                    |> Maybe.map (\found -> { shape = "closed", tooBig = found.size > maxNodes, asks = List.reverse found.asks })
 
 
-{-| Returns the verdict for every candidate among `bodies`, visiting the specs in SpecId
-order. The verdicts are memoised as they are found, because an alias or a closed body
-can need the verdict of a thunk it references.
+{-| Returns the shape of a body of phase 1, with what it asks, or `Nothing`.
 -}
-classifyAll : Env -> Array (Maybe Mono.MonoExpr) -> Dict.Dict Int Verdict
-classifyAll env bodies =
-    Tuple.second
-        (Array.foldl
-            (\_ ( specId, memo ) ->
-                ( specId + 1
-                , case env.candidateBody specId of
-                    Just _ ->
-                        Tuple.second (verdictOf env Set.empty specId memo)
-
-                    Nothing ->
-                        memo
-                )
-            )
-            ( 0, Dict.empty )
-            bodies
-        )
-
-
-{-| Returns the verdict for a spec, and the memo extended with it.
-
-A spec that is not a candidate is refused, and that refusal is not memoised.
-A spec in `inProgress` is already being classified further up, so reaching it
-again means that values with no parameters refer to each other in a cycle. Elm
-rejects such a recursive group in source code, so this is taken for a compiler
-bug and crashes the compile.
-
--}
-verdictOf : Env -> Set.Set Int -> Int -> Dict.Dict Int Verdict -> ( Verdict, Dict.Dict Int Verdict )
-verdictOf env inProgress specId memo =
-    case Dict.get specId memo of
-        Just v ->
-            ( v, memo )
-
-        Nothing ->
-            if Set.member specId inProgress then
-                System.Crash.crash
-                    ("ConstThunks.verdictOf: cycle of nullary values through SpecId "
-                        ++ String.fromInt specId
-                        ++ " (the canonicalizer rejects recursive values with no parameters)"
-                    )
-
-            else
-                case env.candidateBody specId of
-                    Just body ->
-                        let
-                            ( v, memo1 ) =
-                                classifyBody env (Set.insert specId inProgress) body memo
-                        in
-                        ( v, Dict.insert specId v memo1 )
-
-                    Nothing ->
-                        ( Refuse "notThunk", memo )
-
-
-{-| Returns the verdict for a candidate's body: a phase-1 shape first, then,
-at phase 2 or above, a closed body within `maxNodes`.
--}
-classifyBody : Env -> Set.Set Int -> Mono.MonoExpr -> Dict.Dict Int Verdict -> ( Verdict, Dict.Dict Int Verdict )
-classifyBody env inProgress body memo =
-    case phase1Class env inProgress body memo of
-        ( Just cls, memo1 ) ->
-            ( Admit cls body, memo1 )
-
-        ( Nothing, memo1 ) ->
-            if env.phase < 2 then
-                ( Refuse (refuseReason body), memo1 )
-
-            else
-                let
-                    ( ok, size, memo2 ) =
-                        closed env inProgress Set.empty body memo1
-                in
-                if ok && size <= maxNodes then
-                    ( Admit "closed" body, memo2 )
-
-                else if ok then
-                    ( Refuse "size", memo2 )
-
-                else
-                    ( Refuse (refuseReason body), memo2 )
-
-
-{-| Returns the class of a body that is a phase-1 shape, or `Nothing`.
-
-A reference to another spec is an alias when that spec has no parameters and
-is in the null-cons or well-known-constant map, or is itself admitted.
-
--}
-phase1Class : Env -> Set.Set Int -> Mono.MonoExpr -> Dict.Dict Int Verdict -> ( Maybe String, Dict.Dict Int Verdict )
-phase1Class env inProgress body memo =
+phase1Shape : Mono.MonoExpr -> Maybe ( String, List Ask )
+phase1Shape body =
     case body of
         Mono.MonoLiteral lit _ ->
             case lit of
                 Mono.LStr _ ->
-                    ( Nothing, memo )
+                    Nothing
 
                 _ ->
-                    ( Just "literal", memo )
+                    Just ( "literal", [] )
 
         Mono.MonoUnit ->
-            ( Just "unit", memo )
+            Just ( "unit", [] )
 
         Mono.MonoVarKernel _ _ home name _ ->
-            case KernelIntrinsics.kernelFloatConstant home name of
-                Just _ ->
-                    ( Just "kconst", memo )
-
-                _ ->
-                    ( Nothing, memo )
+            KernelIntrinsics.kernelFloatConstant home name
+                |> Maybe.map (\_ -> ( "kconst", [] ))
 
         Mono.MonoVarGlobal _ target _ ->
-            if not (env.isNullary target) then
-                ( Nothing, memo )
-
-            else if env.isConstant target then
-                ( Just "alias", memo )
-
-            else
-                case verdictOf env inProgress target memo of
-                    ( Admit _ _, memo1 ) ->
-                        ( Just "alias", memo1 )
-
-                    ( Refuse _, memo1 ) ->
-                        ( Nothing, memo1 )
+            Just ( "alias", [ Constant target ] )
 
         _ ->
-            ( Nothing, memo )
+            Nothing
 
 
-{-| Tells whether `e` is closed, and how many nodes it has; `locals` are the
-names the enclosing `let`s bind.
+{-| What a walk over a closed body has found so far: the number of nodes, and what they ask,
+the last first.
+-}
+type alias Closed =
+    { size : Int
+    , asks : List Ask
+    }
+
+
+{-| Adds the nodes of `e` to `found`, or returns `Nothing` when `e` is not closed, whatever holds of other
+specs. `locals` are the names the enclosing `let`s bind.
 
 A `let` counts one node, and so does a call; a call's callee is not counted.
-When `e` is not closed, the size is not meaningful.
 
 -}
-closed : Env -> Set.Set Int -> Set.Set String -> Mono.MonoExpr -> Dict.Dict Int Verdict -> ( Bool, Int, Dict.Dict Int Verdict )
-closed env inProgress locals e memo =
+closed : Set String -> Mono.MonoExpr -> Closed -> Maybe Closed
+closed locals e found =
     case e of
         Mono.MonoVarLocal name _ ->
-            ( Set.member name locals, 1, memo )
+            if Set.member name locals then
+                Just { found | size = found.size + 1 }
+
+            else
+                Nothing
 
         Mono.MonoLet (Mono.MonoDef name rhs) inner _ ->
-            let
-                ( okR, sR, memo1 ) =
-                    closed env inProgress locals rhs memo
-            in
-            if not okR then
-                ( False, 0, memo1 )
-
-            else
-                let
-                    ( okB, sB, memo2 ) =
-                        closed env inProgress (Set.insert name locals) inner memo1
-                in
-                ( okB, 1 + sR + sB, memo2 )
+            closed locals rhs { found | size = found.size + 1 }
+                |> Maybe.andThen (closed (Set.insert name locals) inner)
 
         Mono.MonoCall _ callee args resultType _ ->
-            if not (pureCallee env callee args resultType) then
-                ( False, 0, memo )
-
-            else
-                List.foldl
-                    (\a ( ok, s, m ) ->
-                        if not ok then
-                            ( False, s, m )
-
-                        else
-                            let
-                                ( okA, sA, m1 ) =
-                                    closed env inProgress locals a m
-                            in
-                            ( okA, s + sA, m1 )
+            calleeAsks callee (List.map Mono.typeOf args) resultType
+                |> Maybe.andThen
+                    (\asks ->
+                        List.foldl
+                            (\arg -> Maybe.andThen (closed locals arg))
+                            (Just { size = found.size + 1, asks = asks ++ found.asks })
+                            args
                     )
-                    ( True, 1, memo )
-                    args
 
         _ ->
-            case phase1Class env inProgress e memo of
-                ( Just _, memo1 ) ->
-                    ( True, 1, memo1 )
-
-                ( Nothing, memo1 ) ->
-                    ( False, 0, memo1 )
+            phase1Shape e
+                |> Maybe.map (\( _, asks ) -> { size = found.size + 1, asks = asks ++ found.asks })
 
 
-{-| Tells whether a call to `callee` with `args` lowers to pure arithmetic.
+{-| Returns what must hold for a call of `callee` to lower to pure arithmetic, or `Nothing` when it
+does not.
 
-A kernel callee qualifies through `pureIntrinsic`. A global callee qualifies
-when it is an elm/core function given exactly as many arguments as it has
-parameters, and its home and name select a pure intrinsic. Kernel
-`Basics.logBase` qualifies with two arguments of any type.
+A kernel callee qualifies through `pureIntrinsic`, and kernel `Basics.logBase` with two
+arguments of any type. A global callee is asked about.
 
 -}
-pureCallee : Env -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Bool
-pureCallee env callee args resultType =
-    let
-        argTypes =
-            List.map Mono.typeOf args
-    in
+calleeAsks : Mono.MonoExpr -> List Mono.MonoType -> Mono.MonoType -> Maybe (List Ask)
+calleeAsks callee argTypes resultType =
     case callee of
-        Mono.MonoVarKernel _ _ "Basics" "logBase" _ ->
-            List.length args == 2
-
         Mono.MonoVarKernel _ _ home name _ ->
-            pureIntrinsic (KernelIntrinsics.kernelIntrinsic home name argTypes resultType)
+            if
+                if home == "Basics" && name == "logBase" then
+                    List.length argTypes == 2
+
+                else
+                    pureIntrinsic (KernelIntrinsics.kernelIntrinsic home name argTypes resultType)
+            then
+                Just []
+
+            else
+                Nothing
 
         Mono.MonoVarGlobal _ target _ ->
-            env.isPureCall target argTypes resultType
+            Just [ PureCall target argTypes resultType ]
 
         _ ->
+            Nothing
+
+
+{-| Tells whether a call of `global`, a function of `arity` parameters, lowers to pure arithmetic: it
+is an elm/core function given exactly as many arguments, and its home and name select a pure
+intrinsic.
+-}
+isPureCall : Mono.Global -> Int -> List Mono.MonoType -> Mono.MonoType -> Bool
+isPureCall global arity argTypes resultType =
+    case global of
+        Mono.Global (ModuleName.Canonical pkg moduleName) name ->
+            (pkg == Pkg.core)
+                && (arity == List.length argTypes)
+                && pureIntrinsic (KernelIntrinsics.kernelIntrinsic moduleName name argTypes resultType)
+
+        Mono.Accessor _ ->
             False
 
 
@@ -527,308 +358,3 @@ refuseReason body =
 
         _ ->
             "other"
-
-
-
--- ====== CENSUS ======
-
-
-{-| Returns a census of the analysis, as lines of text.
-
-The first line gives the phase, the number of candidates and of admitted
-thunks, and the count of each class and refusal reason. It ends with a count of
-the static references to admitted thunks that are found in define,
-tail-function and port bodies. Each further line shows a candidate whose name is
-one of `hashBase`, `branchFactor`, `shiftStep`, `bitMask` or `wordSize`, with its
-verdict and its body, abbreviated.
-
-The verdicts are computed at phase 2 or above whatever `phase` is. Below phase
-2, closed thunks are left out of the admitted count and the reference sites,
-but are still counted as `closed`, and an alias of a closed thunk counts as
-admitted, which it is not in `build`. At phase 0 thunks are counted as admitted
-too, though `build` admits none.
-
--}
-report :
-    Int
-    -> Mono.SpecializationRegistry
-    -> Array (Maybe Ctx.FuncSignature)
-    -> Array (Maybe Mono.MonoNode)
-    -> Mono.MainInfo
-    -> Kv Int Int
-    -> Kv Int String
-    -> String
-report phase registry signatures nodes main nullCons constCtor =
-    let
-        env =
-            mkEnv (max phase 2) registry signatures bodies main nullCons constCtor
-
-        bodies : Array (Maybe Mono.MonoExpr)
-        bodies =
-            Array.map (Maybe.andThen nullaryBody) nodes
-
-        verdicts =
-            classifyAll env bodies
-
-        count key =
-            Dict.foldl
-                (\_ v n ->
-                    if verdictKey v == key then
-                        n + 1
-
-                    else
-                        n
-                )
-                0
-                verdicts
-
-        admitted =
-            Dict.filter
-                (\_ v ->
-                    case v of
-                        Admit cls _ ->
-                            phase >= 2 || cls /= "closed"
-
-                        Refuse _ ->
-                            False
-                )
-                verdicts
-
-        sites =
-            Array.foldl
-                (\maybeNode n ->
-                    case maybeNode of
-                        Just node ->
-                            n + countRefs admitted (nodeExprs node)
-
-                        Nothing ->
-                            n
-                )
-                0
-                nodes
-
-        hot =
-            [ "hashBase", "branchFactor", "shiftStep", "bitMask", "wordSize" ]
-
-        hotLines =
-            Dict.foldl
-                (\specId v acc ->
-                    case Registry.lookupSpecKey specId registry of
-                        Just ( Mono.Global _ name, _ ) ->
-                            if List.member name hot then
-                                case Array.get specId nodes of
-                                    Just (Just (Mono.MonoDefine body _)) ->
-                                        ("[const-thunks]   " ++ name ++ " (spec " ++ String.fromInt specId ++ ") " ++ verdictKey v ++ ": " ++ showExpr registry 4 body)
-                                            :: acc
-
-                                    _ ->
-                                        acc
-
-                            else
-                                acc
-
-                        _ ->
-                            acc
-                )
-                []
-                verdicts
-    in
-    String.join "\n"
-        (("[const-thunks] phase="
-            ++ String.fromInt phase
-            ++ " candidates="
-            ++ String.fromInt (Dict.size verdicts)
-            ++ " admitted="
-            ++ String.fromInt (Dict.size admitted)
-            ++ " literal="
-            ++ String.fromInt (count "literal")
-            ++ " unit="
-            ++ String.fromInt (count "unit")
-            ++ " kconst="
-            ++ String.fromInt (count "kconst")
-            ++ " alias="
-            ++ String.fromInt (count "alias")
-            ++ " closed="
-            ++ String.fromInt (count "closed")
-            ++ " refused: str="
-            ++ String.fromInt (count "!str")
-            ++ " call="
-            ++ String.fromInt (count "!call")
-            ++ " let="
-            ++ String.fromInt (count "!let")
-            ++ " if="
-            ++ String.fromInt (count "!if")
-            ++ " size="
-            ++ String.fromInt (count "!size")
-            ++ " aliasTarget="
-            ++ String.fromInt (count "!aliasTarget")
-            ++ " other="
-            ++ String.fromInt (count "!other" + count "!notThunk")
-            ++ " sites="
-            ++ String.fromInt sites
-         )
-            :: List.reverse hotLines
-        )
-
-
-{-| Returns the census key of a verdict: the class, or the reason after a `!`.
--}
-verdictKey : Verdict -> String
-verdictKey v =
-    case v of
-        Admit cls _ ->
-            cls
-
-        Refuse r ->
-            "!" ++ r
-
-
-{-| Returns the expressions of a node that the census searches for references.
--}
-nodeExprs : Mono.MonoNode -> List Mono.MonoExpr
-nodeExprs node =
-    case node of
-        Mono.MonoDefine e _ ->
-            [ e ]
-
-        Mono.MonoTailFunc _ e _ ->
-            [ e ]
-
-        Mono.MonoPortIncoming e _ ->
-            [ e ]
-
-        Mono.MonoPortOutgoing e _ ->
-            [ e ]
-
-        _ ->
-            []
-
-
-{-| Counts the static references to admitted thunks in `exprs`.
-
-The count is an approximation. The branches of a `case` that are held in its
-decision tree are not searched, for example.
-
--}
-countRefs : Dict.Dict Int Verdict -> List Mono.MonoExpr -> Int
-countRefs admitted exprs =
-    List.foldl (\e n -> n + countRefsExpr admitted e) 0 exprs
-
-
-{-| Counts the static references to admitted thunks in one expression.
--}
-countRefsExpr : Dict.Dict Int Verdict -> Mono.MonoExpr -> Int
-countRefsExpr admitted e =
-    case e of
-        Mono.MonoVarGlobal _ s _ ->
-            if Dict.member s admitted then
-                1
-
-            else
-                0
-
-        Mono.MonoList _ xs _ ->
-            countRefs admitted xs
-
-        Mono.MonoClosure info body _ ->
-            countRefs admitted (body :: List.map (\( _, c, _ ) -> c) info.captures)
-
-        Mono.MonoCall _ f args _ _ ->
-            countRefs admitted (f :: args)
-
-        Mono.MonoTailCall _ args _ ->
-            countRefs admitted (List.map Tuple.second args)
-
-        Mono.MonoIf branches final _ ->
-            countRefs admitted (final :: List.concatMap (\( c, b ) -> [ c, b ]) branches)
-
-        Mono.MonoLet def body _ ->
-            case def of
-                Mono.MonoDef _ rhs ->
-                    countRefs admitted [ rhs, body ]
-
-                Mono.MonoTailDef _ _ rhs ->
-                    countRefs admitted [ rhs, body ]
-
-        Mono.MonoDestruct _ body _ ->
-            countRefsExpr admitted body
-
-        Mono.MonoCase _ _ _ branches _ ->
-            countRefs admitted (List.map Tuple.second branches)
-
-        Mono.MonoRecordCreate fields _ ->
-            countRefs admitted (List.map Tuple.second fields)
-
-        Mono.MonoRecordAccess r _ _ ->
-            countRefsExpr admitted r
-
-        Mono.MonoRecordUpdate r fields _ ->
-            countRefs admitted (r :: List.map Tuple.second fields)
-
-        Mono.MonoTupleCreate _ xs _ ->
-            countRefs admitted (Mono.tupleToList xs)
-
-        _ ->
-            0
-
-
-{-| Returns a short S-expression for an expression, down to `depth` levels,
-with `…` below that. A long String is cut short, and a form that has no notation
-here is shown as `<expr>`.
--}
-showExpr : Mono.SpecializationRegistry -> Int -> Mono.MonoExpr -> String
-showExpr registry depth e =
-    if depth <= 0 then
-        "…"
-
-    else
-        case e of
-            Mono.MonoLiteral lit _ ->
-                case lit of
-                    Mono.LBool b ->
-                        if b then
-                            "True"
-
-                        else
-                            "False"
-
-                    Mono.LInt i ->
-                        String.fromInt i
-
-                    Mono.LFloat f ->
-                        String.fromFloat f
-
-                    Mono.LChar c ->
-                        "'" ++ c ++ "'"
-
-                    Mono.LStr s ->
-                        "\"" ++ String.left 16 s ++ "\""
-
-            Mono.MonoUnit ->
-                "()"
-
-            Mono.MonoVarLocal n _ ->
-                n
-
-            Mono.MonoVarGlobal _ s _ ->
-                case Registry.lookupSpecKey s registry of
-                    Just ( Mono.Global _ name, _ ) ->
-                        "@" ++ name
-
-                    _ ->
-                        "@" ++ String.fromInt s
-
-            Mono.MonoVarKernel _ _ home name _ ->
-                "K." ++ home ++ "." ++ name
-
-            Mono.MonoCall _ f args _ _ ->
-                "(" ++ String.join " " (showExpr registry (depth - 1) f :: List.map (showExpr registry (depth - 1)) args) ++ ")"
-
-            Mono.MonoLet (Mono.MonoDef n rhs) body _ ->
-                "(let " ++ n ++ " " ++ showExpr registry (depth - 1) rhs ++ " " ++ showExpr registry (depth - 1) body ++ ")"
-
-            Mono.MonoIf _ _ _ ->
-                "(if …)"
-
-            _ ->
-                "<expr>"

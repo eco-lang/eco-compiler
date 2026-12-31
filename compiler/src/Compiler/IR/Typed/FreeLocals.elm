@@ -1,7 +1,7 @@
 module Compiler.IR.Typed.FreeLocals exposing
     ( freeLocals, children
-    , lambdaTable, lambdaHolders
-    , LambdaSite, lambdaSites
+    , lambdaTable, lambdaHolders, holderGlobalName
+    , LambdaSite, lambdaSitesOf
     )
 
 {-| A lambda in the typed optimized tree (`Compiler.IR.Typed.Optimized`) can
@@ -21,12 +21,12 @@ Where a lambda is, is given by a name made from the definitions around it and it
 position among their lambdas. The ids are handed out by one counter for the whole
 program, so an edit in one place can change them elsewhere, while the name depends
 only on the top-level definition, as the graph holds it, that contains the lambda.
-`lambdaHolders` holds these names. `lambdaSites` holds, for each lambda, the
+`lambdaHolders` holds these names. `lambdaSitesOf` gives, for each lambda of a node, the
 definition that contains it and the locals in scope there.
 
 @docs freeLocals, children
-@docs lambdaTable, lambdaHolders
-@docs LambdaSite, lambdaSites
+@docs lambdaTable, lambdaHolders, holderGlobalName
+@docs LambdaSite, lambdaSitesOf
 
 -}
 
@@ -97,7 +97,6 @@ tableExpr expr acc =
                     acc
     in
     List.foldl tableExpr acc1 (children expr)
-
 
 
 {-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
@@ -176,6 +175,19 @@ name before its path.
 holderPrefix : ModuleName.Canonical -> Name -> String
 holderPrefix (ModuleName.Canonical ( author, project ) moduleName) name =
     author ++ "/" ++ project ++ "/" ++ moduleName ++ "." ++ name ++ "#"
+
+
+{-| Returns the name of the global that a lambda's holder name starts with
+(`BodyHash.globalName`): what is before its last `#`.
+-}
+holderGlobalName : String -> String
+holderGlobalName holder =
+    case List.reverse (String.indexes "#" holder) of
+        i :: _ ->
+            String.left i holder
+
+        [] ->
+            holder
 
 
 {-| Returns `acc` with the lambdas of `exprs`, walked in order, named after
@@ -385,44 +397,42 @@ noLocals =
     { depths = CoreDict.empty, next = 0, copied = False }
 
 
-{-| Returns, for every `Function` and `TrackedFunction` with a source-lambda id
-in the bodies of `nodes`, the id (as `Id.toComparable`) mapped to its site. If an
-id occurs twice, the site of its first occurrence is kept.
+{-| Returns the site of every source lambda in a node, by its id. `home` is the module that
+the node belongs to and `name` the definition it is, which a `Cycle` does not use: each of its
+definitions holds its own lambdas.
+
+A lambda that is in the node more than once has the site that is met first.
+
 -}
-lambdaSites : Dict.Dict comparable TOpt.Global (TOpt.Node TypeIds.MVarId) -> CoreDict.Dict Int LambdaSite
-lambdaSites nodes =
+lambdaSitesOf : TOpt.Global -> TOpt.Node TypeIds.MVarId -> CoreDict.Dict Int LambdaSite
+lambdaSitesOf (TOpt.Global home name) node =
     let
-        sitesOf : ModuleName.Canonical -> Name -> TOpt.Expr TypeIds.MVarId -> CoreDict.Dict Int LambdaSite -> CoreDict.Dict Int LambdaSite
-        sitesOf home name body acc =
-            siteExpr (TOpt.Global home name) noLocals body acc
+        sitesOf : Name -> TOpt.Expr TypeIds.MVarId -> CoreDict.Dict Int LambdaSite -> CoreDict.Dict Int LambdaSite
+        sitesOf n body acc =
+            siteExpr (TOpt.Global home n) noLocals body acc
     in
-    Dict.foldl
-        (\(TOpt.Global home name) node acc ->
-            case node of
-                TOpt.Define body _ _ ->
-                    sitesOf home name body acc
+    case node of
+        TOpt.Define body _ _ ->
+            sitesOf name body CoreDict.empty
 
-                TOpt.TrackedDefine _ body _ _ ->
-                    sitesOf home name body acc
+        TOpt.TrackedDefine _ body _ _ ->
+            sitesOf name body CoreDict.empty
 
-                TOpt.Cycle _ valueDefs funcDefs _ ->
-                    List.foldl
-                        (\def a ->
-                            case def of
-                                TOpt.Def _ n bound _ ->
-                                    sitesOf home n bound a
+        TOpt.Cycle _ valueDefs funcDefs _ ->
+            List.foldl
+                (\def a ->
+                    case def of
+                        TOpt.Def _ n bound _ ->
+                            sitesOf n bound a
 
-                                TOpt.TailDef _ n args loopBody _ _ ->
-                                    siteExpr (TOpt.Global home n) (bindAll (List.map (Tuple.first >> A.toValue) args) noLocals) loopBody a
-                        )
-                        (List.foldl (\( n, e ) a -> sitesOf home n e a) acc valueDefs)
-                        funcDefs
+                        TOpt.TailDef _ n args loopBody _ _ ->
+                            siteExpr (TOpt.Global home n) (bindAll (List.map (Tuple.first >> A.toValue) args) noLocals) loopBody a
+                )
+                (List.foldl (\( n, e ) a -> sitesOf n e a) CoreDict.empty valueDefs)
+                funcDefs
 
-                _ ->
-                    acc
-        )
-        CoreDict.empty
-        nodes
+        _ ->
+            CoreDict.empty
 
 
 {-| Returns `scope` with `names` bound in it, in order.

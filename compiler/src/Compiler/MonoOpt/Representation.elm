@@ -1,4 +1,4 @@
-module Compiler.MonoOpt.Representation exposing (run)
+module Compiler.MonoOpt.Representation exposing (run, runNullable)
 
 {-| Applies two changes to how custom types are represented, erasure and nullable
 types, so that they share one walk over the expressions of a node instead of
@@ -11,14 +11,16 @@ of an object, and stands for the other constructor with a constant word. Those
 two modules decide which types change and supply the rewrite of an expression;
 the decisions are made before `run` and passed to it.
 
-@docs run
+@docs run, runNullable
 
 -}
 
 import Compiler.IR.Mono as Mono
+import Compiler.MonoOpt.EachNode as EachNode
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
+import Compiler.MonoOpt.EraseWrappersRun as EraseWrappersRun
+import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
-import Set
 
 
 {-| Applies the erasure `plan` and, if there is one, the nullable `choice` to
@@ -36,31 +38,24 @@ run plan choice graph =
         nullable =
             Maybe.map .nullable choice |> Maybe.withDefault Mono.layoutMapEmpty
 
-        rewritten =
+        ( erased, eraseStats, testsRewritten ) =
             if EraseWrappers.erasableIsEmpty plan.erasable && Mono.layoutMapIsEmpty nullable then
-                Nothing
+                ( graph, EraseWrappers.choiceStats plan.choice, 0 )
 
             else
-                Just
-                    (EraseWrappers.rewriteNodes plan
-                        (NullableMaybe.touchesNode nullable)
-                        (NullableMaybe.rewriteStep (EraseWrappers.eraseType plan.erasable) nullable)
-                        0
-                        graph
-                    )
+                let
+                    rewritten : EraseWrappersRun.Rewritten Int
+                    rewritten =
+                        EraseWrappersRun.rewriteNodes plan
+                            (NullableMaybe.touchesNode nullable)
+                            (NullableMaybe.rewriteStep (EraseWrappers.eraseType plan.erasable) nullable)
+                            0
+                            graph
 
-        ( erased, eraseStats ) =
-            case rewritten of
-                Just r ->
-                    EraseWrappers.finish plan r graph
-
-                Nothing ->
-                    EraseWrappers.finish plan
-                        { nodes = (\(Mono.MonoGraph g) -> g.nodes) graph, nextLambda = 0, counts = { calls = 0, steps = 0, lastRemoved = Nothing }, extra = 0, visited = Set.empty }
-                        graph
-
-        testsRewritten =
-            Maybe.map .extra rewritten |> Maybe.withDefault 0
+                    ( graph1, stats1 ) =
+                        EraseWrappersRun.finish plan rewritten graph
+                in
+                ( graph1, stats1, rewritten.end.extra )
     in
     case choice of
         Just c ->
@@ -68,7 +63,49 @@ run plan choice graph =
                 stats =
                     c.stats
             in
-            ( NullableMaybe.recordNullable c erased, eraseStats, Just { stats | testsRewritten = testsRewritten } )
+            ( recordNullable c erased, eraseStats, Just { stats | testsRewritten = testsRewritten } )
 
         Nothing ->
             ( erased, eraseStats, Nothing )
+
+
+{-| Chooses the nullable types of a graph, as `NullableMaybe.choose` does, records them in it,
+and rewrites its decision trees, as `NullableMaybe.rewriteStep` does. Nothing is erased.
+
+The expressions that build a value or read its payload are left as they are. They
+take the nullable form in code generation, from the graph's `repr.nullable`. The
+types in `kv` must be written as this graph has them.
+
+-}
+runNullable : { userTypes : Bool } -> KernelVisible.KvSet -> Mono.MonoGraph -> ( Mono.MonoGraph, NullableMaybe.NullStats )
+runNullable opts kv ((Mono.MonoGraph g) as graph) =
+    let
+        choice : NullableMaybe.Choice
+        choice =
+            NullableMaybe.choose opts kv g.ctorShapes
+
+        stats : NullableMaybe.NullStats
+        stats =
+            choice.stats
+
+        ( graph1, testsRewritten ) =
+            if Mono.layoutMapIsEmpty choice.nullable then
+                ( graph, 0 )
+
+            else
+                EachNode.mapAccum (NullableMaybe.rewriteNode choice.nullable) 0 graph
+    in
+    ( recordNullable choice graph1, { stats | testsRewritten = testsRewritten } )
+
+
+{-| Records the chosen nullable types in the graph's `repr.nullable`, which code
+generation reads, in place of what was there.
+-}
+recordNullable : NullableMaybe.Choice -> Mono.MonoGraph -> Mono.MonoGraph
+recordNullable choice (Mono.MonoGraph g) =
+    let
+        repr : Mono.ReprInfo
+        repr =
+            g.repr
+    in
+    Mono.MonoGraph { g | repr = { repr | nullable = NullableMaybe.chosenInfos choice } }

@@ -168,8 +168,8 @@ test("elm.json version with an over-long component is rejected", async () => {
 // not be decoded. `loadInterface` marks it Corrupted and the importing module (or outside root) comes back
 // blocked with no error recorded, so `addInside` crashed with "Error from `Main` should have been reported
 // already", a first outside root crashed with "seems like eco-stuff/ is corrupted", and a later outside root
-// was silently left out of the output. Each now gets the CORRUPT CACHE report
-// (Builder.Reporting.Exit.BuildCorruptCache). Found by plans/dead-code-report.md (Build.elm:3002, 3036).
+// was silently left out of the output. Now the build compiles the module of the damaged file again (invariant
+// BUILD_006) and succeeds. Found by plans/dead-code-report.md (Build.elm:3002, 3036).
 const HELPER = "module Helper exposing (greeting)\n\n\ngreeting : String\ngreeting =\n    \"hi\"\n";
 const mainUsing = (name, extra) => `module ${name} exposing (main)\n\nimport Helper\nimport Html\n\n\nmain =\n    Html.text (Helper.greeting${extra})\n`;
 function findFiles(dir, base) {
@@ -192,29 +192,40 @@ async function cacheThenCorruptHelper(files) {
   for (const eci of ecis) fs.writeFileSync(eci, "not an interface");
   return dir;
 }
-function assertCorruptCache(r) {
-  assert.notStrictEqual(r.status, 0, r.out);
-  assert.match(r.out, /CORRUPT CACHE/, r.out);
-  assert.doesNotMatch(r.out, /should have been reported already|seems like eco-stuff/, r.out);
+// Builds `paths` on the damaged cache and asks for the output of a build with no cache.
+async function assertRepaired(dir, paths) {
+  const out = path.join(dir, "out.js");
+  fs.rmSync(out, { force: true });
+  const warm = await eco(dir, ["make", ...paths, "--output=out.js"]);
+  assert.strictEqual(warm.status, 0, warm.out);
+  assert.doesNotMatch(warm.out, /CORRUPT CACHE/, warm.out);
+  const js = fs.readFileSync(out);
+  for (const eci of findFiles(path.join(dir, "eco-stuff"), "Helper.eci")) {
+    assert.notStrictEqual(fs.readFileSync(eci, "utf8"), "not an interface", "Helper.eci is still the damaged one");
+  }
+  fs.rmSync(path.join(dir, "eco-stuff"), { recursive: true });
+  const clean = await eco(dir, ["make", ...paths, "--output=out.js"]);
+  assert.strictEqual(clean.status, 0, clean.out);
+  assert.ok(js.equals(fs.readFileSync(out)), "not the output of a clean build");
 }
 
-test("a corrupted cached interface of an import is reported, not a crash", async () => {
+test("a corrupted cached interface of an import is made again", async () => {
   const dir = await cacheThenCorruptHelper({});
   fs.writeFileSync(path.join(dir, "src/Main.elm"), mainUsing("Main", ' ++ "!"'));
-  assertCorruptCache(await eco(dir, ["make", "src/Main.elm", "--output=out.js"]));
+  await assertRepaired(dir, ["src/Main.elm"]);
 });
 
-test("a corrupted cached interface of an outside root's import is reported, not a crash", async () => {
+test("a corrupted cached interface of an outside root's import is made again", async () => {
   const dir = await cacheThenCorruptHelper({ "other/Outside.elm": mainUsing("Outside", "") });
-  assertCorruptCache(await eco(dir, ["make", "other/Outside.elm", "--output=out.js"]));
+  await assertRepaired(dir, ["other/Outside.elm"]);
 });
 
-test("a corrupted cached interface of a later outside root's import is reported, not skipped", async () => {
+test("a corrupted cached interface of a later outside root's import is made again", async () => {
   const dir = await cacheThenCorruptHelper({
     "src/Plain.elm": "module Plain exposing (main)\n\nimport Html\n\n\nmain =\n    Html.text \"plain\"\n",
     "other/Outside.elm": mainUsing("Outside", ""),
   });
-  assertCorruptCache(await eco(dir, ["make", "src/Plain.elm", "other/Outside.elm", "--output=out.js"]));
+  await assertRepaired(dir, ["src/Plain.elm", "other/Outside.elm"]);
 });
 
 

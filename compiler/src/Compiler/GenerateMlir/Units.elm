@@ -1,6 +1,6 @@
 module Compiler.GenerateMlir.Units exposing
-    ( UnitId, unitLabel, sharedUnit, linkUnit, typeDescUnit
-    , Plan, plan, unitOfSymbol
+    ( UnitId, unitLabel, unitOfLabel, sharedUnit, linkUnit, typeDescUnit, descUnit
+    , Plan, unitOfSymbol, symbolHash
     , bucketSpecs, syntheticPoolUnits, typeDescPoolUnits, bucketCount
     , opSymbol, sortOps
     , Census, emptyCensus, addUnitCensus, renderSizes
@@ -39,26 +39,22 @@ type descriptors are in a pool of their own (`typeDescUnit`). Otherwise the kern
 declarations and the type information are in the `sharedUnit`. The entry function
 and the port registration function are in the `linkUnit`.
 
+`Compiler.GenerateMlir.UnitsRun` applies the rules to a program.
+
 Units are ordered by `UnitId`, which puts the link unit last.
 
-@docs UnitId, unitLabel, sharedUnit, linkUnit, typeDescUnit
-@docs Plan, plan, unitOfSymbol
+@docs UnitId, unitLabel, unitOfLabel, sharedUnit, linkUnit, typeDescUnit, descUnit
+@docs Plan, unitOfSymbol, symbolHash
 @docs bucketSpecs, syntheticPoolUnits, typeDescPoolUnits, bucketCount
 @docs opSymbol, sortOps
 @docs Census, emptyCensus, addUnitCensus, renderSizes
 
 -}
 
-import Array exposing (Array)
+import Array
 import Compiler.Core.StableHash as StableHash
-import Compiler.Elm.ModuleName as ModuleName
-import Compiler.Elm.Package as Pkg
-import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.StableNames as StableNames
-import Compiler.MonoOpt.CafHoist as CafHoist
 import Dict exposing (Dict)
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
-import Set
 
 
 
@@ -98,7 +94,14 @@ linkUnit =
 -}
 typeDescUnit : String -> UnitId
 typeDescUnit symbol =
-    ( 3, "typedesc", modBy typeDescPoolUnits (symbolHash symbol) )
+    descUnit (modBy typeDescPoolUnits (symbolHash symbol))
+
+
+{-| Returns the unit of the type descriptor pool with the number `bucket`.
+-}
+descUnit : Int -> UnitId
+descUnit bucket =
+    ( 3, "typedesc", bucket )
 
 
 {-| Returns the unit's name as text: `<home>#<bucket>`, `synthetic#<bucket>`,
@@ -111,6 +114,40 @@ unitLabel ( kind, name, bucket ) =
 
     else
         name ++ "#" ++ String.fromInt bucket
+
+
+{-| Returns the unit that has this text as its name (`unitLabel`).
+-}
+unitOfLabel : String -> UnitId
+unitOfLabel label =
+    case List.reverse (String.split "#" label) of
+        [ "shared" ] ->
+            sharedUnit
+
+        [ "link" ] ->
+            linkUnit
+
+        last :: first :: more ->
+            let
+                name : String
+                name =
+                    String.join "#" (List.reverse (first :: more))
+
+                bucket : Int
+                bucket =
+                    Maybe.withDefault 0 (String.toInt last)
+            in
+            if name == "synthetic" then
+                ( 1, name, bucket )
+
+            else if name == "typedesc" then
+                ( 3, name, bucket )
+
+            else
+                ( 0, name, bucket )
+
+        _ ->
+            ( 3, label, 0 )
 
 
 
@@ -165,60 +202,6 @@ symbolHash sym =
     StableHash.finish (StableHash.string sym StableHash.init)
 
 
-{-| The group of units a spec belongs to, before its bucket is known.
-
-`ModuleHome` is the buckets of a module, and carries the name they have in a
-`UnitId`.
-
-`SyntheticHome` is the synthetic pool.
-
--}
-type Home
-    = ModuleHome String
-    | SyntheticHome
-
-
-{-| Returns the group of units that the spec `specId` belongs to: the buckets of its
-module (`CafHoist.homeOf`), or the synthetic pool if that is one of `elm/kernel`.
--}
-homeOf : Mono.SpecializationRegistry -> Int -> Home
-homeOf registry specId =
-    case CafHoist.homeOf registry specId of
-        ModuleName.Canonical pkg moduleName ->
-            if pkg == Pkg.kernel then
-                SyntheticHome
-
-            else
-                ModuleHome (Pkg.toChars pkg ++ ":" ++ moduleName)
-
-
-{-| Tells whether a spec is a constant that `Compiler.MonoOpt.CafHoist` moved out of
-the code of its module.
--}
-isHoist : Mono.SpecializationRegistry -> Int -> Bool
-isHoist registry specId =
-    case Array.get specId registry.reverseMapping of
-        Just (Just ( Mono.Global _ name, _ )) ->
-            String.startsWith CafHoist.hoistPrefix name
-
-        _ ->
-            False
-
-
-{-| Returns the symbol of the definition whose expression became the definition
-`sym`: `X_$_H` for `X_caf_$_H`, and `Nothing` for a symbol without `_caf_$_`. Only
-the text is looked at, so the program need not have a spec of that name.
--}
-cafOwner : String -> Maybe String
-cafOwner sym =
-    case List.reverse (String.indexes "_caf_$_" sym) of
-        i :: _ ->
-            Just (String.left i sym ++ String.dropLeft (i + 4) sym)
-
-        [] ->
-            Nothing
-
-
 
 -- ====== THE PLAN ======
 
@@ -249,130 +232,6 @@ unitOfSymbol p sym =
 
         Nothing ->
             ( 1, "synthetic", modBy syntheticPoolUnits (symbolHash sym) )
-
-
-{-| Returns the plan that gives each spec that has an entry in `present` its unit, by the
-rules in the module docstring. What the entry is does not matter.
--}
-plan : Mono.SpecializationRegistry -> Array (Maybe a) -> Plan
-plan registry present =
-    let
-        specs : List ( Int, String )
-        specs =
-            Array.foldr
-                (\entry ( i, acc ) ->
-                    case entry of
-                        Just _ ->
-                            ( i - 1, ( i, StableNames.symbolOf registry i ) :: acc )
-
-                        Nothing ->
-                            ( i - 1, acc )
-                )
-                ( Array.length present - 1, [] )
-                present
-                |> Tuple.second
-
-        symbols =
-            List.foldl (\( _, sym ) acc -> Set.insert sym acc) Set.empty specs
-
-        attachedTo sym =
-            case cafOwner sym of
-                Just owner ->
-                    if Set.member owner symbols then
-                        Just owner
-
-                    else
-                        Nothing
-
-                Nothing ->
-                    Nothing
-
-        counts : Dict String Int
-        counts =
-            List.foldl
-                (\( i, sym ) acc ->
-                    case ( attachedTo sym, homeOf registry i ) of
-                        ( Nothing, ModuleHome m ) ->
-                            if isHoist registry i then
-                                acc
-
-                            else
-                                Dict.update m (\c -> Just (1 + Maybe.withDefault 0 c)) acc
-
-                        _ ->
-                            acc
-                )
-                Dict.empty
-                specs
-
-        buckets =
-            Dict.map (\_ n -> bucketCount n) counts
-
-        ownUnit i sym =
-            case homeOf registry i of
-                ModuleHome m ->
-                    ( 0, m, modBy (Maybe.withDefault 1 (Dict.get m buckets)) (symbolHash sym) )
-
-                SyntheticHome ->
-                    ( 1, "synthetic", modBy syntheticPoolUnits (symbolHash sym) )
-
-        primary : Dict String UnitId
-        primary =
-            List.foldl
-                (\( i, sym ) acc ->
-                    case attachedTo sym of
-                        Nothing ->
-                            Dict.insert sym (ownUnit i sym) acc
-
-                        Just _ ->
-                            acc
-                )
-                Dict.empty
-                specs
-
-        unitOf =
-            List.foldl
-                (\( i, sym ) acc ->
-                    case attachedTo sym |> Maybe.andThen (\o -> Dict.get o primary) of
-                        Just u ->
-                            Dict.insert sym u acc
-
-                        Nothing ->
-                            if Dict.member sym acc then
-                                acc
-
-                            else
-                                Dict.insert sym (ownUnit i sym) acc
-                )
-                primary
-                specs
-
-        grouped : Dict UnitId (List ( String, Int ))
-        grouped =
-            List.foldl
-                (\( i, sym ) acc ->
-                    let
-                        u =
-                            Maybe.withDefault (ownUnit i sym) (Dict.get sym unitOf)
-                    in
-                    Dict.update u (\l -> Just (( sym, i ) :: Maybe.withDefault [] l)) acc
-                )
-                Dict.empty
-                specs
-    in
-    { units =
-        Dict.toList grouped
-            |> List.map
-                (\( u, members ) ->
-                    ( u
-                    , members
-                        |> List.sort
-                        |> List.map Tuple.second
-                    )
-                )
-    , unitOf = unitOf
-    , buckets = buckets
-    }
 
 
 

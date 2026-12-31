@@ -1,4 +1,8 @@
-module Compiler.GenerateMlir.UnitRecord exposing (UnitRecord, encode, decode)
+module Compiler.GenerateMlir.UnitRecord exposing
+    ( UnitRecord, encode, decode
+    , Types, typesOf, noTypes, typeKeys, readTypes
+    , PoolRecord, PoolPart, encodePool, decodePool
+    )
 
 {-| A build that takes a unit's code from the cache does not generate it, but the
 rest of the build still needs what generating it would have reported. This module
@@ -16,6 +20,19 @@ back as `Mono.topLegacy`, and the id of a type variable as
 the readers of a registered type do not need them.
 
 @docs UnitRecord, encode, decode
+
+
+# The types of a unit
+
+@docs Types, typesOf, noTypes, typeKeys, readTypes
+
+
+# The type descriptors
+
+The type descriptors of the program are units too, the _pool_, and have records of their
+own. The record of the whole pool leads to all of them at once.
+
+@docs PoolRecord, PoolPart, encodePool, decodePool
 
 -}
 
@@ -54,8 +71,38 @@ type alias UnitRecord =
     , lambdas : List String
     , decls : List ( String, String )
     , managers : List String
-    , types : List Mono.MonoType
+    , types : Types
     }
+
+
+{-| The types of a unit, each with the key of its descriptor
+(`Compiler.IR.Mono.StableNames.typeKeyPair`). A build that has no use for the types
+themselves does not pay for reading them back: they stay bytes until `readTypes`.
+-}
+type Types
+    = Types (List ( Int, Int )) Bytes
+
+
+{-| The types of a unit that has none.
+-}
+noTypes : Types
+noTypes =
+    typesOf []
+
+
+{-| Returns the keys of the types, in the order that `typesOf` was given.
+-}
+typeKeys : Types -> List ( Int, Int )
+typeKeys (Types keys _) =
+    keys
+
+
+{-| Reads the types back, except for the parts that the module docstring says are not
+kept. Gives `Nothing` for bytes that `typesOf` did not make.
+-}
+readTypes : Types -> Maybe (List Mono.MonoType)
+readTypes (Types _ bytes) =
+    BD.decode typesD bytes
 
 
 
@@ -79,14 +126,15 @@ type alias Tables =
     }
 
 
-{-| Returns the record as bytes, which `decode` reads back.
+{-| Returns the types given, each with the key of its descriptor, in the form a record
+holds.
 -}
-encode : UnitRecord -> Bytes
-encode r =
+typesOf : List ( ( Int, Int ), Mono.MonoType ) -> Types
+typesOf types =
     let
         ( revRoots, tables ) =
             List.foldl
-                (\t ( acc, tb ) ->
+                (\( _, t ) ( acc, tb ) ->
                     let
                         ( i, tb1 ) =
                             typeRef t tb
@@ -94,7 +142,28 @@ encode r =
                     ( u32 i :: acc, tb1 )
                 )
                 ( [], { strings = Dict.empty, revStrings = [], types = Mono.layoutMapEmpty, typeCount = 0, revTypes = [] } )
-                r.types
+                types
+    in
+    Types (List.map Tuple.first types)
+        (BE.encode
+            (BE.sequence
+                [ list str (List.reverse tables.revStrings)
+                , u32 tables.typeCount
+                , BE.sequence (List.reverse tables.revTypes)
+                , u32 (List.length revRoots)
+                , BE.sequence (List.reverse revRoots)
+                ]
+            )
+        )
+
+
+{-| Returns the record as bytes, which `decode` reads back.
+-}
+encode : UnitRecord -> Bytes
+encode r =
+    let
+        (Types keys types) =
+            r.types
     in
     BE.encode
         (BE.sequence
@@ -105,12 +174,12 @@ encode r =
             , list str r.symbols
             , list str r.lambdas
             , list (\( sym, h ) -> BE.sequence [ str sym, str h ]) r.decls
+            , list keyE keys
+            , u32 (Bytes.width types)
+            , BE.bytes types
+
+            -- Something follows the types, since a decoder of `Bytes` on JavaScript does not always notice their end.
             , list str r.managers
-            , list str (List.reverse tables.revStrings)
-            , u32 tables.typeCount
-            , BE.sequence (List.reverse tables.revTypes)
-            , u32 (List.length revRoots)
-            , BE.sequence (List.reverse revRoots)
             ]
         )
 
@@ -261,6 +330,14 @@ u32 =
     BE.unsignedInt32 Bytes.LE
 
 
+{-| Writes the key of a descriptor as two floats. Each half is below 2^52, so a float
+holds it exactly.
+-}
+keyE : ( Int, Int ) -> BE.Encoder
+keyE ( a, b ) =
+    BE.sequence [ BE.float64 Bytes.LE (toFloat a), BE.float64 Bytes.LE (toFloat b) ]
+
+
 {-| Writes a string as its length in UTF-8 bytes and then those bytes.
 -}
 str : String -> BE.Encoder
@@ -279,8 +356,8 @@ list enc xs =
 -- ====== DECODE ======
 
 
-{-| Reads back what `encode` wrote, except for the parts of a type that the module
-docstring says are not kept. Gives `Nothing` for bytes that cannot be read as a
+{-| Reads back what `encode` wrote, without looking into the bytes of the types
+(`readTypes`). Gives `Nothing` for bytes that cannot be read as a
 record. Bytes left over after the record are ignored.
 -}
 decode : Bytes -> Maybe UnitRecord
@@ -293,24 +370,24 @@ decode bytes =
 recordD : BD.Decoder UnitRecord
 recordD =
     let
-        census : BD.Decoder (List String -> List String -> List ( String, String ) -> List String -> List Mono.MonoType -> UnitRecord)
+        census : BD.Decoder (List String -> List String -> List ( String, String ) -> List String -> Types -> UnitRecord)
         census =
             BD.map2
                 (\( unit, fragment ) ( specs, ops ) -> UnitRecord unit fragment specs ops)
                 (BD.map2 Tuple.pair strD strD)
                 (BD.map2 Tuple.pair u32D u32D)
     in
-    BD.map5 (\f symbols lambdas decls managers -> f symbols lambdas decls managers)
+    BD.map5 (\f symbols lambdas decls types managers -> f symbols lambdas decls managers types)
         census
         (listD strD)
         (listD strD)
         (listD (BD.map2 Tuple.pair strD strD))
-        (listD strD)
-        |> BD.andThen (\f -> BD.map f typesD)
+        (BD.map2 Types (listD keyD) (u32D |> BD.andThen BD.bytes))
+        |> BD.andThen (\f -> BD.map f (listD strD))
 
 
-{-| A decoder for the end of a record: the string table, the type table, and the
-positions in it of the record's `types`, which it gives.
+{-| A decoder for the bytes of `Types`: the string table, the type table, and the
+positions in it of the types, which it gives.
 -}
 typesD : BD.Decoder (List Mono.MonoType)
 typesD =
@@ -450,6 +527,13 @@ u32D =
     BD.unsignedInt32 Bytes.LE
 
 
+{-| A decoder for the key of a descriptor as `keyE` writes it.
+-}
+keyD : BD.Decoder ( Int, Int )
+keyD =
+    BD.map2 (\a b -> ( floor a, floor b )) (BD.float64 Bytes.LE) (BD.float64 Bytes.LE)
+
+
 {-| A decoder for a string as `str` writes it.
 -}
 strD : BD.Decoder String
@@ -477,3 +561,49 @@ timesD count d =
             else
                 BD.map (\a -> BD.Loop ( left - 1, a :: acc )) d
         )
+
+
+
+-- ====== THE POOL OF TYPE DESCRIPTORS ======
+
+
+{-| What is kept of all units of the type descriptor pool together: the units in order,
+how many types they describe, and how many of those share the first half of their key with
+a type before them (`Context.TypeRegistry`).
+-}
+type alias PoolRecord =
+    { parts : List PoolPart
+    , types : Int
+    , collisions : Int
+    }
+
+
+{-| A unit of the pool: its number (`Units.typeDescUnit`), the key of its own record,
+and the hash of its fragment's bytes.
+-}
+type alias PoolPart =
+    { bucket : Int
+    , key : String
+    , fragment : String
+    }
+
+
+{-| Returns the record as bytes, which `decodePool` reads back.
+-}
+encodePool : PoolRecord -> Bytes
+encodePool r =
+    BE.encode
+        (BE.sequence
+            [ list (\p -> BE.sequence [ u32 p.bucket, str p.key, str p.fragment ]) r.parts
+            , u32 r.types
+            , u32 r.collisions
+            ]
+        )
+
+
+{-| Reads back what `encodePool` wrote, or gives `Nothing` for bytes that cannot be read
+as such a record. Bytes left over after it are ignored.
+-}
+decodePool : Bytes -> Maybe PoolRecord
+decodePool bytes =
+    BD.decode (BD.map3 PoolRecord (listD (BD.map3 PoolPart u32D strD strD)) u32D u32D) bytes

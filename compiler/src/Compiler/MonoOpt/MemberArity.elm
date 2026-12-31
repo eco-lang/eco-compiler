@@ -1,7 +1,7 @@
 module Compiler.MonoOpt.MemberArity exposing
-    ( MemberArity(..), memberArities
+    ( MemberArity(..), ParamCounts, Sources, arities
     , SetClass(..), classify, setArity
-    , Facts, factsOfNode
+    , Facts, factsOfNode, nodeArity
     )
 
 {-| A call that applies a function value to several arguments can be split in the
@@ -15,22 +15,23 @@ returns something, which may be another function. A complete lambda set
 an arrow of a type. When all of them have the same first-stage arity, a call
 through that arrow can split its arguments at that number.
 
-`memberArities` finds the arity of each member it can, from the whole graph.
+`arities` finds the arity of each member it can, from what the whole program says of it
+(`Compiler.MonoOpt.MemberArityRun`).
 `classify` looks up the members of one callee's set and says whether they agree,
 and `setArity` gives the number they agree on.
 
-@docs MemberArity, memberArities
+@docs MemberArity, ParamCounts, Sources, arities
 @docs SetClass, classify, setArity
-@docs Facts, factsOfNode
+@docs Facts, factsOfNode, nodeArity
 
 -}
 
-import Array
 import Compiler.Core.Id as Id
+import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as MonoTraverse
-import Dict exposing (Dict)
 import Hash
 import Set exposing (Set)
 
@@ -46,11 +47,11 @@ type takes over all stages, so it depends on the type it is used at.
 `Unknown` says why no arity was found, for reports: `define` for a global with
 a specialization defined by something other than a function literal, `node` for
 one with another kind of node that shows no arity, and `noSpec` for a global
-with no node in the graph.
+with no node in the program.
 
 -}
 type MemberArity
-    = Known (Set Int)
+    = Known ParamCounts
     | KernelFlat
     | Unknown String
 
@@ -168,77 +169,41 @@ nodeArity node =
             Err "node"
 
 
-{-| Returns what is known of the arity of each member found in the graph, by
-member id: `ofFacts` of the facts of its nodes.
+{-| A set of parameter counts.
+-}
+type alias ParamCounts =
+    Set Int
 
-`Mono.clearLssTables` can empty `lssMemberOrigins`, so the graph must be read
-before that.
+
+{-| What the arities of members are made from. Each row is about the whole program, not about the nodes at hand.
+
+  - `closures` has the parameter counts of the closures that carry a member, for each member that some closure carries.
+  - `origins` says what a member stands for (`lssMemberOrigins`).
+  - `globals` has for each global what each of its specializations shows, `Facts.own`.
 
 -}
-memberArities : Mono.MonoGraph -> Dict Int MemberArity
-memberArities (Mono.MonoGraph mono) =
-    ofFacts mono.registry mono.lssMemberOrigins (Array.map (Maybe.map factsOfNode) mono.nodes)
+type alias Sources =
+    { closures : Reads.MemberTable ParamCounts
+    , origins : Reads.MemberTable Mono.MemberOrigin
+    , globals : Reads.GlobalTable (List (Result String Int))
+    }
 
 
-{-| Returns what is known of the arity of each member, by member id, from the facts
-of the nodes, by SpecId.
+{-| Returns what is known of the arity of each member.
 
 The arities of a member that closures carry are their parameter counts. A member
 that no closure carries, but `origins` describes, gets the arity of what it
 stands for. For a global that is `Known` only if every specialization of it in
-the graph shows its arity.
+the program shows its arity. A member with neither is `Absent`.
 
 -}
-ofFacts : Mono.SpecializationRegistry -> Dict Int Mono.MemberOrigin -> Array.Array (Maybe Facts) -> Dict Int MemberArity
-ofFacts registry origins facts =
+arities : Sources -> Reads.MemberTable MemberArity
+arities sources =
     let
-        addKnown ( m, arity ) acc =
-            Dict.update m
-                (\old ->
-                    case old of
-                        Just (Known xs) ->
-                            Just (Known (Set.insert arity xs))
-
-                        _ ->
-                            Just (Known (Set.singleton arity))
-                )
-                acc
-
-        closureArities =
-            Array.foldl
-                (\maybeFacts acc ->
-                    case maybeFacts of
-                        Just f ->
-                            List.foldl addKnown acc f.closures
-
-                        Nothing ->
-                            acc
-                )
-                Dict.empty
-                facts
-
-        -- Each global's node arities, by (home, name).
-        globals =
-            Array.foldl
-                (\entry ( specId, acc ) ->
-                    case ( entry, Array.get specId facts |> Maybe.andThen identity ) of
-                        ( Just ( Mono.Global home name, _ ), Just f ) ->
-                            ( specId + 1
-                            , Dict.update ( ModuleName.toComparableCanonical home, name )
-                                (\old -> Just (f.own :: Maybe.withDefault [] old))
-                                acc
-                            )
-
-                        _ ->
-                            ( specId + 1, acc )
-                )
-                ( 0, Dict.empty )
-                registry.reverseMapping
-                |> Tuple.second
-
-        globalArity home name =
-            case Dict.get ( ModuleName.toComparableCanonical home, name ) globals of
-                Just results ->
+        globalArity : ModuleName.Canonical -> Name -> (Int -> Int) -> Reads.Read MemberArity
+        globalArity home name left =
+            case Reads.ofGlobal home name sources.globals of
+                Reads.Known results ->
                     List.foldl
                         (\r acc ->
                             case ( r, acc ) of
@@ -253,46 +218,62 @@ ofFacts registry origins facts =
                         )
                         (Ok Set.empty)
                         results
+                        |> ofResult left
 
-                Nothing ->
-                    Err "noSpec"
+                Reads.Absent ->
+                    Reads.Known (Unknown "noSpec")
 
-        fromResult r =
-            case r of
+                Reads.NotLoaded miss ->
+                    Reads.NotLoaded miss
+
+        ofResult : (Int -> Int) -> Result String ParamCounts -> Reads.Read MemberArity
+        ofResult left result =
+            case result of
                 Ok xs ->
-                    Known xs
+                    Reads.Known (Known (Set.map left xs))
 
                 Err why ->
-                    Unknown why
+                    Reads.Known (Unknown why)
 
+        originArity : Mono.MemberOrigin -> Reads.Read MemberArity
         originArity origin =
             case origin of
                 Mono.OriginGlobal home name ->
-                    fromResult (globalArity home name)
+                    globalArity home name identity
 
                 Mono.OriginCtor home name ->
-                    fromResult (globalArity home name)
+                    globalArity home name identity
 
                 Mono.OriginKernel _ _ _ ->
-                    KernelFlat
+                    Reads.Known KernelFlat
 
                 Mono.OriginAccessor _ ->
-                    Known (Set.singleton 1)
+                    Reads.Known (Known (Set.singleton 1))
 
                 Mono.OriginPap home name k _ ->
-                    fromResult (globalArity home name |> Result.map (Set.map (\a -> a - k)))
-    in
-    Dict.foldl
-        (\m origin acc ->
-            case Dict.get m acc of
-                Just (Known _) ->
-                    acc
+                    globalArity home name (\a -> a - k)
 
-                _ ->
-                    Dict.insert m (originArity origin) acc
-        )
-        closureArities
-        origins
+        ofBoth : Int -> Reads.Read ParamCounts -> Reads.Read Mono.MemberOrigin -> Reads.Read MemberArity
+        ofBoth _ closures origin =
+            case closures of
+                Reads.Known counts ->
+                    Reads.Known (Known counts)
+
+                Reads.Absent ->
+                    case origin of
+                        Reads.Known found ->
+                            originArity found
+
+                        Reads.Absent ->
+                            Reads.Absent
+
+                        Reads.NotLoaded miss ->
+                            Reads.NotLoaded miss
+
+                Reads.NotLoaded miss ->
+                    Reads.NotLoaded miss
+    in
+    Reads.deriveMembers ofBoth sources.closures sources.origins
 
 
 {-| What the lambda set on the outermost arrow of a callee's type says about the
@@ -326,81 +307,97 @@ type SetClass
 
 
 {-| Classifies the lambda set on the outermost arrow of `calleeType`, given the
-arities `memberArities` found. A kernel member counts as taking all the
+arities `arities` found. The answer is `Known`, or what is not loaded of all its members together, since one of them
+can decide. A kernel member counts as taking all the
 arguments of `calleeType`, over all its stages.
 -}
-classify : Dict Int MemberArity -> Mono.MonoType -> SetClass
-classify arities calleeType =
+classify : Reads.MemberTable MemberArity -> Mono.MonoType -> Reads.Read SetClass
+classify table calleeType =
     case Mono.headAnno calleeType of
         Mono.LTop code ->
-            SetTop (Mono.topKindLabel code)
+            Reads.Known (SetTop (Mono.topKindLabel code))
 
         Mono.LVar _ ->
-            SetVar
+            Reads.Known SetVar
 
         Mono.LPartial _ ->
-            SetPartial
+            Reads.Known SetPartial
 
         Mono.LSet members ->
             let
-                memberSet m =
-                    case Dict.get m arities of
-                        Just (Known xs) ->
-                            Ok xs
+                together : Result String ParamCounts -> Result String ParamCounts -> Result String ParamCounts
+                together found acc =
+                    case ( found, acc ) of
+                        ( Ok xs, Ok ys ) ->
+                            Ok (Set.union xs ys)
 
-                        Just KernelFlat ->
-                            Ok (Set.singleton (List.length (Tuple.first (Mono.decomposeFunctionType calleeType))))
+                        ( Err e, _ ) ->
+                            Err e
 
-                        Just (Unknown why) ->
-                            Err why
+                        ( _, Err e ) ->
+                            Err e
 
-                        Nothing ->
-                            Err "none"
-
+                -- The first member of unknown arity gives the reason.
+                resolved : ( Result String ParamCounts, Maybe Reads.Miss )
                 resolved =
                     List.foldr
-                        (\m acc ->
-                            case ( memberSet m, acc ) of
-                                ( Ok xs, Ok ys ) ->
-                                    Ok (Set.union xs ys)
+                        (\m ( acc, misses ) ->
+                            case Reads.ofMember m table of
+                                Reads.Known (Known xs) ->
+                                    ( together (Ok xs) acc, misses )
 
-                                ( Err e, _ ) ->
-                                    Err e
+                                Reads.Known KernelFlat ->
+                                    ( together (Ok (Set.singleton (List.length (Tuple.first (Mono.decomposeFunctionType calleeType))))) acc, misses )
 
-                                ( _, Err e ) ->
-                                    Err e
+                                Reads.Known (Unknown why) ->
+                                    ( together (Err why) acc, misses )
+
+                                Reads.Absent ->
+                                    ( together (Err "none") acc, misses )
+
+                                Reads.NotLoaded miss ->
+                                    ( acc, Just (Maybe.withDefault miss (Maybe.map (Reads.both miss) misses)) )
                         )
-                        (Ok Set.empty)
+                        ( Ok Set.empty, Nothing )
                         members
             in
             case resolved of
-                Err why ->
-                    SetUnresolved why
+                ( _, Just miss ) ->
+                    Reads.NotLoaded miss
 
-                Ok set ->
+                ( Err why, Nothing ) ->
+                    Reads.Known (SetUnresolved why)
+
+                ( Ok set, Nothing ) ->
                     case Set.toList set of
                         [ arity ] ->
-                            SetAgree arity
+                            Reads.Known (SetAgree arity)
 
                         [] ->
-                            SetEmpty
+                            Reads.Known SetEmpty
 
                         _ ->
-                            SetDisagree
+                            Reads.Known SetDisagree
 
 
 {-| Returns the arity `classify` gives as `SetAgree`, when it is at least 1, and
-`Nothing` for any other class.
+`Absent` for any other class.
 -}
-setArity : Dict Int MemberArity -> Mono.MonoType -> Maybe Int
-setArity arities calleeType =
-    case classify arities calleeType of
-        SetAgree n ->
+setArity : Reads.MemberTable MemberArity -> Mono.MonoType -> Reads.Read Int
+setArity table calleeType =
+    case classify table calleeType of
+        Reads.Known (SetAgree n) ->
             if n >= 1 then
-                Just n
+                Reads.Known n
 
             else
-                Nothing
+                Reads.Absent
 
-        _ ->
-            Nothing
+        Reads.Known _ ->
+            Reads.Absent
+
+        Reads.Absent ->
+            Reads.Absent
+
+        Reads.NotLoaded miss ->
+            Reads.NotLoaded miss

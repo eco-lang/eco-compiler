@@ -50,7 +50,8 @@ one project keep separate caches.
 A _build dir_ is a name, given with `--builddir`, for a subdirectory of
 `eco-stuff` with its own caches, so that separate builds of one project can run
 side by side. Nothing keeps two builds out of the same directory: no lock is
-taken. Builds in dev mode (`SettingsMode`) keep their caches in a folder `dev`
+taken, and a build that finds a module's file replaced compiles that module again
+(`loadDetailsAndBuild`). Builds in dev mode (`SettingsMode`) keep their caches in a folder `dev`
 inside the build dir, or inside the project's own cache folder when no build dir
 is given. A build with the setting `incremental` off, as with `--optimize` it is by
 default, writes no such caches (`incrementalByDefault`).
@@ -131,6 +132,7 @@ import System.IO exposing (FilePath)
 import Task exposing (Task)
 import Terminal.Terminal.Chomp as Chomp
 import Terminal.Terminal.Internal as Internal exposing (Parser(..))
+import Time
 import Utils.Main as Utils
 import Utils.Task.Extra as Task
 
@@ -440,6 +442,10 @@ The build writes no caches with `noCache`, and on the typed path
 (`shouldUseTypedOpt`) also with `incremental` off. JavaScript and HTML output
 ignore `incremental`.
 
+When a module's file is found not to be the one that the details describe, all of this
+is done again without the module's entry (`Details.withoutStale`). The details are then
+loaded again too, so that nothing here holds them while the output is made.
+
 -}
 loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make (Maybe RunLaunch)
 loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
@@ -457,10 +463,14 @@ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput ma
                     oneShot =
                         noCache || (shouldUseTypedOpt maybeOutput && not ecoConfig.incremental)
                 in
-                FEStats.withPhase stats
-                    FEStats.PhaseDeps
-                    (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
-                    |> Task.andThen (buildWithDetails root paths style stats oneShot withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+                Details.withoutStale Exit.staleModules
+                    (\forgotten ->
+                        FEStats.withPhase stats
+                            FEStats.PhaseDeps
+                            (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
+                            |> Task.map (Details.forget forgotten)
+                            |> Task.andThen (buildWithDetails root paths style stats oneShot withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+                    )
             )
 
 
@@ -558,10 +568,14 @@ handleOutput ctx artifacts =
             handleMlirOutput ctx target artifacts |> Task.map (\() -> Nothing)
 
         Just (ELF target) ->
-            handleElfOutput ctx target artifacts |> Task.map (\() -> Nothing)
+            Task.io Eco.NativeDriver.processId
+                |> Task.andThen (handleElfOutput ctx target artifacts)
+                |> Task.map (\() -> Nothing)
 
         Just (Jar target) ->
-            handleJarOutput ctx target artifacts |> Task.map (\() -> Nothing)
+            Task.io Eco.NativeDriver.processId
+                |> Task.andThen (handleJarOutput ctx target artifacts)
+                |> Task.map (\() -> Nothing)
 
         Just (Run guestArgs) ->
             handleRunOutput ctx guestArgs artifacts
@@ -707,22 +721,58 @@ nativeSettings native =
     }
 
 
+{-| Removes from `dir` the temporary MLIR files (`eco-<name>-<pid>.mlir`) that were
+written more than a day ago. A build removes its own file, unless it was killed or the
+lowering ended the process. No build that still needs its file is as old as that.
+-}
+removeStaleMlir : FilePath -> Task Never ()
+removeStaleMlir dir =
+    let
+        isTemporary : String -> Bool
+        isTemporary name =
+            String.startsWith "eco-" name
+                && String.endsWith ".mlir" name
+                && (String.dropRight 5 name |> String.split "-" |> List.reverse |> List.head |> Maybe.andThen String.toInt |> Maybe.isJust)
+
+        removeBefore : Int -> FilePath -> Task Never ()
+        removeBefore limit path =
+            Utils.dirModifiedBefore limit path
+                |> Task.andThen
+                    (\isStale ->
+                        if isStale then
+                            Utils.dirRemoveFileIfPossible path
+
+                        else
+                            Task.succeed ()
+                    )
+    in
+    Task.map2 Tuple.pair Time.now (Utils.dirListDirectory dir)
+        |> Task.andThen
+            (\( now, names ) ->
+                Utils.listTraverse_
+                    (\name -> removeBefore (Time.posixToMillis now - 24 * 60 * 60 * 1000) (dir ++ "/" ++ name))
+                    (List.filter isTemporary names)
+            )
+
+
 {-| Builds native output at `target`. Fails with `MakeNonMainFilesIntoJavaScript`
 when any root does not define `main`.
 
 The program is written as MLIR, text with `--text-mlir` and bytecode
-otherwise, to `eco-<name>.mlir` in the `build` directory of the build dir, or of
+otherwise, to `eco-<name>-<pid>.mlir` in the `build` directory of the build dir, or of
 the project's stuff directory when there is no build dir, where `<name>` is the
-file name of `target`. After the pre-link collection that
+file name of `target` and `<pid>`, the last argument, is this process's id, so that builds
+going on at the same time do not share a file. After the pre-link collection that
 `Builder.GcPoints.preLink` describes, that file is handed to
 `Eco.NativeDriver.lowerAndLink` along with `target`, the first root's module
 name and the configuration's `native` settings. A failure there is reported as
-`GenerateNativeDriverError`. The temporary file is removed only on success, so
-after a failure it is still there to reproduce the problem with.
+`GenerateNativeDriverError`. The temporary file is removed on success and on every
+failure: `--output=x.mlir` gives the same MLIR to reproduce a problem with. A process
+that is killed leaves it, for `removeStaleMlir` to find.
 
 -}
-handleElfOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
-handleElfOutput ctx target artifacts =
+handleElfOutput : BuildContext -> FilePath -> Build.Artifacts -> Int -> Task Exit.Make ()
+handleElfOutput ctx target artifacts pid =
     case getNoMains artifacts of
         [] ->
             let
@@ -748,7 +798,7 @@ handleElfOutput ctx target artifacts =
 
                 tempMlirPath : FilePath
                 tempMlirPath =
-                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ ".mlir"
+                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ "-" ++ String.fromInt pid ++ ".mlir"
 
                 writeMlirTask : Task Exit.Make ()
                 writeMlirTask =
@@ -787,6 +837,7 @@ handleElfOutput ctx target artifacts =
                         Task.io
                             (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
                     )
+                |> Task.andThen (\_ -> Task.io (removeStaleMlir tempMlirDir))
                 |> Task.andThen (\_ -> writeMlirTask)
                 -- The collection is its own step: the step holding
                 -- `writeMlirTask`, and with it `artifacts`, has returned, so
@@ -794,8 +845,6 @@ handleElfOutput ctx target artifacts =
                 |> Task.andThen (\_ -> GcPoints.preLink gcCfg)
                 |> Task.andThen
                     (\_ ->
-                        -- On failure the temporary file is deliberately
-                        -- kept, so the lowering can be reproduced from it.
                         Eco.NativeDriver.lowerAndLink (nativeSettings ctx.ecoConfig.native) tempMlirPath target rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateNativeDriverError)
@@ -808,6 +857,11 @@ handleElfOutput ctx target artifacts =
                     (\_ ->
                         Task.io (Reporting.reportGenerate style rootNames target)
                     )
+                |> Task.onError
+                    (\problem ->
+                        Task.io (Utils.dirRemoveFileIfPossible tempMlirPath)
+                            |> Task.andThen (\_ -> Task.throw problem)
+                    )
 
         name :: names ->
             Task.throw (Exit.MakeNonMainFilesIntoJavaScript name names)
@@ -816,15 +870,15 @@ handleElfOutput ctx target artifacts =
 {-| Builds a runnable jar at `target`. Fails with `MakeNonMainFilesIntoJavaScript`
 when any root does not define `main`.
 
-As in `handleElfOutput`, the program is written as MLIR to `eco-<name>.mlir` in
-the `build` directory of the build dir, and that file is removed only on success.
+As in `handleElfOutput`, the program is written as MLIR to `eco-<name>-<pid>.mlir` in
+the `build` directory of the build dir, and that file is removed in the same way.
 It is handed to `Eco.NativeDriver.lowerToJar`, without a pre-link collection, and
 a failure there is reported as `GenerateJvmDriverError`. The success report is
 `Builder.Reporting.reportGenerateJar`'s.
 
 -}
-handleJarOutput : BuildContext -> FilePath -> Build.Artifacts -> Task Exit.Make ()
-handleJarOutput ctx target artifacts =
+handleJarOutput : BuildContext -> FilePath -> Build.Artifacts -> Int -> Task Exit.Make ()
+handleJarOutput ctx target artifacts pid =
     case getNoMains artifacts of
         [] ->
             let
@@ -847,7 +901,7 @@ handleJarOutput ctx target artifacts =
 
                 tempMlirPath : FilePath
                 tempMlirPath =
-                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ ".mlir"
+                    tempMlirDir ++ "/eco-" ++ Utils.fpTakeFileName target ++ "-" ++ String.fromInt pid ++ ".mlir"
 
                 writeMlirTask : Task Exit.Make ()
                 writeMlirTask =
@@ -886,11 +940,10 @@ handleJarOutput ctx target artifacts =
                         Task.io
                             (Utils.dirCreateDirectoryIfMissing True tempMlirDir)
                     )
+                |> Task.andThen (\_ -> Task.io (removeStaleMlir tempMlirDir))
                 |> Task.andThen (\_ -> writeMlirTask)
                 |> Task.andThen
                     (\_ ->
-                        -- On failure the temporary file is deliberately
-                        -- kept, so the lowering can be reproduced from it.
                         Eco.NativeDriver.lowerToJar tempMlirPath target rootModuleName
                             |> Task.mapError
                                 (Exit.MakeBadGenerate << Exit.GenerateJvmDriverError)
@@ -902,6 +955,11 @@ handleJarOutput ctx target artifacts =
                 |> Task.andThen
                     (\_ ->
                         Task.io (Reporting.reportGenerateJar style rootNames target)
+                    )
+                |> Task.onError
+                    (\problem ->
+                        Task.io (Utils.dirRemoveFileIfPossible tempMlirPath)
+                            |> Task.andThen (\_ -> Task.throw problem)
                     )
 
         name :: names ->
@@ -1316,7 +1374,7 @@ isMain targetName modul =
         Build.Fresh name _ objs typed ->
             graphHasMain objs typed && name == targetName
 
-        Build.Cached name mainIsDefined _ ->
+        Build.Cached name mainIsDefined _ _ ->
             mainIsDefined && name == targetName
 
 

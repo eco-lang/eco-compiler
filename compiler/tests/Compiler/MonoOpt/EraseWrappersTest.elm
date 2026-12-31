@@ -51,7 +51,9 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
+import Compiler.MonoOpt.EraseWrappersRun as EraseWrappersRun
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.IR.Source as Src
@@ -137,7 +139,7 @@ suite =
                                 monoGraph
 
                             choices =
-                                RepresentationChoice.choose Pipeline.productionConfig globalTypeEnv g.ctorShapes Array.empty
+                                RepresentationChoice.choose Pipeline.productionConfig globalTypeEnv g.ctorShapes (Reads.fromAll (Reads.everything 0) "constructor" Array.empty)
 
                             nullable =
                                 Maybe.map (\n -> Mono.layoutMapFoldl (\t _ acc -> t :: acc) [] n.nullable) choices.nullable
@@ -156,7 +158,7 @@ suite =
                 Ok { globalTypeEnv, monoGraph } ->
                     let
                         ( erased, stats ) =
-                            EraseWrappers.erase { allowUnboxed = False }
+                            EraseWrappersRun.erase { allowUnboxed = False }
                                 (visibleTypes globalTypeEnv monoGraph)
                                 monoGraph
 
@@ -176,9 +178,9 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal stats.erasedCtors 1
-                        , \_ -> Expect.equal (EraseWrappers.check erased) []
+                        , \_ -> Expect.equal (EraseWrappersRun.check erased) []
                         , \_ -> Expect.notEqual erasedType Nothing
-                        , \_ -> Expect.equal (List.length (EraseWrappers.check withViolation)) 1
+                        , \_ -> Expect.equal (List.length (EraseWrappersRun.check withViolation)) 1
                         ]
                         ()
     ]

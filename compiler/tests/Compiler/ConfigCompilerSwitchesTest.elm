@@ -1,7 +1,8 @@
 module Compiler.ConfigCompilerSwitchesTest exposing (suite)
 
-{-| Checks two compiler switches of `Compiler.Config`: `stringTemplates`, which
-follows `spanIntrinsics` unless the file sets it, and `valueEqTypes`.
+{-| Checks three compiler switches of `Compiler.Config`: `stringTemplates`, which
+follows `spanIntrinsics` unless the file sets it, `valueEqTypes`, and
+`cafMemo.hoist.constData`.
 `Config.hash` is the cache key, so a switch missing from it would let a build
 reuse artifacts compiled under the other setting, and a needless token would
 rebuild them.
@@ -19,6 +20,9 @@ What the tests establish:
     spans on.
   - `valueEqTypes` is read from the file. On, it has the token `veqty=1`; set
     off, it leaves the default's hash.
+  - `cafMemo.hoist.constData` has a token of its own, `cafhC=0`, when it is off while
+    `cafMemo.hoist.enabled` is on. The hashes of both modes' defaults do not have it, and
+    neither has that of `enabled` on alone.
   - The JVM profile turns `stringTemplates` on, with `spanIntrinsics` off, and
     `valueEqTypes` on, and its hash has both tokens.
 
@@ -128,6 +132,21 @@ suite =
                 \_ ->
                     Config.hash (decode """{ "valueEqTypes": false }""")
                         |> Expect.equal (Config.hash Config.default)
+            ]
+        , describe "cafMemo.hoist.constData"
+            [ test "off while enabled is on: token cafhC=0" <|
+                \_ ->
+                    let
+                        cfg =
+                            decode """{ "cafMemo": { "hoist": { "enabled": true, "constData": false } } }"""
+                    in
+                    ( cfg.cafMemo.hoist.constData, hasToken "cafh=1" cfg, hasToken "cafhC=0" cfg )
+                        |> Expect.equal ( False, True, True )
+            , test "no token in the defaults, nor with enabled on alone" <|
+                \_ ->
+                    [ Config.default, Config.devDefaults, decode """{ "cafMemo": { "hoist": { "enabled": true } } }""" ]
+                        |> List.map (hasTokenPrefix "cafhC=")
+                        |> Expect.equal [ False, False, False ]
             ]
         , describe "the JVM profile"
             [ test "turns stringTemplates on, with spans off" <|

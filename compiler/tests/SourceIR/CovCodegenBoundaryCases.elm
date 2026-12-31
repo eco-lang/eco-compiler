@@ -5,7 +5,7 @@ catalogue does not give it: kernel functions passed as values at `Int`,
 `Float` and `Char`, whose declarations get a type suffix
 (`Compiler.GenerateMlir.KernelAbi.kernelInstanceSymbol`); functions whose
 2- or 3-tuple results are promoted to `$sret` workers, and the fixpoints that
-choose them (`Compiler.GenerateMlir.StructReturn.promoted`).
+choose them (`Compiler.GenerateMlir.StructReturnRun.promoted`).
 
 These cases assert nothing themselves. Each one parses a program from source
 text and hands it to the expectation function the caller supplies.

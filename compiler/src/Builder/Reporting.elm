@@ -855,7 +855,7 @@ toFinalMessage done result =
                 Exit.BuildProjectProblem _ ->
                     "Detected a problem."
 
-                Exit.BuildCorruptCache ->
+                Exit.BuildCorruptCache _ ->
                     "Detected a problem."
 
 

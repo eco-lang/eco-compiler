@@ -1,5 +1,5 @@
 module Compiler.MonoOpt.Cse exposing
-    ( run, Config, Mode(..)
+    ( rewriteNode, Config, Mode(..)
     , Stats, emptyStats, renderStats
     )
 
@@ -15,8 +15,8 @@ function, which contains no `let`, destructuring, `case` or closure, and whose
 together with its _path_, the list of steps from the body's root down to it. A _group_
 is two or more occurrences that are equal once source regions are ignored. A group's
 _lowest common ancestor_ (LCA) is the longest prefix shared by all of its paths. A
-merged group becomes `let mono_cse_N = <one occurrence> in <LCA node>`, and every
-occurrence becomes a reference to `mono_cse_N`. The expressions a closure captures are
+merged group becomes `let mono_cse$N = <one occurrence> in <LCA node>`, and every
+occurrence becomes a reference to `mono_cse$N`. The expressions a closure captures are
 not searched.
 
 Three rules decide whether a group is merged.
@@ -41,16 +41,16 @@ Three rules decide whether a group is merged.
     binding at the LCA could not see it.
 
 Each body takes at most `maxPerDef` groups, and of two groups whose occurrences
-overlap at most one is kept. The names `mono_cse_N` are numbered from 0 in each
+overlap at most one is kept. The names `mono_cse$N` are numbered from 0 in each
 node, so a node's names do not depend on the nodes before it.
 
 **Hashes.** A call of the value hash, `FNV.hash x` (`Eco.Kernel.FNV.hash`), needs no
 minimum cost, and it is compared after _alias resolution_. Inlining can bind an
-argument to a fresh name (`let mono_inline_3 = key`), so two inlined SeqDict
+argument to a fresh name (`let mono_inline$3 = key`), so two inlined SeqDict
 operations on one key can hash two different names. While descending, the pass keeps an
 alias map from a name bound by `let n = m`, `m` a local, to the root variable `m`
 stands for, in the `let`'s body only. A hash call whose argument is an alias is
-compared, and bound, with the root in its place, so `let mono_cse_0 = FNV.hash key` is
+compared, and bound, with the root in its place, so `let mono_cse$0 = FNV.hash key` is
 written with the root name. Two rules are there to keep the root meaning the variable
 the alias meant. Entering the body of a `let` or destructuring that binds `x`, or the
 definition of a local tail function that has `x` as its name or a parameter, removes
@@ -64,18 +64,18 @@ is, after alias resolution, a local variable. It skips a body with fewer than tw
 calls. It does not use `CsePurity`'s analysis: it asks `KernelFacts.hoistableFor` about
 the hash kernel.
 
-@docs run, Config, Mode
+@docs rewriteNode, Config, Mode
 @docs Stats, emptyStats, renderStats
 
 -}
 
-import Array
 import Compiler.Core.Name exposing (Name)
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Reads as Reads
+import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Compiler.MonoOpt.CsePurity as CsePurity
-import Data.BitSet as BitSet
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Set exposing (Set)
@@ -252,85 +252,42 @@ type alias Config =
     { minCost : Int, maxPerDef : Int, mode : Mode }
 
 
-{-| Runs the pass over the body of every `MonoDefine` and `MonoTailFunc` node in
-the graph, and returns the rewritten graph with the counters.
+{-| Runs the pass over the body of a `MonoDefine` or `MonoTailFunc` node, and returns any other node unchanged,
+with what was asked for and not loaded, and the counters.
 
-At most `maxPerDef` groups are bound in each body. The other nodes, the empty slots of
-the node array, and every node's index are kept, and no node is added or removed. The
-names the pass binds restart at `mono_cse_0` in each node, so the pass is not meant for
-a graph it has already been run on.
+`mergeable` is the set `mergeableSpecs` of `CsePurityRun.analyze`. It is asked in `General` mode only: `HashOnly` goes by
+the hash kernel's own row.
+
+At most `maxPerDef` groups are bound in a body. The names the pass binds start at `mono_cse$0`, so that they do not
+depend on other nodes. So the pass is not meant for a node it has already been run on.
 
 -}
-run : Config -> Mono.MonoGraph -> ( Mono.MonoGraph, Stats )
-run cfg ((Mono.MonoGraph g) as graph) =
-    let
-        -- HashOnly mode never consults the oracle: it goes by the hash kernel's own row.
-        oracle =
-            case cfg.mode of
-                General ->
-                    CsePurity.analyze graph
-
-                HashOnly ->
-                    { safeSpecs = BitSet.empty, mergeableSpecs = BitSet.empty }
-
-        -- Each node is numbered from 0, so its names do not depend on the nodes before it.
-        ( nodes1, stats1 ) =
-            Array.foldl
-                (\maybeNode ( acc, st ) ->
-                    case maybeNode of
-                        Nothing ->
-                            -- Kept so that every node keeps its index.
-                            ( Array.push Nothing acc, st )
-
-                        Just node ->
-                            let
-                                ( node1, st1, _ ) =
-                                    rewriteNode oracle cfg node st 0
-                            in
-                            ( Array.push (Just node1) acc, st1 )
-                )
-                ( Array.empty, emptyStats )
-                g.nodes
-    in
-    ( Mono.MonoGraph { g | nodes = nodes1 }, stats1 )
-
-
-{-| Rewrites the body of a `MonoDefine` or `MonoTailFunc` node and returns any
-other node unchanged, threading the counters and the next `mono_cse_N` number
-within the node.
--}
-rewriteNode : CsePurity.Oracle -> Config -> Mono.MonoNode -> Stats -> Int -> ( Mono.MonoNode, Stats, Int )
-rewriteNode oracle cfg node stats counter =
+rewriteNode : Reads.SpecSet -> Config -> Mono.MonoNode -> Stats -> Reads.Noted ( Mono.MonoNode, Stats )
+rewriteNode mergeable cfg node stats =
     case node of
         Mono.MonoDefine body ty ->
-            let
-                ( body1, st, c ) =
-                    rewriteBody oracle cfg body stats counter
-            in
-            ( Mono.MonoDefine body1 ty, st, c )
+            rewriteBody mergeable cfg body stats
+                |> Reads.map (\( body1, st ) -> ( Mono.MonoDefine body1 ty, st ))
 
         Mono.MonoTailFunc params body ty ->
-            let
-                ( body1, st, c ) =
-                    rewriteBody oracle cfg body stats counter
-            in
-            ( Mono.MonoTailFunc params body1 ty, st, c )
+            rewriteBody mergeable cfg body stats
+                |> Reads.map (\( body1, st ) -> ( Mono.MonoTailFunc params body1 ty, st ))
 
         other ->
-            ( other, stats, counter )
+            Reads.noted Reads.noNotes ( other, stats )
 
 
 {-| Returns `body` with every kept group merged, together with the updated
-counters and the next `mono_cse_N` number. In `HashOnly` mode a body with fewer than
+counters and what was asked for and not loaded. In `HashOnly` mode a body with fewer than
 two hash calls is returned as it is.
 -}
-rewriteBody : CsePurity.Oracle -> Config -> MonoExpr -> Stats -> Int -> ( MonoExpr, Stats, Int )
-rewriteBody oracle cfg body stats counter =
+rewriteBody : Reads.SpecSet -> Config -> MonoExpr -> Stats -> Reads.Noted ( MonoExpr, Stats )
+rewriteBody mergeable cfg body stats =
     if cfg.mode == HashOnly && countHashCalls body < 2 then
-        ( body, stats, counter )
+        Reads.known ( body, stats )
 
     else
-        rewriteBodyWith oracle cfg body stats counter
+        rewriteBodyWith mergeable cfg body stats
 
 
 {-| Returns what `rewriteBody` does, without counting the hash calls first.
@@ -340,11 +297,11 @@ formed in each bucket. The order in which groups are formed decides which of two
 overlapping groups is kept.
 
 -}
-rewriteBodyWith : CsePurity.Oracle -> Config -> MonoExpr -> Stats -> Int -> ( MonoExpr, Stats, Int )
-rewriteBodyWith oracle cfg body stats counter =
+rewriteBodyWith : Reads.SpecSet -> Config -> MonoExpr -> Stats -> Reads.Noted ( MonoExpr, Stats )
+rewriteBodyWith mergeable cfg body stats =
     let
-        occs =
-            collect { oracle = oracle, cfg = cfg } body [] [] Dict.empty []
+        { occs, notes } =
+            collect { mergeable = mergeable, cfg = cfg } body [] [] Dict.empty { occs = [], notes = Reads.noNotes }
 
         buckets =
             List.foldl
@@ -365,19 +322,19 @@ rewriteBodyWith oracle cfg body stats counter =
                 Dict.empty
                 occs
 
-        ( allGroups, stats1, counter1 ) =
+        ( allGroups, stats1, _ ) =
             Dict.foldl
                 (\_ inner acc ->
                     Mono.specMapFoldl (\_ members acc2 -> formGroups cfg members acc2) acc inner
                 )
-                ( [], stats, counter )
+                ( [], stats, 0 )
                 buckets
 
         groups =
             dropOverlapping allGroups
     in
     if List.isEmpty groups then
-        ( body, stats1, counter1 )
+        Reads.noted notes ( body, stats1 )
 
     else
         let
@@ -393,13 +350,13 @@ rewriteBodyWith oracle cfg body stats counter =
                     Dict.empty
                     groups
         in
-        ( rebuild byOcc byLca [] body
-        , { stats1
-            | specsTouched = stats1.specsTouched + 1
-            , letsInserted = stats1.letsInserted + List.length groups
-          }
-        , counter1
-        )
+        Reads.noted notes
+            ( rebuild byOcc byLca [] body
+            , { stats1
+                | specsTouched = stats1.specsTouched + 1
+                , letsInserted = stats1.letsInserted + List.length groups
+              }
+            )
 
 
 {-| Adds to the accumulator the groups formed from one bucket of occurrences.
@@ -408,7 +365,7 @@ The bucket is split into sets of equal `shape`. A set of one is ignored. A set
 of two or more is turned away once the body already has `maxPerDef` groups, and
 otherwise becomes a group if it passes the evaluation and scope rules of the
 module docstring. A new group binds the set's head occurrence's `canonical`
-expression and takes the next `mono_cse_N` number.
+expression and takes the next `mono_cse$N` number.
 
 -}
 formGroups :
@@ -478,7 +435,7 @@ formGroups cfg members ( groups, stats, counter ) =
                           , occPaths = Set.fromList (List.map (\o -> pathKey o.path) members1)
                           , bound = first.canonical
                           , ty = first.ty
-                          , name = "mono_cse_" ++ String.fromInt counter
+                          , name = StableNames.csePrefix ++ String.fromInt counter
                           }
                             :: groups
                         , { stats
@@ -600,11 +557,17 @@ freeLocals root =
 -- COLLECT
 
 
-{-| What `collect` needs besides the expression: the purity oracle and the
-settings.
+{-| What `collect` needs besides the expression: the specializations of
+which equal calls may be merged, and the settings.
 -}
 type alias Env =
-    { oracle : CsePurity.Oracle, cfg : Config }
+    { mergeable : Reads.SpecSet, cfg : Config }
+
+
+{-| What `collect` gathers: the occurrences, the last one first, and what was asked for and is not loaded.
+-}
+type alias Found =
+    { occs : List Occ, notes : Reads.Notes }
 
 
 {-| The alias map of the module docstring: a name bound by `let n = m` to the
@@ -666,16 +629,19 @@ bodyAliases def aliases =
 inside closure capture expressions, given the path to `expr`, its `binders` as `Occ`
 describes them, and the alias map in force there.
 -}
-collect : Env -> MonoExpr -> Path -> List ( Int, Name ) -> Aliases -> List Occ -> List Occ
+collect : Env -> MonoExpr -> Path -> List ( Int, Name ) -> Aliases -> Found -> Found
 collect env expr path binders aliases acc =
     let
         acc1 =
             case admit env aliases expr path binders of
-                Just occ ->
-                    occ :: acc
+                Reads.Known occ ->
+                    { acc | occs = occ :: acc.occs }
 
-                Nothing ->
+                Reads.Absent ->
                     acc
+
+                Reads.NotLoaded miss ->
+                    { acc | notes = Reads.note miss acc.notes }
 
         depth =
             List.length path
@@ -785,7 +751,7 @@ the leaf's step, so that two leaves of one tree have different paths. Jump
 leaves hold no expression here; their targets are the `case` branches.
 
 -}
-collectDecider : Env -> Path -> String -> List ( Int, Name ) -> Aliases -> List Occ -> Mono.Decider Mono.MonoChoice -> List Occ
+collectDecider : Env -> Path -> String -> List ( Int, Name ) -> Aliases -> Found -> Mono.Decider Mono.MonoChoice -> Found
 collectDecider env path dpath binders aliases acc decider =
     case decider of
         Mono.Leaf (Mono.Inline e) ->
@@ -822,7 +788,7 @@ collectDecider env path dpath binders aliases acc decider =
 {-| Returns the occurrence for `expr` if it is a candidate, as the module
 docstring defines one for the mode in `env`.
 -}
-admit : Env -> Aliases -> MonoExpr -> Path -> List ( Int, Name ) -> Maybe Occ
+admit : Env -> Aliases -> MonoExpr -> Path -> List ( Int, Name ) -> Reads.Read Occ
 admit env aliases expr path binders =
     case expr of
         MonoCall _ _ _ ty _ ->
@@ -838,7 +804,7 @@ admit env aliases expr path binders =
                         expr
 
                 occ cost =
-                    Just
+                    Reads.Known
                         { key = CafHoist.kindTagOf expr
                         , shape = CafHoist.zeroRegions canonical
                         , orig = expr
@@ -855,7 +821,7 @@ admit env aliases expr path binders =
                         occ (CsePurity.costOf expr)
 
                     else
-                        Nothing
+                        Reads.Absent
 
                 General ->
                     let
@@ -863,22 +829,27 @@ admit env aliases expr path binders =
                             CsePurity.costOf expr
                     in
                     if Mono.isFunctionType ty then
-                        Nothing
+                        Reads.Absent
 
                     else if hasBinderOrClosure expr then
-                        Nothing
-
-                    else if not (CsePurity.isSafeExpr env.oracle expr) then
-                        Nothing
+                        Reads.Absent
 
                     else if cost < env.cfg.minCost && not hash then
-                        Nothing
+                        Reads.Absent
 
                     else
-                        occ cost
+                        case CsePurity.isSafeExpr env.mergeable expr of
+                            Reads.Known () ->
+                                occ cost
+
+                            Reads.Absent ->
+                                Reads.Absent
+
+                            Reads.NotLoaded miss ->
+                                Reads.NotLoaded miss
 
         _ ->
-            Nothing
+            Reads.Absent
 
 
 {-| The `KernelFacts` key of the value hash kernel.

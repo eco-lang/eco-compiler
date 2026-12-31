@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.LambdaHomeTest exposing (suite)
 
-{-| Tests which specialization `Compiler.MonoOpt.LambdaHome` gives a lambda as its
+{-| Tests which specialization `Compiler.MonoOpt.LambdaHomeRun` gives a lambda as its
 _home_, and that `Compiler.MonoOpt.AbiCloning` names the home's copy of the lambda in a
 stamp. If a home, or the stamp, followed what else is in the program, a new caller in one
 module could change the code of another.
@@ -48,9 +48,10 @@ import Compiler.Core.Annotation as A
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Traverse as Traverse
-import Compiler.MonoOpt.AbiCloning as AbiCloning
-import Compiler.MonoOpt.LambdaHome as LambdaHome
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
+import Compiler.MonoOpt.LambdaHomeRun as LambdaHomeRun
 import Compiler.Monomorphize.LambdaFacts as LambdaFacts
 import Compiler.Monomorphize.Prune as Prune
 import Data.BitSet as BitSet
@@ -84,7 +85,7 @@ suite =
                         |> Expect.equal (Just { symbol = "M_home_std_$_4111222333444", params = [ "x" ], lambdas = [ 100 ] })
             , Test.test "also when the representation passes show a function in the lambda's type" <|
                 \() ->
-                    Tuple.second (LambdaHome.settle (marksOf (graph (unfixed []) [ source ]) (graph (unfixed []) [ { source | param = fnOf Mono.topWiden } ])))
+                    Tuple.second (LambdaHomeRun.settle Nothing (marksOf (graph (unfixed []) [ source ]) (graph (unfixed []) [ { source | param = fnOf Mono.topWiden } ])))
                         |> Expect.equal (Dict.singleton m 3)
             , Test.test "that belongs to the module that the key says" <|
                 \() ->
@@ -148,17 +149,17 @@ suite =
         , Test.describe "is checked"
             [ Test.test "to be the only one when it is proven" <|
                 \() ->
-                    ( List.length (LambdaHome.check (graph plain [ source, source ])), LambdaHome.check (graph plain [ source ]) )
+                    ( List.length (LambdaHomeRun.check (graph plain [ source, source ])), LambdaHomeRun.check (graph plain [ source ]) )
                         |> Expect.equal ( 1, [] )
             , Test.test "to have one code when it is a new specialization" <|
                 \() ->
-                    ( List.length (LambdaHome.check (graph (unfixed []) [ source, { source | returns = "a" } ]))
-                    , LambdaHome.check (graph (unfixed []) [ source, source ])
+                    ( List.length (LambdaHomeRun.check (graph (unfixed []) [ source, { source | returns = "a" } ]))
+                    , LambdaHomeRun.check (graph (unfixed []) [ source, source ])
                     )
                         |> Expect.equal ( 1, [] )
             , Test.test "but not when it has no home, as with two closures in one specialization" <|
                 \() ->
-                    LambdaHome.check (bothInHome (unfixed []) source { source | returns = "a" })
+                    LambdaHomeRun.check (bothInHome (unfixed []) source { source | returns = "a" })
                         |> Expect.equal []
             ]
         , Test.describe "in a stamp"
@@ -178,7 +179,7 @@ suite =
                         |> Expect.equal Nothing
             , Test.test "is named when a capture of a copy has a name of the inliner" <|
                 \() ->
-                    stampWith atHolder { source | captures = [ ( "mono_inline_7", Mono.MInt ), ( "b", Mono.MInt ) ] }
+                    stampWith atHolder { source | captures = [ ( "mono_inline$7", Mono.MInt ), ( "b", Mono.MInt ) ] }
                         |> Expect.equal (Just 10)
             , Test.test "is kept by the prune when only a call through a value needs it" <|
                 \() ->
@@ -186,7 +187,7 @@ suite =
                         before =
                             graph plain [ source, source ] |> withHomes atHolder
                     in
-                    ( AbiCloning.calledHomes before 2, kept (Prune.pruneAfterInline (AbiCloning.calledHomes before) before) )
+                    ( AbiCloningRun.calledHomes before 2, kept (Prune.pruneAfterInline (AbiCloningRun.calledHomes before) before) )
                         |> Expect.equal ( [ 0 ], [ 0, 2 ] )
             ]
         ]
@@ -196,7 +197,7 @@ suite =
 -}
 settle : Mono.MonoGraph -> ( Mono.MonoGraph, Dict Int Mono.SpecId )
 settle =
-    LambdaFacts.markComplete >> LambdaHome.settle
+    LambdaFacts.markComplete >> LambdaHomeRun.settle Nothing
 
 
 {-| Tests which home `settle` gives the lambda when only `home` holds it.
@@ -396,6 +397,7 @@ graph lambdaFacts shapes =
         , nameCensus = Dict.empty
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
+        , loaded = Loaded.everything
         , lambdaFacts = lambdaFacts
         , repr = Mono.emptyReprInfo
         }
@@ -482,7 +484,7 @@ closure and 11 the copy, which has the given shape.
 -}
 stampWith : Dict Int Mono.SpecId -> Shape -> Maybe Int
 stampWith homes copy =
-    case AbiCloning.abiCloningPass False False False (withHomes homes (graph plain [ source, copy ])) of
+    case AbiCloningRun.abiCloningPass Nothing { reverseWalk = False, census = False, report = False, stableKinds = False } (withHomes homes (graph plain [ source, copy ])) of
         ( Mono.MonoGraph g, _ ) ->
             case Array.get 2 g.nodes of
                 Just (Just (Mono.MonoDefine (Mono.MonoCall _ _ _ _ info) _)) ->

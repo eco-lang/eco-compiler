@@ -1,8 +1,8 @@
 module Compiler.GenerateMlir.HashedSpine exposing
     ( Template, hashedCallOf, hashable
     , push, worthPushing, promotedCallee
-    , Facts, noFacts, factsOf
-    , Promotion, promote, census
+    , Row, Eligible, LeafCall, rowOf
+    , isSlottableCtor, isCtorCall, isSpineExpr, directCallee, hashedCallsOf, retarget
     )
 
 {-| `Hash.hashed` can keep the hash of a constructor's value in the value's own
@@ -28,29 +28,26 @@ or `case` keeps its MLIR result type.
 
 A function whose result is hashed can get a second entry point, its `$hashed`
 worker: the same function with `push` applied to its body, so that it returns the
-`Hashed` of its result. `promote` decides which functions get one; such a function
-is _promoted_. For a promoted `g`, `Hash.hashed (g args)` is generated as a call of
+`Hashed` of its result. `Compiler.GenerateMlir.HashedSpineRun` decides which functions get
+one, from a row for each (`rowOf`); such a function is _promoted_. For a promoted `g`, `Hash.hashed (g args)` is generated as a call of
 `g$hashed`. The leaves of a worker's body can be such calls too, so the slot can be
 made several calls away from the `Hash.hashed` in the source.
 
 @docs Template, hashedCallOf, hashable
 @docs push, worthPushing, promotedCallee
-@docs Facts, noFacts, factsOf
-@docs Promotion, promote, census
+@docs Row, Eligible, LeafCall, rowOf
+@docs isSlottableCtor, isCtorCall, isSpineExpr, directCallee, hashedCallsOf, retarget
 
 -}
 
-import Array exposing (Array)
-import Bitwise
 import Compiler.Config as Config
 import Compiler.Core.Annotation exposing (Region)
 import Compiler.GenerateMlir.Types as Types
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as Traverse
 import Data.NonEmptyList as NE
-import Dict
 import Hash
-import Kv exposing (Kv)
 import Mlir.Mlir exposing (MlirType)
 
 
@@ -299,15 +296,15 @@ isFunction t =
 
 
 {-| Returns whether a leaf is the call of a constructor that has fields, with all
-of them given. `ctorBySpec` gives the shape of a constructor by its spec.
+of them given. `constructors` has the shapes of the constructors.
 `Hash.hashed` of such a call can get a slot, but does not where the value has no
 object of its own, as with a `Just` represented by its argument.
 -}
-isSlottableCtor : Kv Int Mono.CtorShape -> Mono.MonoExpr -> Bool
-isSlottableCtor ctorBySpec leaf =
+isSlottableCtor : Reads.SpecTable Mono.CtorShape -> Mono.MonoExpr -> Bool
+isSlottableCtor constructors leaf =
     case leaf of
         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) args _ _ ->
-            isCtorCall ctorBySpec specId (List.length args)
+            isCtorCall constructors specId (List.length args)
 
         _ ->
             False
@@ -316,9 +313,9 @@ isSlottableCtor ctorBySpec leaf =
 {-| Returns whether a call of `specId` with `argCount` arguments is that of a constructor
 that has fields, with all of them given.
 -}
-isCtorCall : Kv Int Mono.CtorShape -> Mono.SpecId -> Int -> Bool
-isCtorCall ctorBySpec specId argCount =
-    case Kv.get specId ctorBySpec of
+isCtorCall : Reads.SpecTable Mono.CtorShape -> Mono.SpecId -> Int -> Bool
+isCtorCall constructors specId argCount =
+    case Reads.inSlice specId constructors of
         Just shape ->
             not (List.isEmpty shape.fieldTypes) && argCount == List.length shape.fieldTypes
 
@@ -327,17 +324,13 @@ isCtorCall ctorBySpec specId argCount =
 
 
 {-| Returns the spec that `leaf` calls, if it is a direct call with all the
-arguments and the spec is a key of `promoted`, the specs with a `$hashed` worker.
+arguments and the spec has a `$hashed` worker, that is, a row in `workers`.
 -}
-promotedCallee : Kv Int a -> Mono.MonoExpr -> Maybe Mono.SpecId
-promotedCallee promoted leaf =
+promotedCallee : Reads.SpecTable a -> Mono.MonoExpr -> Maybe Mono.SpecId
+promotedCallee workers leaf =
     case directCallee leaf of
         Just specId ->
-            if Kv.member specId promoted then
-                Just specId
-
-            else
-                Nothing
+            Maybe.map (\_ -> specId) (Reads.inSlice specId workers)
 
         Nothing ->
             Nothing
@@ -347,44 +340,27 @@ promotedCallee promoted leaf =
 `let`, a destructuring, an `if` or a `case` of a hashable type, and at least one of
 its leaves is a constructor call with fields or calls a promoted function.
 -}
-worthPushing : Kv Int Mono.CtorShape -> Kv Int a -> Mono.MonoExpr -> Bool
-worthPushing ctorBySpec promoted expr =
+worthPushing : Reads.SpecTable Mono.CtorShape -> Reads.SpecTable a -> Mono.MonoExpr -> Bool
+worthPushing constructors workers expr =
     isSpineExpr expr
         && hashable (Mono.typeOf expr)
-        && List.any (\leaf -> isSlottableCtor ctorBySpec leaf || promotedCallee promoted leaf /= Nothing) (spineLeaves expr [])
+        && List.any (\leaf -> isSlottableCtor constructors leaf || promotedCallee workers leaf /= Nothing) (spineLeaves expr [])
 
 
 
--- ====== PROMOTION ======
+-- ====== ROWS ======
 
 
-{-| Which specs get a `$hashed` worker.
-
-`promoted` maps each of them to the template to push into its body. `demanded` is
-the number of specs that were candidates, the promoted ones included.
-
-`conflicts` counts the times a candidate was reached again with a template that
-differed from the one it had, and how many of those differed in more than their
-source regions. Both are 0 unless `hashedCensus` is on or `test.permutePicks` has
-the bit of value 1 set.
-
--}
-type alias Promotion =
-    { promoted : Kv Int Template
-    , demanded : Int
-    , conflicts : ( Int, Int )
-    }
-
-
-{-| What a node adds to the decision which specs get a worker, from the node alone, so
-that it can be kept from an earlier build.
+{-| What a node adds to the decision which specs get a worker, from the node alone. It can be
+kept from an earlier build, under the symbol of its spec and with the symbols of the specs
+in it in place of their SpecIds.
 
 `seeds` are the specs that a leaf of a hashable argument of a `Hash.hashed` call in the
 node calls directly, each with the template of that call. `eligible` is `Nothing` unless
 the node may get a worker itself.
 
 -}
-type alias Facts =
+type alias Row =
     { seeds : List ( Mono.SpecId, Template )
     , eligible : Maybe Eligible
     }
@@ -409,36 +385,37 @@ type alias LeafCall =
     }
 
 
-{-| The facts of a node that adds nothing.
+{-| Returns the row of a node, or `Nothing` when it adds nothing. There are no rows while
+`hashIntrinsic` or `hashedSpine` is off.
 -}
-noFacts : Facts
-noFacts =
-    { seeds = [], eligible = Nothing }
-
-
-{-| Returns the facts of a node. There are none while `hashIntrinsic` or `hashedSpine` is
-off.
--}
-factsOf : Config.EcoConfig -> Mono.MonoNode -> Facts
-factsOf config node =
+rowOf : Config.EcoConfig -> Mono.MonoNode -> Maybe Row
+rowOf config node =
     if not (config.hashIntrinsic && config.hashedSpine) then
-        noFacts
+        Nothing
 
     else
-        { seeds =
-            List.concatMap
-                (\( template, arg ) ->
-                    if hashable (Mono.typeOf arg) then
-                        List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, template )) (directCallee leaf)) (spineLeaves arg [])
+        let
+            seeds : List ( Mono.SpecId, Template )
+            seeds =
+                List.concatMap
+                    (\( template, arg ) ->
+                        if hashable (Mono.typeOf arg) then
+                            List.filterMap (\leaf -> Maybe.map (\sid -> ( sid, template )) (directCallee leaf)) (spineLeaves arg [])
 
-                    else
-                        []
-                )
-                (hashedCallsOf node [])
-        , eligible =
-            eligibleBody node
-                |> Maybe.map (\( body, resultType ) -> { resultType = resultType, leaves = List.filterMap leafCallOf (spineLeaves body []) })
-        }
+                        else
+                            []
+                    )
+                    (hashedCallsOf node [])
+        in
+        case ( seeds, eligibleBody node ) of
+            ( [], Nothing ) ->
+                Nothing
+
+            ( _, eligible ) ->
+                Just
+                    { seeds = seeds
+                    , eligible = Maybe.map (\( body, resultType ) -> { resultType = resultType, leaves = List.filterMap leafCallOf (spineLeaves body []) }) eligible
+                    }
 
 
 {-| Returns the call of a global that a leaf is, if it is one.
@@ -537,241 +514,3 @@ nodeExprs node =
 
         _ ->
             []
-
-
-{-| Decides which specs get a `$hashed` worker, from the facts of the nodes, by SpecId, in
-two passes.
-
-The first finds the candidates. A spec is one if it is called directly, with all
-the arguments, by a leaf of a hashable argument of `Hash.hashed` or by a leaf of
-another candidate's body. It must also be a closure or a `MonoTailFunc` with a
-hashable result. Whether it has a `$sret` or `$psplit` worker too does not matter: each
-worker is a function of its own, and whether the others exist depends on other callers.
-
-The second keeps a candidate if a leaf of its body is a constructor call with
-fields or calls a candidate that is kept, until no more are added. Two candidates
-that only call each other are therefore not kept.
-
-Nothing is promoted while `hashIntrinsic` or `hashedSpine` is off.
-
--}
-promote : Config.EcoConfig -> Array (Maybe Facts) -> Kv Int Mono.CtorShape -> Promotion
-promote config facts ctorBySpec =
-    if not (config.hashIntrinsic && config.hashedSpine) then
-        { promoted = Kv.empty, demanded = 0, conflicts = ( 0, 0 ) }
-
-    else
-        let
-            seeds : List ( Mono.SpecId, Template )
-            seeds =
-                Array.foldl
-                    (\maybeFacts acc ->
-                        case maybeFacts of
-                            Just f ->
-                                f.seeds ++ acc
-
-                            Nothing ->
-                                acc
-                    )
-                    []
-                    facts
-
-            eligible : Mono.SpecId -> Maybe Eligible
-            eligible specId =
-                Array.get specId facts |> Maybe.andThen identity |> Maybe.andThen .eligible
-
-            -- A spec keeps the first template that reaches it. The choice should not show in
-            -- the output, since `retarget` gives either template the spec's own result type.
-            -- This setting takes the last one instead, so that a test can compare the two.
-            lastWins =
-                Bitwise.and config.test.permutePicks 1 /= 0
-
-            demand : List ( Mono.SpecId, Template ) -> ( Kv Int ( Template, List LeafCall ), ( Int, Int ) ) -> ( Kv Int ( Template, List LeafCall ), ( Int, Int ) )
-            demand work ( acc, ( nAny, nBeyond ) ) =
-                case work of
-                    [] ->
-                        ( acc, ( nAny, nBeyond ) )
-
-                    ( specId, template ) :: rest ->
-                        case Kv.get specId acc of
-                            Just ( prior, priorLeaves ) ->
-                                if not (lastWins || config.hashedCensus) then
-                                    demand rest ( acc, ( nAny, nBeyond ) )
-
-                                else
-                                    case eligible specId of
-                                        Just { resultType } ->
-                                            let
-                                                other =
-                                                    retarget resultType template
-
-                                                differs =
-                                                    other /= prior
-
-                                                beyond =
-                                                    differs && not (sameButRegions other prior)
-
-                                                counts =
-                                                    ( if differs then nAny + 1 else nAny, if beyond then nBeyond + 1 else nBeyond )
-                                            in
-                                            if lastWins then
-                                                demand rest ( Kv.insert specId ( other, priorLeaves ) acc, counts )
-
-                                            else
-                                                demand rest ( acc, counts )
-
-                                        Nothing ->
-                                            demand rest ( acc, ( nAny, nBeyond ) )
-
-                            Nothing ->
-                                case eligible specId of
-                                    Just { resultType, leaves } ->
-                                        let
-                                            own =
-                                                retarget resultType template
-
-                                            next =
-                                                List.filterMap
-                                                    (\leaf ->
-                                                        if leaf.direct then
-                                                            Just ( leaf.callee, own )
-
-                                                        else
-                                                            Nothing
-                                                    )
-                                                    leaves
-                                        in
-                                        demand (next ++ rest) ( Kv.insert specId ( own, leaves ) acc, ( nAny, nBeyond ) )
-
-                                    Nothing ->
-                                        demand rest ( acc, ( nAny, nBeyond ) )
-
-            ( demanded, conflicts ) =
-                demand seeds ( Kv.empty, ( 0, 0 ) )
-
-            useful : Kv Int () -> ( Template, List LeafCall ) -> Bool
-            useful soFar ( _, leaves ) =
-                List.any (\leaf -> isCtorCall ctorBySpec leaf.callee leaf.args || (leaf.direct && Kv.member leaf.callee soFar)) leaves
-
-            keep : Kv Int () -> Kv Int ()
-            keep soFar =
-                let
-                    next =
-                        Kv.foldUnordered
-                            (\specId entry acc ->
-                                if not (Kv.member specId acc) && useful acc entry then
-                                    Kv.insert specId () acc
-
-                                else
-                                    acc
-                            )
-                            soFar
-                            demanded
-                in
-                if Kv.size next == Kv.size soFar then
-                    soFar
-
-                else
-                    keep next
-
-            kept =
-                keep Kv.empty
-        in
-        { promoted =
-            Kv.foldUnordered
-                (\specId ( template, _ ) acc ->
-                    if Kv.member specId kept then
-                        Kv.insert specId template acc
-
-                    else
-                        acc
-                )
-                Kv.empty
-                demanded
-        , demanded = Kv.size demanded
-        , conflicts = conflicts
-        }
-
-
-{-| Returns whether two templates are equal apart from their source regions.
--}
-sameButRegions : Template -> Template -> Bool
-sameButRegions a b =
-    let
-        strip t =
-            { t
-                | region = b.region
-                , func =
-                    case t.func of
-                        Mono.MonoVarKernel _ prefix home name ty ->
-                            Mono.MonoVarKernel b.region prefix home name ty
-
-                        other ->
-                            other
-            }
-    in
-    strip a == strip b
-
-
-
--- ====== CENSUS ======
-
-
-{-| Renders a census of the program's `Hash.hashed` calls, for the `hashedCensus`
-report. It has a line for each kind of argument that occurs, with the number of
-calls:
-
-  - `ctor`, a constructor call with fields.
-  - `spine`, an expression that `worthPushing` accepts.
-  - `worker`, a direct call of a promoted spec.
-  - `call`, any other direct call that runs its callee's code.
-  - `spine-unslotted`, any other `let`, destructuring, `if` or `case`.
-  - `other`, anything else.
-
-Three lines follow, with the counts of `promotion`: the candidates, the promoted
-specs and the template conflicts.
-
--}
-census : Array (Maybe Mono.MonoNode) -> Kv Int Mono.CtorShape -> Promotion -> String
-census nodes ctorBySpec promotion =
-    let
-        classify ( _, arg ) =
-            if isSlottableCtor ctorBySpec arg then
-                "ctor"
-
-            else if worthPushing ctorBySpec promotion.promoted arg then
-                "spine"
-
-            else if promotedCallee promotion.promoted arg /= Nothing then
-                "worker"
-
-            else if directCallee arg /= Nothing then
-                "call"
-
-            else if isSpineExpr arg then
-                "spine-unslotted"
-
-            else
-                "other"
-
-        counts =
-            List.foldl (\call acc -> Dict.update (classify call) (\n -> Just (Maybe.withDefault 0 n + 1)) acc) Dict.empty (Array.foldl hashedCallsOfMaybe [] nodes)
-
-        hashedCallsOfMaybe maybeNode acc =
-            case maybeNode of
-                Just node ->
-                    hashedCallsOf node acc
-
-                Nothing ->
-                    acc
-
-        line ( key, n ) =
-            "hashed-census: sites " ++ key ++ " " ++ String.fromInt n
-    in
-    String.join "\n"
-        (List.map line (Dict.toList counts)
-            ++ [ "hashed-census: specs demanded " ++ String.fromInt promotion.demanded
-               , "hashed-census: specs promoted " ++ String.fromInt (Kv.size promotion.promoted)
-               , "hashed-census: template conflicts " ++ String.fromInt (Tuple.first promotion.conflicts) ++ " beyond-region " ++ String.fromInt (Tuple.second promotion.conflicts)
-               ]
-        )

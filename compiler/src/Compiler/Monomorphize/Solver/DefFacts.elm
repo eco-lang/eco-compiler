@@ -2,6 +2,7 @@ module Compiler.Monomorphize.Solver.DefFacts exposing
     ( Source, moduleKey
     , Settled, settle
     , encode
+    , linesOf
     , differences
     , guards
     )
@@ -53,6 +54,11 @@ records of its specs still hold.
 # The file
 
 @docs encode
+
+
+# For another hash
+
+@docs linesOf
 
 
 # Checks
@@ -339,6 +345,41 @@ globalsByModule s =
         Dict.empty
         s.env.globalIds.globals
         |> Dict.map (\_ gs -> List.sortBy BodyHash.globalName gs)
+
+
+{-| Returns, for each of the globals named in `wanted` (`BodyHash.globalName`) that a
+module of the program defines, a line with the hashes of its definition and whether
+`isConstructor` holds for it.
+-}
+linesOf : Dict String () -> (TOpt.Global -> Bool) -> Settled -> Dict String String
+linesOf wanted isConstructor settled =
+    let
+        add : ModuleName.Canonical -> String -> Def -> Dict String String -> Dict String String
+        add home key def acc =
+            let
+                name : String
+                name =
+                    key ++ "." ++ def.name
+            in
+            if Dict.member name wanted then
+                Dict.insert name
+                    (String.join " "
+                        [ MonoKeys.showKey def.interface
+                        , MonoKeys.showKey def.signature
+                        , MonoKeys.showKey def.static
+                        , if isConstructor (TOpt.Global home def.name) then
+                            "ctor"
+
+                          else
+                            "-"
+                        ]
+                    )
+                    acc
+
+            else
+                acc
+    in
+    List.foldl (\m acc -> List.foldl (add m.home (moduleKey m.home)) acc m.defs) Dict.empty settled.modules
 
 
 rawIds : S -> Dict String Int
@@ -748,7 +789,7 @@ encode settled s =
     let
         ctx : Codec.Ctx
         ctx =
-            { reg = s.registry, sources = s.lssMemberTable.sources, classes = s.env.superStatic }
+            { reg = s.registry, sources = s.lssMemberTable.sources, classes = s.env.superStatic, memberHashes = Nothing }
 
         step : Module -> ( List BE.Encoder, Codec.Tables ) -> ( List BE.Encoder, Codec.Tables )
         step m ( acc, t0 ) =

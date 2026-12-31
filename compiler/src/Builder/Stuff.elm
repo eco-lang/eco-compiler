@@ -4,8 +4,8 @@ module Builder.Stuff exposing
     , localPackages, resolveBundledPackages, bundledPackages, bundledPackagePath
     , typedPackageArtifacts, packageCacheEncoder, packageCacheDecoder
     , withRootLock, withRootLockBuildDir, withRegistryLock
-    , detailsWithBuildDir, buildingWithBuildDir, unitCacheWithBuildDir, eciWithBuildDir, ecoWithBuildDir
-    , ecotWithBuildDir, interfacesWithBuildDir, objectsWithBuildDir
+    , detailsWithBuildDir, unitCacheWithBuildDir, eciWithBuildDir, ecoWithBuildDir
+    , ecotWithBuildDir, movedWithBuildDir, interfacesWithBuildDir, objectsWithBuildDir
     , stuffWithBuildDir
     )
 
@@ -15,8 +15,7 @@ every module that reads or writes an artifact agrees on where it is.
 There are two such places. The first belongs to a project: the _stuff
 directory_, `<root>/eco-stuff/<compiler version>`, where `<root>` is the
 directory holding the project's `elm.json`. It holds the project-level caches
-`d.dat` (details), its marker `d.building`, `i.dat` (interfaces) and `o.dat`
-(objects), the directory `mlir-cache` of MLIR fragments, and files for single modules: `.eci`
+`d.dat` (details), `i.dat` (interfaces) and `o.dat` (objects), the directory `mlir-cache` of MLIR fragments, and files for single modules: `.eci`
 (interface), `.eco` (object) and `.ecot` (typed object), named by the module's
 hyphenated name. A _build dir_ is an optional subdirectory of the stuff
 directory; when one is given, all of these go there instead, so that several
@@ -65,8 +64,8 @@ they call, only runs the work. They do not keep two builds apart.
 
 # Build Directory Variants
 
-@docs detailsWithBuildDir, buildingWithBuildDir, unitCacheWithBuildDir, eciWithBuildDir, ecoWithBuildDir
-@docs ecotWithBuildDir, interfacesWithBuildDir, objectsWithBuildDir
+@docs detailsWithBuildDir, unitCacheWithBuildDir, eciWithBuildDir, ecoWithBuildDir
+@docs ecotWithBuildDir, movedWithBuildDir, interfacesWithBuildDir, objectsWithBuildDir
 @docs stuffWithBuildDir
 
 -}
@@ -116,16 +115,6 @@ stuffWithBuildDir root maybeBuildDir =
 detailsWithBuildDir : String -> Maybe String -> String
 detailsWithBuildDir root maybeBuildDir =
     stuffWithBuildDir root maybeBuildDir ++ "/d.dat"
-
-
-{-| Returns the path of the marker file `d.building`, in the directory
-`stuffWithBuildDir` gives for the same arguments. The file is there while a
-build may have written module files that `d.dat` does not describe yet, and it
-stays when that build is killed.
--}
-buildingWithBuildDir : String -> Maybe String -> String
-buildingWithBuildDir root maybeBuildDir =
-    stuffWithBuildDir root maybeBuildDir ++ "/d.building"
 
 
 {-| Returns the directory of the MLIR fragment cache
@@ -196,6 +185,15 @@ directory `stuffWithBuildDir` gives for `root` and `maybeBuildDir`.
 ecotWithBuildDir : String -> Maybe String -> ModuleName.Raw -> String
 ecotWithBuildDir root maybeBuildDir name =
     toArtifactPathWithBuildDir root maybeBuildDir name "ecot"
+
+
+{-| Returns the path of the note that module `name` has only moved
+(`Builder.MovedModule`), in the directory `stuffWithBuildDir` gives for `root` and
+`maybeBuildDir`.
+-}
+movedWithBuildDir : String -> Maybe String -> ModuleName.Raw -> String
+movedWithBuildDir root maybeBuildDir name =
+    toArtifactPathWithBuildDir root maybeBuildDir name "ecom"
 
 
 

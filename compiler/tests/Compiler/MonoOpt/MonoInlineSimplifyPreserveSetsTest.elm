@@ -83,6 +83,7 @@ import Compiler.AST.SourceBuilder
         )
 import Compiler.Config as Config
 import Compiler.IR.Source as Src
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Dict
 import Expect
@@ -320,7 +321,7 @@ withMetrics inlineConfig srcModule check =
             Expect.fail msg
 
         Ok artifacts ->
-            check (Tuple.second (MonoInlineSimplify.optimize inlineConfig artifacts.monoGraph))
+            check (Tuple.second (InlineRun.optimize Nothing inlineConfig artifacts.monoGraph))
 
 
 {-| Like `withMetrics`, but monomorphizes with the substitution engine
@@ -337,7 +338,7 @@ withSubstMetrics inlineConfig srcModule check =
             Expect.fail msg
 
         Ok artifacts ->
-            check (Tuple.second (MonoInlineSimplify.optimize inlineConfig artifacts.monoGraph))
+            check (Tuple.second (InlineRun.optimize Nothing inlineConfig artifacts.monoGraph))
 
 
 

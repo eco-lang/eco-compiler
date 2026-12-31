@@ -1,4 +1,4 @@
-module Compiler.Monomorphize.LambdaFacts exposing (homeType, isExact, markComplete, widenResult, bodyOf)
+module Compiler.Monomorphize.LambdaFacts exposing (homeType, isExact, markComplete, markCompleteWith, widenResult, bodyOf)
 
 {-| A specialization is one definition at one type, and its key has the lambda sets in that type. A
 lambda in it has a member, whose key has the type without the sets and the sets of the values the
@@ -7,9 +7,9 @@ capture hold the same member, and a call that can only reach that member has two
 from.
 
 This module says what there is in a specialization's type that a user of it can choose.
-`Compiler.MonoOpt.LambdaHome` decides from it for which lambdas there can be only one.
+`Compiler.MonoOpt.LambdaHomeRun` decides from it for which lambdas there can be only one.
 
-@docs homeType, isExact, markComplete, widenResult, bodyOf
+@docs homeType, isExact, markComplete, markCompleteWith, widenResult, bodyOf
 
 -}
 
@@ -99,7 +99,7 @@ stages tipe =
 
 
 {-| Tells whether a key that has the lambda sets of a type says all there is to them. A key names a
-lambda by its family (invariant LSS_042), which leaves out what that lambda captures, and it has a
+lambda by its family (invariant LSS\_042), which leaves out what that lambda captures, and it has a
 set variable without its number.
 -}
 isExact : Dict Int (List Name) -> Mono.MonoType -> Bool
@@ -144,7 +144,15 @@ no user can choose.
 
 -}
 markComplete : Mono.MonoGraph -> Mono.MonoGraph
-markComplete (Mono.MonoGraph graph) =
+markComplete =
+    markCompleteWith Set.empty
+
+
+{-| Does what `markComplete` does for a graph that has the nodes of a part of the program. `elsewhere` are the members that a specialization whose node
+the graph has not holds with a key that does not say all.
+-}
+markCompleteWith : Set Int -> Mono.MonoGraph -> Mono.MonoGraph
+markCompleteWith elsewhere (Mono.MonoGraph graph) =
     let
         facts : Mono.LambdaFacts
         facts =
@@ -161,7 +169,7 @@ markComplete (Mono.MonoGraph graph) =
                         Nothing ->
                             acc
                 )
-                Set.empty
+                elsewhere
                 graph.nodes
     in
     Mono.MonoGraph

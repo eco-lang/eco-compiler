@@ -1,6 +1,6 @@
 module TestLogic.MonoOpt.FingerprintCoverageTest exposing (suite)
 
-{-| Checks `Compiler.MonoOpt.AbiCloning.instanceFingerprint` on every closure
+{-| Checks `Compiler.MonoOpt.Instances.instanceFingerprint` on every closure
 of every program in the standard catalogue after global optimization, so that
 the fingerprint is rendered for the closure bodies and call stamps real
 programs produce.
@@ -34,7 +34,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.Instances as Instances
 import Expect exposing (Expectation)
 import SourceIR.Suite.StandardTestSuites as StandardTestSuites
 import Test exposing (Test)
@@ -82,8 +82,8 @@ expectCopyInvariant srcModule =
                 mismatches =
                     List.filter
                         (\( info, body ) ->
-                            AbiCloning.instanceFingerprint info body
-                                /= AbiCloning.instanceFingerprint { info | lambdaId = freshId info.lambdaId } body
+                            Instances.instanceFingerprint info body
+                                /= Instances.instanceFingerprint { info | lambdaId = freshId info.lambdaId } body
                         )
                         closures
             in
@@ -92,7 +92,7 @@ expectCopyInvariant srcModule =
                     Expect.pass
 
                 ( info, body ) :: _ ->
-                    Expect.fail ("fingerprint depends on the home of the closure's id: " ++ (AbiCloning.instanceFingerprint info body).text)
+                    Expect.fail ("fingerprint depends on the home of the closure's id: " ++ (Instances.instanceFingerprint info body).text)
 
 
 {-| Adds `expr` to the list when it is a closure.

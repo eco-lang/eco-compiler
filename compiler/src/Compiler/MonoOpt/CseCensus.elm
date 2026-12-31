@@ -50,8 +50,10 @@ import Compiler.Core.Name as Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Kernel.Facts as KernelFacts
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.MonoOpt.CafHoist as CafHoist
 import Compiler.MonoOpt.CsePurity as CsePurity
+import Compiler.MonoOpt.CsePurityRun as CsePurityRun
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 
@@ -229,7 +231,7 @@ report : String -> Int -> Mono.MonoGraph -> String
 report label minCost ((Mono.MonoGraph g) as graph) =
     let
         oracle =
-            CsePurity.analyze graph
+            CsePurityRun.analyze (Reads.loadedOf graph) graph
 
         specName sid =
             case Array.get sid g.registry.reverseMapping |> Maybe.andThen identity of
@@ -302,7 +304,7 @@ report label minCost ((Mono.MonoGraph g) as graph) =
             ++ ": specs="
             ++ n_ counts.specs
             ++ " safeSpecs="
-            ++ n_ (CsePurity.safeSpecCount oracle)
+            ++ n_ oracle.safeSpecCount
             ++ " callOccs="
             ++ n_ counts.callOccs
             ++ " candidateOccs="
@@ -417,7 +419,7 @@ bodyOf node =
 grouped and each group given a distance bucket, and its dead `let`s counted.
 -}
 scanSpec :
-    CsePurity.Oracle
+    CsePurityRun.Oracle
     -> Int
     -> (Int -> String)
     -> (Head -> String)
@@ -668,7 +670,7 @@ definition never counts as dead.
 
 -}
 collect :
-    CsePurity.Oracle
+    CsePurityRun.Oracle
     -> Int
     -> MonoExpr
     -> List Step
@@ -691,7 +693,7 @@ collect oracle minCost expr path ( occs, acc ) =
                         { acc1
                             | deadLets = acc1.deadLets + 1
                             , deadPureLets =
-                                bump (CsePurity.isSafeCall oracle bound) 1 acc1.deadPureLets
+                                bump (isKnown (CsePurity.isSafeCall oracle.mergeableSpecs bound)) 1 acc1.deadPureLets
                             , deadDroppableKernelLets =
                                 case bound of
                                     MonoCall _ (MonoVarKernel _ prefix home name _) _ _ _ ->
@@ -732,7 +734,7 @@ rejects is not counted anywhere.
 
 -}
 admit :
-    CsePurity.Oracle
+    CsePurityRun.Oracle
     -> Int
     -> MonoExpr
     -> List Step
@@ -770,7 +772,7 @@ admit oracle minCost expr path ( occs, acc ) =
             else if mentionsDebug then
                 ( occs, { acc | debugExcluded = acc.debugExcluded + 1 } )
 
-            else if not (CsePurity.isSafeExpr oracle expr) then
+            else if not (isKnown (CsePurity.isSafeExpr oracle.mergeableSpecs expr)) then
                 ( occs, acc )
 
             else if cost < minCost then
@@ -1077,3 +1079,10 @@ defBound def =
 
         Mono.MonoTailDef _ _ bound ->
             bound
+
+
+{-| Returns whether the answer is `Known`. The census is made of the whole program, so nothing can be missing.
+-}
+isKnown : Reads.Read () -> Bool
+isKnown answer =
+    Reads.wholeAnswer answer /= Nothing

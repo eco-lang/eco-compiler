@@ -1,0 +1,1833 @@
+diff -ruN xa-rebase/p/src/Builder/Generate.elm xc-state/p/src/Builder/Generate.elm
+--- xa-rebase/p/src/Builder/Generate.elm	2026-12-29 00:35:01.734903485 +0000
++++ xc-state/p/src/Builder/Generate.elm	2026-12-29 01:48:51.206232349 +0000
+@@ -1226,7 +1226,7 @@
+         |> Task.andThen
+             (\( g, pm ) ->
+                 (if modBy 2 (ecoConfig.test.pm // 8) == 1 then
+-                    Task.io (Partial.store (cacheRoot ++ "-pm") ecoConfig globalTypeEnv pm g)
++                    Task.io (Partial.store (cacheRoot ++ "-pm") ecoConfig globalTypeEnv pm (Partial.whole pm g))
+ 
+                  else
+                     Task.succeed ()
+@@ -1246,18 +1246,22 @@
+                                     Task.succeed { monoGraph = g1, skip = Just skip, namesRows = [], entryHome = assigned.entryHome }
+ 
+                                 ( Nothing, given ) ->
++                                  let
++                                    gWhole =
++                                        Partial.whole pm g
++                                  in
+                                     -- Facts that are not kept up to date would make every later build slow, so they are all made anew.
+                                     (if modBy 2 (ecoConfig.test.pm // 64) == 1 then
+-                                        Task.io (Partial.store (cacheRoot ++ "-pm") ecoConfig globalTypeEnv pm g)
++                                        Task.io (Partial.store (cacheRoot ++ "-pm") ecoConfig globalTypeEnv pm gWhole)
+ 
+                                      else
+                                         Task.succeed ()
+                                     ) |> Task.andThen (\_ -> case given of
+                                         Just choices ->
+-                                            FEStats.withPhaseLazy stats FEStats.PhaseRepresentation (\() -> Task.succeed (Partial.rewriteWhole ecoConfig choices g))
++                                            FEStats.withPhaseLazy stats FEStats.PhaseRepresentation (\() -> Task.succeed (Partial.rewriteWhole ecoConfig choices gWhole))
+ 
+                                         Nothing ->
+-                                            runRepresentationPhase ecoConfig stats globalTypeEnv g
++                                            runRepresentationPhase ecoConfig stats globalTypeEnv gWhole
+                                     )
+                                         |> Task.andThen (runInlineSimplifyPhase ecoConfig stats)
+                                         |> Task.map (\result -> { result | namesRows = [], entryHome = assigned.entryHome })
+@@ -1284,14 +1288,14 @@
+ is run once more without it: a node taken from the file has no source positions,
+ which the message of a failed check may name.
+ -}
+-monomorphizeWithState : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> StateFile -> Task Exit.Generate ( Mono.MonoGraph, { fresh : List Int, customs : List Mono.MonoType, parts : Array.Array (Maybe Contribution.Part) } )
++monomorphizeWithState : Config.EcoConfig -> FEStats.Handle -> TypeEnv.GlobalTypeEnv -> EntryPrep.Assigned -> StateFile -> Task Exit.Generate ( Mono.MonoGraph, Contribution.Given )
+ monomorphizeWithState ecoConfig stats globalTypeEnv assigned stateFile =
+     let
+         input : SpecState.Input
+         input =
+             stateFile.input
+ 
+-        run : SpecState.Input -> Task Exit.Generate ( Mono.MonoGraph, { fresh : List Int, customs : List Mono.MonoType, parts : Array.Array (Maybe Contribution.Part) } )
++        run : SpecState.Input -> Task Exit.Generate ( Mono.MonoGraph, Contribution.Given )
+         run state =
+             runMonoStages stats (Steps.monomorphizeStaged state ecoConfig globalTypeEnv assigned)
+                 |> Task.andThen (writeStateFile stats stateFile)
+@@ -1530,7 +1534,7 @@
+ checks' times are added for `--stats`.
+ 
+ -}
+-monoChecks : Config.EcoConfig -> FEStats.Handle -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( Mono.MonoGraph, { fresh : List Int, customs : List Mono.MonoType, parts : Array.Array (Maybe Contribution.Part) } )
++monoChecks : Config.EcoConfig -> FEStats.Handle -> ( MonoSolver.Outcome, List ( String, Int ) ) -> Task Exit.Generate ( Mono.MonoGraph, Contribution.Given )
+ monoChecks ecoConfig stats ( outcome, timings0 ) =
+     case outcome of
+         Err err ->
+diff -ruN xa-rebase/p/src/Compiler/IR/Mono.elm xc-state/p/src/Compiler/IR/Mono.elm
+--- xa-rebase/p/src/Compiler/IR/Mono.elm	2026-12-28 23:03:53.712483772 +0000
++++ xc-state/p/src/Compiler/IR/Mono.elm	2026-12-29 01:47:46.358429679 +0000
+@@ -17,7 +17,7 @@
+     , layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
+     , LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
+     , hashChild, mCustom, mFunction
+-    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
++    , mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, notLoaded, isNotLoaded, overlayAnnotations
+     , recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
+     , specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyMapFoldUnordered, specKeyType
+     , specMapEmpty, specMapFoldl
+@@ -109,7 +109,7 @@
+ @docs layoutMapInsert, layoutMapMap, layoutMapMember, layoutMapValues, layoutMapSize, layoutMapIsEmpty
+ @docs LayoutSet, layoutSetEmpty, layoutSetInsert, layoutSetMember, layoutSetFromList, layoutSetUnion, layoutSetSize
+ @docs hashChild, mCustom, mFunction
+-@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, overlayAnnotations
++@docs mList, mRecord, mTuple, monoTypeToDebugString, monoTypeToElm, nodeType, notLoaded, isNotLoaded, overlayAnnotations
+ @docs recoverStoredSets, resolveNumberType, resultTypeOf, shallowLayoutKey, singletonHeadMember
+ @docs specKeyMapEmpty, specKeyMapGet, specKeyMapInsert, specKeyMapIsEmpty, specKeyMapToList, specKeyMapFoldUnordered, specKeyType
+ @docs specMapEmpty, specMapFoldl
+@@ -3856,6 +3856,24 @@
+ -- ============================================================================
+ 
+ 
++{-| Stands for the node of a specialization whose record in the state file has not been decoded. The specialization is in
++the program: `Nothing` says that it is not. Whoever needs the node must load it, and the code of nothing may be made from this.
++-}
++notLoaded : MonoNode
++notLoaded =
++    MonoExtern (mCustom (ModuleName.Canonical ( "eco", "not-loaded" ) "Not.Loaded") "NotLoaded" [])
++
++
++isNotLoaded : MonoNode -> Bool
++isNotLoaded node =
++    case node of
++        MonoExtern (MCustom (ModuleName.Canonical ( "eco", "not-loaded" ) _) _ _) ->
++            True
++
++        _ ->
++            False
++
++
+ {-| Returns the type stored in a node, whichever kind it is.
+ -}
+ nodeType : MonoNode -> MonoType
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/Contribution.elm xc-state/p/src/Compiler/Monomorphize/Contribution.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/Contribution.elm	2026-12-28 21:10:57.943041758 +0000
++++ xc-state/p/src/Compiler/Monomorphize/Contribution.elm	2026-12-29 02:12:28.986215202 +0000
+@@ -1,5 +1,5 @@
+ module Compiler.Monomorphize.Contribution exposing
+-    ( Part, Closure
++    ( Part, Closure, Given, Unread, Probe(..)
+     , ofNode, ofNodes, mapRefs
+     , refsAndEffects, foundOf, closuresOf
+     )
+@@ -17,7 +17,7 @@
+ A part holds `SpecId`s, lambda-set member ids and types of the run it was made in.
+ `mapRefs` renames the specs.
+ 
+-@docs Part, Closure
++@docs Part, Closure, Given, Unread, Probe
+ 
+ @docs ofNode, ofNodes, mapRefs
+ 
+@@ -53,6 +53,32 @@
+     }
+ 
+ 
++{-| What the monomorphizer hands over beside the graph: the specs it translated, the custom types of those it took from the
++state file (when it used the stored lists), and the parts, whose `customs` are then missing for specs of whole sections.
++With `unread` some nodes of the graph are `Mono.notLoaded`.
++-}
++type alias Given =
++    { fresh : List Int, customs : List Mono.MonoType, parts : Array (Maybe Part), unread : Maybe Unread }
++
++
++{-| What there is of the specs whose node is `Mono.notLoaded`: the node as the graph would have it, the lambdas in it with the
++names of its parameters, and the spec that it is a bare name of (`SpecState.heldOf`, `SpecState.aliasOf`).
++-}
++type alias Unread =
++    { node : Int -> Mono.MonoNode
++    , held : Int -> { params : List String, members : List ( Int, Bool ) }
++    , alias_ : Int -> Maybe Int
++    , probe : Maybe (List Int -> List Int -> Probe)
++    }
++
++
++{-| Steps to be timed one by one, and what they found.
++-}
++type Probe
++    = Next String (() -> Probe)
++    | End String
++
++
+ {-| A closure: its lambda-set member, its number of parameters and the type of its
+ body.
+ -}
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/DynamicTypes.elm xc-state/p/src/Compiler/Monomorphize/DynamicTypes.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/DynamicTypes.elm	2026-12-24 11:59:15.452849411 +0000
++++ xc-state/p/src/Compiler/Monomorphize/DynamicTypes.elm	2026-12-29 01:47:02.270563099 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Monomorphize.DynamicTypes exposing (run, findFunction, typeName)
++module Compiler.Monomorphize.DynamicTypes exposing (run, setPrintTypes, findFunction, typeName)
+ 
+ {-| A `Dynamic` value carries the run-time id of its type, and the kernel that
+ makes one of an Elm value must be told that id. This module finds the type at
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/LambdaFacts.elm xc-state/p/src/Compiler/Monomorphize/LambdaFacts.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/LambdaFacts.elm	2026-12-28 21:37:31.598259275 +0000
++++ xc-state/p/src/Compiler/Monomorphize/LambdaFacts.elm	2026-12-29 01:47:02.270563099 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Monomorphize.LambdaFacts exposing (homeType, isExact, markComplete, widenResult, bodyOf)
++module Compiler.Monomorphize.LambdaFacts exposing (homeType, isExact, isComplete, markComplete, widenResult, bodyOf)
+ 
+ {-| A specialization is one definition at one type, and its key has the lambda sets in that type. A
+ lambda in it has a member, whose key has the type without the sets and the sets of the values the
+@@ -9,7 +9,7 @@
+ This module says what there is in a specialization's type that a user of it can choose.
+ `Compiler.MonoOpt.LambdaHome` decides from it for which lambdas there can be only one.
+ 
+-@docs homeType, isExact, markComplete, widenResult, bodyOf
++@docs homeType, isExact, isComplete, markComplete, widenResult, bodyOf
+ 
+ -}
+ 
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/Solver/Monomorphize.elm xc-state/p/src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-28 23:59:09.825922721 +0000
++++ xc-state/p/src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-29 02:12:28.986215202 +0000
+@@ -108,6 +108,7 @@
+ import Compiler.IR.Typed.TypeEnv as TypeEnv
+ import Compiler.IR.Typed.TypeVars as Vars
+ import Compiler.Monomorphize.Contribution as Contribution
++import Compiler.Monomorphize.DynamicTypes as DynamicTypes
+ import Compiler.Monomorphize.FixedPrefix as FixedPrefix
+ import Compiler.Monomorphize.LambdaFacts as LambdaFacts
+ import Compiler.Monomorphize.Prune as Prune
+@@ -296,6 +297,7 @@
+     , loop : LoopCheck.Results
+     , state : SpecState.Input
+     , warm : Maybe SpecState.Warm
++    , unread : Maybe SpecState.Unread -- under bit 256 of `test.load`: some nodes are `Mono.notLoaded`
+     , duplicateKeys : Int -- of the last build's state file, which is then not used
+     , definitions : Maybe DefFacts.Settled
+     , stateOut : SpecState.Output
+@@ -401,6 +403,7 @@
+                 , loop = LoopCheck.emptyResults
+                 , state = state
+                 , warm = Nothing
++                , unread = Nothing
+                 , duplicateKeys = 0
+                 , definitions = Nothing
+                 , stateOut = SpecState.noOutput
+@@ -621,18 +624,18 @@
+         (\() ->
+             case
+                 if bitOn 4 ctx then
+-                    SpecState.bulkInstall warm sLoaded
++                    SpecState.bulkInstall (bitOn 256 ctx && LoopCheck.bit 1 ctx.test.loopSample) warm sLoaded
+                         |> Result.mapError EngineBug
+-                        |> Result.andThen (drain (Just warm))
++                        |> Result.andThen (\( s, unread ) -> Result.map (\s1 -> ( s1, Just unread )) (drain (Just warm) s))
+ 
+                 else
+-                    drain (Just warm) sLoaded
++                    Result.map (\s -> ( s, Nothing )) (drain (Just warm) sLoaded)
+             of
+                 Err _ ->
+                     stageLoop ctx sCold
+ 
+-                Ok sDrained ->
+-                    stageReachable { ctx | warm = Just warm } sDrained
++                Ok ( sDrained, unread ) ->
++                    stageReachable { ctx | warm = Just warm, unread = if bitOn 256 ctx then unread else Nothing } sDrained
+         )
+ 
+ 
+@@ -708,7 +711,7 @@
+         (\() ->
+             let
+                 live =
+-                    reachableSpecs ctx.roots sDrained
++                    reachableSpecs (Maybe.map SpecState.refsOf ctx.unread) ctx.roots sDrained
+ 
+                 -- The specs no root reaches are dropped before the settle passes, so that
+                 -- a spec only a discarded translation demanded (`specializeNodeSaturating`,
+@@ -1449,13 +1452,13 @@
+ shares a section with one that was, or has type variables of its own, or holds a closure a settle pass asks for.
+ -}
+ fastParts : SpecState.Warm -> StageCtx -> BitSet.BitSet -> S -> S -> Staged
+-fastParts warm ctx0 live sDrained sLive =
++fastParts warm ctx0 live sDrained sLive0 =
+     Stage "fast: record lists"
+         (\() ->
+             let
+                 lists : SpecState.Lists
+                 lists =
+-                    SpecState.recordLists (changedOf ctx0 sDrained) warm (\sid -> BitSet.member sid live) (Array.length sLive.nodes)
++                    SpecState.recordLists (changedOf ctx0 sDrained) warm (\sid -> BitSet.member sid live) (Array.length sLive0.nodes)
+             in
+             Stage "fast: parts of the others"
+                 (\() ->
+@@ -1464,6 +1467,41 @@
+                         at i a =
+                             Maybe.withDefault False (Array.get i a)
+ 
++                        -- The registry passes read the nodes of the specs in a section that is not whole, and the lambdas of one with
++                        -- a set variable follow from the type that the settle pass gives it.
++                        sLive : S
++                        sLive =
++                            case ctx0.unread of
++                                Just unread ->
++                                    { sLive0
++                                        | nodes =
++                                            Array.indexedMap
++                                                (\i entry ->
++                                                    case entry of
++                                                        Just node ->
++                                                            if Mono.isNotLoaded node && (not (at i lists.closed && at i lists.whole) || varIn i) then
++                                                                Just (SpecState.fetch unread i)
++
++                                                            else
++                                                                entry
++
++                                                        Nothing ->
++                                                            entry
++                                                )
++                                                sLive0.nodes
++                                    }
++
++                                Nothing ->
++                                    sLive0
++
++                        varIn i =
++                            case Registry.lookupSpecKey i sLive0.registry of
++                                Just ( _, t ) ->
++                                    hasSetVar t
++
++                                Nothing ->
++                                    False
++
+                         partOf : Int -> Maybe Mono.MonoNode -> Maybe Contribution.Part
+                         partOf i entry =
+                             case entry of
+@@ -1527,7 +1565,16 @@
+                 partAt : Int -> Maybe Contribution.Part
+                 partAt sid =
+                     case Array.get sid sLive.nodes of
+-                        Just (Just node) ->
++                        Just (Just node0) ->
++                            let
++                                node =
++                                    case ( Mono.isNotLoaded node0, ctx.unread ) of
++                                        ( True, Just unread ) ->
++                                            SpecState.fetch unread sid
++
++                                        _ ->
++                                            node0
++                            in
+                             Just { refs = [], effects = False, closures = List.filter (\c -> Dict.member c.member asked) (Contribution.closuresOf node), customs = [], printed = [] }
+ 
+                         _ ->
+@@ -1967,7 +2014,39 @@
+             ctx.names
+ 
+         pm =
+-            { parts = ctx.parts
++            { unread =
++                Maybe.map
++                    (\unread ->
++                        { node =
++                            \i ->
++                                -- What was done to the nodes that were there, the merge and the types that Dynamic prints. There
++                                -- is nothing to close in one that could wait.
++                                DynamicTypes.setPrintTypes
++                                    (if Dict.isEmpty ctx.pmKept then
++                                        SpecState.fetch unread i
++
++                                     else
++                                        remapNodeBy ctx.pmKept (SpecState.fetch unread i)
++                                    )
++                        , held = SpecState.heldOf unread
++                        , probe =
++                            if bitOn 512 ctx then
++                                Just
++                                    (\nodes typed ->
++                                        SpecState.probeNeed unread
++                                            ctx.initial
++                                            nodes
++                                            -- The members of the classes that the merge compares, and the specs with a set variable, too.
++                                            (Dict.foldl (\a b acc -> Set.insert a (Set.insert b acc)) (Set.fromList typed) ctx.pmKept |> (\all -> Set.diff all (Set.fromList nodes)) |> Set.toList)
++                                    )
++
++                            else
++                                Nothing
++                        , alias_ = \i -> SpecState.aliasOf unread i |> Maybe.map (\j -> Maybe.withDefault j (Dict.get j ctx.pmKept))
++                        }
++                    )
++                    ctx.unread
++            , parts = ctx.parts
+             , customs = Maybe.withDefault [] (Maybe.map .customs ctx.lists)
+             , fresh =
+                 case ctx.warm of
+@@ -2049,7 +2128,7 @@
+     , names : List String
+     , loop : Maybe String
+     , state : SpecState.Output
+-    , pm : { fresh : List Int, customs : List Mono.MonoType, parts : Array (Maybe Contribution.Part) }
++    , pm : Contribution.Given
+     }
+ 
+ 
+@@ -2173,10 +2252,10 @@
+ 
+ 
+ {-| Returns the specs that `roots` reach through the references of the translated
+-nodes, the roots included.
++nodes, the roots included. `refsOf` gives the references of a node that is `Mono.notLoaded`.
+ -}
+-reachableSpecs : List Mono.SpecId -> S -> BitSet.BitSet
+-reachableSpecs roots s =
++reachableSpecs : Maybe (Int -> List Int) -> List Mono.SpecId -> S -> BitSet.BitSet
++reachableSpecs refsOf roots s =
+     let
+         visit stack seen =
+             case stack of
+@@ -2192,7 +2271,12 @@
+                             edges =
+                                 case Array.get sid s.nodes of
+                                     Just (Just node) ->
+-                                        Tuple.first (Contribution.refsAndEffects node)
++                                        case ( Mono.isNotLoaded node, refsOf ) of
++                                            ( True, Just f ) ->
++                                                f sid
++
++                                            _ ->
++                                                Tuple.first (Contribution.refsAndEffects node)
+ 
+                                     _ ->
+                                         []
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/Solver/SpecCodec.elm xc-state/p/src/Compiler/Monomorphize/Solver/SpecCodec.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/Solver/SpecCodec.elm	2026-12-28 21:37:31.598259275 +0000
++++ xc-state/p/src/Compiler/Monomorphize/Solver/SpecCodec.elm	2026-12-29 01:47:46.358429679 +0000
+@@ -81,8 +81,10 @@
+ import Compiler.IR.Canonical as Can
+ import Compiler.IR.DecisionTree.Test as DTest
+ import Compiler.IR.Mono as Mono
++import Compiler.IR.Mono.Traverse as Traverse
+ import Compiler.IR.Typed.Optimized as TOpt
+ import Compiler.IR.Typed.TypeVars as Vars
++import Compiler.Monomorphize.LambdaFacts as LambdaFacts
+ import Compiler.Monomorphize.Solver.Engine as Engine exposing (MonoKeys, S)
+ import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
+ import Data.NonEmptyList as NE
+@@ -768,6 +770,10 @@
+     , uids : List Int
+     , vars : Int
+     , blob : Bytes
++    , completed : Int -- the number in the item of the row of the completed type
++    , look : Int -- 1: the node must be read whatever is asked, 2: it is a bare name of the first of `specs`
++    , held : List Int -- for each lambda in the body, in the order of a fold, its member's row * 2, + 1 if its key says all (`LambdaFacts.isComplete`)
++    , params : List Int -- when there are any, the names of the node's parameters
+     }
+ 
+ 
+@@ -826,9 +832,67 @@
+ the writes its translation made to tables of the run. Rows and strings that are
+ new are added to the tables.
+ -}
+-encodeItem : Ctx -> Mono.MonoNode -> Mono.MonoType -> List Engine.LoopWrite -> Tables -> ( Item, Tables )
+-encodeItem ctx node completed writes t0 =
++encodeItem : Dict Int (List String) -> Ctx -> Mono.MonoNode -> Mono.MonoType -> List Engine.LoopWrite -> Tables -> ( Item, Tables )
++encodeItem signatures ctx node completed writes t0 =
+     let
++        ( paramNames, closures ) =
++            case LambdaFacts.bodyOf node of
++                Just ( names, body ) ->
++                    ( names, List.reverse (Traverse.foldExprAccFirst (heldIn signatures) [] body) )
++
++                Nothing ->
++                    ( [], [] )
++
++        held : List Int
++        held =
++            List.filterMap
++                (\( member, complete ) ->
++                    Dict.get member w.sc.t.memberOf
++                        |> Maybe.andThen (\row -> Dict.get row w.rows.of_)
++                        |> Maybe.map
++                            (\k ->
++                                if complete then
++                                    2 * k + 1
++
++                                else
++                                    2 * k
++                            )
++                )
++                closures
++
++        params : List Int
++        params =
++            if List.isEmpty held then
++                []
++
++            else
++                List.filterMap (\n -> Dict.get n w.strings) paramNames
++
++        isCtor : Bool
++        isCtor =
++            case node of
++                Mono.MonoCtor _ _ _ ->
++                    True
++
++                _ ->
++                    False
++
++        lookOf : Int
++        lookOf =
++            (if not (List.isEmpty writes) || isCtor || List.length held /= List.length closures || (not (List.isEmpty held) && List.length params /= List.length paramNames) then
++                1
++
++             else
++                0
++            )
++                + (case node of
++                    Mono.MonoDefine (Mono.MonoVarGlobal _ _ _) _ ->
++                        2
++
++                    _ ->
++                        0
++                  )
++
+         (Acc out1 w1) =
+             nodeE ctx node (Acc [] { sc = { t = t0, vars = Dict.empty, varCount = 0 }, rows = noLinks, strings = Dict.empty, stringsRev = [], stringCount = 0, specs = noLinks, lambdas = noLinks })
+ 
+@@ -859,11 +923,35 @@
+       , uids = List.reverse w.lambdas.rev
+       , vars = w.sc.varCount
+       , blob = BE.encode (BE.sequence (List.reverse out))
++      , completed =
++            case typeRow ctx completed sc2 of
++                ( i, _, _ ) ->
++                    Maybe.withDefault -1 (Dict.get i w.rows.of_)
++      , look = lookOf
++      , held = held
++      , params = params
+       }
+     , tables
+     )
+ 
+ 
++{-| Adds an expression that is a lambda with a member: the member, and whether its key says all there is to it.
++-}
++heldIn : Dict Int (List String) -> List ( Int, Bool ) -> Mono.MonoExpr -> List ( Int, Bool )
++heldIn signatures acc expr =
++    case expr of
++        Mono.MonoClosure info body _ ->
++            case info.lssMember of
++                Just member ->
++                    ( member, LambdaFacts.isComplete signatures member info body ) :: acc
++
++                Nothing ->
++                    acc
++
++        _ ->
++            acc
++
++
+ {-| Returns the writes without repeats: tied members in the order of their stable
+ keys, then ports by key.
+ -}
+diff -ruN xa-rebase/p/src/Compiler/Monomorphize/Solver/SpecState.elm xc-state/p/src/Compiler/Monomorphize/Solver/SpecState.elm
+--- xa-rebase/p/src/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-28 23:09:44.191402183 +0000
++++ xc-state/p/src/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-29 02:12:28.982215211 +0000
+@@ -5,7 +5,7 @@
+     , Warm, Refusal(..), load, install, isTaken
+     , Sectioned, Rowed, loadSections, loadRows, loadSpecs, loadResolve, loadCheck, probeDecode, probeRows
+     , encodeShared, loadShared, loadRowsShared, SharedTable
+-    , loadSpecsBulk, loadResolveFast, loadCheckFast, bulkInstall
++    , loadSpecsBulk, loadResolveFast, loadCheckFast, bulkInstall, Unread, probeNeed, fetch, refsOf, heldOf, aliasOf
+     , Written, Part, write, unchanged, Changed, Lists, recordLists, Names, homeOf
+     , Verdict, verify, ReadBack, readBack
+     )
+@@ -88,6 +88,7 @@
+ import Compiler.IR.Mono.Registry as Registry
+ import Compiler.IR.Mono.Traverse as Traverse
+ import Compiler.IR.Typed.Optimized as TOpt
++import Compiler.Monomorphize.Contribution as Contribution
+ import Compiler.Monomorphize.Solver.DefFacts as DefFacts
+ import Compiler.Monomorphize.Solver.Engine as Engine exposing (S)
+ import Compiler.Monomorphize.Solver.MonoKeys as MonoKeys
+@@ -99,6 +100,7 @@
+ import Eco.Hash
+ import Hash
+ import Set exposing (Set)
++import System.Crash
+ import Utils.Bytes.Encode as UE
+ 
+ 
+@@ -301,6 +303,10 @@
+     , specs : List Int
+     , lambdas : Int
+     , blob : Bytes
++    , completed : Int -- this and the next three as in `SpecCodec.Item`: what is asked of a record without its node
++    , look : Int
++    , held : List Int
++    , params : List Int
+     }
+ 
+ 
+@@ -309,7 +315,7 @@
+ -}
+ formatVersion : Int
+ formatVersion =
+-    8
++    9
+ 
+ 
+ {-| Writes the two parts of a hash as floats. Each part is below 2^52, so a
+@@ -402,8 +408,8 @@
+ encodeSection section =
+     BE.encode
+         (BE.sequence
+-            [ Codec.listE stringE section.strings
+-            , Codec.listE Codec.rowEncoder section.rows
++            [ sizedE (Codec.listE stringE section.strings)
++            , sizedE (Codec.listE Codec.rowEncoder section.rows)
+             , Codec.listE hashE section.outside
+             , specsE section
+             , Codec.listE (\h -> BE.float64 Bytes.LE (toFloat h)) section.names
+@@ -412,6 +418,211 @@
+         )
+ 
+ 
++{-| Writes a part with its length in front, so that a reader can step over it.
++-}
++sizedE : BE.Encoder -> BE.Encoder
++sizedE e =
++    let
++        bytes =
++            BE.encode e
++    in
++    BE.sequence [ UE.uintV (Bytes.width bytes), BE.bytes bytes ]
++
++
++sizedD : BD.Decoder Bytes
++sizedD =
++    Codec.tok |> BD.andThen BD.bytes
++
++
++{-| PROBE. A section whose strings and rows are left as bytes.
++-}
++type alias IndexOnly =
++    { strings : Bytes, rows : Bytes, outside : List ( Int, Int ), specs : Array Stored, names : Array Int }
++
++
++indexD : BD.Decoder IndexOnly
++indexD =
++    BD.map5 IndexOnly sizedD sizedD (Codec.listD hashD) (BD.map Array.fromList (Codec.tok |> BD.andThen specsD)) (BD.map Array.fromList (Codec.listD (BD.map floor (BD.float64 Bytes.LE))))
++
++
++{-| PROBE. What a load would cost that reads the records of all specs, with their strings and rows left as bytes, and then the
++rows and nodes of `nodes` and the rows of the types of `typed` alone. It starts from the run as it was before the file was read, and
++its results are dropped.
++-}
++probeNeed : Unread -> S -> List Int -> List Int -> Contribution.Probe
++probeNeed unread cold nodes typed =
++    let
++        warm =
++            unread.warm
++
++        ofSection : Dict Int ( List ( Int, Int ), List Int )
++        ofSection =
++            Dict.empty
++                |> (\d -> List.foldl (\sid acc -> put sid (\j ( ns, ts ) -> ( ( sid, j ) :: ns, ts )) acc) d nodes)
++                |> (\d -> List.foldl (\sid acc -> put sid (\j ( ns, ts ) -> ( ns, j :: ts )) acc) d typed)
++
++        put sid f acc =
++            case Dict.get sid warm.usable of
++                Just ( i, j ) ->
++                    Dict.insert i (f j (Maybe.withDefault ( [], [] ) (Dict.get i acc))) acc
++
++                Nothing ->
++                    acc
++    in
++    Contribution.Next "index"
++        (\() ->
++            let
++                index : Array (Maybe IndexOnly)
++                index =
++                    Array.map (\section -> BD.decode indexD section.bytes) warm.sections
++            in
++            Contribution.Next "keys"
++                (\() ->
++                    let
++                        ( count, keys ) =
++                            Array.foldl
++                                (\section acc ->
++                                    case section of
++                                        Just x ->
++                                            Array.foldl (\spec ( n, d ) -> ( n + 1, Dict.insert spec.key n d )) acc x.specs
++
++                                        Nothing ->
++                                            acc
++                                )
++                                ( 0, Dict.empty )
++                                index
++
++                        outside =
++                            Array.foldl (\section n -> List.foldl (\key m -> if Dict.member key keys then m + 1 else m) n (Maybe.withDefault [] (Maybe.map .outside section))) 0 index
++                    in
++                    Contribution.Next "sections"
++                        (\() ->
++                            let
++                                opened =
++                                    Dict.map
++                                        (\i _ ->
++                                            case Array.get i index |> Maybe.andThen identity of
++                                                Just x ->
++                                                    ( Array.fromList (Maybe.withDefault [] (BD.decode (Codec.listD stringD) x.strings))
++                                                    , Array.fromList (Maybe.withDefault [] (BD.decode (Codec.listD Codec.rowDecoder) x.rows))
++                                                    )
++
++                                                Nothing ->
++                                                    ( Array.empty, Array.empty )
++                                        )
++                                        ofSection
++
++                                rowsRead =
++                                    Dict.foldl (\_ ( _, rows ) n -> n + Array.length rows) 0 opened
++                            in
++                            Contribution.Next "rows"
++                                (\() ->
++                                    let
++                                        ( vals, ( rowsMade, _ ) ) =
++                                            Dict.foldl
++                                                (\i ( ns, ts ) ( acc, ( n, s ) ) ->
++                                                    case ( Dict.get i opened, Array.get i index |> Maybe.andThen identity ) of
++                                                        ( Just ( strings, rows ), Just x ) ->
++                                                            let
++                                                                bodyAt j =
++                                                                    Array.get j x.specs |> Maybe.andThen .body
++
++                                                                wanted =
++                                                                    List.concatMap (\( _, j ) -> Maybe.withDefault [] (Maybe.map .rows (bodyAt j))) ns
++                                                                        ++ List.filterMap (\j -> bodyAt j |> Maybe.andThen (\b -> List.head (List.drop b.completed b.rows))) ts
++
++                                                                made =
++                                                                    List.foldl (importOne warm.rawOf strings rows) { vals = Array.repeat (Array.length rows) VBad, seen = BitSet.fromSize (Array.length rows), n = 0, s = s } wanted
++                                                            in
++                                                            ( Dict.insert i made.vals acc, ( n + made.n, made.s ) )
++
++                                                        _ ->
++                                                            ( acc, ( n, s ) )
++                                                )
++                                                ( Dict.empty, ( 0, cold ) )
++                                                ofSection
++                                    in
++                                    Contribution.Next "nodes"
++                                        (\() ->
++                                            let
++                                                ( decoded, blobBytes ) =
++                                                    Dict.foldl
++                                                        (\i ( ns, _ ) acc ->
++                                                            case ( Dict.get i opened, Dict.get i vals, Array.get i index |> Maybe.andThen identity ) of
++                                                                ( Just ( strings, _ ), Just vs, Just x ) ->
++                                                                    List.foldl
++                                                                        (\( _, j ) ( ok, w ) ->
++                                                                            case Array.get j x.specs |> Maybe.andThen .body of
++                                                                                Just body ->
++                                                                                    case
++                                                                                        Codec.decodeItem
++                                                                                            { vals = Array.fromList (List.filterMap (\r -> Array.get r vs) body.rows)
++                                                                                            , strings = Array.fromList (List.filterMap (\r -> Array.get r strings) body.strings)
++                                                                                            , specs = Array.fromList body.specs
++                                                                                            , uidOf = identity
++                                                                                            , rawOf = warm.rawOf
++                                                                                            }
++                                                                                            body.blob
++                                                                                    of
++                                                                                        Just _ ->
++                                                                                            ( ok + 1, w + Bytes.width body.blob )
++
++                                                                                        Nothing ->
++                                                                                            ( ok, w + Bytes.width body.blob )
++
++                                                                                Nothing ->
++                                                                                    ( ok, w )
++                                                                        )
++                                                                        acc
++                                                                        ns
++
++                                                                _ ->
++                                                                    acc
++                                                        )
++                                                        ( 0, 0 )
++                                                        ofSection
++                                            in
++                                            Contribution.End
++                                                (String.join " "
++                                                    [ "specs=" ++ String.fromInt count
++                                                    , "outside=" ++ String.fromInt outside
++                                                    , "nodes=" ++ String.fromInt (List.length nodes)
++                                                    , "typesAlone=" ++ String.fromInt (List.length typed)
++                                                    , "sections=" ++ String.fromInt (Dict.size ofSection)
++                                                    , "sectionBytes=" ++ String.fromInt (Dict.foldl (\i _ n -> n + Maybe.withDefault 0 (Maybe.map (.bytes >> Bytes.width) (Array.get i warm.sections))) 0 ofSection)
++                                                    , "rowsRead=" ++ String.fromInt rowsRead
++                                                    , "rowsMade=" ++ String.fromInt rowsMade
++                                                    , "nodesDecoded=" ++ String.fromInt decoded
++                                                    , "nodeBytes=" ++ String.fromInt blobBytes
++                                                    ]
++                                                )
++                                        )
++                                )
++                        )
++                )
++        )
++
++
++importOne : Dict String Int -> Array String -> Array Row -> Int -> { vals : Array Val, seen : BitSet.BitSet, n : Int, s : S } -> { vals : Array Val, seen : BitSet.BitSet, n : Int, s : S }
++importOne rawOf strings rows i acc =
++    if BitSet.member i acc.seen then
++        acc
++
++    else
++        case Array.get i rows of
++            Just ((Row _ _ _ kids) as row) ->
++                let
++                    acc1 =
++                        List.foldl (importOne rawOf strings rows) acc kids
++                in
++                case Codec.importRow rawOf strings acc1.vals row acc1.s of
++                    ( val, s1 ) ->
++                        { vals = Array.set i val acc1.vals, seen = BitSet.insertGrowing i acc1.seen, n = acc1.n + 1, s = s1 }
++
++            Nothing ->
++                acc
++
++
+ specsE : Section -> BE.Encoder
+ specsE section =
+     let
+@@ -466,6 +677,14 @@
+                             , UE.uintV body.lambdas
+                             , UE.uintV (Bytes.width body.blob)
+                             , BE.bytes body.blob
++                            , UE.uintV body.completed
++                            , UE.uintV body.look
++                            , Codec.listE UE.uintV body.held
++                            , if List.isEmpty body.held then
++                                BE.sequence []
++
++                              else
++                                Codec.listE UE.uintV body.params
+                             ]
+                 ]
+                 :: acc
+@@ -490,7 +709,7 @@
+ parseSection bytes =
+     BD.decode
+         (BD.map2 (\f ( names, members ) -> f names members)
+-            (BD.map4 Section (Codec.listD stringD) (Codec.listD Codec.rowDecoder) (Codec.listD hashD) (Codec.tok |> BD.andThen specsD))
++            (BD.map4 Section (Codec.tok |> BD.andThen (\_ -> Codec.listD stringD)) (Codec.tok |> BD.andThen (\_ -> Codec.listD Codec.rowDecoder)) (Codec.listD hashD) (Codec.tok |> BD.andThen specsD))
+             (BD.map2 Tuple.pair (Codec.listD (BD.map floor (BD.float64 Bytes.LE))) (Codec.listD (BD.map floor (BD.float64 Bytes.LE))))
+         )
+         bytes
+@@ -512,7 +731,7 @@
+             BD.map2 Tuple.pair (when (not sameStatic) static hashD) (Codec.listD Codec.tok)
+                 |> BD.andThen
+                     (\( static1, reads ) ->
+-                        BD.map2 (\f ( lambdas, blob ) -> f lambdas blob)
++                        BD.map3 (\f ( lambdas, blob ) ( completed, look, ( held, params ) ) -> f lambdas blob completed look held params)
+                             (BD.map4 (Body static1 reads)
+                                 (when (not (List.isEmpty reads)) ( 0, 0 ) hashD)
+                                 (Codec.listD Codec.tok)
+@@ -520,6 +739,7 @@
+                                 (Codec.listD Codec.tok)
+                             )
+                             (BD.map2 Tuple.pair Codec.tok (Codec.tok |> BD.andThen BD.bytes))
++                            (BD.map3 (\c l h -> ( c, l, h )) Codec.tok Codec.tok (Codec.listD Codec.tok |> BD.andThen (\held -> BD.map (Tuple.pair held) (when (not (List.isEmpty held)) [] (Codec.listD Codec.tok)))))
+                     )
+ 
+         specD : List Int -> ( Int, Int ) -> BD.Decoder Stored
+@@ -1256,9 +1476,23 @@
+ What is left on the worklist are the specs met that have none. The watchdogs are not
+ run and `specParent` is not kept for the installed specs.
+ -}
+-bulkInstall : Warm -> S -> Result String S
+-bulkInstall warm s0 =
++bulkInstall : Bool -> Warm -> S -> Result String ( S, Unread )
++bulkInstall byNeed warm s0 =
+     let
++        -- The type of a spec whose node can wait: nothing in its record is of this item alone, and nothing asks for the node.
++        waits : WarmSection -> Body -> List Val -> Maybe Mono.MonoType
++        waits section body closed =
++            if byNeed && modBy 2 body.look == 0 && not (List.any (\v -> v == VOpen) closed) then
++                case List.head (List.drop body.completed body.rows) |> Maybe.andThen (\i -> Array.get i section.vals) of
++                    Just (VType t) ->
++                        Just t
++
++                    _ ->
++                        Nothing
++
++            else
++                Nothing
++
+         limit : Int
+         limit =
+             s0.registry.nextId
+@@ -1293,12 +1527,12 @@
+         step : Int -> Installing -> Installing
+         step sid acc =
+             if not (BitSet.member sid reached) then
+-                { acc | nodes = Array.push Nothing acc.nodes, reverse = Array.push (Maybe.andThen identity (Array.get sid s0.registry.reverseMapping)) acc.reverse }
++                { acc | nodes = Array.push Nothing acc.nodes, bases = Array.push -1 acc.bases, reverse = Array.push (Maybe.andThen identity (Array.get sid s0.registry.reverseMapping)) acc.reverse }
+ 
+             else
+                 case Dict.get sid warm.usable |> Maybe.andThen (recordAt warm) of
+                     Nothing ->
+-                        { acc | nodes = Array.push Nothing acc.nodes, reverse = Array.push (Maybe.andThen identity (Array.get sid s0.registry.reverseMapping)) acc.reverse }
++                        { acc | nodes = Array.push Nothing acc.nodes, bases = Array.push -1 acc.bases, reverse = Array.push (Maybe.andThen identity (Array.get sid s0.registry.reverseMapping)) acc.reverse }
+ 
+                     Just ( section, body ) ->
+                         let
+@@ -1306,46 +1540,58 @@
+                             closed =
+                                 List.filterMap (\i -> Array.get i section.vals) body.rows
+ 
++                            base : Int
++                            base =
++                                acc.lambdas
++                        in
++                        case waits section body closed of
++                          Just completed ->
++                            { acc
++                                | nodes = Array.push (Just Mono.notLoaded) acc.nodes
++                                , bases = Array.push base acc.bases
++                                , reverse = Array.push (Array.get sid s0.registry.reverseMapping |> Maybe.andThen identity |> Maybe.map (\( g, _ ) -> ( g, completed ))) acc.reverse
++                                , lambdas = base + body.lambdas
++                            }
++
++                          Nothing ->
++                           let
+                             ( vals, s1 ) =
+                                 if List.any (\v -> v == VOpen) closed then
+                                     Codec.importRowsFor warm.rawOf section.strings section.rows section.vals body.rows acc.s
+ 
+                                 else
+                                     ( closed, acc.s )
+-
+-                            base : Int
+-                            base =
+-                                acc.lambdas
+-                        in
+-                        case
+-                            Codec.decodeItem
+-                                { vals = Array.fromList vals
+-                                , strings = Array.fromList (List.filterMap (\i -> Array.get i section.strings) body.strings)
+-                                , specs = Array.fromList (List.filterMap (\i -> Array.get i section.specOf) body.specs)
+-                                , uidOf = \k -> base + k
+-                                , rawOf = warm.rawOf
+-                                }
+-                                body.blob
+-                        of
+-                            Nothing ->
+-                                { acc | bad = True }
+-
+-                            Just item ->
+-                                { nodes = Array.push (Just item.node) acc.nodes
+-                                , reverse = Array.push (Array.get sid s0.registry.reverseMapping |> Maybe.andThen identity |> Maybe.map (\( g, _ ) -> ( g, item.completed ))) acc.reverse
+-                                , lambdas = base + body.lambdas
+-                                , s =
+-                                    if List.isEmpty item.writes then
+-                                        s1
+-
+-                                    else
+-                                        List.foldl applyWrite s1 item.writes
+-                                , bad = acc.bad
+-                                }
++                           in
++                           case
++                                    Codec.decodeItem
++                                        { vals = Array.fromList vals
++                                        , strings = Array.fromList (List.filterMap (\i -> Array.get i section.strings) body.strings)
++                                        , specs = Array.fromList (List.filterMap (\i -> Array.get i section.specOf) body.specs)
++                                        , uidOf = \k -> base + k
++                                        , rawOf = warm.rawOf
++                                        }
++                                        body.blob
++                                of
++                                    Nothing ->
++                                        { acc | bad = True }
++
++                                    Just item ->
++                                        { nodes = Array.push (Just item.node) acc.nodes
++                                        , bases = Array.push base acc.bases
++                                        , reverse = Array.push (Array.get sid s0.registry.reverseMapping |> Maybe.andThen identity |> Maybe.map (\( g, _ ) -> ( g, item.completed ))) acc.reverse
++                                        , lambdas = base + body.lambdas
++                                        , s =
++                                            if List.isEmpty item.writes then
++                                                s1
++
++                                            else
++                                                List.foldl applyWrite s1 item.writes
++                                        , bad = acc.bad
++                                        }
+ 
+         done : Installing
+         done =
+-            List.foldl step { nodes = Array.empty, reverse = Array.empty, lambdas = s0.lambdaCounter, s = s0, bad = False } (List.range 0 (limit - 1))
++            List.foldl step { nodes = Array.empty, bases = Array.empty, reverse = Array.empty, lambdas = s0.lambdaCounter, s = s0, bad = False } (List.range 0 (limit - 1))
+ 
+         s2 : S
+         s2 =
+@@ -1360,17 +1606,119 @@
+ 
+     else
+         Ok
+-            { s2
++            ( { s2
+                 | nodes = done.nodes
+                 , registry = { registry | reverseMapping = done.reverse }
+                 , lambdaCounter = done.lambdas
+                 , scheduled = reached
+                 , worklist = List.map Engine.SpecializeGlobal left
+-            }
++              }
++            , { warm = warm, bases = done.bases }
++            )
++
++
++{-| What a node that was not decoded is made from when it is asked for: `bases` has the first number of its closures, by spec.
++-}
++type alias Unread =
++    { warm : Warm, bases : Array Int }
++
++
++{-| Decodes the node of a spec that `bulkInstall` left as `Mono.notLoaded`. A record that cannot be read crashes: the spec is
++in the program, and nothing may take it for one that is not.
++-}
++fetch : Unread -> Int -> Mono.MonoNode
++fetch unread sid =
++    case
++        Dict.get sid unread.warm.usable
++            |> Maybe.andThen (recordAt unread.warm)
++            |> Maybe.andThen
++                (\( section, body ) ->
++                    let
++                        base =
++                            Maybe.withDefault -1 (Array.get sid unread.bases)
++                    in
++                    Codec.decodeItem
++                        { vals = Array.fromList (List.filterMap (\i -> Array.get i section.vals) body.rows)
++                        , strings = Array.fromList (List.filterMap (\i -> Array.get i section.strings) body.strings)
++                        , specs = Array.fromList (List.filterMap (\i -> Array.get i section.specOf) body.specs)
++                        , uidOf = \k -> base + k
++                        , rawOf = unread.warm.rawOf
++                        }
++                        body.blob
++                )
++    of
++        Just item ->
++            item.node
++
++        Nothing ->
++            System.Crash.crash ("SpecState.fetch: the record of specialization " ++ String.fromInt sid ++ " cannot be read")
++
++
++{-| The specs that the record of a spec names.
++-}
++refsOf : Unread -> Int -> List Int
++refsOf unread sid =
++    case Dict.get sid unread.warm.usable |> Maybe.andThen (recordAt unread.warm) of
++        Just ( section, body ) ->
++            List.filterMap (\i -> Array.get i section.specOf) body.specs
++
++        Nothing ->
++            System.Crash.crash ("SpecState.refsOf: specialization " ++ String.fromInt sid ++ " has no record")
++
++
++{-| The lambdas with a member in the body of a spec that was not decoded, in the order of `Traverse.foldExprAccFirst`, each
++with whether its key says all there is to it, and the names of the spec's parameters.
++-}
++heldOf : Unread -> Int -> { params : List String, members : List ( Int, Bool ) }
++heldOf unread sid =
++    case Dict.get sid unread.warm.usable |> Maybe.andThen (recordAt unread.warm) of
++        Just ( section, body ) ->
++            if List.isEmpty body.held then
++                { params = [], members = [] }
++
++            else
++                let
++                    rows =
++                        Array.fromList body.rows
++
++                    strings =
++                        Array.fromList body.strings
++
++                    memberOf h =
++                        case Array.get (h // 2) rows |> Maybe.andThen (\i -> Array.get i section.vals) of
++                            Just (VMember mid) ->
++                                ( mid, modBy 2 h == 1 )
++
++                            _ ->
++                                System.Crash.crash ("SpecState.heldOf: a lambda of specialization " ++ String.fromInt sid ++ " has no member")
++                in
++                { params = List.filterMap (\k -> Array.get k strings |> Maybe.andThen (\i -> Array.get i section.strings)) body.params
++                , members = List.map memberOf body.held
++                }
++
++        Nothing ->
++            System.Crash.crash ("SpecState.heldOf: specialization " ++ String.fromInt sid ++ " has no record")
++
++
++{-| The spec that the body of a spec is a bare name of.
++-}
++aliasOf : Unread -> Int -> Maybe Int
++aliasOf unread sid =
++    case Dict.get sid unread.warm.usable |> Maybe.andThen (recordAt unread.warm) of
++        Just ( section, body ) ->
++            if modBy 2 (body.look // 2) == 1 then
++                List.head body.specs |> Maybe.andThen (\i -> Array.get i section.specOf)
++
++            else
++                Nothing
++
++        Nothing ->
++            System.Crash.crash ("SpecState.aliasOf: specialization " ++ String.fromInt sid ++ " has no record")
+ 
+ 
+ type alias Installing =
+     { nodes : Array (Maybe Mono.MonoNode)
++    , bases : Array Int
+     , reverse : Array (Maybe ( Mono.Global, Mono.MonoType ))
+     , lambdas : Int
+     , s : S
+@@ -2075,10 +2423,29 @@
+                             ( acc, passed )
+ 
+                 Make sids ->
+-                    case writeSection names reader takenBody (Maybe.map Tuple.second (oldSection maybeWarm home)) home sids s passed of
++                    case writeSection signatures names reader takenBody (Maybe.map Tuple.second (oldSection maybeWarm home)) home sids s passed of
+                         ( part, passed1 ) ->
+                             ( part :: acc, passed1 )
+ 
++        signatures : Dict Int (List String)
++        signatures =
++            Dict.foldl
++                (\mid key acc ->
++                    case key of
++                        Engine.KeyLambda _ sig ->
++                            case Engine.parseCaptureSig sig of
++                                Just ((_ :: _) as entries) ->
++                                    Dict.insert mid (List.map Tuple.first entries) acc
++
++                                _ ->
++                                    acc
++
++                        _ ->
++                            acc
++                )
++                Dict.empty
++                s.monoKeys.keyOf
++
+         ( partsRev, done ) =
+             Dict.foldl step ( [], { keys = s.monoKeys, table = table0, encoded = Dict.empty, taken = 0 } ) (plansOf maybeWarm live s)
+ 
+@@ -2107,8 +2474,8 @@
+ {-| Makes the section of a home from its specs. `takenBody` gives the record of a
+ spec that was installed, which is in `old`, the section of the old file.
+ -}
+-writeSection : Names -> ReadSet.Reader -> (Int -> Maybe ( WarmSection, Body )) -> Maybe WarmSection -> String -> List Int -> S -> Passed -> ( Part, Passed )
+-writeSection names reader takenBody old home sids s passed =
++writeSection : Dict Int (List String) -> Names -> ReadSet.Reader -> (Int -> Maybe ( WarmSection, Body )) -> Maybe WarmSection -> String -> List Int -> S -> Passed -> ( Part, Passed )
++writeSection signatures names reader takenBody old home sids s passed =
+     let
+         keyed : Int -> ( List ( String, ( Int, Int ), Int ), Engine.MonoKeys ) -> ( List ( String, ( Int, Int ), Int ), Engine.MonoKeys )
+         keyed sid ( acc, keys ) =
+@@ -2158,7 +2525,7 @@
+                             ( { head | body = Just copied } :: acc, { f1 | taken = f1.taken + 1 } )
+ 
+                 Nothing ->
+-                    case newBody ctx reader s sid f of
++                    case newBody signatures ctx reader s sid f of
+                         ( made, f1 ) ->
+                             ( { head | body = made } :: acc, f1 )
+ 
+@@ -2566,8 +2933,8 @@
+ {-| Makes the record of a spec that this run translated. There is none when the
+ spec has no node.
+ -}
+-newBody : Codec.Ctx -> ReadSet.Reader -> S -> Int -> Filling -> ( Maybe Body, Filling )
+-newBody ctx reader s sid f =
++newBody : Dict Int (List String) -> Codec.Ctx -> ReadSet.Reader -> S -> Int -> Filling -> ( Maybe Body, Filling )
++newBody signatures ctx reader s sid f =
+     case ( Registry.lookupSpecKey sid s.registry, Array.get sid s.nodes ) of
+         ( Just ( global, completed ), Just (Just node) ) ->
+             let
+@@ -2576,7 +2943,7 @@
+                     readsOf s sid
+ 
+                 ( item, t1 ) =
+-                    Codec.encodeItem ctx node completed (writesOf s sid) f.t
++                    Codec.encodeItem signatures ctx node completed (writesOf s sid) f.t
+ 
+                 ( readNames, t2 ) =
+                     addStrings reads t1
+@@ -2599,6 +2966,10 @@
+                 , specs = specs
+                 , lambdas = item.lambdas
+                 , blob = item.blob
++                , completed = item.completed
++                , look = item.look
++                , held = item.held
++                , params = item.params
+                 }
+             , f1
+             )
+@@ -2908,6 +3279,7 @@
+         , ( "strings", a.strings == b.strings )
+         , ( "specs", a.specs == b.specs )
+         , ( "closures", a.lambdas == b.lambdas )
++        , ( "summary", ( a.completed, a.look, ( a.held, a.params ) ) == ( b.completed, b.look, ( b.held, b.params ) ) )
+         , ( "node", Eco.Hash.bytes128 a.blob == Eco.Hash.bytes128 b.blob )
+         ]
+ 
+@@ -3050,7 +3422,7 @@
+                             { acc | i = acc.i + 1, r = { r1 | unread = r1.unread + 1, examples = List.take 10 (r1.examples ++ [ nameOf made spec ++ ": unread" ]) } }
+ 
+                         Just item ->
+-                            case Codec.encodeItem ctx item.node item.completed item.writes acc.t of
++                            case Codec.encodeItem Dict.empty ctx item.node item.completed item.writes acc.t of
+                                 ( again, t1 ) ->
+                                     let
+                                         sameBytes : Bool
+diff -ruN xa-rebase/p/src/Compiler/MonoOpt/LambdaHome.elm xc-state/p/src/Compiler/MonoOpt/LambdaHome.elm
+--- xa-rebase/p/src/Compiler/MonoOpt/LambdaHome.elm	2026-12-28 23:13:06.218780955 +0000
++++ xc-state/p/src/Compiler/MonoOpt/LambdaHome.elm	2026-12-29 01:48:51.202232362 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.MonoOpt.LambdaHome exposing (settle, check, Plan, planOf, restandard)
++module Compiler.MonoOpt.LambdaHome exposing (settle, check, Plan, planOf, planByNeed, restandard)
+ 
+ {-| A lambda is written in one definition, but the inliner copies it, with the body it
+ is in, into other specializations. Every copy keeps the lambda's member, so a call that
+@@ -58,6 +58,7 @@
+ import Compiler.IR.Mono.StableNames as StableNames
+ import Compiler.IR.Mono.Traverse as Traverse
+ import Compiler.MonoOpt.AbiCloning as AbiCloning
++import Compiler.Monomorphize.Contribution as Contribution
+ import Compiler.Monomorphize.LambdaFacts as LambdaFacts
+ import Dict exposing (Dict)
+ import Set exposing (Set)
+@@ -289,6 +290,214 @@
+     )
+ 
+ 
++{-| PROTOTYPE. `planOf` of `LambdaFacts.markComplete` of the graph, for one with nodes that are `Mono.notLoaded`: what these
++hold is asked of `unread`. All the standard specializations are `Mono.notLoaded` too, and their types are missing as well,
++until `restandard` makes them.
++-}
++planByNeed : Contribution.Unread -> Mono.MonoGraph -> ( Mono.MonoGraph, Plan )
++planByNeed unread (Mono.MonoGraph graph) =
++    let
++        facts0 : Mono.LambdaFacts
++        facts0 =
++            graph.lambdaFacts
++
++        -- By spec, the last one first: the parameters' names and the members with whether each is complete.
++        held : List ( Mono.SpecId, List Name, List ( Int, Bool ) )
++        held =
++            Array.foldl
++                (\entry ( i, acc ) ->
++                    ( i + 1
++                    , case entry of
++                        Just node ->
++                            if Mono.isNotLoaded node then
++                                case unread.held i of
++                                    { params, members } ->
++                                        if List.isEmpty members then
++                                            acc
++
++                                        else
++                                            ( i, params, members ) :: acc
++
++                            else
++                                case LambdaFacts.bodyOf node of
++                                    Just ( params, expr ) ->
++                                        case List.reverse (Traverse.foldExprAccFirst heldIn [] expr) of
++                                            [] ->
++                                                acc
++
++                                            members ->
++                                                ( i, params, members ) :: acc
++
++                                    Nothing ->
++                                        acc
++
++                        Nothing ->
++                            acc
++                    )
++                )
++                ( 0, [] )
++                graph.nodes
++                |> Tuple.second
++
++        heldIn : List ( Int, Bool ) -> Mono.MonoExpr -> List ( Int, Bool )
++        heldIn acc expr =
++            case expr of
++                Mono.MonoClosure info body _ ->
++                    case info.lssMember of
++                        Just member ->
++                            ( member, LambdaFacts.isComplete facts0.signatures member info body ) :: acc
++
++                        Nothing ->
++                            acc
++
++                _ ->
++                    acc
++
++        incomplete : Set Int
++        incomplete =
++            List.foldl
++                (\( _, _, members ) acc ->
++                    List.foldl
++                        (\( member, complete ) a ->
++                            if complete then
++                                a
++
++                            else
++                                Set.insert member a
++                        )
++                        acc
++                        members
++                )
++                Set.empty
++                held
++
++        facts : Mono.LambdaFacts
++        facts =
++            { facts0 | complete = Set.diff (Set.fromList (Dict.keys facts0.signatures)) incomplete }
++
++        found : Dict Int { verdict : Verdict, holders : List Mono.SpecId }
++        found =
++            List.foldr
++                (\( i, params, members ) acc ->
++                    let
++                        proven : Int -> Bool
++                        proven =
++                            isProven facts i params
++                    in
++                    List.foldl
++                        (\( member, _ ) a ->
++                            let
++                                verdict : Verdict
++                                verdict =
++                                    if proven member then
++                                        Proven
++
++                                    else if Set.member member facts.complete then
++                                        Standard
++
++                                    else
++                                        Without
++                            in
++                            Dict.insert member
++                                (case Dict.get member a of
++                                    Just before ->
++                                        if List.head before.holders == Just i then
++                                            { before | verdict = Without }
++
++                                        else
++                                            { verdict = moreCautious verdict before.verdict, holders = i :: before.holders }
++
++                                    Nothing ->
++                                        { verdict = verdict, holders = [ i ] }
++                                )
++                                a
++                        )
++                        acc
++                        members
++                )
++                Dict.empty
++                held
++
++        registry : Mono.SpecializationRegistry
++        registry =
++            graph.registry
++
++        start : ( Added, Dict Mono.SpecId ( Int, Mono.SpecId ) )
++        start =
++            ( { nodes = graph.nodes
++              , reverseMapping = registry.reverseMapping
++              , symbols = registry.symbols
++              , unitModules = registry.unitModules
++              , nextLambdaIndex = graph.nextLambdaIndex
++              , homes = Dict.empty
++              }
++            , Dict.empty
++            )
++
++        -- As `addHome` and `addStandard`, without the node.
++        addTo : Int -> { verdict : Verdict, holders : List Mono.SpecId } -> ( Added, Dict Mono.SpecId ( Int, Mono.SpecId ) ) -> ( Added, Dict Mono.SpecId ( Int, Mono.SpecId ) )
++        addTo member lambda ( acc, standards ) =
++            case ( lambda.verdict, lambda.holders ) of
++                ( Proven, [ home ] ) ->
++                    ( { acc | homes = Dict.insert member home acc.homes }, standards )
++
++                ( Standard, holder :: _ ) ->
++                    case Array.get holder registry.reverseMapping of
++                        Just (Just ( Mono.Global home name, _ )) ->
++                            let
++                                specId : Mono.SpecId
++                                specId =
++                                    Array.length acc.nodes
++
++                                global : Mono.Global
++                                global =
++                                    Mono.Global home (name ++ "_std")
++                            in
++                            ( { acc
++                                | nodes = Array.push (Just Mono.notLoaded) acc.nodes
++                                , reverseMapping = Array.push (Just ( global, Mono.nodeType Mono.notLoaded )) acc.reverseMapping
++                                , symbols =
++                                    if Array.isEmpty acc.symbols then
++                                        acc.symbols
++
++                                    else
++                                        StableNames.setSymbol specId (StableNames.specSymbol global (hashOf graph.lssMemberHashes member)) acc.symbols
++                                , unitModules =
++                                    case Dict.get member facts.unitModules of
++                                        Just at ->
++                                            Dict.insert specId at acc.unitModules
++
++                                        Nothing ->
++                                            acc.unitModules
++                                , homes = Dict.insert member specId acc.homes
++                              }
++                            , Dict.insert specId ( member, Maybe.withDefault holder (List.head (List.reverse lambda.holders)) ) standards
++                            )
++
++                        _ ->
++                            ( acc, standards )
++
++                _ ->
++                    ( acc, standards )
++
++        ( result, made ) =
++            Dict.foldl addTo start found
++
++        nextId : Int
++        nextId =
++            Array.length result.nodes
++    in
++    ( Mono.MonoGraph
++        { graph
++            | nodes = result.nodes
++            , registry = { registry | nextId = nextId, reverseMapping = result.reverseMapping, symbols = result.symbols, unitModules = result.unitModules }
++            , callEdges = Array.append graph.callEdges (Array.repeat (nextId - Array.length graph.callEdges) Nothing)
++            , lambdaFacts = facts
++        }
++    , { homes = result.homes, standards = made, holders = Dict.map (\_ lambda -> lambda.holders) found }
++    )
++
++
+ {-| PROTOTYPE. Makes again those of the standard specializations that are `wanted`, from the closures as they are in this
+ part of the program. The specialization that a closure is taken from must be in it.
+ -}
+diff -ruN xa-rebase/p/src/Compiler/Pipeline/Partial.elm xc-state/p/src/Compiler/Pipeline/Partial.elm
+--- xa-rebase/p/src/Compiler/Pipeline/Partial.elm	2026-12-29 00:54:21.691787182 +0000
++++ xc-state/p/src/Compiler/Pipeline/Partial.elm	2026-12-29 03:06:02.602260715 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Pipeline.Partial exposing (Outcome, rewriteWhole, skip, store)
++module Compiler.Pipeline.Partial exposing (Outcome, rewriteWhole, skip, store, whole)
+ 
+ {-| PROTOTYPE, not to be kept. Runs the late passes on part of the program and takes the rest from
+ the facts of an earlier build (`Compiler.Pipeline.Parts`).
+@@ -47,6 +47,7 @@
+ import Hash
+ import Kv exposing (Kv)
+ import Set exposing (Set)
++import System.Crash
+ import System.IO
+ import Task exposing (Task)
+ import Time
+@@ -57,7 +58,7 @@
+ (when it used the stored lists), and the parts, whose `customs` are then missing for specs of whole sections.
+ -}
+ type alias Given =
+-    { fresh : List Int, customs : List Mono.MonoType, parts : Array (Maybe Contribution.Part) }
++    Contribution.Given
+ 
+ 
+ type alias Times =
+@@ -224,6 +225,16 @@
+         0
+ 
+ 
++runProbe : Contribution.Probe -> Times -> Task Never ()
++runProbe probe times =
++    case probe of
++        Contribution.Next label f ->
++            step label f times |> Task.andThen (\( next, t ) -> runProbe next t)
++
++        Contribution.End text ->
++            sayTimes ("need " ++ text) times
++
++
+ stepTask : String -> Task Never a -> Times -> Task Never ( a, Times )
+ stepTask label task times =
+     Time.now
+@@ -302,12 +313,112 @@
+     List.foldl go ( memo0, Dict.empty ) ids |> Tuple.second
+ 
+ 
+-aliased : Mono.MonoGraph -> Set Int -> Set Int
+-aliased (Mono.MonoGraph g) set =
++{-| Loads those of these specs that are not loaded yet. A standard specialization is made from the spec that holds its lambda.
++-}
++need : Given -> Set Int -> Known -> Known
++need pm ids k =
++    case ( pm.unread, k.mono ) of
++        ( Nothing, _ ) ->
++            k
++
++        ( Just unread, Mono.MonoGraph g ) ->
++            let
++                waits i nodes =
++                    case Array.get i nodes of
++                        Just (Just node) ->
++                            Mono.isNotLoaded node
++
++                        _ ->
++                            False
++
++                standards =
++                    Set.toList ids |> List.filter (\i -> Dict.member i k.plan.standards && waits i g.nodes)
++
++                firsts =
++                    List.filterMap (\i -> Maybe.map Tuple.second (Dict.get i k.plan.standards)) standards
++
++                load i nodes =
++                    if waits i nodes && not (Dict.member i k.plan.standards) then
++                        Array.set i (Just (unread.node i)) nodes
++
++                    else
++                        nodes
++            in
++            { k | mono = LambdaHome.restandard k.plan standards (Mono.MonoGraph { g | nodes = List.foldl load (Set.foldl load g.nodes ids) firsts }) }
++
++
++{-| The graph with every node loaded, for a build that goes on in full.
++-}
++whole : Given -> Mono.MonoGraph -> Mono.MonoGraph
++whole pm ((Mono.MonoGraph g) as given) =
++    case pm.unread of
++        Nothing ->
++            given
++
++        Just unread ->
++            Mono.MonoGraph
++                { g
++                    | nodes =
++                        Array.indexedMap
++                            (\i ->
++                                Maybe.map
++                                    (\node ->
++                                        if Mono.isNotLoaded node then
++                                            unread.node i
++
++                                        else
++                                            node
++                                    )
++                            )
++                            g.nodes
++                }
++
++
++{-| How many nodes are loaded, and how many are not.
++-}
++loadedIn : Known -> ( Int, Int )
++loadedIn k =
++    Array.foldl
++        (\entry ( a, b ) ->
++            case entry of
++                Just node ->
++                    if Mono.isNotLoaded node then
++                        ( a, b + 1 )
++
++                    else
++                        ( a + 1, b )
++
++                Nothing ->
++                    ( a, b )
++        )
++        ( 0, 0 )
++        (nodesOf k.mono)
++
++
++aliased : Given -> Known -> Set Int -> Set Int
++aliased pm k set =
+     let
+-        follow i acc =
++        (Mono.MonoGraph g) =
++            k.mono
++
++        targetOf i =
+             case Array.get i g.nodes of
+                 Just (Just (Mono.MonoDefine (Mono.MonoVarGlobal _ target _) _)) ->
++                    Just target
++
++                Just (Just node) ->
++                    if Mono.isNotLoaded node && not (Dict.member i k.plan.standards) then
++                        pm.unread |> Maybe.andThen (\unread -> unread.alias_ i)
++
++                    else
++                        Nothing
++
++                _ ->
++                    Nothing
++
++        follow i acc =
++            case targetOf i of
++                Just target ->
+                     if Set.member target acc then
+                         acc
+ 
+@@ -1124,8 +1235,26 @@
+                         say "skip: no stored facts" |> Task.map (\_ -> nothing)
+ 
+                     ( n, g ) :: _ ->
+-                        step "homes:complete" (\() -> LambdaFacts.markComplete given) t
+-                            |> Task.andThen (\( marked, t1 ) -> step "homes" (\() -> LambdaHome.planOf marked) t1)
++                        step "homes:complete" (\() -> case pm.unread of
++                                        Just _ ->
++                                            given
++
++                                        Nothing ->
++                                            LambdaFacts.markComplete given
++                                    ) t
++                            |> Task.andThen
++                                (\( marked, t1 ) ->
++                                    step "homes"
++                                        (\() ->
++                                            case pm.unread of
++                                                Just unread ->
++                                                    LambdaHome.planByNeed unread marked
++
++                                                Nothing ->
++                                                    LambdaHome.planOf marked
++                                        )
++                                        t1
++                                )
+                             |> Task.andThen (\( ( mono, plan ), t1 ) -> step "index:names" (\() -> namesFrom n g plan mono) t1)
+                             |> Task.andThen
+                                 (\( k, t1 ) ->
+@@ -1242,6 +1371,11 @@
+ 
+ skipChoices : String -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> List Int -> Given -> Known -> Set Units.UnitId -> String -> Times -> Task Never Outcome
+ skipChoices dir cfg typeEnv fresh parts k first counts t0 =
++    let
++        -- Where these specs are used in one form and made in another is seen from them and from what they name.
++        forms ids =
++            need parts (List.foldl (\i acc -> List.foldl Set.insert (Set.insert i acc) (Array.get i k.calls |> Maybe.andThen identity |> Maybe.withDefault [])) Set.empty ids) k
++    in
+     stepTask "parts:read" (loadParts k dir first Dict.empty) t0
+         |> Task.andThen (\( loaded, t ) -> step "choices" (\() -> choose cfg typeEnv k.mono) t |> Task.map (\( c, t1 ) -> ( { loaded = loaded, choices = c }, t1 )))
+         |> Task.andThen
+@@ -1278,7 +1412,7 @@
+                                             t2
+                                             |> Task.andThen
+                                                 (\_ ->
+-                                                    if twoForms a.choices k.mono (if List.isEmpty decisions then fresh else List.range 0 (Array.length k.names - 1)) then
++                                                    if twoForms a.choices (forms (if List.isEmpty decisions then fresh else List.range 0 (Array.length k.names - 1))).mono (if List.isEmpty decisions then fresh else List.range 0 (Array.length k.names - 1)) then
+                                                         say "skip: gave up: a value in two forms" |> Task.map (\_ -> { done = Nothing, choices = Nothing })
+ 
+                                                     else if Set.size dirty > giveUpUnits cfg then
+@@ -1469,11 +1603,17 @@
+                         edges
+ 
+                     Nothing ->
+-                        if Dict.member i plan.standards then
+-                            Array.get i m.nodes |> Maybe.andThen identity |> Maybe.map Traverse.specEdgesOfNode
++                        case ( Dict.get i plan.standards, Array.get i m.nodes |> Maybe.andThen identity ) of
++                            ( Just ( _, first ), Just node ) ->
++                                if Mono.isNotLoaded node then
++                                    -- What the spec names that it is made from: more than its own, which does no harm.
++                                    Array.get first m.callEdges |> Maybe.andThen identity
+ 
+-                        else
+-                            Nothing
++                                else
++                                    Just (Traverse.specEdgesOfNode node)
++
++                            _ ->
++                                Nothing
+             )
+             m.callEdges
+     , rehomed =
+@@ -1839,46 +1979,70 @@
+ 
+ 
+ type alias Picked =
+-    { own : Set Int, n : Set Int, loaded : Dict Units.UnitId Parts.UnitFacts, stored : Dict Int Int }
++    { own : Set Int, k : Known, n : Set Int, loaded : Dict Units.UnitId Parts.UnitFacts, stored : Dict Int Int }
+ 
+ 
+ skipRound : Int -> Int -> Env -> Dict Units.UnitId Parts.UnitFacts -> List Int -> Set Units.UnitId -> Task Never Outcome
+-skipRound no before env loaded0 fresh dirty =
++skipRound no before env0 loaded0 fresh dirty =
+     let
+-        k =
+-            env.k
+-
+-        (Mono.MonoGraph given) =
+-            k.mono
++        k0 =
++            env0.k
+     in
+-    stepTask "parts:read" (loadParts k env.dir dirty loaded0) []
+-        |> Task.andThen (\( loaded, t ) -> step "choose specs" (\() -> pickSpecs k loaded fresh dirty) t)
++    stepTask "parts:read" (loadParts k0 env0.dir dirty loaded0) []
++        |> Task.andThen (\( loaded, t ) -> step "choose specs" (\() -> pickSpecs env0.parts k0 loaded fresh dirty) t)
+         |> Task.andThen
+             (\( c, t ) ->
+-                if before + Set.size c.n > giveUpSpecs env.cfg then
++                if before + Set.size c.n > giveUpSpecs env0.cfg then
+                     sayTimes ("skip-round" ++ String.fromInt no ++ " gave up: specs=" ++ String.fromInt (Set.size c.n) ++ " before=" ++ String.fromInt before ++ " dirtyUnits=" ++ String.fromInt (Set.size dirty)) t
+-                        |> Task.map (\_ -> { done = Nothing, choices = Just env.choices })
++                        |> Task.map (\_ -> { done = Nothing, choices = Just env0.choices })
+ 
+                 else
++                  step "load nodes" (\() -> need env0.parts c.n c.k) t |> Task.andThen (\( k, tn ) ->
++                    let
++                        env =
++                            { env0 | k = k }
++
++                        (Mono.MonoGraph given) =
++                            k.mono
++                    in
+                     step "rewrite"
+                         (\() ->
+-                            rewrite env.cfg env.choices (Mono.MonoGraph { given | nodes = Array.indexedMap (\i node -> if Set.member i c.n && not (Dict.member i k.plan.standards) then node else Nothing) given.nodes })
++                            rewrite env.cfg env.choices (Mono.MonoGraph { given | nodes = Array.indexedMap (\i node -> if Set.member i c.n && not (Dict.member i k.plan.standards) then Maybe.map (loadedOnly i) node else Nothing) given.nodes })
+                                 |> LetGroup.orderGroupCaptures
+                                 |> LambdaHome.restandard k.plan (List.filter (\i -> Dict.member i k.plan.standards) (Set.toList c.n))
+                         )
+-                        t
++                        tn
+                         |> Task.andThen
+                             (\( g1, t1 ) ->
+                                 step "inline" (\() -> Steps.inlineGiven k.callGraph k.plan.homes env.cfg g1 |> (\( g, m ) -> ( Tuple.first (Steps.knownCtorCase env.cfg g), m.copies ))) t1
+                                     |> Task.andThen (\( ( g3, copies ), t2 ) -> step "live" (\() -> ( stillLive k c.own g3, copies )) t2)
+                                     |> Task.andThen (\( ( lv, copies ), t3 ) -> skipLate no before env fresh dirty c lv copies g1 t3)
+                             )
++                  )
+             )
+ 
+ 
+-pickSpecs : Known -> Dict Units.UnitId Parts.UnitFacts -> List Int -> Set Units.UnitId -> Picked
+-pickSpecs k loaded fresh dirty =
++{-| The node, which must be one that was loaded: nothing may be made from one that stands for a node.
++-}
++loadedOnly : Int -> Mono.MonoNode -> Mono.MonoNode
++loadedOnly i node =
++    if Mono.isNotLoaded node then
++        System.Crash.crash ("Partial: the node of specialization " ++ String.fromInt i ++ " is not loaded")
++
++    else
++        node
++
++
++pickSpecs : Given -> Known -> Dict Units.UnitId Parts.UnitFacts -> List Int -> Set Units.UnitId -> Picked
++pickSpecs pm k0 loaded fresh dirty =
+     let
++        -- Everything but `asked` reads the same of a node that is loaded and of one that is not.
++        k =
++            k0
++
++        kAsked =
++            need pm (Set.union own (edges freshSet)) k0
++
+         (Mono.MonoGraph given) =
+             k.mono
+ 
+@@ -1920,9 +2084,9 @@
+         asked =
+             Set.foldl
+                 (\i acc ->
+-                    case Array.get i given.nodes of
++                    case Array.get i (nodesOf kAsked.mono) of
+                         Just (Just node) ->
+-                            membersAsked node acc
++                            membersAsked (loadedOnly i node) acc
+ 
+                         _ ->
+                             acc
+@@ -2087,7 +2251,8 @@
+             Set.diff (Set.union holdersOfHomeless (Set.union hoistUsers (Set.union donors othersOfOwned))) support
+     in
+     { own = own
+-    , n = withFirst <| aliased k.mono <| Set.union homesOfHeld <| Set.union hashed (Set.union (edges (Set.union (edges (edges missingDonors)) (Set.union near (Set.union roots (Set.union own support))))) named)
++    , k = kAsked
++    , n = withFirst <| aliased pm k <| Set.union homesOfHeld <| Set.union hashed (Set.union (edges (Set.union (edges (edges missingDonors)) (Set.union near (Set.union roots (Set.union own support))))) named)
+     , loaded = loaded
+     , stored =
+         List.foldl (\u acc -> List.foldl (\s a -> Dict.insert s.place s.offer a) acc u.specs) Dict.empty parts
+@@ -2543,6 +2708,7 @@
+                             , "dirtyUnits=" ++ String.fromInt (Set.size dirty)
+                             , "own=" ++ String.fromInt (Set.size c.own)
+                             , "worked=" ++ String.fromInt (Set.size c.n)
++                            , "nodesLoaded=" ++ (\( a, b ) -> String.fromInt a ++ "/" ++ String.fromInt (a + b)) (loadedIn k)
+                             , "changedOffers=" ++ String.fromInt (Set.size done.changed)
+                             , "movedMembers=" ++ String.fromInt (Set.size done.moved.shapes)
+                             , "movedSymbols=" ++ String.fromInt (Set.size done.moved.symbols)
+@@ -2567,6 +2733,22 @@
+                         sayTimes line t1
+                             |> Task.andThen
+                                 (\_ ->
++                                    case env.parts.unread |> Maybe.andThen .probe of
++                                        Just probe ->
++                                            let
++                                                own_ =
++                                                    Set.filter (\i -> not (Dict.member i k.plan.standards)) c.n
++
++                                                named =
++                                                    Set.foldl (\i acc -> List.foldl Set.insert acc (Array.get i k.calls |> Maybe.andThen identity |> Maybe.withDefault [])) Set.empty own_
++                                            in
++                                            runProbe (probe (Set.toList own_) (Set.toList (Set.diff named own_))) []
++
++                                        Nothing ->
++                                            Task.succeed ()
++                                )
++                            |> Task.andThen
++                                (\_ ->
+                                     if modBy 2 (env.cfg.test.pm // 64) == 1 then
+                                         writeBack env dirty c lv copies prep g1 done
+ 
+diff -ruN xa-rebase/p/src/Compiler/Pipeline/Steps.elm xc-state/p/src/Compiler/Pipeline/Steps.elm
+--- xa-rebase/p/src/Compiler/Pipeline/Steps.elm	2026-12-28 23:13:06.222780942 +0000
++++ xc-state/p/src/Compiler/Pipeline/Steps.elm	2026-12-29 01:47:46.362429666 +0000
+@@ -405,7 +405,7 @@
+ -}
+ noDumps : MonoSolver.Dumps
+ noDumps =
+-    { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput, pm = { fresh = [], customs = [], parts = Array.empty } }
++    { keys = Nothing, names = [], loop = Nothing, state = SpecState.noOutput, pm = { fresh = [], customs = [], parts = Array.empty, unread = Nothing } }
+ 
+ 
+ {-| Returns the graph unchanged, or `Err` with a `STAGE ARITY LIMIT` message
+diff -ruN xa-rebase/p/src/README xc-state/p/src/README
+--- xa-rebase/p/src/README	1970-01-01 00:00:00.000000000 +0000
++++ xc-state/p/src/README	2026-12-29 03:05:53.810283922 +0000
+@@ -0,0 +1,17 @@
++xc-state: xa-rebase/p/src plus "nodes by need".
++
++Switch (config file, "test"):  "load" bit 256. It needs "loopSample": 1 and load bit 4 (bulk install), and "incremental": true.
++  present path   { "incremental": true, "test": { "pm": 4, "loopSample": 1, "load": 196 } }   (cfg/all.json)
++  by need        { "incremental": true, "test": { "pm": 4, "loopSample": 1, "load": 452 } }   (cfg/allL.json)
++  probe          "load" bit 512 on top (cfg/probe.json): prints "PM need ...", changes no output, costs about 0.7 s
++Both paths use state file format 9: caches of xa-rebase are not read.
++
++All commands from the folder xc-state:
++  bash ../kit/check.sh $PWD/p                       type check
++  bash ../kit/build.sh $PWD/p c3                    build p/bin/c3 (takes the build lock)
++  bash batch.sh c3 x base:base                      clean build, keeps the caches as p/stuff (needed first; deleted at clean-up)
++  bash batch.sh c3 x nl-e1:all nl-e1:allL           one edit, bit off and on, md5 against ref.txt
++  python3 phases.py p/log/x-nl-e1-all.log p/log/x-nl-e1-allL.log
++  bash smallsL.sh c3                                all small-program tests with the bit on (t-*.out)
++  FINAL=1 bash chain.sh c3 ch wbL stuff nl-e1 ...   edits on top of each other with write-back
++Counter: nodesLoaded=a/b in the line "PM skip-round".

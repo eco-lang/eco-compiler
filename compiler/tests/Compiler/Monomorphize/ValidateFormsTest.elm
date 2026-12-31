@@ -31,6 +31,7 @@ import Compiler.Core.TypeIds as TypeIds
 import Data.BitSet as BitSet
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.Monomorphize.ValidateForms as ValidateForms
 import Dict
@@ -161,6 +162,7 @@ graphOf nullable nodes =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = { repr | nullable = List.foldl (\t acc -> Mono.layoutMapInsert t info acc) Mono.layoutMapEmpty nullable }
         }
 

@@ -44,6 +44,7 @@ import Compiler.Core.TypeIds as TypeIds
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Canonical as Can
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.Monomorphize.Solver.Engine as Engine
@@ -246,10 +247,13 @@ captureName ( p, q ) inLet sig =
         table =
             { table0 | byKey = Kv.singleton (Engine.KeyLambda (Engine.FamilyKey 7 (Engine.QualType (Mono.hashChild Mono.MInt)) 0) sig) 20 }
 
-        graph =
+        ((Mono.MonoGraph { registry }) as graph) =
             graphOf [ ( each, eachAt [ 20 ] Mono.MInt Mono.MString ) ]
+
+        hashes =
+            MemberNames.hashSpecs program (Dict.fromList [ ( 5, "author/proj/B.other#:0" ), ( 7, "author/proj/B.go#:0" ), ( 8, "author/proj/B.go#:1" ) ]) table MemberNames.nothingKnown (\_ -> True) registry
     in
-    registryAfter (MemberNames.nameSpecs program (Dict.fromList [ ( 5, "author/proj/B.other#:0" ), ( 7, "author/proj/B.go#:0" ), ( 8, "author/proj/B.go#:1" ) ]) table graph graph)
+    registryAfter (MemberNames.nameSpecs program MemberNames.nothingKnown hashes graph)
         |> .symbols
         |> Array.toList
 
@@ -285,6 +289,7 @@ graphOf specs =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 

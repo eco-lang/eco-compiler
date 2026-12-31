@@ -39,8 +39,8 @@ decoder that passes its checks gives `Just` its result value, unless it meets a
 
 -}
 
-import Compiler.GenerateMlir.BytesFusion.LoopIR as IR exposing (DecoderOp(..), Endianness(..), Op(..), WidthExpr(..))
 import Compiler.Core.Annotation as A
+import Compiler.GenerateMlir.BytesFusion.LoopIR as IR exposing (DecoderOp(..), Endianness(..), Op(..), WidthExpr(..))
 import Compiler.GenerateMlir.Context as Context exposing (Context)
 import Compiler.GenerateMlir.CtorCensus as CtorCensus
 import Compiler.GenerateMlir.Ops as Ops
@@ -1063,7 +1063,7 @@ emitWriteEachItem r state =
         -- also binds would otherwise be given, and define, the chain's
         -- placeholder for that name.
         ctxBody =
-            Context.addVarMapping r.itemVar headVar headType { ctx21 | currentLetSiblings = Dict.empty }
+            Context.addVarMapping r.itemVar headVar headType { ctx21 | currentLetSiblings = Dict.empty, letChain = [] }
 
         -- The body's ops go inside the region, and its values are compiled
         -- there, not taken from the hoisted ones.
@@ -1106,14 +1106,17 @@ emitWriteEachItem r state =
           -- loop. Left mapped, the item's name would stand for an SSA value of
           -- the loop region in the code after it, where a later binding of the
           -- same name (a callee's parameter name such as `_v0` is common)
-          -- would find it already defined. Three more tables keyed by local
+          -- would find it already defined. Four more tables keyed by local
           -- name are restored for the same reason.
           ctx =
             { ctx24
                 | varMappings = ctx0.varMappings
                 , currentLetSiblings = ctx0.currentLetSiblings
-                , decoderExprs = ctx0.decoderExprs
+                , leftLets = ctx0.leftLets
+                , letChain = ctx0.letChain
+                , fusionScope = ctx0.fusionScope
                 , localEvaluatorParams = ctx0.localEvaluatorParams
+                , splitAggParams = ctx0.splitAggParams
             }
         , cursor = whileCursorResult
         , hoisted = hoisted
@@ -1971,7 +1974,8 @@ emitApplyInPlace info body argPlaceholders resultPlaceholder restOps state =
 
         updatedState =
             { state
-                | ctx = boxed.ctx
+                | -- The parameters are in scope in the body only.
+                  ctx = Context.leaveInPlace state.ctx boxed.ctx
                 , varMapping = Dict.insert resultPlaceholder boxed.var state.varMapping
                 , varTypes = Dict.insert boxed.var boxed.ty state.varTypes
             }

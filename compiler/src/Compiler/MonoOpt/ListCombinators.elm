@@ -1,4 +1,4 @@
-module Compiler.MonoOpt.ListCombinators exposing (Combinator(..), recognize, report)
+module Compiler.MonoOpt.ListCombinators exposing (Combinator(..), combinatorName, ofGlobal)
 
 {-| Finds the specializations in a monomorphized program that are instances of
 elm/core's own `List` functions, so that list-specific code generation and the
@@ -15,14 +15,12 @@ recognized when that global is a combinator's name in module `List` of package `
 A function of the same name in any other module is never recognized, and
 inlining or rewriting a spec's body does not change whether it is.
 
-Recognition only reads the graph. `recognize` gives the mapping and `report`
-renders a one-line count of it.
+`Compiler.MonoOpt.ListCombinatorsRun` does this for the whole program.
 
-@docs Combinator, recognize, report
+@docs Combinator, combinatorName, ofGlobal
 
 -}
 
-import Array
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
@@ -73,7 +71,7 @@ type Combinator
 
 
 {-| Returns the name of the elm/core `List` definition a combinator stands for,
-as recognition matches it and as `report` prints it.
+as recognition matches it and as the census prints it.
 -}
 combinatorName : Combinator -> String
 combinatorName c =
@@ -212,68 +210,22 @@ table =
         ]
 
 
-{-| Returns, keyed by SpecId, the combinator of every specialization in `graph`
-whose registry origin is a combinator's definition in elm/core's `List` module.
+{-| Returns the combinator a specialization is, given the global in its entry in the registry, or `Nothing` when
+that is not a combinator's definition in elm/core's `List` module.
 
-A spec whose origin is in any other module, an accessor, or a registry slot
-holding `Nothing` is left out, so a user-defined function named `map` is never
+A global in any other module and an accessor give `Nothing`, so a user-defined function named `map` is never
 recognized.
 
 -}
-recognize : Mono.SpecializationRegistry -> Dict Int Combinator
-recognize registry =
-    Array.toIndexedList registry.reverseMapping
-        |> List.foldl
-            (\( specId, entry ) acc ->
-                case entry of
-                    Just ( Mono.Global (ModuleName.Canonical pkg "List") name, _ ) ->
-                        if pkg == Pkg.core then
-                            case Dict.get name table of
-                                Just comb ->
-                                    Dict.insert specId comb acc
+ofGlobal : Mono.Global -> Maybe Combinator
+ofGlobal global =
+    case global of
+        Mono.Global (ModuleName.Canonical pkg "List") name ->
+            if pkg == Pkg.core then
+                Dict.get name table
 
-                                Nothing ->
-                                    acc
+            else
+                Nothing
 
-                        else
-                            acc
-
-                    _ ->
-                        acc
-            )
-            Dict.empty
-
-
-{-| Returns a one-line census of the recognized specializations in `graph`.
-
-The line starts `[list-combinators] total=N`, where N is the number recognized,
-followed by `name=count` for each combinator with at least one spec, largest
-count first and ties in alphabetical order.
-
--}
-report : Mono.MonoGraph -> String
-report (Mono.MonoGraph graph) =
-    let
-        counts : Dict String Int
-        counts =
-            recognize graph.registry
-                |> Dict.foldl
-                    (\_ comb acc ->
-                        let
-                            key =
-                                combinatorName comb
-                        in
-                        Dict.insert key (1 + Maybe.withDefault 0 (Dict.get key acc)) acc
-                    )
-                    Dict.empty
-
-        total =
-            Dict.foldl (\_ n acc -> n + acc) 0 counts
-
-        rendered =
-            Dict.toList counts
-                |> List.sortBy (\( _, n ) -> negate n)
-                |> List.map (\( k, n ) -> k ++ "=" ++ String.fromInt n)
-                |> String.join " "
-    in
-    "[list-combinators] total=" ++ String.fromInt total ++ " " ++ rendered
+        _ ->
+            Nothing

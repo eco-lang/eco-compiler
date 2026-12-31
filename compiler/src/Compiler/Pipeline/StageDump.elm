@@ -23,14 +23,19 @@ import Compiler.Config as Config
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Context as Ctx
 import Compiler.GenerateMlir.Slices as Slices
+import Compiler.GenerateMlir.TablesRun as TablesRun
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
+import Compiler.MonoOpt.CallStaging as CallStaging
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
-import Compiler.MonoOpt.GlobalOptimize as GlobalOptimize
-import Compiler.MonoOpt.InlineSimplify as InlineSimplify
+import Compiler.MonoOpt.EraseWrappersRun as EraseWrappersRun
+import Compiler.MonoOpt.InlineRun as InlineRun
+import Compiler.MonoOpt.Instances as Instances
 import Compiler.MonoOpt.MemberArity as MemberArity
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.Monomorphize.Analysis as Analysis
@@ -398,7 +403,7 @@ types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
             RepresentationChoice.choose ecoConfig
                 typeEnv
                 before.ctorShapes
-                (Array.map (Maybe.andThen .ctor) facts)
+                (EraseWrappersRun.ctorTable (Reads.loadedOf (Mono.MonoGraph before)) (Array.map (Maybe.andThen .ctor) facts))
 
         ctx : Ctx.Context
         ctx =
@@ -441,14 +446,18 @@ types ecoConfig typeEnv (Mono.MonoGraph before) after mentioned =
 
 
 {-| Returns a context with the registry of a graph, its types and the names its closures would
-have if it were the final one, and no other table. Without those names a digest would hold the
+have if it were the final one, and nothing else loaded. Without those names a digest would hold the
 number of a closure in this build.
 -}
 contextOf : Mono.MonoGraph -> Ctx.Context
 contextOf (Mono.MonoGraph g) =
-    Ctx.initContext g.registry Array.empty g.ctorShapes
+    let
+        tables : Ctx.Tables
+        tables =
+            TablesRun.ofRegistry g.registry
+    in
+    Ctx.initContext { tables | lambdaSymbols = Just (Reads.lambdasFromAll (Reads.loadedOf (Mono.MonoGraph g)) "closure symbol" (StableNames.lambdaSymbols g.registry g.nodes).symbols) } g.ctorShapes
         |> Ctx.withReprInfo g.repr
-        |> Ctx.withLambdaSymbols (StableNames.lambdaSymbols g.registry g.nodes).symbols
 
 
 
@@ -466,21 +475,25 @@ summaries inlineConfig ((Mono.MonoGraph g) as graph) =
         ctx =
             contextOf graph
 
-        views : Array (Maybe InlineSimplify.View)
+        views : Reads.SpecTable InlineRun.View
         views =
-            InlineSimplify.viewsOf inlineConfig graph
+            InlineRun.viewsOf inlineConfig graph
 
         step : Int -> Mono.MonoNode -> ( List String, Slices.Memo ) -> ( List String, Slices.Memo )
         step specId node ( rows, memo ) =
-            case Array.get specId views |> Maybe.andThen identity of
-                Nothing ->
+            case Reads.ofSpec specId views of
+                Reads.Absent ->
                     ( rows, memo )
 
-                Just view ->
+                Reads.NotLoaded miss ->
+                    -- A row that equals no row of a build that has it.
+                    ( row [ "seen", String.fromInt specId, "not loaded: " ++ String.join ", " (List.map Reads.askedText (Reads.missed miss)) ] :: rows, memo )
+
+                Reads.Known view ->
                     let
                         ( body, memo1 ) =
                             if view.copied then
-                                Slices.nodeDigest ctx node memo
+                                Slices.nodeDigest ctx node memo |> Tuple.mapFirst Reads.everythingLoaded
 
                             else
                                 ( "-", memo )
@@ -514,21 +527,21 @@ results ((Mono.MonoGraph g) as graph) =
         ctx =
             contextOf graph
 
-        names : AbiCloning.PrintNames
+        names : Instances.Names
         names =
-            AbiCloning.stableNames graph
+            AbiCloningRun.namesOf (Reads.loadedOf graph) graph
 
         typesText : List Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )
         typesText ts memo =
             List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.nestedDigest ctx t m)) ( [], memo ) ts
                 |> Tuple.mapFirst (String.join " ")
 
-        closureText : String -> Int -> AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
+        closureText : String -> Int -> Instances.Row -> Slices.Memo -> ( String, Slices.Memo )
         closureText symbol ordinal r memo0 =
             let
-                print : AbiCloning.Fingerprint
+                print : Instances.Fingerprint
                 print =
-                    r.instance.print ()
+                    Reads.everythingLoaded (r.instance.print ())
 
                 ( captures, memo1 ) =
                     typesText r.instance.captureTypes memo0
@@ -592,7 +605,7 @@ results ((Mono.MonoGraph g) as graph) =
                     digest
                         [ symbol
                         , signatureText
-                        , GlobalOptimize.calleeText (GlobalOptimize.calleeOf node)
+                        , CallStaging.calleeText (CallStaging.calleeOf node)
                         , arity
                         ]
 
@@ -604,7 +617,7 @@ results ((Mono.MonoGraph g) as graph) =
                     List.foldl
                         (\( ordinal, r ) ( dict, m ) -> Tuple.mapFirst (\text -> add r.member text dict) (closureText symbol ordinal r m))
                         ( acc.closures, memo1 )
-                        (List.indexedMap Tuple.pair (AbiCloning.rowsOfNode names specId node))
+                        (List.indexedMap Tuple.pair (Instances.rowsOfNode names specId node))
             in
             { rows = row [ "callee", String.fromInt specId, own ] :: acc.rows
             , closures = closures

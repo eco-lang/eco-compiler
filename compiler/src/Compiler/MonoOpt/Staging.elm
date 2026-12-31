@@ -1,16 +1,15 @@
-module Compiler.MonoOpt.Staging exposing (regroup, checkClosureStaging)
+module Compiler.MonoOpt.Staging exposing (regroupNode, checkClosureStaging)
 
 {-| Code generation relies on a closure's type agreeing with the closure about
 how many arguments it takes at once, and this module rewrites the types of the
-closures in a monomorphized graph's define and tail function nodes so that they
-do.
+closures in a define or tail function node so that they do.
 
 A function value can take its arguments in groups, called stages, and the list
 of group sizes is its segmentation. A function type records a segmentation as
 nested arrows, one arrow per stage, so the same closure can carry a type whose
 first stage is shorter or longer than its parameter list.
 
-`regroup` rewrites the type of each `MonoClosure` with at least one parameter
+`regroupNode` rewrites the type of each `MonoClosure` with at least one parameter
 in a define or tail function node, other than closures inside a closure's
 capture list, and of every `MonoTailFunc` node with at least one parameter, so
 that its first stage takes exactly its parameters and any remaining arguments
@@ -20,14 +19,13 @@ expression's shape. Only these types change: a `case` or `if` whose branches
 are differently staged closures keeps its own stored type, and its branches
 keep their own staging.
 
-`checkClosureStaging` checks this agreement on a graph and reports each closure
+`checkClosureStaging` checks this agreement on a node and reports each closure
 or tail function that breaks it.
 
-@docs regroup, checkClosureStaging
+@docs regroupNode, checkClosureStaging
 
 -}
 
-import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Closure as Closure
@@ -36,21 +34,9 @@ import Data.NonEmptyList as NE
 import System.Crash exposing (crash)
 
 
-{-| Returns the graph with the types of its defines' and tail functions'
-closures and tail functions regrouped as the module documentation describes,
-and every define retyped to its rewritten expression.
-
-Port nodes, and closures inside them, are left as they are.
-
--}
-regroup : Mono.MonoGraph -> Mono.MonoGraph
-regroup (Mono.MonoGraph mono0) =
-    Mono.MonoGraph { mono0 | nodes = Array.map (Maybe.map regroupNode) mono0.nodes }
-
-
 {-| Returns a define or tail function node with its closures regrouped, and
 any other node unchanged. A tail function's own type is regrouped to its
-parameter count.
+parameter count. Port nodes, and closures inside them, are left as they are.
 -}
 regroupNode : Mono.MonoNode -> Mono.MonoNode
 regroupNode node =
@@ -211,9 +197,9 @@ splitAt n xs =
     ( List.take n xs, List.drop n xs )
 
 
-{-| Returns one message, in node order, for each `MonoClosure` whose parameter
-count differs from its type's first stage, and for each tail function node whose
-parameter count differs from its node type's first stage. An empty list means
+{-| Returns one message for each `MonoClosure` in the node whose parameter count
+differs from its type's first stage, and one if it is a tail function whose
+parameter count differs from its own type's first stage. An empty list means
 none was found.
 
 Closures are looked for in define, tail function and port nodes. Each message
@@ -221,8 +207,8 @@ starts with the tag `GOPT_001:` and names the node's SpecId, and for a closure
 its lambda.
 
 -}
-checkClosureStaging : Mono.MonoGraph -> List String
-checkClosureStaging (Mono.MonoGraph mono) =
+checkClosureStaging : Mono.SpecId -> Mono.MonoNode -> List String
+checkClosureStaging specId node =
     let
         firstStage t =
             List.length (Mono.stageParamTypes t)
@@ -230,7 +216,7 @@ checkClosureStaging (Mono.MonoGraph mono) =
         lambdaName (Mono.AnonymousLambda home uid) =
             ModuleName.toComparableCanonical home ++ " lambda " ++ String.fromInt uid
 
-        step specId acc e =
+        step acc e =
             case e of
                 Mono.MonoClosure info _ t ->
                     if List.length info.params == firstStage t then
@@ -251,37 +237,34 @@ checkClosureStaging (Mono.MonoGraph mono) =
                 _ ->
                     acc
 
-        node specId maybeNode acc =
-            case maybeNode of
-                Just (Mono.MonoDefine e _) ->
-                    MonoTraverse.foldExprAccFirst (step specId) acc e
+        found =
+            case node of
+                Mono.MonoDefine e _ ->
+                    MonoTraverse.foldExprAccFirst step [] e
 
-                Just (Mono.MonoTailFunc params e t) ->
-                    MonoTraverse.foldExprAccFirst (step specId)
+                Mono.MonoTailFunc params e t ->
+                    MonoTraverse.foldExprAccFirst step
                         (if List.length params == firstStage t then
-                            acc
+                            []
 
                          else
-                            ("GOPT_001: SpecId "
+                            [ "GOPT_001: SpecId "
                                 ++ String.fromInt specId
                                 ++ ": tail function has "
                                 ++ String.fromInt (List.length params)
                                 ++ " params but its type's first stage takes "
                                 ++ String.fromInt (firstStage t)
-                            )
-                                :: acc
+                            ]
                         )
                         e
 
-                Just (Mono.MonoPortIncoming e _) ->
-                    MonoTraverse.foldExprAccFirst (step specId) acc e
+                Mono.MonoPortIncoming e _ ->
+                    MonoTraverse.foldExprAccFirst step [] e
 
-                Just (Mono.MonoPortOutgoing e _) ->
-                    MonoTraverse.foldExprAccFirst (step specId) acc e
+                Mono.MonoPortOutgoing e _ ->
+                    MonoTraverse.foldExprAccFirst step [] e
 
                 _ ->
-                    acc
+                    []
     in
-    Array.foldl (\maybeNode ( specId, acc ) -> ( specId + 1, node specId maybeNode acc )) ( 0, [] ) mono.nodes
-        |> Tuple.second
-        |> List.reverse
+    List.reverse found

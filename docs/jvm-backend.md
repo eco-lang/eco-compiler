@@ -135,9 +135,11 @@ The same program gives the same jar bytes.
 - **Build dir.** Without `--builddir` a jar build keeps its caches in
   `eco-stuff/<version>/jvm`, so native and jar builds of one project do not
   invalidate each other. An explicit `--builddir` is used as given.
-- **Temporary MLIR.** The MLIR goes to `<build dir>/build/eco-<name>.jar.mlir`
-  (bytecode, or text with `--text-mlir`); it is removed on success and kept on
-  failure, so `eco-jvmc` can reproduce the error.
+- **Temporary MLIR.** The MLIR goes to `<build dir>/build/eco-<name>.jar-<pid>.mlir`
+  (bytecode, or text with `--text-mlir`), where `<pid>` is the process id of
+  `eco`; it is removed on success and on failure. A build that was killed leaves
+  it, and a later one removes it after a day. To reproduce a lowering error with
+  `eco-jvmc`, write the MLIR with `--output=main.mlir` and the profile, as below.
 - **Errors.** A lowering failure is a `JVM LOWERING ERROR` report with
   `eco-jvmc`'s messages.
 

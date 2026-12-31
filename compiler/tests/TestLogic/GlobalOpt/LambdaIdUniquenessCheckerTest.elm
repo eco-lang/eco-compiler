@@ -19,6 +19,7 @@ than two closures sharing an id.
 import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -122,5 +123,6 @@ graphWithIds a b =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }

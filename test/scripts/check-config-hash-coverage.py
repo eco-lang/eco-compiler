@@ -21,7 +21,8 @@ import sys
 
 # Paths read under GenerateMlir that change no emitted byte.
 NOT_OUTPUT = {
-    "incremental": "whether the fragment cache is used at all (Backend.unitCacheMode); a unit from it is the unit code generation makes",
+    "endEarly": "whether a build with nothing changed writes the kept output (Compiler.Pipeline.KeptOutput), which is the one it would make",
+    "incremental": "whether the fragment cache is used at all (Slices.unitCacheMode); a unit from it is the unit code generation makes",
     "names": "passed whole to typeDescsOn and bundleOn, whose fields have tokens",
     "hashedCensus": "counts for --stats only",
     "names.dump": "a report file (names dump)",
@@ -29,6 +30,7 @@ NOT_OUTPUT = {
     "names.slicesDump": "a report file (slice dump)",
     "names.unitCache": "the fragment cache itself: a unit from it is the unit code generation makes (check-unit-cache.py)",
     "names.specState": "the solver's state file: a node from it is the node the solver makes (check-state-file.py)",
+    "names.facts": "what is written beside the state file for a later build; nothing reads it to make output",
     "test": "taken whole by Slices.stamp to leave the two shuffle settings out of Config.hash (the output must not depend on them); any other read needs its field's own entry",
     "test.inject": "faults on purpose; the fragment cache is off with it",
     "test.permutePicks": "a probe whose every value must give the same bytes (the order-shuffle gate checks it)",

@@ -1,11 +1,11 @@
 module Builder.File exposing
     ( Time(..), getTime, zeroTime, timeEncoder, timeDecoder
-    , readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
+    , readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, writeBinary, writeBinaryHashed
     , readUtf8, readUtf8OrError, writeUtf8
     , readHashed
     , writePackage, copyPackageSource, fingerprintPackageSource
     , exists, remove
-    , withStreamingWriter
+    , withStreamingWriter, writeOutput
     )
 
 {-| The builder keeps caches on disk and decides what to rebuild by the contents
@@ -31,7 +31,7 @@ only puts error messages in order.
 
 # Binary File Operations
 
-@docs readBinary, readBinaryOfVersion, readBinaryHashed, writeBinary
+@docs readBinary, readBinaryOfVersion, readBinaryHashed, readRecorded, hashFile, writeBinary, writeBinaryHashed
 
 
 # UTF-8 File Operations
@@ -54,9 +54,9 @@ only puts error messages in order.
 @docs exists, remove
 
 
-# Streaming Output
+# Output
 
-@docs withStreamingWriter
+@docs withStreamingWriter, writeOutput
 
 -}
 
@@ -122,6 +122,20 @@ writeBinary toEncoder path value =
         |> Task.andThen (\_ -> Utils.binaryEncodeFile toEncoder path value)
 
 
+{-| `writeBinary`, giving the hash (`Eco.Hash.bytes128`) of the bytes that were
+written, for the reader (`readRecorded`).
+-}
+writeBinaryHashed : (a -> Bytes.Encode.Encoder) -> FilePath -> a -> Task Never String
+writeBinaryHashed toEncoder path value =
+    let
+        bytes : Bytes
+        bytes =
+            Bytes.Encode.encode (toEncoder value)
+    in
+    writeBinary Bytes.Encode.bytes path bytes
+        |> Task.map (\_ -> Eco.Hash.bytes128 bytes)
+
+
 {-| Reads and decodes the file at `path`, giving `Nothing` when there is no
 file there, when it cannot be read, or when `decoder` fails on it. The result
 does not tell a damaged file from a missing one.
@@ -165,6 +179,38 @@ decoded.
 readBinaryHashed : Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe ( String, a ))
 readBinaryHashed decoder =
     readBytesWith (\bytes -> Maybe.map (Tuple.pair (Eco.Hash.bytes128 bytes)) (Bytes.Decode.decode decoder bytes))
+
+
+{-| Reads and decodes the file at `path` if its bytes have the hash `recorded`
+(`Eco.Hash.bytes128`). It gives `Nothing` for a file with any other bytes, as for one that
+is not there, cannot be read or cannot be decoded, and prints nothing.
+
+Another build can replace a file of the module cache at any time, so its name does not say
+what is in it.
+
+-}
+readRecorded : String -> Bytes.Decode.Decoder a -> FilePath -> Task Never (Maybe a)
+readRecorded recorded decoder path =
+    Utils.readBytesIfPossible path
+        |> Task.map
+            (Maybe.andThen
+                (\bytes ->
+                    if Eco.Hash.bytes128 bytes == recorded then
+                        Bytes.Decode.decode decoder bytes
+
+                    else
+                        Nothing
+                )
+            )
+
+
+{-| Returns the hash (`Eco.Hash.bytes128`) of a file, or `Nothing` when it is not
+there or cannot be read.
+-}
+hashFile : FilePath -> Task Never (Maybe String)
+hashFile path =
+    Utils.readBytesIfPossible path
+        |> Task.map (Maybe.map Eco.Hash.bytes128)
 
 
 readBytesWith : (Bytes -> Maybe a) -> FilePath -> Task Never (Maybe a)
@@ -503,6 +549,15 @@ remove path =
 
 
 -- ====== STREAMING ======
+
+
+{-| Writes `bytes` to `path`, creating its directory if it is missing. The program
+crashes on an IO error.
+-}
+writeOutput : FilePath -> Bytes -> Task Never ()
+writeOutput path bytes =
+    Utils.dirCreateDirectoryIfMissing True (Utils.fpTakeDirectory path)
+        |> Task.andThen (\_ -> IO.writeBytes path bytes |> IO.crashOnError)
 
 
 {-| Opens `path` for writing, emptying a file already there, runs `callback` with

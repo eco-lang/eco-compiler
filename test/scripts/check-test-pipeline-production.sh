@@ -13,7 +13,7 @@
 # (`Compiler.Nitpick.PatternMatches`) is not listed either: `Compiler.Compile`
 # runs it outside `Compiler.Pipeline.Steps`, and the harness runs it the same way.
 ROOT="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
-FORBIDDEN='^import (Compiler\.MonoOpt\.(InlineSimplify|GlobalOptimize|Cse|CafDedupe|CafHoist)|Compiler\.PreMono\.(AliasForward|AssignMVarIds|EtaExpand|Fresh|InlineSimplify|LiftClosedArgs)|Compiler\.Monomorphize\.(Solver\.Monomorphize|Subst\.Monomorphize|Diff|Prune))( |$)'
+FORBIDDEN='^import (Compiler\.MonoOpt\.(InlineSimplify|InlineRun|KnownCtorRun|EraseWrappersRun|Representation|GlobalOptimize|CseRun|Cse|CafDedupeRun|CafDedupe|CafHoistRun|CafHoist|LambdaHomeRun|AbiCloningRun|AbiCloning|Instances)|Compiler\.PreMono\.(AliasForward|AssignMVarIds|EtaExpand|Fresh|InlineSimplify|LiftClosedArgs)|Compiler\.Monomorphize\.(Solver\.Monomorphize|Subst\.Monomorphize|Diff|Prune))( |$)'
 status=0
 for f in compiler/tests/TestLogic/TestPipeline.elm compiler/tests/Compiler/PackageCompilation.elm; do
     hits=$(grep -nE "$FORBIDDEN" "$ROOT/$f")

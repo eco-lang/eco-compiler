@@ -1,0 +1,2126 @@
+diff -ruN xa-rebase/theirs/Builder/Eco/Config.elm wd-readcheck/rebased-src/Builder/Eco/Config.elm
+--- xa-rebase/theirs/Builder/Eco/Config.elm	2026-12-28 21:50:53.731865800 +0000
++++ wd-readcheck/rebased-src/Builder/Eco/Config.elm	2026-12-28 10:47:13.856831830 +0000
+@@ -280,9 +280,6 @@
+   - `--borrow` / `ECO_BORROW`: `borrow.enabled`; `rc` turns it on with
+     `borrow.reify` `rc`, on turns it on with `off`, and off turns it off and
+     leaves `borrow.reify` as it was.
+-  - `--incremental` / `ECO_INCREMENTAL`: `incremental`, on or off. The flag takes
+-    a value, because the default differs between builds and a switch could only
+-    turn it on.
+ 
+ -}
+ subset : List Setting
+@@ -334,10 +331,6 @@
+                                     updateBorrow (\b -> { b | enabled = False })
+                             )
+       }
+-    , boolSetting (valueFlag "incremental" "on-or-off" "Keep caches that make the next build faster, on or off (default off with --optimize, on in dev mode and for eco run). Off compiles everything once, fastest; the output is the same either way.")
+-        "ECO_INCREMENTAL"
+-        "incremental"
+-        (\b cfg -> { cfg | incremental = b })
+     ]
+ 
+ 
+diff -ruN xa-rebase/theirs/Builder/Generate.elm wd-readcheck/rebased-src/Builder/Generate.elm
+--- xa-rebase/theirs/Builder/Generate.elm	2026-12-28 21:37:31.586259311 +0000
++++ wd-readcheck/rebased-src/Builder/Generate.elm	2026-12-28 21:45:06.508892418 +0000
+@@ -1147,6 +1147,7 @@
+                 runRepresentationPhase ecoConfig stats globalTypeEnv g
+                     -- A separate function, so that the monomorphizer's inputs can be collected.
+                     |> Task.andThen (runInlineSimplifyPhase ecoConfig stats)
++                    |> Task.andThen (\result -> stageRows ecoConfig ".n4" (\() -> StageDump.nodeRows "final" result.monoGraph) |> Task.map (\_ -> result))
+                     |> Task.map (\result -> { result | namesRows = namesRows, entryHome = assigned.entryHome })
+             )
+         |> Task.andThen
+@@ -1601,6 +1602,8 @@
+                         Task.succeed ()
+                     )
+                         |> Task.andThen (\_ -> stageRows ecoConfig ".items" (\() -> mentionRows ecoConfig globalTypeEnv g g1))
++                        |> Task.andThen (\_ -> stageRows ecoConfig ".n0" (\() -> StageDump.nodeRows "mono" g))
++                        |> Task.andThen (\_ -> stageRows ecoConfig ".n1" (\() -> StageDump.nodeRows "repr" g1))
+                         |> Task.map (\_ -> g1)
+ 
+                 Err message ->
+@@ -1680,6 +1683,7 @@
+             )
+                 |> Task.andThen (\_ -> writeOptionalDump (ecoConfig.test.loopDump ++ ".copies") (copiesDump ecoConfig inlinedGraph inlineMetrics))
+                 |> Task.andThen (\_ -> stageRows ecoConfig ".seen" (\() -> StageDump.summaries ecoConfig.inline monoGraph0))
++                |> Task.andThen (\_ -> stageRows ecoConfig ".n2" (\() -> StageDump.nodeRows "inline" inlinedGraph))
+                 |> Task.map (\_ -> ( inlinedGraph, inlineMetrics ))
+                 |> Task.andThen (pruneAndReportInline ecoConfig)
+         )
+@@ -1692,7 +1696,7 @@
+ -}
+ copiesDump : Config.EcoConfig -> Mono.MonoGraph -> MonoInlineSimplify.Metrics -> Maybe String
+ copiesDump ecoConfig (Mono.MonoGraph g) metrics =
+-    if ecoConfig.test.loopDump /= "" && modBy 2 (ecoConfig.test.loopCheck // 8) == 1 then
++    if ecoConfig.test.loopDump /= "" && modBy 2 (ecoConfig.test.loopCheck // 128) == 1 then
+         Dict.keys metrics.copies
+             |> List.map (\( into, from ) -> "copy\t" ++ StableNames.symbolOf g.registry into ++ "\t" ++ StableNames.symbolOf g.registry from ++ "\n")
+             |> List.sort
+@@ -2247,7 +2251,7 @@
+     FEStats.withPhaseLazy stats
+         FEStats.PhaseGlobalOpt
+         (\() ->
+-            stageRows mapTemplateCfg ".results" (\() -> StageDump.results simplifiedGraph)
++            stageRows mapTemplateCfg ".results2" (\() -> StageDump.results2 simplifiedGraph)
+                 |> Task.map (\_ -> Steps.globalOptCore mapTemplateCfg simplifiedGraph)
+                 |> Task.andThen (globalOptCseStep cfg)
+                 |> Task.andThen (globalOptDedupeStep cfg)
+diff -ruN xa-rebase/theirs/Compiler/Config.elm wd-readcheck/rebased-src/Compiler/Config.elm
+--- xa-rebase/theirs/Compiler/Config.elm	2026-12-28 21:50:53.731865800 +0000
++++ wd-readcheck/rebased-src/Compiler/Config.elm	2026-12-28 21:37:31.586259311 +0000
+@@ -142,14 +142,6 @@
+ above 0. `constThunksReport` prints a census of constant thunks on stderr; it is
+ off in `default` and has no token.
+ 
+-`incremental` decides whether a native, MLIR or jar build keeps what only a later
+-build would use. Off, it writes no module files and no list of them, and uses
+-neither the MLIR fragment cache nor the solver's state file, whatever
+-`names.unitCache` and `names.specState` say. It still reads the module files an
+-earlier build left. The output is the same either way, so the setting has no
+-token. It is off in `default` and on in `devDefaults`; `Terminal.Make` turns it
+-on for `eco run`. Builds of JavaScript and HTML ignore it.
+-
+ -}
+ type alias EcoConfig =
+     { inline : InlineConfig
+@@ -188,7 +180,6 @@
+     , native : NativeConfig
+     , names : NamesConfig
+     , test : TestConfig
+-    , incremental : Bool
+     }
+ 
+ 
+@@ -1043,7 +1034,6 @@
+     , native = defaultNative
+     , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, cacheLimits = defaultCacheLimits }
+     , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
+-    , incremental = False
+     }
+ 
+ 
+@@ -1061,9 +1051,8 @@
+     `cafMemo.hoist.constData`, `aggPromote`, `ctorInline`, `sretResults`,
+     `psplitParams` and `sretFresh` are off: front-end passes that only make the
+     program run faster. `inline.postMono` stays on.
+-  - `incremental` is on: a dev build is one of many, each after a small edit.
+ 
+-All of these but `native.optLevel` and `incremental` change `hash`, so the two modes have
++All of these but `native.optLevel` change `hash`, so the two modes have
+ different cache keys.
+ 
+ -}
+@@ -1105,7 +1094,6 @@
+         , sretResults = False
+         , psplitParams = False
+         , sretFresh = False
+-        , incremental = True
+     }
+ 
+ 
+@@ -1311,7 +1299,6 @@
+         |> D.apply (D.optionalField "native" (nativeDecoder base.native) base.native)
+         |> D.apply (D.optionalField "names" (namesDecoder base.names) base.names)
+         |> D.apply (D.optionalField "test" (testDecoder base.test) base.test)
+-        |> D.apply (D.optionalField "incremental" D.bool base.incremental)
+ 
+ 
+ {-| Produces a decoder for the `test` object, each key falling back to `base`.
+@@ -1807,7 +1794,7 @@
+ `report` setting, `cafMemo.census`, `constThunksReport`, `hashedCensus`,
+ `mono.diffDump`, `mono.validate`, `mono.limits`, `repr.validate`, `gc`, any
+ `borrow` setting, any `native` setting, `monoKeysParts`, the dump files and the
+-two caches of `names`, `incremental`, or any `test` setting but the two shuffles.
++two caches of `names`, or any `test` setting but the two shuffles.
+ 
+ Many switches have a token only when on, some only when off, and many limits
+ only when they differ from `default`. Among the engines, `EngineSolver` and
+diff -ruN xa-rebase/theirs/Compiler/GenerateMlir/Backend.elm wd-readcheck/rebased-src/Compiler/GenerateMlir/Backend.elm
+--- xa-rebase/theirs/Compiler/GenerateMlir/Backend.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Compiler/GenerateMlir/Backend.elm	2026-12-28 10:47:13.860831815 +0000
+@@ -930,7 +930,6 @@
+ except that the cache is off where a unit's key does not cover its output, or where a
+ reused unit would leave something out:
+ 
+-  - in a build that keeps nothing for a later one (`incremental` off);
+   - without a bundle, a unit has no fragment;
+   - without a build id or hash of the running executable, the stamp does not name
+     the compiler;
+@@ -943,12 +942,8 @@
+ -}
+ unitCacheMode : Config.EcoConfig -> Config.UnitCache
+ unitCacheMode ecoConfig =
+-    -- The first two come first so that a build without the cache does not ask for `executableHash`,
+-    -- which can hash the whole executable.
+     if
+-        ecoConfig.incremental
+-            && (ecoConfig.names.unitCache /= Config.CacheOff)
+-            && Config.bundleOn ecoConfig.names
++        Config.bundleOn ecoConfig.names
+             && (Eco.Hash.executableHash /= "")
+             && (ecoConfig.repr.census == Nothing)
+             && (ecoConfig.test.inject == 0)
+diff -ruN xa-rebase/theirs/Compiler/GenerateMlir/Slices.elm wd-readcheck/rebased-src/Compiler/GenerateMlir/Slices.elm
+--- xa-rebase/theirs/Compiler/GenerateMlir/Slices.elm	2026-12-28 21:37:31.590259299 +0000
++++ wd-readcheck/rebased-src/Compiler/GenerateMlir/Slices.elm	2026-12-28 21:45:06.608892118 +0000
+@@ -3,7 +3,8 @@
+     , Memo, emptyMemo
+     , UnitSlices, unitSlices, descPoolKey, contentUnitKey
+     , opHash, hashBytes
+-    , nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
++    , nodeInfo, nodeDigest, typeDigest, nestedDigest, entryRow, typesWithLayout
++    , reprDigest, preciseDigest
+     )
+ 
+ {-| The MLIR generated for a part of the program can be taken from an earlier build
+@@ -226,6 +227,7 @@
+     { types : Kv Mono.MonoType String
+     , shapes : Kv Mono.MonoType String
+     , nested : Kv Mono.MonoType String
++    , reprs : Kv Mono.MonoType String
+     , shallow : Dict Int Shallow
+     , inline : Dict Int Shallow
+     }
+@@ -235,7 +237,7 @@
+ -}
+ emptyMemo : Memo
+ emptyMemo =
+-    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
++    { types = Kv.empty, shapes = Kv.empty, nested = Kv.empty, reprs = Kv.empty, shallow = Dict.empty, inline = Dict.empty }
+ 
+ 
+ {-| What a spec contributes to the slice of a spec that refers to it.
+@@ -545,6 +547,16 @@
+                     ( Just sh, { memo | inline = Dict.insert ref sh acc.st.memo.inline, types = acc.st.memo.types, shapes = acc.st.memo.shapes } )
+ 
+ 
++nodeInfo : Ctx.Context -> Mono.MonoNode -> Memo -> ( ( String, Int, List Int ), Memo )
++nodeInfo ctx node memo =
++    let
++        acc : Acc
++        acc =
++            nodeE ctx node (emptyAcc memo)
++    in
++    ( ( hashEncoders (List.reverse acc.enc), List.length acc.enc, Set.toList acc.st.specs ), acc.st.memo )
++
++
+ {-| Returns a hash of a node, as `c1` is, and the memo extended. The symbols of the closures
+ the node names are hashed with it.
+ -}
+@@ -853,6 +865,39 @@
+     digestWith (NestedLayouts ctx) t memo
+ 
+ 
++reprDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
++reprDigest ctx t memo =
++    digestWith (NestedReprs ctx) t memo
++
++
++preciseDigest : Ctx.Context -> Mono.MonoType -> Memo -> ( String, Memo )
++preciseDigest ctx t memo =
++    let
++        ( a, m1 ) =
++            typeDigest ctx t memo
++
++        ( b, m2 ) =
++            reprDigest ctx t m1
++    in
++    ( a ++ b, m2 )
++
++
++reprHash : Ctx.Context -> Mono.MonoType -> String
++reprHash ctx t =
++    let
++        entry : Layouts.Entry
++        entry =
++            Layouts.entryOf t ctx.layouts
++
++        laid =
++            emptyAcc emptyMemo
++                |> boolE entry.erased
++                |> maybeE (\n a -> a |> strE n.nullCtor |> strE n.valueCtor |> nullWordE n.nullWord) entry.nullable
++                |> maybeE (listE (\( n, form ) a -> a |> strE n |> tagFormE form)) entry.tagged
++    in
++    hashEncoders (List.reverse laid.enc)
++
++
+ {-| Returns the digest of `t` without layouts, and the memo with it. It is for the types
+ inside another type, and for the fields of a constructor. A recursive type has itself in a
+ field, so a layout made from layouts would never end.
+@@ -869,6 +914,7 @@
+     = NoLayout
+     | OwnLayout Ctx.Context
+     | NestedLayouts Ctx.Context
++    | NestedReprs Ctx.Context
+ 
+ 
+ {-| Returns the digest of `t` with the layouts that `cover` says, and the memo with it.
+@@ -888,6 +934,9 @@
+                 NestedLayouts _ ->
+                     m.nested
+ 
++                NestedReprs _ ->
++                    m.reprs
++
+         -- What the types inside a list, tuple, record or custom type are digested with.
+         inside : Cover
+         inside =
+@@ -950,6 +999,9 @@
+ 
+                                                 NestedLayouts ctx ->
+                                                     layoutHash ctx t m1
++
++                                                NestedReprs ctx ->
++                                                    ( reprHash ctx t, m1 )
+                                     in
+                                     ( BE.unsignedInt8 10 :: str author :: str project :: str moduleName :: str name :: str lay :: ds, m2 )
+ 
+@@ -972,6 +1024,9 @@
+                         NestedLayouts _ ->
+                             ( digest, { memo1 | nested = Kv.insert t digest memo1.nested } )
+ 
++                        NestedReprs _ ->
++                            ( digest, { memo1 | reprs = Kv.insert t digest memo1.reprs } )
++
+ 
+ {-| Adds the name of a module, with its package.
+ -}
+diff -ruN xa-rebase/theirs/Compiler/Monomorphize/Solver/Monomorphize.elm wd-readcheck/rebased-src/Compiler/Monomorphize/Solver/Monomorphize.elm
+--- xa-rebase/theirs/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/Monomorphize/Solver/Monomorphize.elm	2026-12-28 21:45:06.932891145 +0000
+@@ -263,7 +263,7 @@
+         -- The checks of the loop compare things in the stable form of the monomorphization keys.
+         names1 : Config.NamesConfig
+         names1 =
+-            if test.loopCheck /= 0 then
++            if test.loopCheck /= 0 && test.loopCheck /= 128 then
+                 { names | monoKeys = True, monoKeysParts = 7 }
+ 
+             else
+@@ -359,7 +359,7 @@
+                                                 0
+                                         , test = test
+                                     }
+-                                , staleLog = Engine.emptyStaleLog (test.staleCheck || test.loopCheck /= 0)
++                                , staleLog = Engine.emptyStaleLog (test.staleCheck || (test.loopCheck /= 0 && test.loopCheck /= 128))
+                             }
+ 
+                 mainMonoType : Mono.MonoType
+diff -ruN xa-rebase/theirs/Compiler/Monomorphize/Solver/SpecState.elm wd-readcheck/rebased-src/Compiler/Monomorphize/Solver/SpecState.elm
+--- xa-rebase/theirs/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Compiler/Monomorphize/Solver/SpecState.elm	2026-12-28 21:37:31.602259263 +0000
+@@ -158,7 +158,6 @@
+ `CacheOff` where a record would not cover what the loop reads, or something else
+ needs the specs to be translated:
+ 
+-  - in a build that keeps nothing for a later one (`incremental` off);
+   - without the solver engine or without stable names, or when the compiler has
+     no build id or hash of its own executable;
+   - with a spec budget, which makes a filing key depend on the specs before it;
+@@ -179,12 +178,8 @@
+         plain =
+             Config.default.test
+     in
+-    -- The first two come first so that a build without the file does not ask for `executableHash`,
+-    -- which can hash the whole executable.
+     if
+-        ecoConfig.incremental
+-            && (ecoConfig.names.specState /= Config.CacheOff)
+-            && (ecoConfig.mono.engine == Config.EngineSolver)
++        (ecoConfig.mono.engine == Config.EngineSolver)
+             && ecoConfig.names.stable
+             && (Eco.Hash.executableHash /= "")
+             && (ecoConfig.mono.lss.maxSpecsPerGlobal <= 0)
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/AbiCloning.elm wd-readcheck/rebased-src/Compiler/MonoOpt/AbiCloning.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/AbiCloning.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/AbiCloning.elm	2026-12-28 21:53:08.687467787 +0000
+@@ -95,6 +95,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.Core.Annotation as A exposing (Region)
+ import Compiler.Core.Id as Id
+@@ -283,9 +284,7 @@
+ arrow annotations, and `charFree` whether `rep` has no `Char` capture.
+ `fpUnanimous` is whether every instance has `rep`'s fingerprint; it is kept up
+ to date only while it and `unanimous` are both `True`, and once either is
+-`False` the group is not used for a stamp. `repPrint` is `rep`'s fingerprint once
+-an instance has been compared with it, so that it is made once and not for each
+-instance, and `Nothing` before that.
++`False` the group is not used for a stamp.
+ 
+ -}
+ type alias LayoutGroup =
+@@ -295,7 +294,6 @@
+     , charFree : Bool
+     , multi : Bool -- statistics only
+     , fpUnanimous : Bool
+-    , repPrint : Maybe Fingerprint
+     , count : Int -- statistics only
+     }
+ 
+@@ -303,10 +301,6 @@
+ {-| One closure as the index records it: its lambda id, its capture, parameter and
+ return types, the names its captures have in its body, the fingerprint of its code, and where it is.
+ 
+-`print` makes the fingerprint each time it is called. It walks the closure's whole
+-body, and most closures are alone in their layout group and never need one. As it is a
+-function, two instances cannot be compared with `==`.
+-
+ `topLevelSpec` is the SpecId whose function this closure is emitted as, set
+ when the closure is the capture-free top-level expression of a definition or
+ port node, and `Nothing` otherwise (see `fastEvaluatorSpec` on `Mono.CallInfo`).
+@@ -318,7 +312,7 @@
+     , captureNames : List Name
+     , paramTypes : List Mono.MonoType
+     , returnType : Mono.MonoType
+-    , print : () -> Fingerprint
++    , print : Fingerprint
+     , topLevelSpec : Maybe Mono.SpecId
+     }
+ 
+@@ -700,11 +694,6 @@
+ collectClosure : Maybe Mono.SpecId -> Mono.ClosureInfo -> Mono.MonoExpr -> Mono.MonoType -> Collect -> Collect
+ collectClosure topLevelSpec closureInfo body tipe acc =
+     let
+-        -- A name of its own, so that `print` does not hold on to `acc`.
+-        names : PrintNames
+-        names =
+-            acc.names
+-
+         rows : List Row
+         rows =
+             case instanceMember closureInfo tipe of
+@@ -718,7 +707,7 @@
+                         , captureNames = List.map (\( n, _, _ ) -> n) closureInfo.captures
+                         , paramTypes = List.map Tuple.second closureInfo.params
+                         , returnType = Mono.typeOf body
+-                        , print = \() -> fingerprintWith names closureInfo body
++                        , print = fingerprintWith acc.names closureInfo body
+                         , topLevelSpec =
+                             if List.isEmpty closureInfo.captures then
+                                 topLevelSpec
+@@ -781,8 +770,7 @@
+ layout, or puts it in a new group of its own, last, as representative.
+ 
+ Joining a group marks it `multi` and, while `unanimous` and `fpUnanimous` both
+-hold, compares the instance's fingerprint with the representative's. No other
+-fingerprint is made.
++hold, compares the instance's fingerprint with the representative's.
+ 
+ -}
+ joinGroup : Instance -> List LayoutGroup -> List LayoutGroup
+@@ -795,7 +783,6 @@
+               , charFree = not (List.any ((==) Mono.MChar) inst.captureTypes)
+               , multi = False
+               , fpUnanimous = True
+-              , repPrint = Nothing
+               , count = 1
+               }
+             ]
+@@ -805,29 +792,11 @@
+                 let
+                     uni1 =
+                         g.unanimous && sameCaptureLayout g.rep inst
+-
+-                    ( fpUni1, repPrint1 ) =
+-                        if g.fpUnanimous && uni1 then
+-                            let
+-                                repPrint : Fingerprint
+-                                repPrint =
+-                                    case g.repPrint of
+-                                        Just made ->
+-                                            made
+-
+-                                        Nothing ->
+-                                            g.rep.print ()
+-                            in
+-                            ( inst.print () == repPrint, Just repPrint )
+-
+-                        else
+-                            ( g.fpUnanimous, g.repPrint )
+                 in
+                 { g
+                     | unanimous = uni1
+                     , multi = True
+-                    , fpUnanimous = fpUni1
+-                    , repPrint = repPrint1
++                    , fpUnanimous = g.fpUnanimous && (not uni1 || inst.print == g.rep.print)
+                     , count = g.count + 1
+                 }
+                     :: rest
+@@ -918,12 +887,12 @@
+     , stableKinds : Bool
+     , nextKind : Int
+     , stats : AbiCloningStats
+-    , origins : Dict Int Mono.MemberOrigin -- the graph's lssMemberOrigins
++    , origins : Ask.DTab Mono.MemberOrigin -- the graph's lssMemberOrigins
+     , specsByGlobal : Dict String (List ( Int, Mono.MonoType )) -- each global's (SpecId, type) pairs
+     , hostGlobal : String -- the global owning the node walked; "?" off census
+     , hostSpecId : Int
+     , functions : Array.Array (Maybe Signature) -- the parameters and return of each callable node, by SpecId
+-    , specGlobals : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -- the registry's reverse mapping
++    , specGlobals : Ask.Tab ( Mono.Global, Mono.MonoType ) -- the registry's reverse mapping
+     , memberKinds : Dict Int String -- the graph's lssMemberKinds
+     , srcIndex : Dict Int (List (Maybe Int)) -- empty off census; see collectSrcIndex
+     , census : Bool
+@@ -968,6 +937,17 @@
+ 
+     else
+         let
++            asked =
++                Ask.dtab "G.index"
++                    (\_ mi ->
++                        if mi.blocked then
++                            "blocked"
++
++                        else
++                            "open"
++                    )
++                    index
++
+             stats0 =
+                 { emptyStats
+                     | multiInstanceGroups = countMultiInstanceGroups index
+@@ -1024,7 +1004,7 @@
+                             Just node ->
+                                 let
+                                     ( newNode, ctx1 ) =
+-                                        stampNode index
++                                        stampNode asked
+                                             { accCtx
+                                                 | hostGlobal =
+                                                     if census then
+@@ -1032,7 +1012,7 @@
+ 
+                                                     else
+                                                         "?"
+-                                                , hostSpecId = specId
++                                                , hostSpecId = Ask.begin "G" specId specId
+                                             }
+                                             node
+                                 in
+@@ -1047,14 +1027,44 @@
+                       , stableKinds = not (Dict.isEmpty record.lssMemberHashes)
+                       , nextKind = 0
+                       , stats = stats0
+-                      , origins = record.lssMemberOrigins
++                      , origins =
++                            Ask.dtab "G.origin"
++                                (\_ o ->
++                                    case o of
++                                        Mono.OriginGlobal h n ->
++                                            "global:" ++ ModuleName.toComparableCanonical h ++ "." ++ n
++
++                                        Mono.OriginCtor h n ->
++                                            "ctor:" ++ ModuleName.toComparableCanonical h ++ "." ++ n
++
++                                        Mono.OriginKernel p h n ->
++                                            "kernel:" ++ p ++ "." ++ h ++ "." ++ n
++
++                                        Mono.OriginAccessor n ->
++                                            "accessor:" ++ n
++
++                                        Mono.OriginPap h n k fixed ->
++                                            "pap:"
++                                                ++ ModuleName.toComparableCanonical h
++                                                ++ "."
++                                                ++ n
++                                                ++ ":"
++                                                ++ String.fromInt k
++                                                ++ (if fixed then
++                                                        ":fixed"
++
++                                                    else
++                                                        ":free"
++                                                   )
++                                )
++                                record.lssMemberOrigins
+                       , specsByGlobal = specsByGlobal
+                       , census = census
+                       , report = report
+                       , hostGlobal = "?"
+                       , hostSpecId = -1
+                       , functions = Array.map (Maybe.andThen signatureOf) record.nodes
+-                      , specGlobals = record.registry.reverseMapping
++                      , specGlobals = Ask.tab "G.name" (\k _ -> Ask.spec k) record.registry.reverseMapping
+                       , memberKinds = record.lssMemberKinds
+                       , forwarders = Dict.empty
+                       , made = []
+@@ -1072,7 +1082,7 @@
+         in
+         let
+             ( ( listStamps, listOutcomes ), endCtx ) =
+-                listCallbackStamps index finalCtx graph
++                listCallbackStamps asked finalCtx graph
+ 
+             finalStats =
+                 finalCtx.stats
+@@ -1099,7 +1109,7 @@
+ (`callbackOutcome`). The context returned has the forwarders the stamps name.
+ 
+ -}
+-listCallbackStamps : Dict Int MemberInfo -> StampCtx -> Mono.MonoGraph -> ( ( Dict Int Mono.CallbackStamp, Dict String Int ), StampCtx )
++listCallbackStamps : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoGraph -> ( ( Dict Int Mono.CallbackStamp, Dict String Int ), StampCtx )
+ listCallbackStamps index ctx0 (Mono.MonoGraph record) =
+     let
+         label comb =
+@@ -1167,7 +1177,7 @@
+     in
+     Dict.foldl
+         (\specId comb ( ( acc, counts ), ctxIn ) ->
+-            case ( appArity comb, specFunctionRow specId ctxIn ) of
++            case ( appArity comb, specFunctionRow (Ask.begin "L" specId specId) ctxIn ) of
+                 ( Just arity, Just ( params, _ ) ) ->
+                     case params of
+                         fType :: _ ->
+@@ -1227,7 +1237,7 @@
+                     acc
+ 
+         ofCallback func args acc =
+-            case templateKernel record.registry.reverseMapping func of
++            case templateKernel (\k -> Array.get k record.registry.reverseMapping |> Maybe.andThen identity) func of
+                 Just k ->
+                     case List.head (List.drop k.callbackIndex args) of
+                         Just callback ->
+@@ -1301,7 +1311,7 @@
+ when the callback is a kernel function, or such a function partially applied, and
+ the context has none for it at that layout.
+ -}
+-ensureForwarder : Dict Int MemberInfo -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
++ensureForwarder : Ask.DTab MemberInfo -> Mono.MonoExpr -> Int -> StampCtx -> StampCtx
+ ensureForwarder index callback appArity ctx =
+     let
+         need : ( Name, Name, Name ) -> Int -> Mono.MonoType -> StampCtx
+@@ -1325,7 +1335,7 @@
+             need ( prefix, home, name ) (List.length bound + appArity) t
+ 
+         Mono.MonoVarLocal _ ((Mono.MFunction (Mono.LSet [ m ]) _ _) as t) ->
+-            case ( Dict.member m index, Dict.get m ctx.origins ) of
++            case ( Ask.dhas m index, Ask.dget m ctx.origins ) of
+                 ( False, Just (Mono.OriginKernel prefix home name) ) ->
+                     need ( prefix, home, name ) appArity t
+ 
+@@ -1485,7 +1495,7 @@
+ {-| Stamps the calls in a node's expression. Nodes that hold no expression are
+ returned unchanged.
+ -}
+-stampNode : Dict Int MemberInfo -> StampCtx -> Mono.MonoNode -> ( Mono.MonoNode, StampCtx )
++stampNode : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoNode -> ( Mono.MonoNode, StampCtx )
+ stampNode index ctx node =
+     case node of
+         Mono.MonoDefine expr tipe ->
+@@ -1523,7 +1533,7 @@
+ {-| Stamps the calls in one expression tree, or returns the tree unchanged, without
+ rebuilding it, when `scanExpr` finds nothing in it to stamp.
+ -}
+-stampExprTree : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
++stampExprTree : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+ stampExprTree index ctx expr =
+     if scanExpr index expr then
+         goExpr index ctx expr
+@@ -1536,7 +1546,7 @@
+ has a type with an `LSet` of exactly one member as its head annotation. `index`
+ is not read.
+ -}
+-scanExpr : Dict Int MemberInfo -> Mono.MonoExpr -> Bool
++scanExpr : Ask.DTab MemberInfo -> Mono.MonoExpr -> Bool
+ scanExpr index expr =
+     case expr of
+         Mono.MonoCall _ func args _ _ ->
+@@ -1610,7 +1620,7 @@
+ 
+ {-| Returns whether `scanExpr` holds for a let definition's expression.
+ -}
+-scanDef : Dict Int MemberInfo -> Mono.MonoDef -> Bool
++scanDef : Ask.DTab MemberInfo -> Mono.MonoDef -> Bool
+ scanDef index def =
+     case def of
+         Mono.MonoDef _ e ->
+@@ -1622,7 +1632,7 @@
+ 
+ {-| Returns whether `scanExpr` holds for one of a decision tree's inline leaves.
+ -}
+-scanDecider : Dict Int MemberInfo -> Mono.Decider Mono.MonoChoice -> Bool
++scanDecider : Ask.DTab MemberInfo -> Mono.Decider Mono.MonoChoice -> Bool
+ scanDecider index decider =
+     case decider of
+         Mono.Leaf choice ->
+@@ -1638,7 +1648,7 @@
+ {-| Returns whether `scanExpr` holds for a decision-tree leaf's inline expression. It
+ is `False` for a jump.
+ -}
+-scanChoice : Dict Int MemberInfo -> Mono.MonoChoice -> Bool
++scanChoice : Ask.DTab MemberInfo -> Mono.MonoChoice -> Bool
+ scanChoice index choice =
+     case choice of
+         Mono.Inline e ->
+@@ -1651,7 +1661,7 @@
+ {-| Decides every call in `expr`, a call's callee and arguments before the call
+ itself, threading the context left to right.
+ -}
+-goExpr : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
++goExpr : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+ goExpr index ctx expr =
+     case expr of
+         Mono.MonoCall region func args resultType callInfo ->
+@@ -1779,7 +1789,7 @@
+ 
+ {-| Stamps the calls in each expression of a list, in order.
+ -}
+-goList : Dict Int MemberInfo -> StampCtx -> List Mono.MonoExpr -> ( List Mono.MonoExpr, StampCtx )
++goList : Ask.DTab MemberInfo -> StampCtx -> List Mono.MonoExpr -> ( List Mono.MonoExpr, StampCtx )
+ goList index ctx items =
+     case items of
+         [] ->
+@@ -1798,7 +1808,7 @@
+ 
+ {-| Stamps the calls in each named expression of a list, in order.
+ -}
+-goNamedList : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr ) -> ( List ( a, Mono.MonoExpr ), StampCtx )
++goNamedList : Ask.DTab MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr ) -> ( List ( a, Mono.MonoExpr ), StampCtx )
+ goNamedList index ctx items =
+     case items of
+         [] ->
+@@ -1817,7 +1827,7 @@
+ 
+ {-| Stamps the calls in each capture expression of a closure, in order.
+ -}
+-goCaptures : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr, b ) -> ( List ( a, Mono.MonoExpr, b ), StampCtx )
++goCaptures : Ask.DTab MemberInfo -> StampCtx -> List ( a, Mono.MonoExpr, b ) -> ( List ( a, Mono.MonoExpr, b ), StampCtx )
+ goCaptures index ctx items =
+     case items of
+         [] ->
+@@ -1836,7 +1846,7 @@
+ 
+ {-| Stamps the calls in each condition and branch of an `if`, in order.
+ -}
+-goBranches : Dict Int MemberInfo -> StampCtx -> List ( Mono.MonoExpr, Mono.MonoExpr ) -> ( List ( Mono.MonoExpr, Mono.MonoExpr ), StampCtx )
++goBranches : Ask.DTab MemberInfo -> StampCtx -> List ( Mono.MonoExpr, Mono.MonoExpr ) -> ( List ( Mono.MonoExpr, Mono.MonoExpr ), StampCtx )
+ goBranches index ctx branches =
+     case branches of
+         [] ->
+@@ -1858,14 +1868,14 @@
+ 
+ {-| Stamps the calls in a case's jump bodies, in order.
+ -}
+-goJumps : Dict Int MemberInfo -> StampCtx -> List ( Int, Mono.MonoExpr ) -> ( List ( Int, Mono.MonoExpr ), StampCtx )
++goJumps : Ask.DTab MemberInfo -> StampCtx -> List ( Int, Mono.MonoExpr ) -> ( List ( Int, Mono.MonoExpr ), StampCtx )
+ goJumps =
+     goNamedList
+ 
+ 
+ {-| Stamps the calls in a let definition's expression.
+ -}
+-goDef : Dict Int MemberInfo -> StampCtx -> Mono.MonoDef -> ( Mono.MonoDef, StampCtx )
++goDef : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoDef -> ( Mono.MonoDef, StampCtx )
+ goDef index ctx def =
+     case def of
+         Mono.MonoDef name e ->
+@@ -1885,7 +1895,7 @@
+ 
+ {-| Stamps the calls in a decision tree's inline leaves.
+ -}
+-goDecider : Dict Int MemberInfo -> StampCtx -> Mono.Decider Mono.MonoChoice -> ( Mono.Decider Mono.MonoChoice, StampCtx )
++goDecider : Ask.DTab MemberInfo -> StampCtx -> Mono.Decider Mono.MonoChoice -> ( Mono.Decider Mono.MonoChoice, StampCtx )
+ goDecider index ctx decider =
+     case decider of
+         Mono.Leaf choice ->
+@@ -1918,7 +1928,7 @@
+ 
+ {-| Stamps the calls in each subtree of a fan-out, in order.
+ -}
+-goNonemptyEdges : Dict Int MemberInfo -> StampCtx -> NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ) -> ( NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
++goNonemptyEdges : Ask.DTab MemberInfo -> StampCtx -> NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ) -> ( NE.Nonempty ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
+ goNonemptyEdges index ctx (NE.Nonempty ( t, d ) rest) =
+     let
+         ( d1, ctx1 ) =
+@@ -1932,7 +1942,7 @@
+ 
+ {-| Stamps the calls in each subtree of a list of fan-out edges, in order.
+ -}
+-goEdges : Dict Int MemberInfo -> StampCtx -> List ( a, Mono.Decider Mono.MonoChoice ) -> ( List ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
++goEdges : Ask.DTab MemberInfo -> StampCtx -> List ( a, Mono.Decider Mono.MonoChoice ) -> ( List ( a, Mono.Decider Mono.MonoChoice ), StampCtx )
+ goEdges index ctx edges =
+     case edges of
+         [] ->
+@@ -1951,7 +1961,7 @@
+ 
+ {-| Stamps the calls in a decision-tree leaf's inline expression.
+ -}
+-goChoice : Dict Int MemberInfo -> StampCtx -> Mono.MonoChoice -> ( Mono.MonoChoice, StampCtx )
++goChoice : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoChoice -> ( Mono.MonoChoice, StampCtx )
+ goChoice index ctx choice =
+     case choice of
+         Mono.Inline e ->
+@@ -1979,7 +1989,7 @@
+ was.
+ 
+ -}
+-stampCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
++stampCall : Ask.DTab MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> ( Mono.MonoExpr, StampCtx )
+ stampCall index ctx region func args resultType callInfo =
+     case Mono.typeOf func of
+         Mono.MFunction (Mono.LSet [ m ]) fargs fret ->
+@@ -2001,7 +2011,7 @@
+ through a global of elm/core's `List`.
+ 
+ -}
+-templateKernel : Array.Array (Maybe ( Mono.Global, Mono.MonoType )) -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
++templateKernel : (Int -> Maybe ( Mono.Global, Mono.MonoType )) -> Mono.MonoExpr -> Maybe { callbackIndex : Int, appArity : Int, kernelArity : Int }
+ templateKernel specGlobals func =
+     let
+         named =
+@@ -2010,7 +2020,7 @@
+                     Just ( home, n )
+ 
+                 Mono.MonoVarGlobal _ specId _ ->
+-                    case Array.get specId specGlobals |> Maybe.andThen identity of
++                    case specGlobals specId of
+                         Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
+                             Just ( "JsArray", n )
+ 
+@@ -2127,11 +2137,11 @@
+ `callbackStampFor` proves about the callback argument, and counts the outcome.
+ Any other expression is returned as it was.
+ -}
+-stampCallbackArg : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
++stampCallbackArg : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> ( Mono.MonoExpr, StampCtx )
+ stampCallbackArg index ctxIn expr =
+     case expr of
+         Mono.MonoCall region func args resultType callInfo ->
+-            case templateKernel ctxIn.specGlobals func of
++            case templateKernel (\k -> Ask.get k ctxIn.specGlobals) func of
+                 Just k ->
+                     if List.length args /= k.kernelArity then
+                         ( expr, ctxIn )
+@@ -2185,7 +2195,7 @@
+ tried first (`directCallbackStamp`), and where that gives nothing, the lambda set
+ of its type (`callbackStampByType`).
+ -}
+-callbackStampFor : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
++callbackStampFor : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+ callbackStampFor index ctx callback appArity =
+     case directCallbackStamp ctx callback appArity of
+         Just stamp ->
+@@ -2259,11 +2269,11 @@
+ takes another number of parameters.
+ 
+ -}
+-callbackStampByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
++callbackStampByType : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> Maybe Mono.CallbackStamp
+ callbackStampByType index ctx callback appArity =
+     case Mono.typeOf callback of
+         (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
+-            case Dict.get m index of
++            case Ask.dget m index of
+                 Just memberInfo ->
+                     let
+                         lambda inst =
+@@ -2340,7 +2350,7 @@
+ from `callbackOutcomeByType`, say why it does not.
+ 
+ -}
+-callbackOutcome : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> String
++callbackOutcome : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> Int -> String
+ callbackOutcome index ctx callback appArity =
+     case ( directCallbackStamp ctx callback appArity, Mono.typeOf callback ) of
+         ( Just _, _ ) ->
+@@ -2363,11 +2373,11 @@
+ `multi:<n>`, another annotation `open`, and a type that is not a function
+ `notFunction`.
+ -}
+-callbackOutcomeByType : Dict Int MemberInfo -> StampCtx -> Mono.MonoExpr -> Mono.MonoType -> Int -> String
++callbackOutcomeByType : Ask.DTab MemberInfo -> StampCtx -> Mono.MonoExpr -> Mono.MonoType -> Int -> String
+ callbackOutcomeByType index ctx callback calleeTy appArity =
+     case calleeTy of
+         (Mono.MFunction (Mono.LSet [ m ]) fargs fret) as calleeType ->
+-            case Dict.get m index of
++            case Ask.dget m index of
+                 Just memberInfo ->
+                     case resolveRepresentative calleeType (List.map Hash.value fargs) (Hash.value fret) appArity (allowCharCaptures memberInfo) of
+                         Stamp _ ->
+@@ -2449,7 +2459,7 @@
+             home ++ "." ++ n
+ 
+         Mono.MonoVarGlobal _ specId _ ->
+-            case Array.get specId ctx.specGlobals |> Maybe.andThen identity of
++            case Ask.get specId ctx.specGlobals of
+                 Just ( Mono.Global (ModuleName.Canonical _ "Elm.JsArray") n, _ ) ->
+                     "JsArray." ++ n
+ 
+@@ -2486,9 +2496,9 @@
+ {-| Decides a call whose callee type's outermost arrow, from `fargs` to `fret`,
+ is annotated with the singleton set of member `m`, as `stampCall` describes.
+ -}
+-stampSingletonCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Int -> List Mono.MonoType -> Mono.MonoType -> ( Mono.MonoExpr, StampCtx )
++stampSingletonCall : Ask.DTab MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Int -> List Mono.MonoType -> Mono.MonoType -> ( Mono.MonoExpr, StampCtx )
+ stampSingletonCall index ctx region func args resultType callInfo m fargs fret =
+-    case Dict.get m index of
++    case Ask.dget m index of
+         Just memberInfo ->
+             case resolveRepresentative (Mono.typeOf func) fargs fret (List.length args) memberInfo of
+                 Stamp inst ->
+@@ -2767,7 +2777,7 @@
+ `byHost` and `multiSites`. A callee type that is not a function has the head
+ annotation `Mono.topLegacy`.
+ -}
+-stampUnresolvedCall : Dict Int MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.LambdaSetAnno -> ( Mono.MonoExpr, StampCtx )
++stampUnresolvedCall : Ask.DTab MemberInfo -> StampCtx -> Region -> Mono.MonoExpr -> List Mono.MonoExpr -> Mono.MonoType -> Mono.CallInfo -> Mono.LambdaSetAnno -> ( Mono.MonoExpr, StampCtx )
+ stampUnresolvedCall index ctx region func args resultType callInfo anno =
+     case anno of
+         Mono.LSet ms ->
+@@ -2786,7 +2796,7 @@
+                                 { acc
+                                     | multiSetMembers = bumpDict mid acc.multiSetMembers
+                                     , memberReps =
+-                                        case Dict.get mid index of
++                                        case Ask.dget mid index of
+                                             Just mi ->
+                                                 Dict.insert mid (memberRepsOf mi) acc.memberReps
+ 
+@@ -3320,6 +3330,43 @@
+ -}
+ resolveRepresentative : Mono.MonoType -> List Mono.MonoType -> Mono.MonoType -> Int -> MemberInfo -> Resolution
+ resolveRepresentative calleeType fargs fret argCount memberInfo =
++    let
++        found =
++            resolveRepresentativeRaw calleeType fargs fret argCount memberInfo
++
++        ofInst inst =
++            Ask.types (inst.returnType :: inst.paramTypes)
++                ++ " "
++                ++ Ask.types inst.captureTypes
++                ++ " "
++                ++ (Maybe.map Ask.spec inst.topLevelSpec |> Maybe.withDefault "-")
++                ++ (case inst.lambdaId of
++                        Mono.AnonymousLambda _ uid ->
++                            " ^" ++ String.fromInt uid
++                   )
++    in
++    Ask.said ("G.resolve " ++ Ask.types [ calleeType ] ++ "/" ++ String.fromInt argCount)
++        (case found of
++            Stamp inst ->
++                "stamp " ++ ofInst inst
++
++            StampFlat inst ->
++                "flat " ++ ofInst inst
++
++            StampPap inst k ->
++                "pap" ++ String.fromInt k ++ " " ++ ofInst inst
++
++            StampStaged inst ->
++                "staged " ++ ofInst inst
++
++            Decline why _ ->
++                "decline:" ++ why
++        )
++        found
++
++
++resolveRepresentativeRaw : Mono.MonoType -> List Mono.MonoType -> Mono.MonoType -> Int -> MemberInfo -> Resolution
++resolveRepresentativeRaw calleeType fargs fret argCount memberInfo =
+     if memberInfo.blocked then
+         Decline "blocked" bumpBlocked
+ 
+@@ -3692,7 +3739,7 @@
+ -}
+ postSettleTarget : Int -> Mono.MonoExpr -> Int -> Int -> StampCtx -> PostSettleOutcome
+ postSettleTarget m func firstStage argCount ctx =
+-    case Dict.get m ctx.origins of
++    case Ask.dget m ctx.origins of
+         Nothing ->
+             PsNotCandidate ("g1absent" ++ Maybe.withDefault "?" (Maybe.map (String.left 1) (Dict.get m ctx.memberKinds)))
+ 
+@@ -3808,7 +3855,7 @@
+                             ( matches, nonFn ) =
+                                 List.foldr
+                                     (\( specId, _ ) ( accM, accN ) ->
+-                                        case specFunctionRow specId ctx of
++                                        case Array.get specId ctx.functions |> Maybe.andThen identity of
+                                             Just ( params, ret ) ->
+                                                 if
+                                                     (List.length params == k + List.length fargs)
+@@ -3826,7 +3873,20 @@
+                                     ( [], False )
+                                     specs
+                         in
+-                        case matches of
++                        case
++                            Ask.said ("G.papmatch " ++ String.replace " " "_" (Mono.toComparableGlobal (Mono.Global home name)) ++ "/" ++ String.fromInt k ++ "/" ++ Ask.types [ calleeType ])
++                                (case matches of
++                                    [ ( specId, params, ret ) ] ->
++                                        Ask.spec specId ++ " " ++ Ask.types (ret :: params)
++
++                                    [] ->
++                                        "ABSENT"
++
++                                    _ ->
++                                        "AMBIGUOUS"
++                                )
++                                matches
++                        of
+                             [ ( specId, params, ret ) ] ->
+                                 if not ctx.charOk && List.any ((==) Mono.MChar) (List.take k params) then
+                                     no "papChar"
+@@ -3910,7 +3970,19 @@
+ -}
+ specFunctionRow : Mono.SpecId -> StampCtx -> Maybe Signature
+ specFunctionRow specId ctx =
+-    Array.get specId ctx.functions |> Maybe.andThen identity
++    let
++        found =
++            Array.get specId ctx.functions |> Maybe.andThen identity
++    in
++    Ask.said ("G.signature " ++ Ask.spec specId)
++        (case found of
++            Just ( params, ret ) ->
++                String.fromInt (List.length params) ++ ":" ++ Ask.types (ret :: params)
++
++            Nothing ->
++                "ABSENT"
++        )
++        found
+ 
+ 
+ {-| Checks the argument count, `argCount`, of a call through a local variable of
+@@ -3965,6 +4037,29 @@
+ matchSpec : Mono.Global -> Bool -> Mono.MonoType -> StampCtx -> PostSettleOutcome
+ matchSpec target isCtor calleeType ctx =
+     let
++        found =
++            matchSpecRaw target isCtor calleeType ctx
++    in
++    Ask.said ("G.match " ++ String.replace " " "_" (Mono.toComparableGlobal target) ++ "/" ++ Ask.types [ calleeType ])
++        (case found of
++            PsStamp specId _ ->
++                Ask.spec specId
++
++            PsAmbiguous _ ->
++                "AMBIGUOUS"
++
++            PsNoSpec ->
++                "ABSENT"
++
++            _ ->
++                "other"
++        )
++        found
++
++
++matchSpecRaw : Mono.Global -> Bool -> Mono.MonoType -> StampCtx -> PostSettleOutcome
++matchSpecRaw target isCtor calleeType ctx =
++    let
+         ( layoutMatches, exactMatches ) =
+             List.foldr
+                 (\(( _, specType ) as e) ( accL, accE ) ->
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/Ask.elm wd-readcheck/rebased-src/Compiler/MonoOpt/Ask.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/Ask.elm	1970-01-01 00:00:00.000000000 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/Ask.elm	2026-12-28 21:45:06.724891769 +0000
+@@ -0,0 +1,87 @@
++module Compiler.MonoOpt.Ask exposing (Tab, DTab, tab, dtab, get, dget, dhas, begin, said, types, spec, member, body)
++
++{-| CHECK MODE (throwaway). Read tables of the late passes that write each question and its answer to the output with
++`Debug.log`. `@n` is a spec, `%n` a lambda-set member, `&n` the body of a spec: numbers of this build, which the script
++that reads the log replaces by what they stand for in every build.
++-}
++
++import Array exposing (Array)
++import Compiler.Core.StableHash as StableHash
++import Compiler.IR.Mono as Mono
++import Dict exposing (Dict)
++
++
++type Tab a
++    = Tab String (Int -> a -> String) (Array (Maybe a))
++
++
++type DTab a
++    = DTab String (Int -> a -> String) (Dict Int a)
++
++
++tab : String -> (Int -> a -> String) -> Array (Maybe a) -> Tab a
++tab =
++    Tab
++
++
++dtab : String -> (Int -> a -> String) -> Dict Int a -> DTab a
++dtab =
++    DTab
++
++
++get : Int -> Tab a -> Maybe a
++get key (Tab kind render array) =
++    let
++        found =
++            Array.get key array |> Maybe.andThen identity
++    in
++    said (kind ++ " @" ++ String.fromInt key) (Maybe.map (render key) found |> Maybe.withDefault "ABSENT") found
++
++
++dget : Int -> DTab a -> Maybe a
++dget key (DTab kind render dict) =
++    let
++        found =
++            Dict.get key dict
++    in
++    said (kind ++ " %" ++ String.fromInt key) (Maybe.map (render key) found |> Maybe.withDefault "ABSENT") found
++
++
++dhas : Int -> DTab a -> Bool
++dhas key t =
++    dget key t /= Nothing
++
++
++{-| Says that the rewrite of a spec begins in a pass. -}
++begin : String -> Int -> a -> a
++begin pass specId value =
++    said ("S " ++ pass) (String.fromInt specId) value
++
++
++said : String -> String -> a -> a
++said question answer value =
++    if String.length (Debug.log "ASK" (question ++ " " ++ answer)) == 0 then
++        Debug.todo "Ask.said"
++
++    else
++        value
++
++
++types : List Mono.MonoType -> String
++types ts =
++    String.fromInt (StableHash.finish (List.foldl (\t st -> StableHash.string (Mono.toComparableLayoutType t) st) StableHash.init ts))
++
++
++spec : Int -> String
++spec n =
++    "@" ++ String.fromInt n
++
++
++member : Int -> String
++member n =
++    "%" ++ String.fromInt n
++
++
++body : Int -> String
++body n =
++    "&" ++ String.fromInt n
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/CafHoist.elm wd-readcheck/rebased-src/Compiler/MonoOpt/CafHoist.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/CafHoist.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/CafHoist.elm	2026-12-28 21:45:06.716891794 +0000
+@@ -108,6 +108,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.Core.Annotation as A
+ import Compiler.Core.StableHash as StableHash
+@@ -352,7 +353,7 @@
+                 (\maybeNode acc ->
+                     case maybeNode of
+                         Just node ->
+-                            mergeNode maxHoists g.registry (homeOf g.registry (Array.length acc.nodes)) (hoistNode cfg.minNodes ctx0 node) acc
++                            mergeNode maxHoists g.registry (homeOf g.registry (Array.length acc.nodes)) (hoistNode cfg.minNodes ctx0 (Ask.begin "H" (Array.length acc.nodes) node)) acc
+ 
+                         Nothing ->
+                             { acc | nodes = Array.push Nothing acc.nodes }
+@@ -1127,7 +1128,7 @@
+         Mono.MonoVarGlobal _ sid _ ->
+             -- A global that may reach a Debug kernel bars the subtree just as a
+             -- direct reference to one does.
+-            ( { leafInfo | hasDebug = not (BitSet.member sid ctx.debugFree) }, [], ctx )
++            ( { leafInfo | hasDebug = not (Ask.said ("H.debugFree " ++ Ask.spec sid) (if BitSet.member sid ctx.debugFree then "yes" else "no") (BitSet.member sid ctx.debugFree)) }, [], ctx )
+ 
+         Mono.MonoVarKernel _ _ home _ _ ->
+             ( { leafInfo | hasDebug = home == "Debug" }, [], ctx )
+@@ -1702,7 +1703,7 @@
+                     True
+ 
+                 Mono.MonoCall _ (Mono.MonoVarGlobal _ id _) _ _ _ ->
+-                    BitSet.member id ctors
++                    ctorAsk id ctors
+ 
+                 _ ->
+                     False
+@@ -1723,10 +1724,10 @@
+             True
+ 
+         Mono.MonoVarGlobal _ id _ ->
+-            BitSet.member id ctors
++            ctorAsk id ctors
+ 
+         Mono.MonoCall _ (Mono.MonoVarGlobal _ id _) args _ _ ->
+-            BitSet.member id ctors && List.all (isConstData ctors) args
++            ctorAsk id ctors && List.all (isConstData ctors) args
+ 
+         Mono.MonoList _ items _ ->
+             List.all (isConstData ctors) items
+@@ -1865,7 +1866,7 @@
+ callsBytesPackage ctx func =
+     case func of
+         Mono.MonoVarGlobal _ sid _ ->
+-            BitSet.member sid ctx.bytesSpecs
++            Ask.said ("H.bytesSpecs " ++ Ask.spec sid) (if BitSet.member sid ctx.bytesSpecs then "yes" else "no") (BitSet.member sid ctx.bytesSpecs)
+ 
+         _ ->
+             False
+@@ -2092,3 +2093,8 @@
+ 
+         _ ->
+             "x"
++
++
++ctorAsk : Int -> BitSet -> Bool
++ctorAsk id ctors =
++    Ask.said ("H.ctor " ++ Ask.spec id) (if BitSet.member id ctors then "yes" else "no") (BitSet.member id ctors)
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/EraseWrappers.elm wd-readcheck/rebased-src/Compiler/MonoOpt/EraseWrappers.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/EraseWrappers.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/EraseWrappers.elm	2026-12-28 21:45:06.796891553 +0000
+@@ -44,6 +44,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array exposing (Array)
+ import Compiler.Core.Id as Id
+ import Compiler.Elm.ModuleName as ModuleName
+@@ -908,7 +909,7 @@
+                         st =
+                             ( cnt, x )
+                     in
+-                    case ( maybeNode, Dict.get i p.ctorSpecs ) of
++                    case ( maybeNode, Dict.get (Ask.begin "R" i i) p.ctorSpecs ) of
+                         ( Just _, Just ( home, shape, _ ) ) ->
+                             let
+                                 -- From the registry, to agree with the SpecId's entry there: the
+@@ -1298,7 +1299,7 @@
+ rewriteExpr e ctorSpecs cnt expr =
+     case expr of
+         Mono.MonoCall _ (Mono.MonoVarGlobal _ specId _) [ arg ] callType _ ->
+-            if Dict.member specId ctorSpecs then
++            if Ask.said ("R.ctorSpec " ++ Ask.spec specId) (if Dict.member specId ctorSpecs then "yes" else "no") (Dict.member specId ctorSpecs) then
+                 ( Just arg, { cnt | calls = cnt.calls + 1, lastRemoved = Just ( arg, callType ) } )
+ 
+             else
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/GenCallCensus.elm wd-readcheck/rebased-src/Compiler/MonoOpt/GenCallCensus.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/GenCallCensus.elm	2026-12-24 12:09:30.846415660 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/GenCallCensus.elm	2026-12-28 21:45:06.776891613 +0000
+@@ -45,6 +45,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.Core.Name exposing (Name)
+ import Compiler.IR.Mono as Mono
+@@ -102,7 +103,7 @@
+ that contains the call.
+ 
+ -}
+-census : Dict Int MemberArity.MemberArity -> Mono.MonoGraph -> Dict String Int
++census : Ask.DTab MemberArity.MemberArity -> Mono.MonoGraph -> Dict String Int
+ census arities (Mono.MonoGraph mono) =
+     let
+         paramNames acc e =
+@@ -175,7 +176,7 @@
+ `argCount` arguments is counted under for the lambda set on the callee's type,
+ as the module docstring describes.
+ -}
+-lssKeys : Dict Int MemberArity.MemberArity -> String -> Mono.MonoExpr -> Int -> List String
++lssKeys : Ask.DTab MemberArity.MemberArity -> String -> Mono.MonoExpr -> Int -> List String
+ lssKeys arities tag callee argCount =
+     let
+         keyed cls =
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/GlobalOptimize.elm wd-readcheck/rebased-src/Compiler/MonoOpt/GlobalOptimize.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/GlobalOptimize.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/GlobalOptimize.elm	2026-12-28 21:45:06.784891589 +0000
+@@ -55,6 +55,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.Config as Config
+ import Compiler.Core.Name exposing (Name)
+@@ -161,7 +162,7 @@
+     , varBodyStageArities : Dict Name (List Int)
+     , dynamicParams : Set Name
+     , varPolymorphicReturn : Set Name
+-    , memberArities : Dict Int MemberArity.MemberArity
++    , memberArities : Ask.DTab MemberArity.MemberArity
+     }
+ 
+ 
+@@ -174,7 +175,7 @@
+     , varBodyStageArities = Dict.empty
+     , dynamicParams = Set.empty
+     , varPolymorphicReturn = Set.empty
+-    , memberArities = Dict.empty
++    , memberArities = Ask.dtab "none" (\_ _ -> "") Dict.empty
+     }
+ 
+ 
+@@ -243,7 +244,7 @@
+     ( graph6
+     , { genCalls =
+             if stagingCensus then
+-                GenCallCensus.census arities graph5
++                GenCallCensus.census (Ask.dtab "census" (\_ _ -> "") arities) graph5
+ 
+             else
+                 Dict.empty
+@@ -486,7 +487,7 @@
+         toCaf expr =
+             case expr of
+                 Mono.MonoVarGlobal region specId tipe ->
+-                    Dict.get specId cafOf
++                    cafAsk specId (Dict.get specId cafOf)
+                         |> Maybe.map (\cafId -> Mono.MonoVarGlobal region cafId tipe)
+ 
+                 _ ->
+@@ -523,7 +524,7 @@
+                             identity
+ 
+                         else
+-                            Array.map (Maybe.map redirect)
++                            Array.indexedMap (\i -> Maybe.map (\node -> redirect (Ask.begin "W" i node)))
+                        )
+             , registry =
+                 { registry0
+@@ -681,14 +682,14 @@
+             graph
+ 
+         env =
+-            { emptyCallEnv | memberArities = arities }
++            { emptyCallEnv | memberArities = Ask.dtab "G.members" (\_ a -> MemberArity.arityText a) arities }
+ 
+         callees : Callees
+         callees =
+-            Array.map (Maybe.map calleeOf) record.nodes
++            Ask.tab "G.callee" (\_ c -> String.replace " " "_" (calleeText c)) (Array.map (Maybe.map calleeOf) record.nodes)
+ 
+         newNodes =
+-            Array.map (Maybe.map (annotateNodeCalls callees env)) record.nodes
++            Array.indexedMap (\specId -> Maybe.map (\node -> annotateNodeCalls callees env (Ask.begin "A" specId node))) record.nodes
+     in
+     Mono.MonoGraph { record | nodes = newNodes }
+ 
+@@ -1047,8 +1048,8 @@
+ callModelForExpr callees env expr =
+     case expr of
+         Mono.MonoVarGlobal _ specId _ ->
+-            case Array.get specId callees of
+-                Just (Just callee) ->
++            case Ask.get specId callees of
++                Just callee ->
+                     Just callee.model
+ 
+                 _ ->
+@@ -1116,8 +1117,7 @@
+ sourceArityForExpr callees env expr =
+     case expr of
+         Mono.MonoVarGlobal _ specId _ ->
+-            Array.get specId callees
+-                |> Maybe.andThen identity
++            Ask.get specId callees
+                 |> Maybe.andThen .rootArity
+ 
+         Mono.MonoVarKernel _ _ _ _ kernelType ->
+@@ -1268,8 +1268,7 @@
+ closureBodyStageArities callees expr =
+     case expr of
+         Mono.MonoVarGlobal _ specId _ ->
+-            Array.get specId callees
+-                |> Maybe.andThen identity
++            Ask.get specId callees
+                 |> Maybe.andThen .bodyArities
+ 
+         Mono.MonoClosure _ body _ ->
+@@ -1282,7 +1281,7 @@
+ {-| What the annotation of a call reads of the specialization it calls, by SpecId.
+ -}
+ type alias Callees =
+-    Array.Array (Maybe Callee)
++    Ask.Tab Callee
+ 
+ 
+ {-| What a node shows its callers: its call model, its source arity, and the stages
+@@ -1761,3 +1760,9 @@
+             , callbackStamp = Nothing
+             , setArity = setArity
+             }
++
++
++
++cafAsk : Int -> Maybe Int -> Maybe Int
++cafAsk specId found =
++    Ask.said ("G.caf " ++ Ask.spec specId) (Maybe.map Ask.spec found |> Maybe.withDefault "ABSENT") found
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/InlineSimplify.elm wd-readcheck/rebased-src/Compiler/MonoOpt/InlineSimplify.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/InlineSimplify.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/InlineSimplify.elm	2026-12-28 21:45:06.760891661 +0000
+@@ -81,6 +81,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array exposing (Array)
+ import Compiler.Config as Config
+ import Compiler.Core.Annotation as A exposing (Region)
+@@ -1048,15 +1049,19 @@
+                 g.nextLambdaIndex
+ 
+         viewOf : SpecId -> MonoNode -> View
+-        viewOf specId node =
++        viewOf specId0 node =
+             let
++                specId : SpecId
++                specId =
++                    Ask.begin "X" specId0 specId0
++
+                 candidate : Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
+                 candidate =
+-                    Array.get specId ctx.inlineCandidates |> Maybe.andThen identity
++                    Ask.get specId ctx.inlineCandidates
+ 
+                 loopifiable : Bool
+                 loopifiable =
+-                    Kv.get specId ctx.loopifiables /= Nothing
++                    Ask.get specId ctx.loopifiables /= Nothing
+             in
+             { copied = candidate /= Nothing || loopifiable
+             , rest =
+@@ -1075,7 +1080,7 @@
+ 
+                       else
+                         "-"
+-                    , Array.get specId ctx.specArities |> Maybe.andThen identity |> Maybe.map String.fromInt |> Maybe.withDefault "-"
++                    , Ask.get specId ctx.specArities |> Maybe.map String.fromInt |> Maybe.withDefault "-"
+                     , case node of
+                         MonoCtor _ shape _ ->
+                             shape.name ++ " " ++ String.fromInt (List.length shape.fieldTypes)
+@@ -1298,7 +1303,7 @@
+                         Just node ->
+                             let
+                                 ( optimizedNode, newCtx ) =
+-                                    optimizeNode { accCtx | currentSpec = specId } node
++                                    optimizeNode { accCtx | currentSpec = Ask.begin "I" specId specId } node
+                             in
+                             ( Just optimizedNode :: accList, newCtx, specId + 1 )
+                 )
+@@ -1950,14 +1955,14 @@
+ 
+ -}
+ type alias RewriteCtx =
+-    { inlineCandidates : Array (Maybe ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) ))
+-    , specArities : Array (Maybe Int) -- recursive specs included
+-    , loopifiables : Kv Int LoopifyInfo
++    { inlineCandidates : Ask.Tab ( List ( Name, Mono.MonoType ), MonoExpr, ( Bool, Maybe Int ) )
++    , specArities : Ask.Tab Int -- recursive specs included
++    , loopifiables : Ask.Tab LoopifyInfo
+     , loopifyEnabled : Bool
+     , reportOn : Bool -- `report`: fill the metrics that `Metrics` says it fills
+     , kernelFactsDce : Bool
+     , preserveSets : Bool
+-    , registry : Mono.SpecializationRegistry
++    , registry : Ask.Tab ( Mono.Global, Mono.MonoType )
+     , maxInlinesPerFunction : Int
+     , maxIterations : Int
+     , inlineCountThisFunction : Int
+@@ -2260,7 +2265,7 @@
+     { ctx
+         | metrics =
+             if not ctx.reportOn then
+-                counted
++                { counted | copies = Dict.insert ( ctx.currentSpec, specId ) () m.copies }
+ 
+             else
+                 let
+@@ -2283,7 +2288,7 @@
+ -}
+ recordCopy : SpecId -> RewriteCtx -> RewriteCtx
+ recordCopy specId ctx =
+-    if ctx.reportOn then
++    if True then
+         let
+             m =
+                 ctx.metrics
+@@ -2299,8 +2304,7 @@
+ -}
+ calleeKeyFor : SpecId -> RewriteCtx -> String
+ calleeKeyFor specId ctx =
+-    Array.get specId ctx.registry.reverseMapping
+-        |> Maybe.andThen identity
++    Ask.get specId ctx.registry
+         |> Maybe.andThen (\( g, _ ) -> globalToQualifiedName g)
+         |> Maybe.withDefault ("spec:" ++ String.fromInt specId)
+ 
+@@ -2612,7 +2616,7 @@
+         Nothing
+ 
+     else
+-        case Kv.get specId ctx.loopifiables of
++        case Ask.get specId ctx.loopifiables of
+             Nothing ->
+                 Nothing
+ 
+@@ -3165,14 +3169,26 @@
+                 summaries
+                 |> Tuple.first
+     in
+-    { inlineCandidates = candidates
+-    , specArities = specArities
+-    , loopifiables = loopifiables
++    { inlineCandidates =
++        Ask.tab "I.body"
++            (\k ( _, _, ( exact, m ) ) ->
++                Ask.body k
++                    ++ (if exact then
++                            " exact "
++
++                        else
++                            " any "
++                       )
++                    ++ (Maybe.map Ask.member m |> Maybe.withDefault "-")
++            )
++            candidates
++    , specArities = Ask.tab "I.arity" (\_ n -> String.fromInt n) specArities
++    , loopifiables = Ask.tab "I.loop" (\k _ -> Ask.body k) (Array.indexedMap (\k _ -> Kv.get k loopifiables) candidates)
+     , loopifyEnabled = inlineConfig.loopify
+     , reportOn = inlineConfig.report
+     , kernelFactsDce = inlineConfig.kernelFactsDce
+     , preserveSets = inlineConfig.preserveSets
+-    , registry = registry
++    , registry = Ask.tab "I.name" (\k _ -> Ask.spec k) registry.reverseMapping
+     , maxInlinesPerFunction = inlineConfig.maxPerFunction
+     , maxIterations = inlineConfig.postMonoFixpointIterations
+     , inlineCountThisFunction = 0
+@@ -3300,7 +3316,7 @@
+ freshLambdaIdForSpec ctx specId =
+     let
+         home =
+-            case Array.get specId ctx.registry.reverseMapping |> Maybe.andThen identity of
++            case Ask.get specId ctx.registry of
+                 Just ( Mono.Global h _, _ ) ->
+                     h
+ 
+@@ -4822,7 +4838,7 @@
+             Just (List.length info.params)
+ 
+         MonoVarGlobal _ specId _ ->
+-            Array.get specId ctx.specArities |> Maybe.andThen identity
++            Ask.get specId ctx.specArities
+ 
+         MonoVarKernel _ _ _ _ kernelType ->
+             -- A kernel's type is staged (`Int -> (Int -> Int)`), but its
+@@ -5580,7 +5596,7 @@
+         ( Nothing, ctx )
+ 
+     else
+-        case Array.get specId ctx.inlineCandidates |> Maybe.andThen identity of
++        case Ask.get specId ctx.inlineCandidates of
+             Nothing ->
+                 ( Nothing, ctx )
+ 
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/KnownCtorCase.elm wd-readcheck/rebased-src/Compiler/MonoOpt/KnownCtorCase.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/KnownCtorCase.elm	2026-12-28 21:37:31.598259275 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/KnownCtorCase.elm	2026-12-28 21:45:06.732891745 +0000
+@@ -32,6 +32,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.IR.DecisionTree.Test as Test
+ import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+@@ -123,7 +124,7 @@
+                 |> Tuple.first
+ 
+         env0 =
+-            { ctors = ctors, fold = opts.fold }
++            { ctors = Ask.tab "K.ctor" (\_ c -> c.name ++ "/" ++ String.fromInt c.arity) (Array.indexedMap (\k _ -> Dict.get k ctors) g.nodes), fold = opts.fold }
+ 
+         ( nodes1, stats ) =
+             Array.foldl
+@@ -132,7 +133,7 @@
+                         Just node ->
+                             let
+                                 ( node1, st1 ) =
+-                                    rewriteNode env0 node st
++                                    rewriteNode env0 (Ask.begin "K" (Array.length acc) node) st
+                             in
+                             ( Array.push (Just node1) acc, st1 )
+ 
+@@ -169,7 +170,7 @@
+ to fold.
+ -}
+ type alias Env =
+-    { ctors : Dict Int KnownCtor, fold : Bool }
++    { ctors : Ask.Tab KnownCtor, fold : Bool }
+ 
+ 
+ {-| Runs `walk` on the body of a `MonoDefine` or `MonoTailFunc` that can hold a site, and returns
+@@ -246,7 +247,7 @@
+ knownOf env e =
+     case e of
+         MonoCall _ (MonoVarGlobal _ specId _) args _ _ ->
+-            case Dict.get specId env.ctors of
++            case Ask.get specId env.ctors of
+                 Just c ->
+                     if c.arity == List.length args && c.arity > 0 then
+                         Just { ctor = c.name, args = args }
+@@ -258,7 +259,7 @@
+                     Nothing
+ 
+         MonoVarGlobal _ specId _ ->
+-            case Dict.get specId env.ctors of
++            case Ask.get specId env.ctors of
+                 Just c ->
+                     if c.arity == 0 then
+                         Just { ctor = c.name, args = [] }
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/LambdaHome.elm wd-readcheck/rebased-src/Compiler/MonoOpt/LambdaHome.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/LambdaHome.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/LambdaHome.elm	2026-12-28 21:37:31.598259275 +0000
+@@ -434,7 +434,7 @@
+                 Just node ->
+                     AbiCloning.rowsOfNode names holder node
+                         |> List.filter (\row -> row.member == member && not row.adopted)
+-                        |> List.map (\row -> row.instance.print ())
++                        |> List.map (\row -> row.instance.print)
+ 
+                 Nothing ->
+                     []
+diff -ruN xa-rebase/theirs/Compiler/MonoOpt/MemberArity.elm wd-readcheck/rebased-src/Compiler/MonoOpt/MemberArity.elm
+--- xa-rebase/theirs/Compiler/MonoOpt/MemberArity.elm	2026-12-28 09:35:28.257179796 +0000
++++ wd-readcheck/rebased-src/Compiler/MonoOpt/MemberArity.elm	2026-12-28 21:45:06.748891697 +0000
+@@ -1,5 +1,5 @@
+ module Compiler.MonoOpt.MemberArity exposing
+-    ( MemberArity(..), memberArities
++    ( arityText, MemberArity(..), memberArities
+     , SetClass(..), classify, setArity
+     , Facts, factsOfNode
+     )
+@@ -25,6 +25,7 @@
+ 
+ -}
+ 
++import Compiler.MonoOpt.Ask as Ask
+ import Array
+ import Compiler.Core.Id as Id
+ import Compiler.Elm.ModuleName as ModuleName
+@@ -329,7 +330,20 @@
+ arities `memberArities` found. A kernel member counts as taking all the
+ arguments of `calleeType`, over all its stages.
+ -}
+-classify : Dict Int MemberArity -> Mono.MonoType -> SetClass
++arityText : MemberArity -> String
++arityText a =
++    case a of
++        Known xs ->
++            "known:" ++ String.join "," (List.map String.fromInt (Set.toList xs))
++
++        KernelFlat ->
++            "kernel"
++
++        Unknown why ->
++            "unknown:" ++ why
++
++
++classify : Ask.DTab MemberArity -> Mono.MonoType -> SetClass
+ classify arities calleeType =
+     case Mono.headAnno calleeType of
+         Mono.LTop code ->
+@@ -344,7 +358,7 @@
+         Mono.LSet members ->
+             let
+                 memberSet m =
+-                    case Dict.get m arities of
++                    case Ask.dget m arities of
+                         Just (Known xs) ->
+                             Ok xs
+ 
+@@ -392,7 +406,7 @@
+ {-| Returns the arity `classify` gives as `SetAgree`, when it is at least 1, and
+ `Nothing` for any other class.
+ -}
+-setArity : Dict Int MemberArity -> Mono.MonoType -> Maybe Int
++setArity : Ask.DTab MemberArity -> Mono.MonoType -> Maybe Int
+ setArity arities calleeType =
+     case classify arities calleeType of
+         SetAgree n ->
+diff -ruN xa-rebase/theirs/Compiler/Pipeline/StageDump.elm wd-readcheck/rebased-src/Compiler/Pipeline/StageDump.elm
+--- xa-rebase/theirs/Compiler/Pipeline/StageDump.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Compiler/Pipeline/StageDump.elm	2026-12-28 21:56:21.422906219 +0000
+@@ -1,4 +1,4 @@
+-module Compiler.Pipeline.StageDump exposing (isOn, Mentioned, items, unions, types, summaries, results)
++module Compiler.Pipeline.StageDump exposing (nodeRows, isOn, Mentioned, items, unions, types, summaries, results, results2)
+ 
+ {-| Writes what the passes after monomorphization read of the program besides the node
+ they rewrite, so that a script can check a rule about it.
+@@ -125,6 +125,9 @@
+                 ( numbers, types1 ) =
+                     List.foldl numberOf ( [], acc0.types ) customs
+ 
++                ( ownNumbers, types2 ) =
++                    List.foldl numberOf ( [], types1 ) (Mono.layoutMapFoldl (\t _ acc -> t :: acc) [] (Tuple.second (Traverse.mapNodeTypesMaybe (\t acc -> ( Nothing, ownCustoms t acc )) Mono.layoutMapEmpty node)))
++
+                 ( inTypes, flows ) =
+                     Tuple.second (Traverse.mapNodeTypesMaybe visit ( Set.empty, acc0.flows ) node)
+ 
+@@ -132,7 +135,7 @@
+                 members =
+                     List.foldl (\c acc -> Set.insert ( c.member, -1 ) acc) inTypes part.closures
+             in
+-            { types = types1
++            { types = types2
+             , flows = flows
+             , members = Set.foldl (\( m, _ ) acc -> Set.insert m acc) acc0.members members
+             , rows =
+@@ -142,6 +145,7 @@
+                     , ints (Set.toList (Set.fromList part.refs))
+                     , ints (List.sort numbers)
+                     , String.join "," (List.map (\( m, arrow ) -> String.fromInt m ++ ":" ++ String.fromInt arrow) (Set.toList members))
++                    , ints (List.sort ownNumbers)
+                     ]
+                     :: row [ "sym", String.fromInt specId, StableNames.symbolOf g.registry specId ]
+                     :: acc0.rows
+@@ -231,7 +235,7 @@
+                 added =
+                     addedBy specId node
+             in
+-            ( row [ "adds", String.fromInt specId, digest (List.map (\( kind, k ) -> kind ++ k) (Set.toList added)) ] :: rows
++            ( row [ "adds", String.fromInt specId, digest (List.map (\( kind, k ) -> kind ++ k) (Set.toList added)), String.join "," (List.map (\( kind, k ) -> String.left 2 kind ++ String.left 16 k) (Set.toList added)) ] :: rows
+             , Set.foldl (\k -> Dict.update k (\n -> Just (1 + Maybe.withDefault 0 n))) counts added
+             )
+ 
+@@ -277,6 +281,19 @@
+     }
+ 
+ 
++ownCustoms : Mono.MonoType -> Mono.LayoutMap () -> Mono.LayoutMap ()
++ownCustoms t acc =
++    case t of
++        Mono.MCustom _ _ _ ->
++            Mono.layoutMapInsert t () acc
++
++        Mono.MFunction _ args result ->
++            List.foldl (\c a -> ownCustoms (Hash.value c) a) acc (result :: args)
++
++        _ ->
++            acc
++
++
+ {-| Conses the number of a type, a new one if it has none.
+ -}
+ numberOf : Mono.MonoType -> ( List Int, Numbers ) -> ( List Int, Numbers )
+@@ -426,13 +443,19 @@
+                 ( decided, memo1 ) =
+                     Slices.nestedDigest ctx (erase t) memo
+ 
++                ( repr, memo2 ) =
++                    Slices.reprDigest ctx (erase t) memo1
++
++                ( own, memo3 ) =
++                    Slices.typeDigest ctx (erase t) memo2
++
+                 shapes : List String
+                 shapes =
+                     Mono.layoutMapGet t before.ctorShapes |> Maybe.map (List.map shape) |> Maybe.withDefault [ "none" ]
+             in
+             ( n + 1
+-            , row [ "type", String.fromInt n, digest [ Mono.toComparableLayoutType t ], digest (decided :: shapes) ] :: rows
+-            , memo1
++            , row [ "type", String.fromInt n, digest [ Mono.toComparableLayoutType t ], digest (decided :: shapes), digest [ Mono.toComparableLayoutType (erase t), repr ], digest (own :: shapes) ] :: rows
++            , memo3
+             )
+     in
+     case List.foldl step ( 0, [], Slices.emptyMemo ) mentioned.customs of
+@@ -508,7 +531,17 @@
+ 
+ -}
+ results : Mono.MonoGraph -> List String
+-results ((Mono.MonoGraph g) as graph) =
++results =
++    resultsWith Slices.nestedDigest
++
++
++results2 : Mono.MonoGraph -> List String
++results2 =
++    resultsWith Slices.preciseDigest
++
++
++resultsWith : (Ctx.Context -> Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )) -> Mono.MonoGraph -> List String
++resultsWith digestOf ((Mono.MonoGraph g) as graph) =
+     let
+         ctx : Ctx.Context
+         ctx =
+@@ -520,16 +553,12 @@
+ 
+         typesText : List Mono.MonoType -> Slices.Memo -> ( String, Slices.Memo )
+         typesText ts memo =
+-            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (Slices.nestedDigest ctx t m)) ( [], memo ) ts
++            List.foldl (\t ( acc, m ) -> Tuple.mapFirst (\d -> d :: acc) (digestOf ctx t m)) ( [], memo ) ts
+                 |> Tuple.mapFirst (String.join " ")
+ 
+         closureText : String -> Int -> AbiCloning.Row -> Slices.Memo -> ( String, Slices.Memo )
+         closureText symbol ordinal r memo0 =
+             let
+-                print : AbiCloning.Fingerprint
+-                print =
+-                    r.instance.print ()
+-
+                 ( captures, memo1 ) =
+                     typesText r.instance.captureTypes memo0
+ 
+@@ -537,7 +566,7 @@
+                     typesText (r.instance.returnType :: r.instance.paramTypes) memo1
+ 
+                 ( printed, memo3 ) =
+-                    typesText (List.map Hash.value print.types) memo2
++                    typesText (List.map Hash.value r.instance.print.types) memo2
+             in
+             ( digest
+                 [ symbol
+@@ -549,7 +578,7 @@
+                     "own"
+                 , captures
+                 , params
+-                , print.text
++                , r.instance.print.text
+                 , printed
+                 ]
+             , memo3
+@@ -606,7 +635,15 @@
+                         ( acc.closures, memo1 )
+                         (List.indexedMap Tuple.pair (AbiCloning.rowsOfNode names specId node))
+             in
+-            { rows = row [ "callee", String.fromInt specId, own ] :: acc.rows
++            { rows =
++                row
++                    [ "feeds"
++                    , String.fromInt specId
++                    , String.join "," (List.map (\r -> String.fromInt r.member) (AbiCloning.rowsOfNode names specId node))
++                    , String.join "," (List.map (\( m, n ) -> String.fromInt m ++ ":" ++ String.fromInt n) facts.closures)
++                    ]
++                    :: row [ "callee", String.fromInt specId, own ]
++                    :: acc.rows
+             , closures = closures
+             , arities = List.foldl (\( m, n ) -> add m (String.fromInt n)) acc.arities facts.closures
+             , origins =
+@@ -712,6 +749,7 @@
+                            ]
+                     )
+                 , originName ( name, held )
++                , Dict.get m g.lssMemberHashes |> Maybe.map String.fromInt |> Maybe.withDefault "-"
+                 ]
+ 
+         refsRows : List String
+@@ -774,3 +812,125 @@
+ kernelText : ( String, String, String ) -> String
+ kernelText ( prefix, home, name ) =
+     prefix ++ "." ++ home ++ "." ++ name
++
++
++{-| `node <stage> <spec> <symbol> <module> <hash without layouts> <hash with layouts> <size> <refs>` -}
++nodeRows : String -> Mono.MonoGraph -> List String
++nodeRows stage ((Mono.MonoGraph g) as graph) =
++    let
++        ctx : Ctx.Context
++        ctx =
++            contextOf graph
++
++        bare : Ctx.Context
++        bare =
++            Ctx.initContext g.registry Array.empty Mono.layoutMapEmpty
++                |> Ctx.withLambdaSymbols (StableNames.lambdaSymbols g.registry g.nodes).symbols
++
++        homeOf : Int -> String
++        homeOf specId =
++            case Array.get specId g.registry.reverseMapping |> Maybe.andThen identity of
++                Just ( Mono.Global (ModuleName.Canonical ( a, p ) m) _, _ ) ->
++                    a ++ "/" ++ p ++ ":" ++ m
++
++                _ ->
++                    "-"
++
++        step : Int -> Mono.MonoNode -> ( List String, ( ( Slices.Memo, Slices.Memo ), Kv (Hash.Hashed Mono.MonoType) String ) ) -> ( List String, ( ( Slices.Memo, Slices.Memo ), Kv (Hash.Hashed Mono.MonoType) String ) )
++        step specId node ( rows, ( ( m0, m1 ), memoS ) ) =
++            let
++                ( ( h0, size, refs ), m0b ) =
++                    Slices.nodeInfo bare node m0
++
++                ( h1, m1b ) =
++                    Slices.nodeDigest ctx node m1
++            in
++            let
++                ( sets, memoS2 ) =
++                    setsOf g.lssMemberHashes node memoS
++            in
++            ( row [ "node", stage, String.fromInt specId, StableNames.symbolOf g.registry specId, homeOf specId, h0, h1, String.fromInt size, ints refs, sets ] :: rows
++            , ( ( m0b, m1b ), memoS2 )
++            )
++    in
++    perSpec step ( [], ( ( Slices.emptyMemo, Slices.emptyMemo ), Kv.empty ) ) g.nodes
++        |> Tuple.first
++        |> List.reverse
++        |> (\rows ->
++                if stage == "final" then
++                    Dict.foldl (\uid sym acc -> row [ "lambda", String.fromInt uid, sym ] :: acc) rows (StableNames.lambdaSymbols g.registry g.nodes).symbols
++
++                else
++                    rows
++           )
++
++
++
++{-| A digest of the lambda sets in the types of a node, and of the members of its closures, by stable hash. -}
++setsOf : Dict Int Int -> Mono.MonoNode -> Kv (Hash.Hashed Mono.MonoType) String -> ( String, Kv (Hash.Hashed Mono.MonoType) String )
++setsOf hashes node memo0 =
++    let
++        name : Int -> String
++        name m =
++            Dict.get m hashes |> Maybe.map String.fromInt |> Maybe.withDefault "?"
++
++        annoText : Mono.LambdaSetAnno -> String
++        annoText anno =
++            case anno of
++                Mono.LTop n ->
++                    "T" ++ String.fromInt n
++
++                Mono.LVar _ ->
++                    "V"
++
++                Mono.LSet ms ->
++                    "S" ++ String.join "," (List.sort (List.map name ms))
++
++                Mono.LPartial ms ->
++                    "P" ++ String.join "," (List.sort (List.map name ms))
++
++        ofType : Mono.MonoType -> ( List String, Kv (Hash.Hashed Mono.MonoType) String ) -> ( List String, Kv (Hash.Hashed Mono.MonoType) String )
++        ofType t ( acc, memo ) =
++            case t of
++                Mono.MFunction _ _ _ ->
++                    named t acc memo
++
++                Mono.MCustom _ _ (_ :: _) ->
++                    named t acc memo
++
++                Mono.MList _ ->
++                    named t acc memo
++
++                Mono.MRecord _ ->
++                    named t acc memo
++
++                Mono.MTuple _ ->
++                    named t acc memo
++
++                _ ->
++                    ( acc, memo )
++
++        named t acc memo =
++            let
++                key =
++                    Mono.hashChild t
++            in
++            case Kv.get key memo of
++                Just text ->
++                    ( text :: acc, memo )
++
++                Nothing ->
++                    let
++                        text =
++                            String.join ";" (List.map annoText (Mono.arrowAnnosInOrder t))
++                    in
++                    ( text :: acc, Kv.insert key text memo )
++
++        ( texts, memo1 ) =
++            Tuple.second (Traverse.mapNodeTypesMaybe (\t st -> ( Nothing, ofType t st )) ( [], memo0 ) node)
++
++        members : List String
++        members =
++            List.map (\c -> name c.member) (Contribution.ofNode node).closures
++    in
++    ( digest (members ++ "|" :: texts), memo1 )
+diff -ruN xa-rebase/theirs/Terminal/Main.elm wd-readcheck/rebased-src/Terminal/Main.elm
+--- xa-rebase/theirs/Terminal/Main.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Terminal/Main.elm	2026-12-28 10:47:13.868831786 +0000
+@@ -356,7 +356,7 @@
+                     )
+                 |> Terminal.more
+                     (Terminal.onOff "no-cache"
+-                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one. For native, MLIR and jar output this is --incremental=off, and it wins over --incremental=on."
++                        "Do not write per-module caches (.eci/.eco/.ecot) or the local build state (d.dat); the next build sees nothing compiled by this one."
+                     )
+                 |> Make.addSettingFlags
+     in
+diff -ruN xa-rebase/theirs/Terminal/Make.elm wd-readcheck/rebased-src/Terminal/Make.elm
+--- xa-rebase/theirs/Terminal/Make.elm	2026-12-28 21:50:53.735865788 +0000
++++ wd-readcheck/rebased-src/Terminal/Make.elm	2026-12-28 10:47:13.872831771 +0000
+@@ -8,7 +8,7 @@
+     , addSettingFlags, settingsChomper, shortFlags
+     , kernelPackage, parseKernelPackage
+     , localPackage, parseLocalPackage
+-    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
++    , DesiredMode(..), SettingsMode(..), getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+     )
+ 
+ {-| The `eco make` command: it compiles a project's Elm code and writes the
+@@ -52,8 +52,7 @@
+ side by side. Nothing keeps two builds out of the same directory: no lock is
+ taken. Builds in dev mode (`SettingsMode`) keep their caches in a folder `dev`
+ inside the build dir, or inside the project's own cache folder when no build dir
+-is given. A build with the setting `incremental` off, as with `--optimize` it is by
+-default, writes no such caches (`incrementalByDefault`).
++is given.
+ 
+ Most of the file is the chain of steps from the flags to a finished build, and
+ the parsers for the flags' values.
+@@ -98,7 +97,7 @@
+ 
+ # Build Modes
+ 
+-@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, startSettings, incrementalByDefault, modeBuildDir, runLevel
++@docs DesiredMode, SettingsMode, getMode, optimizeAndDebugConflict, settingsMode, modeDefaults, modeBuildDir, runLevel
+ 
+ -}
+ 
+@@ -338,8 +337,7 @@
+ 
+ 
+ {-| Everything about the build that the output step needs once the files are built.
+-`paths` are the files as typed. `noCache` says that the build keeps nothing for a
+-later one, by `--no-cache` or with `incremental` off (`loadDetailsAndBuild`). Under `eco run`
++`paths` are the files as typed, and `noCache` is `--no-cache`. Under `eco run`
+ the first path is the name the program is started under, its `argv[0]`.
+ -}
+ type alias BuildContext =
+@@ -432,35 +430,25 @@
+         )
+ 
+ 
+-{-| Loads the eco config, starting from `startSettings` and, for jar output,
+-forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the project
+-details, then builds.
+-
+-The build writes no caches with `noCache`, and on the typed path
+-(`shouldUseTypedOpt`) also with `incremental` off. JavaScript and HTML output
+-ignore `incremental`.
+-
++{-| Loads the eco config, starting from the defaults of `mode` and, for jar
++output, forced to the JVM profile (`EcoConfigLoader.loadForJar`), and the
++project details, then builds.
+ -}
+ loadDetailsAndBuild : FilePath -> List String -> Reporting.Style -> FEStats.Handle -> Bool -> Bool -> Maybe Output -> Maybe FilePath -> Maybe FilePath -> Bool -> Maybe String -> Maybe Pkg.Name -> List ( Pkg.Name, FilePath ) -> Bool -> EcoConfigLoader.Source -> Registry.RegistryPolicy -> BW.Scope -> DesiredMode -> SettingsMode -> Task Exit.Make (Maybe RunLaunch)
+ loadDetailsAndBuild root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes showPackageErrors maybeBuildDir maybeKernelPackage localPackages textMlir configSource registryPolicy scope desiredMode mode =
+     (case maybeOutput of
+         Just (Jar _) ->
+-            EcoConfigLoader.loadForJar (startSettings maybeOutput desiredMode mode) configSource root
++            EcoConfigLoader.loadForJar (modeDefaults mode) configSource root
+ 
+         _ ->
+-            EcoConfigLoader.load (startSettings maybeOutput desiredMode mode) configSource root
++            EcoConfigLoader.load (modeDefaults mode) configSource root
+     )
+         |> Task.andThen
+             (\ecoConfig ->
+-                let
+-                    oneShot : Bool
+-                    oneShot =
+-                        noCache || (shouldUseTypedOpt maybeOutput && not ecoConfig.incremental)
+-                in
+                 FEStats.withPhase stats
+                     FEStats.PhaseDeps
+                     (Task.eio Exit.MakeBadDetails (Details.load style scope root maybeBuildDir (Just (Config.hash ecoConfig)) maybeKernelPackage (shouldUseTypedOpt maybeOutput) showPackageErrors localPackages registryPolicy))
+-                    |> Task.andThen (buildWithDetails root paths style stats oneShot withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
++                    |> Task.andThen (buildWithDetails root paths style stats noCache withSourceMaps maybeOutput maybeDocs maybeExposedTypes maybeBuildDir maybeKernelPackage localPackages textMlir ecoConfig desiredMode)
+             )
+ 
+ 
+@@ -485,14 +473,19 @@
+                 |> Task.andThen (handleArtifacts ctx)
+ 
+ 
+-{-| Returns the configuration with `incremental` turned off when `noCache` is set, and
+-unchanged otherwise. That turns off the MLIR fragment cache and the monomorphizer's
+-state file. The setting has no part in `Config.hash`.
++{-| Returns the configuration with the MLIR fragment cache and the monomorphizer's
++state file turned off when `noCache` is set, and unchanged otherwise. Neither
++setting has a part in `Config.hash`.
+ -}
+ withoutCaches : Bool -> Config.EcoConfig -> Config.EcoConfig
+ withoutCaches noCache ecoConfig =
++    let
++        names : Config.NamesConfig
++        names =
++            ecoConfig.names
++    in
+     if noCache then
+-        { ecoConfig | incremental = False }
++        { ecoConfig | names = { names | unitCache = Config.CacheOff, specState = Config.CacheOff } }
+ 
+     else
+         ecoConfig
+@@ -1127,37 +1120,6 @@
+             Config.default
+ 
+ 
+-{-| Returns the settings a build starts from: its mode's defaults (`modeDefaults`) with
+-`incremental` as `incrementalByDefault` has it.
+--}
+-startSettings : Maybe Output -> DesiredMode -> SettingsMode -> Config.EcoConfig
+-startSettings maybeOutput desiredMode mode =
+-    let
+-        defaults : Config.EcoConfig
+-        defaults =
+-            modeDefaults mode
+-    in
+-    { defaults | incremental = incrementalByDefault maybeOutput desiredMode }
+-
+-
+-{-| Tells whether a build keeps caches for a later one unless told otherwise. It does
+-without `--optimize`, and always under `eco run`, since a program is run again and
+-again. It goes by the flag and not by the `SettingsMode`, because a jar has optimized
+-settings with or without `--optimize`.
+--}
+-incrementalByDefault : Maybe Output -> DesiredMode -> Bool
+-incrementalByDefault maybeOutput desiredMode =
+-    case ( maybeOutput, desiredMode ) of
+-        ( Just (Run _), _ ) ->
+-            True
+-
+-        ( _, Prod _ ) ->
+-            False
+-
+-        _ ->
+-            True
+-
+-
+ {-| Returns the build dir a mode keeps its build state in, given the build's own.
+ Optimized mode uses that one, or none. Dev mode uses a `dev` folder inside it:
+ `eco-stuff/<version>/dev`, or `eco-stuff/<version>/<builddir>/dev`.
+diff -ruN xa-rebase/theirs/Terminal/Run.elm wd-readcheck/rebased-src/Terminal/Run.elm
+--- xa-rebase/theirs/Terminal/Run.elm	2026-12-28 21:50:53.739865775 +0000
++++ wd-readcheck/rebased-src/Terminal/Run.elm	2026-12-28 10:47:13.872831771 +0000
+@@ -16,7 +16,7 @@
+ another executable, eco-run.
+ 
+ The flags are some of `eco make`'s, and their values are read as `eco make` reads
+-them. Here `--no-cache`, like `--incremental=off`, also keeps eco-run from using its cache of compiled code,
++them. Here `--no-cache` also keeps eco-run from using its cache of compiled code,
+ and `--split-codegen` and `--parallel-opt` do not change how the program is run. A
+ flag of `eco make` that is not among them, such as `--output`, is reported as unknown.
+ 
+@@ -47,7 +47,7 @@
+         |> Terminal.more (Terminal.flag "local-package" Make.localPackage "Resolve a package dependency from a local filesystem path (e.g. eco/kernel=../eco-kernel). May be given more than once.")
+         |> Terminal.more (Terminal.flag "config" Make.configFlag "Path to an eco-config.json with tunable compiler settings (default: eco-config.json beside elm.json).")
+         |> Terminal.more (Terminal.onOff "stats" "Print front-end timing stats to stderr before the program starts.")
+-        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run. The same as --incremental=off, and it wins over --incremental=on.")
++        |> Terminal.more (Terminal.onOff "no-cache" "Write no per-module caches (.eci/.eco/.ecot) or build state (d.dat), and keep no compiled-program cache for eco-run.")
+         |> Make.addSettingFlags
+ 
+ 

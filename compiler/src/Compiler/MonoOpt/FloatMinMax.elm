@@ -1,4 +1,4 @@
-module Compiler.MonoOpt.FloatMinMax exposing (rewrite)
+module Compiler.MonoOpt.FloatMinMax exposing (rewriteNode)
 
 {-| Gives elm/core's `Basics.max`, `Basics.min` and `Basics.clamp` at `Float` IEEE 754-2019
 semantics on every path (CGEN\_086, design\_docs/float-semantics.md).
@@ -17,40 +17,23 @@ rewritten specialization. A program's own function of the same name is never rew
 functions are recognised by the registry's key, home package included. `Int` and other
 specializations keep elm/core's bodies.
 
-@docs rewrite
+@docs rewriteNode
 
 -}
 
-import Array
 import Compiler.Core.Annotation as A
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Registry as Registry
 
 
-{-| Returns the graph with the body of every `Float` specialization of elm/core's `Basics.max`,
-`Basics.min` and `Basics.clamp` replaced, as the module comment describes. Every other node is
-unchanged.
+{-| Returns `node` with its body replaced, as the module comment describes, when `key`, its entry in the registry,
+is a specialization of one of the three functions, and `node` unchanged otherwise.
 -}
-rewrite : Mono.MonoGraph -> Mono.MonoGraph
-rewrite (Mono.MonoGraph graph) =
-    Mono.MonoGraph
-        { graph
-            | nodes =
-                Array.indexedMap
-                    (\specId maybeNode -> Maybe.map (rewriteNode graph.registry specId) maybeNode)
-                    graph.nodes
-        }
-
-
-{-| Returns `node` rewritten when `specId` is a specialization of one of the three functions,
-and `node` unchanged otherwise.
--}
-rewriteNode : Mono.SpecializationRegistry -> Mono.SpecId -> Mono.MonoNode -> Mono.MonoNode
-rewriteNode registry specId node =
-    case Registry.lookupSpecKey specId registry of
+rewriteNode : Maybe ( Mono.Global, Mono.MonoType ) -> Mono.MonoNode -> Mono.MonoNode
+rewriteNode key node =
+    case key of
         Just ( Mono.Global (ModuleName.Canonical pkg "Basics") name, _ ) ->
             if pkg == Pkg.core && (name == "max" || name == "min" || name == "clamp") then
                 rewriteFloatNode name node

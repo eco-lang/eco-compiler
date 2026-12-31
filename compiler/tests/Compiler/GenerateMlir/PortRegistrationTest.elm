@@ -61,6 +61,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BackendModule as Backend
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Data.BitSet as BitSet
 import Dict
@@ -284,7 +285,7 @@ withTypeDescs on =
         d =
             Config.default
     in
-    { d | names = { stable = True, typeDescs = on, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff, cacheLimits = Config.defaultCacheLimits } }
+    { d | names = { stable = True, typeDescs = on, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = Config.CacheOff, specState = Config.CacheOff, facts = Config.FactsOff, factsMost = 50, cacheLimits = Config.defaultCacheLimits } }
 
 
 {-| Returns the MLIR module for a graph holding only an extern `Main.main`, with
@@ -331,6 +332,7 @@ generateWith ecoConfig ports maybeFlags =
             , listCallbacks = Dict.empty
             , memberHomes = Dict.empty
             , lambdaFacts = Mono.noLambdaFacts
+            , loaded = Loaded.everything
             , repr = Mono.emptyReprInfo
             }
         )

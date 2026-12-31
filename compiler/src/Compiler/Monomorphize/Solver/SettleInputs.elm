@@ -1,5 +1,6 @@
 module Compiler.Monomorphize.Solver.SettleInputs exposing
-    ( Homes, Home, VarCell, ofParts, mergeCells
+    ( hasSetVariable, addSetMembers
+    , Homes, Home, VarCell, ofParts, mergeCells
     , isCtorRow
     )
 
@@ -17,6 +18,11 @@ A _position path_ names an arrow inside a type by the steps that lead to it:
 custom type. Numbers start at 0. A _cell_ is what several types hold at one
 position path. A _constructor row_ is the registry entry, at one type, of a
 constructor that `isCtorRow` accepts.
+
+
+# Rows
+
+@docs hasSetVariable, addSetMembers
 
 
 # Closures
@@ -39,6 +45,84 @@ import Dict exposing (Dict)
 import Hash
 
 
+{-| Tells whether an arrow in the type has a set variable (`Mono.LVar`). The settle
+passes that fill sets in write nothing else, so they leave a type without one as it is.
+-}
+hasSetVariable : Mono.MonoType -> Bool
+hasSetVariable t =
+    case t of
+        Mono.MFunction anno args result ->
+            case anno of
+                Mono.LVar _ ->
+                    True
+
+                _ ->
+                    hasSetVariable (Hash.value result) || anySetVariable args
+
+        Mono.MList inner ->
+            hasSetVariable (Hash.value inner)
+
+        Mono.MTuple elems ->
+            anySetVariable (Mono.tupleToList elems)
+
+        Mono.MRecord fields ->
+            Dict.foldl (\_ ft found -> found || hasSetVariable (Hash.value ft)) False fields
+
+        Mono.MCustom _ _ args ->
+            anySetVariable args
+
+        _ ->
+            False
+
+
+anySetVariable : List (Hash.Hashed Mono.MonoType) -> Bool
+anySetVariable types =
+    case types of
+        t :: rest ->
+            hasSetVariable (Hash.value t) || anySetVariable rest
+
+        [] ->
+            False
+
+
+{-| Returns `acc` with the members of every complete set in the type.
+-}
+addSetMembers : Mono.MonoType -> Dict Int () -> Dict Int ()
+addSetMembers t acc =
+    let
+        all : List (Hash.Hashed Mono.MonoType) -> Dict Int () -> Dict Int ()
+        all types acc1 =
+            List.foldl (\inner -> addSetMembers (Hash.value inner)) acc1 types
+    in
+    case t of
+        Mono.MFunction anno args result ->
+            addSetMembers (Hash.value result)
+                (all args
+                    (case anno of
+                        Mono.LSet ms ->
+                            List.foldl (\m -> Dict.insert m ()) acc ms
+
+                        _ ->
+                            acc
+                    )
+                )
+
+        Mono.MList inner ->
+            addSetMembers (Hash.value inner) acc
+
+        Mono.MTuple elems ->
+            all (Mono.tupleToList elems) acc
+
+        Mono.MRecord fields ->
+            Dict.foldl (\_ ft -> addSetMembers (Hash.value ft)) acc fields
+
+        Mono.MCustom _ _ args ->
+            all args acc
+
+        _ ->
+            acc
+
+
 {-| What is known of the closures with each lambda-set member, by member id.
 -}
 type alias Homes =
@@ -54,22 +138,31 @@ type alias Home =
     { arity : Maybe Int, cells : Dict String VarCell }
 
 
-{-| Returns, by member id, every closure of the parts: its parameter count and
-the cells of its body's type, keyed by position path relative to the closure's
-own arrow, so that `/r` is the body's type.
+{-| Returns, by member id, every closure of the parts whose member is `wanted`: its
+parameter count and the cells of its body's type, keyed by position path relative to
+the closure's own arrow, so that `/r` is the body's type.
 
 Closures with the same member have their cells merged. Where they disagree on
 the parameter count the count is `Nothing`, since a path would then name
 different parts of their types.
 
 -}
-ofParts : Array (Maybe Contribution.Part) -> Homes
-ofParts parts =
+ofParts : (Int -> Bool) -> Array (Maybe Contribution.Part) -> Homes
+ofParts wanted parts =
+    let
+        add : Contribution.Closure -> Homes -> Homes
+        add closure acc =
+            if wanted closure.member then
+                addClosure closure acc
+
+            else
+                acc
+    in
     Array.foldl
         (\entry acc ->
             case entry of
                 Just part ->
-                    List.foldl addClosure acc part.closures
+                    List.foldl add acc part.closures
 
                 Nothing ->
                     acc
@@ -211,7 +304,6 @@ walkCells path t acc =
 
         _ ->
             acc
-
 
 
 {-| Tells whether the rows of a global are constructor rows. Only a constructor with

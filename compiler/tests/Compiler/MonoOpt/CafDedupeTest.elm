@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.CafDedupeTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.CafDedupe`, the pass that merges top-level
+{-| Tests for `Compiler.MonoOpt.CafDedupeRun`, the pass that merges top-level
 `MonoDefine` definitions whose types are equal and whose bodies are equal apart
 from source regions. Without them, a change to the pass could merge two
 definitions that differ, leave a reference pointing at a definition it has
@@ -57,7 +57,8 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
-import Compiler.MonoOpt.CafDedupe as CafDedupe
+import Compiler.IR.Mono.Loaded as Loaded
+import Compiler.MonoOpt.CafDedupeRun as CafDedupeRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -80,7 +81,7 @@ suite =
                         g0.registry
 
                     ( Mono.MonoGraph g1, _ ) =
-                        CafDedupe.run (Mono.MonoGraph { g0 | registry = { reg | symbols = Array.fromList [ "M_z_$_9", "M_c_$_1", "M_a_$_5", "M_k_$_2" ] } })
+                        CafDedupeRun.run (Mono.MonoGraph { g0 | registry = { reg | symbols = Array.fromList [ "M_z_$_9", "M_c_$_1", "M_a_$_5", "M_k_$_2" ] } })
                 in
                 Expect.equal ( True, True )
                     ( Array.get 0 g1.nodes == Just Nothing
@@ -95,7 +96,7 @@ suite =
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafDedupe.run testGraph
+                        CafDedupeRun.run testGraph
                 in
                 Expect.all
                     [ \_ -> Expect.equal 1 stats.groups
@@ -135,31 +136,31 @@ suite =
             \_ ->
                 let
                     ( _, stats ) =
-                        CafDedupe.run distinctGraph
+                        CafDedupeRun.run distinctGraph
                 in
                 Expect.equal ( 0, 0 ) ( stats.groups, stats.removed )
         , Test.test "different types do not merge even with equal bodies" <|
             \_ ->
                 let
                     ( _, stats ) =
-                        CafDedupe.run typeSplitGraph
+                        CafDedupeRun.run typeSplitGraph
                 in
                 Expect.equal ( 0, 0 ) ( stats.groups, stats.removed )
         , Test.test "idempotent: re-running the deduped graph removes nothing" <|
             \_ ->
                 let
                     ( g1, _ ) =
-                        CafDedupe.run testGraph
+                        CafDedupeRun.run testGraph
 
                     ( _, stats2 ) =
-                        CafDedupe.run g1
+                        CafDedupeRun.run g1
                 in
                 Expect.equal 0 stats2.removed
         , Test.test "cascade: aliases of merged specs merge on a later round" <|
             \_ ->
                 let
                     ( Mono.MonoGraph g1, stats ) =
-                        CafDedupe.run cascadeGraph
+                        CafDedupeRun.run cascadeGraph
                 in
                 Expect.all
                     [ -- Round 1 merges spec 1 into spec 0, after which
@@ -304,6 +305,7 @@ mkGraph nodes ports =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 

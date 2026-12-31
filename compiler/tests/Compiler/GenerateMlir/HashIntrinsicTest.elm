@@ -26,6 +26,7 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BackendModule as Backend
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.Core.Annotation as A
 import Data.BitSet as BitSet
@@ -128,6 +129,7 @@ generate cfg literal argType =
                 , listCallbacks = Dict.empty
                 , memberHomes = Dict.empty
                 , lambdaFacts = Mono.noLambdaFacts
+                , loaded = Loaded.everything
                 , repr = Mono.emptyReprInfo
                 }
     in

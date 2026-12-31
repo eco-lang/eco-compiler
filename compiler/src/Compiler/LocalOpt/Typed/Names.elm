@@ -6,6 +6,7 @@ module Compiler.LocalOpt.Typed.Names exposing
     , registerField, registerFieldDict, registerFieldList
     , pure, map, andThen, traverse, traverseMaybe
     , withVarTypes, lookupLocalType
+    , registerLocal, usesAny, beforeUses
     )
 
 {-| The state that typed local optimization carries while it rewrites code,
@@ -15,9 +16,11 @@ Optimizing an expression produces more than the new expression. It also has to
 collect _dependencies_, the globals and kernel modules registered as used, and to
 invent names for the temporaries it introduces. On the typed path it also needs
 the types of the local variables in scope, because an optimized expression
-carries its type and a local reference is typed by its binding.
+carries its type and a local reference is typed by its binding. And it notes
+which local names are used, so that a local function that nothing uses can be
+left out.
 
-`Tracker` is a state monad holding all three. `run` starts it with a counter of
+`Tracker` is a state monad holding all four. `run` starts it with a counter of
 0 and everything empty, and returns the dependencies and the result.
 
 Unlike `Compiler.LocalOpt.Erased.Names`, it keeps no record field use counts, so
@@ -62,6 +65,11 @@ a reference, return the optimized expression that stands for it.
 
 @docs withVarTypes, lookupLocalType
 
+
+# Uses of Local Names
+
+@docs registerLocal, usesAny, beforeUses
+
 -}
 
 import Compiler.Core.Annotation as A
@@ -74,6 +82,7 @@ import Compiler.IR.Typed.TypeVars as Vars
 import Control.Loop exposing (Step(..))
 import Data.Set as EverySet exposing (EverySet)
 import Dict exposing (Dict)
+import Set exposing (Set)
 import System.Crash exposing (crash)
 
 
@@ -82,8 +91,8 @@ import System.Crash exposing (crash)
 
 
 {-| A computation producing an `a` that reads and updates the optimizer's
-state: the counter for fresh names, the set of global dependencies, and the
-local type environment.
+state: the counter for fresh names, the set of global dependencies, the
+local type environment, and the local names used so far.
 
 Values are built with `pure`, `generate`, the `register*` functions and
 `lookupLocalType`, combined with `map`, `andThen`, `traverse`,
@@ -95,6 +104,7 @@ type Tracker a
         (Int
          -> EverySet String TOpt.Global
          -> Dict Name (Can.Type Name)
+         -> Set Name
          -> TResult a
         )
 
@@ -105,21 +115,22 @@ type TResult a
     = TResult TResultProps a
 
 
-{-| The three pieces of state a `Tracker` threads. `uid` is the index the next
-fresh name will use.
+{-| The four pieces of state a `Tracker` threads. `uid` is the index the next
+fresh name will use, and `used` has the local names used (`registerLocal`).
 -}
 type alias TResultProps =
     { uid : Int
     , deps : EverySet String TOpt.Global
     , locals : Dict Name (Can.Type Name)
+    , used : Set Name
     }
 
 
-{-| Builds a `TResult` from the three pieces of state and the value.
+{-| Builds a `TResult` from the four pieces of state and the value.
 -}
-tResult : Int -> EverySet String TOpt.Global -> Dict Name (Can.Type Name) -> a -> TResult a
-tResult uid deps locals value =
-    TResult { uid = uid, deps = deps, locals = locals } value
+tResult : Int -> EverySet String TOpt.Global -> Dict Name (Can.Type Name) -> Set Name -> a -> TResult a
+tResult uid deps locals used value =
+    TResult { uid = uid, deps = deps, locals = locals, used = used } value
 
 
 
@@ -135,7 +146,7 @@ within one run.
 -}
 run : Tracker a -> ( EverySet String TOpt.Global, a )
 run (Tracker k) =
-    case k 0 EverySet.empty Dict.empty of
+    case k 0 EverySet.empty Dict.empty Set.empty of
         TResult props value ->
             ( props.deps, value )
 
@@ -155,8 +166,8 @@ with an underscore.
 generate : Tracker Name
 generate =
     Tracker <|
-        \uid deps locals ->
-            tResult (uid + 1) deps locals (Name.fromVarIndex uid)
+        \uid deps locals used ->
+            tResult (uid + 1) deps locals used (Name.fromVarIndex uid)
 
 
 
@@ -172,8 +183,8 @@ not on any one function in it.
 registerKernel : Name -> a -> Tracker a
 registerKernel home value =
     Tracker <|
-        \uid deps locals ->
-            tResult uid (EverySet.insert TOpt.toComparableGlobal (TOpt.toKernelGlobal home) deps) locals value
+        \uid deps locals used ->
+            tResult uid (EverySet.insert TOpt.toComparableGlobal (TOpt.toKernelGlobal home) deps) locals used value
 
 
 {-| Returns a `VarGlobal` reference to `name` in module `home`, with type
@@ -182,13 +193,13 @@ registerKernel home value =
 registerGlobal : A.Region -> ModuleName.Canonical -> Name -> Can.Type Name -> Maybe Vars.Variable -> Tracker (TOpt.Expr Name)
 registerGlobal region home name itype tvar =
     Tracker <|
-        \uid deps locals ->
+        \uid deps locals used ->
             let
                 global : TOpt.Global
                 global =
                     TOpt.Global home name
             in
-            tResult uid (EverySet.insert TOpt.toComparableGlobal global deps) locals (TOpt.VarGlobal region global { tipe = itype, tvar = tvar })
+            tResult uid (EverySet.insert TOpt.toComparableGlobal global deps) locals used (TOpt.VarGlobal region global { tipe = itype, tvar = tvar })
 
 
 {-| Returns a `VarDebug` reference to the `Debug` function `name`, with type
@@ -202,13 +213,13 @@ reference's optional name is `Nothing`.
 registerDebug : Name -> ModuleName.Canonical -> A.Region -> Can.Type Name -> Maybe Vars.Variable -> Tracker (TOpt.Expr Name)
 registerDebug name home region itype tvar =
     Tracker <|
-        \uid deps locals ->
+        \uid deps locals used ->
             let
                 global : TOpt.Global
                 global =
                     TOpt.Global ModuleName.debug name
             in
-            tResult uid (EverySet.insert TOpt.toComparableGlobal global deps) locals (TOpt.VarDebug region name home Nothing { tipe = itype, tvar = tvar })
+            tResult uid (EverySet.insert TOpt.toComparableGlobal global deps) locals used (TOpt.VarDebug region name home Nothing { tipe = itype, tvar = tvar })
 
 
 {-| Returns a reference to the constructor `name` of module `home`, after
@@ -224,7 +235,7 @@ whose type is `Bool` rather than `itype`. For `Unbox` it is a `VarBox`, and
 registerCtor : A.Region -> ModuleName.Canonical -> A.Located Name -> Index.ZeroBased -> Can.CtorOpts -> Can.Type Name -> Maybe Vars.Variable -> Tracker (TOpt.Expr Name)
 registerCtor region home (A.At _ name) index opts itype tvar =
     Tracker <|
-        \uid deps locals ->
+        \uid deps locals used ->
             let
                 global : TOpt.Global
                 global =
@@ -236,7 +247,7 @@ registerCtor region home (A.At _ name) index opts itype tvar =
             in
             case opts of
                 Can.Normal ->
-                    tResult uid newDeps locals (TOpt.VarGlobal region global { tipe = itype, tvar = tvar })
+                    tResult uid newDeps locals used (TOpt.VarGlobal region global { tipe = itype, tvar = tvar })
 
                 Can.Enum ->
                     let
@@ -249,7 +260,7 @@ registerCtor region home (A.At _ name) index opts itype tvar =
                         boolMeta =
                             { tipe = boolType, tvar = tvar }
                     in
-                    tResult uid newDeps locals <|
+                    tResult uid newDeps locals used <|
                         case name of
                             "True" ->
                                 if home == ModuleName.basics then
@@ -269,7 +280,7 @@ registerCtor region home (A.At _ name) index opts itype tvar =
                                 TOpt.VarEnum region global index meta
 
                 Can.Unbox ->
-                    tResult uid (EverySet.insert TOpt.toComparableGlobal identity newDeps) locals (TOpt.VarBox region global { tipe = itype, tvar = tvar })
+                    tResult uid (EverySet.insert TOpt.toComparableGlobal identity newDeps) locals used (TOpt.VarBox region global { tipe = itype, tvar = tvar })
 
 
 {-| The global for `Basics.identity`, which `registerCtor` registers along with
@@ -317,14 +328,14 @@ computation leaves are kept.
 withVarTypes : List ( Name, Can.Type Name ) -> Tracker a -> Tracker a
 withVarTypes bindings (Tracker inner) =
     Tracker <|
-        \uid deps locals ->
+        \uid deps locals used ->
             let
                 extendedLocals =
                     List.foldl (\( name, itype ) acc -> Dict.insert name itype acc) locals bindings
             in
-            case inner uid deps extendedLocals of
+            case inner uid deps extendedLocals used of
                 TResult props value ->
-                    tResult props.uid props.deps locals value
+                    tResult props.uid props.deps locals props.used value
 
 
 {-| Returns the type of the local variable `name` from the local type
@@ -333,13 +344,86 @@ environment, and crashes if the name has no binding there.
 lookupLocalType : Name -> Tracker (Can.Type Name)
 lookupLocalType name =
     Tracker <|
-        \uid deps locals ->
+        \uid deps locals used ->
             case Dict.get name locals of
                 Just itype ->
-                    tResult uid deps locals itype
+                    tResult uid deps locals used itype
 
                 Nothing ->
                     crash ("Local variable not in scope: " ++ name)
+
+
+
+-- ====== USES OF LOCAL NAMES ======
+
+
+{-| Returns `value`, after noting that the local variable `name` is used.
+-}
+registerLocal : Name -> a -> Tracker a
+registerLocal name value =
+    Tracker <|
+        \uid deps locals used ->
+            tResult uid deps locals (Set.insert name used) value
+
+
+{-| Returns a computation that runs the given one, which is the scope of `names`,
+and tells whether it uses one of them. A use of the same name in another scope,
+where it means something else, does not count, neither here nor there.
+-}
+usesAny : List Name -> Tracker a -> Tracker ( Bool, a )
+usesAny names (Tracker k) =
+    Tracker <|
+        \uid deps locals used ->
+            let
+                without : Set Name -> Set Name
+                without set =
+                    List.foldl Set.remove set names
+            in
+            case k uid deps locals (without used) of
+                TResult props value ->
+                    tResult props.uid
+                        props.deps
+                        props.locals
+                        (List.foldl
+                            (\name acc ->
+                                if Set.member name used then
+                                    Set.insert name acc
+
+                                else
+                                    acc
+                            )
+                            (without props.used)
+                            names
+                        )
+                        ( List.any (\name -> Set.member name props.used) names, value )
+
+
+{-| Returns a computation that runs `first` and then `scope`, the scope of the name
+that `first` defines, and pairs their results. If `scope` does not use `name`,
+the result of `first` is left out, with the dependencies and the uses of
+local names that it registered.
+-}
+beforeUses : Name -> Tracker a -> Tracker b -> Tracker ( Maybe a, b )
+beforeUses name (Tracker first) scope =
+    let
+        (Tracker inScope) =
+            usesAny [ name ] scope
+    in
+    Tracker <|
+        \uid deps locals used ->
+            case first uid deps locals used of
+                TResult props1 value1 ->
+                    case inScope props1.uid deps locals used of
+                        TResult props2 ( isUsed, value2 ) ->
+                            if isUsed then
+                                tResult props2.uid
+                                    (EverySet.union props1.deps props2.deps)
+                                    locals
+                                    (Set.union (Set.remove name props1.used) props2.used)
+                                    ( Just value1, value2 )
+
+                            else
+                                tResult props2.uid props2.deps locals props2.used ( Nothing, value2 )
 
 
 
@@ -352,17 +436,17 @@ lookupLocalType name =
 map : (a -> b) -> Tracker a -> Tracker b
 map func (Tracker kv) =
     Tracker <|
-        \n d l ->
-            case kv n d l of
+        \n d l u ->
+            case kv n d l u of
                 TResult props value ->
-                    tResult props.uid props.deps props.locals (func value)
+                    tResult props.uid props.deps props.locals props.used (func value)
 
 
 {-| Returns a computation that leaves the state unchanged and produces `value`.
 -}
 pure : a -> Tracker a
 pure value =
-    Tracker (\n d l -> tResult n d l value)
+    Tracker (\n d l u -> tResult n d l u value)
 
 
 {-| Returns a computation that runs the given one, passes its result to
@@ -372,12 +456,12 @@ left, the local type environment included.
 andThen : (a -> Tracker b) -> Tracker a -> Tracker b
 andThen callback (Tracker k) =
     Tracker <|
-        \n d l ->
-            case k n d l of
+        \n d l u ->
+            case k n d l u of
                 TResult props a ->
                     case callback a of
                         Tracker kb ->
-                            kb props.uid props.deps props.locals
+                            kb props.uid props.deps props.locals props.used
 
 
 {-| Returns a computation that runs `callback` on `loopState`, and again on each
@@ -387,8 +471,8 @@ returns `Done`, whose value is the result. It runs without growing the stack.
 loop : (state -> Tracker (Step state a)) -> state -> Tracker a
 loop callback loopState =
     Tracker
-        (\n d l ->
-            loopHelper callback loopState n d l
+        (\n d l u ->
+            loopHelper callback loopState n d l u
         )
 
 
@@ -400,13 +484,14 @@ loopHelper :
     -> Int
     -> EverySet String TOpt.Global
     -> Dict Name (Can.Type Name)
+    -> Set Name
     -> TResult a
-loopHelper callback loopState n d l =
+loopHelper callback loopState n d l u =
     case callback loopState of
         Tracker k ->
-            case k n d l of
+            case k n d l u of
                 TResult props (Loop newState) ->
-                    loopHelper callback newState props.uid props.deps props.locals
+                    loopHelper callback newState props.uid props.deps props.locals props.used
 
                 TResult props (Done a) ->
                     TResult props a

@@ -1,6 +1,6 @@
 module Compiler.Type.Unify exposing
     ( unify, Answer(..)
-    , unifyBoolS, unifyS
+    , Outcome(..), unifyOutcomeS, unifyS
     )
 
 {-| Type inference turns a program into equations between type variables, and
@@ -69,16 +69,22 @@ fields of a record once its extensions agree; a mismatch between the extensions
 skips the shared fields, and the parts of an arrow or a tuple stop at the first
 failure.
 
+Unification stops at once, also inside such a list of parts, where it would have no
+end: when it has gone deep into the two types and finds that one of them is
+infinite (`Occurs.occurs`), and when two records extend the same variable and
+each has fields that the other lacks. An infinite type is not a mismatch by itself: where no
+such depth is reached it goes unnoticed here, and callers do their own check.
+
 A failed unification is not undone. Classes the attempt joined before it met
 the mismatch stay joined. `unify` and `unifyS` then render both types and join
-the two classes under `Error`; `unifyBoolS` does neither and leaves the store
+the two classes under `Error`; `unifyOutcomeS` does neither and leaves the store
 as the attempt left it.
 
 
 # Unification
 
 @docs unify, Answer
-@docs unifyBoolS, unifyS
+@docs Outcome, unifyOutcomeS, unifyS
 
 -}
 
@@ -136,11 +142,11 @@ the failed attempt made. Rendering writes names into the store, as
 -}
 unifyS : Vars.Variable -> Vars.Variable -> IO.State -> ( Answer, IO.State )
 unifyS v1 v2 s0 =
-    case guardedUnifyS v1 v2 [] s0 of
+    case guardedUnifyS 0 v1 v2 [] s0 of
         ( s1, Ok (UnifyOk vars ()) ) ->
             ( answerOk vars, s1 )
 
-        ( s1, Err (UnifyErr vars ()) ) ->
+        ( s1, Err (UnifyErr vars _) ) ->
             let
                 ( s2, t1 ) =
                     Type.toErrorType v1 s1
@@ -151,23 +157,34 @@ unifyS v1 v2 s0 =
             ( AnswerErr vars t1 t2, UF.unionS v1 v2 errorDescriptor s3 )
 
 
-{-| Unifies two variables and reports only whether it worked: `True` with the
-unified state, or `False` with the state as the failed attempt left it,
-partial joins included.
+{-| How a unification ended: the two variables are one class, they do not agree, or
+it was given up because it would have had no end.
+-}
+type Outcome
+    = Unified
+    | Mismatched
+    | Endless
+
+
+{-| Unifies two variables and reports only how it ended, with the unified state or
+the state as the failed attempt left it, partial joins included.
 
 It renders no error types, joins nothing under `Error`, and does not return the
 fresh variables. A caller that wants to discard a failed attempt goes back to
 the state it held before the call, which the immutable store leaves intact.
 
 -}
-unifyBoolS : Vars.Variable -> Vars.Variable -> IO.State -> ( Bool, IO.State )
-unifyBoolS v1 v2 s0 =
-    case guardedUnifyS v1 v2 [] s0 of
+unifyOutcomeS : Vars.Variable -> Vars.Variable -> IO.State -> ( Outcome, IO.State )
+unifyOutcomeS v1 v2 s0 =
+    case guardedUnifyS 0 v1 v2 [] s0 of
         ( s1, Ok _ ) ->
-            ( True, s1 )
+            ( Unified, s1 )
 
-        ( s1, Err _ ) ->
-            ( False, s1 )
+        ( s1, Err (UnifyErr _ Mismatch) ) ->
+            ( Mismatched, s1 )
+
+        ( s1, Err (UnifyErr _ Infinite) ) ->
+            ( Endless, s1 )
 
 
 {-| Returns `AnswerOk vars`, using one shared value when `vars` is empty, which
@@ -219,10 +236,19 @@ type UnifyOk a
     = UnifyOk (List Vars.Variable) a
 
 
-{-| A mismatch, together with the fresh variables made before it.
+{-| A failure, together with the fresh variables made before it.
 -}
 type UnifyErr
-    = UnifyErr (List Vars.Variable) ()
+    = UnifyErr (List Vars.Variable) Failure
+
+
+{-| Why a step fails: the two sides do not agree, or the step would have no end,
+because one of them is an infinite type or because of the variable that two
+records extend (`unifyRecord`).
+-}
+type Failure
+    = Mismatch
+    | Infinite
 
 
 {-| Applies `func` to a step's result.
@@ -287,7 +313,7 @@ register mkVar =
 -}
 mismatch : Unify a
 mismatch =
-    Unify (\vars -> IO.pure (Err (UnifyErr vars ())))
+    Unify (\vars -> IO.pure (Err (UnifyErr vars Mismatch)))
 
 
 {-| Returns a step that runs `f` on each element of `xs` in order, stopping at
@@ -300,7 +326,9 @@ forEach_ xs f =
 
 {-| Returns a step that never mismatches: it runs the given step and gives
 `True` if it succeeded and `False` if it mismatched, keeping the fresh variables
-either way. The store keeps whatever the step changed before a mismatch.
+either way. The store keeps whatever the step changed before a mismatch. An
+infinite type fails this step too, since to carry on with the other parts of
+such a type has no end either.
 -}
 try : Unify () -> Unify Bool
 try (Unify u) =
@@ -313,8 +341,11 @@ try (Unify u) =
                             Ok (UnifyOk vs ()) ->
                                 Ok (UnifyOk vs True)
 
-                            Err (UnifyErr vs ()) ->
+                            Err (UnifyErr vs Mismatch) ->
                                 Ok (UnifyOk vs False)
+
+                            Err ((UnifyErr _ Infinite) as err) ->
+                                Err err
                     )
         )
 
@@ -353,28 +384,30 @@ zipAllWithM_ f xs ys =
 
 
 {-| The two variables being unified, with the descriptors of their classes as
-read when the attempt began.
+read when the attempt began. `depth` is the number of unifications this one is
+a part of.
 -}
 type alias Context =
-    { var1 : Vars.Variable
+    { depth : Int
+    , var1 : Vars.Variable
     , desc1 : Vars.Descriptor
     , var2 : Vars.Variable
     , desc2 : Vars.Descriptor
     }
 
 
-{-| Builds a `Context` from its four fields in order.
+{-| Builds a `Context` from its five fields in order.
 -}
-makeContext : Vars.Variable -> Vars.Descriptor -> Vars.Variable -> Vars.Descriptor -> Context
-makeContext var1 desc1 var2 desc2 =
-    { var1 = var1, desc1 = desc1, var2 = var2, desc2 = desc2 }
+makeContext : Int -> Vars.Variable -> Vars.Descriptor -> Vars.Variable -> Vars.Descriptor -> Context
+makeContext depth var1 desc1 var2 desc2 =
+    { depth = depth, var1 = var1, desc1 = desc1, var2 = var2, desc2 = desc2 }
 
 
 {-| Returns the context with the two sides swapped.
 -}
 reorient : Context -> Context
 reorient props =
-    makeContext props.var2 props.desc2 props.var1 props.desc1
+    makeContext props.depth props.var2 props.desc2 props.var1 props.desc1
 
 
 
@@ -420,30 +453,43 @@ fresh props content =
 -- ====== ACTUALLY UNIFY THINGS ======
 
 
-{-| Returns a step that unifies two variables, doing nothing when they are
-already one class.
+{-| Every so many levels down, unification asks whether the type it is in is
+infinite. Hardly any program has a type as deep as that. A level can take more than
+a hundred places on the stack of GC roots, which has 65,536.
 -}
-guardedUnify : Vars.Variable -> Vars.Variable -> Unify ()
-guardedUnify left right =
+levelsPerCheck : Int
+levelsPerCheck =
+    200
+
+
+{-| Returns a step that unifies two variables as a part of `depth` other
+unifications, doing nothing when they are already one class.
+-}
+guardedUnify : Int -> Vars.Variable -> Vars.Variable -> Unify ()
+guardedUnify depth left right =
     -- An explicit closure, not a partial application of `guardedUnifyS`, so
     -- that running the step is a saturated call.
-    Unify (\vars s0 -> guardedUnifyS left right vars s0)
+    Unify (\vars s0 -> guardedUnifyS depth left right vars s0)
 
 
 {-| Unifies two variables in the given state, given the fresh variables made
-so far, doing nothing when they are already one class.
+so far, doing nothing when they are already one class. `depth` is the number of
+unifications this one is a part of.
 
 Unlike `unifyS`, the state comes first in the result, as in an `IO` action.
 
 -}
-guardedUnifyS : Vars.Variable -> Vars.Variable -> List Vars.Variable -> IO.State -> ( IO.State, Result UnifyErr (UnifyOk ()) )
-guardedUnifyS left right vars s0 =
+guardedUnifyS : Int -> Vars.Variable -> Vars.Variable -> List Vars.Variable -> IO.State -> ( IO.State, Result UnifyErr (UnifyOk ()) )
+guardedUnifyS depth left right vars s0 =
     let
         ( equivalent, s1 ) =
             UF.equivalentS s0 left right
     in
     if equivalent then
         ( s1, Ok (UnifyOk vars ()) )
+
+    else if depth >= levelsPerCheck && modBy levelsPerCheck depth == 0 && (Occurs.isInfinite left s1 || Occurs.isInfinite right s1) then
+        ( s1, Err (UnifyErr vars Infinite) )
 
     else
         let
@@ -453,16 +499,16 @@ guardedUnifyS left right vars s0 =
             ( rightDesc, s3 ) =
                 UF.getS s2 right
         in
-        case actuallyUnify (makeContext left leftDesc right rightDesc) of
+        case actuallyUnify (makeContext depth left leftDesc right rightDesc) of
             Unify k ->
                 k vars s3
 
 
 {-| Returns a step that unifies two parts of the structures being unified.
 -}
-subUnify : Vars.Variable -> Vars.Variable -> Unify ()
-subUnify var1 var2 =
-    guardedUnify var1 var2
+subUnify : Context -> Vars.Variable -> Vars.Variable -> Unify ()
+subUnify ctx var1 var2 =
+    guardedUnify (ctx.depth + 1) var1 var2
 
 
 {-| Returns a step that unifies the third elements of two tuples, if both have
@@ -476,7 +522,7 @@ subUnifyTuple maybeC maybeZ context otherContent =
             merge context otherContent
 
         ( Just c, Just z ) ->
-            subUnify c z
+            subUnify context c z
                 |> andThen (\_ -> merge context otherContent)
 
         _ ->
@@ -695,7 +741,7 @@ unifyFlexSuper ctx super content otherContent =
                             mismatch
 
         Vars.Alias _ _ _ realVar ->
-            subUnify first realVar
+            subUnify ctx first realVar
 
         Vars.Error ->
             merge ctx Vars.Error
@@ -713,7 +759,8 @@ combineRigidSupers rigid flex =
 
 
 {-| Tells whether the type named `home`.`name`, applied to no arguments, belongs
-to super type `super`.
+to super type `super`. A type that stands for a type variable (`ModuleName.standIn`) is comparable
+and appendable.
 -}
 atomMatchesSuper : Vars.SuperType -> ModuleName.Canonical -> Name.Name -> Bool
 atomMatchesSuper super home name =
@@ -722,13 +769,13 @@ atomMatchesSuper super home name =
             isNumber home name
 
         Vars.Comparable ->
-            isNumber home name || Error.isString home name || Error.isChar home name
+            isNumber home name || Error.isString home name || Error.isChar home name || home == ModuleName.standIn
 
         Vars.Appendable ->
-            Error.isString home name
+            Error.isString home name || home == ModuleName.standIn
 
         Vars.CompAppend ->
-            Error.isString home name
+            Error.isString home name || home == ModuleName.standIn
 
 
 {-| Tells whether `home`.`name` is `Basics.Int` or `Basics.Float`.
@@ -764,12 +811,12 @@ unifyFlexSuperStructure context super flatType =
 
                     Vars.Comparable ->
                         comparableOccursCheck context
-                            |> andThen (\_ -> unifyComparableRecursive variable)
+                            |> andThen (\_ -> unifyComparableRecursive context variable)
                             |> andThen (\_ -> merge context (Vars.Structure flatType))
 
                     Vars.CompAppend ->
                         comparableOccursCheck context
-                            |> andThen (\_ -> unifyComparableRecursive variable)
+                            |> andThen (\_ -> unifyComparableRecursive context variable)
                             |> andThen (\_ -> merge context (Vars.Structure flatType))
 
             else
@@ -785,7 +832,7 @@ unifyFlexSuperStructure context super flatType =
 
                 Vars.Comparable ->
                     comparableOccursCheck context
-                        |> andThen (\_ -> forEach_ (a :: b :: Maybe.toList cs) unifyComparableRecursive)
+                        |> andThen (\_ -> forEach_ (a :: b :: Maybe.toList cs) (unifyComparableRecursive context))
                         |> andThen (\_ -> merge context (Vars.Structure flatType))
 
                 Vars.CompAppend ->
@@ -811,7 +858,7 @@ comparableOccursCheck props =
                 |> IO.map
                     (\hasOccurred ->
                         if hasOccurred then
-                            Err (UnifyErr vars ())
+                            Err (UnifyErr vars Mismatch)
 
                         else
                             Ok (UnifyOk vars ())
@@ -822,8 +869,8 @@ comparableOccursCheck props =
 {-| Returns a step that unifies `var` with a fresh flexible `comparable` at
 `var`'s rank, adding that variable to the fresh variables.
 -}
-unifyComparableRecursive : Vars.Variable -> Unify ()
-unifyComparableRecursive var =
+unifyComparableRecursive : Context -> Vars.Variable -> Unify ()
+unifyComparableRecursive ctx var =
     register
         (UF.get var
             |> IO.andThen
@@ -831,7 +878,7 @@ unifyComparableRecursive var =
                     UF.fresh (IO.makeDescriptor (Type.unnamedFlexSuper Vars.Comparable) descProps.rank Type.noMark Nothing)
                 )
         )
-        |> andThen (\compVar -> guardedUnify compVar var)
+        |> andThen (\compVar -> subUnify ctx compVar var)
 
 
 
@@ -853,24 +900,24 @@ unifyAlias ctx home name args realVar otherContent =
             merge ctx (Vars.Alias home name args realVar)
 
         Vars.FlexSuper _ _ ->
-            subUnify realVar second
+            subUnify ctx realVar second
 
         Vars.RigidVar _ ->
-            subUnify realVar second
+            subUnify ctx realVar second
 
         Vars.RigidSuper _ _ ->
-            subUnify realVar second
+            subUnify ctx realVar second
 
         Vars.Alias otherHome otherName otherArgs otherRealVar ->
             if name == otherName && home == otherHome then
-                zipAllWithM_ subUnify (List.map Tuple.second args) (List.map Tuple.second otherArgs)
+                zipAllWithM_ (subUnify ctx) (List.map Tuple.second args) (List.map Tuple.second otherArgs)
                     |> andThen (\_ -> merge ctx otherContent)
 
             else
-                subUnify realVar otherRealVar
+                subUnify ctx realVar otherRealVar
 
         Vars.Structure _ ->
-            subUnify realVar second
+            subUnify ctx realVar second
 
         Vars.Error ->
             merge ctx Vars.Error
@@ -908,38 +955,38 @@ unifyStructure ctx flatType content otherContent =
             mismatch
 
         Vars.Alias _ _ _ realVar ->
-            subUnify first realVar
+            subUnify ctx first realVar
 
         Vars.Structure otherFlatType ->
             case ( flatType, otherFlatType ) of
                 ( Vars.App1 home name args, Vars.App1 otherHome otherName otherArgs ) ->
                     if home == otherHome && name == otherName then
-                        zipAllWithM_ subUnify args otherArgs
+                        zipAllWithM_ (subUnify ctx) args otherArgs
                             |> andThen (\_ -> merge ctx otherContent)
 
                     else
                         mismatch
 
                 ( Vars.Fun1 arg1 res1, Vars.Fun1 arg2 res2 ) ->
-                    subUnify arg1 arg2
-                        |> andThen (\_ -> subUnify res1 res2)
+                    subUnify ctx arg1 arg2
+                        |> andThen (\_ -> subUnify ctx res1 res2)
                         |> andThen (\_ -> merge ctx otherContent)
 
                 ( Vars.FunL arg1 res1 set1, Vars.FunL arg2 res2 set2 ) ->
-                    subUnify arg1 arg2
-                        |> andThen (\_ -> subUnify res1 res2)
-                        |> andThen (\_ -> subUnify set1 set2)
+                    subUnify ctx arg1 arg2
+                        |> andThen (\_ -> subUnify ctx res1 res2)
+                        |> andThen (\_ -> subUnify ctx set1 set2)
                         |> andThen (\_ -> merge ctx otherContent)
 
                 -- A plain arrow is a `FunL` whose slot is unconstrained.
                 ( Vars.Fun1 arg1 res1, Vars.FunL arg2 res2 _ ) ->
-                    subUnify arg1 arg2
-                        |> andThen (\_ -> subUnify res1 res2)
+                    subUnify ctx arg1 arg2
+                        |> andThen (\_ -> subUnify ctx res1 res2)
                         |> andThen (\_ -> merge ctx otherContent)
 
                 ( Vars.FunL arg1 res1 _, Vars.Fun1 arg2 res2 ) ->
-                    subUnify arg1 arg2
-                        |> andThen (\_ -> subUnify res1 res2)
+                    subUnify ctx arg1 arg2
+                        |> andThen (\_ -> subUnify ctx res1 res2)
                         |> andThen (\_ -> merge ctx content)
 
                 ( Vars.LambdaSet1 ls1, Vars.LambdaSet1 ls2 ) ->
@@ -992,14 +1039,14 @@ unifyStructure ctx flatType content otherContent =
 
                 ( Vars.Record1 fields ext, Vars.EmptyRecord1 ) ->
                     if Dict.isEmpty fields then
-                        subUnify ext second
+                        subUnify ctx ext second
 
                     else
                         mismatch
 
                 ( Vars.EmptyRecord1, Vars.Record1 fields ext ) ->
                     if Dict.isEmpty fields then
-                        subUnify first ext
+                        subUnify ctx first ext
 
                     else
                         mismatch
@@ -1007,22 +1054,27 @@ unifyStructure ctx flatType content otherContent =
                 ( Vars.Record1 fields1 ext1, Vars.Record1 fields2 ext2 ) ->
                     Unify
                         (\vars ->
-                            gatherFields fields1 ext1
+                            gatherFields 1 fields1 ext1
                                 |> IO.andThen
-                                    (\structure1 ->
-                                        gatherFields fields2 ext2
+                                    (\maybe1 ->
+                                        gatherFields 1 fields2 ext2
                                             |> IO.andThen
-                                                (\structure2 ->
-                                                    case unifyRecord ctx structure1 structure2 of
-                                                        Unify k ->
-                                                            k vars
+                                                (\maybe2 ->
+                                                    case ( maybe1, maybe2 ) of
+                                                        ( Just structure1, Just structure2 ) ->
+                                                            case unifyRecord ctx structure1 structure2 of
+                                                                Unify k ->
+                                                                    k vars
+
+                                                        _ ->
+                                                            IO.pure (Err (UnifyErr vars Infinite))
                                                 )
                                     )
                         )
 
                 ( Vars.Tuple1 a b cs, Vars.Tuple1 x y zs ) ->
-                    subUnify a x
-                        |> andThen (\_ -> subUnify b y)
+                    subUnify ctx a x
+                        |> andThen (\_ -> subUnify ctx b y)
                         |> andThen (\_ -> subUnifyTuple cs zs ctx otherContent)
 
                 ( Vars.Unit1, Vars.Unit1 ) ->
@@ -1067,14 +1119,14 @@ unifyRecord context (RecordStructure fields1 ext1) (RecordStructure fields2 ext2
     in
     if Dict.isEmpty uniqueFields1 then
         if Dict.isEmpty uniqueFields2 then
-            subUnify ext1 ext2
+            subUnify context ext1 ext2
                 |> andThen (\_ -> unifySharedFields context sharedFields Dict.empty ext1)
 
         else
             fresh context (Vars.Structure (Vars.Record1 uniqueFields2 ext2))
                 |> andThen
                     (\subRecord ->
-                        subUnify ext1 subRecord
+                        subUnify context ext1 subRecord
                             |> andThen (\_ -> unifySharedFields context sharedFields Dict.empty subRecord)
                     )
 
@@ -1082,7 +1134,7 @@ unifyRecord context (RecordStructure fields1 ext1) (RecordStructure fields2 ext2
         fresh context (Vars.Structure (Vars.Record1 uniqueFields1 ext1))
             |> andThen
                 (\subRecord ->
-                    subUnify subRecord ext2
+                    subUnify context subRecord ext2
                         |> andThen (\_ -> unifySharedFields context sharedFields Dict.empty subRecord)
                 )
 
@@ -1092,7 +1144,10 @@ unifyRecord context (RecordStructure fields1 ext1) (RecordStructure fields2 ext2
             otherFields =
                 Dict.union uniqueFields1 uniqueFields2
         in
-        fresh context Type.unnamedFlexVar
+        -- With one variable for the rest of both records, the fields that each lacks
+        -- would be put into it, and then be lacking in the same way as before.
+        differentVariables ext1 ext2
+            |> andThen (\_ -> fresh context Type.unnamedFlexVar)
             |> andThen
                 (\ext ->
                     fresh context (Vars.Structure (Vars.Record1 uniqueFields1 ext))
@@ -1101,12 +1156,43 @@ unifyRecord context (RecordStructure fields1 ext1) (RecordStructure fields2 ext2
                                 fresh context (Vars.Structure (Vars.Record1 uniqueFields2 ext))
                                     |> andThen
                                         (\sub2 ->
-                                            subUnify ext1 sub2
-                                                |> andThen (\_ -> subUnify sub1 ext2)
+                                            subUnify context ext1 sub2
+                                                |> andThen (\_ -> subUnify context sub1 ext2)
                                                 |> andThen (\_ -> unifySharedFields context sharedFields otherFields ext)
                                         )
                             )
                 )
+
+
+{-| Returns a step that fails as endless when the two variables are one class and
+can still become anything. When the class cannot, the records simply mismatch.
+-}
+differentVariables : Vars.Variable -> Vars.Variable -> Unify ()
+differentVariables var1 var2 =
+    Unify
+        (\vars s0 ->
+            let
+                ( same, s1 ) =
+                    UF.equivalentS s0 var1 var2
+
+                ( desc, s2 ) =
+                    UF.getS s1 var1
+
+                isFlexible : Bool
+                isFlexible =
+                    case desc.content of
+                        Vars.FlexVar _ ->
+                            True
+
+                        _ ->
+                            False
+            in
+            if same && isFlexible then
+                ( s2, Err (UnifyErr vars Infinite) )
+
+            else
+                ( s2, Ok (UnifyOk vars ()) )
+        )
 
 
 {-| Returns a step that unifies every pair in `sharedFields`, carrying on after
@@ -1115,7 +1201,7 @@ the shared fields and `otherFields` with extension `ext`.
 -}
 unifySharedFields : Context -> Dict Name.Name ( Vars.Variable, Vars.Variable ) -> Dict Name.Name Vars.Variable -> Vars.Variable -> Unify ()
 unifySharedFields context sharedFields otherFields ext =
-    traverseAll unifyField sharedFields
+    traverseAll (unifyField context) sharedFields
         |> andThen
             (\result ->
                 case result of
@@ -1150,9 +1236,9 @@ traverseAll func =
 {-| Returns a step that unifies a shared field's two variables, giving the
 first one on success and `Nothing` on a mismatch, without mismatching itself.
 -}
-unifyField : Name.Name -> ( Vars.Variable, Vars.Variable ) -> Unify (Maybe Vars.Variable)
-unifyField _ ( actual, expected ) =
-    try (subUnify actual expected)
+unifyField : Context -> Name.Name -> ( Vars.Variable, Vars.Variable ) -> Unify (Maybe Vars.Variable)
+unifyField ctx _ ( actual, expected ) =
+    try (subUnify ctx actual expected)
         |> map
             (\ok ->
                 if ok then
@@ -1206,21 +1292,30 @@ dedupeSourcesGo sources seen =
 
 {-| Gathers the fields of a record whose own fields are `fields` and whose
 extension is `variable`, following `Record1` extensions and aliases. Where a
-field name appears more than once, the outermost occurrence wins.
+field name appears more than once, the outermost occurrence wins. `steps` is the
+number of the extension. The result is `Nothing` when the extensions have no end.
 -}
-gatherFields : Dict Name.Name Vars.Variable -> Vars.Variable -> IO RecordStructure
-gatherFields fields variable =
-    UF.get variable
-        |> IO.andThen
-            (\descProps ->
-                case descProps.content of
-                    Vars.Structure (Vars.Record1 subFields subExt) ->
-                        gatherFields (Dict.union fields subFields) subExt
+gatherFields : Int -> Dict Name.Name Vars.Variable -> Vars.Variable -> IO (Maybe RecordStructure)
+gatherFields steps fields variable s0 =
+    let
+        ( descProps, s1 ) =
+            UF.getS s0 variable
 
-                    Vars.Alias _ _ _ var ->
-                        -- TODO may be dropping useful alias info here
-                        gatherFields fields var
+        next : Dict Name.Name Vars.Variable -> Vars.Variable -> ( IO.State, Maybe RecordStructure )
+        next gathered ext =
+            if modBy levelsPerCheck steps == 0 && Occurs.isInfinite variable s1 then
+                ( s1, Nothing )
 
-                    _ ->
-                        IO.pure (RecordStructure fields variable)
-            )
+            else
+                gatherFields (steps + 1) gathered ext s1
+    in
+    case descProps.content of
+        Vars.Structure (Vars.Record1 subFields subExt) ->
+            next (Dict.union fields subFields) subExt
+
+        Vars.Alias _ _ _ var ->
+            -- TODO may be dropping useful alias info here
+            next fields var
+
+        _ ->
+            ( s1, Just (RecordStructure fields variable) )

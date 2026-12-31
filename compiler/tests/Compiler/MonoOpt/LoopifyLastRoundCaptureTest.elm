@@ -26,7 +26,7 @@ tail-recursive higher-order function, so the inliner can loopify calls to it.
 
 The tests establish:
 
-  - with `Config.default.inline`, `MonoInlineSimplify.optimize` on
+  - with `Config.default.inline`, `InlineRun.optimize` on
     `appliedLambdaModule`'s monomorphized graph reports `hofLoopified` = 2 and
     leaves a graph that passes `MonoGraphIntegrity.localVarScopingChecks`;
   - the graph `runToGlobalOpt` produces for `appliedLambdaModule` after the
@@ -63,7 +63,7 @@ import Compiler.AST.SourceBuilder
 import Compiler.Config as Config
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Expect
 import Test exposing (Test)
 import TestLogic.Generate.MonoGraphIntegrity as Integrity
@@ -81,7 +81,7 @@ suite =
                     (\graph ->
                         let
                             ( after, metrics ) =
-                                MonoInlineSimplify.optimize Config.default.inline graph
+                                InlineRun.optimize Nothing Config.default.inline graph
                         in
                         Expect.all
                             [ \_ -> Expect.equal 2 metrics.hofLoopified
@@ -136,7 +136,7 @@ expectWellScopedAt fpi graph =
             Config.default.inline
 
         ( after, _ ) =
-            MonoInlineSimplify.optimize { base | postMonoFixpointIterations = fpi } graph
+            InlineRun.optimize Nothing { base | postMonoFixpointIterations = fpi } graph
     in
     expectWellScoped after
 

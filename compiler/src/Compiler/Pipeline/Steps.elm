@@ -2,9 +2,9 @@ module Compiler.Pipeline.Steps exposing
     ( assignFlagsFor, prepareRoot
     , PreMono, preMono, checkMinted
     , monomorphize, monomorphizeEntry, monomorphizeWithDump, monomorphizeStaged, monomorphizeWithState, checkStageArity, checkDynamic, checkPortTypes, checkNatives, checkLayout, checkLambdaHomes
-    , representation
-    , inline, knownCtorCase, prune, checkPruned
-    , GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging, checkForms
+    , representation, SourceRows, representationWith
+    , inline, InlineInput, prepareInline, inlinePrepared, inlineConfigOf, knownCtorCase, prune, pruneBeside, checkPruned
+    , GlobalOptResult, globalOptCore, globalOptCoreWithStages, cse, dedupe, hoist, hoistWith, checkClosureStaging, checkForms
     )
 
 {-| The compiler's middle end as plain functions, so that anything that
@@ -54,17 +54,17 @@ only under `mono.validate`, `checkForms` also under `repr.validate`.
 
 # Representation
 
-@docs representation
+@docs representation, SourceRows, representationWith
 
 
 # Post-monomorphization inlining
 
-@docs inline, knownCtorCase, prune, checkPruned
+@docs inline, InlineInput, prepareInline, inlinePrepared, inlineConfigOf, knownCtorCase, prune, pruneBeside, checkPruned
 
 
 # Global optimization
 
-@docs GlobalOptResult, globalOptCore, cse, dedupe, hoist, checkClosureStaging, checkForms
+@docs GlobalOptResult, globalOptCore, globalOptCoreWithStages, cse, dedupe, hoist, hoistWith, checkClosureStaging, checkForms
 
 -}
 
@@ -73,33 +73,44 @@ import Bitwise
 import Compiler.Config as Config
 import Compiler.Core.Name exposing (Name)
 import Compiler.Elm.ModuleName as ModuleName
+import Compiler.Facts.GivenRows as GivenRows
+import Compiler.Facts.Mode as FactsMode
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.IR.Typed.SharedType as SharedType
 import Compiler.IR.Typed.TypeEnv as TypeEnv
-import Compiler.MonoOpt.ListTemplate as ListTemplate
-import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Compiler.MonoOpt.CafCensus as CafCensus
-import Compiler.MonoOpt.CafDedupe as CafDedupe
+import Compiler.MonoOpt.CafDedupeRun as CafDedupeRun
 import Compiler.MonoOpt.CafHoist as CafHoist
+import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Compiler.MonoOpt.Cse as MonoCse
 import Compiler.MonoOpt.CseCensus as CseCensus
+import Compiler.MonoOpt.CseRun as CseRun
+import Compiler.MonoOpt.EachNode as EachNode
 import Compiler.MonoOpt.EraseWrappers as EraseWrappers
+import Compiler.MonoOpt.EraseWrappersRun as EraseWrappersRun
 import Compiler.MonoOpt.FloatMinMax as FloatMinMax
 import Compiler.MonoOpt.GlobalOptimize as MonoGlobalOptimize
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
 import Compiler.MonoOpt.KernelVisible as KernelVisible
 import Compiler.MonoOpt.KnownCtorCase as KnownCtorCase
-import Compiler.MonoOpt.LambdaHome as LambdaHome
+import Compiler.MonoOpt.KnownCtorRun as KnownCtorRun
+import Compiler.MonoOpt.LambdaHomeRun as LambdaHomeRun
 import Compiler.MonoOpt.LetGroup as LetGroup
+import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Compiler.MonoOpt.NullableMaybe as NullableMaybe
-import Compiler.MonoOpt.TaggedUnions as TaggedUnions
 import Compiler.MonoOpt.Representation as Representation
 import Compiler.MonoOpt.RepresentationChoice as RepresentationChoice
 import Compiler.MonoOpt.Staging as Staging
+import Compiler.MonoOpt.TaggedUnions as TaggedUnions
 import Compiler.Monomorphize.Diff as MonoDiff
+import Compiler.Monomorphize.DynamicTypes as DynamicTypes
 import Compiler.Monomorphize.LambdaFacts as LambdaFacts
+import Compiler.Monomorphize.PortTypes as PortTypes
 import Compiler.Monomorphize.Prune as Prune
 import Compiler.Monomorphize.RepresentationMeets as RepresentationMeets
 import Compiler.Monomorphize.Shuffle as Shuffle
@@ -108,8 +119,6 @@ import Compiler.Monomorphize.Solver.SpecState as SpecState
 import Compiler.Monomorphize.Subst.Monomorphize as Monomorphize
 import Compiler.Monomorphize.ValidateForms as ValidateForms
 import Compiler.Monomorphize.ValidateLayout as ValidateLayout
-import Compiler.Monomorphize.DynamicTypes as DynamicTypes
-import Compiler.Monomorphize.PortTypes as PortTypes
 import Compiler.Monomorphize.ValidateLimits as ValidateLimits
 import Compiler.PreMono.AliasForward as AliasForward
 import Compiler.PreMono.EntryPrep as EntryPrep
@@ -118,7 +127,7 @@ import Compiler.PreMono.Fresh as Fresh
 import Compiler.PreMono.InlineSimplify as InlineSimplify
 import Compiler.PreMono.TypedDebugValues as TypedDebugValues
 import Compiler.PreMono.TypedKernelValues as TypedKernelValues
-import Dict
+import Dict exposing (Dict)
 import Set
 import System.Crash exposing (crash)
 
@@ -490,15 +499,14 @@ checkLayout ecoConfig g =
         Ok g
 
 
-
 {-| Under `mono.validate`, returns the graph unchanged or `Err` with every lambda for which
-`Compiler.MonoOpt.LambdaHome.check` finds that a home was not proven right. Returns the graph
+`Compiler.MonoOpt.LambdaHomeRun.check` finds that a home was not proven right. Returns the graph
 unchanged when `mono.validate` is off.
 -}
 checkLambdaHomes : Config.EcoConfig -> Mono.MonoGraph -> Result String Mono.MonoGraph
 checkLambdaHomes ecoConfig g =
     if ecoConfig.mono.validate then
-        case LambdaHome.check g of
+        case LambdaHomeRun.check g of
             [] ->
                 Ok g
 
@@ -544,7 +552,7 @@ place and the two types.
 
 Under `mono.validate` or `repr.validate` there are more checks. When erasure or the
 nullable choice is on, the result is `Err` for a fault that `RepresentationMeets.validate`
-reports after the passes and not before them, for one of `EraseWrappers.check`, and for
+reports after the passes and not before them, for one of `EraseWrappersRun.check`, and for
 a type that `KernelVisible.notFixed` finds. When both are off, the
 faults found are a report line. Last, `Compiler.Monomorphize.ValidateForms` checks,
 without the meets, that every value has one form, where `checksForms` says so.
@@ -555,14 +563,26 @@ engine's (`formsOfEngine`).
 
 -}
 representation : Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( Mono.MonoGraph, List String )
-representation givenConfig typeEnv unmarked =
+representation =
+    representationWith Nothing
+
+
+{-| Does what `representation` does, with the facts of the nodes and the types of `Mono.HomeType` given or taken from the graph.
+-}
+representationWith : Maybe SourceRows -> Config.EcoConfig -> TypeEnv.GlobalTypeEnv -> Mono.MonoGraph -> Result String ( Mono.MonoGraph, List String )
+representationWith rows givenConfig typeEnv unmarked =
     let
         ecoConfig : Config.EcoConfig
         ecoConfig =
             formsOfEngine givenConfig
 
         graph =
-            LambdaFacts.markComplete unmarked
+            case rows of
+                Just { homeTypes, incomplete } ->
+                    withHomeTypes homeTypes (LambdaFacts.markCompleteWith incomplete unmarked)
+
+                Nothing ->
+                    LambdaFacts.markComplete unmarked
 
         anyPass =
             ecoConfig.repr.eraseWrappers || ecoConfig.repr.nullableMaybe
@@ -583,13 +603,31 @@ representation givenConfig typeEnv unmarked =
 
             facts : Array.Array (Maybe RepresentationChoice.Facts)
             facts =
-                Array.map (Maybe.map RepresentationChoice.factsOfNode) given.nodes
+                case rows of
+                    Just { nodes } ->
+                        nodes
+
+                    Nothing ->
+                        Array.map (Maybe.map RepresentationChoice.factsOfNode) given.nodes
 
             -- The decisions first, from the types alone, then one rewrite of the nodes for the erasure and
             -- the nullable types (`Representation.run`).
             choices : RepresentationChoice.Choices
             choices =
-                RepresentationChoice.choose ecoConfig typeEnv given.ctorShapes (Array.map (Maybe.andThen .ctor) facts)
+                RepresentationChoice.choose ecoConfig
+                    typeEnv
+                    given.ctorShapes
+                    (EraseWrappersRun.ctorTable
+                        (case rows of
+                            Just _ ->
+                                -- The facts are of the whole program, also when the graph has only a part of the nodes.
+                                Reads.tablesOf graph
+
+                            Nothing ->
+                                Reads.loadedOf graph
+                        )
+                        (Array.map (Maybe.andThen .ctor) facts)
+                    )
 
             ( nulled, eraseStats, nullStats ) =
                 Representation.run choices.plan choices.nullable graph
@@ -645,7 +683,7 @@ representation givenConfig typeEnv unmarked =
                             before =
                                 Set.fromList (RepresentationMeets.validate graph)
                         in
-                        ( fixedByHolder ++ EraseWrappers.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
+                        ( fixedByHolder ++ EraseWrappersRun.check nulled ++ List.filter (\v -> not (Set.member v before)) after, [] )
 
                     else
                         ( [], [ "repr-validate: " ++ String.fromInt (List.length after) ++ " pre-existing interior meets of differing slot kinds" ++ String.concat (List.map (\v -> "\n  " ++ v) after) ] )
@@ -691,6 +729,24 @@ representation givenConfig typeEnv unmarked =
                         ++ String.join "\n" faults
                     )
 
+
+{-| What `representationWith` can be given, by SpecId.
+-}
+type alias SourceRows =
+    { nodes : Array.Array (Maybe RepresentationChoice.Facts)
+    , homeTypes : Dict Int Mono.HomeType
+    , incomplete : Set.Set Int
+    }
+
+
+withHomeTypes : Dict Int Mono.HomeType -> Mono.MonoGraph -> Mono.MonoGraph
+withHomeTypes homeTypes (Mono.MonoGraph g) =
+    let
+        facts : Mono.LambdaFacts
+        facts =
+            g.lambdaFacts
+    in
+    Mono.MonoGraph { g | lambdaFacts = { facts | homeTypes = homeTypes } }
 
 
 {-| Returns the configuration with the settings that choose cheaper forms off, unless the graph
@@ -761,13 +817,14 @@ recordTagged ecoConfig kernelVisible tagged (Mono.MonoGraph r) =
     )
 
 
+
 -- ============================================================================
 -- POST-MONOMORPHIZATION INLINING
 -- ============================================================================
 
 
 {-| Returns the graph after the post-monomorphization inliner
-(`Compiler.MonoOpt.InlineSimplify`), with its metrics.
+(`Compiler.MonoOpt.InlineRun`), with its metrics.
 
 First, `Compiler.MonoOpt.FloatMinMax` gives the `Float` specializations of `max`,
 `min` and `clamp` their own bodies, so that inlined copies have them. With
@@ -779,38 +836,67 @@ replaces the bodies of their specializations, and a copy already inlined into a
 caller would escape that. The blacklist goes by name, so it covers every
 specialization of a function on it.
 
-Before anything is copied, `LetGroup.orderGroupCaptures` puts the captures of each closure in
+Before anything is copied, `LetGroup.orderNode` puts the captures of each closure in
 the order they will be stored in, so that every copy holds them in that order (invariant
-LSS_047), and `LambdaHome.settle` finds or makes for each closure the specialization whose
+LSS\_047), and `LambdaHomeRun.settle` finds or makes for each closure the specialization whose
 copy a call may name.
 
 -}
 inline : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
 inline ecoConfig given =
+    inlinePrepared Nothing ecoConfig (prepareInline Nothing given)
+
+
+{-| What the inliner starts from: the graph with the homes of the lambdas settled, and these homes by member.
+-}
+type alias InlineInput =
+    { graph : Mono.MonoGraph
+    , homes : Dict Int Mono.SpecId
+    }
+
+
+{-| Does what `inline` does before the first body is copied.
+-}
+prepareInline : Maybe GivenRows.Rows -> Mono.MonoGraph -> InlineInput
+prepareInline rows given =
     let
         ( settled, homes ) =
-            LambdaHome.settle (LetGroup.orderGroupCaptures given)
+            LambdaHomeRun.settle rows (EachNode.map LetGroup.orderNode given)
     in
-    inlineBodies ecoConfig settled
+    { graph = EachNode.mapWithKey FloatMinMax.rewriteNode settled, homes = homes }
+
+
+{-| Does the rest of `inline`.
+-}
+inlinePrepared : Maybe GivenRows.Rows -> Config.EcoConfig -> InlineInput -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
+inlinePrepared rows ecoConfig { graph, homes } =
+    inlineBodies rows ecoConfig graph
         |> Tuple.mapFirst (\(Mono.MonoGraph inlined) -> Mono.MonoGraph { inlined | memberHomes = homes })
 
 
-{-| Does what `inline` says, but for the homes of closures.
+{-| Returns the settings of the inliner for a build, with the functions that must not be inlined for the sake of `list.chunks`.
 -}
-inlineBodies : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
-inlineBodies ecoConfig monoGraph0 =
+inlineConfigOf : Config.EcoConfig -> Config.InlineConfig
+inlineConfigOf ecoConfig =
+    case ListTemplate.blacklist ecoConfig of
+        [] ->
+            ecoConfig.inline
+
+        extra ->
+            let
+                cfg =
+                    ecoConfig.inline
+            in
+            { cfg | blacklist = cfg.blacklist ++ extra }
+
+
+{-| Does what `inline` says of the bodies.
+-}
+inlineBodies : Maybe GivenRows.Rows -> Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoInlineSimplify.Metrics )
+inlineBodies rows ecoConfig monoGraph1 =
     let
         effectiveInlineConfig =
-            case ListTemplate.blacklist ecoConfig of
-                [] ->
-                    ecoConfig.inline
-
-                extra ->
-                    let
-                        cfg =
-                            ecoConfig.inline
-                    in
-                    { cfg | blacklist = cfg.blacklist ++ extra }
+            inlineConfigOf ecoConfig
 
         -- The report counts also list the bodies copied (`Metrics.copies`), which the check of value 8
         -- in `test.loopCheck` needs, and that of value 64.
@@ -818,21 +904,17 @@ inlineBodies ecoConfig monoGraph0 =
             modBy 2 (ecoConfig.test.loopCheck // 64) == 1
 
         reportedConfig =
-            { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 || checked }
-    in
-    let
-        monoGraph1 =
-            FloatMinMax.rewrite monoGraph0
+            { effectiveInlineConfig | report = effectiveInlineConfig.report || modBy 2 (ecoConfig.test.loopCheck // 8) == 1 || checked || FactsMode.modeFor ecoConfig /= Config.FactsOff }
     in
     if ecoConfig.inline.postMono then
         let
             ( Mono.MonoGraph optimized, metrics ) =
-                MonoInlineSimplify.optimize reportedConfig monoGraph1
+                InlineRun.optimize rows reportedConfig monoGraph1
         in
         if checked then
             ( Mono.MonoGraph
                 { optimized
-                    | nameCensus = Dict.union (Dict.fromList (MonoInlineSimplify.aloneCounts reportedConfig monoGraph1 (Mono.MonoGraph optimized) metrics)) optimized.nameCensus
+                    | nameCensus = Dict.union (Dict.fromList (InlineRun.aloneCounts reportedConfig monoGraph1 (Mono.MonoGraph optimized) metrics)) optimized.nameCensus
                 }
             , metrics
             )
@@ -853,10 +935,10 @@ The text returned is the census line of such sites, or empty when both settings 
 off. This step comes after `inline`, whose inlining creates such sites.
 
 -}
-knownCtorCase : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, String )
-knownCtorCase ecoConfig graph =
+knownCtorCase : Maybe GivenRows.Rows -> Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, String )
+knownCtorCase rows ecoConfig graph =
     if ecoConfig.repr.knownCtorCase || ecoConfig.inline.report then
-        KnownCtorCase.run { fold = ecoConfig.repr.knownCtorCase } graph
+        KnownCtorRun.run rows { fold = ecoConfig.repr.knownCtorCase } graph
             |> Tuple.mapSecond KnownCtorCase.renderStats
 
     else
@@ -874,10 +956,18 @@ Reachability is computed from the references in the current bodies.
 prune : Config.EcoConfig -> Mono.MonoGraph -> Mono.MonoGraph
 prune ecoConfig inlinedGraph =
     if ecoConfig.inline.pruneDead then
-        Prune.pruneAfterInline (AbiCloning.calledHomes inlinedGraph) inlinedGraph
+        Prune.pruneAfterInline (AbiCloningRun.calledHomes inlinedGraph) inlinedGraph
 
     else
         inlinedGraph
+
+
+{-| Does what `prune` does for a graph that has the nodes of a part of the program beside the rows of the others (`Prune.pruneBeside`). `others` has what each
+specialization that is not the build's own refers to in the whole program.
+-}
+pruneBeside : Maybe GivenRows.Rows -> Array.Array (Maybe (List Mono.SpecId)) -> Mono.MonoGraph -> Mono.MonoGraph
+pruneBeside rows others inlinedGraph =
+    Prune.pruneBeside (GivenRows.isOwn rows) others (AbiCloningRun.calledHomes inlinedGraph) inlinedGraph
 
 
 {-| Under `mono.validate` with `inline.pruneDead` on, checks that the graph is
@@ -973,7 +1063,7 @@ type alias GlobalOptResult =
     { goStats : MonoGlobalOptimize.GlobalOptStats
     , cseStats : MonoCse.Stats
     , cseCensus : Maybe String
-    , dedupeStats : CafDedupe.Stats
+    , dedupeStats : CafDedupeRun.Stats
     , cafCensusPre : Maybe String
     , hoistStats : CafHoist.Stats
     }
@@ -981,17 +1071,27 @@ type alias GlobalOptResult =
 
 {-| Returns the graph after `Compiler.MonoOpt.GlobalOptimize` global
 optimization, with its statistics, under the configuration's
-`mono.lss.stamp.census`, `mono.lss.report`, `mono.stagingReport` and `borrow`
+`mono.lss.stamp.census`, `mono.lss.report`, `names.stable`, `mono.stagingReport` and `borrow`
 settings. The value 4 in `test.permutePicks` makes one of its passes,
-`Compiler.MonoOpt.AbiCloning`, walk the nodes in reverse, as a probe for dependence
+`Compiler.MonoOpt.AbiCloningRun`, walk the nodes in reverse, as a probe for dependence
 on their order.
 -}
 globalOptCore : Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats )
 globalOptCore ecoConfig simplifiedGraph =
-    MonoGlobalOptimize.globalOptimizeWithStats
-        (Bitwise.and ecoConfig.test.permutePicks 4 /= 0)
-        ecoConfig.mono.lss.stamp.census
-        ecoConfig.mono.lss.report
+    globalOptCoreWithStages Nothing ecoConfig simplifiedGraph
+        |> (\( graph, stats, _ ) -> ( graph, stats ))
+
+
+{-| Does what `globalOptCore` does, and returns two of the graphs in between too.
+-}
+globalOptCoreWithStages : Maybe GivenRows.Rows -> Config.EcoConfig -> Mono.MonoGraph -> ( Mono.MonoGraph, MonoGlobalOptimize.GlobalOptStats, MonoGlobalOptimize.Stages )
+globalOptCoreWithStages rows ecoConfig simplifiedGraph =
+    MonoGlobalOptimize.globalOptimizeWithStages rows
+        { reverseWalk = Bitwise.and ecoConfig.test.permutePicks 4 /= 0
+        , census = ecoConfig.mono.lss.stamp.census
+        , report = ecoConfig.mono.lss.report
+        , stableKinds = ecoConfig.names.stable
+        }
         ecoConfig.mono.stagingReport
         ecoConfig.borrow
         simplifiedGraph
@@ -1023,12 +1123,12 @@ cse ecoConfig ( goGraph, goStats ) =
         -- default, merges repeated hashes of one value.
         ( cseGraph, cseStats ) =
             if cseCfg.enabled then
-                MonoCse.run
+                CseRun.run
                     { minCost = cseCfg.minCost, maxPerDef = cseCfg.maxPerDef, mode = MonoCse.General }
                     goGraph
 
             else if cseCfg.hashMerge then
-                MonoCse.run
+                CseRun.run
                     { minCost = cseCfg.minCost, maxPerDef = cseCfg.maxPerDef, mode = MonoCse.HashOnly }
                     goGraph
 
@@ -1039,14 +1139,14 @@ cse ecoConfig ( goGraph, goStats ) =
     , { goStats = goStats
       , cseStats = cseStats
       , cseCensus = cseCensus
-      , dedupeStats = CafDedupe.emptyStats
+      , dedupeStats = CafDedupeRun.emptyStats
       , cafCensusPre = Nothing
       , hoistStats = CafHoist.emptyStats
       }
     )
 
 
-{-| Returns the graph with equal definitions merged (`Compiler.MonoOpt.CafDedupe`)
+{-| Returns the graph with equal definitions merged (`Compiler.MonoOpt.CafDedupeRun`)
 when `cafMemo.dedupe` is on, recording the statistics in the result.
 
 Under `cafMemo.census`, the CAF census is then taken of the deduplicated
@@ -1061,10 +1161,10 @@ dedupe ecoConfig ( cseGraph, carry ) =
 
         ( optimizedGraph, dedupeStats ) =
             if cafMemo.dedupe then
-                CafDedupe.run cseGraph
+                CafDedupeRun.run cseGraph
 
             else
-                ( cseGraph, CafDedupe.emptyStats )
+                ( cseGraph, CafDedupeRun.emptyStats )
 
         cafCensusPre =
             if cafMemo.census then
@@ -1084,14 +1184,29 @@ Crashes when the limit `cafMemo.hoist.maxHoists` made the pass leave a candidate
 
 -}
 hoist : Config.EcoConfig -> ( Mono.MonoGraph, GlobalOptResult ) -> ( Mono.MonoGraph, GlobalOptResult )
-hoist ecoConfig ( optimizedGraph, carry ) =
+hoist =
+    hoistWith Nothing
+
+
+{-| Does what `hoist` does. With rows beside a part of the program (`Compiler.Facts.GivenRows`), which only a build has that moves constant data alone, it
+takes from them what it asks of the other specializations (`CafHoistRun.runBeside`).
+-}
+hoistWith : Maybe GivenRows.Rows -> Config.EcoConfig -> ( Mono.MonoGraph, GlobalOptResult ) -> ( Mono.MonoGraph, GlobalOptResult )
+hoistWith rows ecoConfig ( optimizedGraph, carry ) =
     let
         hoistCfg =
             ecoConfig.cafMemo.hoist
 
         ( hoistedGraph, hoistStats ) =
-            if hoistCfg.enabled || hoistCfg.constData then
-                CafHoist.run
+            if GivenRows.isMixed rows then
+                if hoistCfg.constData && not hoistCfg.enabled then
+                    CafHoistRun.runBeside { minNodes = hoistCfg.minNodes } rows optimizedGraph
+
+                else
+                    ( optimizedGraph, CafHoist.emptyStats )
+
+            else if hoistCfg.enabled || hoistCfg.constData then
+                CafHoistRun.run
                     { minNodes = hoistCfg.minNodes
                     , maxHoists = hoistCfg.maxHoists
                     , dataOnly = not hoistCfg.enabled
@@ -1123,7 +1238,7 @@ Returns the graph unchanged when `mono.validate` is off.
 checkClosureStaging : Config.EcoConfig -> Mono.MonoGraph -> Result String Mono.MonoGraph
 checkClosureStaging ecoConfig g =
     if ecoConfig.mono.validate then
-        case Staging.checkClosureStaging g of
+        case EachNode.messages Staging.checkClosureStaging g of
             [] ->
                 Ok g
 

@@ -1,7 +1,7 @@
 module Compiler.MonoOpt.InlineSimplifyNamesTest exposing (suite)
 
 {-| The post-monomorphization inliner, `Compiler.MonoOpt.InlineSimplify`, gives the names it binds
-in a copied body fresh names, `mono_inline_<n>`. The numbers are counted per node of the graph. If
+in a copied body fresh names, `mono_inline$<n>`. The numbers are counted per node of the graph. If
 two binders of one node got the same number, one could hide the other; if the count ran on from
 node to node, the names in one function would depend on the others.
 
@@ -27,7 +27,7 @@ Inlining `wrap` into `go` brings two calls of `twice` with it, which are inlined
 and `twice` use their parameters twice, so that the `let` of an argument that is computed, and its
 fresh name with it, survives simplification. The tests establish:
 
-  - no node binds the same `mono_inline_<n>` twice, and `go` binds at least two of them;
+  - no node binds the same `mono_inline$<n>` twice, and `go` binds at least two of them;
   - the names each node binds are the same under the seeds 0 to 6 of the setting `test.shuffle`.
     A seed other than 0 permutes the node numbers, and so can change the order the inliner takes
     the nodes in.
@@ -52,7 +52,7 @@ import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.InlineSimplify as MonoInlineSimplify
+import Compiler.MonoOpt.InlineRun as InlineRun
 import Expect
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
@@ -62,7 +62,7 @@ import TestLogic.TestPipeline as Pipeline
 -}
 suite : Test
 suite =
-    Test.describe "mono_inline_<n> names are per node (plans/incremental-front-end-03 B2)"
+    Test.describe "mono_inline$<n> names are per node (plans/incremental-front-end-03 B2)"
         [ Test.test "no two fresh binders in a node are equal, after inlines in two rounds" <|
             \_ ->
                 case inlined 0 of
@@ -103,7 +103,7 @@ suite =
 -}
 isFresh : String -> Bool
 isFresh =
-    String.startsWith "mono_inline_"
+    String.startsWith "mono_inline$"
 
 
 {-| Tells whether a name occurs more than once in `names`.
@@ -180,7 +180,7 @@ inlined with `inlineConfig`.
 inlined : Int -> Result String { monoGraph : Mono.MonoGraph }
 inlined seed =
     Pipeline.runToMonoWith (shuffled seed) fixture
-        |> Result.map (\a -> { monoGraph = Tuple.first (MonoInlineSimplify.optimize inlineConfig a.monoGraph) })
+        |> Result.map (\a -> { monoGraph = Tuple.first (InlineRun.optimize Nothing inlineConfig a.monoGraph) })
 
 
 {-| The default inliner settings with a threshold high enough for `wrap` to be inlined.

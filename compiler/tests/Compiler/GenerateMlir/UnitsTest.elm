@@ -32,9 +32,10 @@ Among what is not tested: that a constant split off a spec is not counted among 
 import Array
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.GenerateMlir.Units as Units
+import Compiler.GenerateMlir.UnitsRun as UnitsRun
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Registry as Registry
-import Compiler.MonoOpt.CafHoist as CafHoist
+import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Dict
 import Expect
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp)
@@ -95,7 +96,7 @@ suite =
             \_ ->
                 let
                     hoists =
-                        List.map (\i -> ( Mono.Global (modu "B") (CafHoist.hoistPrefix ++ String.fromInt i), "B_hoist_$_" ++ String.fromInt i )) (List.range 100 499)
+                        List.map (\i -> ( Mono.Global (modu "B") (CafHoistRun.hoistPrefix ++ String.fromInt i), "B_hoist_$_" ++ String.fromInt i )) (List.range 100 499)
                 in
                 Dict.get "author/proj:B" (planOf (entries ++ hoists)).buckets
                     |> Expect.equal (Just 1)
@@ -132,7 +133,7 @@ entries =
         ++ [ ( Mono.Global (modu "A") "a7_caf", "A_a7_caf_$_7" ) ]
         ++ List.map (\i -> ( Mono.Global (modu "B") ("b" ++ String.fromInt i), "B_b" ++ String.fromInt i ++ "_$_" ++ String.fromInt i )) (List.range 0 2)
         ++ [ ( Mono.Accessor "x", "accessor_x_$_1" )
-           , ( Mono.Global (modu "B") (CafHoist.hoistPrefix ++ "0"), "B_hoist_$_9" )
+           , ( Mono.Global (modu "B") (CafHoistRun.hoistPrefix ++ "0"), "B_hoist_$_9" )
            ]
 
 
@@ -159,7 +160,7 @@ planWith unitModules es =
         registry0 =
             List.foldl (\( g, sym ) reg -> Tuple.second (Registry.getOrCreateSpecId g Mono.MInt reg)) Registry.emptyRegistry es
     in
-    Units.plan { registry0 | unitModules = unitModules, symbols = Array.fromList (List.map Tuple.second es) }
+    UnitsRun.plan { registry0 | unitModules = unitModules, symbols = Array.fromList (List.map Tuple.second es) }
         (Array.fromList (List.map (\_ -> Just (Mono.MonoExtern Mono.MInt)) es))
 
 

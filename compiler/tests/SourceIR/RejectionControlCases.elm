@@ -32,6 +32,8 @@ uses the control's definitions. The cases, by where they come from:
     `Compiler.Monomorphize.Solver.EngineSpecWatchdogTest`): `wrapTwice`
     recurses at its own type and calls the polymorphic `size` at `List a`, and
     `count` is used at several unrelated types, one of them a list of another.
+  - Growth that ends: mutual recursion that uses its functions at larger types, but
+    a bounded number of times, or outside the cycle, or in code that nothing uses.
 
 The at-limit controls of `Compiler.Canonicalize.LimitErrorsTest` are not here
 but in `SourceIR.LimitBoundaryCases`, which only the size-limit oracle runs:
@@ -45,6 +47,7 @@ import Compiler.AST.SourceBuilder as SB
 import Compiler.BulkCheck exposing (TestCase, bulkCheck)
 import Compiler.IR.Source as Src
 import Expect exposing (Expectation)
+import SourceIR.Suite.Rejection exposing (fromSource, rejectedWith)
 import Test exposing (Test)
 
 
@@ -65,6 +68,20 @@ testCases : (Src.Module -> Expectation) -> List TestCase
 testCases expectFn =
     List.map (\( label, build ) -> { label = label, run = \_ -> expectFn (build ()) })
         (nameCases ++ unificationCases ++ finiteTypeCases ++ annotationCases ++ polymorphismCases)
+        ++ List.map (\( label, source ) -> { label = label, run = \_ -> withSource source expectFn }) growthThatEnds
+
+
+{-| Runs `expectFn` on the module `Test` with the declarations `source`, or fails if it does
+not parse.
+-}
+withSource : String -> (Src.Module -> Expectation) -> Expectation
+withSource source expectFn =
+    case (fromSource "" (rejectedWith "") source).program () of
+        Ok modul ->
+            expectFn modul
+
+        Err message ->
+            Expect.fail message
 
 
 {-| Programs whose names are distinct within each scope.
@@ -285,6 +302,236 @@ polymorphismCases =
                 ]
                 []
                 []
+      )
+    ]
+
+
+{-| Mutual recursion at larger types that has finitely many specializations, so the
+solver engine must accept it.
+-}
+growthThatEnds : List ( String, String )
+growthThatEnds =
+    [ ( "a chain of three variables that grow"
+      , """
+f : Int -> a1 -> a2 -> a3 -> Int
+f n a1 a2 a3 =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) [ n ] [ a1 ] [ a2 ]
+
+
+g : Int -> a1 -> a2 -> a3 -> Int
+g n a1 a2 a3 =
+    f n a1 a2 a3
+
+
+testValue : Int
+testValue =
+    f 9 1 1 1
+"""
+      )
+    , ( "a chain of five variables through three functions"
+      , """
+f : Int -> a1 -> a2 -> a3 -> a4 -> a5 -> Int
+f n a1 a2 a3 a4 a5 =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) [ n ] [ a1 ] [ a2 ] [ a3 ] [ a4 ]
+
+
+g : Int -> a1 -> a2 -> a3 -> a4 -> a5 -> Int
+g n a1 a2 a3 a4 a5 =
+    h n a1 a2 a3 a4 a5
+
+
+h : Int -> a1 -> a2 -> a3 -> a4 -> a5 -> Int
+h n a1 a2 a3 a4 a5 =
+    f n a1 a2 a3 a4 a5
+
+
+testValue : Int
+testValue =
+    f 9 1 1 1 1 1
+"""
+      )
+    , ( "two variables that change places"
+      , """
+f : Int -> a -> b -> Int
+f n a b =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) b a
+
+
+g : Int -> a -> b -> Int
+g n a b =
+    f n a b
+
+
+testValue : Int
+testValue =
+    f 5 1 "x"
+"""
+      )
+    , ( "three variables that change places"
+      , """
+f : Int -> a -> b -> c -> Int
+f n a b c =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) b c a
+
+
+g : Int -> a -> b -> c -> Int
+g n a b c =
+    f n a b c
+
+
+testValue : Int
+testValue =
+    f 7 1 "x" [ 'c' ]
+"""
+      )
+    , ( "a type that is wrapped and unwrapped"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) [ x ]
+
+
+g : Int -> List a -> Int
+g n xs =
+    case xs of
+        x :: _ ->
+            f n x
+
+        [] ->
+            0
+
+
+testValue : Int
+testValue =
+    f 4 1
+"""
+      )
+    , ( "larger types outside the cycle"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        size [ [ x ] ]
+
+    else
+        size [ x ] + g (n - 1) x
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+size : a -> Int
+size _ =
+    1
+
+
+testValue : Int
+testValue =
+    f 4 1 + f 4 [ 1 ]
+"""
+      )
+    , ( "a growing cycle that nothing uses"
+      , """
+f : Int -> a -> Int
+f n x =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) [ x ]
+
+
+g : Int -> a -> Int
+g n x =
+    f n x
+
+
+used : Int -> Int
+used n =
+    n + 1
+
+
+testValue : Int
+testValue =
+    used 1
+"""
+      )
+    , ( "a chain of variables in local functions"
+      , """
+use : Int -> Int
+use k =
+    let
+        ev : Int -> a1 -> a2 -> a3 -> a4 -> Int
+        ev n a1 a2 a3 a4 =
+            if n <= 0 then
+                0
+
+            else
+                1 + od (n - 1) [ n ] [ a1 ] [ a2 ] [ a3 ]
+
+        od : Int -> a1 -> a2 -> a3 -> a4 -> Int
+        od n a1 a2 a3 a4 =
+            if n <= 0 then
+                0
+
+            else
+                1 + ev (n - 1) a1 a2 a3 a4
+    in
+    ev k 1 1 1 1 + od k 1 1 1 1
+
+
+testValue : Int
+testValue =
+    use 12
+"""
+      )
+    , ( "more fields for a record at each turn"
+      , """
+more : Maybe { r | x : Int } -> Maybe { r | x : Int, y : Int }
+more _ =
+    Nothing
+
+
+f : Int -> Maybe { r | x : Int } -> Int
+f n r =
+    if n <= 0 then
+        0
+
+    else
+        1 + g (n - 1) (more r)
+
+
+g : Int -> Maybe { r | x : Int } -> Int
+g n r =
+    f n r
+
+
+testValue : Int
+testValue =
+    f 6 (Just { x = 3 }) + f 6 (Just { x = 3, z = 'c' })
+"""
       )
     ]
 

@@ -2,7 +2,7 @@ module Compiler.GenerateMlir.Layouts exposing
     ( Layouts, empty, fromCtorShapes, withReprInfo
     , ctorShapes, nullable, tagForm, isTagged
     , Guard, withGuard
-    , Entry, entryOf, allCtorShapes, describedShapes, describedNullable, describedTagForms, isErasedWrapper, eraseType
+    , Entry, entryOf, allCtorShapes, laidOutTypes, describedShapes, describedNullable, describedTagForms, isErasedWrapper, eraseType
     )
 
 {-| Code generation asks how the values of a custom type are represented: which
@@ -28,7 +28,7 @@ that of the graph. `printShapes`, `erasedKeys`, `nullable` and `tagged` are thos
 @docs Layouts, empty, fromCtorShapes, withReprInfo
 @docs ctorShapes, nullable, tagForm, isTagged
 @docs Guard, withGuard
-@docs Entry, entryOf, allCtorShapes, describedShapes, describedNullable, describedTagForms, isErasedWrapper, eraseType
+@docs Entry, entryOf, allCtorShapes, laidOutTypes, describedShapes, describedNullable, describedTagForms, isErasedWrapper, eraseType
 
 -}
 
@@ -282,6 +282,32 @@ entryOf t (Layouts l _) =
 allCtorShapes : Layouts -> Mono.LayoutMap (List Mono.CtorShape)
 allCtorShapes (Layouts l _) =
     l.ctorShapes
+
+
+{-| Returns the types that any of the five tables has. For every other type, `entryOf`
+gives an entry with nothing in it.
+-}
+laidOutTypes : Layouts -> Mono.LayoutMap ()
+laidOutTypes (Layouts l _) =
+    let
+        addKeys : Mono.LayoutMap v -> Mono.LayoutMap () -> Mono.LayoutMap ()
+        addKeys table acc0 =
+            Mono.layoutMapFoldl
+                (\t _ acc ->
+                    if Mono.layoutMapMember t acc then
+                        acc
+
+                    else
+                        Mono.layoutMapInsert t () acc
+                )
+                acc0
+                table
+    in
+    Mono.layoutMapMap (\_ _ -> ()) l.ctorShapes
+        |> addKeys l.printShapes
+        |> addKeys l.erasedKeys
+        |> addKeys l.nullable
+        |> addKeys l.tagged
 
 
 {-| Returns the constructors that the custom type `t` is described with to the runtime:

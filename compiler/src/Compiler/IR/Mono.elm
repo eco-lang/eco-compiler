@@ -131,6 +131,7 @@ import Compiler.Core.Name exposing (Name)
 import Compiler.Core.TypeIds as TypeIds exposing (MVarId)
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.DecisionTree.Test as DT
+import Compiler.IR.Mono.Loaded exposing (Loaded)
 import Data.BitSet as BitSet exposing (BitSet)
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
@@ -533,9 +534,8 @@ eqKeySpec a b =
 {-| Returns whether two types have the same layout key, the key that ignores
 lambda sets. The `LayoutMap` maps compare types exactly as this does.
 
-`eqLayout` also ignores lambda sets but is finer than this: it compares leaves
-with `==`, so it tells apart `MVar` ids, and `MVar _ CNumber` from `MInt`,
-which the key treats as one.
+`eqLayout` also ignores lambda sets but is finer than this: it tells apart
+`MVar _ CNumber` from `MInt`, which the key treats as one.
 
 -}
 eqKeyLayout : MonoType -> MonoType -> Bool
@@ -2446,13 +2446,43 @@ widenSets monoType =
 {-| Returns whether two types are the same apart from the annotations on their
 arrows.
 
-It is finer than `eqKeyLayout`: leaves are compared with `==`, so `MVar` ids
-count, and `MVar _ CNumber` differs from `MInt`.
+Two `MVar _ CEcoValue` are the same whatever their ids, as in `eqKeyLayout`: the
+value is boxed in both, and an id is only a number that one run gave. A type
+read from a file has other ids than the type that was written.
+
+It is finer than `eqKeyLayout`: every other leaf is compared with `==`, so
+`MVar _ CNumber` differs from `MInt`.
+
+It answers whether code made for one type can be given a value of the other. No
+caller may need more of it, such as that two variables are the same variable:
+
+  - `Compiler.MonoOpt.Instances` puts the closures of one lambda-set member in
+    groups by signature. Closures in one group must still have the same captures
+    and the same code (`Fingerprint`) before a call may name one of them.
+  - `Compiler.MonoOpt.AbiCloning` looks for the group that a call fits. At most
+    one group has the whole signature. More can fit a partial application, and
+    then the call gets none.
+  - `Compiler.MonoOpt.AbiCloning` (`matchSpec`, `papResolve`) and
+    `Compiler.MonoOpt.Borrow.LssFacts` (`matchGlobal`) look for the specialization
+    of one global that a call fits, and take it only when it is the only one. Two
+    specializations of a global never differ in the ids alone, because the spec
+    key ignores them.
+  - `Compiler.Monomorphize.Solver.Translate` (`refineAccessType`) compares a type
+    that has no `MVar`, so ids do not come into it.
+
+A variable does not fit a known type. So what fits a call has the representation of
+the call's own type everywhere. That it is also the function that arrives there
+follows from what the callers know of the member, and from every type of
+one value having the same layout (MONO_029): where the call's type has a variable, so
+has the type of the function that is called.
 
 -}
 eqLayout : MonoType -> MonoType -> Bool
 eqLayout a b =
     case ( a, b ) of
+        ( MVar _ CEcoValue, MVar _ CEcoValue ) ->
+            True
+
         ( MFunction _ argsA retA, MFunction _ argsB retB ) ->
             eqLayoutList argsA argsB && eqLayout (Hash.value retA) (Hash.value retB)
 
@@ -3461,7 +3491,7 @@ compiles to a template op, and names the code its function parameter can only
 be; ABI cloning fills it in. `memberHomes` gives, for a member that is a
 closure, the one specialization whose copy of it a call may name; the inlining step fills
 it in, before it copies anything, and a member that is not in it has none (see
-`Compiler.MonoOpt.LambdaHome`).
+`Compiler.MonoOpt.LambdaHomeRun`).
 
 `lambdaFacts` is what the monomorphizer says about the lambdas for that step.
 
@@ -3471,6 +3501,7 @@ it in, before it copies anything, and a member that is not in it has none (see
 type MonoGraph
     = MonoGraph
         { nodes : Array (Maybe MonoNode)
+        , loaded : Loaded -- which specializations `nodes` has; the others may be there and not be loaded
         , main : MainInfo
         , registry : SpecializationRegistry
         , ctorShapes : LayoutMap (List CtorShape)

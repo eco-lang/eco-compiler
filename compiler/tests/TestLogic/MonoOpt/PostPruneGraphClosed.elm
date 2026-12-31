@@ -39,7 +39,7 @@ What a graph must satisfy:
     of `MonoGraphIntegrity.localVarScopingChecks`;
   - _pruned_ (pruned graph only): every live spec is reachable from the roots
     over those same references and the homes of the lambdas its calls can reach, which
-    ABI cloning will make them name (`Compiler.MonoOpt.AbiCloning.calledHomes`);
+    ABI cloning will make them name (`Compiler.MonoOpt.AbiCloningRun.calledHomes`);
   - _registry agrees_ (pruned graph only): a spec has a `reverseMapping` entry
     exactly when it is live.
 
@@ -57,7 +57,7 @@ import Array exposing (Array)
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Compiler.Pipeline.Steps as Steps
 import Expect exposing (Expectation)
 import Set exposing (Set)
@@ -82,7 +82,7 @@ expectClosedAfterPrune srcModule =
                     Pipeline.productionConfig
 
                 pruned =
-                    Steps.prune config (Tuple.first (Steps.knownCtorCase config (Tuple.first (Steps.inline config artifacts.monoGraph))))
+                    Steps.prune config (Tuple.first (Steps.knownCtorCase Nothing config (Tuple.first (Steps.inline config artifacts.monoGraph))))
 
                 optimized =
                     artifacts.optimizedMonoGraph
@@ -233,7 +233,7 @@ unreachableIssues ((Mono.MonoGraph g) as graph) =
                 :: (Maybe.map List.singleton g.flagsDecoder |> Maybe.withDefault [])
 
         homes =
-            AbiCloning.calledHomes graph
+            AbiCloningRun.calledHomes graph
 
         withHomes =
             Array.indexedMap (\specId -> Maybe.map (\refs -> homes specId ++ refs)) (references graph)

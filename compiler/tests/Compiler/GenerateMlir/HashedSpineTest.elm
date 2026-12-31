@@ -30,7 +30,9 @@ import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.HashedSpine as HashedSpine
+import Compiler.GenerateMlir.HashedSpineRun as HashedSpineRun
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Expect
 import Kv
 import Test exposing (Test)
@@ -70,15 +72,15 @@ suite =
                     |> Expect.equal (Mono.MonoTailCall "f" [] tT)
         , Test.test "worthPushing: a custom if with a constructor branch, but not variables only or an Int if" <|
             \_ ->
-                [ HashedSpine.worthPushing ctorBySpec Kv.empty ifExpr
-                , HashedSpine.worthPushing ctorBySpec Kv.empty (Mono.MonoIf [ ( cond, tVar ) ] tVar tT)
-                , HashedSpine.worthPushing ctorBySpec Kv.empty (Mono.MonoIf [ ( cond, Mono.MonoLiteral (Mono.LInt 1) Mono.MInt ) ] (Mono.MonoLiteral (Mono.LInt 2) Mono.MInt) Mono.MInt)
+                [ HashedSpine.worthPushing (Reads.fromSome (Reads.everything 8) "constructor" (\specId -> Kv.get specId ctorBySpec)) (Reads.fromAll (Reads.everything 0) "hashed worker" Array.empty) ifExpr
+                , HashedSpine.worthPushing (Reads.fromSome (Reads.everything 8) "constructor" (\specId -> Kv.get specId ctorBySpec)) (Reads.fromAll (Reads.everything 0) "hashed worker" Array.empty) (Mono.MonoIf [ ( cond, tVar ) ] tVar tT)
+                , HashedSpine.worthPushing (Reads.fromSome (Reads.everything 8) "constructor" (\specId -> Kv.get specId ctorBySpec)) (Reads.fromAll (Reads.everything 0) "hashed worker" Array.empty) (Mono.MonoIf [ ( cond, Mono.MonoLiteral (Mono.LInt 1) Mono.MInt ) ] (Mono.MonoLiteral (Mono.LInt 2) Mono.MInt) Mono.MInt)
                 ]
                     |> Expect.equal [ True, False, False ]
         , Test.test "promote: a builder gets a worker, a pass-through is demanded but not kept" <|
             \_ ->
-                HashedSpine.promote Config.default (facts Config.default) ctorBySpec
-                    |> (\p -> ( keys p.promoted, p.demanded ))
+                HashedSpineRun.promote Config.default constructors (rows Config.default)
+                    |> (\p -> ( List.map Tuple.first (Reads.wholeRows p.promoted), p.demanded ))
                     |> Expect.equal ( [ builderSpec ], 2 )
         , Test.test "promote: nothing while hashedSpine is off" <|
             \_ ->
@@ -86,21 +88,14 @@ suite =
                     default =
                         Config.default
                 in
-                HashedSpine.promote { default | hashedSpine = False } (facts default) ctorBySpec
-                    |> (\p -> ( keys p.promoted, p.demanded ))
+                HashedSpineRun.promote { default | hashedSpine = False } constructors (rows default)
+                    |> (\p -> ( List.map Tuple.first (Reads.wholeRows p.promoted), p.demanded ))
                     |> Expect.equal ( [], 0 )
         ]
 
 
 
 -- ====== FIXTURES ======
-
-
-{-| Returns the keys of a table in ascending order.
--}
-keys : Kv.Kv Int a -> List Int
-keys kv =
-    List.sort (Kv.foldUnordered (\k _ acc -> k :: acc) [] kv)
 
 
 {-| The module `Main`, which defines `T` and the functions.
@@ -261,11 +256,18 @@ closureOf uid body =
         (Mono.mFunction Mono.topPoison [ Mono.MInt ] tT)
 
 
-{-| Returns the facts of `nodes` under the settings `config`.
+{-| Returns the rows of `nodes` under the settings `config`.
 -}
-facts : Config.EcoConfig -> Array.Array (Maybe HashedSpine.Facts)
-facts config =
-    Array.map (Maybe.map (HashedSpine.factsOf config)) nodes
+rows : Config.EcoConfig -> Reads.SpecTable HashedSpine.Row
+rows config =
+    Reads.fromAll (Reads.everything 0) "row" (Array.map (Maybe.andThen (HashedSpine.rowOf config)) nodes)
+
+
+{-| The constructors of the program, by SpecId.
+-}
+constructors : Reads.SpecTable Mono.CtorShape
+constructors =
+    Reads.fromSome (Reads.everything (Array.length nodes)) "constructor" (\specId -> Kv.get specId ctorBySpec)
 
 
 {-| The nodes of the program that `promote` is tested on, by SpecId. Node 0 is a pair of

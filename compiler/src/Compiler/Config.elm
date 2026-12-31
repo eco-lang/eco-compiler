@@ -6,7 +6,7 @@ module Compiler.Config exposing
     , ordinaryMaybes
     , InlineName, parseInlineName
     , ReprConfig, defaultRepr
-    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+    , BorrowConfig, BorrowReify(..), CafHoistConfig, NamesConfig, UnitCache(..), unitCacheFromString, FactsUse(..), factsUseFromString, CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine(..), SpecLimits, defaultLimits, defaultLss, monoEngineFromString
     )
 
 {-| The compiler's tunable settings live here: their defaults, the decoder for
@@ -58,7 +58,7 @@ order swap their values and still compile.
 @docs ordinaryMaybes
 @docs InlineName, parseInlineName
 @docs ReprConfig, defaultRepr
-@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
+@docs BorrowConfig, BorrowReify, CafHoistConfig, NamesConfig, UnitCache, unitCacheFromString, FactsUse, factsUseFromString, CacheLimits, defaultCacheLimits, typeDescsOn, bundleOn, TestConfig, CafMemoConfig, CseConfig, GcConfig, ListConfig, LssConfig, LssStampConfig, MonoConfig, MonoEngine, SpecLimits, defaultLimits, defaultLss, monoEngineFromString
 
 -}
 
@@ -150,6 +150,12 @@ earlier build left. The output is the same either way, so the setting has no
 token. It is off in `default` and on in `devDefaults`; `Terminal.Make` turns it
 on for `eco run`. Builds of JavaScript and HTML ignore it.
 
+`endEarly` lets a build that keeps caches write the kept output of the last good
+build and stop, when it finds that nothing has changed
+(`Compiler.Pipeline.KeptOutput`). It does nothing with `incremental` off, or in a
+build that checks or reports something. Off, the output is not kept either. The
+output is the same either way, so the setting has no token. It is on in `default`.
+
 -}
 type alias EcoConfig =
     { inline : InlineConfig
@@ -189,6 +195,7 @@ type alias EcoConfig =
     , names : NamesConfig
     , test : TestConfig
     , incremental : Bool
+    , endEarly : Bool
     }
 
 
@@ -222,7 +229,9 @@ are therefore off while `inject` is set.
     every demanded spec's stored type and translates it again, 4, with
     `loopCheck`, leaves out of the logged reads the facts that a spec's
     definition does not name, 8, with the value 256 of `loopCheck`, takes every
-    type named `Maybe` out of the layouts that code generation may read.
+    type named `Maybe` out of the layouts that code generation may read, 16, with
+    the value 512 of `loopCheck`, takes away every signature that the slices ask
+    for.
   - `freshVars` gives every boxed type variable of a demand its own fresh id.
   - `permutePicks` is a bitmask of representative picks made the other way
     round: 1 the last template to reach a `$hashed` worker, 2 the last type
@@ -244,7 +253,12 @@ are therefore off while `inject` is set.
     every read of a type's layout in code generation against the key of the
     unit it is read for (`Compiler.GenerateMlir.Layouts`): a read of a layout
     that the key does not cover stops the compiler. Its counts are on a line of
-    their own, `LAYOUTS`.
+    their own, `LAYOUTS`. 512 checks every read of another specialization in code
+    generation against what the slice of the unit asks for
+    (`Compiler.GenerateMlir.Slices.asksOf`): each unit is generated from tables
+    with nothing else in them, and a read of anything else stops the compiler. Its
+    counts are on the line `READS`. A unit that comes from the fragment cache is
+    not generated, so the last two need that cache off.
   - `loopSample`, when above 0, is about how many specs the checks 2, 4 and 16
     take. At 0, checks 2 and 16 take all of them and check 4 about 200.
   - `loopDump`, when not empty, is the file the rows of those checks go to. With
@@ -349,6 +363,19 @@ left off in a build where a stored entry could not be trusted or a report needs
 the work done, as `Compiler.GenerateMlir.Backend` and `SpecState` decide.
 Neither has a token.
 
+`facts` is what a build does with the facts about its specializations and lambdas
+that a later build would need to skip the passes after monomorphization
+(`Compiler.Facts`), as `FactsUse` says. It is `FactsOff` in `default` and has no token. `FactsSkip` is the value that
+leaves work out, and it is not the default yet: a build with it is still slower after most edits than one that keeps no
+facts (plans/per-module-work-skipping.md, stage 6). It needs both caches,
+so it does nothing unless `incremental` is on, and `Compiler.Facts.Mode` lists the settings it is left off with.
+
+`factsMost` is how much of the program a build may look at when it runs those passes on the parts
+that an edit concerns, in percent of the specializations of the last build. Past it the build
+does everything, as one without facts does (`Compiler.Facts.Predict.TooMany`). It is 50 in `default`, and
+0 or less means no limit. It has no token: it says how the output is made and never what it is, and the facts that are
+kept are the same either way.
+
 `monoKeys` computes stable keys for the definitions the monomorphizer reads, for
 specializations and for lambda-set members
 (`Compiler.Monomorphize.Solver.MonoKeys`), without changing what is emitted. It
@@ -382,6 +409,8 @@ type alias NamesConfig =
     , slicesDump : String
     , unitCache : UnitCache
     , specState : UnitCache
+    , facts : FactsUse
+    , factsMost : Int
     , cacheLimits : CacheLimits
     }
 
@@ -445,6 +474,56 @@ unitCacheFromString s =
             Nothing
 
 
+{-| What a build does with the facts about its specializations (`names.facts`, `Compiler.Facts`).
+
+With `FactsOn` it writes them for the next build. With `FactsPredict` it also works out from those of the last build which parts of the
+program an edit changes, makes everything all the same, and fails when a part changed that was not predicted. With `FactsVerify` it
+does all that, and makes its output a second time from the facts it wrote.
+
+With `FactsPartial` it first makes the parts that an edit concerns the way a build would that leaves the others out: from their own
+nodes and the facts of the last build (`Compiler.Facts.PartialRun`). Then it makes everything, as with `FactsPredict`, and fails when a part
+that was made both ways did not come out the same. These three are for tests.
+
+With `FactsSkip` it makes those parts in the same way and nothing else: the output is put together from them and from what the fragment cache has of the
+other parts, and the facts of the other parts stay as they are. When that cannot be done it makes everything and writes all facts, as with `FactsOn`.
+
+-}
+type FactsUse
+    = FactsOff
+    | FactsOn
+    | FactsPredict
+    | FactsVerify
+    | FactsPartial
+    | FactsSkip
+
+
+{-| Returns the `FactsUse` that `s` names, `"off"`, `"on"`, `"predict"`, `"verify"`, `"partial"` or `"skip"`, or `Nothing` for any other string.
+-}
+factsUseFromString : String -> Maybe FactsUse
+factsUseFromString s =
+    case s of
+        "off" ->
+            Just FactsOff
+
+        "on" ->
+            Just FactsOn
+
+        "predict" ->
+            Just FactsPredict
+
+        "verify" ->
+            Just FactsVerify
+
+        "partial" ->
+            Just FactsPartial
+
+        "skip" ->
+            Just FactsSkip
+
+        _ ->
+            Nothing
+
+
 {-| Tells whether code generation emits type descriptors: `typeDescs` with
 `stable` on. With `stable` off the program gets the type table whatever
 `typeDescs` says.
@@ -485,6 +564,7 @@ prints a census on stderr.
 
 `enabled` is off by default. When it is on, `hash` gets `cse=1`, and a token
 for each of the two limits that differs from `default`. `report` has no token.
+With `enabled` on, a build keeps no facts for the next one (`Compiler.Facts.Mode`).
 
 `hashMerge`, on by default, runs the pass in its hash-only mode when `enabled`
 is off: it merges the repeated hashes (`FNV.hash`) of one local variable within
@@ -536,6 +616,8 @@ only when `report`, `validate` or `reify = RRc` is also on, and it returns the
 program unchanged, in both `BorrowReify` modes; its products are a census and
 checks, under `report` and `validate`. No borrow setting has a token in
 `hash`.
+
+A build with `report` or `validate` keeps no facts for the next one (`Compiler.Facts.Mode`).
 
 -}
 type alias BorrowConfig =
@@ -752,6 +834,7 @@ The rest belong to `MonoInlineSimplify`:
     stage to the point of application. `raiseAppliedShareMin` is a percentage:
     a specialization is raised only if at least that share of its saturated
     call results are applied, and at zero or less every candidate is raised.
+    With it on, a build keeps no facts for the next one (`Compiler.Facts.Mode`).
   - `maxPerFunction` caps the inlines into one function.
   - `kernelFactsDce` lets dead-binding removal drop a kernel call that the
     kernel facts mark droppable.
@@ -826,6 +909,8 @@ no effect without `enabled`. `dedupe` merges structurally identical nullary
 specializations into one. `hoist` holds the settings of CAF hoisting. `census`
 prints a census of CAF opportunities on stderr.
 
+With `dedupe` on, a build keeps no facts for the next one (`Compiler.Facts.Mode`).
+
 `enabled` and `dedupe` each have a token in `hash` when on, and `scalars` one
 when it is on together with `enabled`; `census` has none.
 
@@ -850,7 +935,10 @@ a program that needs more fails to compile, with a message that says to raise it
 constant data that contains a non-empty list, a tuple or a record. That moves no
 computation. `constData` is on in `default` and off in `devDefaults`.
 
-`hash` gets one token when `enabled` is on and another when only `constData` is;
+With `enabled` on, a build keeps no facts for the next one (`Compiler.Facts.Mode`).
+
+`hash` gets one token when `enabled` is on, with a second when `constData` is off then,
+and another when only `constData` is on;
 either way, it also gets a token for each of the two limits that differs from
 `default`.
 
@@ -1041,9 +1129,10 @@ default =
     , constThunksReport = False
     , repr = defaultRepr
     , native = defaultNative
-    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, cacheLimits = defaultCacheLimits }
+    , names = { stable = True, typeDescs = True, monoKeys = False, monoKeysDump = "", monoKeysParts = 7, dump = "", unitsDump = "", bundle = True, slicesDump = "", unitCache = CacheOn, specState = CacheOn, facts = FactsOff, factsMost = 50, cacheLimits = defaultCacheLimits }
     , test = { shuffle = 0, shuffleSolver = False, staleCheck = False, pruneDead = False, inject = 0, freshVars = False, permutePicks = 0, itemTimes = False, loopCheck = 0, loopSample = 0, loopDump = "" }
     , incremental = False
+    , endEarly = True
     }
 
 
@@ -1312,6 +1401,7 @@ decoderWith base =
         |> D.apply (D.optionalField "names" (namesDecoder base.names) base.names)
         |> D.apply (D.optionalField "test" (testDecoder base.test) base.test)
         |> D.apply (D.optionalField "incremental" D.bool base.incremental)
+        |> D.apply (D.optionalField "endEarly" D.bool base.endEarly)
 
 
 {-| Produces a decoder for the `test` object, each key falling back to `base`.
@@ -1334,7 +1424,8 @@ testDecoder base =
 
 {-| Produces a decoder for the `names` object, each key falling back to `base`.
 A `unitCache` or `specState` string that `unitCacheFromString` does not
-recognize gives `base`'s value.
+recognize gives `base`'s value, and so does a `facts` string that `factsUseFromString` does not. The build that reads
+the file fails for such a string before it uses the result (`Builder.Eco.Config.loadBase`).
 -}
 namesDecoder : NamesConfig -> D.Decoder x NamesConfig
 namesDecoder base =
@@ -1350,6 +1441,8 @@ namesDecoder base =
         |> D.apply (D.optionalField "slicesDump" D.string base.slicesDump)
         |> D.apply (D.map (Maybe.withDefault base.unitCache) (D.optionalField "unitCache" (D.map unitCacheFromString D.string) Nothing))
         |> D.apply (D.map (Maybe.withDefault base.specState) (D.optionalField "specState" (D.map unitCacheFromString D.string) Nothing))
+        |> D.apply (D.map (Maybe.withDefault base.facts) (D.optionalField "facts" (D.map factsUseFromString D.string) Nothing))
+        |> D.apply (D.optionalField "factsMost" D.int base.factsMost)
         |> D.apply
             (D.pure CacheLimits
                 |> D.apply (D.optionalField "cacheMaxKB" D.int base.cacheLimits.maxKB)
@@ -1807,7 +1900,8 @@ build's mode gets the same key as no file at all. No token comes from any
 `report` setting, `cafMemo.census`, `constThunksReport`, `hashedCensus`,
 `mono.diffDump`, `mono.validate`, `mono.limits`, `repr.validate`, `gc`, any
 `borrow` setting, any `native` setting, `monoKeysParts`, the dump files and the
-two caches of `names`, `incremental`, or any `test` setting but the two shuffles.
+two caches, the `facts` and the `factsMost` of `names`, `incremental`, `endEarly`, or any `test` setting but the two
+shuffles.
 
 Many switches have a token only when on, some only when off, and many limits
 only when they differ from `default`. Among the engines, `EngineSolver` and
@@ -1927,12 +2021,18 @@ hash cfg =
                      else
                         "cafhD=1"
                     )
-                        :: ((if cfg.cafMemo.hoist.minNodes /= default.cafMemo.hoist.minNodes then
-                                [ "cafhN=" ++ String.fromInt cfg.cafMemo.hoist.minNodes ]
+                        :: ((if cfg.cafMemo.hoist.enabled && not cfg.cafMemo.hoist.constData then
+                                [ "cafhC=0" ]
 
                              else
                                 []
                             )
+                                ++ (if cfg.cafMemo.hoist.minNodes /= default.cafMemo.hoist.minNodes then
+                                        [ "cafhN=" ++ String.fromInt cfg.cafMemo.hoist.minNodes ]
+
+                                    else
+                                        []
+                                   )
                                 ++ (if cfg.cafMemo.hoist.maxHoists /= default.cafMemo.hoist.maxHoists then
                                         [ "cafhM=" ++ String.fromInt cfg.cafMemo.hoist.maxHoists ]
 

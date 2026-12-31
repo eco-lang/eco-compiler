@@ -2165,13 +2165,15 @@ choiceEncoderD choice tb =
 
 {-| The version of the binary format of both graphs, written as their first
 byte. It must change with any change to the layout, so that an artifact in an
-older layout fails to decode rather than decoding into the wrong values. The type
+older layout fails to decode rather than decoding into the wrong values. It must
+change too when typed local optimization makes other code of the same module, so
+that the packages compiled before are compiled again. The type
 environment that a file holds after a graph (`Compiler.IR.Typed.TypeEnv`) has no
 version of its own, so a change to its layout counts too.
 -}
 typedGraphFormatVersion : Int
 typedGraphFormatVersion =
-    11
+    12
 
 
 {-| A decoder that reads the format-version byte and fails unless it is

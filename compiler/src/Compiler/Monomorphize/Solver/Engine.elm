@@ -2,13 +2,13 @@ module Compiler.Monomorphize.Solver.Engine exposing
     ( S, Step, Failure(..), WorkItem(..)
     , MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
     , traverse, traverseNonempty, foldlS, liftIO
-    , freshVar, enqueueSpec, scheduleReferenced, strictlyContains
+    , freshVar, enqueueSpec, scheduleReferenced, withinSpecLimits, Growth, noGrowth
     , StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite(..), recordWrite, familyNumber
     , ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
     , freshStore, resetItem, arraySetGrowing
     , mvarIdKey, pointKey
     , GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken(..), SigMember(..), membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+    , AliasKey, AliasVerdict(..), ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey(..), KeyQualifier(..), MemberKey(..), MemberSource(..), MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry(..), QPre(..), QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, closeBinding, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken(..), SigMember(..), membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
     )
 
 {-| Translating one specialization of a program reads and extends facts that
@@ -84,13 +84,13 @@ of `LssStats` do more than count (see its docstring).
 @docs S, Step, Failure, WorkItem
 @docs MonoKeys, MonoKeysRecord, MonoKeysCensus, disabledMonoKeys, recordFilingType
 @docs traverse, traverseNonempty, foldlS, liftIO
-@docs freshVar, enqueueSpec, scheduleReferenced, strictlyContains
+@docs freshVar, enqueueSpec, scheduleReferenced, withinSpecLimits, Growth, noGrowth
 @docs StaleLog, StaleDemand, emptyStaleLog, recordDemand, LoopWrite, recordWrite, familyNumber
 @docs ReadGuard, withGuard, noteRead, unionFact, targetFact, kernelFact, kernelText, ifaceNodeOf, ifaceNodeOfId, linkedNodeOf, unionOf, classOf, classesFor, kernelAliasesOf
 @docs freshStore, resetItem, arraySetGrowing
 @docs mvarIdKey, pointKey
 @docs GlobalRef, globalIdOf, globalRef, mintGlobalId, nodeOf, nodeOfMono, nodeOfId, nodeGlobals, annotationOf, annotationOfId, lssSignatureOf, putLssSignature
-@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken, SigMember, membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
+@docs AliasKey, AliasVerdict, ArrowFact, Env, GroundingStats, ItemAux, LayoutQualStats, LssMemberTable, LssSignature, LssStats, FamilyKey, KeyQualifier, MemberKey, MemberSource, MonoMemo, NumberInstance, NumberMultiEntry, OpenLets, QEntry, QPre, QShadowStats, SettledStats, SigFlowStats, SpecTally, bumpAppliedArrow, bumpArgFlowCensus, bumpArgFlowCensusBy, bumpCompletionJoin, bumpCompletionJoinNoop, bumpEdgeInstalled, bumpFlowDegraded, bumpKernelFactHit, bumpKernelLicensed, bumpTopMixedFlexSig, bumpWidenedByCf, bumpWidenedByKernel, bumpWidenedBySigSize, clearResidualReads, clearedAux, closeBinding, consS, consDeepS, crashFailure, emptyItemAux, emptyLssStats, emptyMemberTable, emptyMonoMemo, groundSetMembers, groundStandaloneMemberIdFor, insertVar, markDirty, rootTieKey, internMemberKey, isLocalMultiTarget, isScalarVar, kernelMemberIdFor, annoToken, lambdaInstanceMemberId, layoutQualKey, localInstanceTagFor, localVarInfo, lookupCallMemo, lookupSchemeMono, lookupVar, memberIdFor, memberKeyToString, memberTokens, parseCaptureSig, printCaptureSig, CaptureSigEntry, SigToken, SigMember, membersClass, memoizedSignatureTrivial, mixTag, qualifiedRawKey, notePendingFailure, numberMultiRootType, papMemberIdFor, papMemberKey, putAliasVerdict, putCallMemo, putSchemeMono, recordLocalInstance, recordMuTied, widenConsumed, recordNumberInstance, recordSpecWidenedKey, renderCaptureSig, renderFailure, restoredAux, scoped, specIdsForGlobal, specWidenedKeyOf, srcLambdaKey, standaloneMemberGlobal, standaloneMemberIdFor, standaloneMemberKernel, trivialSignature, withCaptureSig, withLocalMulti, withNumberMulti, withScratchStore
 
 -}
 
@@ -215,7 +215,6 @@ type alias StaleDemand =
 emptyStaleLog : Bool -> StaleLog
 emptyStaleLog on =
     { on = on, facts = on, cur = [], last = CoreDict.empty, serialOf = CoreDict.empty, all = [], actuals = CoreDict.empty, serial = 0, checked = 0, uncovered = 0, uncoveredNoTarget = 0, uncoveredRetrans = 0, examples = [], satDiscarded = 0, ins = CoreDict.empty, grew = [], injectedSets = 0, curWrites = [], writes = CoreDict.empty, reads = CoreDict.empty, edgesOf = CoreDict.empty, readsOf = CoreDict.empty }
-
 
 
 
@@ -647,7 +646,7 @@ type alias LssStats =
     { setsZonked : Int
     , mergedSpecs : Int -- specs merged into another after the work loop
     , mergeBodiesDiffer : Int -- of those, those whose body differs from the kept one's
-    , mergeTies : Int -- merge classes whose kept spec was chosen by SpecId
+    , mergeTies : Int -- merge classes whose kept spec was chosen by the hash of its filing type
     , joinRounds : Int
     , retranslations : Int
     , widenedBySize : Int
@@ -1263,18 +1262,20 @@ instanceQualTagFor raw s =
         ( s.itemAux.currentLocalInstance, s )
 
 
-{-| Returns the key that names a lambda within one instance: the raw lambda id
-when `instTag` is 0, otherwise the raw id mixed with the tag. It keys
-`ItemAux.demandQualified` and the first component of
-`LssMemberTable.lambdaQualified`.
+{-| Returns the key that names a lambda within one instance. It keys
+`ItemAux.demandQualified` and is a component of the keys of
+`LssMemberTable.firstMint` and of the values of `LssMemberTable.lambdaQualified`.
+
+Two different pairs of a lambda and a tag never give the same key, since a
+lambda would then be given the member of another one: an instance tag is below
+2^30 (`mixTag`), so the lambda's id is put above it. In JavaScript, where an `Int`
+is a double, that holds for ids below 2^23 (8,388,608); ids count the lambdas of
+the whole program from 0, and the compiler's own source has about 18,000.
+
 -}
 qualifiedRawKey : Int -> Int -> Int
 qualifiedRawKey raw instTag =
-    if instTag == 0 then
-        raw
-
-    else
-        mixTag raw instTag
+    raw * 1073741824 + instTag
 
 
 {-| Returns `key` with `|#<instTag>` appended, or `key` unchanged when
@@ -1998,30 +1999,30 @@ mintLayoutQualified key raw instTag specId isFallback isTieBypass s0 =
                                     { lq
                                         | mints = lq.mints + 1
                                         , shared = lq.shared + sharedInc
-                                    , fallback =
-                                        lq.fallback
-                                            + (if isFallback then
-                                                1
+                                        , fallback =
+                                            lq.fallback
+                                                + (if isFallback then
+                                                    1
 
-                                               else
-                                                0
-                                              )
-                                    , tieBypass =
-                                        lq.tieBypass
-                                            + (if isTieBypass then
-                                                1
+                                                   else
+                                                    0
+                                                  )
+                                        , tieBypass =
+                                            lq.tieBypass
+                                                + (if isTieBypass then
+                                                    1
 
-                                               else
-                                                0
-                                              )
-                                    , instApplied =
-                                        lq.instApplied
-                                            + (if instTag /= 0 then
-                                                1
+                                                   else
+                                                    0
+                                                  )
+                                        , instApplied =
+                                            lq.instApplied
+                                                + (if instTag /= 0 then
+                                                    1
 
-                                               else
-                                                0
-                                              )
+                                                   else
+                                                    0
+                                                  )
                                     }
                             }
                     }
@@ -2357,13 +2358,16 @@ notePendingFailure f s =
             { s | itemAux = { aux | pendingFailure = Just f } }
 
 
-{-| Counts the newly scheduled spec `specId` of `global` at `monoType`, records
-which spec's node led to it (`specParent`), then checks it against the spec
-watchdogs (`checkSpecWatchdogs`) and against polymorphic recursion
-(`polymorphicRecursionFailure`), returning the first failure found.
+{-| Counts the newly scheduled spec of `global` at `monoType`, then checks it against the
+spec watchdogs (`checkSpecWatchdogs`), returning their failure.
+
+A global with many specs is put on `Growth.asked`, for the driver to find out whether its
+specs can ever end (`Compiler.Monomorphize.Solver.PolymorphicRecursion`). The number is only
+the occasion to ask: the answer does not depend on it.
+
 -}
-checkScheduledSpec : Mono.Global -> Mono.MonoType -> Mono.SpecId -> S -> ( Maybe Failure, S )
-checkScheduledSpec global monoType specId s =
+checkScheduledSpec : Mono.Global -> Mono.MonoType -> S -> ( Maybe Failure, S )
+checkScheduledSpec global monoType s =
     let
         count =
             Maybe.withDefault 0 (Kv.get global s.scheduledByGlobal) + 1
@@ -2371,226 +2375,48 @@ checkScheduledSpec global monoType specId s =
         counted =
             { s | scheduledByGlobal = Kv.insert global count s.scheduledByGlobal }
 
-        s1 =
-            case s.itemAux.currentSpecId of
-                Just parent ->
-                    { counted | specParent = arraySetGrowing specId (Just parent) s.specParent }
-
-                Nothing ->
-                    counted
+        growth =
+            counted.growth
     in
-    case checkSpecWatchdogs global monoType count s1 of
-        Just failure ->
-            ( Just failure, s1 )
+    ( checkSpecWatchdogs global monoType count counted
+    , if count < specsBeforeAsking || Kv.member global growth.settled then
+        counted
 
-        Nothing ->
-            ( polymorphicRecursionFailure global monoType count s1, s1 )
+      else
+        { counted | growth = { growth | asked = global :: growth.asked } }
+    )
 
 
-{-| Returns a `LimitExceeded` failure when the spec of `global` at `monoType`
-being scheduled shows polymorphic recursion whose types keep growing.
+{-| How many specs a global has before the driver asks whether they end. An endless program
+gets there whatever the number is, and most programs never do for a function that calls
+itself.
+-}
+specsBeforeAsking : Int
+specsBeforeAsking =
+    4
 
-The specs that led to this one are followed back through `specParent`, from the
-spec just translated, collecting those of `global` itself. The failure is
-reported when two of them, `T0` and `T1`, nest strictly with the new type: `T0`
-is strictly embedded in `T1` and `T1` in `monoType` (`strictlyContains`, lambda
-sets ignored), so that the type grew twice along references that lead back to
-`global`. Such a chain is a cycle in the program, and the types at which its
-definitions use each other are fixed expressions over their own type variables,
-so a cycle that has made the type larger is taken to do so on every further
-turn. Two nested growths are required, rather than one, as a margin.
 
-A global used at several unrelated types does not look like this, because the
-specs that led to one of its specs need not include another. Nor does recursion
-at one type, because the type does not grow. The
-breadth watchdog would stop a growing program too, but only after far more
-specs.
+{-| What the loop knows about polymorphic recursion
+(`Compiler.Monomorphize.Solver.PolymorphicRecursion`).
+
+`roots` are the globals of the seeded specs. `asked` are the globals that got many specs, and
+`settled` those whose specs are known to end. `local` holds the groups of local functions
+found to call each other at ever larger types, each described by its message.
 
 -}
-polymorphicRecursionFailure : Mono.Global -> Mono.MonoType -> Int -> S -> Maybe Failure
-polymorphicRecursionFailure global monoType count s =
-    case s.itemAux.currentSpecId of
-        Nothing ->
-            Nothing
-
-        Just current ->
-            let
-                newType =
-                    Mono.widenSets monoType
-
-                chain =
-                    sameGlobalAncestors global s.registry s.specParent current 100000 []
-
-                grows small big =
-                    strictlyContains small big
-            in
-            case List.filter (\t1 -> grows t1 newType) chain of
-                [] ->
-                    Nothing
-
-                t1s ->
-                    if List.any (\t1 -> List.any (\t0 -> grows t0 t1) chain) t1s then
-                        Just (LimitExceeded (polymorphicRecursionMessage global count))
-
-                    else
-                        Nothing
+type alias Growth =
+    { roots : List Mono.Global
+    , asked : List Mono.Global
+    , settled : Kv Mono.Global ()
+    , local : List String
+    }
 
 
-{-| Returns the lambda-set-widened types of the specs of `global` among `specId`
-and the specs found by following `specParent` from it, nearest first, with at
-most `fuel` steps.
+{-| Creates a `Growth` that knows nothing.
 -}
-sameGlobalAncestors : Mono.Global -> Mono.SpecializationRegistry -> Array (Maybe Mono.SpecId) -> Mono.SpecId -> Int -> List Mono.MonoType -> List Mono.MonoType
-sameGlobalAncestors global reg parents specId fuel acc =
-    if fuel <= 0 then
-        List.reverse acc
-
-    else
-        let
-            acc1 =
-                case Registry.lookupSpecKey specId reg of
-                    Just ( g, t ) ->
-                        if g == global then
-                            Mono.widenSets t :: acc
-
-                        else
-                            acc
-
-                    Nothing ->
-                        acc
-        in
-        case Array.get specId parents |> Maybe.andThen identity of
-            Just parent ->
-                sameGlobalAncestors global reg parents parent (fuel - 1) acc1
-
-            Nothing ->
-                List.reverse acc1
-
-
-{-| Tells whether `small` is embedded in `big` and differs from it: `big` is
-`small` with some of its parts replaced by larger types that contain them
-(homeomorphic embedding). `List Int` is embedded in `List (List Int)`, and
-`Int -> a -> Int` at `a = Int` in the same function type at `a = List Int`.
-Types are compared with `sameShape`, so lambda sets and the ids of residual
-type variables do not matter.
--}
-strictlyContains : Mono.MonoType -> Mono.MonoType -> Bool
-strictlyContains small big =
-    not (sameShape small big) && embeds small big
-
-
-{-| Tells whether `small` is homeomorphically embedded in `big`: equal to it,
-embedded in one of its parts (diving), or of the same constructor with each
-part embedded in the corresponding part (coupling).
--}
-embeds : Mono.MonoType -> Mono.MonoType -> Bool
-embeds small big =
-    sameShape small big
-        || couples small big
-        || List.any (embeds small) (monoTypeChildren big)
-
-
-{-| Tells whether two types are the same apart from lambda sets and the ids of
-their type variables: each spec's residual variables are fresh, so a variable
-matches any variable with the same constraint.
--}
-sameShape : Mono.MonoType -> Mono.MonoType -> Bool
-sameShape a b =
-    let
-        pairwise xs ys =
-            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> sameShape (Hash.value x) (Hash.value y)) xs ys)
-    in
-    case ( a, b ) of
-        ( Mono.MVar _ c1, Mono.MVar _ c2 ) ->
-            c1 == c2
-
-        ( Mono.MList x, Mono.MList y ) ->
-            sameShape (Hash.value x) (Hash.value y)
-
-        ( Mono.MTuple xs, Mono.MTuple ys ) ->
-            pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
-
-        ( Mono.MRecord fa, Mono.MRecord fb ) ->
-            CoreDict.keys fa == CoreDict.keys fb && pairwise (CoreDict.values fa) (CoreDict.values fb)
-
-        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
-            h1 == h2 && n1 == n2 && pairwise xs ys
-
-        ( Mono.MFunction _ xs r1, Mono.MFunction _ ys r2 ) ->
-            pairwise (xs ++ [ r1 ]) (ys ++ [ r2 ])
-
-        _ ->
-            a == b
-
-
-{-| Tells whether two lists, tuples, records, custom types or functions have the
-same head constructor, with the same name and number of parts, and each part of
-`small` is embedded in the matching part of `big`. It is `False` for other types.
--}
-couples : Mono.MonoType -> Mono.MonoType -> Bool
-couples small big =
-    let
-        pairwise xs ys =
-            List.length xs == List.length ys && List.all identity (List.map2 (\x y -> embeds (Hash.value x) (Hash.value y)) xs ys)
-    in
-    case ( small, big ) of
-        ( Mono.MList a, Mono.MList b ) ->
-            embeds (Hash.value a) (Hash.value b)
-
-        ( Mono.MTuple xs, Mono.MTuple ys ) ->
-            pairwise (Mono.tupleToList xs) (Mono.tupleToList ys)
-
-        ( Mono.MRecord fa, Mono.MRecord fb ) ->
-            CoreDict.keys fa == CoreDict.keys fb && pairwise (CoreDict.values fa) (CoreDict.values fb)
-
-        ( Mono.MCustom h1 n1 xs, Mono.MCustom h2 n2 ys ) ->
-            h1 == h2 && n1 == n2 && pairwise xs ys
-
-        ( Mono.MFunction _ xs r1, Mono.MFunction _ ys r2 ) ->
-            pairwise (xs ++ [ r1 ]) (ys ++ [ r2 ])
-
-        _ ->
-            False
-
-
-{-| Returns the immediate component types of a type.
--}
-monoTypeChildren : Mono.MonoType -> List Mono.MonoType
-monoTypeChildren t =
-    case t of
-        Mono.MList e ->
-            [ Hash.value e ]
-
-        Mono.MTuple es ->
-            List.map Hash.value (Mono.tupleToList es)
-
-        Mono.MRecord fields ->
-            List.map Hash.value (CoreDict.values fields)
-
-        Mono.MCustom _ _ args ->
-            List.map Hash.value args
-
-        Mono.MFunction _ args r ->
-            List.map Hash.value (args ++ [ r ])
-
-        _ ->
-            []
-
-
-{-| Builds the error message for polymorphic recursion found by
-`polymorphicRecursionFailure`.
--}
-polymorphicRecursionMessage : Mono.Global -> Int -> String
-polymorphicRecursionMessage global count =
-    "polymorphic recursion cannot be monomorphized: "
-        ++ Registry.prettyGlobal global
-        ++ "\n  it calls itself, directly or through other definitions, at ever larger types"
-        ++ " (each turn of the recursion needs a new specialization; "
-        ++ String.fromInt count
-        ++ " created so far)."
-        ++ "\n  Eco specializes every function for each type it is used at, so a program like this"
-        ++ " has no finite set of specializations. Make the recursion use the same type at each call,"
-        ++ " for example by wrapping the growing value in a custom type."
+noGrowth : Growth
+noGrowth =
+    { roots = [], asked = [], settled = Kv.empty, local = [] }
 
 
 {-| Checks a newly scheduled spec of `global` at `monoType` against the spec
@@ -2623,13 +2449,22 @@ checkSpecWatchdogs global monoType count s =
                         ""
     in
     if limits.specBreadth > 0 && count > limits.specBreadth then
-        Just (LimitExceeded (Registry.breadthLimitMessage global count limits.specBreadth ++ context ()))
+        Just (LimitExceeded (Registry.breadthLimitMessage Registry.EndlessCheckPassed global count limits.specBreadth ++ context ()))
 
     else if limits.specTypeNodes > 0 && not (Mono.typeNodesWithin limits.specTypeNodes monoType) then
-        Just (LimitExceeded (Registry.typeNodesLimitMessage global limits.specTypeNodes ++ context ()))
+        Just (LimitExceeded (Registry.typeNodesLimitMessage Registry.EndlessCheckPassed global limits.specTypeNodes ++ context ()))
 
     else
         Nothing
+
+
+{-| Tells whether scheduling a spec of `global` at `monoType` as the `count`th of that
+global passes the two spec watchdogs that look at one spec, its breadth and its size
+(`mono.limits`).
+-}
+withinSpecLimits : Mono.Global -> Mono.MonoType -> Int -> S -> Bool
+withinSpecLimits global monoType count s =
+    checkSpecWatchdogs global monoType count s == Nothing
 
 
 {-| The run's inputs and settings, kept in `S.env`. Most of them stay as they
@@ -2718,7 +2553,7 @@ type alias S =
     , globalIds : GlobalIds
     , specCountByGlobal : Array (Maybe SpecTally) -- by global id
     , scheduledByGlobal : Kv Mono.Global Int -- how many specs of each global were scheduled, for the breadth watchdog
-    , specParent : Array (Maybe Mono.SpecId) -- by SpecId: the spec whose node led to it
+    , growth : Growth -- for the check of polymorphic recursion
     , registry : Mono.SpecializationRegistry
     , ports : List Mono.PortRegistration
     , lambdaCounter : Int
@@ -2743,8 +2578,8 @@ type alias S =
     , varEnv : CoreDict.Dict String Mono.MonoType -- local variable name -> its mono type
     , numberMulti : List NumberMultiEntry -- innermost first
     , localMulti : List NumberMultiEntry -- innermost first
-    , derivedDestructors : CoreDict.Dict String (Can.Type TypeIds.MVarId) -- name bound by a destructor -> the destructor's type
-    , localCanTypes : CoreDict.Dict String (Can.Type TypeIds.MVarId) -- let-bound name -> the type of its right-hand side
+    , derivedDestructors : CoreDict.Dict String (Can.Type TypeIds.MVarId) -- name bound by a destructor -> the destructor's type, while in scope (`closeBinding`)
+    , localCanTypes : CoreDict.Dict String (Can.Type TypeIds.MVarId) -- let-bound name -> the type of its right-hand side, while in scope (`closeBinding`)
     , itemAux : ItemAux
     }
 
@@ -2806,7 +2641,7 @@ an arrow's id to its lambda-set slot. `arrowOfSlot`, `zonkLog`, `qLog` and
 record, and `enclosing` those of the types of the definitions that the code is inside, by
 `mvarIdKey` (see `Translate.seedVariables`). `boundTypes` maps a let-bound number, and a
 name bound by a destructuring whose type is open, to the type it is bound at, as `S.localCanTypes`
-does a let-bound function.
+does a let-bound function. `closeBinding` ends an entry of either with its binding.
 
 -}
 type alias ItemAux =
@@ -2908,12 +2743,20 @@ a lambda; `rhsPap` is the global and supplied argument count when it is a
 partial application. Both are `Nothing` on the `numberMulti` stack.
 `pendingEnrich` is always empty on that stack.
 
+`homeTag` is the instance tag (`ItemAux.currentLocalInstance`) of the code that
+the `let` is in. The instances are translated there, so the member of an instance
+is minted under a tag that `homeTag` gives, also for a use inside an instance
+of another local function, where the current tag is another one. It is read only for an
+entry on the `localMulti` stack that has a `rhsLam`; on the `numberMulti` stack, and in the
+entry that `Translate.translateGroup` makes of a whole group, it is set and not used.
+
 -}
 type alias NumberMultiEntry =
     { defName : String
     , instances : Mono.SpecMap NumberInstance
     , rhsLam : Maybe ( TypeIds.SrcLambdaId, Int )
     , rhsPap : Maybe ( TOpt.Global, Int )
+    , homeTag : Int
     , grouped : Bool -- one of several functions that call one another (`Translate.translateGroup`)
     , pendingEnrich : CoreDict.Dict String ( String, Mono.MonoType ) -- instance name -> (its definition's name, the instance's type)
     }
@@ -3716,7 +3559,7 @@ enqueueSpecCommit specId reg1 storedChanged s =
 
 
 {-| Schedules the specs that the finished node of the current item references
-(`refs`, in any order and with repeats) and that are not scheduled yet.
+(`refs`, in the order in which it does, repeats included) and that are not scheduled yet.
 
 A spec is translated because a root or a finished node needs it, not because a
 translation asked for it on the way. Each newly scheduled spec is counted for
@@ -3724,15 +3567,15 @@ its global and checked against the spec watchdogs here, with the current item as
 the spec that led to it, so a demand that comes to nothing cannot trip a limit
 either. A trip is recorded with `notePendingFailure`.
 
-They are pushed in the order they were created, so the one created last is on
-top of the worklist, and `scheduled` keeps a spec from being pushed twice.
+They are pushed in the order of `refs`, so the last one is on top of the worklist, and
+`scheduled` keeps a spec from being pushed twice. No result may depend on the order. It
+follows the node, and not a number of the run such as a `SpecId`, so that a watchdog of
+`Env.limits` names the same spec in each build of one program.
 
 -}
 scheduleReferenced : List Mono.SpecId -> S -> S
 scheduleReferenced refs s0 =
-    List.foldl scheduleSpec
-        (recordEdges refs s0)
-        (List.sort (List.filter (\specId -> not (BitSet.member specId s0.scheduled)) refs))
+    List.foldl scheduleSpec (recordEdges refs s0) refs
 
 
 {-| Keeps the references of the current item's finished node in
@@ -3770,7 +3613,7 @@ scheduleSpec specId s =
         in
         case Registry.lookupSpecKey specId s1.registry of
             Just ( global, monoType ) ->
-                case checkScheduledSpec global monoType specId s1 of
+                case checkScheduledSpec global monoType s1 of
                     ( Just failure, s2 ) ->
                         notePendingFailure failure s2
 
@@ -3960,6 +3803,7 @@ enqueueSpecKeyed global monoType sIn =
     enqueueSpecCommit specId s2.registry storedChanged s2
 
 
+
 -- ====== PER-ITEM RESET ======
 
 
@@ -4020,7 +3864,17 @@ resetItem s =
                     else
                         Kv.empty
             }
-        , kernelArgCounter = 0, store = freshStore, memo = CoreDict.empty, revMemo = Array.empty, varEnv = CoreDict.empty, numberMulti = [], localMulti = [], derivedDestructors = CoreDict.empty, localCanTypes = CoreDict.empty, itemAux = emptyItemAux }
+        , kernelArgCounter = 0
+        , store = freshStore
+        , memo = CoreDict.empty
+        , revMemo = Array.empty
+        , varEnv = CoreDict.empty
+        , numberMulti = []
+        , localMulti = []
+        , derivedDestructors = CoreDict.empty
+        , localCanTypes = CoreDict.empty
+        , itemAux = emptyItemAux
+    }
 
 
 {-| Binds a local variable's name to its mono type in `varEnv`.
@@ -4049,7 +3903,7 @@ pushed one; an empty stack there is an `EngineBug`.
 -}
 withNumberMulti : String -> Step a -> Step ( a, NumberMultiEntry )
 withNumberMulti defName step s0 =
-    case step { s0 | numberMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = Nothing, rhsPap = Nothing, grouped = False, pendingEnrich = CoreDict.empty } :: s0.numberMulti } of
+    case step { s0 | numberMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = Nothing, rhsPap = Nothing, homeTag = s0.itemAux.currentLocalInstance, grouped = False, pendingEnrich = CoreDict.empty } :: s0.numberMulti } of
         ( a, s1 ) ->
             case s1.numberMulti of
                 top :: rest ->
@@ -4109,7 +3963,7 @@ there is an `EngineBug`.
 -}
 withLocalMulti : Maybe ( TypeIds.SrcLambdaId, Int ) -> Maybe ( TOpt.Global, Int ) -> String -> Step a -> Step ( a, NumberMultiEntry )
 withLocalMulti rhsLam rhsPap defName step s0 =
-    case step { s0 | localMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = rhsLam, rhsPap = rhsPap, grouped = False, pendingEnrich = CoreDict.empty } :: s0.localMulti } of
+    case step { s0 | localMulti = { defName = defName, instances = Mono.specMapEmpty, rhsLam = rhsLam, rhsPap = rhsPap, homeTag = s0.itemAux.currentLocalInstance, grouped = False, pendingEnrich = CoreDict.empty } :: s0.localMulti } of
         ( a, s1 ) ->
             case s1.localMulti of
                 top :: rest ->
@@ -4290,6 +4144,37 @@ scoped step s0 =
     case step s0 of
         ( a, s1 ) ->
             ( a, { s1 | varEnv = s0.varEnv } )
+
+
+{-| Returns `inner`, the state at the end of a `let` or a destructuring, with the types that local
+names were bound at (`derivedDestructors`, `localCanTypes` and `ItemAux.boundTypes`) put back as
+they were in `outer`, the state before it.
+
+A name means the binding it is in the scope of. In
+
+    case shape of
+        Box a b ->
+            a
+
+        Dot ->
+            List.length (List.map (\\b -> b + 1) [ 1 ])
+
+the `b` of the lambda has nothing to do with the `b` of the pattern. `scoped` does not do this,
+because the right-hand side of a recursive definition can be translated after the body of its
+`let`, and its uses of the name need the type too.
+
+-}
+closeBinding : S -> S -> S
+closeBinding outer inner =
+    let
+        aux =
+            inner.itemAux
+    in
+    { inner
+        | derivedDestructors = outer.derivedDestructors
+        , localCanTypes = outer.localCanTypes
+        , itemAux = { aux | boundTypes = outer.itemAux.boundTypes }
+    }
 
 
 

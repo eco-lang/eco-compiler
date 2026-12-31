@@ -57,11 +57,11 @@ Among what is not tested: `checkUnique`, `renderSpecKey` on its own, and
 -}
 
 import Array
-import Compiler.IR.Mono.Registry as Registry
 import Compiler.Core.Id as Id
 import Compiler.Core.StableHash as StableHash
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.StableNames as StableNames
 import Dict
 import Expect
@@ -77,21 +77,26 @@ suite =
         [ test "tailSymbol" <|
             \_ ->
                 ( StableNames.tailSymbol "go" 0 "M_f_$_12"
-                , StableNames.tailSymbol "mono_inline_57" 3 "M_f_$_12"
+                , StableNames.tailSymbol "mono_inline$57" 3 "M_f_$_12"
                 )
                     |> Expect.equal ( "_tail_go$0$M_f_$_12", "_tail_mono_inline$3$M_f_$_12" )
         , test "lazySymbol" <|
             \_ -> StableNames.lazySymbol 2 1 "M_view_$_7" |> Expect.equal "_lazy2$1$M_view_$_7"
         , test "legacy tail and lazy symbols" <|
             \_ ->
-                ( StableNames.legacyTailSymbol "mono_inline_57" 159282
+                ( StableNames.legacyTailSymbol "mono_inline$57" 159282
                 , StableNames.legacyLazySymbol 2 "M_view_$_7" 4411
                 )
-                    |> Expect.equal ( "_tail_mono_inline_57_159282", "_lazy2_M_view_$_7_4411" )
+                    |> Expect.equal ( "_tail_mono_inline$57_159282", "_lazy2_M_view_$_7_4411" )
         , test "displayName" <|
             \_ ->
-                List.map StableNames.displayName [ "go", "mono_inline_57", "go_pi3", "x12y", "a_", "acc$1", "123" ]
-                    |> Expect.equal [ "go", "mono_inline", "go_pi", "x12y", "a", "acc_dollar_", "" ]
+                List.map StableNames.displayName [ "go", "mono_inline$57", "mono_cse$2", "go$pi3", "x12y", "a_", "acc$1", "123" ]
+                    |> Expect.equal [ "go", "mono_inline", "mono_cse", "go_pi", "x12y", "a", "acc_dollar_", "" ]
+        , test "names for locals that the compiler makes up are not Elm names" <|
+            \_ ->
+                [ StableNames.inlinePrefix, StableNames.csePrefix, StableNames.copySuffix ]
+                    |> List.map (String.all (\c -> Char.isAlphaNum c || c == '_'))
+                    |> Expect.equal [ False, False, False ]
         , test "specSymbol" <|
             \_ ->
                 ( StableNames.specSymbol (Mono.Global home "+") 42
@@ -215,7 +220,23 @@ suite =
                     run tokens entries =
                         let
                             hasher =
-                                { member = \m c -> ( Maybe.withDefault "?" (List.head (List.filterMap (\( k, t ) -> if k == m then Just t else Nothing) tokens)), c )
+                                { member =
+                                    \m c ->
+                                        ( Maybe.withDefault "?"
+                                            (List.head
+                                                (List.filterMap
+                                                    (\( k, t ) ->
+                                                        if k == m then
+                                                            Just t
+
+                                                        else
+                                                            Nothing
+                                                    )
+                                                    tokens
+                                                )
+                                            )
+                                        , c
+                                        )
                                 , getType = \_ _ -> Nothing
                                 , putType = \_ _ c -> c
                                 }
@@ -250,7 +271,8 @@ suite =
                                 Expect.equal True
                                     (String.startsWith "Data_Thing_f_$_" sym
                                         && String.all Char.isDigit (String.dropLeft 15 sym)
-                                        && String.length sym > 15
+                                        && String.length sym
+                                        > 15
                                     )
 
                             Nothing ->
@@ -400,7 +422,6 @@ registryOf entries =
     List.foldl (\( g, t ) reg -> Tuple.second (Registry.getOrCreateSpecId g t reg)) Registry.emptyRegistry entries
 
 
-
 {-| A field name that collides with `laneCollisionV` in the first lane of `StableHash`: both are
 six characters long and lead from any one state to the same state. Record types that differ only
 in these two names so have the same `typeKey`.
@@ -411,11 +432,11 @@ primes and multipliers of that lane, so another pair is needed if they change.
 -}
 laneCollisionU : String
 laneCollisionU =
-    "\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}\u{9C20}"
+    "鰠鰠鰠鰠鰠鰠"
 
 
 {-| The field name that collides with `laneCollisionU`.
 -}
 laneCollisionV : String
 laneCollisionV =
-    "\u{9CC9}\u{9C06}\u{9BDB}\u{9B08}\u{9CA2}\u{9BE1}"
+    "鳉鰆鯛鬈鲢鯡"

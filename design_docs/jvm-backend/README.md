@@ -109,9 +109,9 @@ extension chooses the output kind, as it does for every other kind. There is no 
 
 Steps:
 
-1. The build writes the MLIR to `<build dir>/build/eco-<target file name>.mlir`.
+1. The build writes the MLIR to `<build dir>/build/eco-<target file name>-<pid>.mlir`.
 2. It passes that file to `Eco.NativeDriver.lowerToJar`. There is no pre-link collection.
-3. On success the MLIR file is deleted. On failure it is kept, and the build prints a
+3. The MLIR file is deleted, on success and on failure. On failure the build prints a
    `JVM LOWERING ERROR` report with `eco-jvmc`'s messages.
 
 `lowerToJar` has one implementation per host:

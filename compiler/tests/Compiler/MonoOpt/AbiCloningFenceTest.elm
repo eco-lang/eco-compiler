@@ -18,7 +18,7 @@ appearance. The types of the expressions in the body are kept, annotations
 included. A stamp across two different bodies would show only when the wrong
 code ran.
 
-Each of the first five tests runs `AbiCloning.abiCloningPass`, with its census
+Each of the first five tests runs `AbiCloningRun.abiCloningPass`, with its census
 and report switches on, over a graph of one `MonoDefine` node whose body is a
 list of three expressions: two closures carrying member 99991 with distinct
 lambda ids, each taking one `Int` parameter `x`, and one call that applies a
@@ -58,7 +58,8 @@ The tests establish:
     once with it off: with it on, the six report tallies (`declineByMember`,
     `memberReps`, `multiSetSiteHist`, `multiSetMembers`, `topSiteShapes`,
     `varSiteShapes`) are all non-empty; with it off, all six are empty and
-    the statistics are otherwise equal to the report-on run's.
+    the statistics are otherwise equal to the report-on run's, but for the census of the
+    sites with several members, which needs the members' keys, as the report does.
 
 Among what is not tested: what the stamp writes into the call's `CallInfo`;
 blocked members; `Char` captures; calls that apply more or fewer arguments
@@ -72,7 +73,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.AbiCloning as AbiCloning
+import Compiler.MonoOpt.AbiCloningRun as AbiCloningRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -185,6 +188,9 @@ suite =
                     off =
                         statsWithSwitches False exprs
 
+                    withoutMultiSites instQual =
+                        { instQual | multiSites = Dict.empty }
+
                     tallies s =
                         [ Dict.isEmpty s.declineByMember
                         , Dict.isEmpty s.memberReps
@@ -200,14 +206,15 @@ suite =
                     , \_ ->
                         Expect.equal True
                             ({ on
-                                | declineByMember = Dict.empty
+                                | instQual = withoutMultiSites on.instQual
+                                , declineByMember = Dict.empty
                                 , memberReps = Dict.empty
                                 , multiSetSiteHist = Dict.empty
                                 , multiSetMembers = Dict.empty
                                 , topSiteShapes = Dict.empty
                                 , varSiteShapes = Dict.empty
                              }
-                                == off
+                                == { off | instQual = withoutMultiSites off.instQual }
                             )
                     ]
                     ()
@@ -354,7 +361,7 @@ statsOf =
     statsWithFence
 
 
-{-| Returns the counters from `AbiCloning.abiCloningPass`, run with its census
+{-| Returns the counters from `AbiCloningRun.abiCloningPass`, run with its census
 and report switches on, over a graph whose one node is a `MonoDefine` of a list
 of `exprs` typed `List Int`. The rewritten graph is dropped. The registry is empty, no
 member is blocked or has an origin, and the node is the home of `member`, so the closures
@@ -371,10 +378,9 @@ report switch set to `report`.
 statsWithSwitches : Bool -> List Mono.MonoExpr -> AbiCloning.AbiCloningStats
 statsWithSwitches report exprs =
     Tuple.second
-        (AbiCloning.abiCloningPass
-            False
-            True
-            report
+        (AbiCloningRun.abiCloningPass
+            Nothing
+            { reverseWalk = False, census = True, report = report, stableKinds = False }
             (Mono.MonoGraph
                 { nodes =
                     Array.fromList
@@ -410,6 +416,7 @@ statsWithSwitches report exprs =
                 , listCallbacks = Dict.empty
                 , memberHomes = Dict.singleton member 0
                 , lambdaFacts = Mono.noLambdaFacts
+                , loaded = Loaded.everything
                 , repr = Mono.emptyReprInfo
                 }
             )

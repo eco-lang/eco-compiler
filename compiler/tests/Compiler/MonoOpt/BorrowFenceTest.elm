@@ -10,7 +10,7 @@ A _lambda-set member_ is a number naming one function value, and the graph can
 hold several closures that are all instances of the same member.
 `Compiler.MonoOpt.Borrow` gives each member one borrow signature. When the
 member has one instance, or all its instances have the same
-`Compiler.MonoOpt.AbiCloning.instanceFingerprint`, that signature is the
+`Compiler.MonoOpt.Instances.instanceFingerprint`, that signature is the
 first instance's. Otherwise it is the _meet_ of all of them, in which a
 parameter is borrowed only if every instance borrows it, and the run's census
 counts the member in `lambdaSigMeets`.
@@ -42,6 +42,7 @@ import Compiler.Config as Config
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.Borrow as Borrow
 import Data.BitSet as BitSet
 import Dict
@@ -184,5 +185,6 @@ graphOf exprs =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }

@@ -1,0 +1,11 @@
+
+Running 323 tests. To reproduce these results later,
+run elm-test-rs with --seed 4004988201 and --fuzz 1
+
+
+TEST RUN PASSED
+
+Duration: 19868 ms
+Passed:   323
+Failed:   0
+rc=0

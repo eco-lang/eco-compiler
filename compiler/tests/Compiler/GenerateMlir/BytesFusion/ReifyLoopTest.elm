@@ -29,18 +29,27 @@ The tests:
     loop": `D.loop ( 3, [] ) step`, with a step that counts `n` down and conses
     one `unsignedInt8` per iteration, reifies to operations containing a
     `LoopDecodeList`.
+
   - "sentinel loop with andThen in elm/bytes argument order is recognised":
     `D.loop [] (\acc -> D.andThen (\byte -> ...) D.unsignedInt8)` with an
     `if byte == 0` test reifies to operations containing a
     `LoopSentinelDecodeList`.
+
   - "GUARD: Done acc / Done (List.reverse acc) / Done (List.length acc) are not
     reified identically": every one of the three count-loop variants compiles,
     and no two that reify give equal operations. Declining, `Nothing`, is
     allowed.
+
   - "each Done variant reifies to its own list order, or not at all":
     `Done acc` gives exactly one count loop, in `ReverseReadOrder`,
     `Done (List.reverse acc)` one in `InReadOrder`, and
     `Done (List.length acc)` is not reified.
+
+  - "two names for each part of the state are both accepted": the step takes the state apart twice, tests one name of the count,
+    subtracts from the other, conses onto one name of the list and returns the other. The loop reifies as with one name each.
+
+  - "a part of an outer loop's state is not taken for one of the inner loop": the step tests a count that is not its own, and is
+    not reified.
 
 Among what is not tested: the `Basics.eq`, `Utils.equal` and `Utils.eq`
 spellings of `==` are not told apart, sentinels other than `0` and the
@@ -54,12 +63,14 @@ import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
 import Compiler.GenerateMlir.BytesFusion.LoopIR as IR
 import Compiler.GenerateMlir.BytesFusion.Reify as Reify
+import Compiler.GenerateMlir.BytesFusion.Scope as Scope
 import Compiler.IR.Mono as Mono
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.Registry as Registry
 import Compiler.IR.Mono.Traverse as MonoTraverse
 import Compiler.Parse.Module as Parse
-import Dict
 import Expect
+import Set
 import Test exposing (Test)
 import TestLogic.TestPipeline as Pipeline
 
@@ -153,6 +164,16 @@ suite =
                         (\done -> reifyLoopIn (countLoopProgram done) |> Result.map (Maybe.map (List.filterMap loopOrder)))
                         [ "acc", "(List.reverse acc)", "(List.length acc)" ]
                     )
+        , Test.test "two names for each part of the state are both accepted" <|
+            \_ ->
+                reifyLoopIn aliasedStateProgram
+                    |> Result.map (Maybe.map (List.filterMap loopOrder))
+                    |> Expect.equal (Ok (Just [ IR.InReadOrder ]))
+        , Test.test "a part of an outer loop's state is not taken for one of the inner loop" <|
+            \_ ->
+                reifyLoopIn (countLoopProgramWith "outer")
+                    |> Result.map (Maybe.map (List.filterMap loopOrder))
+                    |> Expect.equal (Ok Nothing)
         ]
 
 
@@ -204,6 +225,59 @@ testValue b =
                     D.succeed (D.Done """
         ++ done
         ++ """)
+
+                else
+                    D.map (\\x -> D.Loop ( n - 1, x :: acc )) D.unsignedInt8
+            )
+        )
+        b
+"""
+
+
+{-| A count loop whose step names each part of its state twice, and uses all four names.
+-}
+aliasedStateProgram : String
+aliasedStateProgram =
+    header
+        ++ """
+testValue : Bytes -> Maybe (List Int)
+testValue b =
+    D.decode
+        (D.loop ( 3, [] )
+            (\\state ->
+                let
+                    ( n, xs ) =
+                        state
+
+                    ( m, ys ) =
+                        state
+                in
+                if m <= 0 then
+                    D.succeed (D.Done (List.reverse ys))
+
+                else
+                    D.map (\\x -> D.Loop ( n - 1, x :: xs )) D.unsignedInt8
+            )
+        )
+        b
+"""
+
+
+{-| A count loop whose step tests `count`, a part of a value from outside the loop.
+-}
+countLoopProgramWith : String -> String
+countLoopProgramWith count =
+    header
+        ++ "\ntestValue : ( Int, List Int ) -> Bytes -> Maybe (List Int)\ntestValue ( "
+        ++ count
+        ++ """, _ ) b =
+    D.decode
+        (D.loop ( 3, [] )
+            (\\( n, acc ) ->
+                if """
+        ++ count
+        ++ """ <= 0 then
+                    D.succeed (D.Done acc)
 
                 else
                     D.map (\\x -> D.Loop ( n - 1, x :: acc )) D.unsignedInt8
@@ -270,7 +344,7 @@ reifyLoopIn source =
                     in
                     case findLoopCalls g.registry g.nodes of
                         [ call ] ->
-                            Ok (Maybe.map (Reify.decoderNodeToOps >> .body) (Reify.reifyDecoder g.registry Dict.empty call))
+                            Ok (Maybe.map (Reify.decoderNodeToOps >> .body) (Reify.reifyDecoder (Reads.fromAll (Reads.everything 0) "key" g.registry.reverseMapping) Set.empty Scope.empty call))
 
                         calls ->
                             Err ("expected one Bytes.Decode.loop call, found " ++ String.fromInt (List.length calls))

@@ -1,7 +1,7 @@
 module Compiler.IR.Typed.LambdaHoldersTest exposing (suite)
 
 {-| Tests `Compiler.IR.Typed.FreeLocals.lambdaHolders`, which names each source
-lambda by where it is in the program, and `lambdaSites`, which has the locals around it. Source-lambda ids are counted across the
+lambda by where it is in the program, and `lambdaSitesOf`, which has the locals around each lambda of a node. Source-lambda ids are counted across the
 whole program, so an edit in one place can change them elsewhere. If two lambdas
 shared a name, or a name moved with an unrelated edit, the symbols the compiler
 builds from these names could clash or change.
@@ -54,6 +54,7 @@ import Compiler.IR.Source as Src
 import Compiler.IR.Typed.FreeLocals as FreeLocals
 import Compiler.IR.Typed.Optimized as TOpt
 import Compiler.PreMono.EntryPrep as EntryPrep
+import Data.Map
 import Dict
 import Expect
 import Set
@@ -178,15 +179,15 @@ suite =
                 Pipeline.runToAssigned (siblings [ recordExpr [ ( "b", idLam ), ( "c", idLam ) ] ])
                     |> Result.map (holdersOf >> gPaths >> Set.toList)
                     |> Expect.equal (Ok [ ":.b~0", ":.c~0" ])
-        , test "lambdaSites has the locals in scope in the order they are bound" <|
+        , test "lambdaSitesOf has the locals in scope in the order they are bound" <|
             \_ ->
                 sitesOfG (letExpr [ define "q" [] (varExpr "p") ] (listExpr [ lambdaExpr [ pVar "r" ] (listExpr [ lambdaExpr [ pVar "s" ] (varExpr "r") ]) ]))
                     |> Expect.equal (Ok [ [ "p", "q" ], [ "p", "q", "r" ] ])
-        , test "lambdaSites gives a local that is bound again its last place" <|
+        , test "lambdaSitesOf gives a local that is bound again its last place" <|
             \_ ->
                 sitesOfG (lambdaExpr [ pVar "b" ] (callExpr (lambdaExpr [ pVar "a" ] (lambdaExpr [ pVar "c" ] (varExpr "a"))) [ varExpr "b" ]))
                     |> Expect.equal (Ok [ [ "p" ], [ "p", "b" ], [ "p", "b", "a" ] ])
-        , test "lambdaSites has all functions of a group in scope in each of them" <|
+        , test "lambdaSitesOf has all functions of a group in scope in each of them" <|
             \_ ->
                 let
                     calls name =
@@ -195,7 +196,7 @@ suite =
                 sitesOfG (letExpr [ define "one" [ pVar "x" ] (calls "two"), define "two" [ pVar "x" ] (calls "one") ] (varExpr "one"))
                     |> Result.map (List.map List.sort)
                     |> Expect.equal (Ok [ [ "one", "p", "two" ], [ "one", "p", "two" ], [ "one", "p", "two", "x" ], [ "one", "p", "two", "x" ] ])
-        , test "lambdaSites tells the lambdas in what a let binds" <|
+        , test "lambdaSitesOf tells the lambdas in what a let binds" <|
             \_ ->
                 let
                     copied body =
@@ -229,8 +230,8 @@ gSites body =
                     (TOpt.GlobalGraph nodes _ _ _) =
                         assigned.graph
                 in
-                FreeLocals.lambdaSites nodes
-                    |> Dict.values
+                Data.Map.toList nodes
+                    |> List.concatMap (\( global, node ) -> Dict.values (FreeLocals.lambdaSitesOf global node))
                     |> List.filter (\site -> (\(TOpt.Global _ name) -> name) site.holder == "g" && not (Dict.isEmpty site.depths))
             )
 

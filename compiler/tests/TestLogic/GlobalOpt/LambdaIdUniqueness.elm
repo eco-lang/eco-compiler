@@ -19,7 +19,7 @@ checks three graphs from that one run:
   - the graph after the global optimizer (`optimizedMonoGraph`), the one that
     matters most, since the inliner copies closure bodies and must give each
     copy a fresh `lambdaId`;
-  - that graph after a further `Compiler.MonoOpt.CafHoist.run` in its full mode.
+  - that graph after a further `Compiler.MonoOpt.CafHoistRun.run` in its full mode.
     The default configuration hoists constant data only, but the full mode also
     hoists computations, and so moves closures into new specs.
 
@@ -46,7 +46,7 @@ import Compiler.Config as Config
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono
 import Compiler.IR.Source as Src
-import Compiler.MonoOpt.CafHoist as CafHoist
+import Compiler.MonoOpt.CafHoistRun as CafHoistRun
 import Data.NonEmptyList as NE
 import Dict exposing (Dict)
 import Expect
@@ -70,7 +70,7 @@ expectLambdaIdUniqueness srcModule =
                     Config.default.cafMemo.hoist
 
                 ( hoistedGraph, _ ) =
-                    CafHoist.run
+                    CafHoistRun.run
                         { minNodes = hoistCfg.minNodes, maxHoists = hoistCfg.maxHoists, dataOnly = False }
                         optimizedMonoGraph
 

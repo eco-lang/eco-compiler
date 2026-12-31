@@ -1,7 +1,7 @@
 module Compiler.Monomorphize.Contribution exposing
-    ( Part, Closure
-    , ofNode, ofNodes, mapRefs
-    , refsAndEffects
+    ( Part, Closure, Edges
+    , ofNode, ofNodes, edgesOf, mapRefs
+    , refsAndEffects, refsInOrder
     )
 
 {-| After monomorphization has translated every specialization (_spec_), a few
@@ -17,11 +17,11 @@ the same in the next build, whether or not its node is at hand.
 A part holds `SpecId`s, lambda-set member ids and types of the run it was made in.
 `mapRefs` renames the specs.
 
-@docs Part, Closure
+@docs Part, Closure, Edges
 
-@docs ofNode, ofNodes, mapRefs
+@docs ofNode, ofNodes, edgesOf, mapRefs
 
-@docs refsAndEffects
+@docs refsAndEffects, refsInOrder
 
 -}
 
@@ -60,6 +60,19 @@ type alias Closure =
     { member : Int, params : Int, result : Mono.MonoType }
 
 
+{-| The two fields of a part that every spec's is needed for. The state file has them of a
+spec whose record holds (`Compiler.Monomorphize.Solver.SpecState.KnownSpec`), and then the
+rest of the part is taken only where a decision asks for it.
+-}
+type alias Edges =
+    { refs : List Mono.SpecId, effects : Bool }
+
+
+edgesOf : Part -> Edges
+edgesOf part =
+    { refs = part.refs, effects = part.effects }
+
+
 {-| Returns the parts of all nodes, by `SpecId`.
 -}
 ofNodes : Array (Maybe Mono.MonoNode) -> Array (Maybe Part)
@@ -94,11 +107,11 @@ ofNode node =
             { refs = [], effects = False, closures = [], customs = customs, printed = [] }
 
 
-{-| Returns the part with each spec it references renamed.
+{-| Returns the edges with each spec renamed.
 -}
-mapRefs : (Mono.SpecId -> Mono.SpecId) -> Part -> Part
-mapRefs f part =
-    { part | refs = List.map f part.refs }
+mapRefs : (Mono.SpecId -> Mono.SpecId) -> Edges -> Edges
+mapRefs f edges =
+    { edges | refs = List.map f edges.refs }
 
 
 {-| Returns the specs a node's body references, with repeats, and whether it
@@ -149,6 +162,13 @@ type alias Found =
 nothingFound : Found
 nothingFound =
     { refs = [], effects = False, printed = [] }
+
+
+{-| Returns the specs that the node refers to in the order in which it does, repeats included.
+-}
+refsInOrder : Mono.MonoNode -> List Mono.SpecId
+refsInOrder node =
+    List.reverse (Tuple.first (refsAndEffects node))
 
 
 {-| Returns `acc` with what one expression adds, its sub-expressions left out.

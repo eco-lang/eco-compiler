@@ -66,7 +66,7 @@ import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Source as Src
 import Compiler.IR.Typed.TypeEnv as TypeEnv
 import Compiler.MonoOpt.KernelVisible as KernelVisible
-import Compiler.MonoOpt.NullableMaybe as NullableMaybe
+import Compiler.MonoOpt.Representation as Representation
 import Data.NonEmptyList as NE
 import Dict
 import Expect
@@ -250,7 +250,7 @@ run opts check _ =
         Ok { globalTypeEnv, monoGraph } ->
             let
                 ( g1, _ ) =
-                    NullableMaybe.run opts (visibleTypes globalTypeEnv monoGraph) monoGraph
+                    Representation.runNullable opts (visibleTypes globalTypeEnv monoGraph) monoGraph
             in
             check monoGraph g1
 

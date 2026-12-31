@@ -47,6 +47,7 @@ functions.
 
 import Compiler.Config as Config
 import Compiler.Core.Annotation as A
+import Compiler.Core.Index as Index
 import Compiler.Core.Name as Name
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.Elm.Package as Pkg
@@ -57,21 +58,19 @@ import Compiler.GenerateMlir.HashedSpine as HashedSpine
 import Compiler.GenerateMlir.LogicalTypes as LogicalTypes
 import Compiler.GenerateMlir.Names as Names
 import Compiler.GenerateMlir.Ops as Ops
+import Compiler.GenerateMlir.Patterns as Patterns
 import Compiler.GenerateMlir.TailRec as TailRec
 import Compiler.GenerateMlir.Types as Types
+import Compiler.IR.Canonical as Can
+import Compiler.IR.DecisionTree.Test as Test
 import Compiler.IR.Mono as Mono
-import Compiler.IR.Mono.Registry as Registry
+import Compiler.IR.Mono.Reads as Reads
 import Compiler.IR.Mono.StableNames as StableNames
 import Compiler.IR.Mono.Traverse as Traverse
 import Compiler.IR.Runtime.CtorTag as CtorTag
-import Compiler.Core.Index as Index
-import Compiler.GenerateMlir.Patterns as Patterns
-import Compiler.IR.Canonical as Can
-import Compiler.IR.DecisionTree.Test as Test
 import Compiler.MonoOpt.ListTemplate as ListTemplate
 import Dict
 import Hash
-import Kv
 import Mlir.Mlir exposing (MlirAttr(..), MlirOp, MlirRegion, MlirType(..), Visibility(..))
 import Set
 import System.Crash exposing (crash)
@@ -182,7 +181,7 @@ generateMainEntry ctx typeIds ports flagsDecoder managers mainInfo =
 
                 mainFuncName : String
                 mainFuncName =
-                    specIdToFuncName ctx.registry mainSpecId
+                    Ctx.symbolOf mainSpecId ctx
 
                 ( ctx2, callOp ) =
                     Ops.ecoCallNamed ctx1 callVar mainFuncName [] Types.ecoValue
@@ -358,8 +357,14 @@ generateRegisterPorts ctx0 typeIds ports flagsDecoder managers =
                 case flagsDecoder of
                     Just initSpecId ->
                         let
-                            ( _, initType ) =
-                                Registry.keyOf initSpecId ctxAfterFlagsType.registry
+                            initType : Mono.MonoType
+                            initType =
+                                case Reads.inSlice initSpecId ctxAfterFlagsType.tables.keys of
+                                    Just ( _, t ) ->
+                                        t
+
+                                    Nothing ->
+                                        crash ("Functions: MONO_005 no registry entry for SpecId " ++ String.fromInt initSpecId)
 
                             -- The closure value of the flags init, made as any reference to the global is.
                             initResult =
@@ -520,8 +525,6 @@ managerModuleName (ModuleName.Canonical _ modName) =
 
 
 -- ====== LIST COMBINATOR SHUNTS (chunked lists) ======
-
-
 -- ====== GENERATE NODE ======
 
 
@@ -529,7 +532,7 @@ managerModuleName (ModuleName.Canonical _ modName) =
 
 Most nodes give one function. A promoted function gives a worker and a shim,
 and a memoised thunk gives its CAF slot and the thunk. A node in
-`ctx.hashedPromoted` also gives its `$hashed` worker, after those.
+the context's `hashed` table also gives its `$hashed` worker, after those.
 
 The program's entry `main` (`ctx.entryMainSpec`) has its CAF memoisation
 removed and its functions marked `eco.shadow_roots`, which asks the native
@@ -544,7 +547,7 @@ generateNode ctx specId node =
     let
         funcName : String
         funcName =
-            specIdToFuncName ctx.registry specId
+            Ctx.symbolOf specId ctx
 
         -- The SSA counter is reset here, whatever node came before: an enum node
         -- names its one value without resetting the counter itself.
@@ -555,7 +558,7 @@ generateNode ctx specId node =
                 node
 
         ( ops, dirtyCtx ) =
-            case Kv.get specId ctx.hashedPromoted of
+            case Reads.inSlice specId ctx.tables.hashed of
                 Just template ->
                     let
                         ( workerOps, workerCtx ) =
@@ -591,7 +594,7 @@ generateNode ctx specId node =
 
 
 {-| Builds the `$hashed` worker of the function `funcName` (`node`), which
-`Compiler.GenerateMlir.HashedSpine.promote` chose: the same parameters, the body
+`Compiler.GenerateMlir.HashedSpineRun.promote` chose: the same parameters, the body
 with `Hash.hashed` pushed onto each leaf of its result spine with `template`,
 and the result `Hashed T`, `!eco.value`. The function itself is generated as
 usual, for every other caller. A tail-recursive function's loop is compiled as
@@ -654,10 +657,10 @@ generateNodeInner ctx funcName specId node =
                             result
 
                         Nothing ->
-                            generateDefine ctx funcName (Just specId) expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                            generateDefine ctx funcName (Just specId) expr monoType (Reads.inSlice specId ctx.tables.structReturn) (Reads.inSlice specId ctx.tables.paramSplit)
 
                 _ ->
-                    generateDefine ctx funcName (Just specId) expr monoType (Kv.get specId ctx.sretPromoted) (Dict.get specId ctx.psplitPromoted)
+                    generateDefine ctx funcName (Just specId) expr monoType (Reads.inSlice specId ctx.tables.structReturn) (Reads.inSlice specId ctx.tables.paramSplit)
 
         Mono.MonoTailFunc params expr monoType ->
             case listTemplateOf ctx specId of
@@ -667,10 +670,10 @@ generateNodeInner ctx funcName specId node =
                             result
 
                         Nothing ->
-                            generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
+                            generateTailFunc ctx funcName params expr monoType (Reads.inSlice specId ctx.tables.structReturn)
 
                 Nothing ->
-                    generateTailFunc ctx funcName params expr monoType (Kv.get specId ctx.sretPromoted)
+                    generateTailFunc ctx funcName params expr monoType (Reads.inSlice specId ctx.tables.structReturn)
 
         Mono.MonoCtor home ctorShape monoType ->
             let
@@ -708,16 +711,6 @@ generateNodeInner ctx funcName specId node =
 
         Mono.MonoPortOutgoing expr monoType ->
             generateDefine ctx funcName Nothing expr monoType Nothing Nothing
-
-
-{-| Returns the function name of the specialization `specId`: the stable symbol
-`registry` holds for it, or, when it holds none, the legacy
-`<Module>_<name>_$_<specId>` (`accessor_<field>_$_<specId>` for a record
-accessor). An id missing from `registry` crashes.
--}
-specIdToFuncName : Mono.SpecializationRegistry -> Mono.SpecId -> String
-specIdToFuncName =
-    StableNames.symbolOf
 
 
 {-| Returns `op` with the `eco.shadow_roots` attribute. It is applied to the
@@ -761,7 +754,7 @@ be a literal or `unit`. It is asked only for a value that is not a closure.
   - A value whose ABI type is a scalar (`i64`, `f64` or `i32`: Int, Float or
     Char) qualifies only with `cafMemo.scalars`, only when `expr` makes a call,
     and only when references to the spec call its thunk, which they do not for
-    a spec in `arity0BySpec`: each reference to a constant thunk
+    a spec in the context's `constants`: each reference to a constant thunk
     (`Compiler.GenerateMlir.ConstThunks`) computes the body in place. Only a call
     is taken to be worth a slot check; a literal or folded arithmetic is not.
 
@@ -794,7 +787,7 @@ cafMemoQualifies ctx specId expr monoType =
                 ctx.ecoConfig.cafMemo.scalars
                     && isScalarCafAbi abi
                     && makesCall expr
-                    && not (Kv.member specId ctx.arity0BySpec)
+                    && not (Reads.inSlice specId ctx.tables.constants /= Nothing)
            )
 
 
@@ -1005,9 +998,9 @@ worker.
 -}
 listTemplateOf : Ctx.Context -> Mono.SpecId -> Maybe ListTemplate.Info
 listTemplateOf ctx specId =
-    case ListTemplate.lookup specId ctx.listTemplates of
+    case Reads.inSlice specId ctx.tables.listTemplates of
         Just info ->
-            if Kv.get specId ctx.sretPromoted == Nothing && Dict.get specId ctx.psplitPromoted == Nothing then
+            if Reads.inSlice specId ctx.tables.structReturn == Nothing && Reads.inSlice specId ctx.tables.paramSplit == Nothing then
                 Just info
 
             else
@@ -1068,10 +1061,10 @@ generateListTemplateBody ctx funcName info params monoType =
                     )
 
                 Just (Mono.CallbackSpec calleeSpecId) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], [] )
+                    ( [ ( "callee", SymbolRefAttr (Ctx.symbolOf calleeSpecId ctx) ) ], [] )
 
                 Just (Mono.CallbackPap calleeSpecId bound) ->
-                    ( [ ( "callee", SymbolRefAttr (specIdToFuncName ctx.registry calleeSpecId) ) ], List.map Types.monoTypeToAbi bound )
+                    ( [ ( "callee", SymbolRefAttr (Ctx.symbolOf calleeSpecId ctx) ) ], List.map Types.monoTypeToAbi bound )
 
                 Nothing ->
                     ( [], [] )
@@ -1570,7 +1563,7 @@ generatePsplitWorker ctx funcName closureInfo body extractedReturnType psplitInf
                             let
                                 slotPairs =
                                     List.indexedMap
-                                        (\i slotTy -> ( "%" ++ name ++ "_s" ++ String.fromInt i, slotTy ))
+                                        (\i slotTy -> ( "%" ++ name ++ "$s" ++ String.fromInt i, slotTy ))
                                         plan.slotTypes
                             in
                             { args = slotPairs

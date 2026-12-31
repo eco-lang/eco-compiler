@@ -1,6 +1,6 @@
 module Compiler.MonoOpt.CseTest exposing (suite)
 
-{-| Tests for `Compiler.MonoOpt.Cse.run`, chiefly its hash mode, which binds
+{-| Tests for `Compiler.MonoOpt.CseRun.run`, chiefly its hash mode, which binds
 repeated `FNV.hash` calls of one value in a function body once. The calls can name
 the value through different _aliases_, names bound by `let a = k`, whose _root_ is
 `k`; inlining introduces such names. A fault in following them would either leave a
@@ -47,7 +47,9 @@ import Array
 import Compiler.Core.Annotation as A
 import Compiler.Elm.ModuleName as ModuleName
 import Compiler.IR.Mono as Mono exposing (MonoExpr(..))
+import Compiler.IR.Mono.Loaded as Loaded
 import Compiler.MonoOpt.Cse as Cse
+import Compiler.MonoOpt.CseRun as CseRun
 import Data.BitSet as BitSet
 import Dict
 import Expect
@@ -111,7 +113,7 @@ suite =
                 \_ ->
                     let
                         ( _, stats ) =
-                            Cse.run (config Cse.HashOnly) (graphOf (alias "a" "k" (alias "b" "k" (list [ hash "a", hash "b" ]))))
+                            CseRun.run (config Cse.HashOnly) (graphOf (alias "a" "k" (alias "b" "k" (list [ hash "a", hash "b" ]))))
                     in
                     Expect.equal ( 1, 1 ) ( stats.hashGroups, stats.hashMerged )
             ]
@@ -148,7 +150,7 @@ definition is gone.
 -}
 bodyAfter : Cse.Mode -> MonoExpr -> MonoExpr
 bodyAfter mode body =
-    case Cse.run (config mode) (graphOf body) of
+    case CseRun.run (config mode) (graphOf body) of
         ( Mono.MonoGraph g, _ ) ->
             case Array.get 0 g.nodes of
                 Just (Just (Mono.MonoDefine b _)) ->
@@ -317,6 +319,7 @@ graphOf body =
         , listCallbacks = Dict.empty
         , memberHomes = Dict.empty
         , lambdaFacts = Mono.noLambdaFacts
+        , loaded = Loaded.everything
         , repr = Mono.emptyReprInfo
         }
 
